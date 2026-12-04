@@ -2,12 +2,12 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import HarnessSettingsSection from './HarnessSettingsSection';
+import HarnessSettingsSection, { noticeWakeDescription } from './HarnessSettingsSection';
 import { harnessApi, type HarnessPreferences, type Hosted } from '../utils/harness';
 
 vi.mock('../utils/harness', async importOriginal => ({
   ...await importOriginal<object>(),
-  harnessApi: { status: vi.fn(), list: vi.fn(), forget: vi.fn(), preferences: vi.fn(), savePreferences: vi.fn(), outsideSupervisors: vi.fn(), codexHooks: vi.fn(), programQuery: vi.fn(), background: vi.fn(), stopBackground: vi.fn() },
+  harnessApi: { status: vi.fn(), list: vi.fn(), forget: vi.fn(), preferences: vi.fn(), savePreferences: vi.fn(), outsideSupervisors: vi.fn(), codexHooks: vi.fn(), programQuery: vi.fn(), noticeWake: vi.fn(), background: vi.fn(), stopBackground: vi.fn() },
 }));
 const prefs: HarnessPreferences = {
   profiles: ['claude', 'codex', 'antigravity', 'pi', 'opencode', 'shell'].map(id => ({ id, label: id === 'shell' ? 'Terminal' : id, command: id === 'shell' ? '' : id, optional: ['antigravity', 'pi', 'opencode'].includes(id), canSupervise: id !== 'shell', taskTracking: ['claude', 'codex'].includes(id) })),
@@ -91,6 +91,37 @@ it('answers program status queries only after the native question, and is off by
   await act(async () => box().click()); await flush();
   expect(harnessApi.programQuery).toHaveBeenLastCalledWith(false);
   expect(box().checked).toBe(false);
+});
+
+it('sets how long a typed notice waits to be taken, and hides the row for an older service (MCR-292)', async () => {
+  await act(async () => root.render(<HarnessSettingsSection/>)); await flush();
+  const choice = () => host.querySelector('select[aria-label="Wait for a notice to be taken"]') as HTMLSelectElement | null;
+  expect(choice()).toBeNull();
+  await act(async () => root.unmount());
+  root = createRoot(host);
+  vi.mocked(harnessApi.status).mockResolvedValue({ runner: { protocol: 1, pid: 7, version: '0.1.0', exe: '/x' }, profiles: prefs.profiles, home: '/Users/me', noticeWakeSeconds: 300 });
+  await act(async () => root.render(<HarnessSettingsSection/>)); await flush();
+  expect(choice()!.value).toBe('300');
+  expect(host.textContent).toContain('waits 5 min for the session to start a turn or read its inbox');
+  vi.mocked(harnessApi.noticeWake).mockResolvedValue(900);
+  await act(async () => { choice()!.value = '900'; choice()!.dispatchEvent(new Event('change', { bubbles: true })); }); await flush();
+  expect(harnessApi.noticeWake).toHaveBeenLastCalledWith(900);
+  expect(choice()!.value).toBe('900');
+  expect(host.textContent).toContain('waits 15 min');
+});
+
+it('says what a marked session still gets: no notice, but a queued task when idle (MCR-292)', () => {
+  const text = noticeWakeDescription(300);
+  expect(text).toContain('gets no further message notice until it starts or ends a turn or reads its inbox');
+  expect(text).toContain('A queued task is still typed into it when it is idle');
+  expect(text).not.toMatch(/nothing (more )?is typed/i);
+});
+
+it('hides the notice wait row when an older service gives null for it, never a 0 min choice (MCR-292)', async () => {
+  vi.mocked(harnessApi.status).mockResolvedValue({ runner: { protocol: 1, pid: 7, version: '0.1.0', exe: '/x' }, profiles: prefs.profiles, home: '/Users/me', noticeWakeSeconds: null });
+  await act(async () => root.render(<HarnessSettingsSection/>)); await flush();
+  expect(host.querySelector('select[aria-label="Wait for a notice to be taken"]')).toBeNull();
+  expect(host.textContent).not.toContain('0 min');
 });
 
 it('says that Codex hooks report once a session has used them', async () => {

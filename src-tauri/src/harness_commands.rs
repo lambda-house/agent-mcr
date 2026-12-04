@@ -285,7 +285,7 @@ pub async fn harness_status() -> Result<Value, String> {
         // Agent profiles for the start menu (MCR-126 P2): ids only reach the service, which loads and checks them itself.
         // Supervision is on unless previews.json turns it off (MCR-251, owner's decision of 30 Nov in MCR-246 17750)
         let agent_profiles = if supervision { crate::profiles::picker(&config_dir()?, &preferences) } else { Vec::new() };
-        Ok(json!({ "runner": hello, "service": service_info, "profiles": preferences.profiles(), "agentProfiles": agent_profiles, "supervisorProfile": preferences.supervisor_profile, "home": home, "supervisorCommand": supervisor, "outsideSupervisors": settings["outsideSupervisors"], "codexHooks": settings["codexHooks"], "codexHooksReporting": settings["codexHooksReporting"], "programQuery": settings["programQuery"], "storeNotice": settings["storeNotice"] }))
+        Ok(json!({ "runner": hello, "service": service_info, "profiles": preferences.profiles(), "agentProfiles": agent_profiles, "supervisorProfile": preferences.supervisor_profile, "home": home, "supervisorCommand": supervisor, "outsideSupervisors": settings["outsideSupervisors"], "codexHooks": settings["codexHooks"], "codexHooksReporting": settings["codexHooksReporting"], "programQuery": settings["programQuery"], "noticeWakeSeconds": settings["noticeWakeSeconds"], "storeNotice": settings["storeNotice"] }))
     })
     .await
 }
@@ -562,6 +562,15 @@ pub async fn harness_program_query(app: tauri::AppHandle, on: bool) -> Result<bo
         service(json!({"op": "settings", "programQuery": on})).map(|s| s["programQuery"] == true)
     })
     .await
+}
+
+/// How long a typed inbox notice waits for the session's own sign that it
+/// woke before it is announced again (MCR-292); 0 for the default. Resolves
+/// to the time in force. Nothing is typed by this: it only sets when a
+/// notice counts as not taken.
+#[tauri::command]
+pub async fn harness_notice_wake(seconds: u64) -> Result<u64, String> {
+    blocking(move || service(json!({"op": "settings", "noticeWakeSeconds": seconds})).map(|s| s["noticeWakeSeconds"].as_u64().unwrap_or(0))).await
 }
 
 /// Let agents outside the harness use the supervisor tools, or stop that.
