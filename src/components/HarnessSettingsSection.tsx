@@ -20,6 +20,15 @@ export function programQueryDescription(on: boolean): string {
     : `${what} Off: nothing is answered; reports are shown all the same.`;
 }
 
+/** The wake times offered for inbox notices (MCR-292), in seconds; the service's default is 300. */
+export const NOTICE_WAKE_CHOICES = [60, 120, 300, 600, 900, 1800, 3600];
+
+/** What the wake time for inbox notices does (MCR-292). */
+export function noticeWakeDescription(seconds: number): string {
+  const time = seconds % 60 === 0 ? `${seconds / 60} min` : `${seconds} s`;
+  return `After Agent MCR types a message notice into an idle session, it waits ${time} for the session to start a turn or read its inbox. If neither happens, the notice is announced again under the same checks as before. After two in a row the session is marked for you, and nothing more is typed there until it wakes. A longer time spares agents that think long before they start.`;
+}
+
 const endedWithoutReports = async () => (await harnessApi.list())
   .filter(h => h.exit && !h.harness?.attention?.report).map(h => h.id);
 
@@ -94,6 +103,11 @@ export default function HarnessSettingsSection() {
           <input type="checkbox" aria-label="Answer program status queries" checked={!!status.programQuery} onChange={e => { void harnessApi.programQuery(e.target.checked).then(on => setStatus({ ...status, programQuery: on })).catch(e => setError(String(e))); }}/>
           <span className="settings-toggle-slider"/>
         </label>
+      }/>}
+      {status?.noticeWakeSeconds !== undefined && <SettingRow label="Wait for a notice to be taken" description={noticeWakeDescription(status.noticeWakeSeconds)} control={
+        <select aria-label="Wait for a notice to be taken" value={status.noticeWakeSeconds} onChange={e => { void harnessApi.noticeWake(Number(e.target.value)).then(seconds => setStatus({ ...status, noticeWakeSeconds: seconds })).catch(e => setError(String(e))); }}>
+          {[...new Set([...NOTICE_WAKE_CHOICES, status.noticeWakeSeconds])].sort((a, b) => a - b).map(s => <option key={s} value={s}>{s % 60 === 0 ? `${s / 60} min` : `${s} s`}</option>)}
+        </select>
       }/>}
       {status?.supervisorCommand && <SettingRow label="Supervisor setup command" description={status.supervisorCommand} control={<button type="button" onClick={() => { void navigator.clipboard.writeText(status.supervisorCommand!).then(() => setCopied(true)).catch(e => setError(String(e))); }}>{copied ? 'Copied' : 'Copy'}</button>}/>}
       <SettingRow label="Supervisor" description="Harness for the next supervisor session. Close the current supervisor to switch." control={

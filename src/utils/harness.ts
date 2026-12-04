@@ -150,6 +150,8 @@ export interface HarnessStatus {
   codexHooksReporting?: boolean;
   /** The service answers a program's OSC 7501 feature query (MCR-115; off by default) */
   programQuery?: boolean;
+  /** Seconds a typed inbox notice waits for the session's own sign that it woke before it is announced again (MCR-292); absent from an older service */
+  noticeWakeSeconds?: number;
   /** What the service could not read of its state file at its last start, until the person has seen it */
   storeNotice?: StoreNotice | null;
 }
@@ -659,6 +661,8 @@ export const harnessApi = {
   codexHooks: (on: boolean) => invoke<boolean>('harness_codex_hooks', { on }),
   /** Asks in a native dialog before turning it on; resolves to the setting as it is afterwards */
   programQuery: (on: boolean) => invoke<boolean>('harness_program_query', { on }),
+  /** How long a typed inbox notice waits for the session to wake (MCR-292); 0 for the default. Resolves to the time in force */
+  noticeWake: (seconds: number) => invoke<number>('harness_notice_wake', { seconds }),
   supervisor: (cols: number, rows: number) => invoke<Hosted>('harness_supervisor', { cols, rows }),
   /** End the agent and continue its conversation in a new process; the session id changes */
   restart: (id: string) => invoke<Hosted & { replaced: string; resumed: boolean }>('harness_restart', { id }),
