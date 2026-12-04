@@ -2,7 +2,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import HarnessSettingsSection from './HarnessSettingsSection';
+import HarnessSettingsSection, { noticeWakeDescription } from './HarnessSettingsSection';
 import { harnessApi, type HarnessPreferences, type Hosted } from '../utils/harness';
 
 vi.mock('../utils/harness', async importOriginal => ({
@@ -108,6 +108,13 @@ it('sets how long a typed notice waits to be taken, and hides the row for an old
   expect(harnessApi.noticeWake).toHaveBeenLastCalledWith(900);
   expect(choice()!.value).toBe('900');
   expect(host.textContent).toContain('waits 15 min');
+});
+
+it('says what a marked session still gets: no notice, but a queued task when idle (MCR-292)', () => {
+  const text = noticeWakeDescription(300);
+  expect(text).toContain('gets no further message notice until it starts or ends a turn or reads its inbox');
+  expect(text).toContain('A queued task is still typed into it when it is idle');
+  expect(text).not.toMatch(/nothing (more )?is typed/i);
 });
 
 it('hides the notice wait row when an older service gives null for it, never a 0 min choice (MCR-292)', async () => {

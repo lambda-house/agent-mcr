@@ -26,7 +26,7 @@ export const NOTICE_WAKE_CHOICES = [60, 120, 300, 600, 900, 1800, 3600];
 /** What the wake time for inbox notices does (MCR-292). */
 export function noticeWakeDescription(seconds: number): string {
   const time = seconds % 60 === 0 ? `${seconds / 60} min` : `${seconds} s`;
-  return `After Agent MCR types a message notice into an idle session, it waits ${time} for the session to start a turn or read its inbox. If neither happens and the session reports its turn starts (Claude, Qwen, Codex with its own hooks), the notice is announced again under the same checks as before, and after two in a row the session is marked for you. Any other session may still be working, so it is only marked. Nothing more is typed into a marked session until it wakes. A longer time spares agents that think long before they start.`;
+  return `After Agent MCR types a message notice into an idle session, it waits ${time} for the session to start a turn or read its inbox. If neither happens and the session reports its turn starts (Claude, Qwen, Codex with its own hooks), it counts as idle again and the notice's messages are announced again under the same checks as before; after two in a row the session is marked for you. Any other session may still be working, so it is only marked, and its state and messages stay as they are. A marked session gets no further message notice until it starts or ends a turn or reads its inbox. A queued task is still typed into it when it is idle. A longer time spares agents that think long before they start.`;
 }
 
 const endedWithoutReports = async () => (await harnessApi.list())
