@@ -2,23 +2,29 @@ name: Release
 
 # A tag v<MAJOR.MINOR.PATCH> builds the macOS preview and the Windows
 # installer (MCR-278) and, once the owner approves it in the GitHub
-# environment `release`, signs the macOS app with the Developer ID, has Apple
-# notarize it (MCR-9), publishes its disk image and the installer as one
-# GitHub pre-release and updates the cask in lambda-house/homebrew-tap
-# (MCR-251; design in Jira MCR-251 comments 17701, 17705 and 17707, review
-# 17714). Nothing here runs on a branch push or a pull request.
+# environment `release`, signs the Windows installer and what it installs
+# with Azure Artifact Signing (MCR-78), signs the macOS app with the
+# Developer ID, has Apple notarize it (MCR-9), publishes its disk image and
+# the installer as one GitHub pre-release and updates the cask in
+# lambda-house/homebrew-tap (MCR-251; design in Jira MCR-251 comments 17701,
+# 17705 and 17707, review 17714). Nothing here runs on a branch push or a
+# pull request.
 #
 # The tag alone decides nothing: `check` refuses to go on unless `release`
 # exists with a required reviewer and accepts tags v* only (GitHub would
-# otherwise create it, unprotected, at the publish job's first use), neither
-# build holds a write token or a certificate, `publish` needs both builds (a
-# failed one publishes nothing), and `publish`, which holds the write token,
-# the OIDC token and that environment's secrets (the Developer ID
-# certificate, the notary key and the tap's deploy key), waits for the
-# reviewer's approval and checks the environment again before it does
-# anything, because a re-run of `publish` alone skips `check` (review 17716
-# P3-2). It signs before it publishes: an app Apple does not notarize
-# publishes nothing.
+# otherwise create it, unprotected, at a job's first use of it), no job that
+# runs third-party code (npm, cargo, Tauri's bundler) holds a write token, a
+# certificate or the right to sign, `publish` needs the macOS build and the
+# signed installer (a failed job publishes nothing), and the three jobs of
+# the environment (`sign-windows-parts`, `sign-windows`, `publish`) each wait
+# for the reviewer's approval and check the environment again before they do
+# anything, because a re-run of one of them alone skips `check` (review 17716
+# P3-2). So a release asks for three approvals, in that order. `publish`
+# holds the write token, the OIDC token for the attestation and that
+# environment's secrets (the Developer ID certificate, the notary key and the
+# tap's deploy key); the two Windows jobs hold only an OIDC token that Azure
+# exchanges. Everything is signed before anything is published: an app Apple
+# does not notarize, or a file Azure does not sign, publishes nothing.
 #
 # Every action is pinned by full commit SHA, its release in the comment.
 on:
@@ -117,8 +123,12 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # The per-user NSIS installer (bundle.windows.nsis.installMode currentUser),
-  # unsigned: no code-signing certificate exists (MCR-278)
+  # The per-user NSIS installer (bundle.windows.nsis.installMode currentUser,
+  # MCR-278), built and smoke-tested unsigned. It is not what is published:
+  # this job sets aside the exe cargo built and each file the bundler wants
+  # signed (the app, the uninstaller, the installer's plugin DLLs), and the
+  # three jobs after it sign those, bundle again from them and sign the result
+  # (MCR-78)
   build-windows:
     needs: check
     # A standard GitHub-hosted runner, free in a public repository; never a
@@ -152,12 +162,182 @@ jobs:
       # The same script .github/workflows/windows-installer.yml runs on pull
       # requests: it builds the per-user NSIS installer, names it, writes
       # SHA256SUMS, then installs that very file silently, checks its version
-      # and uninstalls it. The app's window is never opened.
-      - name: Build the installer and smoke-test it
+      # and uninstalls it. The app's window is never opened. -Unsigned makes
+      # packaging/windows/sign-command.ps1 the bundler's sign command, which
+      # copies each file it is given into unsigned/parts and signs nothing.
+      - name: Build the installer, smoke-test it, set aside the parts to sign
         shell: pwsh
-        run: pwsh -NoProfile -ExecutionPolicy Bypass -File packaging/windows/build-and-smoke.ps1 -Version ($env:TAG.Substring(1)) -OutDir out
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File packaging/windows/build-and-smoke.ps1 -Version ($env:TAG.Substring(1)) -OutDir out -Unsigned unsigned
 
-      # Kept as long as the disk image: the same 7 days (review 17716 P3-4)
+      # The parts and the exe, not the unsigned installer. Kept as long as
+      # the macOS build: the same 7 days (review 17716 P3-4)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-windows-unsigned
+          path: unsigned/
+          if-no-files-found: error
+          retention-days: 7
+
+  # The first of the three approvals. Signs the app's exe, the uninstaller
+  # and the installer's plugin DLLs with Azure Artifact Signing (MCR-78).
+  # What runs here: the checkout's packaging/windows/sign.ps1, SignTool from
+  # the runner's Windows SDK and Microsoft's signing client from nuget.org,
+  # refused unless its SHA-256 is the one the script names. No npm, no
+  # cargo, no bundler; no file from the build is run.
+  sign-windows-parts:
+    # Both builds first: no approval is asked for a release that cannot be
+    # published
+    needs: [build, build-windows]
+    # SignTool exists on Windows only. The standard runner, never a larger,
+    # billed one (17707)
+    runs-on: windows-2025
+    timeout-minutes: 30
+    environment: release
+    # No secret and no write token. Azure exchanges this job's OIDC token,
+    # whose subject names this repository and the environment `release`, for
+    # the right to sign with one certificate profile
+    permissions:
+      contents: read     # the checkout
+      id-token: write    # the token Azure exchanges
+      actions: read      # the environment check, again
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: src
+
+      # First, as in `publish` (review 17716 P3-2)
+      - name: The environment `release` is still protected
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: src/packaging/release/check-environment.sh "$GITHUB_REPOSITORY" release
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-windows-unsigned
+          path: unsigned
+
+      # The five values are identifiers, not secrets: variables of the
+      # environment (see the README's Releases section)
+      - name: Sign the app, the uninstaller and the installer's plugins
+        shell: pwsh
+        env:
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          ARTIFACT_SIGNING_ENDPOINT: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
+          ARTIFACT_SIGNING_ACCOUNT: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
+          ARTIFACT_SIGNING_PROFILE: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File src/packaging/windows/sign.ps1 -Kind parts -In unsigned/parts -Out signed -Version ($env:TAG.Substring(1))
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-windows-signed-parts
+          path: signed/
+          if-no-files-found: error
+          retention-days: 7
+
+  # Bundles again, from the exe `build-windows` made and the signed parts.
+  # Tauri's bundler and NSIS run here, so this job can sign nothing: its sign
+  # command (sign-command.ps1 place) puts the signed copy in place of each
+  # file the bundler wants signed, and fails for a file that has none. The
+  # installer it makes is the one that is published, once it is signed
+  # itself.
+  bundle-windows:
+    needs: sign-windows-parts
+    runs-on: windows-2025
+    timeout-minutes: 60
+    # Third-party code (npm, Tauri's bundler, NSIS): no write token, no OIDC,
+    # no secret, no environment
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # No caches, as in `build` (review 17714 P3-2)
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: lts/*
+          package-manager-cache: false
+
+      # Nothing is compiled; the bundler asks cargo where the build is
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master of 2026-11-15
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+
+      - run: npm ci
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-windows-unsigned
+          path: unsigned
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-windows-signed-parts
+          path: signed
+
+      # Installs the installer silently, as the first bundle's test did, and
+      # requires the installed app and uninstaller to be signed parts, byte
+      # for byte
+      - name: Bundle the signed parts into the installer and smoke-test it
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File packaging/windows/build-and-smoke.ps1 -Version ($env:TAG.Substring(1)) -OutDir out -Signed signed -App unsigned/app/agent-mcr.exe
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-windows-bundle
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+
+  # The second approval. Signs the installer itself, the same way and with
+  # the same few programs as `sign-windows-parts`; the installer is not run
+  # here.
+  sign-windows:
+    needs: bundle-windows
+    runs-on: windows-2025
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: read     # the checkout
+      id-token: write    # the token Azure exchanges
+      actions: read      # the environment check, again
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: src
+
+      - name: The environment `release` is still protected
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: src/packaging/release/check-environment.sh "$GITHUB_REPOSITORY" release
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-windows-bundle
+          path: bundle
+
+      - name: Sign the installer
+        shell: pwsh
+        env:
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          ARTIFACT_SIGNING_ENDPOINT: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
+          ARTIFACT_SIGNING_ACCOUNT: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
+          ARTIFACT_SIGNING_PROFILE: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File src/packaging/windows/sign.ps1 -Kind installer -In bundle -Out out -Version ($env:TAG.Substring(1))
+
+      # The signed installer and its SHA256SUMS: what `publish` takes
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-windows
@@ -165,10 +345,12 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # The third approval
   publish:
-    # Both builds or nothing: a failed or cancelled one skips this job, and
-    # the artifact check below wants both files
-    needs: [build, build-windows]
+    # The macOS build and the signed installer, or nothing: a failed or
+    # cancelled job skips this one, and the artifact check below wants both
+    # files
+    needs: [build, sign-windows]
     # macOS, because codesign, notarytool and stapler exist nowhere else
     # (MCR-9). The standard arm64 runner, never a larger, billed one (17707)
     runs-on: macos-26
@@ -384,7 +566,7 @@ jobs:
 
           Download \`Agent-MCR_${version}_x64-setup.exe\` below and run it. It installs Agent MCR for your user only, into \`%LOCALAPPDATA%\\Agent MCR\`, without administrator rights, and downloads Microsoft's WebView2 Runtime if Windows does not have it yet. The app does not update itself.
 
-          The installer is not code-signed, so SmartScreen says "Windows protected your PC": choose **More info**, then **Run anyway**.
+          The installer, the app and its uninstaller are code-signed. While that signature is new to Windows, SmartScreen may still say "Windows protected your PC": **More info** names the publisher, and **Run anyway** starts the installer.
 
           The Windows build is an earlier preview than the macOS one. The release workflow installs and uninstalls it silently on GitHub's Windows runner, but this build has not been validated on a real Windows machine.
 

@@ -1,0 +1,4 @@
+# Shell scripts keep LF on every checkout: the release workflow's Windows
+# signing jobs run packaging/release/check-environment.sh with Git Bash, and
+# Git for Windows would otherwise check it out with CRLF (MCR-78)
+*.sh text eol=lf

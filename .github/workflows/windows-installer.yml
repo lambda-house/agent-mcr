@@ -10,10 +10,18 @@ name: Windows installer
 # windows job builds and tests the frontend and the Rust code on Windows on
 # every pull request.
 #
+# It also goes the way a signed release goes (MCR-78), with a certificate
+# made on the spot that nothing trusts in place of Azure Artifact Signing:
+# the first bundle sets aside the parts to sign, sign.ps1 -Test signs them,
+# a second job bundles again from the signed parts in a fresh checkout,
+# smoke-tests that installer and signs it the same way. So the two bundles,
+# both scripts' checks and SignTool run here; only Azure does not.
+#
 # It never publishes, attests or touches the tap: its token can only read the
-# repository, it uses no secret and no environment, and its only output is a
-# workflow artifact kept 3 days. `pull_request`, never `pull_request_target`:
-# a pull request from a fork runs with that read-only token and no secret.
+# repository, it uses no secret and no environment, and its only output that
+# is kept is the unsigned installer, a workflow artifact kept 3 days.
+# `pull_request`, never `pull_request_target`: a pull request from a fork
+# runs with that read-only token and no secret.
 #
 # Every action is pinned by full commit SHA, its release in the comment, as
 # in release.yml.
@@ -73,9 +81,27 @@ jobs:
       - run: npm ci
 
       # The version is the one src-tauri/tauri.conf.json says
-      - name: Build the installer and smoke-test it
+      - name: Build the installer, smoke-test it, set aside the parts to sign
         shell: pwsh
-        run: pwsh -NoProfile -ExecutionPolicy Bypass -File packaging/windows/build-and-smoke.ps1 -OutDir out
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File packaging/windows/build-and-smoke.ps1 -OutDir out -Unsigned unsigned
+
+      # What release.yml's sign-windows-parts does, with the test certificate
+      - name: Sign the parts with a test certificate
+        shell: pwsh
+        run: |
+          $version = (Get-Content -Raw -LiteralPath src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          pwsh -NoProfile -ExecutionPolicy Bypass -File packaging/windows/sign.ps1 -Kind parts -In unsigned/parts -Out signed -Version $version -Test
+          exit $LASTEXITCODE
+
+      # For the second job only
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-installer-parts
+          path: |
+            unsigned/
+            signed/
+          if-no-files-found: error
+          retention-days: 1
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -83,3 +109,46 @@ jobs:
           path: out/
           if-no-files-found: error
           retention-days: 3
+
+  # What release.yml's bundle-windows and sign-windows do: a fresh checkout
+  # with no build in it, the exe and the signed parts from the first job
+  signed-installer:
+    needs: installer
+    runs-on: windows-2025
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: lts/*
+          package-manager-cache: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master of 2026-11-15
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+
+      - run: npm ci
+
+      # Its two folders, unsigned and signed, land in the workspace
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-installer-parts
+
+      - name: Bundle the signed parts into the installer and smoke-test it
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File packaging/windows/build-and-smoke.ps1 -OutDir bundle -Signed signed -App unsigned/app/agent-mcr.exe
+
+      # Not kept: an installer signed with a test certificate is of no use
+      - name: Sign the installer with a test certificate
+        shell: pwsh
+        run: |
+          $version = (Get-Content -Raw -LiteralPath src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          pwsh -NoProfile -ExecutionPolicy Bypass -File packaging/windows/sign.ps1 -Kind installer -In bundle -Out final -Version $version -Test
+          exit $LASTEXITCODE
