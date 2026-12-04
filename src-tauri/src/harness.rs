@@ -1163,9 +1163,20 @@ pub struct Tracked {
     #[serde(skip_serializing_if = "is_zero")]
     pub notice_typed: u64,
     /// Inbox notices in a row that the session did not answer within the
-    /// wake time; from `NOTICE_STALLS_MARKED` on none is typed until it shows a sign
+    /// wake time; once `notice_marked` none is typed until it shows a sign
     #[serde(skip_serializing_if = "is_zero")]
     pub notice_stalls: u64,
+    /// Its hooks report the start of each turn (`UserPromptSubmit`: Claude,
+    /// Qwen), learned from the first hook of that set other than Codex's
+    /// notify, which comes alone (MCR-292). With `own_hooks` (a Codex's own
+    /// hooks) it is `reports_starts`: only then is a notice with no sign
+    /// not taken, rather than a turn that runs without a word
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub starts_reported: bool,
+    /// When the session last showed a sign of its own that it is awake
+    /// (`woke`): a sign before the notice's Enter does not take it
+    #[serde(skip)]
+    signed: u64,
     /// The operator has a line in its input box that is not sent yet, by the
     /// app's word (`operator_draft`, MCR-85): nothing is typed into it meanwhile
     pub draft: bool,
@@ -1807,11 +1818,15 @@ impl Store {
 
     /// Inbox notices that were typed and that no sign of the session's own
     /// answered within the wake time (MCR-292): delivered is not consumed.
-    /// Its unread messages are not announced any more, so `nudge` tries
-    /// again, under all its guards; a session that `nudge` made `working`
-    /// and that never started is idle again. Nothing is typed here. The
-    /// second in a row marks the session for the operator; returns the id
-    /// and label of each session marked now.
+    /// Nothing is typed here. Its unread messages count as not announced.
+    /// A session whose hooks report each turn start (`reports_starts`) did
+    /// not start one: `working` from `nudge` goes back to `idle`, and the next
+    /// `nudge` announces again under all its guards; the second in a row
+    /// marks it. Any other session may be working without a word (a Codex
+    /// that only notifies, an agent without hooks): its state stays, and it
+    /// is marked at once, so `nudge` types nothing more there until its own
+    /// sign (a turn end, an inbox read). Returns the id and label of each
+    /// session marked now, for the operator's notification.
     fn stalled_notices(&mut self, now: u64) -> Vec<(String, String)> {
         let wake = self.notice_wake_ms();
         let due: Vec<String> = self.sessions.iter().filter(|(_, t)| t.notice_typed != 0 && now.saturating_sub(t.notice_typed) >= wake).map(|(id, _)| id.clone()).collect();
@@ -1824,18 +1839,20 @@ impl Store {
                 continue;
             }
             t.notice_stalls = t.notice_stalls.saturating_add(1);
-            let mark = t.notice_stalls >= NOTICE_STALLS_MARKED && t.attention.is_none();
-            if mark {
-                t.attention = Some(Attention { kind: "permission".into(), text: NOTICE_STALLED.into(), since: now, ..Attention::default() });
+            if notice_marked(t) {
+                // It informs only: kind `assessment`, so a draft, a real prompt
+                // and D6 are seen as before, and a prompt's mark replaces it.
+                // Over a mark that needs nobody (a done report); the operator is
+                // told in any case
+                if t.attention.as_ref().is_none_or(|a| a.kind == "notification") {
+                    t.attention = Some(Attention { kind: "assessment".into(), text: NOTICE_STALLED.into(), since: now, ..Attention::default() });
+                }
                 marked.push((id.clone(), label(t)));
             }
-            // Only `nudge` set it working: a turn would have said so, and a task
-            // in flight keeps its state. One that never reported (a Codex
-            // before its first turn) is unknown again, so that the next notice
-            // still needs its input box on screen (`notice_ready`)
-            if t.state == "working" && !busy {
-                let back = if t.hooked { "idle" } else { "unknown" };
-                self.set_state(&id, back);
+            // Only `nudge` set it working, and a turn start would have said so;
+            // a task in flight keeps its state
+            if reports_starts(t) && t.state == "working" && !busy {
+                self.set_state(&id, "idle");
             }
             for m in self.messages.values_mut().filter(|m| m.to == id && m.read == 0) {
                 m.notified = false;
@@ -2535,23 +2552,48 @@ const UNPROVEN_TASK: &str = "A task or a message notice waits for it, but the ha
 const NOTICE_WAKE_DEFAULT_S: u64 = 300;
 /// The wake times the Settings choice may set, in seconds.
 const NOTICE_WAKE_RANGE_S: std::ops::RangeInclusive<u64> = 60..=3600;
-/// After this many notices in a row that started nothing, the session is
-/// marked for the operator and no further notice is typed until it shows a sign.
+/// After this many notices in a row that started nothing, a session whose
+/// hooks report each turn start is marked for the operator and no further
+/// notice is typed until it shows a sign. Any other session is marked at the
+/// first: it may be working without a word, so it gets no second notice.
 const NOTICE_STALLS_MARKED: u64 = 2;
 
-/// The mark of a session that took two inbox notices in a row without starting a turn (MCR-292).
-const NOTICE_STALLED: &str = "Two inbox notices typed into it started no turn: its agent may be stuck, or a menu or question in its terminal \
-     may have taken the keys. Messages wait for it, and nothing more is typed until it starts a turn or reads its inbox: look at its terminal";
+/// The mark of a session whose inbox notice was not taken in the wait time (MCR-292). It informs only (kind `assessment`).
+const NOTICE_STALLED: &str = "An inbox notice typed into it was not taken in the time set in Settings: its agent may be stuck, may still \
+     work without a word, or a menu or question in its terminal may have taken the keys. Messages wait for it, and no further notice is typed \
+     until it starts or ends a turn or reads its inbox: look at its terminal";
 
 fn is_zero(n: &u64) -> bool {
     *n == 0
 }
 
+/// Its hooks report each turn start (MCR-292): learned from its hooks
+/// (`starts_reported`, or a Codex's own hooks), never from its profile.
+fn reports_starts(t: &Tracked) -> bool {
+    t.starts_reported || t.own_hooks
+}
+
+/// No further notice is typed into the session until it shows a sign (MCR-292).
+fn notice_marked(t: &Tracked) -> bool {
+    t.notice_stalls >= if reports_starts(t) { NOTICE_STALLS_MARKED } else { 1 }
+}
+
+/// A hook of a subagent (a non-empty `agent_id`, for every agent kind) is
+/// not the session's own sign that it woke (MCR-292).
+fn subagent_hook(payload: &Value) -> bool {
+    payload["agent_id"].as_str().is_some_and(|a| !a.is_empty())
+}
+
 /// The session showed a sign of its own that it is awake (MCR-292): a
-/// notice it was given is taken, and the count of untaken ones starts again.
+/// notice it was given is taken, the count of untaken ones starts again,
+/// and the operator's mark for them goes.
 fn woke(tracked: &mut Tracked) {
+    tracked.signed = now_ms();
     tracked.notice_typed = 0;
     tracked.notice_stalls = 0;
+    if tracked.attention.as_ref().is_some_and(|a| a.text == NOTICE_STALLED && a.report.is_none()) {
+        tracked.attention = None;
+    }
 }
 
 /// The screen no longer proved a new conversation at the moment of writing (review 17361, 3).
@@ -3397,6 +3439,10 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
         tracked.transcript = Some(path.to_string());
     }
     tracked.hooked = true;
+    // Installed with `UserPromptSubmit` (MCR-292); Codex's notify comes alone
+    if event != "codex-notify" {
+        tracked.starts_reported = true;
+    }
     match event {
         "SessionStart" => {
             tracked.precise = true;
@@ -3411,8 +3457,10 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
         }
         "UserPromptSubmit" | "PostToolUse" => {
             tracked.precise = true;
-            // The turn a notice asks for has started (MCR-292)
-            woke(tracked);
+            // The turn a notice asks for has started (MCR-292); a subagent's is not the session's
+            if !subagent_hook(payload) {
+                woke(tracked);
+            }
             drop_prompt(tracked);
             // A prompt the harness did not type is the operator's: they have seen the report
             if event == "UserPromptSubmit" && now_ms().saturating_sub(tracked.injected) > INJECTED_PROMPT_MS {
@@ -3426,7 +3474,10 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
             let kind = payload["notification_type"].as_str().unwrap_or("");
             if kind == "permission_prompt" || kind == "elicitation_dialog" {
                 let message = text(&payload["message"]).unwrap_or_else(|| "The agent is waiting for your answer".into());
-                woke(tracked);
+                // Its own conversation asks: it is awake (MCR-292)
+                if foreign.is_none() && !subagent_hook(payload) {
+                    woke(tracked);
+                }
                 keep_behind_prompt(tracked, &open);
                 tracked.attention = Some(Attention { kind: "permission".into(), text: message, since: now_ms(), ..Attention::default() });
                 store.set_state(session, "waiting");
@@ -3441,7 +3492,9 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
             let message = text(&payload["last_assistant_message"]).or_else(|| text(&payload["last-assistant-message"]));
             tracked.precise = true;
             // A turn ran: for a Codex without its own hooks the first sign of one (MCR-292)
-            woke(tracked);
+            if !subagent_hook(payload) {
+                woke(tracked);
+            }
             drop_prompt(tracked);
             // An agent that reports no prompts (Codex): a later turn the harness
             // did not start was the operator's, and so their answer to the report
@@ -3493,6 +3546,13 @@ pub struct Harness {
     /// a test of a binding that moves in that moment (review 17361, 4)
     #[cfg(test)]
     after_look: Mutex<Option<AfterLook>>,
+    /// Run by `nudge` between its first look at the store and its claim, and
+    /// by `submit_as` just before an Enter: for tests of what comes in those
+    /// moments (MCR-292)
+    #[cfg(test)]
+    before_claim: Mutex<Option<AfterLook>>,
+    #[cfg(test)]
+    before_enter: Mutex<Option<AfterLook>>,
     #[cfg(test)]
     launch_home: Option<PathBuf>,
     /// The Codex socket check for tests, in place of running Codex: None
@@ -3726,7 +3786,7 @@ impl Harness {
         }
         // No bridge is connected to a service that just started; they come back on their own
         store.sessions.values_mut().for_each(|t| t.tools = false);
-        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), screens: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new() };
+        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] before_claim: Mutex::new(None), #[cfg(test)] before_enter: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), screens: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new() };
         if noticed {
             // Once the file is kept, the store goes to disk with the notice
             // and without the parts left out: the next start finds a file it
@@ -4685,8 +4745,9 @@ impl Harness {
         Ok(created)
     }
 
-    /// Type a prompt into the session, then Enter (`submit`).
-    fn deliver(&self, session: &str, text: &str) -> Result<(), String> {
+    /// Type a prompt into the session, then Enter (`submit`). Gives the time
+    /// just before the Enter was written.
+    fn deliver(&self, session: &str, text: &str) -> Result<u64, String> {
         let clean: String = text.chars().filter(|c| *c != '\x1b').collect();
         let agent = lock(&self.store).sessions.get(session).is_some_and(|t| adapter(&t.profile).is_agent());
         if agent {
@@ -4699,12 +4760,12 @@ impl Harness {
     /// later (`submit_writes`). Shared by tasks, inbox notices and
     /// `terminal_write` with `submit`.
     fn submit(&self, session: &str, text: &str) -> Result<(), String> {
-        self.submit_as(session, text, false)
+        self.submit_as(session, text, false).map(|_| ())
     }
 
     /// `submit`, for the harness's own input (`deliver`: a task or a notice)
-    /// when `own` is set.
-    fn submit_as(&self, session: &str, text: &str, own: bool) -> Result<(), String> {
+    /// when `own` is set. Gives the time just before its last write, the Enter.
+    fn submit_as(&self, session: &str, text: &str, own: bool) -> Result<u64, String> {
         // From the text to its Enter nobody else writes there (MCR-97)
         let writer = self.writer(session);
         let _typing = lock(&writer);
@@ -4731,13 +4792,19 @@ impl Harness {
         });
         let bracketed = agent || runner::snapshot(&runner_socket(&self.dir), session).is_ok_and(|bytes| wants_bracketed_paste(&bytes));
         let writes = submit_writes(text, bracketed);
+        let mut entered = 0;
         for (i, data) in writes.iter().enumerate() {
             if i > 0 {
                 std::thread::sleep(Duration::from_millis(250));
+                #[cfg(test)]
+                if let Some(step) = lock(&self.before_enter).take() {
+                    self.update(step);
+                }
             }
+            entered = now_ms();
             self.type_into(session, data)?;
         }
-        Ok(())
+        Ok(entered)
     }
 
     /// Raw input for a session, as `terminal_write` without `submit` sends
@@ -4981,8 +5048,8 @@ impl Harness {
         });
         match self.deliver(session, &task.text) {
             // A shell never reports a turn end, so delivery is all there is to know
-            Ok(()) if !turn_end => self.update(|s| s.finish(session, "delivered", None)),
-            Ok(()) => {}
+            Ok(_) if !turn_end => self.update(|s| s.finish(session, "delivered", None)),
+            Ok(_) => {}
             // The operator got a line there in the moment between the look and
             // the typing: the task goes back to the queue, as if `held` had said so
             Err(e) if e == HELD_LINE || e == FOREIGN_LINE || e == UNPROVEN_LINE => self.update(|s| s.requeue(session)),
@@ -5008,9 +5075,9 @@ impl Harness {
             if held(t, now_ms()) || t.foreign.is_some() {
                 return;
             }
-            // Two notices in a row started nothing: the operator is told, and
-            // no third is typed until the session shows a sign (MCR-292)
-            if t.notice_stalls >= NOTICE_STALLS_MARKED {
+            // Notices it did not take: the operator is told, and no further
+            // one is typed until the session shows a sign (MCR-292)
+            if notice_marked(t) {
                 return;
             }
             // An agent without state tracking (no turn-end hooks) is only seen
@@ -5042,14 +5109,19 @@ impl Harness {
             }
             return;
         }
+        #[cfg(test)]
+        if let Some(step) = lock(&self.before_claim).take() {
+            self.update(step);
+        }
         let from = self.update(|s| {
             let t = s.sessions.get(session)?;
             if !notice_ready(untracked, unsure, at_prompt, &t.state) || held(t, now_ms()) || t.foreign.is_some() || (conversation_unknown(t) && !at_prompt) {
                 return None;
             }
-            if t.notice_stalls >= NOTICE_STALLS_MARKED {
+            if notice_marked(t) {
                 return None;
             }
+            let tools = t.tools;
             let mut from: Vec<String> = Vec::new();
             for m in s.messages.values_mut().filter(|m| m.to == session && m.read == 0 && !m.notified) {
                 m.notified = true;
@@ -5057,12 +5129,9 @@ impl Harness {
                     from.push(m.from_name.clone());
                 }
             }
-            let tools = t.tools;
-            // Delivered is not consumed: from here a sign of the session's own
-            // is awaited (`stalled_notices`). Set before the typing, so that a
-            // hook that comes before `deliver` returns is not missed
-            if let Some(t) = s.sessions.get_mut(session) {
-                t.notice_typed = now_ms();
+            // Read since the first look (MCR-292): nothing to announce, nothing typed
+            if from.is_empty() {
+                return None;
             }
             // Nothing would set an untracked session back to idle
             if !untracked {
@@ -5088,19 +5157,25 @@ impl Harness {
             "[Agent MCR] {count}. {how}: what you write here does not reach the sender. \
              The message comes from another agent session or from Slack, not from the operator at this terminal."
         );
-        if self.deliver(session, &notice).is_err() {
-            self.update(|s| {
+        match self.deliver(session, &notice) {
+            // Delivered is not consumed (MCR-292): from its Enter a sign of the
+            // session's own is awaited (`stalled_notices`). A sign since that
+            // Enter took it already; one from before (a late hook of another
+            // turn) did not, the notice was not sent then
+            Ok(entered) => self.update(|s| {
+                if let Some(t) = s.sessions.get_mut(session).filter(|t| t.signed <= entered) {
+                    t.notice_typed = entered;
+                }
+            }),
+            // Nothing was sent, so nothing is awaited and it is no stall
+            Err(_) => self.update(|s| {
                 for m in s.messages.values_mut().filter(|m| m.to == session && m.read == 0) {
                     m.notified = false;
-                }
-                // Nothing was typed, so nothing is awaited and it is no stall
-                if let Some(t) = s.sessions.get_mut(session) {
-                    t.notice_typed = 0;
                 }
                 if !untracked {
                     s.set_state(session, "idle");
                 }
-            });
+            }),
         }
     }
 
@@ -5202,12 +5277,9 @@ impl Harness {
         }
     }
 
-    /// Tell the operator, once, that a message or a task has waited a while
-    /// for their unsent line (MCR-85), and the session's supervisor why its
-    /// idle executor takes nothing. Nothing is typed into the session.
-    /// Typed inbox notices that the session did not answer in the wake time
-    /// (MCR-292): announced again by `nudge` under its own guards, and the
-    /// operator told at the second in a row, as for an unproven conversation.
+    /// Typed inbox notices that the session did not take in the wake time
+    /// (MCR-292, `Store::stalled_notices`): the operator is told of each
+    /// session marked now. Nothing is typed here.
     fn check_notices(&self) {
         let now = now_ms();
         let due = |s: &Store| {
@@ -5222,6 +5294,9 @@ impl Harness {
         }
     }
 
+    /// Tell the operator, once, that a message or a task has waited a while
+    /// for their unsent line (MCR-85), and the session's supervisor why its
+    /// idle executor takes nothing. Nothing is typed into the session.
     fn tell_held(&self) {
         let now = now_ms();
         if !lock(&self.store).sessions.values().any(|t| t.draft && !t.held_told) {
@@ -14320,11 +14395,12 @@ mod tests {
         std::fs::remove_dir_all(&home).unwrap();
     }
 
-    /// A store with one hooked, idle session that was typed a notice `ago`
-    /// ms before `now`, for one unread message, already announced.
+    /// A store with one session whose hooks report its turn starts, made
+    /// working by a notice typed `ago` ms before `now`, for one unread
+    /// message, already announced.
     fn notice_typed(profile: &str, now: u64, ago: u64) -> Store {
         let mut s = Store::default();
-        s.sessions.insert("ex".into(), Tracked { profile: profile.into(), state: "working".into(), hooked: true, precise: true, notice_typed: now - ago, ..Tracked::default() });
+        s.sessions.insert("ex".into(), Tracked { profile: profile.into(), state: "working".into(), hooked: true, precise: true, starts_reported: true, notice_typed: now - ago, ..Tracked::default() });
         s.post(Message { from: "up".into(), to: "ex".into(), text: "hello".into(), notified: true, ..Message::default() });
         s
     }
@@ -14380,11 +14456,6 @@ mod tests {
         task(&mut s, "t1", "ex", "working", now);
         assert!(s.stalled_notices(now).is_empty());
         assert_eq!((s.sessions["ex"].state.as_str(), s.tasks["t1"].state.as_str(), announced(&s)), ("working", "working", false));
-        // A Codex that never reported is unknown again, not idle: its input box must be seen first
-        let mut s = notice_typed("codex", now, wake);
-        s.sessions.get_mut("ex").unwrap().hooked = false;
-        assert!(s.stalled_notices(now).is_empty());
-        assert_eq!((s.sessions["ex"].state.as_str(), announced(&s)), ("unknown", false));
         // The operator's time, within its bounds; 0 is the default
         s.notice_wake_seconds = 900;
         assert_eq!(s.notice_wake_ms(), 900_000);
@@ -14398,7 +14469,7 @@ mod tests {
         let harness = Harness::open(&dir);
         *lock(&harness.typed) = Some(Vec::new());
         harness.update(|s| {
-            s.sessions.insert("ex".into(), Tracked { profile: "claude".into(), state: "idle".into(), hooked: true, precise: true, ..Tracked::default() });
+            s.sessions.insert("ex".into(), Tracked { profile: "claude".into(), state: "idle".into(), hooked: true, precise: true, starts_reported: true, ..Tracked::default() });
             s.post(Message { from: "up".into(), to: "ex".into(), text: "hello".into(), ..Message::default() });
         });
         let notices = || lock(&harness.typed).as_ref().unwrap().iter().filter(|(id, data)| id == "ex" && data.contains("[Agent MCR] New message")).count();
@@ -14457,7 +14528,7 @@ mod tests {
         harness.check_notices();
         let t = tracked();
         assert_eq!((t.notice_stalls, t.state.as_str(), announced()), (2, "idle", false));
-        assert_eq!(t.attention.as_ref().map(|a| (a.kind.as_str(), a.text.as_str())), Some(("permission", NOTICE_STALLED)));
+        assert_eq!(t.attention.as_ref().map(|a| (a.kind.as_str(), a.text.as_str())), Some(("assessment", NOTICE_STALLED)));
         harness.nudge("ex");
         // Also not once the mark is cleared without a sign from the session
         edit(&|t| t.attention = None);
@@ -14466,7 +14537,7 @@ mod tests {
         assert_eq!((notices(), tracked().attention.is_none()), (2, true));
 
         // The operator starts a turn there: it is awake, its mark goes, and at its next idle the notice is typed
-        edit(&|t| t.attention = Some(Attention { kind: "permission".into(), text: NOTICE_STALLED.into(), since: 1, ..Attention::default() }));
+        edit(&|t| t.attention = Some(Attention { kind: "assessment".into(), text: NOTICE_STALLED.into(), since: 1, ..Attention::default() }));
         harness.update(|s| {
             s.sessions.get_mut("ex").unwrap().injected = 0;
             apply_hook(s, "ex", "UserPromptSubmit", &json!({}));
@@ -14512,5 +14583,201 @@ mod tests {
         let (store, lost) = read_store(br#"{"notice_wake_seconds": "x"}"#).unwrap();
         assert_eq!((store.notice_wake_seconds, lost), (0, vec!["notice_wake_seconds: all of it".to_string()]));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The stall mark only informs (17933, 1): while it stands the operator's
+    /// line is still their draft, and a real approval is still seen, so
+    /// nothing is typed into either.
+    #[test]
+    fn the_stall_mark_informs_only_a_draft_and_a_real_approval_still_stop_the_typing() {
+        let dir = std::env::temp_dir().join(format!("agent-mcr-notice-mark-{}", runner::random_id()));
+        let harness = Harness::open(&dir);
+        *lock(&harness.typed) = Some(Vec::new());
+        let mark = || Some(Attention { kind: "assessment".into(), text: NOTICE_STALLED.into(), since: 1, ..Attention::default() });
+        harness.update(|s| {
+            s.sessions.insert("cl".into(), Tracked { profile: "claude".into(), state: "idle".into(), hooked: true, precise: true, starts_reported: true, notice_stalls: 2, attention: mark(), ..Tracked::default() });
+            // A Codex that only notifies, idle with the mark
+            s.sessions.insert("cx".into(), Tracked { profile: "codex".into(), state: "idle".into(), hooked: true, precise: true, agent_session: Some("T".into()), notice_stalls: 1, attention: mark(), ..Tracked::default() });
+            s.post(Message { from: "up".into(), to: "cl".into(), text: "hello".into(), ..Message::default() });
+            s.add_task_for_test("cx", "Validate INFRA-253");
+        });
+        let typed = |id: &str| lock(&harness.typed).as_ref().unwrap().iter().filter(|(to, _)| to == id).count();
+        let tracked = |id: &str| lock(&harness.store).sessions[id].clone();
+
+        // The operator begins a line while the mark stands: it is their draft
+        let answer = harness.control(&json!({"op": "operator_draft", "id": "cl", "draft": true})).unwrap();
+        assert_eq!(answer["draft"], true);
+        assert!(tracked("cl").draft);
+        // A late turn end is the session's sign: the mark goes and it is idle,
+        // and the notice still waits for the operator's line
+        harness.update(|s| {
+            apply_hook(s, "cl", "Stop", &json!({}));
+        });
+        let t = tracked("cl");
+        assert_eq!((t.notice_stalls, t.attention.is_none(), t.state.as_str(), t.draft), (0, true, "idle", true));
+        harness.nudge("cl");
+        assert_eq!(typed("cl"), 0);
+        assert!(lock(&harness.store).messages.values().all(|m| !m.notified));
+
+        // Codex's title asks for an approval while the mark stands: the
+        // approval's mark replaces it and the session waits (D6)
+        harness.runner_event(&json!({"event": "title", "id": "cx", "title": "[ ! ] Action Required | teob-ai"}));
+        let t = tracked("cx");
+        assert_eq!((t.state.as_str(), t.attention.as_ref().map(|a| a.kind.as_str())), ("waiting", Some("permission")));
+        // So no queued task is typed into it, and the operator's key there is no draft
+        harness.pump("cx");
+        assert_eq!(typed("cx"), 0);
+        assert!(lock(&harness.store).tasks.values().all(|k| k.state == "queued"));
+        assert_eq!(harness.control(&json!({"op": "operator_draft", "id": "cx", "draft": true})).unwrap()["draft"], false);
+        // The same for Claude's own prompt hook, and a mark the session's own report put there stays
+        harness.update(|s| {
+            let t = s.sessions.get_mut("cl").unwrap();
+            (t.draft, t.notice_stalls, t.attention) = (false, 2, mark());
+            apply_hook(s, "cl", "Notification", &json!({"notification_type": "permission_prompt", "message": "Allow?"}));
+        });
+        assert_eq!(tracked("cl").attention.map(|a| (a.kind, a.text)), Some(("permission".into(), "Allow?".into())));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A session whose silence proves nothing (17933, 2): a Codex that only
+    /// notifies and an agent without hooks are marked at the first stall,
+    /// keep their state and get nothing typed; only a session that reports
+    /// its turn starts goes back to idle for a second notice.
+    #[test]
+    fn a_session_that_may_work_without_a_word_is_only_marked_and_keeps_its_state() {
+        let dir = std::env::temp_dir().join(format!("agent-mcr-notice-silent-{}", runner::random_id()));
+        let harness = Harness::open(&dir);
+        *lock(&harness.typed) = Some(Vec::new());
+        let wake = lock(&harness.store).notice_wake_ms();
+        let due = now_ms() - wake;
+        harness.update(|s| {
+            // As `nudge` leaves them: working, the notice typed, the message announced
+            s.sessions.insert("cx".into(), Tracked { profile: "codex".into(), state: "working".into(), hooked: true, precise: true, agent_session: Some("T".into()), notice_typed: due, ..Tracked::default() });
+            s.sessions.insert("pi".into(), Tracked { profile: "pi".into(), state: "unknown".into(), notice_typed: due, ..Tracked::default() });
+            s.sessions.insert("own".into(), Tracked { profile: "codex".into(), state: "working".into(), hooked: true, own_hooks: true, precise: true, notice_typed: due, ..Tracked::default() });
+            for to in ["cx", "pi", "own"] {
+                s.post(Message { from: "up".into(), to: to.into(), text: "hello".into(), notified: true, ..Message::default() });
+            }
+            s.add_task_for_test("cx", "Validate INFRA-253");
+        });
+        let typed = |id: &str| lock(&harness.typed).as_ref().unwrap().iter().filter(|(to, _)| to == id).count();
+        let tracked = |id: &str| lock(&harness.store).sessions[id].clone();
+        let marked = harness.update(|s| s.stalled_notices(now_ms()));
+        assert_eq!(marked.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["cx", "pi"]);
+        for id in ["cx", "pi"] {
+            let t = tracked(id);
+            assert_eq!(t.attention.map(|a| (a.kind, a.text)), Some(("assessment".into(), NOTICE_STALLED.into())), "{id}");
+            assert!(notice_marked(&tracked(id)), "{id}");
+        }
+        // Their state stays: a turn that runs on is not cut, and no task is put into it
+        assert_eq!((tracked("cx").state.as_str(), tracked("pi").state.as_str()), ("working", "unknown"));
+        // A Codex with its own hooks reports its turn starts: idle again, announced again later
+        let t = tracked("own");
+        assert_eq!((t.state.as_str(), t.notice_stalls, t.attention.is_none()), ("idle", 1, true));
+        // Nothing is typed into the marked ones: no notice, no task
+        harness.nudge("cx");
+        harness.nudge("pi");
+        harness.pump("cx");
+        assert_eq!((typed("cx"), typed("pi")), (0, 0));
+        assert_eq!(lock(&harness.store).tasks.values().map(|k| k.state.clone()).collect::<Vec<_>>(), ["queued"]);
+        // The Codex's turn ends: its sign. The mark goes, the task it did not run is not completed by that turn end,
+        // and its message waits to be announced at the next tick, under every guard
+        harness.update(|s| {
+            apply_hook(s, "cx", "codex-notify", &json!({"type": "agent-turn-complete", "thread-id": "T"}));
+        });
+        let t = tracked("cx");
+        assert_eq!((t.state.as_str(), t.notice_stalls, t.attention.is_none()), ("idle", 0, true));
+        assert_eq!(lock(&harness.store).tasks.values().map(|k| k.state.clone()).collect::<Vec<_>>(), ["queued"]);
+        assert!(lock(&harness.store).messages.values().any(|m| m.to == "cx" && !m.notified && m.read == 0));
+        // An agent without hooks reads its inbox: its sign, and its mark goes too (17933, 5)
+        assert_eq!(harness.update(|s| s.take_unread("pi")).len(), 1);
+        let t = tracked("pi");
+        assert_eq!((t.notice_stalls, t.attention.is_none(), t.state.as_str()), (0, true, "unknown"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A subagent's hook and a prompt of a conversation that is not the
+    /// session's are no sign that it took its notice (17933, 3).
+    #[test]
+    fn a_subagent_hook_or_a_foreign_prompt_takes_no_notice() {
+        let now = now_ms();
+        let wake = Store::default().notice_wake_ms();
+        let hooks: [(&str, &str, Value); 4] = [
+            ("claude", "UserPromptSubmit", json!({"session_id": "A", "agent_id": "sub-1"})),
+            ("claude", "PostToolUse", json!({"session_id": "A", "agent_id": "sub-1"})),
+            ("claude", "Notification", json!({"session_id": "A", "agent_id": "sub-1", "notification_type": "permission_prompt", "message": "Allow?"})),
+            // A prompt in another session's conversation
+            ("claude", "Notification", json!({"session_id": "B", "notification_type": "permission_prompt", "message": "Allow?"})),
+        ];
+        for (profile, event, payload) in hooks {
+            let mut s = notice_typed(profile, now, wake - 1);
+            s.sessions.get_mut("ex").unwrap().agent_session = Some("A".into());
+            s.sessions.insert("other".into(), Tracked { profile: "claude".into(), state: "idle".into(), agent_session: Some("B".into()), ..Tracked::default() });
+            apply_hook(&mut s, "ex", event, &payload);
+            assert_eq!(s.sessions["ex"].notice_typed, now - wake + 1, "{event} {payload}");
+            s.stalled_notices(now + 1);
+            assert_eq!(s.sessions["ex"].notice_stalls, 1, "{event} {payload}");
+        }
+        // The session's own thread, the same hooks without `agent_id`: a sign
+        let mut s = notice_typed("claude", now, wake - 1);
+        s.sessions.get_mut("ex").unwrap().agent_session = Some("A".into());
+        apply_hook(&mut s, "ex", "PostToolUse", &json!({"session_id": "A"}));
+        assert_eq!(s.sessions["ex"].notice_typed, 0);
+    }
+
+    /// The claim and the Enter (17933, 4): a message read since the first
+    /// look is not announced, and a hook that comes before the notice's
+    /// Enter does not take it.
+    #[test]
+    fn a_notice_is_claimed_only_with_a_message_and_taken_only_after_its_enter() {
+        let dir = std::env::temp_dir().join(format!("agent-mcr-notice-claim-{}", runner::random_id()));
+        let harness = Harness::open(&dir);
+        *lock(&harness.typed) = Some(Vec::new());
+        harness.update(|s| {
+            s.sessions.insert("ex".into(), Tracked { profile: "claude".into(), state: "idle".into(), hooked: true, precise: true, starts_reported: true, ..Tracked::default() });
+            s.post(Message { from: "up".into(), to: "ex".into(), text: "hello".into(), ..Message::default() });
+        });
+        let typed = || lock(&harness.typed).as_ref().unwrap().iter().filter(|(to, _)| to == "ex").count();
+        let tracked = || lock(&harness.store).sessions["ex"].clone();
+        // The session reads its inbox between the first look and the claim
+        *lock(&harness.before_claim) = Some(Box::new(|s: &mut Store| {
+            s.take_unread("ex");
+        }));
+        harness.nudge("ex");
+        let t = tracked();
+        assert_eq!((typed(), t.state.as_str(), t.notice_typed), (0, "idle", 0));
+        // A hook of the session's that comes between the notice's text and its Enter
+        harness.update(|s| s.post(Message { from: "up".into(), to: "ex".into(), text: "again".into(), ..Message::default() }));
+        *lock(&harness.before_enter) = Some(Box::new(|s: &mut Store| {
+            apply_hook(s, "ex", "PostToolUse", &json!({}));
+        }));
+        harness.nudge("ex");
+        assert_eq!(typed(), 2);
+        assert!(tracked().notice_typed > 0, "a hook before the Enter took the notice");
+        // Its turn starting after the Enter takes it
+        harness.update(|s| {
+            apply_hook(s, "ex", "UserPromptSubmit", &json!({}));
+        });
+        assert_eq!(tracked().notice_typed, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stall at a mark already on the session (17933, 5): the operator is
+    /// told all the same; a done report's mark gives way, one that needs them stays.
+    #[test]
+    fn a_stall_is_told_even_where_a_report_is_marked() {
+        let now = now_ms();
+        let wake = Store::default().notice_wake_ms();
+        for (kind, report, replaced) in [("notification", "done", true), ("assessment", "needs_human", false)] {
+            let mut s = notice_typed("claude", now, wake);
+            let t = s.sessions.get_mut("ex").unwrap();
+            t.notice_stalls = 1;
+            t.attention = Some(Attention { kind: kind.into(), text: "reported".into(), since: 1, report: Some(report.into()), ..Attention::default() });
+            let marked = s.stalled_notices(now);
+            assert_eq!(marked.len(), 1, "{report}");
+            let a = s.sessions["ex"].attention.clone().unwrap();
+            assert_eq!(a.text == NOTICE_STALLED, replaced, "{report}");
+            assert!(notice_marked(&s.sessions["ex"]), "{report}");
+        }
     }
 }

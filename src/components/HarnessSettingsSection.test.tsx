@@ -110,6 +110,13 @@ it('sets how long a typed notice waits to be taken, and hides the row for an old
   expect(host.textContent).toContain('waits 15 min');
 });
 
+it('hides the notice wait row when an older service gives null for it, never a 0 min choice (MCR-292)', async () => {
+  vi.mocked(harnessApi.status).mockResolvedValue({ runner: { protocol: 1, pid: 7, version: '0.1.0', exe: '/x' }, profiles: prefs.profiles, home: '/Users/me', noticeWakeSeconds: null });
+  await act(async () => root.render(<HarnessSettingsSection/>)); await flush();
+  expect(host.querySelector('select[aria-label="Wait for a notice to be taken"]')).toBeNull();
+  expect(host.textContent).not.toContain('0 min');
+});
+
 it('says that Codex hooks report once a session has used them', async () => {
   vi.mocked(harnessApi.status).mockResolvedValue({ runner: { protocol: 1, pid: 7, version: '0.1.0', exe: '/x' }, profiles: prefs.profiles, home: '/Users/me', codexHooks: true, codexHooksReporting: true });
   await act(async () => root.render(<HarnessSettingsSection/>)); await flush();

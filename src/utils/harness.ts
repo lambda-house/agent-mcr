@@ -150,8 +150,8 @@ export interface HarnessStatus {
   codexHooksReporting?: boolean;
   /** The service answers a program's OSC 7501 feature query (MCR-115; off by default) */
   programQuery?: boolean;
-  /** Seconds a typed inbox notice waits for the session's own sign that it woke before it is announced again (MCR-292); absent from an older service */
-  noticeWakeSeconds?: number;
+  /** Seconds a typed inbox notice waits for the session's own sign that it woke (MCR-292); absent or null from an older service */
+  noticeWakeSeconds?: number | null;
   /** What the service could not read of its state file at its last start, until the person has seen it */
   storeNotice?: StoreNotice | null;
 }
