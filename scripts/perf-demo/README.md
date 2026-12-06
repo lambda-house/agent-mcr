@@ -9,17 +9,41 @@ opens a TCP or UDP socket.
 
 | File | What it does |
 | --- | --- |
-| `run.sh` | Builds the release demo program (`build`), starts a run (`services`, `window`), changes its load (`mode`), stops it (`stop`). Also the task driver (`_drive`, started by itself). |
+| `run.sh` | Checks that the Mac is free (`check`), builds the demo program once (`build`, `build --debug`), starts a run (`services`, `window`), changes its load (`mode`), stops it (`stop`). Also the task driver (`_drive`, started by itself). |
 | `perf-agent.sh` | The stand-in put on the demo's PATH as `claude`. No model, no account. |
 | `seed-store.mjs` | Writes the store at its caps before the service starts. |
 | `sample.sh` | The sampler: one CSV row per interval about the demo's own processes. |
+
+## Before a run: one run per operator go, on a free Mac
+
+The dry runs of 6 Dec 2026 ran beside seven builds and about 40 agent sessions
+and loaded the Mac with the rest (MCR-348). So:
+
+- **One run per operator go.** The operator gives the go for each run. An executor never starts a run by itself, nor a second one after a run: it reports the results and waits.
+- **The Mac is reserved on the bulletin** for the time of the run: no executor of any lead builds or tests meanwhile. Post the note before the run and take it down after.
+- **A free Mac.** `run.sh check` prints the readings and the verdict and starts nothing (exit 0 free, 1 not). `services` and `window` run the same check first, before the demo home is touched, and refuse on a busy Mac; the watch aborts a run when the Mac stops being free.
+- **No build in a run.** The programs are built once with `build`; a run refuses a program older than any file of `src-tauri/src`, `src`, `packages`, `Cargo.toml`, `Cargo.lock` or the Tauri config.
+
+The limits, as variables at the top of `run.sh` (not yet accepted by the
+operator; change them there):
+
+| Variable | Value | What |
+| --- | --- | --- |
+| `MAX_LOAD1` | 8 | 1-minute load average above it: not free |
+| `MAX_SWAP_PCT` | 50 | swap in use above this share: not free |
+| `BUSY_PROGRAMS` | `cargo rustc` | a process of one of these names: not free |
+| `BUSY_NODE_ARGS` | `vitest` | a node process with this in its arguments: not free |
+| `DEBUG_MAX_AGENTS`, `DEBUG_MAX_MINUTES` | 5, 2 | `--debug` is a smoke run only; 25 agents take the release program |
+| `DRIVER_PARALLEL` | 4 | `task_assign` programs the driver runs at once |
+| `WRITE_BUDGET_GB_PER_10_MIN` | 8 | default `--write-budget-gb`, scaled with `--minutes`: the run aborts when the state file's written bytes pass it (1 GB = 10^9 bytes) |
 
 ## Running it
 
 Building the release program is the owner's word "build":
 
 ```bash
-scripts/perf-demo/run.sh build      # npm run build, then cargo build --release into src-tauri/target/perf-demo
+scripts/perf-demo/run.sh build          # npm run build, then cargo build --release into src-tauri/target/perf-demo
+scripts/perf-demo/run.sh build --debug  # the same, debug profile: the program of a smoke run
 ```
 
 It builds into `src-tauri/target/perf-demo`, never `src-tauri/target/release`
@@ -31,28 +55,30 @@ cannot be resized, and the title "PERF DEMO - separate home, not your live app".
 scripts/perf-demo/run.sh services                  # 25 agents, 10 minutes, busy: for the service lanes
 scripts/perf-demo/run.sh services --idle-after 5   # busy, then idle for the rest
 scripts/perf-demo/run.sh window                    # 25 agents, 60 minutes, with the demo window
-scripts/perf-demo/run.sh services --debug --minutes 3   # a dry run with cockpit-demo's debug build
+scripts/perf-demo/run.sh check                     # is the Mac free? Starts nothing
+scripts/perf-demo/run.sh services --debug --agents 5 --minutes 2   # a smoke run with the debug program
 scripts/perf-demo/run.sh mode idle                 # from another terminal, while a run goes on
 scripts/perf-demo/run.sh stop                      # stop everything a run left (a run stops itself at its end)
 ```
 
 Options: `--agents N` (1 to 40; default 25), `--minutes M` (default 10 for
 `services`, 60 for `window`), `--load busy|idle` (default busy),
-`--idle-after M`, `--debug` (services only).
+`--idle-after M`, `--write-budget-gb N` (default 8 per 10 minutes), `--debug`
+(services only, at most 5 agents and 2 minutes).
 
 Environment: `PERF_DEMO_HOME` (default `/tmp/mcr-perf-demo`), `PERF_DEMO_RESULTS`
 (default `/tmp/mcr-perf-demo-results/<date-time>-<mode>`).
 
 A run, in order:
 
-1. Refuses in CI and off macOS; checks the demo home as cockpit-demo does (absolute, outside your home, not holding it).
-2. Notes the live runners and their start times (`ps -o lstart`).
+1. Refuses in CI and off macOS; checks the demo home as cockpit-demo does (absolute, outside your home, not holding it); refuses a program that is missing or older than the sources, and a Mac that is not free.
+2. Prints the write budget, notes the live runners and their start times (`ps -o lstart`).
 3. Wipes the demo home, but only one this script made (it holds `.mcr-perf-demo-home`), and seeds the store (`seed-store.mjs`).
-4. Starts the runner and the service through `scripts/cockpit-demo/run.sh services`, with `COCKPIT_DEMO_PROGRAM` (the release program; unset with `--debug`, so cockpit-demo builds its debug one) and `COCKPIT_DEMO_AGENT` (`perf-agent.sh`). Its guards apply unchanged: `env -i`, the home folder, `Library/LaunchAgents` a regular file, `background.state` `stopped`.
+4. Starts the runner and the service through `scripts/cockpit-demo/run.sh services`, with `COCKPIT_DEMO_PROGRAM` (the release program, or with `--debug` the debug one: cockpit-demo then builds nothing) and `COCKPIT_DEMO_AGENT` (`perf-agent.sh`). Its guards apply unchanged: `env -i`, the home folder, `Library/LaunchAgents` a regular file, `background.state` `stopped`.
 5. Fails if the service reports a store notice: a line in `harness.out`, a `harness-state.unread-*` file or a `notice` in the store. That means the seed no longer matches the store format; fix `seed-store.mjs` rather than measure a smaller store.
 6. Window mode: `caffeinate -d -i` for the run, aborts if the screen is locked, opens the window through cockpit-demo's `open`, and notes the WebKit WebContent and GPU processes that appeared with it (one of each, or it aborts).
 7. Starts N sessions with `--supervisor-tool session_create` (profile `claude`, folder `<home>/work`, names `perf 01`…), as an outside supervisor; the seed sets `outside_supervisors`.
-8. Starts the driver and the sampler, then checks every 15 seconds until the time is up.
+8. Starts the driver and the sampler, both under `env -i` (neither inherits the terminal's `AGENT_MCR_HARNESS`), then checks every 15 seconds until the time is up: the demo's processes, the stand-ins, a store notice, a free Mac, the write budget and, in window mode, round 1's rules.
 9. Stops everything it started, copies `harness.out`, `runner.out` and `app.out` into the results, prints means and maxima, and fails if a live runner's pid or start time changed.
 
 Do not edit `run.sh` or `sample.sh` while a run goes on: bash reads a script
@@ -96,8 +122,8 @@ than they would.
 
 **The driver** (`run.sh _drive`, every 5 s while the load is busy): one
 `session_list`, then `task_assign` of a task of about 2 kB to every stand-in
-that is idle with no open task, all at once (one call can take seconds), and
-the next cycle after the last of them returned. So in busy mode the stand-ins are mostly in a
+that is idle with no open task, at most `DRIVER_PARALLEL` (4) at a time (one
+call can take seconds), and the next cycle after the last of them returned. So in busy mode the stand-ins are mostly in a
 turn; in idle mode nobody assigns, sends or draws, and a turn that runs ends.
 Each cycle writes a line to `<home>/driver.out`: how long `session_list` and
 the assigns took, and how many went out. A service that answers slowly shows

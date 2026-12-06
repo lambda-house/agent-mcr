@@ -3,15 +3,24 @@
 # demo with a store at its caps, N stand-in agents that load the harness as
 # hosted agents do, and a sampler. See README.md next to this file.
 #
+#   scripts/perf-demo/run.sh check                 is the Mac free for a run? Prints the readings; exit 0 free, 1 not
 #   scripts/perf-demo/run.sh build                 the release demo program (the owner's word "build")
+#   scripts/perf-demo/run.sh build --debug         the debug demo program, for a smoke run
 #   scripts/perf-demo/run.sh services [options]    service, runner and agents, no window
 #   scripts/perf-demo/run.sh window [options]      the same with the demo window, round 1's rules
 #   scripts/perf-demo/run.sh mode busy|idle        change the load of a running bench
 #   scripts/perf-demo/run.sh stop                  stop everything the bench started
 #
 # Options: --agents N (25), --minutes M (services 10, window 60), --load busy|idle
-# (busy), --idle-after M (switch to idle after M minutes), --debug (services
-# only: cockpit-demo's debug build instead of the release program).
+# (busy), --idle-after M (switch to idle after M minutes), --write-budget-gb N
+# (state-file bytes written before the run aborts; default 8 per 10 minutes),
+# --debug (services only, a smoke run: the debug program, at most 5 agents and
+# 2 minutes).
+#
+# One run per operator go. A run starts only on a free Mac (run.sh check) and
+# never builds: the programs are built once, by `build`, and a run refuses a
+# program older than the sources.
+#
 # Environment: PERF_DEMO_HOME (/tmp/mcr-perf-demo), PERF_DEMO_RESULTS (the
 # folder for this run's CSV and logs; default /tmp/mcr-perf-demo-results/<time>-<mode>).
 #
@@ -30,6 +39,18 @@ config="$demo/Library/Application Support/agent-mcr"
 release_target="$repo/src-tauri/target/perf-demo"
 release_program="$release_target/release/agent-mcr"
 marker="$demo/.mcr-perf-demo-home"
+debug_program="$release_target/debug/agent-mcr"
+
+# The limits of a run (MCR-348). The operator has not accepted these numbers
+# yet: change them here, nowhere else
+MAX_LOAD1=8                   # 1-minute load average above this: the Mac is not free
+MAX_SWAP_PCT=50               # swap in use above this per cent of the swap file: not free
+BUSY_PROGRAMS="cargo rustc"   # a process of one of these names: a build runs, not free
+BUSY_NODE_ARGS="vitest"       # a node process with this in its arguments: a test run, not free
+DEBUG_MAX_AGENTS=5            # --debug is for a smoke run only
+DEBUG_MAX_MINUTES=2
+DRIVER_PARALLEL=4             # task_assign programs the driver runs at once
+WRITE_BUDGET_GB_PER_10_MIN=8  # default --write-budget-gb, scaled with --minutes (1 GB = 10^9 bytes)
 # The demo's clean environment, as cockpit-demo's `clean`
 clean() { env -i HOME="$demo" PATH="$demo/bin:/usr/bin:/bin:/usr/sbin:/sbin" SHELL=/bin/zsh USER="$(id -un)" LOGNAME="$(id -un)" LANG=en_US.UTF-8 TERM=xterm-256color COCKPIT_DEMO_BIN="$bin" "$@"; }
 say() { echo "$(date +%H:%M:%S) $*" | tee -a "${log:-/dev/null}"; }
@@ -53,6 +74,44 @@ running_any() { pgrep -f "^$bin( --runner| --harness)?\$" >/dev/null 2>&1; }
 
 # The live runner(s), with their start times: the demo must leave them as they are
 live_runners() { ps -axo pid=,lstart=,command= | awk -v bin="$bin" '$NF == "--runner" && index($0, "/agent-mcr --runner") && !index($0, bin)' | sed 's/  */ /g'; }
+
+# Whether the Mac is free for a run: the load, swap and build and test
+# processes against the limits above. Sets `why` to what is over; with
+# `show`, prints every reading and the verdict
+free_mac() {
+  why=""
+  load1="$(sysctl -n vm.loadavg | awk '{ print $2 }')"
+  swap="$(sysctl -n vm.swapusage | awk '{ for (i = 1; i < NF; i++) { if ($i == "total") t = $(i + 2); if ($i == "used") u = $(i + 2) }
+    tv = t + 0; uv = u + 0; if (t ~ /G$/) tv *= 1024; if (u ~ /G$/) uv *= 1024
+    printf "%.0f %.0f %.0f", uv, tv, (tv > 0 ? uv * 100 / tv : 0) }')"
+  swap_pct="${swap##* }"
+  awk -v a="$load1" -v b="$MAX_LOAD1" 'BEGIN { exit !(a > b) }' && why="$why load $load1 > $MAX_LOAD1;"
+  [ "$swap_pct" -gt "$MAX_SWAP_PCT" ] && why="$why swap ${swap_pct} % > $MAX_SWAP_PCT %;"
+  busy=""
+  for p in $BUSY_PROGRAMS; do
+    n="$(pgrep -x "$p" 2>/dev/null | grep -c . || true)"
+    [ "$n" -gt 0 ] && busy="$busy $p ($n)"
+  done
+  for a in $BUSY_NODE_ARGS; do
+    n="$(pgrep -f "(^|/)node( |\$).*$a" 2>/dev/null | grep -c . || true)"
+    [ "$n" -gt 0 ] && busy="$busy node $a ($n)"
+  done
+  [ -n "$busy" ] && why="$why running:$busy;"
+  if [ "${1:-}" = show ]; then
+    echo "1-minute load average: $load1 (limit $MAX_LOAD1; $(sysctl -n hw.ncpu) cores)"
+    echo "swap used: ${swap%% *} of $(echo "$swap" | awk '{ print $2 }') MB, $swap_pct % (limit $MAX_SWAP_PCT %)"
+    echo "build and test processes ($BUSY_PROGRAMS; node with $BUSY_NODE_ARGS):${busy:- none}"
+    if [ -z "$why" ]; then echo "Verdict: free"; else echo "Verdict: not free:$why"; fi
+  fi
+  [ -z "$why" ]
+}
+
+# The first source file newer than a program, if any: a run never builds, so
+# it refuses a program that does not match the sources
+stale() {
+  find "$repo/src-tauri/src" "$repo/src-tauri/Cargo.toml" "$repo/src-tauri/Cargo.lock" "$repo/src-tauri/tauri.conf.json" \
+    "$repo/src-tauri/tauri.macos.conf.json" "$repo/src" "$repo/packages" -type f -newer "$1" 2>/dev/null | head -1
+}
 
 stop_all() {
   # The bench's own scripts first, so nothing starts or assigns again
@@ -80,6 +139,11 @@ stop_all() {
 
 cmd="${1:-}"; [ $# -gt 0 ] && shift
 case "$cmd" in
+check)
+  # Reads only: nothing is started, written or removed
+  free_mac show && exit 0
+  exit 1
+  ;;
 stop)
   stop_all
   echo "Perf demo stopped. Its folder stays: $demo"
@@ -95,7 +159,11 @@ mode)
   ;;
 build)
   # The owner's word: the release program, in its own target folder, never
-  # target/release (in the main checkout that holds the live bundle)
+  # target/release (in the main checkout that holds the live bundle). With
+  # --debug, the debug program for smoke runs, in the same folder. Built once
+  # here: a run never builds
+  profile=release
+  case "${1:-}" in --debug) profile=debug;; "") ;; *) echo "usage: run.sh build [--debug]"; exit 2;; esac
   case "$release_target" in "$repo/src-tauri/target") echo "Refused: the shared target folder"; exit 1;; esac
   [ -d "$repo/node_modules" ] || { echo "Run npm install in $repo first"; exit 1; }
   (cd "$repo" && npm run build >/dev/null)
@@ -104,14 +172,15 @@ build)
     const w = JSON.parse(fs.readFileSync("tauri.macos.conf.json", "utf8")).app.windows[0];
     process.stdout.write(JSON.stringify({ ...w, title: "PERF DEMO - separate home, not your live app", width: 1400, height: 900, resizable: false }));
   ')"
-  (cd "$repo/src-tauri" && CARGO_TARGET_DIR="$release_target" TAURI_CONFIG="{\"identifier\":\"cc.lambdahouse.agent-mcr.perfdemo\",\"productName\":\"Agent MCR perf demo\",\"app\":{\"windows\":[$window_config]}}" cargo build --release)
-  echo "Built: $release_program"
+  flag=""; [ "$profile" = release ] && flag=--release
+  (cd "$repo/src-tauri" && CARGO_TARGET_DIR="$release_target" TAURI_CONFIG="{\"identifier\":\"cc.lambdahouse.agent-mcr.perfdemo\",\"productName\":\"Agent MCR perf demo\",\"app\":{\"windows\":[$window_config]}}" cargo build $flag)
+  echo "Built: $release_target/$profile/agent-mcr"
   exit 0
   ;;
 _drive)
   # The driver (started by this script under env -i): every few seconds, a
   # task for each stand-in that is idle with none open, while the load is busy
-  every="${1:-5}"; n=0
+  every="${1:-5}"; parallel="${3:-4}"; n=0
   words="store write session list harness service runner terminal screen hook task message report review branch commit gate build test lint"
   # One line per cycle in driver.out: how long session_list and the assigns took
   # (a slow service shows here first) and how many tasks went out
@@ -124,14 +193,17 @@ _drive)
           next unless ($s->{name} // "") =~ /^perf \d+$/ && !defined $s->{exit};
           print "$s->{id}\n" if ($s->{state} // "") eq "idle" && !($s->{openTasks} // 0);
         }')"
-      # All at once: one task_assign can take seconds (it builds the session
-      # list, writes the store and types), and one after the other would leave
-      # the last stand-ins idle for minutes. The cycle waits for all of them
-      t1=$(date +%s); : > "$demo/driver.cycle"
+      # A few at a time: one task_assign can take seconds (it builds the
+      # session list, writes the store and types), so one after the other
+      # leaves the last stand-ins idle for minutes, and all at once started up
+      # to 25 programs together (MCR-348). Groups of `parallel`, each waited for
+      t1=$(date +%s); : > "$demo/driver.cycle"; running=0
       for id in $ids; do
         n=$((n+1))
         text="perf-demo task $n: $(for i in $(jot 300); do set -- $words; shift $((RANDOM % 20)); printf '%s ' "$1"; done)"
         ( if "$bin" --supervisor-tool task_assign "{\"session\":\"$id\",\"text\":\"$text\"}" >/dev/null 2>&1; then echo ok; else echo refused; fi >> "$demo/driver.cycle" ) &
+        running=$((running+1))
+        if [ "$running" -ge "$parallel" ]; then wait; running=0; fi
       done
       wait
       echo "$(date +%H:%M:%S) session_list $((t1 - t0)) s, assigned $(grep -c '^ok' "$demo/driver.cycle"), refused $(grep -c '^refused' "$demo/driver.cycle") in $(( $(date +%s) - t1 )) s"
@@ -142,19 +214,20 @@ _drive)
   ;;
 services|window) ;;
 *)
-  sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
+  awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"
   exit 2
   ;;
 esac
 
 mode="$cmd"
-agents=25; minutes=""; load=busy; idle_after=""; debug=0
+agents=25; minutes=""; load=busy; idle_after=""; debug=0; budget_gb=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --agents) agents="${2:?}"; shift 2;;
     --minutes) minutes="${2:?}"; shift 2;;
     --load) load="${2:?}"; shift 2;;
     --idle-after) idle_after="${2:?}"; shift 2;;
+    --write-budget-gb) budget_gb="${2:?}"; shift 2;;
     --debug) debug=1; shift;;
     *) echo "Unknown option: $1"; exit 2;;
   esac
@@ -163,13 +236,23 @@ done
 case "$agents$minutes${idle_after}" in *[!0-9]*) echo "--agents, --minutes and --idle-after take whole numbers"; exit 2;; esac
 [ "$agents" -ge 1 ] && [ "$agents" -le 40 ] || { echo "--agents: 1 to 40 (the service runs at most 40 sessions)"; exit 2; }
 case "$load" in busy|idle) ;; *) echo "--load busy|idle"; exit 2;; esac
+[ -n "$budget_gb" ] || budget_gb="$(awk -v g="$WRITE_BUDGET_GB_PER_10_MIN" -v m="$minutes" 'BEGIN { printf "%.1f", g * m / 10 }')"
+case "$budget_gb" in ''|*[!0-9.]*|*.*.*) echo "--write-budget-gb takes a number"; exit 2;; esac
 if [ "$debug" = 1 ]; then
   [ "$mode" = services ] || { echo "Refused: the window mode measures the release program only (run.sh build)"; exit 1; }
-  program=""
+  [ "$agents" -le "$DEBUG_MAX_AGENTS" ] && [ "$minutes" -le "$DEBUG_MAX_MINUTES" ] || { echo "Refused: --debug is a smoke run, at most $DEBUG_MAX_AGENTS agents and $DEBUG_MAX_MINUTES minutes. More takes the release program (the owner's run.sh build)"; exit 1; }
+  program="$debug_program"
+  [ -x "$program" ] || { echo "No debug demo program at $program. Build it once first: run.sh build --debug"; exit 1; }
 else
-  [ -x "$release_program" ] || { echo "No release demo program at $release_program. Building it is the owner's step: run.sh build. For a dry run of the services mode: --debug"; exit 1; }
   program="$release_program"
+  [ -x "$program" ] || { echo "No release demo program at $program. Building it is the owner's step: run.sh build. For a smoke run of the services mode: --debug"; exit 1; }
 fi
+newer="$(stale "$program")"
+how="run.sh build --debug"; [ "$debug" = 1 ] || how="run.sh build, the owner's step"
+[ -z "$newer" ] || { echo "Refused: $newer is newer than $program. A run never builds: build it again first ($how)"; exit 1; }
+
+# The Mac must be free, before anything of the demo is touched
+free_mac show || { echo "Refused: the Mac is not free for a run (limits at the top of $0)"; exit 1; }
 running_any && { echo "A demo of $demo runs. Stop it first: $0 stop"; exit 1; }
 
 # A fresh home every run: the seed must be read before the service writes.
@@ -189,6 +272,7 @@ csv="$results/samples.csv"
 before="$(live_runners)"
 say "Perf demo $mode: $agents agents, $minutes min, load $load${idle_after:+, idle after $idle_after min}, program ${program:-debug build}"
 say "Live runners before: ${before:-none}"
+say "Write budget: $budget_gb GB of state-file writes (the run aborts past it)"
 
 finish() {
   status=$?
@@ -281,9 +365,9 @@ have="$(pgrep -f "^/usr/bin/perl -x $demo/bin/claude" | grep -c . || true)"
 say "Stand-ins: $have"
 
 # The driver and the sampler
-( exec env -i PERF_DEMO_HOME="$demo" HOME="$demo" PATH="$demo/bin:/usr/bin:/bin:/usr/sbin:/sbin" LANG=en_US.UTF-8 COCKPIT_DEMO_BIN="$bin" /bin/bash "$here/run.sh" _drive 5 "$demo" >> "$demo/driver.out" 2>&1 ) &
+( exec env -i PERF_DEMO_HOME="$demo" HOME="$demo" PATH="$demo/bin:/usr/bin:/bin:/usr/sbin:/sbin" LANG=en_US.UTF-8 COCKPIT_DEMO_BIN="$bin" /bin/bash "$here/run.sh" _drive 5 "$demo" "$DRIVER_PARALLEL" >> "$demo/driver.out" 2>&1 ) &
 echo $! > "$demo/driver.pid"
-"$here/sample.sh" "$demo" "$csv" 5 >> "$demo/sampler.out" 2>&1 &
+( exec env -i HOME="$demo" PATH="/usr/bin:/bin:/usr/sbin:/sbin" LANG=en_US.UTF-8 /bin/bash "$here/sample.sh" "$demo" "$csv" 5 >> "$demo/sampler.out" 2>&1 ) &
 echo $! > "$demo/sampler.pid"
 # Stopped by pid at the end: no job notice from bash then
 disown -a
@@ -299,6 +383,9 @@ while [ "$(date +%s)" -lt "$end" ]; do
   have="$(pgrep -f "^/usr/bin/perl -x $demo/bin/claude" | grep -c . || true)"
   [ "$have" -ge "$agents" ] || abort "a stand-in ended: $have of $agents run"
   notice && abort "the service reported a store notice"
+  free_mac || abort "the Mac is not free any more:$why"
+  written="$(awk '{ print $2 }' "$demo/sample-state-writes" 2>/dev/null || true)"
+  awk -v w="${written:-0}" -v b="$budget_gb" 'BEGIN { exit !(w > b * 1e9) }' && abort "the state file's writes passed the budget of $budget_gb GB"
   if [ -n "$idle_after" ] && [ $idled = 0 ] && [ $el -ge $((idle_after * 60)) ]; then
     sed -i '' 's/^mode=.*/mode=idle/' "$demo/perf.conf"; idled=1; say "Load: idle from now"
   fi
