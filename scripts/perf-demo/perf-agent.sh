@@ -5,8 +5,8 @@
 # but to the demo's own service, through the program's own hook and tool
 # commands, as an agent would.
 #
-# What it does, at the rates of $HOME/perf.conf (the demo home; read again
-# every second, so `run.sh mode busy|idle` and new rates take effect at once):
+# What it does, at the rates of $HOME/perf.conf (the run's home, read again
+# every second; the owner switches it to idle with --idle-after):
 #   - at start: the SessionStart hook, then an empty input box, idle;
 #   - a line typed into it (a task from the driver, an inbox notice) starts a
 #     turn: UserPromptSubmit, then while the turn lasts a spinner and status
@@ -19,16 +19,22 @@
 #     peer every `message_every` s; then the Stop hook with a last message;
 #   - a task's turn lasts about `turn_seconds`; an inbox notice's turn reads
 #     the inbox and ends after a few seconds; in idle mode a running turn ends.
-# Tool calls run in the background, so a slow answer does not stop the drawing.
+# Tool calls run in the background, so a slow answer does not stop the drawing,
+# at most 2 at a time (MCR-348): a call due while 2 are out is skipped. Each
+# call of the program ends by SIGALRM after 60 s, a hook after 30 s.
+# It ends by itself when the run's owner (owner_pid in perf.conf) is gone, when
+# the owner's heartbeat is older than 90 s, and when perf.conf is gone.
 [ "${1:-}" = "--version" ] && { echo "2.0.0 (perf-demo stand-in, not Claude Code)"; exit 0; }
-# Only in a perf demo home (run.sh's marker there), with that home's own
-# program, and with no socket but that home's: anything else is not the bench
+# Only in a run's home (/private/tmp/mcr-perf/run-*, made by run.sh), with that
+# home's own program, and with no socket but that home's
 home_ok() {
-  [ -n "${HOME:-}" ] && [ -f "$HOME/.mcr-perf-demo-home" ] && [ ! -L "$HOME/.mcr-perf-demo-home" ] || return 1
-  [ "${COCKPIT_DEMO_BIN:-}" = "$HOME/agent-mcr-demo" ] && [ -x "$COCKPIT_DEMO_BIN" ] || return 1
+  case "${HOME:-}" in /private/tmp/mcr-perf/run-?*) ;; *) return 1;; esac
+  case "${HOME#/private/tmp/mcr-perf/run-}" in *[!A-Za-z0-9]*) return 1;; esac
+  [ -f "$HOME/perf.conf" ] && [ ! -L "$HOME/perf.conf" ] || return 1
+  [ "${COCKPIT_DEMO_BIN:-}" = "$HOME/agent-mcr-demo" ] && [ -f "$COCKPIT_DEMO_BIN" ] && [ ! -L "$COCKPIT_DEMO_BIN" ] && [ -x "$COCKPIT_DEMO_BIN" ] || return 1
   [ -z "${AGENT_MCR_HARNESS:-}" ] || [ "$AGENT_MCR_HARNESS" = "$HOME/Library/Application Support/agent-mcr/harness.sock" ]
 }
-home_ok || { echo "perf-agent.sh: not in a perf demo home with its own program and socket: run it through scripts/perf-demo/run.sh" >&2; exit 1; }
+home_ok || { echo "perf-agent.sh: not in a run's home with its own program and socket: run it through scripts/perf-demo/run.sh" >&2; exit 1; }
 exec /usr/bin/perl -x "$0" "$@"
 # The Perl part: bash never reads it (a quoted here-document after exec); perl
 # -x starts at the #!perl line and stops at __END__
@@ -52,14 +58,22 @@ $SIG{PIPE} = 'IGNORE';
 sub js { my ($s) = @_; $s =~ s/([\\"])/\\$1/g; $s =~ s/[\x00-\x1f]/ /g; return $s; }
 
 # The rates, from the demo home's perf.conf
-my %conf = (mode => 'busy', redraw_hz => 10, line_every => 1.5, burst_every => 40, burst_lines => 60,
+my %conf = (mode => 'busy', owner_pid => 0, redraw_hz => 10, line_every => 1.5, burst_every => 40, burst_lines => 60,
   tool_every => 6, transcript_every => 1.5, status_every => 45, inbox_every => 30, message_every => 60, turn_seconds => 90);
 sub read_conf {
-  open(my $f, '<', "$home/perf.conf") or return;
+  open(my $f, '<', "$home/perf.conf") or exit 0;
   while (my $l = <$f>) { chomp $l; $conf{$1} = $2 if $l =~ /^\s*(\w+)\s*=\s*(\S+)\s*$/ && exists $conf{$1}; }
   close $f;
 }
 read_conf();
+# The run's owner and its heartbeat: without them the stand-in ends (the owner
+# killed, its watch stalled, the home removed)
+sub owner_ok {
+  return 0 unless $conf{owner_pid} =~ /^[0-9]+$/ && $conf{owner_pid} > 1 && kill(0, $conf{owner_pid});
+  my $m = (stat "$home/heartbeat")[9];
+  return defined $m && time - $m <= 90;
+}
+exit 0 unless owner_ok();
 
 # Made-up text, as in seed-store.mjs
 my @words = qw(store write session list harness service runner terminal screen hook task message report review branch commit
@@ -106,14 +120,20 @@ sub assistant_record {
 # The harness's own commands: a hook waits (its order matters), a tool call does not
 sub hook {
   my ($event, $extra) = @_;
-  open(my $p, '|-', $bin, '--harness-hook', $event) or return;
+  my $pid = open(my $p, '|-') // return;
+  if (!$pid) { alarm 30; exec($bin, '--harness-hook', $event) or POSIX::_exit(1); }
   print $p qq({"session_id":"$sid","hook_event_name":"$event","transcript_path":"$jtranscript","cwd":"$jcwd") . ($extra // '') . '}';
   close $p;
 }
+# Tool calls out now (pid => 1): at most 2; one due while 2 are out is skipped
+my %kids;
 sub tool {
   my ($name, $args) = @_;
+  return if keys %kids >= 2;
   my $pid = fork();
-  return if !defined $pid || $pid;
+  return unless defined $pid;
+  if ($pid) { $kids{$pid} = 1; return; }
+  alarm 60;
   open(STDOUT, '>', '/dev/null'); open(STDERR, '>', '/dev/null'); open(STDIN, '<', '/dev/null');
   exec($bin, '--harness-tool', $name, $args) or POSIX::_exit(1);
 }
@@ -124,7 +144,9 @@ sub peers {
   $peers_read = time;
   # A list, not a shell line: the path is data
   my $out = '';
-  if (open(my $p, '-|', $bin, '--harness-tool', 'list_peers', '{}')) { local $/; $out = <$p> // ''; close $p; }
+  my $pid = open(my $p, '-|');
+  if (defined $pid && !$pid) { open(STDERR, '>', '/dev/null'); alarm 60; exec($bin, '--harness-tool', 'list_peers', '{}') or POSIX::_exit(1); }
+  if (defined $pid) { local $/; $out = <$p> // ''; close $p; }
   my %seen; @peers = grep { $_ ne $me && !$seen{$_}++ } ($out =~ /"id":\s*"([0-9a-f]{12})"/g);
   return @peers;
 }
@@ -194,9 +216,9 @@ while (!$eof) {
       else { $line = ''; }
     }
   }
-  1 while waitpid(-1, WNOHANG) > 0;
+  while ((my $k = waitpid(-1, WNOHANG)) > 0) { delete $kids{$k}; }
   my $t = time;
-  if ($t - $conf_read >= 1) { read_conf(); $conf_read = $t; }
+  if ($t - $conf_read >= 1) { read_conf(); $conf_read = $t; exit 0 unless owner_ok(); }
   if ($resized) { $resized = 0; size(); }
   next unless $turn;
   if ($conf{mode} eq 'idle' || $t >= $turn_end) { end_turn(); start_turn(shift @queued) if @queued; next; }

@@ -3,38 +3,23 @@
 # demo with a store at its caps, N stand-in agents that load the harness as
 # hosted agents do, and a sampler. See README.md next to this file.
 #
-#   scripts/perf-demo/run.sh check                 is the Mac free for a run? Prints the readings; exit 0 free, 1 not
-#   scripts/perf-demo/run.sh selftest              the pure checks against fake readings; starts nothing
-#   scripts/perf-demo/run.sh build                 the release demo program (the owner's word "build")
-#   scripts/perf-demo/run.sh build --debug         the debug demo program, for a smoke run
+#   scripts/perf-demo/run.sh check                 is the Mac free for a run? Reads only; exit 0 free, 1 not
+#   scripts/perf-demo/run.sh selftest              the checks against fake readings and waiting scripts
+#   scripts/perf-demo/run.sh build [--debug]       the demo program (the owner's word "build"); only on a free Mac
 #   scripts/perf-demo/run.sh services [options]    service, runner and agents, no window
 #   scripts/perf-demo/run.sh window [options]      the same with the demo window, round 1's rules
-#   scripts/perf-demo/run.sh mode busy|idle        change the load of a running bench
-#   scripts/perf-demo/run.sh stop                  stop what a run left that it provably started
 #
-# Options: --agents N (25), --minutes M (1 or more; services 10, window 60),
-# --load busy|idle (busy), --idle-after M (switch to idle after M minutes),
-# --write-budget-gb N (bytes written to disk, by anything, from before the demo
-# home is touched to the end of the cleanup; default 8 per 10 minutes),
-# --debug (services only, a smoke run: the debug program, at most 5 agents and
-# 2 minutes).
+# Options: --agents N (25), --minutes M (services 10, window 60), --load
+# busy|idle (busy), --idle-after M, --write-budget-gb N (bytes written to disk
+# by anything during the run; default 8 per 10 minutes), --debug (services
+# only, a smoke run: the debug program, at most 5 agents and 2 minutes).
 #
-# One run per operator go. A run starts only on a free Mac (run.sh check) and
-# never builds: the programs are built once, by `build`, and a run refuses a
-# program older than the sources.
-#
-# Environment: PERF_DEMO_HOME (/tmp/mcr-perf-demo; letters, digits, /, _ and -
-# only, its parent folder must exist), PERF_DEMO_RESULTS (a new folder for this
-# run's CSV and logs; default /tmp/mcr-perf-demo-results/<time>-<mode>).
-#
-# It starts the runner and the service through scripts/cockpit-demo/run.sh,
-# whose guards it reuses: env -i, a home outside yours, Library/LaunchAgents a
-# regular file, background.state "stopped". On top: it never runs in CI, holds
-# a lock for the whole run, watches the limits from before the demo home is
-# touched to the end, wipes only a home whose marker binds that very folder,
-# stops only processes it recorded or that run the demo home's own program and
-# started during the run, never calls --stop-background (that path reads
-# launchd), and checks that the live runner is the same after the run.
+# One run per operator go. The command is the run's one owner: it makes a fresh
+# home (mktemp -d below /private/tmp/mcr-perf), starts the run, watches it,
+# stops everything it started and returns only then. A reaper beside it stops
+# the run when the owner dies or its watch stalls. Results go to a new folder
+# below /private/tmp/mcr-perf-results. The runner and the service start through
+# scripts/cockpit-demo/run.sh, whose guards apply unchanged.
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/../.." && pwd)"
 here="$repo/scripts/perf-demo"
@@ -47,41 +32,47 @@ refuse() { echo "Refused: $*" >&2; exit 1; }
 cmd="${1:-}"; [ $# -gt 0 ] && shift
 case "$cmd" in
   selftest) exec /bin/bash "$here/selftest.sh";;
-  check | build | services | window | mode | stop | _drive) ;;
+  check | build | services | window | _drive | _reap) ;;
   *) usage; exit 2;;
 esac
-
 [ -z "${CI:-}${GITHUB_ACTIONS:-}" ] || refuse "the perf demo never runs in CI."
 [ "$(uname -s)" = Darwin ] || refuse "the perf demo runs on macOS only."
 
-# The Mac's readings, judged by lib.sh's pd_judge. Each reading's own exit
-# status goes with it: a denied or failed reading is "not free"
-free_mac() {
-  local l s n c d lr sr nr cr dr
-  l="$(/usr/sbin/sysctl -n vm.loadavg 2>&1)" && lr=0 || lr=$?
-  s="$(/usr/sbin/sysctl -n vm.swapusage 2>&1)" && sr=0 || sr=$?
-  n="$(/bin/ps -axo pid=,ucomm= 2>/dev/null)" && nr=0 || nr=$?
-  c="$(/bin/ps -axww -o pid=,command= 2>/dev/null)" && cr=0 || cr=$?
-  d="$(/usr/sbin/ioreg -c IOBlockStorageDriver -r -w 0 2>/dev/null)" && dr=0 || dr=$?
-  pd_judge "$l" "$lr" "$s" "$sr" "$n" "$nr" "$c" "$cr" "$d" "$dr" "${1:-0}"
+free_mac() { pd_free_mac "$@"; }
+disk_written() { pd_disk_written; }
+procs() { local p; p="$(pd_read_procs)" && pd_ps_valid etime "$p" && printf '%s\n' "$p"; }
+live_runners() { local p; p="$(/bin/ps -axww -o pid=,lstart=,command= 2>/dev/null)" && pd_ps_valid lstart "$p" && pd_live_runners "$p" "$PD_RUNS/"; }
+min_free=$(( PD_MIN_FREE_GB * 1000000000 ))
+
+# What a run needs before it writes anything: a free Mac with room for the
+# budget, no process of an earlier run, and the live runners readable. Lists
+# earlier runs' folders for the operator to remove
+preflight() {
+  local ok=0 snap left d
+  free_mac "$1" "${2:-0}" || ok=1
+  if snap="$(procs)"; then
+    left="$(pd_mentions "$snap" "$PD_RUNS/")"
+    if [ -n "$left" ]; then echo "Processes of an earlier run still run (pids $(printf '%s\n' "$left" | paste -sd' ' -)): stop them by hand"; ok=1; fi
+  else echo "The process list cannot be read"; ok=1; fi
+  live_runners >/dev/null || { echo "The live runners cannot be read"; ok=1; }
+  for d in "$PD_RUNS"/run-* /private/tmp/mcr-perf-demo; do
+    [ ! -e "$d" ] || echo "Left by an earlier run, to remove by hand: $d"
+  done
+  return $ok
 }
-# Bytes written to disk since boot, all block devices
-disk_written() { local d; d="$(/usr/sbin/ioreg -c IOBlockStorageDriver -r -w 0 2>/dev/null)" || return 1; pd_parse_disk_written "$d"; }
 
 case "$cmd" in
 check)
-  # Reads only: nothing is started, written or removed
-  free_mac 1 && exit 0
+  budget="$(pd_budget_bytes "$(pd_default_budget 10)")"
+  preflight $((budget + min_free)) 1 && exit 0
   exit 1
   ;;
 build)
-  # The owner's word: the release program, in its own target folder, never
-  # target/release (in the main checkout that holds the live bundle). With
-  # --debug, the debug program for smoke runs, in the same folder. Built once
-  # here, offline: a run never builds
-  release_target="$repo/src-tauri/target/perf-demo"
+  # The owner's word, and only on a free Mac: the program, offline, in its own
+  # target folder (never target/release, which holds the live bundle there)
   profile=release
   case "${1:-}" in --debug) profile=debug;; "") ;; *) echo "usage: run.sh build [--debug]"; exit 2;; esac
+  free_mac "$min_free" 1 || refuse "the Mac is not free for a build"
   [ -d "$repo/node_modules" ] || refuse "run npm install in $repo first"
   (cd "$repo" && npm run build >/dev/null)
   window_config="$(cd "$repo/src-tauri" && node -e '
@@ -90,223 +81,84 @@ build)
     process.stdout.write(JSON.stringify({ ...w, title: "PERF DEMO - separate home, not your live app", width: 1400, height: 900, resizable: false }));
   ')"
   flag=""; [ "$profile" = release ] && flag=--release
-  (cd "$repo/src-tauri" && CARGO_TARGET_DIR="$release_target" TAURI_CONFIG="{\"identifier\":\"cc.lambdahouse.agent-mcr.perfdemo\",\"productName\":\"Agent MCR perf demo\",\"app\":{\"windows\":[$window_config]}}" cargo build $flag --locked --offline)
-  echo "Built: $release_target/$profile/agent-mcr"
+  (cd "$repo/src-tauri" && CARGO_TARGET_DIR="$repo/src-tauri/target/perf-demo" TAURI_CONFIG="{\"identifier\":\"cc.lambdahouse.agent-mcr.perfdemo\",\"productName\":\"Agent MCR perf demo\",\"app\":{\"windows\":[$window_config]}}" cargo build $flag --locked --offline)
+  echo "Built: $repo/src-tauri/target/perf-demo/$profile/agent-mcr"
   exit 0
   ;;
 esac
 
-# --- The demo home: checked on its physical path, never created here ---------
+# --- A run's names (the driver gets its home as an argument) ---------------
 
-uid="$(/usr/bin/id -u)"
-real_home="$(eval "cd ~$(/usr/bin/id -un)" 2>/dev/null && pwd -P)" || real_home=""
-given="${PERF_DEMO_HOME:-/tmp/mcr-perf-demo}"
-pd_safe_path "$given" || refuse "PERF_DEMO_HOME ($given) must be an absolute path of letters, digits, /, _ and - only (no space, no dot, no //, no trailing /)"
-parent="${given%/*}"; leaf="${given##*/}"; [ -n "$parent" ] || parent=/
-[ -d "$parent" ] || refuse "the demo home's parent folder ($parent) does not exist; this script does not create it"
-pphys="$(cd "$parent" && pwd -P)" || refuse "the demo home's parent folder ($parent) cannot be read"
-demo="$pphys/$leaf"
-why="$(pd_home_verdict "$demo" "$real_home")" || refuse "$why"
-[ ! -L "$demo" ] || refuse "the demo home ($demo) is a symbolic link"
-if [ -e "$demo" ]; then
-  [ -d "$demo" ] || refuse "the demo home ($demo) exists and is not a folder"
-  [ "$(/usr/bin/stat -f %u "$demo")" = "$uid" ] || refuse "the demo home ($demo) is not yours"
+# The run's names; `ours`: the commands of every process this run starts (the
+# home's program and stand-in, its driver, sampler and caffeinate). The stop
+# and the reaper signal only processes of these commands started since the
+# run's start, each read again just before its signal. $1 home, $2 results, $3 owner pid
+set_home() {
+  home="$1"; bin="$home/agent-mcr-demo"; config="$home/Library/Application Support/agent-mcr"
+  standin="/usr/bin/perl -x $home/bin/claude"
+  drive_cmd="/bin/bash $here/run.sh _drive $home"
+  sample_cmd="/bin/bash $here/sample.sh $home ${2:-}"
+  caff_cmd="/usr/bin/caffeinate -d -i -w ${3:-}"
+  ours=("$bin" "$standin" "$drive_cmd" "$sample_cmd" "$caff_cmd")
+}
+
+if [ "$cmd" = _reap ]; then
+  # The reaper (lib.sh's pd_reaper), started by the owner in a session of its
+  # own: owner pid, owner start time, home, results, run start, hard
+  # deadline, disk counter at the start, budget bytes, free bytes needed
+  if ! { [ $# = 9 ] && pd_run_home "$3" && case "$4" in "$PD_RESULTS"/?*) true;; *) false;; esac; }; then refuse "the reaper runs only for a run"; fi
+  set_home "$3" "$4" "$1"
+  pd_reaper "$1" "$2" "$home/heartbeat" "$PD_HEARTBEAT_MAX_S" "$6" "$7" "$8" "$9" "$4/reaper.log" "$5" "${ours[@]}"
+  exit 0
 fi
-bin="$demo/agent-mcr-demo"
-config="$demo/Library/Application Support/agent-mcr"
-marker="$demo/.mcr-perf-demo-home"
-standin="/usr/bin/perl -x $demo/bin/claude"
-lock="$pphys/.$leaf.lock"
-release_program="$repo/src-tauri/target/perf-demo/release/agent-mcr"
-debug_program="$repo/src-tauri/target/perf-demo/debug/agent-mcr"
-
-# The demo's clean environment, as cockpit-demo's `clean`
-clean() { env -i HOME="$demo" PATH="$demo/bin:/usr/bin:/bin:/usr/sbin:/sbin" SHELL=/bin/zsh USER="$(id -un)" LOGNAME="$(id -un)" LANG=en_US.UTF-8 TERM=xterm-256color COCKPIT_DEMO_BIN="$bin" "$@"; }
-# One call of the demo program's CLI, clean and with a time limit (SIGALRM
-# survives the exec): a read could otherwise wait 630 s
+clean() { env -i HOME="$home" PATH="$home/bin:/usr/bin:/bin:/usr/sbin:/sbin" SHELL=/bin/zsh USER="$(id -un)" LOGNAME="$(id -un)" LANG=en_US.UTF-8 TERM=xterm-256color COCKPIT_DEMO_BIN="$bin" "$@"; }
+# One CLI call of the demo program: clean, and killed by SIGALRM after the limit
 cli() { local t="$1"; shift; clean /usr/bin/perl -e 'alarm shift @ARGV; exec @ARGV or exit 127' "$t" "$bin" --supervisor-tool "$@"; }
 json() { /usr/bin/perl -MJSON::PP -e 'my %h = @ARGV; print JSON::PP->new->canonical->encode(\%h)' "$@"; }
-say() { echo "$(date +%H:%M:%S) $*" | tee -a "${log:-/dev/null}"; }
+# Whether the owner's heartbeat is at most PD_HEARTBEAT_MAX_S old
+beat_fresh() { local m; m="$(/usr/bin/stat -f %m "$home/heartbeat" 2>/dev/null)" || return 1; [ $(( $(date +%s) - m )) -le "$PD_HEARTBEAT_MAX_S" ]; }
 
-# The marker's token when it binds the folder that is there now: the same
-# physical path, device and inode, and owner
-marker_token() {
-  [ -d "$demo" ] && [ ! -L "$demo" ] && [ -f "$marker" ] && [ ! -L "$marker" ] || return 1
-  [ "$(/usr/bin/stat -f %u "$marker")" = "$uid" ] || return 1
-  pd_marker_token "$(head -c 400 "$marker")" "$demo" "$(/usr/bin/stat -f '%d:%i' "$demo")" "$uid"
-}
-
-# The lock: one lifecycle command at a time for this home, beside it (a wipe
-# removes the home). Never taken over: a lock left by a run that died is removed by hand
-locked=0
-take_lock() {
-  local holder
-  if mkdir "$lock" 2>/dev/null; then echo $$ > "$lock/pid"; locked=1; return 0; fi
-  holder="$(cat "$lock/pid" 2>/dev/null || true)"
-  refuse "another perf-demo command holds $lock (pid ${holder:-unknown}). A run is stopped with Ctrl-C in its terminal or kill -INT ${holder:-<pid>}; if no run goes on (ps -p ${holder:-<pid>}), remove that folder yourself"
-}
-release_lock() {
-  [ "$locked" = 1 ] || return 0
-  locked=0
-  [ ! -L "$lock" ] && [ "$(cat "$lock/pid" 2>/dev/null || true)" = "$$" ] && rm -f "$lock/pid" && rmdir "$lock" || true
-}
-
-# --- Processes: recorded identity, or the home's own program started in this run
-
-ps_ok() { [ "$(/bin/ps -o pid= -p $$ 2>/dev/null | tr -d ' ')" = "$$" ]; }
-proc_now() {
-  now_start="$(/bin/ps -o lstart= -p "$1" 2>/dev/null | sed 's/ *$//' || true)"
-  now_cmd="$(/bin/ps -ww -o command= -p "$1" 2>/dev/null | sed 's/ *$//' || true)"
-}
-# Record a process this run started: its pid, start time and command, once its
-# command is the expected one (a subshell becomes it by exec) and, with $4, once
-# it is shown to have started at most $4 seconds ago
-record_proc() {
-  local name="$1" pid="$2" want="$3" age="${4:-}" n=0 et s
-  case "$pid" in '' | *[!0-9]*) return 1;; esac
-  while :; do
-    proc_now "$pid"
-    [ "$now_cmd" = "$want" ] && break
-    n=$((n + 1)); [ $n -lt 50 ] || return 1; /bin/sleep 0.1
-  done
-  if [ -n "$age" ]; then
-    et="$(/bin/ps -o etime= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
-    s="$(pd_secs "$et")" || return 1
-    ! pd_gt "$s" "$age" || return 1
-  fi
-  printf '%s\n%s\n%s\n' "$pid" "$now_start" "$now_cmd" > "$demo/$name.id"
-}
-rec_pid() { sed -n 1p "$demo/$1.id" 2>/dev/null || true; }
-rec_ok() {
-  local f="$demo/$1.id"
-  [ -f "$f" ] || return 1
-  proc_now "$(sed -n 1p "$f")"
-  pd_same_proc "$(sed -n 2p "$f")" "$(sed -n 3p "$f")" "$now_start" "$now_cmd"
-}
-# Seconds since this home's run started, plus a margin; fails when unknown
-run_age() {
-  local s
-  s="$(cat "$demo/run.started" 2>/dev/null || true)"
-  case "$s" in '' | *[!0-9]*) return 1;; esac
-  echo $(( $(date +%s) - s + 2 ))
-}
-# Stop a recorded process if it is still the one recorded; its record goes
-# only once it is gone
-stop_rec() {
-  local f="$demo/$1.id" pid n
-  [ -f "$f" ] || return 0
-  pid="$(rec_pid "$1")"
-  if rec_ok "$1"; then
-    kill -TERM "$pid" 2>/dev/null || true
-    n=0; while rec_ok "$1" && [ $n -lt 30 ]; do n=$((n + 1)); /bin/sleep 0.1; done
-    if rec_ok "$1"; then kill -KILL "$pid" 2>/dev/null || true; /bin/sleep 0.5; fi
-    if rec_ok "$1"; then echo "still running: $1 (pid $pid)"; return 1; fi
-  fi
-  rm -f "$f"
-}
-# The demo's processes without a record: the stand-ins and any call of the
-# home's program (hooks, tools, the driver's assigns). Only those started
-# since this home's run began; prints what survives and fails then
-sweep() {
-  local age snap pids n p left
-  age="$(run_age)" || { echo "no start time of the run in $demo: nothing swept"; return 1; }
-  snap="$(/bin/ps -axww -o pid=,etime=,command=)" || return 1
-  pids="$(pd_pids_of "$snap" "$bin" "$age"; pd_pids_of "$snap" "$standin" "$age")"
-  [ -n "$pids" ] || return 0
-  for p in $pids; do kill -TERM "$p" 2>/dev/null || true; done
-  n=0
-  while [ $n -lt 30 ]; do
-    /bin/sleep 0.1; n=$((n + 1))
-    snap="$(/bin/ps -axww -o pid=,etime=,command=)" || return 1
-    left="$(pd_pids_of "$snap" "$bin" "$age"; pd_pids_of "$snap" "$standin" "$age")"
-    [ -n "$left" ] || return 0
-  done
-  for p in $left; do kill -KILL "$p" 2>/dev/null || true; done
-  /bin/sleep 0.5
-  snap="$(/bin/ps -axww -o pid=,etime=,command=)" || return 1
-  left="$(pd_pids_of "$snap" "$bin" "$age"; pd_pids_of "$snap" "$standin" "$age")"
-  [ -z "$left" ] || { echo "still running: $(printf "%s\n" "$left" | paste -sd" " -)"; return 1; }
-}
-# Everything a run started, scripts first so nothing starts or assigns again,
-# the service before the runner (it would start the runner again)
-stop_all() {
-  local bad=0 name
-  ps_ok || { echo "the process list cannot be read: nothing stopped, no record removed"; return 1; }
-  [ -d "$demo" ] || return 0
-  for name in driver sampler caffeinate app harness runner; do stop_rec "$name" || bad=1; done
-  sweep || bad=1
-  [ $bad = 0 ] || return 1
-  # Gone, so their records and cockpit-demo's pid files can go: only those names
-  rm -f "$demo/wk_webcontent.id" "$demo/wk_gpu.id" "$demo/runner.pid" "$demo/harness.pid" "$demo/app.pid"
-}
-# Whether any process runs the home's program or stand-in, of any age
-anything_runs() {
-  local snap
-  snap="$(/bin/ps -axww -o pid=,etime=,command=)" || return 0
-  [ -n "$(pd_pids_of "$snap" "$bin"; pd_pids_of "$snap" "$standin")" ]
-}
-
-case "$cmd" in
-stop)
-  take_lock
-  trap release_lock EXIT
-  [ -e "$demo" ] || { echo "No perf demo home at $demo"; exit 0; }
-  marker_token >/dev/null || refuse "$demo is not a perf demo home this script made (its marker does not bind it): nothing stopped"
-  stop_all || refuse "not everything stopped (above); records of what still runs are kept in $demo"
-  echo "Perf demo stopped. Its folder stays: $demo"
-  exit 0
-  ;;
-mode)
-  m="${1:-}"
-  case "$m" in busy | idle) ;; *) echo "usage: run.sh mode busy|idle"; exit 2;; esac
-  marker_token >/dev/null || refuse "no perf demo home of this script at $demo"
-  [ -f "$demo/perf.conf" ] && [ ! -L "$demo/perf.conf" ] || refuse "no perf.conf in $demo"
-  sed -i '' "s/^mode=.*/mode=$m/" "$demo/perf.conf"
-  echo "Load: $m"
-  exit 0
-  ;;
-_drive)
-  # The driver, started by a run under env -i with the run's token: every few
-  # seconds a task for each stand-in that is idle with none open, while the
-  # load is busy. One per run (its lock is in the home, which each run makes
-  # new); every call of the program is clean and has a time limit; at most
-  # PD_DRIVER_PARALLEL assigns at a time, whatever the caller says
-  token="${1:-}"
-  [ -z "${AGENT_MCR_HARNESS:-}" ] || refuse "the driver runs only in the clean environment a run gives it"
-  t="$(marker_token)" && [ -n "$token" ] && [ "$t" = "$token" ] || refuse "the driver's token is not this home's run"
-  mkdir "$demo/driver.lock" 2>/dev/null || refuse "a driver of this run is already there"
-  trap 'kill $(jobs -p) 2>/dev/null; exit 0' TERM INT
+if [ "$cmd" = _drive ]; then
+  # The driver, started by the owner: every 5 s while the load is busy, a task
+  # for each stand-in that is idle with none open, at most PD_DRIVER_PARALLEL
+  # at a time. It ends with the owner's heartbeat, and after three failed
+  # session lists in a row (the owner then aborts the run)
+  pd_run_home "${1:-}" && [ -d "$1" ] && [ ! -L "$1" ] || refuse "the driver runs only in a run's home"
+  [ -z "${AGENT_MCR_HARNESS:-}" ] || refuse "the driver runs only in the clean environment the owner gives it"
+  set_home "$1"
+  mkdir "$home/driver.lock" 2>/dev/null || refuse "a driver of this run is already there"
   words="store write session list harness service runner terminal screen hook task message report review branch commit gate build test lint"
-  cycle=0
+  cycle=0; fails=0
   # shellcheck disable=SC2329,SC2086 # called through pd_batch; one word each
-  assign_one() {
+  assign() {
     local text i
-    text="perf-demo task $1-$2: $(for i in $(jot 300); do set -- $words; shift $((RANDOM % 20)); printf '%s ' "$1"; done)"
-    if cli "$PD_CLI_TIMEOUT_S" task_assign "$(json session "$2" text "$text")" >/dev/null 2>&1; then echo ok; else echo refused; fi >> "$demo/driver.cycle"
+    text="perf-demo task $cycle-$1: $(for i in $(jot 300); do set -- $words; shift $((RANDOM % 20)); printf '%s ' "$1"; done)"
+    if cli "$PD_CLI_TIMEOUT_S" task_assign "$(json session "$1" text "$text")" >/dev/null 2>&1; then echo ok; else echo refused; fi >> "$home/driver.cycle"
   }
-  # shellcheck disable=SC2329 # called through pd_batch
-  assign_next() { assign_one "$cycle" "$1"; }
-  while rec_ok harness; do
-    if grep -q '^mode=busy' "$demo/perf.conf" 2>/dev/null; then
-      t0=$(date +%s); cycle=$((cycle + 1))
-      ids="$(cli "$PD_CLI_TIMEOUT_S" session_list '{}' 2>/dev/null | /usr/bin/perl -MJSON::PP -e '
-        my $v = eval { JSON::PP->new->decode(join "", <STDIN>) } or exit 0;
-        for my $s (@{ $v->{sessions} // [] }) {
-          next unless ($s->{name} // "") =~ /^perf \d+$/ && !defined $s->{exit};
-          print "$s->{id}\n" if ($s->{state} // "") eq "idle" && !($s->{openTasks} // 0) && $s->{id} =~ /^[0-9a-f]+$/;
-        }' || true)"
-      t1=$(date +%s); : > "$demo/driver.cycle"
-      # shellcheck disable=SC2086 # one id per word
-      pd_batch "$PD_DRIVER_PARALLEL" assign_next $ids
-      echo "$(date +%H:%M:%S) session_list $((t1 - t0)) s, assigned $(grep -c '^ok' "$demo/driver.cycle" || true), refused $(grep -c '^refused' "$demo/driver.cycle" || true) in $(( $(date +%s) - t1 )) s"
+  while beat_fresh; do
+    if grep -q '^mode=busy' "$home/perf.conf"; then
+      cycle=$((cycle + 1)); t0=$(date +%s)
+      if ids="$(cli "$PD_CLI_TIMEOUT_S" session_list '{}' 2>/dev/null | /usr/bin/perl -MJSON::PP -e '
+          my $v = eval { JSON::PP->new->decode(join "", <STDIN>) }; ref $v eq "HASH" && ref $v->{sessions} eq "ARRAY" or exit 1;
+          for my $s (@{ $v->{sessions} }) {
+            next unless ($s->{name} // "") =~ /^perf \d+$/ && !defined $s->{exit} && ($s->{id} // "") =~ /^[0-9a-f]+$/;
+            print "$s->{id}\n" if ($s->{state} // "") eq "idle" && !($s->{openTasks} // 0);
+          }')"; then
+        fails=0; t1=$(date +%s); : > "$home/driver.cycle"
+        # shellcheck disable=SC2086 # one id per word
+        pd_batch "$PD_DRIVER_PARALLEL" assign $ids
+        echo "$(date +%H:%M:%S) session_list $((t1 - t0)) s, assigned $(grep -c '^ok' "$home/driver.cycle" || true), refused $(grep -c '^refused' "$home/driver.cycle" || true) in $(( $(date +%s) - t1 )) s"
+      else
+        fails=$((fails + 1)); echo "$(date +%H:%M:%S) session_list failed ($fails in a row)"
+        [ "$fails" -lt 3 ] || exit 1
+      fi
     fi
     /bin/sleep 5 & wait $!
   done
   exit 0
-  ;;
-esac
+fi
 
-# --- services | window ----------------------------------------------------
+# --- services | window: the owner ------------------------------------------
 
 mode="$cmd"
 agents=25; minutes=""; load=busy; idle_after=""; debug=0; budget_gb=""
@@ -322,316 +174,256 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -n "$minutes" ] || { [ "$mode" = window ] && minutes=60 || minutes=10; }
-case "$agents$minutes${idle_after}" in *[!0-9]*) echo "--agents, --minutes and --idle-after take whole numbers"; exit 2;; esac
-[ "$agents" -ge 1 ] && [ "$agents" -le 40 ] || { echo "--agents: 1 to 40 (the service runs at most 40 sessions)"; exit 2; }
-[ "$minutes" -ge 1 ] || { echo "--minutes: 1 or more"; exit 2; }
-case "$load" in busy | idle) ;; *) echo "--load busy|idle"; exit 2;; esac
-[ -n "$budget_gb" ] || budget_gb="$(pd_default_budget "$minutes")"
-budget_bytes="$(pd_budget_bytes "$budget_gb")" || { echo "--write-budget-gb takes a number above 0"; exit 2; }
+case "$minutes" in '' | *[!0-9]* | ??????*) ;; *) [ -n "$budget_gb" ] || budget_gb="$(pd_default_budget "$minutes")";; esac
+why="$(pd_options "$mode" "$agents" "$minutes" "$load" "${idle_after:-0}" "$debug" "${budget_gb:-x}")" || refuse "$why"
+budget_bytes="$(pd_budget_bytes "$budget_gb")"
 if [ "$debug" = 1 ]; then
-  [ "$mode" = services ] || refuse "the window mode measures the release program only (run.sh build)"
-  [ "$agents" -le "$PD_DEBUG_MAX_AGENTS" ] && [ "$minutes" -le "$PD_DEBUG_MAX_MINUTES" ] || refuse "--debug is a smoke run, at most $PD_DEBUG_MAX_AGENTS agents and $PD_DEBUG_MAX_MINUTES minutes. More takes the release program (the owner's run.sh build)"
-  program="$debug_program"
-  [ -f "$program" ] && [ -x "$program" ] || refuse "no debug demo program at $program. Build it once first: run.sh build --debug"
-  how="run.sh build --debug"
+  program="$repo/src-tauri/target/perf-demo/debug/agent-mcr"; how="run.sh build --debug"
 else
-  program="$release_program"
-  [ -f "$program" ] && [ -x "$program" ] || refuse "no release demo program at $program. Building it is the owner's step: run.sh build. For a smoke run of the services mode: --debug"
-  how="run.sh build, the owner's step"
+  program="$repo/src-tauri/target/perf-demo/release/agent-mcr"; how="run.sh build, the owner's step"
 fi
-# The program must be newer than every build input; a failed comparison refuses too
-stale() {
-  local inputs="" p
-  for p in src-tauri/src src-tauri/build.rs src-tauri/Cargo.toml src-tauri/Cargo.lock src-tauri/tauri.conf.json \
-      src-tauri/tauri.macos.conf.json src-tauri/capabilities src-tauri/icons src packages index.html package.json \
-      package-lock.json vite.config.ts tsconfig.json tsconfig.node.json public; do
-    [ -e "$repo/$p" ] && inputs="$inputs $p"
-  done
-  [ -n "$inputs" ] || return 1
-  # shellcheck disable=SC2086 # the inputs are fixed relative paths
-  (cd "$repo" && find $inputs -type f -newer "$1")
-}
-newer="$(stale "$program")" || refuse "the program could not be compared with the sources"
-[ -z "$newer" ] || refuse "$(printf '%s\n' "$newer" | head -1) is newer than $program. A run never builds: build it again first ($how)"
+[ -f "$program" ] && [ -x "$program" ] || refuse "no demo program at $program ($how)"
+# Every build input must be there and older than the program
+inputs="src-tauri/src src-tauri/build.rs src-tauri/Cargo.toml src-tauri/Cargo.lock src-tauri/tauri.conf.json src-tauri/tauri.macos.conf.json src-tauri/capabilities src-tauri/icons src packages index.html package.json package-lock.json vite.config.ts tsconfig.json tsconfig.node.json"
+for i in $inputs; do [ -e "$repo/$i" ] || refuse "the build input $i is missing"; done
+# shellcheck disable=SC2086 # fixed relative paths
+newer="$(cd "$repo" && find $inputs -type f -newer "$program")" || refuse "the program could not be compared with the sources"
+[ -z "$newer" ] || refuse "$(printf '%s\n' "$newer" | head -1) is newer than $program: build it again ($how)"
 
-# The Mac must be free, before anything of the demo is touched
-free_mac 1 || refuse "the Mac is not free for a run (limits at the top of $here/lib.sh)"
-take_lock
-trap release_lock EXIT
-t_lock=$(date +%s)
-deadline=$((t_lock + PD_SETUP_MAX_S + minutes * 60))
-# The live runner(s) and the disk counter, before the home is touched; a
-# reading that fails refuses the run
-live_runners() { local snap; snap="$(/bin/ps -axww -o pid=,lstart=,command=)" || return 1; pd_live_runners "$snap" "$bin"; }
-before="$(live_runners)" || refuse "the process list cannot be read: the live runner cannot be compared"
-disk0="$(disk_written)" || refuse "the disk write counter cannot be read: the write budget cannot be kept"
+# Before the first write: a free Mac with room, the live runners, the disk counter
+preflight $((budget_bytes + min_free)) 1 || refuse "the Mac is not ready for a run (above; limits in $here/lib.sh)"
+before="$(live_runners)" || refuse "the live runners cannot be read"
+disk0="$(disk_written)" || refuse "the disk write counter cannot be read"
+owner_start="$(/bin/ps -o lstart= -p $$ | sed 's/ *$//')"
+[ -n "$owner_start" ] || refuse "this command's own start time cannot be read"
+started=$(date +%s)
+deadline=$((started + PD_SETUP_MAX_S + minutes * 60))
+hard=$((deadline + PD_CLEANUP_MAX_S))
 
-# The results: a new folder, outside the demo home and your Library
-results="${PERF_DEMO_RESULTS:-}"
-if [ -z "$results" ]; then
-  # The default's parent is made here; a given folder's parent must exist
-  [ -L /tmp/mcr-perf-demo-results ] || mkdir -p /tmp/mcr-perf-demo-results
-  results="/tmp/mcr-perf-demo-results/$(date +%Y%m%d-%H%M%S)-$mode"
-fi
-why="$(pd_results_verdict "$results" "$demo" "$real_home")" || refuse "$why"
-[ -d "${results%/*}" ] || refuse "the results folder's parent (${results%/*}) does not exist"
-results="$(cd "${results%/*}" && pwd -P)/${results##*/}"
-why="$(pd_results_verdict "$results" "$demo" "$real_home")" || refuse "$why"
-mkdir "$results" 2>/dev/null || refuse "the results folder $results exists: give a new one (a run never appends to an earlier run's files)"
-log="$results/run.log"
-csv="$results/samples.csv"
-abort_file="$results/abort-reason"
+# The two fixed parents, then this run's own folders, each new (mktemp, 0700)
+for d in "$PD_RUNS" "$PD_RESULTS"; do
+  [ -L "$d" ] && refuse "$d is a symbolic link"
+  [ -d "$d" ] || mkdir -m 700 "$d"
+  [ "$(/usr/bin/stat -f %u "$d")" = "$(id -u)" ] || refuse "$d is not yours"
+done
+results="$(mktemp -d "$PD_RESULTS/$(date +%Y%m%d-%H%M%S)-$mode-XXXXXX")"
+made="$(mktemp -d "$PD_RUNS/run-XXXXXXXX")"
+pd_run_home "$made" || { rmdir "$made"; refuse "mktemp made an unexpected name: $made"; }
+set_home "$made" "$results" $$
+log="$results/run.log"; csv="$results/samples.csv"
+say() { echo "$(date +%H:%M:%S) $*" | tee -a "$log"; }
+beat() { touch "$home/heartbeat"; }
+beat
+
+# The reaper, in a session of its own (no terminal: a closed window or Ctrl-C
+# does not reach it), before anything but the two empty folders and the heartbeat
+( exec env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LANG=en_US.UTF-8 /usr/bin/perl -MPOSIX -e 'POSIX::setsid() > 0 or exit 1; exec @ARGV or exit 127' \
+    /bin/bash "$here/run.sh" _reap $$ "$owner_start" "$home" "$results" "$started" "$hard" "$disk0" "$budget_bytes" "$min_free" </dev/null >/dev/null 2>&1 ) &
+reaper=$!
+reaper_ok() { kill -0 "$reaper" 2>/dev/null && [ "$(/bin/ps -o ppid= -p "$reaper" 2>/dev/null | tr -d ' ')" = "$$" ]; }
+/bin/sleep 1
+reaper_ok || { rm -rf -- "$home"; refuse "the reaper did not start"; }
+
 say "Perf demo $mode: $agents agents, $minutes min, load $load${idle_after:+, idle after $idle_after min}, program $program"
+say "Home $home, results $results"
 say "Live runners before: ${before:-none}"
-say "Write budget: $budget_gb GB written to disk by anything, from now to the end of the cleanup (the run aborts past it); disk counter $disk0"
-say "Deadline: $(date -r "$deadline" +%H:%M:%S) (setup at most $PD_SETUP_MAX_S s, then $minutes min)"
+say "Write budget: $budget_gb GB written to disk by anything until the end of the cleanup; deadline $(date -r "$deadline" +%H:%M:%S), hard $(date -r "$hard" +%H:%M:%S)"
 
-# The watchdog: from before the home is touched to the end of the cleanup,
-# every 5 s, the free-Mac limits, the disk budget and the deadline. On a breach
-# it writes the reason and stops the run (TERM to this script, its parent).
-# During the cleanup it only records
-watchdog() {
-  trap - EXIT INT TERM
-  local main="$1" reason d w
-  while kill -0 "$main" 2>/dev/null; do
-    /bin/sleep 5
-    kill -0 "$main" 2>/dev/null || exit 0
-    reason=""
-    free_mac 0 || reason="the Mac is not free:$why"
-    d="$(disk_written)" || d=""
-    w=""; [ -n "$d" ] && w=$((d - disk0))
-    pd_over_budget "$d" "$disk0" "$budget_bytes" && reason="$reason disk writes ${w:-unreadable} bytes, budget $budget_bytes;"
-    [ "$(date +%s)" -le "$deadline" ] || reason="$reason the deadline passed;"
-    echo "$(date +%H:%M:%S) written=${w:-unreadable}${reason:+ breach:$reason}" >> "$results/watchdog.log"
-    [ -f "$results/cleaning" ] && continue
-    if [ -n "$reason" ]; then echo "$reason" > "$abort_file"; kill -TERM "$main" 2>/dev/null; exit 0; fi
-  done
-}
-wd_alive() { [ -n "${wd_pid:-}" ] && kill -0 "$wd_pid" 2>/dev/null && [ "$(/bin/ps -o ppid= -p "$wd_pid" 2>/dev/null | tr -d ' ')" = "$$" ]; }
-
-touched=0
 finish() {
-  status=$?
-  trap '' INT TERM
-  trap - EXIT
-  set +e
-  if [ -s "$abort_file" ]; then say "ABORT (watchdog): $(cat "$abort_file")"; status=2; fi
-  : > "$results/cleaning"
-  if [ "$touched" = 1 ]; then
-    out="$(stop_all 2>&1)" || { say "FAIL: not everything the run started stopped: $out"; status=1; }
-    for f in harness.out runner.out app.out driver.out sampler.out; do [ -f "$demo/$f" ] && cp "$demo/$f" "$results/$f"; done
-  fi
+  local status=$? out kept="" after d f
+  trap '' INT TERM HUP; trap - EXIT; set +e
+  beat
+  if out="$(pd_stop "$started" "${ours[@]}" 2>&1)"; then :; else say "FAIL: not everything this run started stopped: $out"; status=1; kept=1; fi
+  for f in harness.out runner.out app.out driver.out sampler.out; do [ -f "$home/$f" ] && cp "$home/$f" "$results/$f"; done
+  if [ -s "$results/reaper.log" ]; then say "FAIL: the reaper acted: $(cat "$results/reaper.log")"; status=1
+  elif reaper_ok; then kill "$reaper" 2>/dev/null
+  else say "FAIL: the reaper was gone before the end"; status=1; fi
+  if [ -z "$kept" ] && pd_run_home "$home"; then rm -rf -- "$home"; else say "Kept $home (something of it still runs)"; fi
   if after="$(live_runners)"; then
     say "Live runners after: ${after:-none}"
-    if [ "$before" != "$after" ]; then say "FAIL: a live runner's start time or pid changed during the run"; status=1; fi
-  else
-    say "FAIL: the process list cannot be read: the live runner was not compared"; status=1
-  fi
+    [ "$before" = "$after" ] || { say "FAIL: a live runner's start time or pid changed during the run"; status=1; }
+  else say "FAIL: the live runners cannot be read at the end"; status=1; fi
   if d="$(disk_written)"; then
     say "Disk: $((d - disk0)) bytes written during the run, by anything (budget $budget_bytes)"
     pd_over_budget "$d" "$disk0" "$budget_bytes" && { say "FAIL: the run ended above the write budget"; status=1; }
-  else
-    say "FAIL: the disk counter cannot be read at the end"; status=1
-  fi
+  else say "FAIL: the disk counter cannot be read at the end"; status=1; fi
+  free_mac "$min_free" 0 || say "At the end:$why"
   if [ -s "$csv" ]; then
     say "Rows: $(($(wc -l < "$csv") - 1)) in $csv"
     awk -F, 'NR == 1 { for (i = 1; i <= NF; i++) c[$i] = i; next }
-      { n++; for (k in want) { v = $(c[k]); if (v != "") { s[k] += v; m[k] = (v > m[k] ? v : m[k]); cnt[k]++ } } lw = $(c["state_writes"]); le = $(c["elapsed_s"]) }
+      { for (k in want) { v = $(c[k]); if (v != "") { s[k] += v; m[k] = (v > m[k] ? v : m[k]); cnt[k]++ } } lw = $(c["state_writes"]); le = $(c["elapsed_s"]) }
       BEGIN { split("service_cpu_pct runner_cpu_pct app_cpu_pct webcontent_cpu_pct gpu_cpu_pct agents_cpu_pct service_footprint_mb runner_footprint_mb app_footprint_mb webcontent_footprint_mb gpu_footprint_mb state_size_mb", a, " "); for (i in a) want[a[i]] = 1 }
       END { for (k in want) if (cnt[k]) printf "  %-26s mean %8.1f  max %8.1f\n", k, s[k] / cnt[k], m[k];
-        if (le > 0 && lw != "") printf "  state-file writes seen (a lower bound): %d in %d s, %.1f a minute\n", lw, le, lw * 60 / le }' "$csv" | sort | tee -a "$log"
+        if (le > 0 && lw != "") printf "  state-file writes seen (a lower bound): %d in %d s\n", lw, le }' "$csv" | sort | tee -a "$log"
   fi
-  if wd_alive; then kill "$wd_pid" 2>/dev/null; fi
   say "Results: $results"
-  release_lock
   exit $status
-}
-on_signal() {
-  if [ -s "$abort_file" ]; then say "ABORT: $(cat "$abort_file")"; exit 2; fi
-  say "Interrupted"; exit 130
 }
 abort() { say "ABORT: $*"; exit 2; }
 trap finish EXIT
-trap on_signal INT TERM
-watchdog $$ &
-wd_pid=$!
-step() { wd_alive || abort "the watchdog stopped (see $results/watchdog.log)"; }
+trap 'say "Interrupted"; exit 130' INT TERM HUP
 
-# --- A fresh home every run: the seed must be read before the service writes ---
+# The watch's check, between every step and every PD_WATCH_S seconds after:
+# the heartbeat, the free Mac, the budget, the deadline, the reaper
+check() {
+  local d
+  beat
+  free_mac "$min_free" 0 || abort "the Mac is not free any more:$why"
+  d="$(disk_written)" || abort "the disk write counter cannot be read"
+  if pd_over_budget "$d" "$disk0" "$budget_bytes"; then abort "the disk writes passed the budget ($((d - disk0)) bytes)"; fi
+  [ "$(date +%s)" -le "$deadline" ] || abort "the deadline passed"
+  reaper_ok || abort "the reaper is gone"
+}
+# Exactly one process of this run with command $1 (exact): prints its pid
+one_of() { local snap p; snap="$(procs)" || return 1; p="$(pd_pids_of "$snap" "$1" $(( $(date +%s) - started + 1 )) exact)"; [ -n "$p" ] && [ "$(printf '%s\n' "$p" | grep -c .)" = 1 ] && echo "$p"; }
+count_standins() { local snap; snap="$(procs)" || { echo 0; return; }; pd_ours "$snap" "$started" "$standin" | grep -c . || true; }
 
-if [ -e "$demo" ]; then
-  marker_token >/dev/null || abort "$demo exists and is not a perf demo home this script made (its marker does not bind it). Remove it yourself or set PERF_DEMO_HOME."
-  touched=1
-  out="$(stop_all 2>&1)" || abort "what the last run in $demo left does not stop: $out"
-  anything_runs && abort "processes of $demo run that this script cannot show it started. Stop them yourself"
-  touched=0
-  rm -rf -- "$demo"
-  [ ! -e "$demo" ] || abort "$demo could not be removed"
-fi
-mkdir "$demo" || abort "$demo could not be made"
-touched=1
-token="$(date +%s)-$$-$RANDOM"
-mkdir -p "$demo/work" "$config"
-pd_marker_text "$demo" "$(/usr/bin/stat -f '%d:%i' "$demo")" "$uid" "$token" > "$marker"
-date +%s > "$demo/run.started"
-step
-
-# The store at its caps, before the service starts: clean, and checked
+# The store at its caps, before the service starts, checked against the seed's own count
+mkdir -p "$config"
 node_bin="$(command -v node)" || abort "node is not installed"
-seeded="$(env -i HOME="$demo" PATH=/usr/bin:/bin LANG=en_US.UTF-8 "$node_bin" "$here/seed-store.mjs" "$config")" || abort "the seed failed: $seeded"
+seeded="$(env -i HOME="$home" PATH=/usr/bin:/bin LANG=en_US.UTF-8 "$node_bin" "$here/seed-store.mjs" "$config")" || abort "the seed failed"
 say "$seeded"
 expect="$(printf '%s\n' "$seeded" | sed -n 's/^SEEDED tasks=\([0-9]*\) messages=\([0-9]*\) reports=\([0-9]*\)$/\1 \2 \3/p')"
 [ -n "$expect" ] || abort "the seed did not say what it wrote"
-# "clean T M R" when the store reads whole without a notice, else a reason
+# "clean T M R" when the store reads whole without a notice, else a reason; $1 = up: the service runs
 store_state() {
   local f
-  grep -q "^harness: .*\(could be read\|was read without\)" "$demo/harness.out" 2>/dev/null && { echo "a store notice in harness.out"; return 1; }
-  for f in "$config"/harness-state.unread-*; do [ ! -e "$f" ] || { echo "the service set the store aside ($f)"; return 1; }; done
+  if [ "${1:-}" = up ]; then
+    [ -r "$home/harness.out" ] || { echo "harness.out cannot be read"; return 1; }
+    if grep -q "^harness: .*\(could be read\|was read without\)" "$home/harness.out"; then echo "a store notice in harness.out"; return 1; fi
+  fi
+  for f in "$config"/harness-state.unread-*; do [ ! -e "$f" ] || { echo "the service set the store aside"; return 1; }; done
   /usr/bin/perl -MJSON::PP -e 'local $/; open my $h, "<", $ARGV[0] or do { print "the store cannot be read"; exit 2 };
     my $v = eval { JSON::PP->new->decode(<$h>) }; ref $v eq "HASH" or do { print "the store cannot be decoded"; exit 2 };
     defined $v->{notice} and do { print "a store notice"; exit 1 };
     printf "clean %d %d %d", scalar(keys %{ $v->{tasks} || {} }), scalar(keys %{ $v->{messages} || {} }), scalar(@{ $v->{reports} || [] })' "$config/harness-state.json"
 }
 s="$(store_state)" && [ "$s" = "clean $expect" ] || abort "the seeded store is not what the seed said ($s; expected clean $expect)"
-cat > "$demo/perf.conf" <<EOF
-mode=$load
-redraw_hz=10
-line_every=1.5
-burst_every=40
-burst_lines=60
-tool_every=6
-transcript_every=1.5
-status_every=45
-inbox_every=30
-message_every=60
-turn_seconds=90
-EOF
-step
+printf '%s\n' "mode=$load" "owner_pid=$$" redraw_hz=10 line_every=1.5 burst_every=40 burst_lines=60 tool_every=6 transcript_every=1.5 \
+  status_every=45 inbox_every=30 message_every=60 turn_seconds=90 > "$home/perf.conf"
+check
 
-# Through cockpit-demo, unedited guards, in a clean environment: its `services`
-# mode copies the program and the stand-in and starts the runner and the
-# service. The home is new, so there is no program yet and its --stop-background
-# branch is never reached from here
-[ ! -e "$bin" ] || abort "$bin is there before cockpit-demo copied it"
-cockpit() { env -i HOME="$demo" PATH=/usr/bin:/bin:/usr/sbin:/sbin LANG=en_US.UTF-8 COCKPIT_DEMO_HOME="$demo" COCKPIT_DEMO_AGENT="$here/perf-agent.sh" COCKPIT_DEMO_PROGRAM="$program" /bin/bash "$repo/scripts/cockpit-demo/run.sh" "$1" >> "$results/cockpit.out" 2>&1; }
-cockpit services || abort "cockpit-demo services failed (see $results/cockpit.out)"
-# cockpit-demo waits 5 s for the sockets; a debug service reading a 5 MB store can take longer
-n=0; until { [ -S "$config/runner.sock" ] && [ -S "$config/harness.sock" ]; } || [ $n -ge 60 ]; do n=$((n + 1)); /bin/sleep 1; done
-age="$(run_age)"
-record_proc runner "$(cat "$demo/runner.pid" 2>/dev/null || true)" "$bin --runner" "$age" || abort "the demo's runner did not start as this run's (see $demo/runner.out)"
-record_proc harness "$(cat "$demo/harness.pid" 2>/dev/null || true)" "$bin --harness" "$age" || abort "the demo's service did not start as this run's (see $demo/harness.out)"
-step
+# Window mode, before the window opens: caffeinate for the run, the screen
+# unlocked, the WebKit processes that are already there
+locked_now() { local a b r; a="$(/usr/sbin/ioreg -n Root -d1 2>/dev/null)" || return 0; b="$(/usr/sbin/ioreg -n Root -d1 -a 2>/dev/null)" || return 0; pd_screen_locked "$a" "$b" && r=0 || r=$?; [ $r -ne 1 ]; }
+webkit() { local p; p="$(/bin/ps -axww -o pid=,command= 2>/dev/null)" && [ "$(printf '%s\n' "$p" | grep -c .)" -ge 2 ] && pd_pick_webkit "$p" "$1"; }
+if [ "$mode" = window ]; then
+  ( exec env -i /usr/bin/caffeinate -d -i -w "$$" ) &
+  locked_now && abort "the screen is locked, or its state cannot be read"
+  { wc_before="$(webkit WebContent)" && gpu_before="$(webkit GPU)"; } || abort "the process list cannot be read"
+fi
 
-# The seed must have been read whole: a notice means the format moved on
+# One call of cockpit-demo, unedited, in a clean environment, on the fresh
+# home: it copies the program and the stand-in, starts the runner and the
+# service and, in window mode, the window. In a fresh home nothing of it runs
+# yet, so its pgrep checks (an error counts as no process) cannot misjudge
+cockpit_arg=services; [ "$mode" = window ] && cockpit_arg=start
+env -i HOME="$home" PATH=/usr/bin:/bin:/usr/sbin:/sbin LANG=en_US.UTF-8 COCKPIT_DEMO_HOME="$home" COCKPIT_DEMO_AGENT="$here/perf-agent.sh" COCKPIT_DEMO_PROGRAM="$program" \
+  /bin/bash "$repo/scripts/cockpit-demo/run.sh" "$cockpit_arg" >> "$results/cockpit.out" 2>&1 || abort "cockpit-demo failed (see $results/cockpit.out)"
+n=0; until { [ -S "$config/runner.sock" ] && [ -S "$config/harness.sock" ]; } || [ $n -ge 60 ]; do n=$((n + 1)); /bin/sleep 1; check; done
+runner="$(one_of "$bin --runner")" || abort "not one runner of this run (see $home/runner.out)"
+service="$(one_of "$bin --harness")" || abort "not one service of this run (see $home/harness.out)"
+printf 'service=%s\nrunner=%s\n' "$service" "$runner" > "$home/pids"
 /bin/sleep 3
-s="$(store_state)" && [ "$s" = "clean $expect" ] || abort "the service did not read the seed whole ($s; expected clean $expect): update seed-store.mjs"
-say "Store read whole: $(/usr/bin/stat -f %z "$config/harness-state.json") bytes, $(printf %s "$expect" | tr " " /) tasks / messages / reports"
-# Memory and Slack stay off: a fresh home has them off; on means something turned them on
+s="$(store_state up)" && [ "$s" = "clean $expect" ] || abort "the service did not read the seed whole ($s; expected clean $expect)"
+say "Store read whole: $(printf %s "$expect" | tr ' ' /) tasks/messages/reports"
+# Memory and Slack: a state file that is not there is off (a fresh home has
+# none); one that is there must say off in so many words; anything else aborts
 connectors_off() {
-  /usr/bin/perl -MJSON::PP -e 'for my $f (@ARGV) { next unless -e $f; open my $h, "<", $f or exit 2; local $/;
-    my $v = eval { JSON::PP->new->decode(<$h>) }; ref $v eq "HASH" or exit 2; exit 1 if $v->{on} || $v->{enabled} }' \
+  /usr/bin/perl -MJSON::PP -MErrno=ENOENT -e 'my %key = (0 => "on", 1 => "enabled");
+    for my $i (0, 1) { my $f = $ARGV[$i];
+      if (!lstat $f) { $!{ENOENT} or exit 2; next }
+      -f _ or exit 2; open my $h, "<", $f or exit 2; local $/;
+      my $v = eval { JSON::PP->new->decode(<$h>) }; ref $v eq "HASH" or exit 2;
+      my $k = $v->{ $key{$i} }; JSON::PP::is_bool($k) && !$k or exit 1 }' \
     "$config/memory-state.json" "$config/slack-state.json"
 }
-connectors_off || abort "the demo's memory or Slack state is on or unreadable"
+connectors_off || abort "the demo's memory or Slack state is not plainly off"
+check
+
+if [ "$mode" = window ]; then
+  # The window and its WebKit pair, by timing: macOS does not say which app they serve
+  app=""; n=0; while [ -z "$app" ] && [ $n -lt 30 ]; do /bin/sleep 1; n=$((n + 1)); app="$(one_of "$bin" || true)"; done
+  [ -n "$app" ] || abort "the demo window did not start"
+  wc=""; gpu=""; n=0
+  while [ $n -lt 60 ] && { [ -z "$wc" ] || [ -z "$gpu" ]; }; do
+    /bin/sleep 1; n=$((n + 1)); check
+    { wc="$(webkit WebContent)" && gpu="$(webkit GPU)"; } || abort "the process list cannot be read"
+    wc="$(printf '%s\n' "$wc" | grep -vxF -e "" -f <(printf '%s\n' "$wc_before") || true)"
+    gpu="$(printf '%s\n' "$gpu" | grep -vxF -e "" -f <(printf '%s\n' "$gpu_before") || true)"
+  done
+  [ "$(printf '%s' "$wc" | grep -c . || true)" = 1 ] && [ "$(printf '%s' "$gpu" | grep -c . || true)" = 1 ] || abort "not one new WebContent and GPU process (WebContent: ${wc:-none}; GPU: ${gpu:-none}). Close other web views and run again"
+  printf 'app=%s\nwebcontent=%s\ngpu=%s\n' "$app" "$wc" "$gpu" >> "$home/pids"
+  say "Window: app $app, WebContent $wc, GPU $gpu (by timing)"
+fi
 
 # The stand-in, not a real agent: the harness starts `claude` in the account's
-# login shell (-l -i -c), whose system files may put other folders first. The
-# demo home's login files put its bin first again, and the shell is asked,
-# before any session, which `claude` it would run
-login_shell="$(/usr/bin/dscl . -read "/Users/$(id -un)" UserShell 2>/dev/null | sed -n 's/^UserShell: //p' || true)"
+# shell (getpwuid's if it is a file, else the service's SHELL, /bin/zsh; a
+# shell that is not POSIX gets zsh) as `-l -i -c`. The home's login files put
+# its bin first again; that shell is asked which `claude` it runs, before any session
+login_shell="$(/usr/bin/perl -e 'my $s = (getpwuid($<))[8]; defined $s && length $s or exit 1; print $s')" || abort "the account's shell cannot be read"
 [ -f "$login_shell" ] || login_shell=/bin/zsh
 case "${login_shell##*/}" in sh | bash | zsh | dash | ksh) ;; *) login_shell=/bin/zsh;; esac
 for f in .zprofile .zlogin .bash_profile .profile; do
   # shellcheck disable=SC2016 # $HOME is the demo's, read by the login shell
-  printf '%s\n' 'export PATH="$HOME/bin:/usr/bin:/bin:/usr/sbin:/sbin"' > "$demo/$f"
+  printf '%s\n' 'export PATH="$HOME/bin:/usr/bin:/bin:/usr/sbin:/sbin"' > "$home/$f"
 done
-got="$(clean /usr/bin/perl -e 'alarm shift @ARGV; exec @ARGV or exit 127' 20 "$login_shell" -l -i -c 'command -v claude' </dev/null 2>/dev/null | tail -1 || true)"
-[ "$got" = "$demo/bin/claude" ] || abort "the login shell ($login_shell) would run ${got:-no} claude, not the stand-in $demo/bin/claude"
-step
-
-# Window mode: display and Mac awake, the WebKit processes of the demo window noted
-locked_now() {
-  local a b r
-  a="$(/usr/sbin/ioreg -n Root -d1 2>/dev/null)" || return 0
-  b="$(/usr/sbin/ioreg -n Root -d1 -a 2>/dev/null)" || return 0
-  pd_screen_locked "$a" "$b" && r=0 || r=$?
-  [ $r -ne 1 ]
-}
-if [ "$mode" = window ]; then
-  ( exec env -i /usr/bin/caffeinate -d -i -w "$$" ) &
-  record_proc caffeinate "$!" "/usr/bin/caffeinate -d -i -w $$" || abort "caffeinate did not start"
-  locked_now && abort "the screen is locked, or its state cannot be read"
-  wk() { /bin/ps -axww -o pid=,command= 2>/dev/null; }
-  wk_before="$(wk)" || abort "the process list cannot be read"
-  before_wc="$(pd_pick_webkit "$wk_before" WebContent)"; before_gpu="$(pd_pick_webkit "$wk_before" GPU)"
-  cockpit open || abort "cockpit-demo open failed (see $results/cockpit.out)"
-  record_proc app "$(cat "$demo/app.pid" 2>/dev/null || true)" "$bin" "$(run_age)" || abort "the demo window did not start as this run's"
-  # New since the window opened, one of each. That they belong to the demo
-  # window is inferred from the timing; macOS does not show it to this script
-  wc=""; gpu=""; n=0
-  while [ $n -lt 60 ] && { [ -z "$wc" ] || [ -z "$gpu" ]; }; do
-    /bin/sleep 1; n=$((n + 1))
-    now_list="$(wk)" || abort "the process list cannot be read"
-    wc="$(pd_pick_webkit "$now_list" WebContent | grep -vxF -f <(printf '%s\n' "$before_wc") || true)"
-    gpu="$(pd_pick_webkit "$now_list" GPU | grep -vxF -f <(printf '%s\n' "$before_gpu") || true)"
-  done
-  [ "$(printf '%s' "$wc" | grep -c . || true)" = 1 ] && [ "$(printf '%s' "$gpu" | grep -c . || true)" = 1 ] || abort "the demo window's WebKit processes were not found one each (WebContent: ${wc:-none}; GPU: ${gpu:-none}). Close other web views and run again"
-  proc_now "$wc"; record_proc wk_webcontent "$wc" "$now_cmd" || abort "WebKit process $wc is gone"
-  proc_now "$gpu"; record_proc wk_gpu "$gpu" "$now_cmd" || abort "WebKit process $gpu is gone"
-  printf 'webcontent=%s\ngpu=%s\n' "$wc" "$gpu" > "$demo/webkit.pids"
-  say "Window: app $(rec_pid app), WebContent $wc, GPU $gpu (by timing)"
-  step
-fi
+out="$(clean /usr/bin/perl -e 'alarm shift @ARGV; exec @ARGV or exit 127' 20 "$login_shell" -l -i -c 'command -v claude' </dev/null 2>/dev/null)" || abort "the login shell ($login_shell) failed to look up claude"
+got="$(printf '%s\n' "$out" | tail -1)"
+[ "$got" = "$home/bin/claude" ] || abort "the login shell ($login_shell) would run ${got:-no} claude, not the stand-in"
+check
 
 # The stand-ins, as sessions an outside supervisor starts (the seed allows it)
-count_standins() { local snap; snap="$(/bin/ps -axww -o pid=,etime=,command=)" || { echo 0; return; }; pd_pids_of "$snap" "$standin" | grep -c . || true; }
 for i in $(jot "$agents"); do
-  name="perf $(printf %02d "$i")"
-  out="$(cli "$PD_CLI_TIMEOUT_S" session_create "$(json profile claude cwd "$demo/work" name "$name" role "perf stand-in")" 2>&1)" || abort "session_create for $name failed: $(echo "$out" | head -c 300)"
-  step
+  out="$(cli "$PD_CLI_TIMEOUT_S" session_create "$(json profile claude cwd "$home/work" name "perf $(printf %02d "$i")" role "perf stand-in")" 2>&1)" || abort "session_create $i failed: $(printf '%s' "$out" | head -c 300)"
+  check
 done
-n=0; while [ "$(count_standins)" -lt "$agents" ] && [ $n -lt 60 ]; do /bin/sleep 1; n=$((n + 1)); done
+n=0; while [ "$(count_standins)" -lt "$agents" ] && [ $n -lt 60 ]; do /bin/sleep 1; n=$((n + 1)); check; done
 have="$(count_standins)"
-[ "$have" -ge "$agents" ] || abort "only $have of $agents stand-ins started (see $demo/harness.out)"
+[ "$have" -ge "$agents" ] || abort "only $have of $agents stand-ins started (see $home/harness.out)"
 say "Stand-ins: $have"
 
-# The driver and the sampler, clean, recorded by their exact command
-( exec env -i HOME="$demo" PATH=/usr/bin:/bin:/usr/sbin:/sbin LANG=en_US.UTF-8 PERF_DEMO_HOME="$demo" /bin/bash "$here/run.sh" _drive "$token" >> "$demo/driver.out" 2>&1 ) &
-record_proc driver "$!" "/bin/bash $here/run.sh _drive $token" || abort "the driver did not start"
-( exec env -i HOME="$demo" PATH=/usr/bin:/bin:/usr/sbin:/sbin LANG=en_US.UTF-8 /bin/bash "$here/sample.sh" "$demo" "$csv" 5 >> "$demo/sampler.out" 2>&1 ) &
-record_proc sampler "$!" "/bin/bash $here/sample.sh $demo $csv 5" || abort "the sampler did not start"
+# The driver and the sampler, clean
+( exec env -i HOME="$home" PATH=/usr/bin:/bin:/usr/sbin:/sbin LANG=en_US.UTF-8 /bin/bash "$here/run.sh" _drive "$home" >> "$home/driver.out" 2>&1 ) &
+( exec env -i HOME="$home" PATH=/usr/bin:/bin:/usr/sbin:/sbin LANG=en_US.UTF-8 /bin/bash "$here/sample.sh" "$home" "$results" >> "$home/sampler.out" 2>&1 ) &
+/bin/sleep 2
+one_of "$drive_cmd" >/dev/null || abort "the driver did not start (see $home/driver.out)"
+one_of "$sample_cmd" >/dev/null || abort "the sampler did not start (see $home/sampler.out)"
 
-# The watch: round 1's aborts and the run's own processes, every 15 s, until
-# the time is up (the watchdog keeps the Mac's limits, the budget and the deadline)
+# The watch, every PD_WATCH_S seconds until the time is up
 start=$(date +%s); end=$((start + minutes * 60)); [ "$end" -le "$deadline" ] || end=$deadline
-idled=0; last_switches=""; switches_since=$start
+idled=0
 say "Running until $(date -r "$end" +%H:%M:%S)"
 while [ "$(date +%s)" -lt "$end" ]; do
-  /bin/sleep 15 & wait $!
+  /bin/sleep "$PD_WATCH_S" & wait $!
+  check
   el=$(( $(date +%s) - start ))
-  step
-  for p in harness runner driver sampler; do rec_ok "$p" || abort "the demo's $p is gone (see $demo/$p.out)"; done
+  [ "$(one_of "$bin --runner")" = "$runner" ] || abort "the demo's runner is gone or changed"
+  [ "$(one_of "$bin --harness")" = "$service" ] || abort "the demo's service is gone or changed"
+  one_of "$drive_cmd" >/dev/null || abort "the driver ended (see $home/driver.out)"
+  one_of "$sample_cmd" >/dev/null || abort "the sampler ended (see $home/sampler.out)"
+  # Progress: a busy driver logs a line each cycle (one session_list and its
+  # groups of assigns, each call at most 60 s); the sampler a row each 5 s
+  if [ $idled = 0 ] && [ "$load" = busy ] && [ $el -ge 300 ]; then
+    m="$(/usr/bin/stat -f %m "$home/driver.out" 2>/dev/null)" && [ $(( $(date +%s) - m )) -le 300 ] || abort "the driver logged no cycle for 300 s"
+  fi
+  if [ $el -ge 30 ]; then
+    m="$(/usr/bin/stat -f %m "$csv" 2>/dev/null)" && [ $(( $(date +%s) - m )) -le 30 ] || abort "the sampler wrote no row for 30 s"
+  fi
   have="$(count_standins)"
   [ "$have" -ge "$agents" ] || abort "a stand-in ended: $have of $agents run"
-  s="$(store_state)" || abort "the store: $s"
-  connectors_off || abort "the demo's memory or Slack state is on or unreadable"
+  s="$(store_state up)" || abort "the store: $s"
+  connectors_off || abort "the demo's memory or Slack state is not plainly off"
   if [ -n "$idle_after" ] && [ $idled = 0 ] && [ $el -ge $((idle_after * 60)) ]; then
-    sed -i '' 's/^mode=.*/mode=idle/' "$demo/perf.conf"; idled=1; say "Load: idle from now"
+    sed -i '' 's/^mode=.*/mode=idle/' "$home/perf.conf"; idled=1; say "Load: idle from now"
   fi
   if [ "$mode" = window ]; then
     locked_now && abort "the screen locked, or its state cannot be read"
-    for p in app wk_webcontent wk_gpu caffeinate; do rec_ok "$p" || abort "the window's $p process is gone"; done
-    front_pid="$(lsappinfo info -only pid "$(lsappinfo front)" 2>/dev/null | sed -n 's/.*"pid"=\([0-9]*\).*/\1/p' || true)"
-    [ "$front_pid" = "$(rec_pid app)" ] || abort "the demo window is not in front (front pid ${front_pid:-unknown}); it must stay uncovered and untouched"
-    # The page's own readings arrive with MCR-338 (sample.sh's page_* columns): used when present
-    page="$(tail -1 "$csv" | awk -F, -v h="$(head -1 "$csv")" 'BEGIN { n = split(h, c, ","); for (i = 1; i <= n; i++) at[c[i]] = i } { print $(at["page_hidden"]) "," $(at["page_switches"]) }')"
-    [ "${page%,*}" = 1 ] && abort "the page reports itself hidden (throttled)"
-    sw="${page#*,}"
-    if [ -n "$sw" ]; then
-      if [ "$sw" != "$last_switches" ]; then last_switches="$sw"; switches_since=$(date +%s)
-      elif [ $(( $(date +%s) - switches_since )) -gt 150 ]; then abort "the page driver stopped switching sessions"; fi
-    fi
+    [ "$(one_of "$bin")" = "$app" ] || abort "the demo window's process is gone"
+    for p in "$wc" "$gpu"; do /bin/ps -p "$p" -o command= 2>/dev/null | grep -q com.apple.WebKit || abort "WebKit process $p is gone"; done
+    front="$(lsappinfo info -only pid "$(lsappinfo front)" 2>/dev/null | sed -n 's/.*"pid"=\([0-9]*\).*/\1/p' || true)"
+    [ "$front" = "$app" ] || abort "the demo window is not in front (front pid ${front:-unknown}); it must stay uncovered and untouched"
   fi
-  if [ $((el % 60)) -lt 15 ]; then say "ok $((el / 60)) min: $(tail -1 "$csv" | cut -d, -f1-3)"; fi
+  if [ $((el % 60)) -lt "$PD_WATCH_S" ]; then say "ok $((el / 60)) min: $(tail -1 "$csv" | cut -d, -f1-3)"; fi
 done
 say "DONE"
