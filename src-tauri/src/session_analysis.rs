@@ -610,10 +610,10 @@ mod tests {
         }
         (i, root, db)
     }
-    /// A change a query sees, saved or not, ends the cursors of the pages
-    /// before it (MCR-332 review 18324, 2).
+    /// A change a query sees ends the cursors of the pages before it
+    /// (MCR-332 review 18324, 2).
     #[test]
-    fn a_deferred_append_ends_the_cursor() {
+    fn an_append_ends_the_cursor() {
         let (mut i, root, _) = fixture();
         let transcript = root.join("home/.claude/projects/demo/b.jsonl");
         let more = |text: &str| {
@@ -628,7 +628,6 @@ mod tests {
             }
             query(i, &grant(), "find_sessions", args)
         };
-        // An append saved at once, then one whose save waits (within 10 s)
         more("first");
         i.scan(&root.join("home"), None);
         let first = page(&mut i, None).unwrap();
@@ -640,7 +639,6 @@ mod tests {
         more("second");
         i.scan(&root.join("home"), None);
         assert_eq!(i.summary_of("claude", "b").unwrap().event_count, before + 1, "the append is shown");
-        assert_eq!(i.analysis_coverage()["pendingFiles"], 1, "its save waits");
         let refused = page(&mut i, Some(&cursor)).unwrap_err();
         assert!(refused.contains("Cursor expired"), "{refused}");
         fs::remove_dir_all(root).unwrap();

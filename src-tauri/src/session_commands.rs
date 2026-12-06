@@ -17,13 +17,6 @@ impl Default for SessionState {
         Self { index: Arc::new(Mutex::new(sessions::Index::shared())), journal: Arc::default() }
     }
 }
-/// Saves what the index read but has not saved yet, before the app exits:
-/// at most one wait for another SQLite writer (MCR-332 review 18395, 1).
-pub fn flush_on_exit(state: &SessionState) {
-    if let Ok(mut index) = state.index.lock() {
-        index.flush();
-    }
-}
 fn allowed(access: &AccessState) -> Result<(), String> {
     if access
         .access
