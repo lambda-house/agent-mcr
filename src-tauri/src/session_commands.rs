@@ -6,10 +6,16 @@ use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 
-#[derive(Default)]
 pub struct SessionState {
     pub index: Arc<Mutex<sessions::Index>>,
     journal: Arc<Mutex<JournalStamps>>,
+}
+impl Default for SessionState {
+    /// The app's one index: its commands and the analysis scanner share a
+    /// walk younger than `sessions::SCAN_REUSE` (MCR-332).
+    fn default() -> Self {
+        Self { index: Arc::new(Mutex::new(sessions::Index::shared())), journal: Arc::default() }
+    }
 }
 fn allowed(access: &AccessState) -> Result<(), String> {
     if access
@@ -174,19 +180,42 @@ pub struct JournalSince {
 
 type RowStamps = HashMap<String, [u8; 32]>;
 
-/// Recent revisions retain only source paths and hashes, never summaries or events.
+/// What tells a row changed: the index's revision of its file and whether
+/// it shows as stale, which turns with the clock alone (MCR-332). Revisions
+/// are unique in this process; the process's own start time keeps a stamp
+/// held from another run of the app from matching.
+fn row_stamp(revision: u64, stale: bool) -> [u8; 32] {
+    static PROCESS: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+    let process = PROCESS.get_or_init(|| {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default()
+    });
+    let mut stamp = [0u8; 32];
+    stamp[..16].copy_from_slice(&process.to_le_bytes());
+    stamp[16..24].copy_from_slice(&revision.to_le_bytes());
+    stamp[24] = u8::from(stale);
+    stamp
+}
+
+/// Recent revisions retain only source paths and row stamps, never summaries or events.
 #[derive(Default)]
 struct JournalStamps(VecDeque<(String, RowStamps)>);
 
 impl JournalStamps {
+    /// A snapshot made by a scan carries each row's revision, and no row is
+    /// serialised or hashed (MCR-332); one made otherwise is hashed row by row.
     fn since(&mut self, mut snapshot: sessions::Snapshot, held: Option<&str>) -> Result<JournalSince, serde_json::Error> {
         let mut rows = RowStamps::with_capacity(snapshot.sessions.len());
         let mut encoded = Vec::new();
         let mut digest = Sha256::new();
-        for session in &snapshot.sessions {
-            encoded.clear();
-            serde_json::to_writer(&mut encoded, session)?;
-            let hash: [u8; 32] = Sha256::digest(&encoded).into();
+        let revised = snapshot.revisions.len() == snapshot.sessions.len();
+        for (n, session) in snapshot.sessions.iter().enumerate() {
+            let hash = if revised {
+                row_stamp(snapshot.revisions[n], session.status == "stale")
+            } else {
+                encoded.clear();
+                serde_json::to_writer(&mut encoded, session)?;
+                Sha256::digest(&encoded).into()
+            };
             digest.update(hash);
             rows.insert(session.source.clone(), hash);
         }
@@ -550,7 +579,67 @@ mod picked_tests {
         Snapshot {
             sessions, errors: Vec::new(), scanned_files: 2, indexed_at, pending_files: 0,
             cache_path: None, restored_files: 0, bytes_read, current_directory: "/home/w".into(),
+            revisions: Vec::new(),
         }
+    }
+
+    fn revised(sessions: Vec<(Session, u64)>, indexed_at: u64) -> Snapshot {
+        let (sessions, revisions) = sessions.into_iter().unzip();
+        Snapshot { revisions, ..snapshot(sessions, indexed_at, 0) }
+    }
+
+    /// The scenarios of the two hash tests above, stamped by revision
+    /// (MCR-332): the same replies, positions and removals.
+    #[test]
+    fn revision_stamps_give_the_deltas_of_the_row_hashes() {
+        let a = session("claude", "a");
+        let b = session("codex", "b");
+        let c = session("codex", "c");
+        let mut b3 = b.clone();
+        b3.modified = 3;
+        // Each step: the rows with their revisions, the stamp held (an
+        // index into the replies so far, or none) and the pending count
+        type Step = (Vec<(Session, u64)>, Option<usize>, usize);
+        let steps: Vec<Step> = vec![
+            (vec![(a.clone(), 1), (b.clone(), 2), (c.clone(), 3)], None, 0),
+            (vec![(a.clone(), 1), (b.clone(), 2), (c.clone(), 3)], Some(0), 0),
+            (vec![(b3.clone(), 4), (a.clone(), 1)], Some(0), 0),
+            (vec![(b3.clone(), 4), (a.clone(), 1)], Some(2), 1),
+        ];
+        let mut by_hash = JournalStamps::default();
+        let mut by_revision = JournalStamps::default();
+        let (mut hashed, mut revisioned): (Vec<String>, Vec<String>) = (vec![], vec![]);
+        for (rows, held, pending) in steps {
+            let mut plain = snapshot(rows.iter().map(|(s, _)| s.clone()).collect(), 1, 0);
+            plain.pending_files = pending;
+            let mut stamped = revised(rows, 1);
+            stamped.pending_files = pending;
+            let x = by_hash.since(plain, held.map(|h| hashed[h].as_str())).unwrap();
+            let y = by_revision.since(stamped, held.map(|h| revisioned[h].as_str())).unwrap();
+            assert_eq!(x.snapshot.is_some(), y.snapshot.is_some());
+            assert_eq!(x.positions, y.positions);
+            assert_eq!(x.removed, y.removed);
+            let sources = |s: &Option<Snapshot>| s.as_ref().map(|s| s.sessions.iter().map(|s| s.source.clone()).collect::<Vec<_>>());
+            assert_eq!(sources(&x.snapshot), sources(&y.snapshot));
+            assert_eq!(x.stamp == hashed.last().cloned().unwrap_or_default(), y.stamp == revisioned.last().cloned().unwrap_or_default());
+            hashed.push(x.stamp);
+            revisioned.push(y.stamp);
+        }
+        // A row turning stale with the clock is a change, with no new revision
+        let mut journal = JournalStamps::default();
+        let first = journal.since(revised(vec![(a.clone(), 7)], 1), None).unwrap();
+        assert!(journal.since(revised(vec![(a.clone(), 7)], 2), Some(&first.stamp)).unwrap().snapshot.is_none());
+        let mut stale = a.clone();
+        stale.status = "stale".into();
+        let turned = journal.since(revised(vec![(stale, 7)], 3), Some(&first.stamp)).unwrap();
+        assert_eq!(turned.positions, Some(vec![0]));
+        // Evicted stamps reset to a full snapshot, as with hashes
+        let mut journal = JournalStamps::default();
+        let initial = journal.since(revised(vec![(a.clone(), 1)], 1), None).unwrap();
+        for revision in 2..=5 {
+            journal.since(revised(vec![(a.clone(), revision)], 1), None).unwrap();
+        }
+        assert!(journal.since(revised(vec![(a, 5)], 1), Some(&initial.stamp)).unwrap().positions.is_none());
     }
 
     #[test]
