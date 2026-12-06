@@ -86,7 +86,7 @@ impl Usage {
         }
     }
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Event {
     pub seq: u64,
@@ -96,6 +96,21 @@ pub struct Event {
     pub tool: Option<String>,
     #[serde(default)]
     pub fact: Option<ToolFact>,
+}
+/// Tests count the copies an event read makes (MCR-332 review 18361, 4).
+impl Clone for Event {
+    fn clone(&self) -> Self {
+        #[cfg(test)]
+        tests::EVENT_COPIES.with(|n| n.set(n.get() + 1));
+        Self {
+            seq: self.seq,
+            at: self.at.clone(),
+            kind: self.kind.clone(),
+            text: self.text.clone(),
+            tool: self.tool.clone(),
+            fact: self.fact.clone(),
+        }
+    }
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -400,8 +415,19 @@ struct Indexed {
     caught_up: bool,
     prefix_hash: u64,
     tail_hash: u64,
+    /// SQLite still holds the rows of the file before a reset: the next save
+    /// replaces them. It stays set until a save succeeds.
     #[serde(skip)]
     reset: bool,
+    /// `read` reset the item since the scan last asked: a reset seen now,
+    /// not one still waiting for its save (MCR-332 review 18361, 3).
+    #[serde(skip)]
+    reset_seen: bool,
+    /// Records `read` gave the parser since the scan last asked; a record
+    /// the parser skips (Claude's `progress`) is not counted, as it changes
+    /// no row (MCR-332 review 18361, 3).
+    #[serde(skip)]
+    parsed: u64,
     #[serde(skip)]
     dirty: bool,
     /// The event tail and parser maps are in the persisted checkpoint.
@@ -495,6 +521,8 @@ impl Indexed {
             prefix_hash: 0,
             tail_hash: 0,
             reset: false,
+            reset_seen: false,
+            parsed: 0,
             dirty: false,
             parked: false,
             saved_at: None,
@@ -981,6 +1009,7 @@ impl Indexed {
         if self.parser_version != PARSER_VERSION {
             *self = Self::new(path, &self.session.provider);
             self.reset = true;
+            self.reset_seen = true;
         }
         if fs::symlink_metadata(path)
             .map_err(|e| e.to_string())?
@@ -1013,6 +1042,7 @@ impl Indexed {
         {
             *self = Self::new(path, &self.session.provider);
             self.reset = true;
+            self.reset_seen = true;
         } else if self.parked {
             // An unchanged transcript returned above. An append needs its exact
             // deduplication state and event tail, so reload just this checkpoint.
@@ -1078,6 +1108,7 @@ impl Indexed {
                 _ => true,
             };
             if relevant {
+                self.parsed += 1;
                 match serde_json::from_slice(&line) {
                     Ok(r) => self.row(r),
                     Err(_) => self.session.malformed_lines += 1,
@@ -1223,6 +1254,23 @@ const CHECKPOINT_EVERY: Duration = Duration::from_secs(10);
 /// How many recently grown transcripts keep their event tail and parser maps
 /// loaded, so an append does not reload the checkpoint from SQLite (MCR-332).
 const HOT_FILES: usize = 8;
+/// How long into a walk transcripts are read and saves begun. A save waits
+/// up to SQLite's busy timeout (3 s) for another writer, with the grant and
+/// index locks held, so a walk begins no save after one failed (`Writes`).
+const BUDGET: Duration = Duration::from_millis(750);
+/// The saves one walk may still begin (MCR-332 review 18361, 2): none after
+/// one failed, and none after `BUDGET` but the save of a transcript it began
+/// reading in time, as before MCR-332. So a walk waits for a held write at
+/// most once. What is not saved stays dirty and listed for the next walk.
+struct Writes {
+    began: Instant,
+    failed: bool,
+}
+impl Writes {
+    fn open(&self, after_read: bool) -> bool {
+        !self.failed && (after_read || self.began.elapsed() < BUDGET)
+    }
+}
 #[derive(Default)]
 pub struct Index {
     files: HashMap<PathBuf, Indexed>,
@@ -1242,6 +1290,10 @@ pub struct Index {
     hot: VecDeque<PathBuf>,
     revisions: u64,
     counters: ScanCounters,
+    /// Tells this opening of the index from any other, in this process or
+    /// another: the generation saved lags the one in memory, so a reopened
+    /// index can reach a generation again (MCR-332 review 18361, 5).
+    opening: String,
 }
 /// What the last walk found, for the scans that reuse it.
 struct Walked {
@@ -1283,6 +1335,18 @@ pub struct Snapshot {
     /// Empty when the snapshot was not made by a scan.
     #[serde(skip)]
     pub revisions: Vec<u64>,
+}
+/// A loaded transcript's events not in SQLite yet, in order, and whether
+/// SQLite's rows for it are of the file before a reset not saved yet.
+/// Readers of SQLite events add these, so they are never behind the last
+/// scan and never write under the grant and index locks (MCR-332 review
+/// 18324, 3). Borrowed: a reader copies only the events it returns (review
+/// 18361, 4).
+fn unsaved<'a>(files: &'a HashMap<PathBuf, Indexed>, path: &Path) -> (bool, &'a [Event]) {
+    match files.get(path) {
+        Some(i) if i.dirty => (i.reset, &i.session.pending_events),
+        _ => (false, &[]),
+    }
 }
 /// Lists the transcripts below `root`. Whatever could not be listed (a
 /// folder, an entry, an entry's type) is an error, so the scan prunes
@@ -1389,6 +1453,9 @@ impl Index {
             .map_err(|e: std::num::ParseIntError| e.to_string())?;
         self.restored_files = restored.len();
         self.files = restored;
+        static OPENINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let now = std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        self.opening = format!("{}:{now}:{}", std::process::id(), OPENINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         self.database_path = Some(path.into());
         self.database = Some(db);
         Ok(())
@@ -1413,6 +1480,10 @@ impl Index {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn counters(&self) -> ScanCounters {
         self.counters
+    }
+    /// This opening of the index; analysis cursors are bound to it.
+    pub fn opening(&self) -> &str {
+        &self.opening
     }
     /// Saves one transcript's checkpoint, its new events and the generation
     /// in one transaction. It stays loaded: the caller parks it unless it is hot.
@@ -1467,35 +1538,39 @@ impl Index {
             self.hot.push_back(path.to_path_buf());
         }
     }
+    /// Saves a transcript in a walk if `writes` still allows a save; true
+    /// when it is saved. A failed save closes `writes` for the rest of the
+    /// walk. The caller keeps an unsaved one listed.
+    fn persist(&mut self, path: &Path, writes: &mut Writes, after_read: bool, errors: &mut Vec<String>) -> bool {
+        if !writes.open(after_read) {
+            return false;
+        }
+        match self.checkpoint(path) {
+            Ok(()) => true,
+            Err(e) => {
+                writes.failed = true;
+                errors.push(format!("Persist {}: {e}", path.display()));
+                false
+            }
+        }
+    }
     /// Parks the hot transcripts beyond `HOT_FILES`, oldest first, after
-    /// saving one that waits for a save. One whose save fails stays listed
-    /// and loaded, and is tried again at the next walk; so the list exceeds
-    /// `HOT_FILES` only while saves fail.
-    fn trim(&mut self, errors: &mut Vec<String>) {
-        let mut failed = vec![];
+    /// saving one that waits for a save. One that is not saved (its save
+    /// failed, or the walk may begin no more saves) stays listed and loaded,
+    /// and is tried again at the next walk; so the list exceeds `HOT_FILES`
+    /// only while saves fail or walks have no time left for them.
+    fn trim(&mut self, writes: &mut Writes, errors: &mut Vec<String>) {
+        let mut kept = vec![];
         while self.hot.len() > HOT_FILES {
             let Some(cold) = self.hot.pop_back() else { break };
-            if self.files.get(&cold).is_some_and(|i| i.dirty) {
-                if let Err(e) = self.checkpoint(&cold) {
-                    errors.push(format!("Persist {}: {e}", cold.display()));
-                    failed.push(cold);
-                    continue;
-                }
+            if self.files.get(&cold).is_some_and(|i| i.dirty) && !self.persist(&cold, writes, false, errors) {
+                kept.push(cold);
+                continue;
             }
             self.park(&cold);
         }
-        for cold in failed.into_iter().rev() {
+        for cold in kept.into_iter().rev() {
             self.hot.push_back(cold);
-        }
-    }
-    /// A loaded transcript's events not in SQLite yet, and whether SQLite's
-    /// rows for it are of the file before a reset not saved yet. Readers of
-    /// SQLite events add these, so they are never behind the last scan and
-    /// never write under the grant and index locks (MCR-332 review 18324, 3).
-    fn unsaved(&self, path: &Path) -> (bool, Vec<Event>) {
-        match self.files.get(path) {
-            Some(i) if i.dirty => (i.reset, i.session.pending_events.clone()),
-            _ => (false, Vec::new()),
         }
     }
     /// Whether any indexed session worked in `dir` (hosted terminals may start there).
@@ -1518,7 +1593,7 @@ impl Index {
         limit: usize,
     ) -> Result<Vec<Event>, String> {
         let path = self.source(provider, id)?;
-        let (replaced, unsaved) = self.unsaved(&path);
+        let (replaced, unsaved) = unsaved(&self.files, &path);
         let db = self
             .database
             .as_mut()
@@ -1539,9 +1614,11 @@ impl Index {
             .map(|r| serde_json::from_str(&r[0]).map_err(|e| e.to_string()))
             .collect::<Result<Vec<Event>, String>>()?
         };
+        // Only what the page still has room for is copied
         let last = events.last().map_or(after, |e| e.seq);
-        events.extend(unsaved.into_iter().filter(|e| e.seq > last));
-        events.truncate(limit);
+        let from = unsaved.partition_point(|e| e.seq <= last);
+        let room = limit.saturating_sub(events.len());
+        events.extend(unsaved[from..].iter().take(room).cloned());
         Ok(events)
     }
     pub fn cached_events(
@@ -1551,13 +1628,16 @@ impl Index {
         before: u64,
     ) -> Result<Option<Vec<Event>>, String> {
         let path = self.source(provider, id)?;
-        let (replaced, unsaved) = self.unsaved(&path);
+        let (replaced, unsaved) = unsaved(&self.files, &path);
         let Some(db) = &mut self.database else {
             return Ok(None);
         };
         let mut events = if replaced { Vec::new() } else { Self::recent_events(db, &path, before)? };
+        // The newest `MAX_EVENTS` unsaved ones up to `before`, copied
         let last = events.last().map_or(0, |e| e.seq);
-        events.extend(unsaved.into_iter().filter(|e| e.seq > last && e.seq <= before));
+        let to = unsaved.partition_point(|e| e.seq <= before);
+        let from = unsaved.partition_point(|e| e.seq <= last).min(to).max(to.saturating_sub(MAX_EVENTS));
+        events.extend(unsaved[from..to].iter().cloned());
         let excess = events.len().saturating_sub(MAX_EVENTS);
         events.drain(..excess);
         Ok(Some(events))
@@ -1577,7 +1657,7 @@ impl Index {
     }
     pub fn memory_events(&mut self, provider: &str, id: &str) -> Result<Vec<Event>, String> {
         let path = self.source(provider, id)?;
-        let (replaced, unsaved) = self.unsaved(&path);
+        let (replaced, unsaved) = unsaved(&self.files, &path);
         let Some(db) = &mut self.database else {
             return Ok(self
                 .detail(provider, id)?
@@ -1601,9 +1681,11 @@ impl Index {
         // Newest first, as SQLite answers; LIKE ignores ASCII case
         let first = saved.first().map_or(0, |e| e.seq);
         let mut events: Vec<Event> = unsaved
-            .into_iter()
+            .iter()
             .rev()
             .filter(|e| e.seq > first && (e.kind == "memory" || e.tool.as_ref().is_some_and(|t| t.to_ascii_lowercase().contains("memory"))))
+            .take(200)
+            .cloned()
             .collect();
         events.extend(saved);
         events.truncate(200);
@@ -1613,10 +1695,14 @@ impl Index {
         let Some((path, item)) = self.files.iter().find(|(_, i)| i.session.provider == provider && i.session.id == id) else {
             return Ok(None);
         };
-        let mut session = item.session.clone();
+        // The recent events (at most `MAX_EVENTS`), not the unsaved ones as
+        // well (MCR-332 review 18361, 4)
+        let mut session = item.session.summary();
         if item.parked {
             let db = self.database.as_mut().ok_or("Missing session database")?;
             session.events = Self::recent_events(db, path, session.event_count)?.into();
+        } else {
+            session.events = item.session.events.clone();
         }
         Ok(Some(session))
     }
@@ -1689,6 +1775,7 @@ impl Index {
         discovered.sort_by_key(|(_, _, m)| std::cmp::Reverse(m.as_ref().and_then(|m| m.modified().ok())));
         let mut pending_files = 0;
         let mut bytes_read = 0;
+        let mut writes = Writes { began, failed: false };
         for (path, provider, meta) in discovered {
             let seen = meta.as_ref().filter(|m| m.file_type().is_file()).map(Seen::of);
             if !self.files.contains_key(&path) {
@@ -1696,6 +1783,10 @@ impl Index {
                 let mut item = Indexed::new(&path, provider);
                 item.revision = self.revisions;
                 self.files.insert(path.clone(), item);
+                // Queries see the new row before it is read (the walk's
+                // time may be spent, the file unreadable): its pages are
+                // others than before (MCR-332 review 18361, 1)
+                self.generation += 1;
             }
             let item = self.files.get_mut(&path).expect("inserted above");
             // What `read` would find without opening it: the same length,
@@ -1715,16 +1806,13 @@ impl Index {
             if unchanged {
                 // It went quiet: a save it waited for is due now
                 if item.dirty {
-                    match self.checkpoint(&path) {
-                        Ok(()) if !self.hot.contains(&path) => self.park(&path),
-                        Ok(()) => {}
-                        Err(e) => {
-                            errors.push(format!("Persist {}: {e}", path.display()));
-                            self.keep_listed(&path);
-                        }
+                    if !self.persist(&path, &mut writes, false, &mut errors) {
+                        self.keep_listed(&path);
+                    } else if !self.hot.contains(&path) {
+                        self.park(&path);
                     }
                 }
-            } else if began.elapsed() < Duration::from_millis(750) {
+            } else if began.elapsed() < BUDGET {
                 // An append to a transcript already read to its end
                 let appending = item.caught_up && item.parser_version == PARSER_VERSION && !item.reset;
                 let was_parked = item.parked;
@@ -1734,7 +1822,7 @@ impl Index {
                     item.observed_size,
                     item.caught_up,
                 );
-                let old_row = (item.offset, item.session.modified);
+                let old_modified = item.session.modified;
                 // `read` may replace the item by its saved checkpoint, which
                 // holds no revision
                 let revision = item.revision;
@@ -1759,9 +1847,12 @@ impl Index {
                 }
                 // The row shows only what was parsed and the time: a byte
                 // count of an unfinished record changes neither (review
-                // 18324, 6). Any change a query can see moves the generation,
-                // saved or not, so a cursor never outlives it (review 18324, 2)
-                if item.reset || old_row != (item.offset, item.session.modified) {
+                // 18324, 6), nor does a record the parser skips, nor a reset
+                // seen before whose save is still to come (review 18361, 3).
+                // Any change a query can see moves the generation, saved or
+                // not, so a cursor never outlives it (review 18324, 2)
+                let parsed = std::mem::take(&mut item.parsed);
+                if std::mem::take(&mut item.reset_seen) || parsed > 0 || old_modified != item.session.modified {
                     self.revisions += 1;
                     item.revision = self.revisions;
                     self.generation += 1;
@@ -1778,13 +1869,10 @@ impl Index {
                     self.touch(&path);
                 }
                 if dirty && due {
-                    match self.checkpoint(&path) {
-                        Ok(()) if !self.hot.contains(&path) => self.park(&path),
-                        Ok(()) => {}
-                        Err(e) => {
-                            errors.push(format!("Persist {}: {e}", path.display()));
-                            self.keep_listed(&path);
-                        }
+                    if !self.persist(&path, &mut writes, true, &mut errors) {
+                        self.keep_listed(&path);
+                    } else if !self.hot.contains(&path) {
+                        self.park(&path);
                     }
                 }
             }
@@ -1798,7 +1886,7 @@ impl Index {
             }
             paths.push(path);
         }
-        self.trim(&mut errors);
+        self.trim(&mut writes, &mut errors);
         let present: std::collections::HashSet<_> = paths.iter().cloned().collect();
         // A failed directory enumeration must not purge previously indexed history.
         if errors.is_empty() {
@@ -1809,21 +1897,25 @@ impl Index {
                 .cloned()
                 .collect();
             for path in deleted {
+                // A deletion not begun now is made by a later walk
+                if !writes.open(false) {
+                    break;
+                }
+                let generation = self.generation + 1;
                 if let Some(db) = &mut self.database {
-                    if let Err(e) = db.execute(
-                        "DELETE FROM files WHERE path=?1",
-                        &[path.to_string_lossy().as_ref()],
-                    ) {
-                        errors.push(e.to_string());
+                    let deleted = db.transaction(|db| {
+                        db.execute("DELETE FROM files WHERE path=?1", &[path.to_string_lossy().as_ref()])?;
+                        db.execute("UPDATE analysis_meta SET generation=?1 WHERE id=1", &[&generation.to_string()])
+                    });
+                    if let Err(e) = deleted {
+                        writes.failed = true;
+                        errors.push(e);
                         continue;
                     }
                 }
                 self.files.remove(&path);
                 self.hot.retain(|p| *p != path);
-                self.generation += 1;
-                if let Some(db) = &mut self.database {
-                    let _ = db.execute("UPDATE analysis_meta SET generation=?1 WHERE id=1", &[&self.generation.to_string()]);
-                }
+                self.generation = generation;
             }
         }
         self.last_scan = chrono::Utc::now().timestamp_millis().max(0) as u64;
@@ -1956,6 +2048,16 @@ pub fn events_before(path: &Path, provider: &str, before: u64) -> Result<Vec<Eve
 mod tests {
     use super::*;
     use serde_json::json;
+    thread_local! {
+        /// Events copied on this thread (`Event::clone`).
+        pub(super) static EVENT_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    /// What `f` gives, and how many events it copied.
+    fn copied<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        EVENT_COPIES.with(|n| n.set(0));
+        let value = f();
+        (value, EVENT_COPIES.with(|n| n.get()))
+    }
     fn persistent_fixture(name: &str) -> (PathBuf, PathBuf, PathBuf) {
         let home =
             std::env::temp_dir().join(format!("mdviewer-sqlite-{name}-{}", std::process::id()));
@@ -2180,6 +2282,153 @@ mod tests {
         reopened.open_cache(&cache).unwrap();
         assert!(drain(&mut reopened, &home).sessions.iter().all(|s| s.event_count == 2));
         drop(reopened);
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// With another connection holding the write lock, a walk waits for
+    /// SQLite's busy timeout once, not once per save it has: the saves due
+    /// after reads, the quiet saves and the evictions. What it did not save
+    /// stays dirty and listed, and the next walk saves it (review 18361, 2).
+    #[test]
+    fn a_walk_waits_for_a_held_write_once() {
+        let (home, _, cache) = persistent_fixture("held");
+        let paths: Vec<_> = (0..12).map(|n| home.join(format!(".claude/projects/p{n}/s{n}.jsonl"))).collect();
+        for (n, p) in paths.iter().enumerate() {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            append(p, json!({"type":"user","cwd":home.join("repo"),"sessionId":format!("s{n}"),"message":{"content":"one"}}));
+        }
+        let grow = |p: &Path, text: &str| append(p, json!({"type":"user","message":{"content":text}}));
+        let dirty = |i: &Index| i.files.values().filter(|i| i.dirty).count();
+        let loaded = |i: &Index| i.files.values().filter(|i| !i.parked).count();
+        let mut index = Index::default();
+        index.open_cache(&cache).unwrap();
+        drain(&mut index, &home);
+        // A first append is saved at once; eight stay loaded
+        for p in &paths {
+            grow(p, "two");
+        }
+        drain(&mut index, &home);
+        let parked: Vec<_> = paths.iter().filter(|p| index.files[*p].parked).cloned().collect();
+        assert_eq!(parked.len(), paths.len() - HOT_FILES);
+        // The loaded ones grow again within ten seconds: their saves wait
+        for p in paths.iter().filter(|p| !parked.contains(p)) {
+            grow(p, "three");
+        }
+        index.scan(&home, None);
+        assert_eq!(dirty(&index), HOT_FILES);
+        // Held: the parked ones grow too, so the walk has a save due after a
+        // read, eight quiet saves and an eviction
+        let mut other = Database::open(&cache, false, false).unwrap();
+        other.batch("BEGIN IMMEDIATE").unwrap();
+        for p in &parked {
+            grow(p, "three");
+        }
+        let began = Instant::now();
+        let held = index.scan(&home, None);
+        let took = began.elapsed();
+        other.batch("ROLLBACK").unwrap();
+        drop(other);
+        assert_eq!(held.errors.iter().filter(|e| e.starts_with("Persist")).count(), 1, "{:?}", held.errors);
+        // One busy timeout (3 s), not one per save
+        assert!(took < Duration::from_secs(6), "{took:?}");
+        assert!(dirty(&index) > HOT_FILES);
+        assert!(index.files.iter().all(|(p, i)| !i.dirty || index.hot.contains(p)), "every unsaved transcript is listed");
+        assert_eq!(loaded(&index), index.hot.len());
+        // Released: the next walk saves them all and parks all but eight
+        drain(&mut index, &home);
+        assert_eq!(dirty(&index), 0);
+        assert_eq!(index.hot.len(), HOT_FILES);
+        assert_eq!(loaded(&index), HOT_FILES);
+        drop(index);
+        let mut reopened = Index::default();
+        reopened.open_cache(&cache).unwrap();
+        assert!(drain(&mut reopened, &home).sessions.iter().all(|s| s.event_count == 3));
+        drop(reopened);
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// A row gets a new revision, and the generation moves, for what it
+    /// shows: not for a record the parser skips, and once for a reset, not
+    /// again while its save is refused and retried (review 18361, 3).
+    #[test]
+    fn only_what_a_row_shows_moves_its_revision() {
+        use std::io::Write;
+        let (home, path, cache) = persistent_fixture("shown");
+        append(&path, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s1","message":{"content":"first"}}));
+        let mut index = Index::default();
+        index.open_cache(&cache).unwrap();
+        let first = drain(&mut index, &home);
+        let generation = index.generation;
+        // A record the parser skips, with the time kept
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, "{}", json!({"type":"progress","data":{"message":"working"}})).unwrap();
+        file.set_modified(modified).unwrap();
+        drop(file);
+        let skipped = index.scan(&home, None);
+        assert!(skipped.errors.is_empty(), "{:?}", skipped.errors);
+        assert_eq!(index.files[&path].observed_size, fs::metadata(&path).unwrap().len(), "read");
+        assert_eq!(serde_json::to_value(&skipped.sessions).unwrap(), serde_json::to_value(&first.sessions).unwrap());
+        assert_eq!(skipped.revisions, first.revisions);
+        assert_eq!(index.generation, generation);
+        // A reset whose save SQLite refuses: one new revision
+        index.database.as_mut().unwrap().batch("CREATE TRIGGER no_insert BEFORE INSERT ON files BEGIN SELECT RAISE(ABORT,'rejected'); END;
+            CREATE TRIGGER no_update BEFORE UPDATE ON files BEGIN SELECT RAISE(ABORT,'rejected'); END;").unwrap();
+        let replacement = path.with_extension("new");
+        fs::write(&replacement, format!("{}\n", json!({"type":"user","cwd":home.join("repo"),"sessionId":"s1","message":{"content":"replaced"}}))).unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        let reset = index.scan(&home, None);
+        assert!(reset.errors.iter().any(|e| e.contains("rejected")), "{:?}", reset.errors);
+        assert_ne!(reset.revisions, first.revisions);
+        assert!(index.generation > generation);
+        let generation = index.generation;
+        // Retried and refused again, then saved: the row is the same
+        let retried = index.scan(&home, None);
+        assert!(retried.errors.iter().any(|e| e.contains("rejected")), "{:?}", retried.errors);
+        assert_eq!(retried.revisions, reset.revisions);
+        assert_eq!(index.generation, generation);
+        index.database.as_mut().unwrap().batch("DROP TRIGGER no_insert; DROP TRIGGER no_update;").unwrap();
+        let saved = index.scan(&home, None);
+        assert!(saved.errors.is_empty(), "{:?}", saved.errors);
+        assert!(!index.files[&path].dirty && !index.files[&path].reset);
+        assert_eq!(saved.revisions, reset.revisions);
+        assert_eq!(index.generation, generation);
+        assert_eq!(index.cached_events("claude", "s1", 10).unwrap().unwrap().iter().map(|e| e.text.as_str()).collect::<Vec<_>>(), ["replaced"]);
+        drop(index);
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// A bounded read of a transcript with many unsaved events copies only
+    /// the events it returns (review 18361, 4).
+    #[test]
+    fn event_reads_copy_only_what_they_return() {
+        let (home, path, cache) = persistent_fixture("copies");
+        append(&path, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s1","message":{"content":"start"}}));
+        let mut index = Index::default();
+        index.open_cache(&cache).unwrap();
+        drain(&mut index, &home);
+        append(&path, json!({"type":"user","message":{"content":"saved at once"}}));
+        index.scan(&home, None);
+        assert!(!index.files[&path].dirty);
+        for n in 0..600 {
+            append(&path, json!({"type":"user","message":{"content":format!("unsaved {n}")}}));
+        }
+        index.scan(&home, None);
+        assert!(index.files[&path].dirty);
+        assert_eq!(index.files[&path].session.pending_events.len(), 600);
+        let count = index.files[&path].session.event_count;
+        let seqs = |events: &[Event]| events.iter().map(|e| e.seq).collect::<Vec<_>>();
+        // A saved event: nothing copied
+        let (saved, copies) = copied(|| index.analysis_events("claude", "s1", 0, 1).unwrap());
+        assert_eq!((seqs(&saved), copies), (vec![1], 0));
+        let (page, copies) = copied(|| index.analysis_events("claude", "s1", count - 3, 2).unwrap());
+        assert_eq!((seqs(&page), copies), (vec![count - 2, count - 1], 2));
+        let (recent, copies) = copied(|| index.cached_events("claude", "s1", count).unwrap().unwrap());
+        assert_eq!(seqs(&recent), (count - MAX_EVENTS as u64 + 1..=count).collect::<Vec<_>>());
+        assert_eq!(copies, MAX_EVENTS);
+        let (memory, copies) = copied(|| index.memory_events("claude", "s1").unwrap());
+        assert_eq!((memory.len(), copies), (0, 0));
+        let (detail, copies) = copied(|| index.detail("claude", "s1").unwrap().unwrap());
+        assert_eq!((detail.events.len(), copies), (MAX_EVENTS, MAX_EVENTS));
+        assert!(detail.pending_events.is_empty());
+        drop(index);
         fs::remove_dir_all(home).unwrap();
     }
     /// Bytes of an unfinished record with the time kept change no row: the

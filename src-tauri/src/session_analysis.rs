@@ -395,8 +395,10 @@ pub fn query(index: &mut Index, grant: &Grant, name: &str, args: Value) -> Resul
         .filter(|s| grant.permits(s))
         .collect();
     let selected = select(&all, &a.cohort)?;
+    // Bound to this opening of the index too: a reopened index can reach a
+    // generation again with other rows (MCR-332 review 18361, 5)
     let binding = digest(
-        &json!({"tool":name,"cohort":a.cohort,"session":a.session,"limit":limit,"grant":grant})
+        &json!({"tool":name,"cohort":a.cohort,"session":a.session,"limit":limit,"grant":grant,"index":index.opening()})
             .to_string(),
     );
     let binding = &binding[..16];
@@ -640,6 +642,97 @@ mod tests {
         assert_eq!(i.summary_of("claude", "b").unwrap().event_count, before + 1, "the append is shown");
         assert_eq!(i.analysis_coverage()["pendingFiles"], 1, "its save waits");
         let refused = page(&mut i, Some(&cursor)).unwrap_err();
+        assert!(refused.contains("Cursor expired"), "{refused}");
+        fs::remove_dir_all(root).unwrap();
+    }
+    /// A page of one session from `find_sessions`.
+    fn one(i: &mut Index, cursor: Option<&str>) -> Result<Value, String> {
+        let mut args = json!({"limit":1});
+        if let Some(c) = cursor {
+            args["cursor"] = json!(c);
+        }
+        query(i, &grant(), "find_sessions", args)
+    }
+    /// The first page and its cursor: `claude:b` comes first of the fixture's.
+    fn first_page(i: &mut Index) -> String {
+        let first = one(i, None).unwrap();
+        assert_eq!(first["data"]["sessions"][0]["session"], "claude:b");
+        first["data"]["nextCursor"].as_str().unwrap().to_string()
+    }
+    /// `claude:0`, ahead of `claude:b`, as a transcript the walk finds
+    fn new_transcript(root: &std::path::Path) -> std::path::PathBuf {
+        let path = root.join("home/.claude/projects/demo/0.jsonl");
+        fs::write(&path, format!("{}\n", json!({"type":"user","timestamp":"2026-01-01T00:04:00Z","sessionId":"0","cwd":"/work/other","message":{"content":"new"}}))).unwrap();
+        path
+    }
+    /// A transcript the walk finds is in the results before it is read: its
+    /// discovery alone ends the cursors of the pages before it (MCR-332
+    /// review 18361, 1). Here it cannot be read.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_new_transcript_ends_the_cursor() {
+        use std::os::unix::fs::PermissionsExt;
+        let (mut i, root, _) = fixture();
+        let cursor = first_page(&mut i);
+        let new = new_transcript(&root);
+        fs::set_permissions(&new, fs::Permissions::from_mode(0o000)).unwrap();
+        let scan = i.scan(&root.join("home"), None);
+        assert!(!scan.errors.is_empty());
+        assert_eq!(i.summary_of("claude", "0").unwrap().event_count, 0, "listed, not read");
+        let refused = one(&mut i, Some(&cursor)).unwrap_err();
+        assert!(refused.contains("Cursor expired"), "{refused}");
+        fs::remove_dir_all(root).unwrap();
+    }
+    /// The same when the walk's time is spent before the new transcript is
+    /// read, and nothing else changes: another connection holds the write
+    /// lock, so the quiet save of `claude:b` before it waits for the busy
+    /// timeout (MCR-332 review 18361, 1).
+    #[test]
+    fn a_new_transcript_not_read_yet_ends_the_cursor() {
+        let (mut i, root, db) = fixture();
+        let home = root.join("home");
+        // claude:b grows twice: the second save waits (within 10 s)
+        let transcript = root.join("home/.claude/projects/demo/b.jsonl");
+        for text in ["first", "second"] {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new().append(true).open(&transcript).unwrap();
+            writeln!(f, "{}", json!({"type":"user","timestamp":"2026-01-01T00:03:00Z","sessionId":"b","cwd":"/work/other","message":{"content":text}})).unwrap();
+            drop(f);
+            i.scan(&home, None);
+        }
+        assert_eq!(i.analysis_coverage()["pendingFiles"], 1, "its save waits");
+        let cursor = first_page(&mut i);
+        let events = i.summary_of("claude", "b").unwrap().event_count;
+        let new = new_transcript(&root);
+        let older = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        fs::File::options().append(true).open(&new).unwrap().set_modified(older).unwrap();
+        let mut other = crate::session_db::Database::open(&db, false, false).unwrap();
+        other.batch("BEGIN IMMEDIATE").unwrap();
+        let scan = i.scan(&home, None);
+        other.batch("ROLLBACK").unwrap();
+        drop(other);
+        assert!(scan.errors.iter().any(|e| e.contains("locked")), "{:?}", scan.errors);
+        assert_eq!(i.summary_of("claude", "b").unwrap().event_count, events, "no other change");
+        assert_eq!(i.summary_of("claude", "0").unwrap().event_count, 0, "listed, not read");
+        let refused = one(&mut i, Some(&cursor)).unwrap_err();
+        assert!(refused.contains("Cursor expired"), "{refused}");
+        fs::remove_dir_all(root).unwrap();
+    }
+    /// A cursor holds only for the opening of the index that gave it: a
+    /// reopened index can reach the same generation with other rows, as the
+    /// one saved lags the one in memory (MCR-332 review 18361, 5).
+    #[test]
+    fn a_reopened_index_ends_the_cursor() {
+        let (mut i, root, db) = fixture();
+        let cursor = first_page(&mut i);
+        assert!(one(&mut i, Some(&cursor)).is_ok());
+        let generation = i.generation;
+        drop(i);
+        let mut i = Index::default();
+        i.open_cache(&db).unwrap();
+        i.scan(&root.join("home"), None);
+        assert_eq!(i.generation, generation);
+        let refused = one(&mut i, Some(&cursor)).unwrap_err();
         assert!(refused.contains("Cursor expired"), "{refused}");
         fs::remove_dir_all(root).unwrap();
     }

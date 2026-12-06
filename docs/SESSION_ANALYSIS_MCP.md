@@ -59,7 +59,7 @@ Session identifiers are `provider:id`, for example `codex:THREAD_ID`. Common coh
 
 Session date filters select **last recorded activity**, with lifetime usage retained. `eventSince`/`eventUntil` on analysis tools select invocation timestamps; matching results may occur outside that interval. Dates must include a timezone (RFC3339). These event filters do not turn lifetime usage into interval usage.
 
-Pagination cursors bind the query, permission scope, page size and persistent index generation. If ingestion changes the generation, restart the query rather than mixing pages. Evidence IDs include a content fingerprint; changed or replaced evidence is rejected. Paste an ID into **Agent access → Evidence ID**, resolve it, then open the event in the session view.
+Pagination cursors bind the query, permission scope, page size, index generation and the opening of the index: a cursor does not hold after the app restarts or the index is reopened. If ingestion changes the generation (a changed row, or a transcript found and listed before it is read), restart the query rather than mixing pages. Evidence IDs include a content fingerprint; changed or replaced evidence is rejected. Paste an ID into **Agent access → Evidence ID**, resolve it, then open the event in the session view.
 
 ## Measurement limits
 
