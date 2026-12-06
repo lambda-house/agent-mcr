@@ -643,6 +643,36 @@ mod tests {
         assert!(refused.contains("Cursor expired"), "{refused}");
         fs::remove_dir_all(root).unwrap();
     }
+    /// A transcript replaced while SQLite refuses its save: the old history
+    /// may be paged until then, but once the save replaces it, a cursor over
+    /// the old history no longer holds (MCR-332 review 18435, 2).
+    #[test]
+    fn a_replaced_history_ends_the_cursor_after_a_failed_save() {
+        let (mut i, root, db) = fixture();
+        let home = root.join("home");
+        let transcript = home.join(".claude/projects/demo/b.jsonl");
+        let mut other = crate::session_db::Database::open(&db, false, false).unwrap();
+        other.batch("CREATE TRIGGER no_insert BEFORE INSERT ON files BEGIN SELECT RAISE(ABORT,'rejected'); END;
+            CREATE TRIGGER no_update BEFORE UPDATE ON files BEGIN SELECT RAISE(ABORT,'rejected'); END;").unwrap();
+        let rows = [
+            json!({"type":"user","timestamp":"2026-01-01T00:05:00Z","sessionId":"b","cwd":"/work/other","message":{"content":"replaced one"}}),
+            json!({"type":"user","timestamp":"2026-01-01T00:05:01Z","sessionId":"b","cwd":"/work/other","message":{"content":"replaced two"}}),
+        ];
+        let replacement = transcript.with_extension("new");
+        fs::write(&replacement, rows.iter().map(|v| format!("{v}\n")).collect::<String>()).unwrap();
+        fs::rename(&replacement, &transcript).unwrap();
+        let refused = i.scan(&home, None);
+        assert!(refused.errors.iter().any(|e| e.contains("rejected")), "{:?}", refused.errors);
+        let page = query(&mut i, &grant(), "get_session", json!({"session":"claude:b","limit":1})).unwrap();
+        let cursor = page["data"]["nextCursor"].as_str().unwrap().to_string();
+        other.batch("DROP TRIGGER no_insert; DROP TRIGGER no_update;").unwrap();
+        drop(other);
+        let saved = i.scan(&home, None);
+        assert!(saved.errors.is_empty(), "{:?}", saved.errors);
+        let refused = query(&mut i, &grant(), "get_session", json!({"session":"claude:b","limit":1,"cursor":cursor})).unwrap_err();
+        assert!(refused.contains("Cursor expired"), "{refused}");
+        fs::remove_dir_all(root).unwrap();
+    }
     /// A page of one session from `find_sessions`.
     fn one(i: &mut Index, cursor: Option<&str>) -> Result<Value, String> {
         let mut args = json!({"limit":1});

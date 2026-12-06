@@ -995,20 +995,20 @@ impl Indexed {
         self.parked = true;
     }
 
-    fn read(&mut self, path: &Path, db: Option<&mut Database>) -> Result<u64, String> {
+    /// Reads what the transcript added; `counted` gets the metadata calls
+    /// made and the file opened, if it opened (MCR-332 review 18435, 5).
+    fn read(&mut self, path: &Path, db: Option<&mut Database>, counted: &mut ScanCounters) -> Result<u64, String> {
         if self.parser_version != PARSER_VERSION {
             *self = Self::new(path, &self.session.provider);
             self.reset = true;
             self.reset_seen = true;
         }
-        if fs::symlink_metadata(path)
-            .map_err(|e| e.to_string())?
-            .file_type()
-            .is_symlink()
-        {
+        let link = fs::symlink_metadata(path);
+        counted.stats += 1;
+        if link.map_err(|e| e.to_string())?.file_type().is_symlink() {
             return Err("Transcript replaced by a symlink".into());
         }
-        let (mut file, meta) = open_transcript_with(path)?;
+        let (mut file, meta) = open_transcript_with(path, counted)?;
         let Seen { modified, identity, .. } = Seen::of(&meta);
         let replaced = !self.identity.is_empty() && self.identity != identity;
         if !replaced
@@ -1444,16 +1444,16 @@ impl Index {
     }
     /// Saves one transcript's checkpoint, its new events and the generation
     /// in one transaction, and parks it: the walk that read it saves it, so
-    /// nothing stays loaded across walks (MCR-332). The generation is the one
-    /// the scan moved, saved as it is.
+    /// nothing stays loaded across walks (MCR-332).
     fn checkpoint(&mut self, path: &Path) -> Result<(), String> {
-        let generation = self.generation;
+        // A save that replaces the file's stored history (a reset) moves the
+        // generation with it, so no cursor over the old rows holds for the
+        // new ones, even when the scan that saw the reset moved it before a
+        // save that failed (MCR-332 review 18435, 2). An appending save adds
+        // rows after those a cursor pages and keeps the generation.
+        let replacing = self.files.get(path).is_some_and(|i| i.reset);
+        let generation = self.generation + u64::from(replacing);
         let item = self.files.get_mut(path).ok_or("Missing checkpoint")?;
-        // A parked item holds no events or parser maps: saving it would erase them
-        if item.parked {
-            item.dirty = false;
-            return Ok(());
-        }
         if let Some(db) = self.database.as_mut() {
             db.transaction(|db| {
                 let key=path.to_string_lossy();
@@ -1465,10 +1465,11 @@ impl Index {
                 Ok(())
             })?;
             item.park();
+            self.counters.checkpoints += 1;
         } else {
             item.session.pending_events.clear();
         }
-        self.counters.checkpoints += 1;
+        self.generation = generation;
         item.reset = false;
         item.dirty = false;
         Ok(())
@@ -1633,16 +1634,8 @@ impl Index {
             }
         }
         discovered.sort_by_key(|(_, _, m)| std::cmp::Reverse(m.as_ref().and_then(|m| m.modified().ok())));
-        // A walk whose listing had an error prunes nothing; read and save
-        // errors say nothing of which files are there
-        let listed = errors.is_empty();
         let mut pending_files = 0;
         let mut bytes_read = 0;
-        // A write waits up to SQLite's busy timeout (3 s) for another writer,
-        // with the grant and index locks held: after one that waited and
-        // failed the walk begins no other, so it waits for a held write once
-        // (MCR-332 review 18361, 2)
-        let mut held = false;
         for (path, provider, meta) in discovered {
             let seen = meta.as_ref().filter(|m| m.file_type().is_file()).map(Seen::of);
             if !self.files.contains_key(&path) {
@@ -1693,9 +1686,7 @@ impl Index {
                         std::thread::sleep(*by);
                     }
                 }
-                self.counters.opens += 1;
-                self.counters.stats += 2;
-                match item.read(&path, self.database.as_mut()) {
+                match item.read(&path, self.database.as_mut(), &mut self.counters) {
                     Ok(bytes) => bytes_read += bytes,
                     Err(e) => errors.push(format!("{}: {e}", path.display())),
                 }
@@ -1715,20 +1706,23 @@ impl Index {
                 // A new revision, and a new generation, for what the row
                 // shows: not for bytes of an unfinished record (review 18324,
                 // 6), a record the parser skips or one that changes nothing
-                // (review 18395, 3), nor a reset seen before whose save is
-                // still to come (review 18361, 3). A reset seen now replaces
-                // the events as well. The save keeps the generation
-                if std::mem::take(&mut item.reset_seen) || item.shown() != shown {
+                // (review 18395, 3), nor a replacement with the same content
+                // (review 18435, 4). A reset seen now moves the generation
+                // (its events are others); one seen before whose save failed
+                // does not (review 18361, 3): its save does (`checkpoint`)
+                let reset_now = std::mem::take(&mut item.reset_seen);
+                if item.shown() != shown {
                     self.revisions += 1;
                     item.revision = self.revisions;
                     self.generation += 1;
                 } else {
                     item.revision = revision;
+                    if reset_now {
+                        self.generation += 1;
+                    }
                 }
-                if item.dirty && !held {
-                    let at = Instant::now();
+                if item.dirty {
                     if let Err(e) = self.checkpoint(&path) {
-                        held = at.elapsed() >= WAITED;
                         errors.push(format!("Persist {}: {e}", path.display()));
                     }
                 }
@@ -1745,8 +1739,14 @@ impl Index {
             paths.push(path);
         }
         let present: std::collections::HashSet<_> = paths.iter().cloned().collect();
-        // A failed directory enumeration must not purge previously indexed history.
-        if listed {
+        // A failed directory enumeration must not purge previously indexed
+        // history; as on main, nor does a walk with any other error
+        if errors.is_empty() {
+            // A deletion waits up to SQLite's busy timeout (3 s) for another
+            // writer, with the grant and index locks held: after one that
+            // waited and failed the walk begins no other (MCR-332 review
+            // 18361, 2; main waited for each)
+            let mut held = false;
             let deleted: Vec<_> = self
                 .files
                 .keys()
@@ -1845,10 +1845,11 @@ impl Index {
 /// symlink and without waiting (`O_NONBLOCK`), checked again once open, so a
 /// named pipe put in an agent's folder never holds the index (MCR-149).
 fn open_transcript(path: &Path) -> Result<File, String> {
-    open_transcript_with(path).map(|(file, _)| file)
+    open_transcript_with(path, &mut ScanCounters::default()).map(|(file, _)| file)
 }
-/// `open_transcript` with the open file's metadata, asked once.
-fn open_transcript_with(path: &Path) -> Result<(File, fs::Metadata), String> {
+/// `open_transcript` with the open file's metadata, asked once; `counted`
+/// gets the open and the `fstat` that were made.
+fn open_transcript_with(path: &Path, counted: &mut ScanCounters) -> Result<(File, fs::Metadata), String> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -1857,7 +1858,10 @@ fn open_transcript_with(path: &Path) -> Result<(File, fs::Metadata), String> {
         options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
     }
     let file = options.open(path).map_err(|e| e.to_string())?;
-    let meta = file.metadata().map_err(|e| e.to_string())?;
+    counted.opens += 1;
+    let meta = file.metadata();
+    counted.stats += 1;
+    let meta = meta.map_err(|e| e.to_string())?;
     if !meta.is_file() {
         return Err("Transcript is not a regular file".into());
     }
@@ -2093,9 +2097,10 @@ mod tests {
     }
 
     /// With another connection holding the write lock, a walk waits for
-    /// SQLite's busy timeout once, not once per write: after the save of
-    /// the grown transcript fails, it begins no deletion. A later walk saves
-    /// and deletes (review 18361, 2).
+    /// SQLite's busy timeout once. A save that failed is an error, so, as on
+    /// main, the walk prunes nothing; a walk with deletions only begins none
+    /// after one that waited and failed (main waited for each, and again for
+    /// its generation). A later walk saves and deletes (review 18361, 2).
     #[test]
     fn a_walk_waits_for_a_held_write_once() {
         let (home, _, cache) = persistent_fixture("held");
@@ -2107,36 +2112,177 @@ mod tests {
         let mut index = Index::default();
         index.open_cache(&cache).unwrap();
         drain(&mut index, &home);
-        // Held: one transcript grows and four are gone
-        let mut other = Database::open(&cache, false, false).unwrap();
-        other.batch("BEGIN IMMEDIATE").unwrap();
+        let held_walk = |index: &mut Index| {
+            let mut other = Database::open(&cache, false, false).unwrap();
+            other.batch("BEGIN IMMEDIATE").unwrap();
+            let began = Instant::now();
+            let scan = index.scan(&home, None);
+            let took = began.elapsed();
+            other.batch("ROLLBACK").unwrap();
+            assert_eq!(scan.errors.len(), 1, "{:?}", scan.errors);
+            // One busy timeout (3 s)
+            assert!(took < Duration::from_secs(6), "{took:?}");
+            scan
+        };
+        // A transcript grows and four are gone: the save waits and fails
         append(&paths[0], json!({"type":"user","message":{"content":"two"}}));
         for p in &paths[8..] {
             fs::remove_file(p).unwrap();
         }
-        let began = Instant::now();
-        let held = index.scan(&home, None);
-        let took = began.elapsed();
-        other.batch("ROLLBACK").unwrap();
-        drop(other);
-        assert_eq!(held.errors.len(), 1, "{:?}", held.errors);
-        assert!(held.errors[0].starts_with("Persist"), "{:?}", held.errors);
-        // One busy timeout (3 s), not one per write (main: 3 s more for
-        // each deletion and again for its generation)
-        assert!(took < Duration::from_secs(6), "{took:?}");
+        let saving = held_walk(&mut index);
+        assert!(saving.errors[0].starts_with("Persist"), "{:?}", saving.errors);
         assert!(index.files[&paths[0]].dirty);
         assert_eq!(index.files.len(), 12, "no deletion begun");
         // Released: the next walk saves and deletes
-        let released = index.scan(&home, None);
-        assert!(released.errors.is_empty(), "{:?}", released.errors);
+        let saved = index.scan(&home, None);
+        assert!(saved.errors.is_empty(), "{:?}", saved.errors);
         assert!(!index.files[&paths[0]].dirty);
         assert_eq!(index.files.len(), 8);
+        // Deletions only: the first waits and fails, no other is begun
+        for p in &paths[4..8] {
+            fs::remove_file(p).unwrap();
+        }
+        let deleting = held_walk(&mut index);
+        assert!(!deleting.errors[0].starts_with("Persist"), "{:?}", deleting.errors);
+        assert_eq!(index.files.len(), 8);
+        let released = index.scan(&home, None);
+        assert!(released.errors.is_empty(), "{:?}", released.errors);
+        assert_eq!(index.files.len(), 4);
         drop(index);
         let mut reopened = Index::default();
         reopened.open_cache(&cache).unwrap();
-        assert_eq!(reopened.files.len(), 8);
+        assert_eq!(reopened.files.len(), 4);
         assert_eq!(reopened.files[&paths[0]].session.event_count, 2);
         drop(reopened);
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// A save that waited for another writer and failed stops no other
+    /// save: the next transcript read in the walk is saved too, as on main
+    /// (review 18435, 1).
+    #[test]
+    fn a_save_that_waited_and_failed_stops_no_other() {
+        let (home, first, cache) = persistent_fixture("other");
+        let second = home.join(".claude/projects/other/second.jsonl");
+        fs::create_dir_all(second.parent().unwrap()).unwrap();
+        append(&first, json!({"type":"user","cwd":home.join("repo"),"sessionId":"a","message":{"content":"one"}}));
+        append(&second, json!({"type":"user","cwd":home.join("repo"),"sessionId":"b","message":{"content":"one"}}));
+        let mut index = Index::default();
+        index.open_cache(&cache).unwrap();
+        drain(&mut index, &home);
+        let refused = first.to_string_lossy().to_string();
+        index.database.as_mut().unwrap().batch(&format!("CREATE TRIGGER no_update BEFORE UPDATE ON files WHEN NEW.path='{refused}' BEGIN SELECT RAISE(ABORT,'rejected'); END;")).unwrap();
+        // The refused one is newer, so it is read and saved first
+        append(&second, json!({"type":"user","message":{"content":"two"}}));
+        let older = std::time::SystemTime::now() - Duration::from_secs(60);
+        fs::File::options().append(true).open(&second).unwrap().set_modified(older).unwrap();
+        append(&first, json!({"type":"user","message":{"content":"two"}}));
+        // Another writer holds the lock for 200 ms: the first save waits, then is refused
+        let (taken, held) = std::sync::mpsc::channel();
+        let writer = {
+            let cache = cache.clone();
+            std::thread::spawn(move || {
+                let mut other = Database::open(&cache, false, false).unwrap();
+                other.batch("BEGIN IMMEDIATE").unwrap();
+                taken.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(200));
+                other.batch("ROLLBACK").unwrap();
+            })
+        };
+        held.recv().unwrap();
+        let began = Instant::now();
+        let scan = index.scan(&home, None);
+        assert!(began.elapsed() >= WAITED, "the first save waited");
+        writer.join().unwrap();
+        assert_eq!(scan.errors.len(), 1, "{:?}", scan.errors);
+        assert!(scan.errors[0].contains(&refused), "{:?}", scan.errors);
+        assert!(!index.files[&second].dirty, "saved");
+        assert_eq!(index.cached_events("claude", "b", 10).unwrap().unwrap().len(), 2);
+        drop(index);
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// A walk with a read error prunes nothing, as on main: under a held
+    /// writer it begins no deletion, so it does not wait (review 18435, 3).
+    #[cfg(unix)]
+    #[test]
+    fn a_read_error_prunes_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let (home, path, cache) = persistent_fixture("unreadable");
+        let gone = home.join(".claude/projects/other/gone.jsonl");
+        fs::create_dir_all(gone.parent().unwrap()).unwrap();
+        append(&path, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s1","message":{"content":"one"}}));
+        append(&gone, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s2","message":{"content":"one"}}));
+        let mut index = Index::default();
+        index.open_cache(&cache).unwrap();
+        drain(&mut index, &home);
+        fs::remove_file(&gone).unwrap();
+        append(&path, json!({"type":"user","message":{"content":"two"}}));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        let mut other = Database::open(&cache, false, false).unwrap();
+        other.batch("BEGIN IMMEDIATE").unwrap();
+        let began = Instant::now();
+        let scan = index.scan(&home, None);
+        let took = began.elapsed();
+        other.batch("ROLLBACK").unwrap();
+        drop(other);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(scan.errors.len(), 1, "{:?}", scan.errors);
+        assert!(scan.errors[0].contains("ermission"), "{:?}", scan.errors);
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        assert!(index.files.contains_key(&gone), "pruned nothing");
+        let next = index.scan(&home, None);
+        assert!(next.errors.is_empty(), "{:?}", next.errors);
+        assert!(!index.files.contains_key(&gone));
+        drop(index);
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// A transcript replaced by a copy with the same content and time keeps
+    /// its revision (the Journal resends nothing, as main's row hash), while
+    /// the generation moves: its stored history is replaced (review 18435, 4).
+    #[test]
+    fn a_replacement_with_the_same_content_keeps_the_revision() {
+        let (home, path, cache) = persistent_fixture("copy");
+        append(&path, json!({"type":"user","timestamp":"2026-01-01T00:00:00Z","cwd":home.join("repo"),"sessionId":"s1","message":{"content":"the same"}}));
+        let mut index = Index::default();
+        index.open_cache(&cache).unwrap();
+        let first = drain(&mut index, &home);
+        let generation = index.generation;
+        let copy = path.with_extension("copy");
+        fs::copy(&path, &copy).unwrap();
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::File::options().append(true).open(&copy).unwrap().set_modified(modified).unwrap();
+        fs::rename(&copy, &path).unwrap();
+        let replaced = index.scan(&home, None);
+        assert!(replaced.errors.is_empty(), "{:?}", replaced.errors);
+        assert!(!index.files[&path].dirty && !index.files[&path].reset, "read and saved");
+        assert_eq!(serde_json::to_value(&replaced.sessions).unwrap(), serde_json::to_value(&first.sessions).unwrap());
+        assert_eq!(replaced.revisions, first.revisions);
+        assert!(index.generation > generation);
+        drop(index);
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// The counters count what happened: no save without a database, and
+    /// no open (nor `fstat`) for a transcript that could not be opened
+    /// (review 18435, 5).
+    #[cfg(unix)]
+    #[test]
+    fn counters_count_only_what_happened() {
+        use std::os::unix::fs::PermissionsExt;
+        let (home, path, _) = persistent_fixture("counted");
+        append(&path, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s1","message":{"content":"one"}}));
+        let mut index = Index::default();
+        let first = index.scan(&home, None);
+        assert!(first.errors.is_empty(), "{:?}", first.errors);
+        let c = index.counters();
+        // The walk's lstat, and read's lstat, open and fstat
+        assert_eq!((c.opens, c.stats, c.checkpoints), (1, 3, 0));
+        append(&path, json!({"type":"user","message":{"content":"two"}}));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        let refused = index.scan(&home, None);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(refused.errors.len(), 1, "{:?}", refused.errors);
+        let d = index.counters();
+        // The walk's lstat and read's lstat; the open failed
+        assert_eq!((d.opens - c.opens, d.stats - c.stats), (0, 2));
         fs::remove_dir_all(home).unwrap();
     }
     /// A transcript whose save failed is read again by the next walk, though
@@ -2250,7 +2396,9 @@ mod tests {
     }
     /// A row gets a new revision, and the generation moves, for what it
     /// shows: not for a record the parser skips, and once for a reset, not
-    /// again while its save is refused and retried (review 18361, 3).
+    /// again while its save is refused and retried (review 18361, 3). The
+    /// save that replaces the stored history at last moves the generation,
+    /// not the revision (review 18435, 2).
     #[test]
     fn only_what_a_row_shows_moves_its_revision() {
         use std::io::Write;
@@ -2293,7 +2441,9 @@ mod tests {
         assert!(saved.errors.is_empty(), "{:?}", saved.errors);
         assert!(!index.files[&path].dirty && !index.files[&path].reset);
         assert_eq!(saved.revisions, reset.revisions);
-        assert_eq!(index.generation, generation);
+        assert_eq!(index.generation, generation + 1, "the replacing save");
+        let stored = index.database.as_mut().unwrap().rows("SELECT generation FROM analysis_meta WHERE id=1", &[]).unwrap()[0][0].clone();
+        assert_eq!(stored, (generation + 1).to_string());
         assert_eq!(index.cached_events("claude", "s1", 10).unwrap().unwrap().iter().map(|e| e.text.as_str()).collect::<Vec<_>>(), ["replaced"]);
         drop(index);
         fs::remove_dir_all(home).unwrap();
@@ -2357,7 +2507,7 @@ mod tests {
         let line = fs::metadata(&path).unwrap().len();
         // As 0.2.3 (v0.2.3, sessions.rs:1045-1056) made it, with its checkpoint of that line
         let mut reading = Indexed::new(&path, "claude");
-        reading.read(&path, None).unwrap();
+        reading.read(&path, None, &mut ScanCounters::default()).unwrap();
         let mut old = serde_json::to_value(&reading).unwrap();
         old["session"]["events"] = json!([]);
         fs::create_dir_all(cache.parent().unwrap()).unwrap();
@@ -2910,19 +3060,19 @@ mod tests {
         ));
         fs::write(&path, b"{\"type\":\"user\"").unwrap();
         let mut i = Indexed::new(&path, "claude");
-        i.read(&path, None).unwrap();
+        i.read(&path, None, &mut ScanCounters::default()).unwrap();
         assert_eq!(i.offset, 0);
         fs::write(
             &path,
             b"{\"type\":\"user\",\"message\":{\"content\":\"CORE-123 hello\"}}\n",
         )
         .unwrap();
-        i.read(&path, None).unwrap();
-        i.read(&path, None).unwrap();
+        i.read(&path, None, &mut ScanCounters::default()).unwrap();
+        i.read(&path, None, &mut ScanCounters::default()).unwrap();
         assert_eq!(i.session.event_count, 1);
         assert!(i.session.tickets.contains("CORE-123"));
         fs::write(&path, b"{}\n").unwrap();
-        i.read(&path, None).unwrap();
+        i.read(&path, None, &mut ScanCounters::default()).unwrap();
         assert_eq!(i.session.event_count, 0);
         fs::remove_file(path).unwrap();
     }
@@ -2941,7 +3091,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut index = Indexed::new(&pipe, "claude");
-            let _ = tx.send((index.read(&pipe, None).is_err(), events_before(&pipe, "claude", 1).is_err()));
+            let _ = tx.send((index.read(&pipe, None, &mut ScanCounters::default()).is_err(), events_before(&pipe, "claude", 1).is_err()));
         });
         assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the index waited on a pipe"), (true, true));
     }
