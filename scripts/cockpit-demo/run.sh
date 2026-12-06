@@ -72,28 +72,40 @@ fi
 [ -f "$demo/Library/LaunchAgents" ] || echo "A file on purpose: the cockpit demo must never register a LaunchAgent." > "$demo/Library/LaunchAgents"
 echo stopped > "$config/background.state"
 
+# Two hooks for scripts/perf-demo, which starts its bench through this script:
+# COCKPIT_DEMO_PROGRAM, a program built elsewhere (its release build) in place
+# of this script's debug build, and COCKPIT_DEMO_AGENT, the stand-in copied as
+# `claude`. Neither changes a guard above or below.
+program="${COCKPIT_DEMO_PROGRAM:-}"
+agent="${COCKPIT_DEMO_AGENT:-$repo/scripts/cockpit-demo/agent.sh}"
 if [ "${1:-start}" != "open" ]; then
-  [ -d "$repo/node_modules" ] || { echo "Run npm install in $repo first"; exit 1; }
-  (cd "$repo" && npm run build >/dev/null)
-  # TAURI_CONFIG replaces the window list whole, so the demo's window is the
-  # app's own (with the macOS title bar of tauri.macos.conf.json) under another title
-  window_config="$(cd "$repo/src-tauri" && node -e '
-    const fs = require("fs");
-    const file = fs.existsSync("tauri.macos.conf.json") && process.platform === "darwin" ? "tauri.macos.conf.json" : "tauri.conf.json";
-    const w = JSON.parse(fs.readFileSync(file, "utf8")).app.windows[0];
-    process.stdout.write(JSON.stringify({ ...w, title: "COCKPIT DEMO - separate home, not your live app" }));
-  ')"
-  (cd "$repo/src-tauri" && TAURI_CONFIG="{\"identifier\":\"cc.lambdahouse.agent-mcr.demo\",\"productName\":\"Agent MCR demo\",\"app\":{\"windows\":[$window_config]}}" cargo build)
+  if [ -n "$program" ]; then
+    [ -f "$program" ] && [ -x "$program" ] || { echo "COCKPIT_DEMO_PROGRAM is not a program: $program"; exit 1; }
+  else
+    [ -d "$repo/node_modules" ] || { echo "Run npm install in $repo first"; exit 1; }
+    (cd "$repo" && npm run build >/dev/null)
+    # TAURI_CONFIG replaces the window list whole, so the demo's window is the
+    # app's own (with the macOS title bar of tauri.macos.conf.json) under another title
+    window_config="$(cd "$repo/src-tauri" && node -e '
+      const fs = require("fs");
+      const file = fs.existsSync("tauri.macos.conf.json") && process.platform === "darwin" ? "tauri.macos.conf.json" : "tauri.conf.json";
+      const w = JSON.parse(fs.readFileSync(file, "utf8")).app.windows[0];
+      process.stdout.write(JSON.stringify({ ...w, title: "COCKPIT DEMO - separate home, not your live app" }));
+    ')"
+    (cd "$repo/src-tauri" && TAURI_CONFIG="{\"identifier\":\"cc.lambdahouse.agent-mcr.demo\",\"productName\":\"Agent MCR demo\",\"app\":{\"windows\":[$window_config]}}" cargo build)
+    program="$repo/src-tauri/target/debug/agent-mcr"
+  fi
+  [ -f "$agent" ] || { echo "COCKPIT_DEMO_AGENT is not a file: $agent"; exit 1; }
   mkdir -p "$demo/bin" "$config"
   # A copy, so a later build does not replace the program the demo's runner, service and window are
-  if ! cmp -s "$repo/src-tauri/target/debug/agent-mcr" "$bin"; then
+  if ! cmp -s "$program" "$bin"; then
     clean "$bin" --stop-background >/dev/null 2>&1 || true
     # A new file, not the old one written over: macOS kills a program whose
     # file changed under the signature it remembers
     rm -f "$bin"
-    cp "$repo/src-tauri/target/debug/agent-mcr" "$bin"
+    cp "$program" "$bin"
   fi
-  cp "$repo/scripts/cockpit-demo/agent.sh" "$demo/bin/claude"
+  cp "$agent" "$demo/bin/claude"
   chmod +x "$demo/bin/claude"
   printf 'export PATH="$HOME/bin:/usr/bin:/bin:/usr/sbin:/sbin"\nexport COCKPIT_DEMO_BIN="%s"\n' "$bin" > "$demo/.zshenv"
   : > "$demo/.zshrc"
