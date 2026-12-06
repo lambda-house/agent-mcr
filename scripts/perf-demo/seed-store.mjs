@@ -6,7 +6,9 @@
 //
 //   node seed-store.mjs <config folder> [--sessions 60] [--seed 1]
 //
-// Writes <config folder>/harness-state.json, and only where none is: the
+// The config folder is <demo home>/Library/Application Support/agent-mcr of a
+// home run.sh made (it holds run.sh's marker), outside your home; anything
+// else is refused. Writes <config folder>/harness-state.json, and only where none is: the
 // service must read it before it writes its own. The caps and the layout
 // number are read from src-tauri/src/harness.rs, so a seed stays at the caps
 // when they change. If the layout changes so that the service cannot read the
@@ -16,6 +18,7 @@
 // All text is made up here (word salad from a fixed list): nothing comes
 // from a real store, transcript or person.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -38,6 +41,16 @@ while (args.length) {
   opts[key] = value;
 }
 if (!path.isAbsolute(dir)) usage('The config folder must be an absolute path.');
+// Only the config folder of a perf demo home run.sh made (its marker is there),
+// given by its physical path, outside your home: never the live config
+const suffix = path.join('Library', 'Application Support', 'agent-mcr');
+const home = dir.endsWith(path.sep + suffix) ? dir.slice(0, -(suffix.length + 1)) : '';
+const real = fs.realpathSync(os.userInfo().homedir);
+const inside = (a, b) => a === b || a.startsWith(b + path.sep);
+const marker = home && path.join(home, '.mcr-perf-demo-home');
+const plain = (p) => { try { return fs.realpathSync(p) === p; } catch { return false; } };
+if (!home || !plain(home) || !plain(dir) || inside(home, real) || inside(real, home)) usage(`Refused: ${dir} is not the config folder of a perf demo home outside your home folder.`);
+if (!fs.lstatSync(marker, { throwIfNoEntry: false })?.isFile()) usage(`Refused: ${home} has no marker of scripts/perf-demo/run.sh.`);
 const file = path.join(dir, 'harness-state.json');
 if (fs.existsSync(file)) usage(`Refused: ${file} exists. The seed goes into a fresh demo home only.`);
 
@@ -173,3 +186,5 @@ const mb = (part) => (Buffer.byteLength(JSON.stringify(part)) / 1e6).toFixed(2);
 process.stdout.write(`Seeded ${file}: ${(bytes.length / 1e6).toFixed(2)} MB, schema ${schema}; ` +
   `tasks ${Object.keys(tasks).length} (${mb(tasks)} MB), messages ${Object.keys(messages).length} (${mb(messages)} MB), ` +
   `reports ${reports.length} (${mb(reports)} MB), sessions ${ids.length} (${mb(sessions)} MB)\n`);
+// The line run.sh checks the store against, before and after the service reads it
+process.stdout.write(`SEEDED tasks=${Object.keys(tasks).length} messages=${Object.keys(messages).length} reports=${reports.length}\n`);

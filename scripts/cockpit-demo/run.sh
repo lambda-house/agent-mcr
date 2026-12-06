@@ -41,6 +41,10 @@ config="$demo/Library/Application Support/agent-mcr"
 # support folder is): the real home comes from the user database, not from $HOME.
 real_home="$(cd "$(eval echo "~$(id -un)")" && pwd -P)"
 case "$demo" in /*) ;; *) echo "COCKPIT_DEMO_HOME must be an absolute path"; exit 1;; esac
+# Letters, digits, /, _ and - only (MCR-331 review 18396): the pgrep and pkill
+# patterns below read the home as a regular expression (/tmp/demo.A matched
+# /tmp/demo-A) and .zshenv as shell text, so any other character is refused
+case "$demo" in *[!A-Za-z0-9/_-]* | *//*) echo "Refused: COCKPIT_DEMO_HOME may hold only letters, digits, /, _ and -"; exit 1;; esac
 mkdir -p "$(dirname "$demo")"
 demo_real="$(cd "$(dirname "$demo")" && pwd -P)/$(basename "$demo")"
 case "$demo_real/" in

@@ -21,7 +21,14 @@
 #     the inbox and ends after a few seconds; in idle mode a running turn ends.
 # Tool calls run in the background, so a slow answer does not stop the drawing.
 [ "${1:-}" = "--version" ] && { echo "2.0.0 (perf-demo stand-in, not Claude Code)"; exit 0; }
-: "${COCKPIT_DEMO_BIN:?run it through scripts/perf-demo/run.sh}"
+# Only in a perf demo home (run.sh's marker there), with that home's own
+# program, and with no socket but that home's: anything else is not the bench
+home_ok() {
+  [ -n "${HOME:-}" ] && [ -f "$HOME/.mcr-perf-demo-home" ] && [ ! -L "$HOME/.mcr-perf-demo-home" ] || return 1
+  [ "${COCKPIT_DEMO_BIN:-}" = "$HOME/agent-mcr-demo" ] && [ -x "$COCKPIT_DEMO_BIN" ] || return 1
+  [ -z "${AGENT_MCR_HARNESS:-}" ] || [ "$AGENT_MCR_HARNESS" = "$HOME/Library/Application Support/agent-mcr/harness.sock" ]
+}
+home_ok || { echo "perf-agent.sh: not in a perf demo home with its own program and socket: run it through scripts/perf-demo/run.sh" >&2; exit 1; }
 exec /usr/bin/perl -x "$0" "$@"
 # The Perl part: bash never reads it (a quoted here-document after exec); perl
 # -x starts at the #!perl line and stops at __END__
@@ -115,7 +122,9 @@ my @peers; my $peers_read = 0;
 sub peers {
   return @peers if time - $peers_read < 300 && @peers;
   $peers_read = time;
-  my $out = `'$bin' --harness-tool list_peers '{}' 2>/dev/null`;
+  # A list, not a shell line: the path is data
+  my $out = '';
+  if (open(my $p, '-|', $bin, '--harness-tool', 'list_peers', '{}')) { local $/; $out = <$p> // ''; close $p; }
   my %seen; @peers = grep { $_ ne $me && !$seen{$_}++ } ($out =~ /"id":\s*"([0-9a-f]{12})"/g);
   return @peers;
 }
