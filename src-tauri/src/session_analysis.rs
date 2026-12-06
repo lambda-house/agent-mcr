@@ -608,6 +608,41 @@ mod tests {
         }
         (i, root, db)
     }
+    /// A change a query sees, saved or not, ends the cursors of the pages
+    /// before it (MCR-332 review 18324, 2).
+    #[test]
+    fn a_deferred_append_ends_the_cursor() {
+        let (mut i, root, _) = fixture();
+        let transcript = root.join("home/.claude/projects/demo/b.jsonl");
+        let more = |text: &str| {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new().append(true).open(&transcript).unwrap();
+            writeln!(f, "{}", json!({"type":"user","timestamp":"2026-01-01T00:03:00Z","sessionId":"b","cwd":"/work/other","message":{"content":text}})).unwrap();
+        };
+        let page = |i: &mut Index, cursor: Option<&str>| {
+            let mut args = json!({"limit":1});
+            if let Some(c) = cursor {
+                args["cursor"] = json!(c);
+            }
+            query(i, &grant(), "find_sessions", args)
+        };
+        // An append saved at once, then one whose save waits (within 10 s)
+        more("first");
+        i.scan(&root.join("home"), None);
+        let first = page(&mut i, None).unwrap();
+        let cursor = first["data"]["nextCursor"].as_str().unwrap().to_string();
+        // Nothing changed: the cursor still holds
+        i.scan(&root.join("home"), None);
+        assert!(page(&mut i, Some(&cursor)).is_ok());
+        let before = i.summary_of("claude", "b").unwrap().event_count;
+        more("second");
+        i.scan(&root.join("home"), None);
+        assert_eq!(i.summary_of("claude", "b").unwrap().event_count, before + 1, "the append is shown");
+        assert_eq!(i.analysis_coverage()["pendingFiles"], 1, "its save waits");
+        let refused = page(&mut i, Some(&cursor)).unwrap_err();
+        assert!(refused.contains("Cursor expired"), "{refused}");
+        fs::remove_dir_all(root).unwrap();
+    }
     fn call(id: &str, at: &str) -> Value {
         json!({"type":"response_item","timestamp":at,"payload":{"type":"function_call","call_id":id,"name":"exec_command","arguments":"{\"cmd\":\"cargo test\"}"}})
     }

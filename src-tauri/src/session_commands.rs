@@ -185,15 +185,19 @@ type RowStamps = HashMap<String, [u8; 32]>;
 /// are unique in this process; the process's own start time keeps a stamp
 /// held from another run of the app from matching.
 fn row_stamp(revision: u64, stale: bool) -> [u8; 32] {
-    static PROCESS: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
-    let process = PROCESS.get_or_init(|| {
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default()
-    });
     let mut stamp = [0u8; 32];
-    stamp[..16].copy_from_slice(&process.to_le_bytes());
+    stamp[..16].copy_from_slice(&process_mark().to_le_bytes());
     stamp[16..24].copy_from_slice(&revision.to_le_bytes());
     stamp[24] = u8::from(stale);
     stamp
+}
+
+/// This process's start time: a revision means nothing in another run.
+fn process_mark() -> u128 {
+    static PROCESS: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+    *PROCESS.get_or_init(|| {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default()
+    })
 }
 
 /// Recent revisions retain only source paths and row stamps, never summaries or events.
@@ -208,6 +212,11 @@ impl JournalStamps {
         let mut encoded = Vec::new();
         let mut digest = Sha256::new();
         let revised = snapshot.revisions.len() == snapshot.sessions.len();
+        // Also with no rows, a stamp of revisions is this process's own
+        // (MCR-332 review 18324, 6)
+        if revised {
+            digest.update(process_mark().to_le_bytes());
+        }
         for (n, session) in snapshot.sessions.iter().enumerate() {
             let hash = if revised {
                 row_stamp(snapshot.revisions[n], session.status == "stale")
@@ -229,10 +238,14 @@ impl JournalStamps {
         // The scan has one row per source file. If two paths stringify to the
         // same source, send a full snapshot so both rows survive the update.
         if rows.len() == snapshot.sessions.len() {
-            if held == Some(stamp.as_str()) {
+            // Only a stamp this journal still retains is answered by a delta
+            // or by nothing: one it no longer holds (evicted, or cleared on
+            // revoke) gets the full snapshot (MCR-332 review 18324, 6)
+            let prior = self.0.iter().find(|(key, _)| Some(key.as_str()) == held).map(|(_, rows)| rows);
+            if prior.is_some() && held == Some(stamp.as_str()) {
                 return Ok(JournalSince { stamp, snapshot: None, positions, removed });
             }
-            if let Some((_, prior)) = self.0.iter().find(|(key, _)| Some(key.as_str()) == held) {
+            if let Some(prior) = prior {
                 removed.extend(prior.keys().filter(|source| !rows.contains_key(*source)).cloned());
                 removed.sort_unstable();
                 let changed = positions.insert(Vec::new());
@@ -640,6 +653,37 @@ mod picked_tests {
             journal.since(revised(vec![(a.clone(), revision)], 1), None).unwrap();
         }
         assert!(journal.since(revised(vec![(a, 5)], 1), Some(&initial.stamp)).unwrap().positions.is_none());
+    }
+
+    /// Only a retained stamp is answered by nothing or a delta, also when
+    /// it equals the new one (review 18324, 6).
+    #[test]
+    fn a_stamp_the_journal_does_not_hold_gets_the_snapshot() {
+        let a = session("claude", "a");
+        // Two runs with an empty index: the second never answers the first's stamp with nothing
+        let mut earlier = JournalStamps::default();
+        let empty = earlier.since(revised(vec![], 1), None).unwrap();
+        assert!(earlier.since(revised(vec![], 2), Some(&empty.stamp)).unwrap().snapshot.is_none());
+        let mut later = JournalStamps::default();
+        assert!(later.since(revised(vec![], 1), Some(&empty.stamp)).unwrap().snapshot.is_some());
+        // Rows hashed: the same content gives the same stamp, but one this
+        // journal does not hold still gets the snapshot
+        let mut hashed = JournalStamps::default();
+        let held = hashed.since(snapshot(vec![a.clone()], 1, 0), None).unwrap();
+        assert!(JournalStamps::default().since(snapshot(vec![a.clone()], 1, 0), Some(&held.stamp)).unwrap().snapshot.is_some());
+        // A journal cleared on revoke answers its old stamp with the snapshot
+        let mut journal = JournalStamps::default();
+        let before = journal.since(revised(vec![(a.clone(), 1)], 1), None).unwrap();
+        journal.0.clear();
+        let after = journal.since(revised(vec![(a.clone(), 1)], 1), Some(&before.stamp)).unwrap();
+        assert!(after.snapshot.is_some() && after.positions.is_none());
+        // What changed is the snapshot's own figures: an empty delta, a new stamp
+        let mut pending = revised(vec![(a, 1)], 1);
+        pending.pending_files = 1;
+        let delta = journal.since(pending, Some(&after.stamp)).unwrap();
+        assert_ne!(delta.stamp, after.stamp);
+        assert_eq!(delta.positions, Some(vec![]));
+        assert_eq!(delta.snapshot.unwrap().pending_files, 1);
     }
 
     #[test]

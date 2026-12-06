@@ -416,8 +416,10 @@ struct Indexed {
     #[serde(skip)]
     revision: u64,
 }
-/// What one `lstat` says of a transcript: enough to tell it unchanged since
-/// the last read without opening it (MCR-332).
+/// What one `lstat` says of a transcript (MCR-332). The same figures are
+/// taken to mean the same content, as `read` took them before: a rewrite in
+/// place that keeps the inode, the length and the modification time is not
+/// seen (MCR-340).
 struct Seen {
     len: u64,
     modified: u64,
@@ -1234,8 +1236,9 @@ pub struct Index {
     /// app's index uses `SCAN_REUSE` (`Index::shared`).
     pub reuse: Duration,
     walked: Option<Walked>,
-    /// Recently grown transcripts, newest first, at most `HOT_FILES`: kept
-    /// loaded after their checkpoint. A dirty file is always among them.
+    /// Recently grown transcripts, newest first, kept loaded after their
+    /// checkpoint. Every loaded transcript is listed, a dirty one too; the
+    /// list is longer than `HOT_FILES` only while saves fail (`trim`).
     hot: VecDeque<PathBuf>,
     revisions: u64,
     counters: ScanCounters,
@@ -1281,26 +1284,41 @@ pub struct Snapshot {
     #[serde(skip)]
     pub revisions: Vec<u64>,
 }
+/// Lists the transcripts below `root`. Whatever could not be listed (a
+/// folder, an entry, an entry's type) is an error, so the scan prunes
+/// nothing (MCR-332 review 18324, 1). A subfolder gone since its parent was
+/// listed is empty, not an error.
 fn walk(root: &Path, depth: usize, out: &mut Vec<PathBuf>, errors: &mut Vec<String>) {
     if depth == 0 {
         return;
     }
-    if !root.exists() {
-        return;
-    }
     let entries = match fs::read_dir(root) {
         Ok(v) => v,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
         Err(e) => {
             errors.push(format!("{}: {e}", root.display()));
             return;
         }
     };
-    for entry in entries.flatten() {
-        let Ok(t) = entry.file_type() else { continue };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                errors.push(format!("{}: {e}", root.display()));
+                continue;
+            }
+        };
+        let p = entry.path();
+        let t = match entry.file_type() {
+            Ok(t) => t,
+            Err(e) => {
+                errors.push(format!("{}: {e}", p.display()));
+                continue;
+            }
+        };
         if t.is_symlink() {
             continue;
         }
-        let p = entry.path();
         if t.is_dir() {
             walk(&p, depth - 1, out, errors);
         } else if t.is_file() && p.extension().is_some_and(|x| x == "jsonl") {
@@ -1377,7 +1395,7 @@ impl Index {
     }
     pub fn clear_cache(&mut self) -> Result<(), String> {
         if let Some(db) = &mut self.database {
-            db.batch("DELETE FROM files; UPDATE analysis_meta SET generation=generation+1 WHERE id=1; PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
+            db.batch(&format!("DELETE FROM files; UPDATE analysis_meta SET generation={} WHERE id=1; PRAGMA wal_checkpoint(TRUNCATE); VACUUM;", self.generation + 1))?;
         }
         self.generation += 1;
         self.files.clear();
@@ -1399,6 +1417,10 @@ impl Index {
     /// Saves one transcript's checkpoint, its new events and the generation
     /// in one transaction. It stays loaded: the caller parks it unless it is hot.
     fn checkpoint(&mut self, path: &Path) -> Result<(), String> {
+        // A save changes nothing a query sees (readers add what is not saved
+        // yet), so it keeps the generation the scan moved; SQLite gets it as
+        // it is, unsaved changes included
+        let generation = self.generation;
         let item = self.files.get_mut(path).ok_or("Missing checkpoint")?;
         // A parked item holds no events or parser maps: saving it would erase them
         if item.parked {
@@ -1412,13 +1434,12 @@ impl Index {
                 let json=serde_json::to_string(item).map_err(|e|e.to_string())?;
                 db.execute("INSERT INTO files(path,checkpoint) VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET checkpoint=excluded.checkpoint",&[key.as_ref(),&json])?;
                 for event in &item.session.pending_events {db.execute("INSERT OR REPLACE INTO events(path,seq,body) VALUES(?1,?2,?3)",&[key.as_ref(),&event.seq.to_string(),&serde_json::to_string(event).map_err(|e|e.to_string())?])?;}
-                db.batch("UPDATE analysis_meta SET generation=generation+1 WHERE id=1")?;
+                db.execute("UPDATE analysis_meta SET generation=?1 WHERE id=1",&[&generation.to_string()])?;
                 Ok(())
             })?;
         }
         item.session.pending_events.clear();
         item.saved_at = Some(Instant::now());
-        self.generation += 1;
         self.counters.checkpoints += 1;
         item.reset = false;
         item.dirty = false;
@@ -1433,29 +1454,49 @@ impl Index {
             }
         }
     }
-    /// Puts a transcript that grew first among the hot ones; the oldest
-    /// beyond `HOT_FILES` is saved if it waits for a save, then parked.
-    fn touch(&mut self, path: &Path, errors: &mut Vec<String>) {
+    /// Puts a transcript that grew first among the hot ones.
+    fn touch(&mut self, path: &Path) {
         self.hot.retain(|p| p != path);
         self.hot.push_front(path.to_path_buf());
+    }
+    /// Keeps a transcript whose save failed listed among the hot ones, last,
+    /// so `trim` tries again: every loaded transcript is listed (MCR-332
+    /// review 18324, 4).
+    fn keep_listed(&mut self, path: &Path) {
+        if self.database.is_some() && !self.hot.iter().any(|p| p == path) {
+            self.hot.push_back(path.to_path_buf());
+        }
+    }
+    /// Parks the hot transcripts beyond `HOT_FILES`, oldest first, after
+    /// saving one that waits for a save. One whose save fails stays listed
+    /// and loaded, and is tried again at the next walk; so the list exceeds
+    /// `HOT_FILES` only while saves fail.
+    fn trim(&mut self, errors: &mut Vec<String>) {
+        let mut failed = vec![];
         while self.hot.len() > HOT_FILES {
             let Some(cold) = self.hot.pop_back() else { break };
             if self.files.get(&cold).is_some_and(|i| i.dirty) {
                 if let Err(e) = self.checkpoint(&cold) {
                     errors.push(format!("Persist {}: {e}", cold.display()));
+                    failed.push(cold);
+                    continue;
                 }
             }
             self.park(&cold);
         }
-    }
-    /// Saves a deferred checkpoint before SQLite is asked for this
-    /// transcript's events, so a reader of the database is never behind
-    /// the last scan for want of a save (MCR-332).
-    fn flush(&mut self, path: &Path) -> Result<(), String> {
-        if self.files.get(path).is_some_and(|i| i.dirty) {
-            self.checkpoint(path)?;
+        for cold in failed.into_iter().rev() {
+            self.hot.push_back(cold);
         }
-        Ok(())
+    }
+    /// A loaded transcript's events not in SQLite yet, and whether SQLite's
+    /// rows for it are of the file before a reset not saved yet. Readers of
+    /// SQLite events add these, so they are never behind the last scan and
+    /// never write under the grant and index locks (MCR-332 review 18324, 3).
+    fn unsaved(&self, path: &Path) -> (bool, Vec<Event>) {
+        match self.files.get(path) {
+            Some(i) if i.dirty => (i.reset, i.session.pending_events.clone()),
+            _ => (false, Vec::new()),
+        }
     }
     /// Whether any indexed session worked in `dir` (hosted terminals may start there).
     pub fn knows_directory(&self, dir: &Path) -> bool {
@@ -1477,22 +1518,31 @@ impl Index {
         limit: usize,
     ) -> Result<Vec<Event>, String> {
         let path = self.source(provider, id)?;
-        self.flush(&path)?;
+        let (replaced, unsaved) = self.unsaved(&path);
         let db = self
             .database
             .as_mut()
             .ok_or("Analysis requires the persistent SQLite index")?;
-        db.rows(
-            "SELECT body FROM events WHERE path=?1 AND seq>?2 ORDER BY seq LIMIT ?3",
-            &[
-                path.to_string_lossy().as_ref(),
-                &after.to_string(),
-                &limit.min(20001).to_string(),
-            ],
-        )?
-        .into_iter()
-        .map(|r| serde_json::from_str(&r[0]).map_err(|e| e.to_string()))
-        .collect()
+        let limit = limit.min(20001);
+        let mut events = if replaced {
+            Vec::new()
+        } else {
+            db.rows(
+                "SELECT body FROM events WHERE path=?1 AND seq>?2 ORDER BY seq LIMIT ?3",
+                &[
+                    path.to_string_lossy().as_ref(),
+                    &after.to_string(),
+                    &limit.to_string(),
+                ],
+            )?
+            .into_iter()
+            .map(|r| serde_json::from_str(&r[0]).map_err(|e| e.to_string()))
+            .collect::<Result<Vec<Event>, String>>()?
+        };
+        let last = events.last().map_or(after, |e| e.seq);
+        events.extend(unsaved.into_iter().filter(|e| e.seq > last));
+        events.truncate(limit);
+        Ok(events)
     }
     pub fn cached_events(
         &mut self,
@@ -1501,11 +1551,16 @@ impl Index {
         before: u64,
     ) -> Result<Option<Vec<Event>>, String> {
         let path = self.source(provider, id)?;
-        self.flush(&path)?;
+        let (replaced, unsaved) = self.unsaved(&path);
         let Some(db) = &mut self.database else {
             return Ok(None);
         };
-        Self::recent_events(db, &path, before).map(Some)
+        let mut events = if replaced { Vec::new() } else { Self::recent_events(db, &path, before)? };
+        let last = events.last().map_or(0, |e| e.seq);
+        events.extend(unsaved.into_iter().filter(|e| e.seq > last && e.seq <= before));
+        let excess = events.len().saturating_sub(MAX_EVENTS);
+        events.drain(..excess);
+        Ok(Some(events))
     }
 
     fn recent_events(db: &mut Database, path: &Path, before: u64) -> Result<Vec<Event>, String> {
@@ -1522,7 +1577,7 @@ impl Index {
     }
     pub fn memory_events(&mut self, provider: &str, id: &str) -> Result<Vec<Event>, String> {
         let path = self.source(provider, id)?;
-        self.flush(&path)?;
+        let (replaced, unsaved) = self.unsaved(&path);
         let Some(db) = &mut self.database else {
             return Ok(self
                 .detail(provider, id)?
@@ -1537,10 +1592,22 @@ impl Index {
                 })
                 .unwrap_or_default());
         };
-        let rows=db.rows("SELECT body FROM events WHERE path=?1 AND (json_extract(body,'$.kind')='memory' OR json_extract(body,'$.tool') LIKE '%memory%') ORDER BY seq DESC LIMIT 200",&[path.to_string_lossy().as_ref()])?;
-        rows.into_iter()
+        let rows = if replaced { Vec::new() } else {
+            db.rows("SELECT body FROM events WHERE path=?1 AND (json_extract(body,'$.kind')='memory' OR json_extract(body,'$.tool') LIKE '%memory%') ORDER BY seq DESC LIMIT 200",&[path.to_string_lossy().as_ref()])?
+        };
+        let saved = rows.into_iter()
             .map(|r| serde_json::from_str(&r[0]).map_err(|e| e.to_string()))
-            .collect()
+            .collect::<Result<Vec<Event>, String>>()?;
+        // Newest first, as SQLite answers; LIKE ignores ASCII case
+        let first = saved.first().map_or(0, |e| e.seq);
+        let mut events: Vec<Event> = unsaved
+            .into_iter()
+            .rev()
+            .filter(|e| e.seq > first && (e.kind == "memory" || e.tool.as_ref().is_some_and(|t| t.to_ascii_lowercase().contains("memory"))))
+            .collect();
+        events.extend(saved);
+        events.truncate(200);
+        Ok(events)
     }
     pub fn detail(&mut self, provider: &str, id: &str) -> Result<Option<Session>, String> {
         let Some((path, item)) = self.files.iter().find(|(_, i)| i.session.provider == provider && i.session.id == id) else {
@@ -1589,9 +1656,20 @@ impl Index {
         for (relative, provider) in [(".codex/sessions", "codex"), (".claude/projects", "claude"), (".qwen/projects", "qwen")] {
             let root = home.join(relative);
             let mut found = vec![];
-            if fs::symlink_metadata(&root).is_ok_and(|m| m.file_type().is_symlink()) {
-                errors.push(format!("{} is a symlink; skipped", root.display()));
-                continue;
+            // Only a root that is not there is empty: a lookup that failed
+            // (an ancestor without search permission) is an error, and an
+            // error keeps the history (MCR-332 review 18324, 1)
+            match fs::symlink_metadata(&root) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    errors.push(format!("{} is a symlink; skipped", root.display()));
+                    continue;
+                }
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => continue,
+                Err(e) => {
+                    errors.push(format!("{}: {e}", root.display()));
+                    continue;
+                }
+                Ok(_) => {}
             }
             walk(&root, 8, &mut found, &mut errors);
             for path in found {
@@ -1620,8 +1698,12 @@ impl Index {
                 self.files.insert(path.clone(), item);
             }
             let item = self.files.get_mut(&path).expect("inserted above");
-            // What `read` would find without reading: the same length, time
-            // and file as when it was last read to its end
+            // What `read` would find without opening it: the same length,
+            // modification time and file (dev:ino; off unix, the creation
+            // time) as when it was last read to its end. Like `read` before
+            // MCR-332, this takes those to mean the same content: a rewrite
+            // in place that keeps the inode, the length and the modification
+            // time is not seen (MCR-332 review 18324, 5; MCR-340)
             let unchanged = seen.as_ref().is_some_and(|s| {
                 item.parser_version == PARSER_VERSION
                     && item.caught_up
@@ -1636,7 +1718,10 @@ impl Index {
                     match self.checkpoint(&path) {
                         Ok(()) if !self.hot.contains(&path) => self.park(&path),
                         Ok(()) => {}
-                        Err(e) => errors.push(format!("Persist {}: {e}", path.display())),
+                        Err(e) => {
+                            errors.push(format!("Persist {}: {e}", path.display()));
+                            self.keep_listed(&path);
+                        }
                     }
                 }
             } else if began.elapsed() < Duration::from_millis(750) {
@@ -1649,6 +1734,10 @@ impl Index {
                     item.observed_size,
                     item.caught_up,
                 );
+                let old_row = (item.offset, item.session.modified);
+                // `read` may replace the item by its saved checkpoint, which
+                // holds no revision
+                let revision = item.revision;
                 self.counters.opens += 1;
                 self.counters.stats += 2;
                 match item.read(&path, self.database.as_mut()) {
@@ -1667,8 +1756,17 @@ impl Index {
                     ) || item.reset;
                 if changed {
                     item.dirty = true;
+                }
+                // The row shows only what was parsed and the time: a byte
+                // count of an unfinished record changes neither (review
+                // 18324, 6). Any change a query can see moves the generation,
+                // saved or not, so a cursor never outlives it (review 18324, 2)
+                if item.reset || old_row != (item.offset, item.session.modified) {
                     self.revisions += 1;
                     item.revision = self.revisions;
+                    self.generation += 1;
+                } else {
+                    item.revision = revision;
                 }
                 let grew = changed && appending && !item.reset;
                 // An append within CHECKPOINT_EVERY of the last save waits
@@ -1677,13 +1775,16 @@ impl Index {
                 let due = !grew || item.saved_at.is_none_or(|t| t.elapsed() >= CHECKPOINT_EVERY);
                 let dirty = item.dirty;
                 if grew {
-                    self.touch(&path, &mut errors);
+                    self.touch(&path);
                 }
                 if dirty && due {
                     match self.checkpoint(&path) {
                         Ok(()) if !self.hot.contains(&path) => self.park(&path),
                         Ok(()) => {}
-                        Err(e) => errors.push(format!("Persist {}: {e}", path.display())),
+                        Err(e) => {
+                            errors.push(format!("Persist {}: {e}", path.display()));
+                            self.keep_listed(&path);
+                        }
                     }
                 }
             }
@@ -1697,6 +1798,7 @@ impl Index {
             }
             paths.push(path);
         }
+        self.trim(&mut errors);
         let present: std::collections::HashSet<_> = paths.iter().cloned().collect();
         // A failed directory enumeration must not purge previously indexed history.
         if errors.is_empty() {
@@ -1718,10 +1820,10 @@ impl Index {
                 }
                 self.files.remove(&path);
                 self.hot.retain(|p| *p != path);
-                if let Some(db) = &mut self.database {
-                    let _ = db.batch("UPDATE analysis_meta SET generation=generation+1 WHERE id=1");
-                }
                 self.generation += 1;
+                if let Some(db) = &mut self.database {
+                    let _ = db.execute("UPDATE analysis_meta SET generation=?1 WHERE id=1", &[&self.generation.to_string()]);
+                }
             }
         }
         self.last_scan = chrono::Utc::now().timestamp_millis().max(0) as u64;
@@ -1961,11 +2063,150 @@ mod tests {
         // A scan reusing that walk keeps them too, and so does the database
         index.reuse = SCAN_REUSE;
         assert_eq!(index.scan(&home, None).sessions.len(), 2);
+        index.reuse = Duration::ZERO;
+        // An ancestor of a root without search permission: the root's lookup
+        // fails, which is not a root that is absent (review 18324, 1)
+        let ancestor = home.join(".claude");
+        fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o000)).unwrap();
+        let failed = index.scan(&home, None);
+        fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(failed.errors.iter().any(|e| e.contains(".claude/projects")), "{:?}", failed.errors);
+        assert_eq!(failed.sessions.len(), 2);
+        assert_eq!(index.cached_events("claude", "s", 10).unwrap().unwrap().len(), 1);
         drop(index);
         let mut reopened = Index::default();
         reopened.open_cache(&cache).unwrap();
         assert_eq!(reopened.files.len(), 2);
+        // A root that is not there is empty, not an error: its files go
+        fs::remove_dir_all(&ancestor).unwrap();
+        let gone = reopened.scan(&home, None);
+        assert!(gone.errors.is_empty(), "{:?}", gone.errors);
+        assert!(gone.sessions.is_empty());
         drop(reopened);
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// A dirty transcript's events come from SQLite and memory: no reader
+    /// writes, so none waits for another writer under the grant and index
+    /// locks, and revocation is not held up (review 18324, 3).
+    #[test]
+    fn event_reads_do_not_wait_for_a_writer() {
+        use crate::session_analysis::Grant;
+        use crate::session_mcp::Service;
+        use std::sync::{Arc, Mutex};
+        const BOUND: Duration = Duration::from_millis(250);
+        let (home, path, cache) = persistent_fixture("writer");
+        append(&path, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s1","message":{"content":"start"}}));
+        let mut index = Index::default();
+        index.open_cache(&cache).unwrap();
+        drain(&mut index, &home);
+        append(&path, claude_usage("m1", 1));
+        index.scan(&home, None);
+        append(&path, json!({"type":"assistant","message":{"id":"m2","model":"opus","content":[{"type":"tool_use","id":"t1","name":"memory","input":{"note":"x"}}]}}));
+        append(&path, claude_usage("m3", 1));
+        index.scan(&home, None);
+        assert!(index.files[&path].dirty, "the last append waits for its save");
+        let count = index.files[&path].session.event_count;
+        let mut other = Database::open(&cache, false, false).unwrap();
+        other.batch("BEGIN IMMEDIATE").unwrap();
+        let began = Instant::now();
+        let events = index.analysis_events("claude", "s1", 0, 100).unwrap();
+        let recent = index.cached_events("claude", "s1", count).unwrap().unwrap();
+        let memory = index.memory_events("claude", "s1").unwrap();
+        assert!(began.elapsed() < BOUND, "{:?}", began.elapsed());
+        assert_eq!(events.iter().map(|e| e.seq).collect::<Vec<_>>(), (1..=count).collect::<Vec<_>>());
+        assert_eq!(recent.iter().map(|e| e.seq).collect::<Vec<_>>(), (1..=count).collect::<Vec<_>>());
+        assert_eq!(events.last().unwrap().text, "reply m3");
+        assert_eq!(memory.len(), 1);
+        assert!(index.files[&path].dirty);
+        // An MCP client reading that session while the grant is revoked
+        let index = Arc::new(Mutex::new(index));
+        let service = Arc::new(Service::default());
+        *service.grant.lock().unwrap() = Grant { enabled: true, excerpts: true, ..Grant::default() };
+        let began = Instant::now();
+        service.call(&index, "test", "get_session", json!({"session":"claude:s1"})).unwrap();
+        assert!(began.elapsed() < BOUND, "{:?}", began.elapsed());
+        let reader = {
+            let (service, index) = (service.clone(), index.clone());
+            std::thread::spawn(move || {
+                let mut answered = 0;
+                while service.call(&index, "test", "get_session", json!({"session":"claude:s1"})).is_ok() {
+                    answered += 1;
+                }
+                answered
+            })
+        };
+        std::thread::sleep(Duration::from_millis(20));
+        let began = Instant::now();
+        service.revoke();
+        assert!(began.elapsed() < BOUND, "{:?}", began.elapsed());
+        assert!(reader.join().unwrap() > 0);
+        other.batch("ROLLBACK").unwrap();
+        drop(other);
+        drop(index);
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// A save that fails when a transcript leaves the hot set keeps it
+    /// listed; it is saved and parked once saves work again (review 18324, 4).
+    #[test]
+    fn a_failed_eviction_stays_listed_and_is_parked_when_saves_recover() {
+        let (home, _, cache) = persistent_fixture("evict");
+        let paths: Vec<_> = (0..13).map(|n| home.join(format!(".claude/projects/p{n}/s{n}.jsonl"))).collect();
+        for p in &paths {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            append(p, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s","message":{"content":"one"}}));
+        }
+        let mut index = Index::default();
+        index.open_cache(&cache).unwrap();
+        drain(&mut index, &home);
+        index.database.as_mut().unwrap().batch("CREATE TRIGGER no_insert BEFORE INSERT ON files BEGIN SELECT RAISE(ABORT,'rejected'); END;
+            CREATE TRIGGER no_update BEFORE UPDATE ON files BEGIN SELECT RAISE(ABORT,'rejected'); END;").unwrap();
+        let loaded = |index: &Index| index.files.values().filter(|i| !i.parked).count();
+        for p in &paths {
+            append(p, json!({"type":"user","message":{"content":"two"}}));
+            assert!(!index.scan(&home, None).errors.is_empty());
+            assert_eq!(loaded(&index), index.hot.len(), "every loaded transcript is listed");
+        }
+        assert_eq!(index.hot.len(), 13);
+        assert!(paths.iter().all(|p| index.files[p].dirty));
+        // Saves work again: the first walk saves them all and parks all but eight
+        index.database.as_mut().unwrap().batch("DROP TRIGGER no_insert; DROP TRIGGER no_update;").unwrap();
+        let recovered = index.scan(&home, None);
+        assert!(recovered.errors.is_empty(), "{:?}", recovered.errors);
+        assert_eq!(index.hot.len(), HOT_FILES);
+        assert_eq!(loaded(&index), HOT_FILES);
+        assert!(index.files.values().all(|i| !i.dirty));
+        drop(index);
+        let mut reopened = Index::default();
+        reopened.open_cache(&cache).unwrap();
+        assert!(drain(&mut reopened, &home).sessions.iter().all(|s| s.event_count == 2));
+        drop(reopened);
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// Bytes of an unfinished record with the time kept change no row: the
+    /// revision and the generation stay (review 18324, 6).
+    #[test]
+    fn an_unfinished_append_keeps_the_revision() {
+        use std::io::Write;
+        let (home, path, cache) = persistent_fixture("unfinished");
+        append(&path, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s1","message":{"content":"done"}}));
+        let mut index = Index::default();
+        index.open_cache(&cache).unwrap();
+        let first = drain(&mut index, &home);
+        let generation = index.generation;
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"{\"type\":\"user\",").unwrap();
+        file.set_modified(modified).unwrap();
+        let partial = index.scan(&home, None);
+        assert_eq!(partial.revisions, first.revisions);
+        assert_eq!(index.generation, generation);
+        file.write_all(b"\"message\":{\"content\":\"more\"}}\n").unwrap();
+        drop(file);
+        let finished = index.scan(&home, None);
+        assert_ne!(finished.revisions, first.revisions);
+        assert!(index.generation > generation);
+        assert_eq!(finished.sessions[0].event_count, first.sessions[0].event_count + 1, "{:?}", index.detail("claude", "s1").unwrap().unwrap().events.iter().map(|e| (e.seq, e.kind.clone(), e.text.clone())).collect::<Vec<_>>());
+        drop(index);
         fs::remove_dir_all(home).unwrap();
     }
     #[test]
@@ -2006,17 +2247,24 @@ mod tests {
         );
         let all = restarted.cached_events("claude", "s1", 100).unwrap().unwrap();
         assert_eq!(all.iter().map(|e| e.seq).collect::<Vec<_>>(), (1..=fresh.event_count).collect::<Vec<_>>());
-        // Without a crash: a deferred save is made before SQLite is read for
-        // the transcript's events, then at the first walk that finds it quiet
+        // Without a crash: readers of SQLite events add the unsaved ones from
+        // memory and save nothing; the save comes at the first quiet walk
         append(&path, claude_usage("m4", 1));
         restarted.scan(&home, None);
         append(&path, claude_usage("m3", 7));
         append(&path, claude_usage("m5", 2));
         restarted.scan(&home, None);
         assert!(restarted.files[&path].dirty);
+        let count = restarted.files[&path].session.event_count;
         let events = restarted.analysis_events("claude", "s1", 0, 100).unwrap();
-        assert!(!restarted.files[&path].dirty);
+        assert!(restarted.files[&path].dirty);
+        assert_eq!(events.iter().map(|e| e.seq).collect::<Vec<_>>(), (1..=count).collect::<Vec<_>>());
         assert_eq!(events.last().unwrap().text, "reply m5");
+        let paged = restarted.analysis_events("claude", "s1", count - 2, 1).unwrap();
+        assert_eq!(paged.iter().map(|e| e.seq).collect::<Vec<_>>(), [count - 1]);
+        let recent = restarted.cached_events("claude", "s1", count - 1).unwrap().unwrap();
+        assert_eq!(recent.last().unwrap().seq, count - 1);
+        assert_eq!(recent.len() as u64, count - 1);
         append(&path, claude_usage("m6", 3));
         restarted.scan(&home, None);
         assert!(restarted.files[&path].dirty);
