@@ -766,8 +766,16 @@ pub fn shells(table: &[Process], root: i32, now: u64) -> Vec<Shell> {
 }
 
 /// Whether a conversation is one a person runs (`true`) or one started by
-/// another agent (`false`); `None` when no transcript of it is found.
+/// another agent (`false`); `None` when no transcript of it is found. The
+/// uncached lookup, which tests compare `Harness::top_level` with.
+#[cfg(test)]
 pub fn top_level_thread(home: &Path, id: &str) -> Option<bool> {
+    thread_transcript(home, id).map(|(agent, path)| thread_is_top_level(agent, &path))
+}
+
+/// Where a conversation's transcript is: the agent whose folder holds it,
+/// and its path. A walk of every agent's transcript folders.
+fn thread_transcript(home: &Path, id: &str) -> Option<(&'static str, PathBuf)> {
     if !is_uuid(id) {
         return None;
     }
@@ -777,9 +785,19 @@ pub fn top_level_thread(home: &Path, id: &str) -> Option<bool> {
         let mut files = Vec::new();
         jsonl_files(&home.join(folder), depth, &mut files);
         let path = files.into_iter().find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(&suffix)))?;
-        Some(agent.resumable(&path).is_some())
+        Some((agent.id(), path))
     })
 }
+
+/// What a transcript found by `thread_transcript` says: read from the file
+/// each time, never remembered, so a head written since counts.
+fn thread_is_top_level(agent: &str, path: &Path) -> bool {
+    adapter(agent).resumable(path).is_some()
+}
+
+/// How many thread transcripts the service remembers where to find
+/// (`Harness::threads`); past that it forgets them all and walks again.
+const THREADS_KEPT: usize = 256;
 
 /// Whether the program in the terminal asked for bracketed paste (DECSET 2004).
 pub fn wants_bracketed_paste(bytes: &[u8]) -> bool {
@@ -790,7 +808,15 @@ pub fn wants_bracketed_paste(bytes: &[u8]) -> bool {
 }
 
 /// The terminal as text: the last `lines` rows of what a view would show.
+/// `read_terminal` answers the same, through `harness_screens`.
+#[cfg(test)]
 pub fn screen_text(bytes: &[u8], rows: u16, cols: u16, lines: usize) -> String {
+    crate::harness_screens::tail(&screen_rows(bytes, rows, cols), lines)
+}
+
+/// Every row a view would show, scrollback first, without the empty rows at
+/// the end. Each row as the terminal has it: `tail` trims them.
+fn screen_rows(bytes: &[u8], rows: u16, cols: u16) -> Vec<String> {
     let size = |n: u16| core::num::NonZeroU16::new(n.max(1)).unwrap_or(core::num::NonZeroU16::MIN);
     let mut parser = vt100::Parser::new(size(rows), size(cols), 5000);
     parser.process(bytes);
@@ -814,8 +840,7 @@ pub fn screen_text(bytes: &[u8], rows: u16, cols: u16, lines: usize) -> String {
     while text.last().is_some_and(|l| l.trim().is_empty()) {
         text.pop();
     }
-    let from = text.len().saturating_sub(lines.max(1));
-    text[from..].iter().map(|l| l.trim_end()).collect::<Vec<_>>().join("\n")
+    text
 }
 
 /// A subagent a Claude session started, as its files on disk show it.
@@ -886,8 +911,7 @@ pub fn codex_subagents(home: &Path, thread: &str, since: u64) -> Vec<Subagent> {
         return Vec::new();
     }
     let Some(root) = real_root(home, ".codex/sessions") else { return Vec::new() };
-    let mut files = Vec::new();
-    jsonl_files(&root, 3, &mut files);
+    let files = codex_rollouts(&root, since, now_ms());
     let clean = |text: String| text.chars().filter(|c| !c.is_control()).take(120).collect::<String>();
     let mut out: Vec<Subagent> = files
         .iter()
@@ -934,6 +958,53 @@ pub fn codex_subagents(home: &Path, thread: &str, since: u64) -> Vec<Subagent> {
 }
 
 const MAX_SUBAGENTS: usize = 20;
+
+/// The rollouts below `~/.codex/sessions` that may have been written since
+/// `since` (MCR-334). Codex files a rollout in the folder of the day it
+/// started (`YYYY/MM/DD`, its local date), so only the day folders from the
+/// day before `since` to the day after `now` are listed, by UTC dates: a day
+/// of slack on each side covers any local date. A folder whose name is not a
+/// number is walked as before. A rollout started more than a day before
+/// `since` and still written is not seen: a subagent that has run for days.
+fn codex_rollouts(root: &Path, since: u64, now: u64) -> Vec<PathBuf> {
+    const DAY_MS: u64 = 86_400_000;
+    let day = |ms: u64| {
+        use chrono::Datelike;
+        let date = chrono::DateTime::from_timestamp_millis(i64::try_from(ms).ok()?)?.date_naive();
+        Some([u32::try_from(date.year()).ok()?, date.month(), date.day()])
+    };
+    let mut out = Vec::new();
+    match (day(since.saturating_sub(DAY_MS)), day(now.saturating_add(DAY_MS))) {
+        (Some(first), Some(last)) => dated_files(root, 3, &[], &first, &last, &mut out),
+        _ => jsonl_files(root, 3, &mut out),
+    }
+    out
+}
+
+/// `jsonl_files`, passing over the date folders (`prefix` is the date so
+/// far) outside `first..=last`.
+fn dated_files(dir: &Path, depth: usize, prefix: &[u32], first: &[u32; 3], last: &[u32; 3], out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_dir() && depth > 0 {
+            let number = entry.file_name().to_str().filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).and_then(|n| n.parse::<u32>().ok());
+            match number {
+                Some(n) if prefix.len() < 3 => {
+                    let at = [prefix, &[n]].concat();
+                    let k = at.len();
+                    if at[..] >= first[..k] && at[..] <= last[..k] {
+                        dated_files(&path, depth - 1, &at, first, last, out);
+                    }
+                }
+                _ => jsonl_files(&path, depth - 1, out),
+            }
+        } else if kind.is_file() && path.extension().is_some_and(|e| e == "jsonl") {
+            out.push(path);
+        }
+    }
+}
 
 /// Where a session's subagents are looked up.
 #[derive(Clone, Debug, PartialEq)]
@@ -3869,6 +3940,14 @@ pub struct Harness {
     /// Sessions whose title was seen asking while a prompt their agent
     /// announced itself was up (see `Seen::Answered`)
     titled: Mutex<BTreeSet<String>>,
+    /// Where the transcript of each Codex thread a hook named was found
+    /// (MCR-334): the agent and the path, never what the file says. Dropped
+    /// for a session's threads at a conversation switch, a resume, a clear
+    /// and a restart (MCR-334 comment 18298)
+    threads: Mutex<BTreeMap<String, (&'static str, PathBuf)>>,
+    /// Screen text per running session, reused while its output and size
+    /// are unchanged (MCR-334). In memory only: never in the store
+    screen_texts: crate::harness_screens::Screens,
     /// Screens for tests, in place of the runner's
     #[cfg(test)]
     shown: Mutex<BTreeMap<String, String>>,
@@ -4067,7 +4146,7 @@ impl Harness {
         store.sessions.values_mut().for_each(|t| t.tools = false);
         // Who asked whom is not in the file: the questions kept there tell it again (MCR-291, review 17940)
         store.asked = store.messages.values().filter(|m| m.expects_reply).map(|m| (m.id.clone(), Asked { asker: m.from.clone(), peer: m.to.clone(), created: m.created })).collect();
-        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), screens: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
+        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), screens: Mutex::new(BTreeMap::new()), screen_texts: Default::default(), threads: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
         // What the first update is compared with (MCR-330): the store as read
         // and set up above, serialised as it would be written, so an update
         // that changes nothing after a start is no change. Before anything
@@ -4521,6 +4600,9 @@ impl Harness {
     fn restart_launch(&self, plan: Resume) -> Result<Value, String> {
         let Resume { id, req, supervisor, launch, resumed } = plan;
         let id = id.as_str();
+        // Its threads are looked for again after the restart (MCR-334 comment 18298)
+        let threads = lock(&self.store).sessions.get(id).map(|t| (t.agent_session.clone(), t.launch_conversation.clone())).unwrap_or_default();
+        self.forget_threads([threads.0.as_deref(), threads.1.as_deref()]);
         let started = self.launch_as(&req, supervisor, launch, Some(id), Origin::Agent);
         let new = match started {
             Ok(new) => new,
@@ -6627,8 +6709,9 @@ impl Harness {
             crate::agents::CODEX_HOOK => payload["session_id"].as_str(),
             _ => None,
         };
-        if let (Some(thread), Some(home)) = (thread, dirs::home_dir()) {
-            payload["top-level"] = json!(top_level_thread(&home, thread));
+        let thread = thread.map(str::to_owned);
+        if let (Some(thread), Ok(home)) = (thread.as_deref(), self.launch_home()) {
+            payload["top-level"] = json!(self.top_level(&home, thread));
         }
         // A conversation that is not the session's own (MCR-179). What its
         // transcript says (its age, or for a Codex thread its folder) is looked
@@ -6673,6 +6756,13 @@ impl Harness {
                 None => holding = true,
             }
         };
+        // A conversation switch, a resume or a clear: the session's threads
+        // are looked for again (MCR-334 comment 18298)
+        let now = lock(&self.store).sessions.get(session).and_then(|t| t.agent_session.clone());
+        let started = payload["hook_event_name"] == "SessionStart" || event == "SessionStart";
+        if started || now != known.0 {
+            self.forget_threads([known.0.as_deref(), now.as_deref(), thread.as_deref()]);
+        }
         if waiting.is_some() {
             self.tell_waiting(session);
         }
@@ -6682,6 +6772,34 @@ impl Harness {
         if ready {
             self.pump(session);
             self.nudge(session);
+        }
+    }
+
+    /// `top_level_thread`, without the walk of the transcript folders for a
+    /// thread already found: the file found is asked again (its head may
+    /// have been written since), and a file no longer there, or not found,
+    /// is the uncached walk. Never a guess of the main thread.
+    fn top_level(&self, home: &Path, id: &str) -> Option<bool> {
+        let known = lock(&self.threads).get(id).cloned();
+        if let Some((agent, path)) = known.filter(|(_, path)| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())) {
+            self.perf.thread_cached();
+            return Some(thread_is_top_level(agent, &path));
+        }
+        self.perf.thread_walk();
+        let (agent, path) = thread_transcript(home, id)?;
+        let top = thread_is_top_level(agent, &path);
+        let mut threads = lock(&self.threads);
+        if threads.len() >= THREADS_KEPT {
+            threads.clear();
+        }
+        threads.insert(id.to_string(), (agent, path));
+        Some(top)
+    }
+
+    fn forget_threads<'a>(&self, ids: impl IntoIterator<Item = Option<&'a str>>) {
+        let mut threads = lock(&self.threads);
+        for id in ids.into_iter().flatten() {
+            threads.remove(id);
         }
     }
 
@@ -6783,6 +6901,7 @@ impl Harness {
         let now = now_ms();
         let live = |id: &String| list["sessions"].as_array().is_some_and(|all| all.iter().any(|i| i["id"] == id.as_str() && i["exit"].is_null()));
         lock(&self.screens).retain(|id, _| live(id));
+        self.screen_texts.retain(|id| live(&id.to_string()));
         lock(&self.titled).retain(live);
         for info in list["sessions"].as_array().into_iter().flatten().filter(|i| i["exit"].is_null()) {
             let Some(id) = info["id"].as_str() else { continue };
@@ -7017,10 +7136,27 @@ impl Harness {
         Ok(bytes)
     }
 
+    /// The last `lines` lines of a session's screen. A screen whose output
+    /// and size have not changed since it was last read is not asked of the
+    /// runner nor parsed again (`harness_screens`, MCR-334): the key comes
+    /// from the same list as the size, asked first, so a session the
+    /// runner no longer has, or a runner that cannot be reached, is an
+    /// error as before and never a cached answer.
     fn read_terminal(&self, id: &str, lines: usize) -> Result<String, String> {
         let info = self.session(id)?;
+        let (rows, cols) = (info["rows"].as_u64().unwrap_or(32) as u16, info["cols"].as_u64().unwrap_or(120) as u16);
+        let lines = lines.clamp(1, 2000);
+        let key = crate::harness_screens::ScreenKey { started: info["started"].as_u64().unwrap_or(0), pid: info["pid"].as_u64(), last_output: info["lastOutput"].as_u64(), rows, cols };
+        if let Some(text) = self.screen_texts.get(id, &key, lines, now_ms()) {
+            self.perf.screen_cached();
+            return Ok(text);
+        }
+        // When the read began, not when it ended: output during the read is newer than the key
+        let read = now_ms();
         let bytes = self.snapshot(id)?;
-        Ok(screen_text(&bytes, info["rows"].as_u64().unwrap_or(32) as u16, info["cols"].as_u64().unwrap_or(120) as u16, lines.clamp(1, 2000)))
+        let text = screen_rows(&bytes, rows, cols);
+        self.screen_texts.put(id, key, read, &text);
+        Ok(crate::harness_screens::tail(&text, lines))
     }
 
     /// Requests from the app and from hooks.
@@ -16538,5 +16674,375 @@ mod tests {
             assert!(!finished_before, "the update had not finished before the site table was released");
         });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A fake runner for the screen-cache tests (MCR-334): its `list` is what
+    /// the test sets, its `snapshot` serves the bytes the test sets, and it
+    /// counts the snapshots it served.
+    #[cfg(unix)]
+    struct ScreenRunner {
+        list: Arc<Mutex<Vec<Value>>>,
+        bytes: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+        snapshots: Arc<AtomicUsize>,
+        server: std::thread::JoinHandle<()>,
+    }
+
+    #[cfg(unix)]
+    fn screen_runner(dir: &Path) -> ScreenRunner {
+        let listener = Listener::bind(dir.join("runner.sock")).unwrap();
+        let list = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let bytes = Arc::new(Mutex::new(BTreeMap::<String, Vec<u8>>::new()));
+        let snapshots = Arc::new(AtomicUsize::new(0));
+        let (l, b, n) = (list.clone(), bytes.clone(), snapshots.clone());
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let out = match req["op"].as_str().unwrap() {
+                    "stop-test" => break,
+                    "hello" => json!({"protocol": runner::PROTOCOL}),
+                    "list" => json!({"sessions": lock(&l).clone()}),
+                    "snapshot" => {
+                        n.fetch_add(1, Ordering::SeqCst);
+                        let data = lock(&b).get(req["id"].as_str().unwrap()).cloned().unwrap_or_default();
+                        writeln!(stream, "{}", json!({"ok": true, "len": data.len()})).unwrap();
+                        stream.write_all(&data).unwrap();
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                        continue;
+                    }
+                    "write" => json!({}),
+                    other => panic!("unexpected runner call {other}"),
+                };
+                writeln!(stream, "{out}").unwrap();
+            }
+        });
+        ScreenRunner { list, bytes, snapshots, server }
+    }
+
+    #[cfg(unix)]
+    fn runner_row(id: &str, started: u64, last_output: u64) -> Value {
+        json!({"id": id, "pid": null, "argv": [], "cwd": "/", "started": started, "cols": 100, "rows": 30, "title": "", "lastOutput": last_output, "exit": null, "meta": {}})
+    }
+
+    /// Scrollback ending in `screen`: some history first, as an agent's terminal has.
+    #[cfg(unix)]
+    fn terminal_bytes(history: usize, screen: &str) -> Vec<u8> {
+        let mut out = String::new();
+        for n in 0..history {
+            out.push_str(&format!("history line {n}\r\n"));
+        }
+        out.push_str(&screen.replace('\n', "\r\n"));
+        out.into_bytes()
+    }
+
+    /// MCR-334, measured: the screen reads of ten ticks for two sessions
+    /// whose output does not change. A Codex session with a queued task and
+    /// a question on screen (`pump` looks every tick), and a Claude session
+    /// holding an unsent line (`check_drafts` looks once per check time,
+    /// here every tick).
+    #[test]
+    #[cfg(unix)]
+    fn screen_reads_of_ten_quiet_ticks() {
+        let dir = socket_test_dir("mcr334-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = screen_runner(&dir);
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+        *lock(&h.typed) = Some(Vec::new());
+        let quiet = now_ms() - 60_000;
+        let old = now_ms() - DRAFT_CHECK_MS;
+        h.update(|s| {
+            s.sessions.insert("cx".into(), Tracked { profile: "codex".into(), state: "unknown".into(), ..Tracked::default() });
+            s.sessions.insert("held".into(), Tracked { profile: "claude".into(), state: "working".into(), hooked: true, draft: true, typed: old, ..Tracked::default() });
+            s.add_task_for_test("cx", "do it");
+        });
+        *lock(&fake.list) = vec![runner_row("cx", quiet - 1000, quiet), runner_row("held", quiet - 1000, quiet)];
+        lock(&fake.bytes).insert("cx".into(), terminal_bytes(20_000, "Do you trust the contents of this directory?\n> 1. Yes, continue\n  2. No, quit\n"));
+        lock(&fake.bytes).insert("held".into(), terminal_bytes(20_000, &claude_idle_screen().replace("\u{276f}\n", "\u{276f} half a line\n")));
+        for _ in 0..10 {
+            h.pump("cx");
+            lock(&h.drafts_checked).remove("held");
+            h.check_drafts();
+        }
+        let stats = h.perf.stats();
+        eprintln!("MCR-334 ten quiet ticks: runner snapshots {}, screens {}, session builds {}", fake.snapshots.load(Ordering::SeqCst), stats["screens"], stats["sessions"]["builds"]);
+        // Before MCR-334: 20 snapshots (7,784,340 bytes), one per look. Now one per screen
+        assert_eq!(fake.snapshots.load(Ordering::SeqCst), 2);
+        assert_eq!((stats["screens"]["reads"].as_u64(), stats["screens"]["cached"].as_u64()), (Some(2), Some(18)));
+        // Nothing was typed and the hold stands
+        assert!(typed_so_far(&h).is_empty());
+        assert!(lock(&h.store).sessions["held"].draft);
+        // New output of one session: that screen is read once more, at the next tick
+        *lock(&fake.list) = vec![runner_row("cx", quiet - 1000, quiet + 5), runner_row("held", quiet - 1000, quiet)];
+        h.pump("cx");
+        h.pump("cx");
+        assert_eq!(fake.snapshots.load(Ordering::SeqCst), 3);
+        stop_test_runner(&dir, fake.server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-334: a screen whose output, size and session are unchanged is
+    /// answered without the runner; every invalidation is a read: new output,
+    /// a resize, a restart under the same id (another start, another process),
+    /// a read in the millisecond of the last output, a runner that came back.
+    /// A session the runner no longer has, or a runner that is gone, is an
+    /// error and never the cached text.
+    #[test]
+    #[cfg(unix)]
+    fn a_screen_is_read_again_on_every_change_and_only_then() {
+        let dir = socket_test_dir("mcr334-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = screen_runner(&dir);
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+        h.update(|s| { s.sessions.insert("s".into(), Tracked { profile: "claude".into(), state: "idle".into(), hooked: true, ..Tracked::default() }); });
+        let at = now_ms() - 60_000;
+        let set = |row: Value, screen: &str| {
+            *lock(&fake.list) = vec![row];
+            lock(&fake.bytes).insert("s".into(), terminal_bytes(100, screen));
+        };
+        let snapshots = || fake.snapshots.load(Ordering::SeqCst);
+        set(runner_row("s", at, at), "first");
+        assert_eq!(h.read_terminal("s", 1).unwrap(), "first");
+        assert_eq!(snapshots(), 1);
+        // A hit asks the runner for no screen, also for fewer lines; what it answers is a fresh read's text
+        lock(&fake.bytes).insert("s".into(), terminal_bytes(100, "not asked for"));
+        assert_eq!(h.read_terminal("s", 1).unwrap(), "first");
+        assert_eq!(h.read_terminal("s", 2).unwrap(), "history line 99\nfirst");
+        assert_eq!(snapshots(), 1);
+        // New output
+        set(runner_row("s", at, at + 1), "second");
+        assert_eq!(h.read_terminal("s", 1).unwrap(), "second");
+        assert_eq!(snapshots(), 2);
+        // A resize, rows then columns
+        let mut row = runner_row("s", at, at + 1);
+        row["rows"] = json!(31);
+        set(row.clone(), "taller");
+        assert_eq!(h.read_terminal("s", 1).unwrap(), "taller");
+        row["cols"] = json!(90);
+        set(row, "narrower");
+        assert_eq!(h.read_terminal("s", 1).unwrap(), "narrower");
+        assert_eq!(snapshots(), 4);
+        // The session ended and was started again under its id: another start, or another process
+        set(runner_row("s", at + 10, at + 1), "restarted");
+        assert_eq!(h.read_terminal("s", 1).unwrap(), "restarted");
+        let mut row = runner_row("s", at + 10, at + 1);
+        row["pid"] = json!(4242);
+        set(row, "another process");
+        assert_eq!(h.read_terminal("s", 1).unwrap(), "another process");
+        assert_eq!(snapshots(), 6);
+        // A longer read than the cache keeps always goes to the runner
+        h.read_terminal("s", 2000).unwrap();
+        assert_eq!(snapshots(), 7);
+        // The same last output with other content: a read that began within
+        // two milliseconds of it (here a stamp ahead of the clock) is never reused
+        let soon = now_ms() + 60_000;
+        set(runner_row("s", at + 10, soon), "drawing");
+        assert_eq!(h.read_terminal("s", 1).unwrap(), "drawing");
+        lock(&fake.bytes).insert("s".into(), terminal_bytes(100, "drawn"));
+        assert_eq!(h.read_terminal("s", 1).unwrap(), "drawn");
+        assert_eq!(snapshots(), 9);
+        // Gone from the runner's list: an error, not the cached screen
+        set(runner_row("s", at, at), "back");
+        h.read_terminal("s", 1).unwrap();
+        *lock(&fake.list) = Vec::new();
+        assert!(h.read_terminal("s", 1).unwrap_err().contains("No session s"));
+        // The runner gone: an error. A runner that comes back starts its sessions anew: a read
+        stop_test_runner(&dir, fake.server);
+        let _ = std::fs::remove_file(dir.join("runner.sock"));
+        assert!(h.read_terminal("s", 1).is_err());
+        let again = screen_runner(&dir);
+        *lock(&again.list) = vec![runner_row("s", now_ms(), at)];
+        lock(&again.bytes).insert("s".into(), terminal_bytes(100, "new runner"));
+        assert_eq!(h.read_terminal("s", 1).unwrap(), "new runner");
+        assert_eq!(again.snapshots.load(Ordering::SeqCst), 1);
+        // Kept only for running sessions: the timer's look drops the others
+        *lock(&again.list) = Vec::new();
+        h.stalled();
+        assert_eq!(h.screen_texts.kept(), 0);
+        stop_test_runner(&dir, again.server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-85 through the cache (MCR-334): a line the operator types after a
+    /// screen was read with an empty input box is new output, so the hold
+    /// check reads the screen again and keeps the hold. And a read in the
+    /// millisecond of the last output is not reused even when the stamp
+    /// stays the same.
+    #[test]
+    #[cfg(unix)]
+    fn a_line_typed_after_a_cached_empty_box_keeps_its_hold() {
+        for same_stamp in [false, true] {
+            let dir = socket_test_dir("mcr334-");
+            std::fs::create_dir_all(&dir).unwrap();
+            let fake = screen_runner(&dir);
+            let mut h = Harness::open(&dir);
+            h.launch_home = Some(dir.join("home"));
+            *lock(&h.typed) = Some(Vec::new());
+            h.update(|s| { s.sessions.insert("held".into(), Tracked { profile: "claude".into(), state: "idle".into(), hooked: true, ..Tracked::default() }); });
+            // The empty box, read (and kept) while no line was held
+            let first = if same_stamp { now_ms() + 60_000 } else { now_ms() - 60_000 };
+            *lock(&fake.list) = vec![runner_row("held", first - 1000, first)];
+            lock(&fake.bytes).insert("held".into(), terminal_bytes(10, &claude_idle_screen()));
+            assert!(h.read_terminal("held", LOOK_LINES).unwrap().contains('\u{276f}'));
+            // The operator types: its echo is output, and the app says a line is held
+            let typed = if same_stamp { first } else { first + 7 };
+            *lock(&fake.list) = vec![runner_row("held", first - 1000, typed)];
+            lock(&fake.bytes).insert("held".into(), terminal_bytes(10, &claude_idle_screen().replace("\u{276f}\n", "\u{276f} half a line\n")));
+            h.update(|s| {
+                let t = s.sessions.get_mut("held").unwrap();
+                (t.draft, t.typed) = (true, now_ms() - DRAFT_CHECK_MS);
+            });
+            h.check_drafts();
+            assert!(lock(&h.store).sessions["held"].draft, "same stamp: {same_stamp}");
+            assert_eq!(fake.snapshots.load(Ordering::SeqCst), 2);
+            assert!(typed_so_far(&h).is_empty());
+            stop_test_runner(&dir, fake.server);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A Codex rollout with this head under a test home, in one day folder.
+    fn rollout(home: &Path, day: &str, id: &str, source: &str) -> PathBuf {
+        let folder = home.join(".codex/sessions").join(day);
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join(format!("rollout-2026-12-06T10-00-00-{id}.jsonl"));
+        std::fs::write(&path, format!("{}\n", json!({"type": "session_meta", "payload": {"id": id, "cwd": "/w", "thread_source": source}}))).unwrap();
+        path
+    }
+
+    const OWN_THREAD: &str = "019af000-0000-7000-8000-000000000334";
+    const SUB_THREAD: &str = "019af000-0000-7000-8000-000000000335";
+    // A uuid7 that began after any launch of the test (MCR-179 takes only those)
+    const NEXT_THREAD: &str = "7fff0000-0000-7000-8000-000000000336";
+
+    /// MCR-334: a Codex thread's transcript is walked for once, not at every
+    /// hook; the answer is read from the file each time and is the uncached
+    /// one, also after the file's head changed or the file went away; a
+    /// thread never found is walked for every time, and never taken for the
+    /// main thread.
+    #[test]
+    fn a_thread_found_once_is_not_walked_for_again_and_answers_as_uncached() {
+        let home = std::env::temp_dir().join(format!("agent-mcr-threads-{}", runner::random_id()));
+        let own = rollout(&home, "2026/12/06", OWN_THREAD, "user");
+        let sub = rollout(&home, "2026/12/06", SUB_THREAD, "subagent");
+        for n in 0..40 {
+            rollout(&home, &format!("2026/10/{:02}", n % 28 + 1), &format!("019af000-0000-7000-8000-{n:012}"), "user");
+        }
+        let dir = std::env::temp_dir().join(format!("agent-mcr-threads-h-{}", runner::random_id()));
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(home.clone());
+        let walks = || (h.perf.stats()["threads"]["walks"].as_u64().unwrap(), h.perf.stats()["threads"]["cached"].as_u64().unwrap());
+        for (id, top) in [(OWN_THREAD, Some(true)), (SUB_THREAD, Some(false)), (NEXT_THREAD, None), ("not-a-thread", None)] {
+            for _ in 0..3 {
+                assert_eq!(h.top_level(&home, id), top, "{id}");
+                assert_eq!(top_level_thread(&home, id), top, "{id}");
+            }
+        }
+        // Found once each; a thread with no transcript (or no id) is looked for every time
+        assert_eq!(walks(), (2 + 3 + 3, 4));
+        // The head is read again: what it says now counts
+        std::fs::write(&sub, format!("{}\n", json!({"type": "session_meta", "payload": {"id": SUB_THREAD, "cwd": "/w", "thread_source": "user"}}))).unwrap();
+        assert_eq!(h.top_level(&home, SUB_THREAD), Some(true));
+        assert_eq!(top_level_thread(&home, SUB_THREAD), Some(true));
+        // A transcript gone from where it was is walked for: none, as uncached
+        std::fs::remove_file(&own).unwrap();
+        assert_eq!(h.top_level(&home, OWN_THREAD), None);
+        assert_eq!(top_level_thread(&home, OWN_THREAD), None);
+        assert_eq!(walks(), (9, 5));
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-334 comment 18298: the remembered transcript of a session's thread
+    /// is dropped at a conversation switch, a resume, a clear and a restart.
+    #[test]
+    #[cfg(unix)]
+    fn a_sessions_threads_are_looked_for_again_after_a_switch_a_resume_a_clear_and_a_restart() {
+        let base = crate::ipc::test_socket_dir("mcr334");
+        std::fs::create_dir_all(&base).unwrap();
+        let fixture = tempfile::tempdir_in(base).unwrap();
+        let dir = dunce::canonicalize(fixture.path()).unwrap();
+        let home = dir.join("home");
+        rollout(&home, "2026/12/06", OWN_THREAD, "user");
+        // The next conversation in the session's own folder: a switch, not another session's (MCR-179)
+        let next = rollout(&home, "2026/12/06", NEXT_THREAD, "user");
+        std::fs::write(&next, format!("{}\n", json!({"type": "session_meta", "payload": {"id": NEXT_THREAD, "cwd": dir, "thread_source": "user"}}))).unwrap();
+        let (_, server) = codex_root_runner(&dir, Arc::new(Mutex::new(Vec::new())));
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(home.clone());
+        let id = h.tool("session_create", &json!({"profile": "codex", "cwd": dir})).unwrap()["id"].as_str().unwrap().to_string();
+        let on = |thread: &str| {
+            h.update(|s| s.sessions.get_mut(&id).unwrap().agent_session = Some(thread.into()));
+            assert_eq!(h.top_level(&home, thread), Some(true));
+            assert!(lock(&h.threads).contains_key(thread));
+        };
+        let kept = |thread: &str| lock(&h.threads).contains_key(thread);
+        // A hook of its own thread keeps it
+        on(OWN_THREAD);
+        h.hook(&id, "codex-notify", &json!({"type": "agent-turn-complete", "thread-id": OWN_THREAD, "last-assistant-message": "done"}));
+        assert!(kept(OWN_THREAD));
+        // A conversation switch: a turn of another top-level thread moves the session there
+        // (its MCR-179 evidence is read from the real home: a record without a launch time takes it)
+        h.update(|s| s.sessions.get_mut(&id).unwrap().launched = 0);
+        h.hook(&id, "codex-notify", &json!({"type": "agent-turn-complete", "thread-id": NEXT_THREAD, "last-assistant-message": "done"}));
+        assert_eq!(lock(&h.store).sessions[&id].agent_session.as_deref(), Some(NEXT_THREAD));
+        assert!(!kept(OWN_THREAD) && !kept(NEXT_THREAD));
+        // A resume and a clear: Codex's SessionStart says so
+        for source in ["resume", "clear"] {
+            on(OWN_THREAD);
+            h.hook(&id, crate::agents::CODEX_HOOK, &json!({"hook_event_name": "SessionStart", "session_id": OWN_THREAD, "source": source}));
+            assert!(!kept(OWN_THREAD), "{source}");
+        }
+        // A restart
+        on(OWN_THREAD);
+        h.restart(&id, true, false).unwrap();
+        assert!(!kept(OWN_THREAD));
+        stop_test_runner(&dir, server);
+    }
+
+    /// MCR-334: the Codex subagent lookup lists only the day folders from the
+    /// day before its window to the day after now, not every rollout; folders
+    /// that are not dates are listed as before.
+    #[test]
+    fn codex_subagents_list_only_the_day_folders_of_their_window() {
+        use chrono::Datelike;
+        let home = std::env::temp_dir().join(format!("agent-mcr-days-{}", runner::random_id()));
+        let root = home.join(".codex/sessions");
+        let today = chrono::Utc::now().date_naive();
+        let folder = |d: chrono::NaiveDate| format!("{:04}/{:02}/{:02}", d.year(), d.month(), d.day());
+        // 60 days of 8 rollouts each, as on the owner's Mac (499 files)
+        for back in 0..60 {
+            for n in 0..8 {
+                rollout(&home, &folder(today - chrono::Days::new(back)), &format!("019af000-0000-7000-8{back:03}-{n:012}"), "user");
+            }
+        }
+        std::fs::create_dir_all(root.join("archive")).unwrap();
+        std::fs::write(root.join("archive/odd.jsonl"), "{}").unwrap();
+        let now = now_ms();
+        let mut all = Vec::new();
+        jsonl_files(&root, 3, &mut all);
+        let listed = codex_rollouts(&root, now - 3_600_000, now);
+        eprintln!("MCR-334 codex rollouts listed: {} of {}", listed.len(), all.len());
+        assert_eq!(all.len(), 481);
+        // The days from the one before the window's start to today (two, or three
+        // in the first hour of a UTC day), and the odd folder
+        let first = chrono::DateTime::from_timestamp_millis((now - 3_600_000 - 86_400_000) as i64).unwrap().date_naive();
+        let days = (today - first).num_days() as usize + 1;
+        assert!(days == 2 || days == 3);
+        assert_eq!(listed.len(), 8 * days + 1);
+        assert!(listed.iter().all(|p| all.contains(p)));
+        // Since 1970: everything, as before
+        assert_eq!(codex_rollouts(&root, 0, now).len(), all.len());
+        // A subagent of today is found
+        let parent = "019af000-0000-7000-8000-00000000aaaa";
+        let child = "019af000-0000-7000-8000-00000000bbbb";
+        let day = root.join(folder(today));
+        let meta = json!({"type": "session_meta", "payload": {"id": child, "parent_thread_id": parent, "cwd": "/w", "thread_source": "subagent", "agent_nickname": "Kepler", "agent_path": "/root/audit"}});
+        std::fs::write(day.join(format!("rollout-x-{child}.jsonl")), format!("{meta}\n{{}}\n")).unwrap();
+        assert_eq!(codex_subagents(&home, parent, now - 3_600_000).iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), [child]);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

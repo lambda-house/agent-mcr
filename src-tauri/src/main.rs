@@ -29,6 +29,7 @@ mod changes;
 mod task_copy;
 mod harness;
 mod harness_perf;
+mod harness_screens;
 mod upgrade;
 mod banner;
 mod git;

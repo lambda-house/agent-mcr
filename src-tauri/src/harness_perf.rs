@@ -51,6 +51,12 @@ pub struct Perf {
     /// Screens read from the runner (its scrollback) and the bytes copied
     screen_reads: AtomicU64,
     screen_bytes: AtomicU64,
+    /// Screens answered from the service's cache, without the runner (MCR-334)
+    screen_cached: AtomicU64,
+    /// Codex thread lookups (`hook`): walks of the transcript folders, and
+    /// lookups answered from the remembered transcript (MCR-334)
+    thread_walks: AtomicU64,
+    thread_cached: AtomicU64,
     /// Hooks received from hosted sessions
     hooks: AtomicU64,
     /// Refreshes of the service's process-table cache (`process_table`: one
@@ -167,6 +173,18 @@ impl Perf {
         add(&self.screen_bytes, bytes as u64);
     }
 
+    pub fn screen_cached(&self) {
+        add(&self.screen_cached, 1);
+    }
+
+    pub fn thread_walk(&self) {
+        add(&self.thread_walks, 1);
+    }
+
+    pub fn thread_cached(&self) {
+        add(&self.thread_cached, 1);
+    }
+
     pub fn hook(&self) {
         add(&self.hooks, 1);
     }
@@ -213,7 +231,8 @@ impl Perf {
                 "sites": sites,
             },
             "sessions": {"builds": get(&self.session_builds), "micros": get(&self.session_micros)},
-            "screens": {"reads": get(&self.screen_reads), "bytes": get(&self.screen_bytes)},
+            "screens": {"reads": get(&self.screen_reads), "bytes": get(&self.screen_bytes), "cached": get(&self.screen_cached)},
+            "threads": {"walks": get(&self.thread_walks), "cached": get(&self.thread_cached)},
             "hooks": get(&self.hooks),
             "processTables": get(&self.process_tables),
             "runnerEvents": get(&self.runner_events),
@@ -246,7 +265,8 @@ pub fn fixed_numbers_only(stats: &Value) -> bool {
                 "started": 0, "now": 0,
                 "store": {"updates": 0, "changed": 0, "writes": 0, "bytesWritten": 0, "lastBytes": 0, "serialiseMicros": 0, "writeMicros": 0, "holdMicros": 0, "longestHoldMicros": 0, "sites": null},
                 "sessions": {"builds": 0, "micros": 0},
-                "screens": {"reads": 0, "bytes": 0},
+                "screens": {"reads": 0, "bytes": 0, "cached": 0},
+                "threads": {"walks": 0, "cached": 0},
                 "hooks": 0, "processTables": 0, "runnerEvents": 0,
             })
 }
