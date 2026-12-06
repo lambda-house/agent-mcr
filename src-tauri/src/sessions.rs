@@ -1003,12 +1003,7 @@ impl Indexed {
             self.reset = true;
             self.reset_seen = true;
         }
-        let link = fs::symlink_metadata(path);
-        counted.stats += 1;
-        if link.map_err(|e| e.to_string())?.file_type().is_symlink() {
-            return Err("Transcript replaced by a symlink".into());
-        }
-        let (mut file, meta) = open_transcript_with(path, counted)?;
+        let (mut file, meta) = open_checked(path, counted)?;
         let Seen { modified, identity, .. } = Seen::of(&meta);
         let replaced = !self.identity.is_empty() && self.identity != identity;
         if !replaced
@@ -1240,12 +1235,6 @@ pub const SCAN_REUSE: Duration = Duration::from_millis(1500);
 /// How long into a walk transcripts are read, as on main: a transcript
 /// whose read began within it is saved after the read, in the same walk.
 const BUDGET: Duration = Duration::from_millis(750);
-/// A write refused because another connection holds the database
-/// (SQLITE_BUSY, after the busy timeout): every further write would wait too.
-/// SQLite words each of its busy codes so (MCR-332 review 18446, 2).
-fn busy(error: &str) -> bool {
-    error.contains("database is locked")
-}
 #[derive(Default)]
 pub struct Index {
     files: HashMap<PathBuf, Indexed>,
@@ -1605,7 +1594,8 @@ impl Index {
         let mut paths = vec![];
         let began = Instant::now();
         let mut discovered = vec![];
-        for (relative, provider) in [(".codex/sessions", "codex"), (".claude/projects", "claude"), (".qwen/projects", "qwen")] {
+        let roots = [(".codex/sessions", "codex"), (".claude/projects", "claude"), (".qwen/projects", "qwen")];
+        for (relative, provider) in roots {
             let root = home.join(relative);
             let mut found = vec![];
             // Only a root that is not there is empty: a lookup that failed
@@ -1641,6 +1631,8 @@ impl Index {
         discovered.sort_by_key(|(_, _, m)| std::cmp::Reverse(m.as_ref().and_then(|m| m.modified().ok())));
         let mut pending_files = 0;
         let mut bytes_read = 0;
+        // Not opened: unchanged since their last read
+        let mut skipped = vec![];
         for (path, provider, meta) in discovered {
             let seen = meta.as_ref().filter(|m| m.file_type().is_file()).map(Seen::of);
             if !self.files.contains_key(&path) {
@@ -1673,7 +1665,9 @@ impl Index {
             let read = !unchanged && began.elapsed() < BUDGET;
             let item = self.files.get_mut(&path).expect("inserted above");
             item.behind = !unchanged && !read;
-            let mut read_ok = false;
+            if unchanged {
+                skipped.push(path.clone());
+            }
             if read {
                 let was_parked = item.parked;
                 let old = (
@@ -1693,10 +1687,7 @@ impl Index {
                     }
                 }
                 match item.read(&path, self.database.as_mut(), &mut self.counters) {
-                    Ok(bytes) => {
-                        bytes_read += bytes;
-                        read_ok = true;
-                    }
+                    Ok(bytes) => bytes_read += bytes,
                     Err(e) => errors.push(format!("{}: {e}", path.display())),
                 }
                 if was_parked && !item.parked && !item.reset {
@@ -1737,39 +1728,78 @@ impl Index {
                 }
             }
             let item = &self.files[&path];
+            // As on main: after its read (or failed read) and save, a fresh
+            // metadata sample; a transcript grown past what was read is
+            // pending (MCR-332 review 18453, 3). An unchanged one is not
+            // asked again; one not read is pending already
+            let grown = read && {
+                let now = path.metadata();
+                self.counters.stats += 1;
+                now.is_ok_and(|m| m.len() > item.observed_size)
+            };
             if !unchanged
-                && (item.behind
-                    || item.parser_version != PARSER_VERSION
-                    || !item.caught_up
-                    // What a successful read saw decides, not the earlier
-                    // lstat (MCR-332 review 18446, 4)
-                    || (!read_ok && seen.as_ref().is_some_and(|s| s.len > item.observed_size)))
+                && (item.behind || item.parser_version != PARSER_VERSION || !item.caught_up || grown)
             {
                 pending_files += 1;
             }
             paths.push(path);
         }
         let present: std::collections::HashSet<_> = paths.iter().cloned().collect();
+        let mut deleted: Vec<_> = self
+            .files
+            .keys()
+            .filter(|p| !present.contains(*p))
+            .cloned()
+            .collect();
+        // A walk with rows to delete checks as main's walk did, and only
+        // then: it opens every transcript it skipped as unchanged, and any
+        // error is an error of the walk, so it prunes nothing (MCR-332
+        // review 18453, 1)
+        if errors.is_empty() && !deleted.is_empty() {
+            for path in &skipped {
+                if let Err(e) = open_checked(path, &mut self.counters) {
+                    errors.push(format!("{}: {e}", path.display()));
+                }
+            }
+        }
         // A failed directory enumeration must not purge previously indexed
         // history; as on main, nor does a walk with any other error
         if errors.is_empty() {
-            // A deletion waits up to SQLite's busy timeout (3 s) for another
-            // writer, with the grant and index locks held: after one refused
-            // as busy the walk begins no other (MCR-332 review 18361, 2; main
-            // waited for each); one refused otherwise stops none (review
-            // 18446, 2). In path order, so each walk tries them alike
-            let mut held = false;
-            let mut deleted: Vec<_> = self
-                .files
-                .keys()
-                .filter(|p| !present.contains(*p))
-                .cloned()
-                .collect();
+            // In path order. A deletion waits up to SQLite's busy timeout
+            // (3 s) for another writer, with the grant and index locks held:
+            // none starts once the prune has run past `BUDGET`, so the
+            // deletions of a walk wait at most that and one busy timeout;
+            // the rest go in a later walk. One refused at once stops none
+            // (MCR-332 reviews 18361, 2, 18446, 2 and 18453, 2)
             deleted.sort();
+            let pruning = Instant::now();
             for path in deleted {
-                // A deletion not begun now is made by a later walk
-                if held {
+                if pruning.elapsed() >= BUDGET {
                     break;
+                }
+                // One that is there again as the walk would list it, a
+                // regular file below this walk's roots with no symlink on
+                // the way (a folder put back during the walk), is not
+                // deleted (review 18453, 1); another home's rows are, and
+                // one below a folder now a symlink, as on main
+                let there = fs::symlink_metadata(&path);
+                self.counters.stats += 1;
+                let root = roots.iter().map(|(r, _)| home.join(r)).find(|r| path.starts_with(r));
+                let counters = &mut self.counters;
+                let listed = |root: PathBuf| {
+                    path.ancestors().skip(1).take_while(|a| *a != root).all(|a| {
+                        counters.stats += 1;
+                        fs::symlink_metadata(a).is_ok_and(|m| m.is_dir())
+                    })
+                };
+                match there {
+                    Ok(m) if m.is_file() && root.is_some_and(listed) => continue,
+                    Ok(_) => {}
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
+                    Err(e) => {
+                        errors.push(format!("{}: {e}", path.display()));
+                        continue;
+                    }
                 }
                 let generation = self.generation + 1;
                 if let Some(db) = &mut self.database {
@@ -1778,7 +1808,6 @@ impl Index {
                         db.execute("UPDATE analysis_meta SET generation=?1 WHERE id=1", &[&generation.to_string()])
                     });
                     if let Err(e) = deleted {
-                        held = busy(&e);
                         errors.push(e);
                         continue;
                     }
@@ -1859,6 +1888,18 @@ impl Index {
 /// named pipe put in an agent's folder never holds the index (MCR-149).
 fn open_transcript(path: &Path) -> Result<File, String> {
     open_transcript_with(path, &mut ScanCounters::default()).map(|(file, _)| file)
+}
+/// What `read` asks of a transcript before reading it, and what main's walk
+/// asked of every transcript, changed or not: its lstat (no symlink), the
+/// guarded open and its fstat. A walk with rows to delete asks it of every
+/// transcript it skipped as unchanged (MCR-332 review 18453, 1).
+fn open_checked(path: &Path, counted: &mut ScanCounters) -> Result<(File, fs::Metadata), String> {
+    let link = fs::symlink_metadata(path);
+    counted.stats += 1;
+    if link.map_err(|e| e.to_string())?.file_type().is_symlink() {
+        return Err("Transcript replaced by a symlink".into());
+    }
+    open_transcript_with(path, counted)
 }
 /// `open_transcript` with the open file's metadata, asked once; `counted`
 /// gets the open and the `fstat` that were made.
@@ -1965,7 +2006,7 @@ mod tests {
         let first = index.scan(&home, None);
         assert_eq!(first.sessions.len(), 2);
         let after_first = index.counters();
-        assert_eq!((after_first.walks, after_first.opens, after_first.stats), (1, 2, 6));
+        assert_eq!((after_first.walks, after_first.opens, after_first.stats), (1, 2, 8));
         append(&path, json!({"type":"user","message":{"content":"second"}}));
         // Inside the window: no walk, no metadata call, no file opened, and
         // the rows are those of the walk, by every caller, with its time
@@ -1974,18 +2015,18 @@ mod tests {
         assert_eq!(reused.indexed_at, first.indexed_at, "the walk's time (review 18446, 6)");
         let picked = index.scan_where(&home, None, |s| s.source == path.to_string_lossy());
         let now = index.counters();
-        assert_eq!((now.walks, now.opens, now.stats, now.reused), (1, 2, 6, 2));
+        assert_eq!((now.walks, now.opens, now.stats, now.reused), (1, 2, 8, 2));
         assert_eq!(reused.scanned_files, 2);
         assert_eq!(reused.bytes_read, 0);
         assert_eq!(picked.sessions.len(), 1);
         assert_eq!(reused.revisions, first.revisions);
         assert!(reused.sessions.iter().all(|s| s.event_count == 1));
         // After it: one metadata call for the unchanged file, which is not
-        // opened; the grown one is read
+        // opened; the grown one is read (lstat, fstat) and sampled after
         index.reuse = Duration::ZERO;
         let next = index.scan(&home, None);
         let now = index.counters();
-        assert_eq!((now.walks, now.opens, now.stats), (2, 3, 6 + 2 + 2));
+        assert_eq!((now.walks, now.opens, now.stats), (2, 3, 8 + 2 + 3));
         // Read and saved in the same walk, as on main: reloaded, saved, parked
         assert_eq!((now.reloads, now.checkpoints), (1, 3));
         assert!(index.files[&path].parked);
@@ -1995,7 +2036,7 @@ mod tests {
         // Nothing changed: no file opened, two metadata calls, same revisions
         let quiet = index.scan(&home, None);
         let now = index.counters();
-        assert_eq!((now.opens, now.stats), (3, 12));
+        assert_eq!((now.opens, now.stats), (3, 15));
         assert_eq!(quiet.revisions, next.revisions);
         // The reuse path never prunes: a deleted file stays until a walk
         index.reuse = SCAN_REUSE;
@@ -2267,12 +2308,11 @@ mod tests {
         fs::remove_dir_all(other).unwrap();
         fs::remove_dir_all(home).unwrap();
     }
-    /// After a successful read, what the read saw decides the pending count,
-    /// not the lstat taken at discovery: a transcript replaced by a shorter
-    /// one between the two is not pending, in the snapshot nor in the
-    /// coverage (review 18446, 4).
+    /// A transcript replaced by a shorter one between its lstat and its read
+    /// is not pending once read, in the snapshot nor in the coverage: the
+    /// fresh sample after the save decides, not the lstat (review 18446, 4).
     #[test]
-    fn what_a_read_saw_decides_the_pending_count() {
+    fn a_transcript_replaced_before_its_read_is_not_pending() {
         let (home, first, cache) = persistent_fixture("replaced");
         let second = home.join(".claude/projects/other/second.jsonl");
         fs::create_dir_all(second.parent().unwrap()).unwrap();
@@ -2351,6 +2391,258 @@ mod tests {
         drop(index);
         fs::remove_dir_all(home).unwrap();
     }
+    /// A walk with rows to delete opens every transcript it skipped as
+    /// unchanged, as main's walk opened every transcript; an ordinary walk
+    /// opens none. A missing transcript with every other one readable is
+    /// pruned (review 18453, 1).
+    #[test]
+    fn only_a_walk_with_rows_to_delete_opens_the_unchanged() {
+        let (home, _, cache) = persistent_fixture("prune-check");
+        let paths: Vec<_> = (0..3).map(|n| home.join(format!(".claude/projects/p{n}/s{n}.jsonl"))).collect();
+        for (n, p) in paths.iter().enumerate() {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            append(p, json!({"type":"user","cwd":home.join("repo"),"sessionId":format!("s{n}"),"message":{"content":"one"}}));
+        }
+        let mut index = Index::default();
+        index.open_cache(&cache).unwrap();
+        drain(&mut index, &home);
+        let before = index.counters();
+        index.scan(&home, None);
+        let quiet = index.counters();
+        assert_eq!((quiet.opens - before.opens, quiet.stats - before.stats), (0, 3), "one lstat each");
+        fs::remove_file(&paths[2]).unwrap();
+        let pruning = index.scan(&home, None);
+        assert!(pruning.errors.is_empty(), "{:?}", pruning.errors);
+        assert!(!index.files.contains_key(&paths[2]));
+        let after = index.counters();
+        // Two lstats in the walk; for the two skipped, lstat, open and fstat;
+        // the candidate's lstat
+        assert_eq!((after.opens - quiet.opens, after.stats - quiet.stats), (2, 2 + 4 + 1));
+        drop(index);
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// A transcript unchanged but made unreadable stops a prune, as on main:
+    /// the walk reports its error and begins no deletion, so under a held
+    /// writer it does not wait (review 18446, 1, which 18447 had accepted as
+    /// R1; ruling 18454 withdraws it).
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_unchanged_transcript_prunes_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let (home, path, cache) = persistent_fixture("permission-only");
+        let gone = home.join(".claude/projects/other/gone.jsonl");
+        fs::create_dir_all(gone.parent().unwrap()).unwrap();
+        append(&path, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s1","message":{"content":"one"}}));
+        append(&gone, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s2","message":{"content":"one"}}));
+        let mut index = Index::default();
+        index.open_cache(&cache).unwrap();
+        drain(&mut index, &home);
+        fs::remove_file(&gone).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        let mut other = Database::open(&cache, false, false).unwrap();
+        other.batch("BEGIN IMMEDIATE").unwrap();
+        let began = Instant::now();
+        let scan = index.scan(&home, None);
+        let took = began.elapsed();
+        other.batch("ROLLBACK").unwrap();
+        drop(other);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(scan.errors.len(), 1, "{:?}", scan.errors);
+        assert!(scan.errors[0].contains("ermission"), "{:?}", scan.errors);
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        assert!(index.files.contains_key(&gone), "pruned nothing");
+        assert!(index.scan(&home, None).errors.is_empty());
+        assert!(!index.files.contains_key(&gone));
+        drop(index);
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// A transcript that is there again when the walk would delete its row
+    /// (its folder put back while the walk read another) is not deleted
+    /// (review 18453, 1).
+    #[test]
+    fn a_transcript_back_before_its_deletion_is_kept() {
+        let (home, first, cache) = persistent_fixture("back");
+        let back = home.join(".claude/projects/other/back.jsonl");
+        fs::create_dir_all(back.parent().unwrap()).unwrap();
+        append(&back, json!({"type":"user","cwd":home.join("repo"),"sessionId":"c","message":{"content":"one"}}));
+        append(&first, json!({"type":"user","cwd":home.join("repo"),"sessionId":"a","message":{"content":"one"}}));
+        let mut index = Index::default();
+        index.open_cache(&cache).unwrap();
+        drain(&mut index, &home);
+        // The folder is moved aside before the walk and back while it reads
+        let aside = home.join("aside");
+        fs::rename(back.parent().unwrap(), &aside).unwrap();
+        append(&first, json!({"type":"user","message":{"content":"two"}}));
+        index.slow = Some((first.clone(), Duration::from_millis(300)));
+        let restoring = {
+            let (aside, folder) = (aside.clone(), back.parent().unwrap().to_path_buf());
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                fs::rename(&aside, &folder).unwrap();
+            })
+        };
+        let scan = index.scan(&home, None);
+        restoring.join().unwrap();
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        assert!(index.files.contains_key(&back), "kept");
+        assert_eq!(index.cached_events("claude", "c", 10).unwrap().unwrap().len(), 1);
+        drop(index);
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// A transcript below a folder that became a symlink is not listed and
+    /// is not there as the walk would list it: its row is deleted, as on
+    /// main (review 18453, 1).
+    #[cfg(unix)]
+    #[test]
+    fn a_transcript_below_a_symlinked_folder_is_pruned() {
+        let (home, first, cache) = persistent_fixture("symlinked");
+        let folder = home.join(".claude/projects/other");
+        let linked = folder.join("linked.jsonl");
+        fs::create_dir_all(&folder).unwrap();
+        for (p, id) in [(&first, "a"), (&linked, "b")] {
+            append(p, json!({"type":"user","cwd":home.join("repo"),"sessionId":id,"message":{"content":"one"}}));
+        }
+        let mut index = Index::default();
+        index.open_cache(&cache).unwrap();
+        drain(&mut index, &home);
+        let elsewhere = home.join("elsewhere");
+        fs::rename(&folder, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &folder).unwrap();
+        assert!(fs::metadata(&linked).unwrap().is_file());
+        let scan = index.scan(&home, None);
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        assert!(!index.files.contains_key(&linked));
+        drop(index);
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// The review's case: one project folder swapped for a staged one while
+    /// the walk reads another transcript. B, skipped as unchanged, is gone
+    /// and C, not listed, is back: the walk prunes nothing, as main
+    /// (review 18453, 1).
+    #[test]
+    fn a_folder_restored_during_the_walk_keeps_its_transcripts() {
+        let (home, first, cache) = persistent_fixture("restore");
+        let project = home.join(".claude/projects/other");
+        fs::create_dir_all(&project).unwrap();
+        let (b, c) = (project.join("b.jsonl"), project.join("c.jsonl"));
+        for (p, id) in [(&b, "b"), (&c, "c")] {
+            append(p, json!({"type":"user","cwd":home.join("repo"),"sessionId":id,"message":{"content":"one"}}));
+        }
+        append(&first, json!({"type":"user","cwd":home.join("repo"),"sessionId":"a","message":{"content":"one"}}));
+        let mut index = Index::default();
+        index.open_cache(&cache).unwrap();
+        drain(&mut index, &home);
+        // C staged outside the listed project; B stays in it
+        let staged = home.join("stage/other");
+        fs::create_dir_all(&staged).unwrap();
+        fs::rename(&c, staged.join("c.jsonl")).unwrap();
+        append(&first, json!({"type":"user","message":{"content":"two"}}));
+        index.slow = Some((first.clone(), Duration::from_millis(300)));
+        let swapping = {
+            let (project, staged, aside) = (project.clone(), staged.clone(), home.join("aside"));
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                fs::rename(&project, &aside).unwrap();
+                fs::rename(&staged, &project).unwrap();
+            })
+        };
+        let scan = index.scan(&home, None);
+        swapping.join().unwrap();
+        assert!(scan.errors.iter().any(|e| e.contains("b.jsonl")), "{:?}", scan.errors);
+        assert!(index.files.contains_key(&c), "kept");
+        assert_eq!(index.cached_events("claude", "c", 10).unwrap().unwrap().len(), 1);
+        drop(index);
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// Deletions stop once the prune has run past `BUDGET`: a foreign writer
+    /// that takes the database for 1 s, then again for 2.1 s, costs the walk
+    /// at most the budget and one busy timeout, and later walks delete the
+    /// rest (review 18453, 2).
+    #[test]
+    fn deletions_stop_past_the_budget() {
+        let (home, kept, cache) = persistent_fixture("budget");
+        append(&kept, json!({"type":"user","cwd":home.join("repo"),"sessionId":"k","message":{"content":"one"}}));
+        let paths: Vec<_> = (0..20).map(|n| home.join(format!(".claude/projects/p{n}/s{n}.jsonl"))).collect();
+        for (n, p) in paths.iter().enumerate() {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            append(p, json!({"type":"user","cwd":home.join("repo"),"sessionId":format!("s{n}"),"message":{"content":"one"}}));
+        }
+        let mut index = Index::default();
+        index.open_cache(&cache).unwrap();
+        drain(&mut index, &home);
+        for p in &paths {
+            fs::remove_file(p).unwrap();
+        }
+        let (taken, held) = std::sync::mpsc::channel();
+        let writer = {
+            let cache = cache.clone();
+            std::thread::spawn(move || {
+                let mut other = Database::open(&cache, false, false).unwrap();
+                other.batch("BEGIN IMMEDIATE").unwrap();
+                taken.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(1000));
+                other.batch("ROLLBACK").unwrap();
+                std::thread::sleep(Duration::from_millis(20));
+                // Taken again (it may wait for a deletion that got in first)
+                other.batch("BEGIN IMMEDIATE").unwrap();
+                std::thread::sleep(Duration::from_millis(2100));
+                other.batch("ROLLBACK").unwrap();
+            })
+        };
+        held.recv().unwrap();
+        let began = Instant::now();
+        index.scan(&home, None);
+        let took = began.elapsed();
+        assert!(took < BUDGET + Duration::from_secs(3) + Duration::from_millis(250), "{took:?}");
+        assert!(index.files.len() >= 20, "at most one deletion: {} rows", index.files.len());
+        writer.join().unwrap();
+        // Later walks delete the rest
+        drain(&mut index, &home);
+        assert_eq!(index.files.keys().collect::<Vec<_>>(), [&kept]);
+        drop(index);
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// A transcript that grows past what was read while its save waits is
+    /// pending, as on main (a fresh sample after the save): the walk is not
+    /// reused, and the retry gets the new event (review 18453, 3).
+    #[test]
+    fn growth_during_a_save_is_pending() {
+        let (home, path, cache) = persistent_fixture("grows");
+        append(&path, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s1","message":{"content":"one"}}));
+        let mut index = Index::shared();
+        index.open_cache(&cache).unwrap();
+        drain(&mut index, &home);
+        // Past the window of the drain's complete walk
+        index.walked = None;
+        append(&path, json!({"type":"user","message":{"content":"two"}}));
+        let (taken, held) = std::sync::mpsc::channel();
+        let writer = {
+            let (cache, path) = (cache.clone(), path.clone());
+            std::thread::spawn(move || {
+                let mut other = Database::open(&cache, false, false).unwrap();
+                other.batch("BEGIN IMMEDIATE").unwrap();
+                taken.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(100));
+                append(&path, json!({"type":"user","message":{"content":"three"}}));
+                std::thread::sleep(Duration::from_millis(110));
+                other.batch("ROLLBACK").unwrap();
+            })
+        };
+        held.recv().unwrap();
+        let walks = index.counters().walks;
+        let scan = index.scan(&home, None);
+        writer.join().unwrap();
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        assert_eq!(scan.sessions[0].event_count, 2);
+        assert_eq!(scan.pending_files, 1);
+        // The retry, inside the window, walks and gets the third event
+        let retry = index.scan(&home, None);
+        assert_eq!(index.counters().walks, walks + 2);
+        assert_eq!((retry.sessions[0].event_count, retry.pending_files), (3, 0));
+        assert_eq!(index.cached_events("claude", "s1", 10).unwrap().unwrap().len(), 3);
+        drop(index);
+        fs::remove_dir_all(home).unwrap();
+    }
     /// A walk with a read error prunes nothing, as on main: under a held
     /// writer it begins no deletion, so it does not wait (review 18435, 3).
     #[cfg(unix)]
@@ -2424,16 +2716,16 @@ mod tests {
         let first = index.scan(&home, None);
         assert!(first.errors.is_empty(), "{:?}", first.errors);
         let c = index.counters();
-        // The walk's lstat, and read's lstat, open and fstat
-        assert_eq!((c.opens, c.stats, c.checkpoints), (1, 3, 0));
+        // The walk's lstat; read's lstat, open and fstat; the sample after it
+        assert_eq!((c.opens, c.stats, c.checkpoints), (1, 4, 0));
         append(&path, json!({"type":"user","message":{"content":"two"}}));
         fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
         let refused = index.scan(&home, None);
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(refused.errors.len(), 1, "{:?}", refused.errors);
         let d = index.counters();
-        // The walk's lstat and read's lstat; the open failed
-        assert_eq!((d.opens - c.opens, d.stats - c.stats), (0, 2));
+        // The walk's lstat, read's lstat and the sample; the open failed
+        assert_eq!((d.opens - c.opens, d.stats - c.stats), (0, 3));
         fs::remove_dir_all(home).unwrap();
     }
     /// A transcript whose save failed is read again by the next walk, though
