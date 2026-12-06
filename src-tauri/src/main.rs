@@ -1454,7 +1454,12 @@ fn main() {
     let app = app.expect("error while building tauri application");
     app
         // Files handed over by the system ("Open with") are not opened: the app shows agent documents only
-        .run(|_app, _event| {});
+        .run(|app, event| {
+            // What the sessions index read but has not saved yet (MCR-332)
+            if let tauri::RunEvent::Exit = event {
+                session_commands::flush_on_exit(&app.state::<session_commands::SessionState>());
+            }
+        });
 }
 
 #[cfg(test)]

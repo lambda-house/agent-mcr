@@ -684,35 +684,30 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
     /// The same when the walk's time is spent before the new transcript is
-    /// read, and nothing else changes: another connection holds the write
-    /// lock, so the quiet save of `claude:b` before it waits for the busy
-    /// timeout (MCR-332 review 18361, 1).
+    /// read, and nothing else changes: reading the unfinished record that
+    /// `codex:a` grows by, its time kept, takes longer than the walk's budget
+    /// (MCR-332 review 18361, 1).
     #[test]
     fn a_new_transcript_not_read_yet_ends_the_cursor() {
-        let (mut i, root, db) = fixture();
+        let (mut i, root, _) = fixture();
         let home = root.join("home");
-        // claude:b grows twice: the second save waits (within 10 s)
-        let transcript = root.join("home/.claude/projects/demo/b.jsonl");
-        for text in ["first", "second"] {
-            use std::io::Write;
-            let mut f = fs::OpenOptions::new().append(true).open(&transcript).unwrap();
-            writeln!(f, "{}", json!({"type":"user","timestamp":"2026-01-01T00:03:00Z","sessionId":"b","cwd":"/work/other","message":{"content":text}})).unwrap();
-            drop(f);
-            i.scan(&home, None);
-        }
-        assert_eq!(i.analysis_coverage()["pendingFiles"], 1, "its save waits");
         let cursor = first_page(&mut i);
-        let events = i.summary_of("claude", "b").unwrap().event_count;
         let new = new_transcript(&root);
         let older = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
         fs::File::options().append(true).open(&new).unwrap().set_modified(older).unwrap();
-        let mut other = crate::session_db::Database::open(&db, false, false).unwrap();
-        other.batch("BEGIN IMMEDIATE").unwrap();
+        let codex = home.join(".codex/sessions/a.jsonl");
+        let modified = fs::metadata(&codex).unwrap().modified().unwrap();
+        {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new().append(true).open(&codex).unwrap();
+            f.write_all(b"{\"type\":\"event_msg\",").unwrap();
+            f.set_modified(modified).unwrap();
+        }
+        let shown = i.summary_of("codex", "a").unwrap().event_count;
+        i.slow = Some((codex, std::time::Duration::from_millis(800)));
         let scan = i.scan(&home, None);
-        other.batch("ROLLBACK").unwrap();
-        drop(other);
-        assert!(scan.errors.iter().any(|e| e.contains("locked")), "{:?}", scan.errors);
-        assert_eq!(i.summary_of("claude", "b").unwrap().event_count, events, "no other change");
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        assert_eq!(i.summary_of("codex", "a").unwrap().event_count, shown, "no other change");
         assert_eq!(i.summary_of("claude", "0").unwrap().event_count, 0, "listed, not read");
         let refused = one(&mut i, Some(&cursor)).unwrap_err();
         assert!(refused.contains("Cursor expired"), "{refused}");
