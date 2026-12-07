@@ -1827,7 +1827,9 @@ pub mod tests {
     #[test]
     fn no_git_starts_with_optional_locks_on() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path().canonicalize().unwrap();
+        // Not `\\?\` on Windows: Git cannot open a trace file at a
+        // verbatim path: it writes none, and "no Git started" proves nothing
+        let repo = dunce::canonicalize(dir.path()).unwrap();
         committed(&repo, &[("file", "text")]);
         let trace = repo.join("trace");
         {
@@ -1852,7 +1854,9 @@ pub mod tests {
     #[test]
     fn a_config_scan_after_the_deadline_starts_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path().canonicalize().unwrap();
+        // Not `\\?\` on Windows: Git cannot open a trace file at a
+        // verbatim path: it writes none, and "no Git started" proves nothing
+        let repo = dunce::canonicalize(dir.path()).unwrap();
         committed(&repo, &[("file", "text")]);
         let trace = repo.join("trace");
         let _env = test_env(vec![("GIT_TRACE2_EVENT", trace.clone())]);
