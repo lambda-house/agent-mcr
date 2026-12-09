@@ -18,7 +18,7 @@ import { cacheClass, indexedSession, useSessionMetrics } from './SessionMetrics'
 import { EarlierRow, HostedRow, hostedDetail, needsYou, ProgramLine } from './SessionRow';
 import UpdateBar from './UpdateBar';
 import { UpdateRun } from './UpdateRun';
-import { isUpdateInstall, agentProfileLabel, agentProfileTitle, canRestart, directorySections, ENDED_ROW_GRACE_MS, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, harnessApi, SESSIONS_MOVED, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type AgentCheck, type HarnessStatus, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
+import { isUpdateInstall, sessionResolver, agentProfileLabel, agentProfileTitle, canRestart, directorySections, ENDED_ROW_GRACE_MS, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, harnessApi, SESSIONS_MOVED, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type AgentCheck, type HarnessStatus, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
 import { useStore } from '../store';
 import { adoptColour, colourSession, ownColour, shownColour, TILE_COLOUR_LABEL, TILE_COLOURS, type TileColour } from '../utils/tileColours';
 import { EMPTY_HISTORY, renamed, step, visit } from '../utils/liveHistory';
@@ -590,12 +590,16 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   // The request is dropped once its pane served it, or a pane mounted again later would take the keyboard with no click
   const [linked, setLinked] = useState<{ id: string; at: number } | null>(null);
   // The same function while the same sessions run: a terminal looks at its links again when it changes (MCR-106)
-  const liveIds = hosted.filter(h => !h.exit).map(h => h.id).join(' ');
-  const isSession = useCallback((id: string) => liveIds.split(' ').includes(id), [liveIds]);
+  // A former id (MCR-403) leads to the running session that took over: the key changes with them too
+  const liveIds = hosted.filter(h => !h.exit).map(h => [h.id, ...(h.harness?.formerIds ?? [])].join(',')).join(' ');
+  const resolved = useMemo(() => sessionResolver(hosted), [liveIds]);
+  const isSession = useCallback((id: string) => resolved.has(id), [resolved]);
   // A kept terminal goes when the runner forgets its session, independently of the sidebar.
   const listedIds = hosted.map(h => h.id).join(' ');
   useEffect(() => { if (listRead.current) keep.retain(new Set(listedIds.split(' ').filter(Boolean))); }, [listedIds]);
-  const follow = (id: string) => { if (!isSession(id)) return; select(id); setLinked({ id, at: Date.now() }); };
+  const follow = (pointer: string) => { const id = resolved.get(pointer); if (!id) return; select(id); setLinked({ id, at: Date.now() }); };
+  // A pointer to a session that ended: Past is where it may be found
+  const followEnded = () => useSessionsView.getState().show('history');
   const acknowledging = useRef(new Map<string, number>());
   const bannerHeld = useBannerHold(s => s.held);
   // A clicked banner (MCR-180): the session it is about opens from the first list answer whose rows
@@ -1525,7 +1529,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                       // Only the selected, focused pane takes the keyboard on mount, or a link's focus;
                       // never from the card a need link opened over the Supervisor's terminal
                       const selectedPane = selected === h.id && focusedItem?.kind === 'session' && focusedItem.id === h.id;
-                      return <TerminalPane key={h.id} id={h.id} name={sessionLabel(h)} active={active} newLineOnShiftEnter={isAgent(h)} focusOnMount={selectedPane && !(cardKeeps && isSupervisor(h))} onQuit={() => quit(h)} isSession={isSession} onSession={follow} needs={needsOf(h.id)} onNeed={followNeed} focusAt={selectedPane && linked?.id === h.id ? linked.at : undefined} onFocused={() => setLinked(l => l?.id === h.id ? null : l)}/>;
+                      return <TerminalPane key={h.id} id={h.id} name={sessionLabel(h)} active={active} newLineOnShiftEnter={isAgent(h)} focusOnMount={selectedPane && !(cardKeeps && isSupervisor(h))} onQuit={() => quit(h)} isSession={isSession} onSession={follow} onEnded={followEnded} needs={needsOf(h.id)} onNeed={followNeed} focusAt={selectedPane && linked?.id === h.id ? linked.at : undefined} onFocused={() => setLinked(l => l?.id === h.id ? null : l)}/>;
                     }}>
                       {onScreen => <>
                         {!parked && stats && isFocused && <SessionStats session={h} active={active} onScreen={onScreen}/>}

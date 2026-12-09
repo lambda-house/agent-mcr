@@ -6,7 +6,7 @@ import TerminalPane, { keep } from './TerminalPane';
 import { harnessApi } from '../utils/harness';
 import { openExternal } from '../utils/tauri';
 
-type Link = { range: { start: { x: number; y: number }; end: { x: number; y: number } }; text: string; activate: (e: MouseEvent, text: string) => void };
+type Link = { range: { start: { x: number; y: number }; end: { x: number; y: number } }; text: string; activate: (e: MouseEvent, text: string) => void; hover?: (e: MouseEvent, text: string) => void; leave?: (e: MouseEvent, text: string) => void };
 type Provider = { provideLinks: (y: number, done: (links: Link[] | undefined) => void) => void };
 
 // A stand-in for xterm: the screen is the lines the test sets, one cell per column
@@ -199,10 +199,19 @@ describe('session pointers in a terminal', () => {
     expect(followed).toEqual(['a27f56d8749b']);
   });
 
-  it('links neither an unknown id nor a bare one, and nothing when the app names no sessions', async () => {
-    await act(async () => root.render(<TerminalPane id="t1" active={false} isSession={live}/>));
+  it('links an unknown id as ended, which offers Past (MCR-403); a bare id never; nothing when the app names no sessions', async () => {
+    const ended: string[] = [];
+    await act(async () => root.render(<TerminalPane id="t1" active={false} isSession={live} onEnded={id => ended.push(id)}/>));
     screen.lines = [cells('mcr:000000000000 and a27f56d8749b'), cells('mcr:a27f56d8749b')];
-    expect(linksAt(1)).toBeUndefined();
+    const gone = linksAt(1)!;
+    expect(gone.map(l => [l.text, l.range.start.x, l.range.end.x])).toEqual([['mcr:000000000000', 1, 16]]);
+    // Under the mouse it says what it is
+    gone[0].hover?.(new MouseEvent('mouseover'), gone[0].text);
+    expect(host.querySelector('[title]')?.getAttribute('title')).toContain('Session 000000000000 has ended');
+    gone[0].leave?.(new MouseEvent('mouseout'), gone[0].text);
+    expect(host.querySelector('[title]')?.getAttribute('title') ?? '').toBe('');
+    gone[0].activate(new MouseEvent('click'), '');
+    expect(ended).toEqual(['000000000000']);
     // Known, but nobody listens: the click is harmless
     linksAt(2)![0].activate(new MouseEvent('click'), '');
     await act(async () => root.render(<TerminalPane id="t1" active={false}/>));
@@ -216,7 +225,9 @@ describe('session pointers in a terminal', () => {
     await act(async () => root.render(<TerminalPane id="t1" active={false} isSession={live}/>));
     screen.lines = [cells('type this in mcr:a27f56d8749b now'), cells('日本 mcr:a27f56d8749b'), cells('mcr:000000000000 and a27f56d8749b'), cells('plain text')];
     screen.render(0, 3);
-    expect(underlined()).toEqual([[0, 13, 16], [1, 5, 16]]);
+    // The unknown id is marked too, as ended (MCR-403)
+    expect(underlined()).toEqual([[0, 13, 16], [1, 5, 16], [2, 0, 16]]);
+    expect(screen.decorations.map(d => d.element.classList.contains('hs-pointer-ended'))).toEqual([false, false, true]);
     // A line over its cells and nothing else: no colour of its own, no text, and the mouse goes through it (the style sheet)
     for (const d of screen.decorations) {
       expect(d.element.classList.contains('hs-pointer')).toBe(true);
@@ -225,7 +236,7 @@ describe('session pointers in a terminal', () => {
     }
     // Drawn again: nothing is added twice
     screen.render(0, 3);
-    expect(underlined()).toHaveLength(2);
+    expect(underlined()).toHaveLength(3);
   });
 
   it('takes the underline away when the line is rewritten, the session ends, or the screen switches', async () => {
@@ -237,11 +248,15 @@ describe('session pointers in a terminal', () => {
     screen.lines[0] = cells('something else');
     screen.render(0, 0);
     expect(underlined()).toEqual([[1, 4, 16]]);
-    // The session is no longer one the app knows: looked at again without waiting for a repaint
+    // The session is no longer one the app knows: looked at again without
+    // waiting for a repaint, and marked as ended instead (MCR-403)
+    const endedMarks = () => screen.decorations.filter(d => !d.disposed && d.element.classList.contains('hs-pointer-ended')).map(d => [d.marker.line, d.x, d.width]);
     await act(async () => root.render(<TerminalPane id="t1" active={false} isSession={() => false}/>));
-    expect(underlined()).toEqual([]);
+    expect(underlined()).toEqual([[1, 4, 16]]);
+    expect(endedMarks()).toEqual([[1, 4, 16]]);
     await act(async () => root.render(<TerminalPane id="t1" active={false} isSession={live}/>));
     expect(underlined()).toEqual([[1, 4, 16]]);
+    expect(endedMarks()).toEqual([]);
     // The other screen buffer starts clean, and is looked at in its turn
     screen.lines = [cells('plain')];
     screen.switchBuffer();

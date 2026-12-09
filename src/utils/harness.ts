@@ -80,6 +80,8 @@ export interface Attention { kind: 'permission' | 'assessment' | 'notification';
 export interface Tracked {
   name: string; profile: string; state: 'starting' | 'working' | 'idle' | 'waiting' | 'unknown' | 'exited';
   since: number; precise: boolean; agentSession: string | null;
+  /** The ids it had before a restart or a resume from Past (MCR-403): a pointer to one leads here */
+  formerIds?: string[];
   /** The agent profile it was launched with (MCR-126); absent for a bare launch */
   agentProfile?: { id: string } | null;
   /** It started in plan mode, or last reported that mode (MCR-318); absent when not */
@@ -916,6 +918,32 @@ export function sessionLinks(text: string, known: (id: string) => boolean): { st
   return found;
 }
 
+/**
+ * The `mcr:` pointers to sessions no running session answers to (MCR-403):
+ * they have ended. Drawn as ended, and a click offers Past.
+ */
+export function endedLinks(text: string, known: (id: string) => boolean): { start: number; end: number; id: string }[] {
+  const found: { start: number; end: number; id: string }[] = [];
+  for (const m of text.matchAll(/(?<![\w:-])mcr:([0-9a-f]{12})(?![0-9a-f])/g)) {
+    if (!known(m[1])) found.push({ start: m.index, end: m.index + m[0].length, id: m[1] });
+  }
+  return found;
+}
+
+/**
+ * Which running session an id names (MCR-403): its own id, or one it had
+ * before a restart or a resume from Past. Each former id leads to the
+ * running session that holds it; none when no running session does.
+ */
+export function sessionResolver(hosted: Pick<Hosted, 'id' | 'exit' | 'harness'>[]): Map<string, string> {
+  const live = hosted.filter(h => !h.exit);
+  const resolve = new Map<string, string>();
+  for (const h of live) for (const former of h.harness?.formerIds ?? []) resolve.set(former, h.id);
+  // A running session's own id is its own, whatever another holds as former
+  for (const h of live) resolve.set(h.id, h.id);
+  return resolve;
+}
+
 /** The open needs a terminal may link to (MCR-219). */
 export interface NeedLinks {
   /** Whether the cockpit has this need open now: `part` is its publisher's part key (`supervisor` for the root Supervisor) */
@@ -951,15 +979,16 @@ export function needLinks(text: string, needs: NeedLinks): { start: number; end:
   return found.sort((a, b) => a.start - b.start);
 }
 
-/** What a pointer names: a session (`mcr:<id>`) or an open need (`<part>/<id>`). */
-export type PointerKind = 'session' | 'need';
+/** What a pointer names: a running session (`mcr:<id>`), one that ended, or an open need (`<part>/<id>`). */
+export type PointerKind = 'session' | 'ended' | 'need';
 /** The pointers in a line of text, in order: where each stands and what it names. */
 export type PointerMatcher = (text: string) => { start: number; end: number; id: string; kind: PointerKind }[];
 
-/** Session pointers for the ids `isSession` knows, and need pointers for the open `needs` (MCR-219). */
+/** Session pointers for the ids `isSession` knows, the others as ended (MCR-403), and need pointers for the open `needs` (MCR-219). */
 export function pointerMatcher(isSession?: (id: string) => boolean, needs?: NeedLinks): PointerMatcher {
   return text => [
     ...(isSession ? sessionLinks(text, isSession).map(l => ({ ...l, kind: 'session' as const })) : []),
+    ...(isSession ? endedLinks(text, isSession).map(l => ({ ...l, kind: 'ended' as const })) : []),
     ...(needs ? needLinks(text, needs).map(l => ({ ...l, kind: 'need' as const })) : []),
   ].sort((a, b) => a.start - b.start);
 }

@@ -2,6 +2,10 @@
 
 ## Agent MCR 0.3.2 (2026-12-09)
 
+### Sessions
+
+- `mcr:<id>` in a terminal still leads to a session after it was restarted or taken up again from Past, which gives it a new id: the session keeps its earlier ids, and `list_peers` shows them as `formerIds`. A pointer to a session that has ended is drawn struck through; under the mouse it says so, and a click shows Past.
+
 ### Install
 
 - Agent MCR runs on Intel Macs too: the macOS release is one universal app for Apple silicon and Intel, on macOS 26 or later. The disk image is now `Agent-MCR_<version>_universal.dmg`, and the Homebrew cask installs on both.

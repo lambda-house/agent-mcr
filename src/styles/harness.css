@@ -192,6 +192,8 @@
    line under its cells, in the theme's accent. The element is xterm's decoration over the cells;
    it takes no mouse events, so selecting, copying and the click are the terminal's as before */
 .hs-terminal .xterm-decoration.hs-pointer { pointer-events: none; box-sizing: border-box; border-bottom: 1px solid var(--accent); }
+/* A pointer to a session that ended (MCR-403): struck through and dimmed, not a link to a session */
+.hs-terminal .xterm-decoration.hs-pointer.hs-pointer-ended { border-bottom: 1px dotted var(--text-muted); background: linear-gradient(transparent calc(50% - 0.5px), var(--text-muted) calc(50% - 0.5px), var(--text-muted) calc(50% + 0.5px), transparent calc(50% + 0.5px)); opacity: 0.8; }
 .hs-terminal-notice { padding: 6px 10px; border-top: 1px solid var(--line); color: var(--text-muted); font-size: 12px; }
 .hs-placeholder { flex: 1; display: flex; align-items: center; justify-content: center; color: var(--text-muted); }
 

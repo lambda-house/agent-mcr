@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { normalizeLiveList } from '../store';
-import { agentProfileLabel, agentProfileTitle, canRestart, canUnlockStore, DEFAULT_LIVE_LIST, folderVisibility, temporaryFolder, type DirSection, gist, heldNote, hostedLabel, hostedState, pastedImage, needLinks, pointerMatcher, pointerSpans, programHint, runningFor, secretStoreName, sessionLinks, sessionReference, sessionSummary, stateMark, shellQuote, showHostedRow, type Hosted, relationRows, executorsBelow, supervisorChoices, reportGroups, type Report, directorySections, pathBelow, subfolderTag, type Resumable, unframe, frameStart, frameReplay } from './harness';
+import { agentProfileLabel, agentProfileTitle, canRestart, endedLinks, sessionResolver, canUnlockStore, DEFAULT_LIVE_LIST, folderVisibility, temporaryFolder, type DirSection, gist, heldNote, hostedLabel, hostedState, pastedImage, needLinks, pointerMatcher, pointerSpans, programHint, runningFor, secretStoreName, sessionLinks, sessionReference, sessionSummary, stateMark, shellQuote, showHostedRow, type Hosted, relationRows, executorsBelow, supervisorChoices, reportGroups, type Report, directorySections, pathBelow, subfolderTag, type Resumable, unframe, frameStart, frameReplay } from './harness';
 
 const hosted = (over: Partial<Hosted> = {}): Hosted => ({ id: 'a', pid: 1, argv: ['/bin/zsh', '-l', '-i', '-c', 'exec codex'], cwd: '/w', started: 0, cols: 80, rows: 24, title: '', lastOutput: 0, exit: null, meta: {}, ...over });
 
@@ -359,8 +359,8 @@ describe('pointerSpans (MCR-106)', () => {
     expect(pointerSpans([row('日本 mcr:a27f56d8749b')], live)[0].cells).toEqual([{ row: 0, x: 5, width: 16 }]);
     expect(pointerSpans([row('see: mcr:a27f'), row('56d8749b ok')], live)[0].cells).toEqual([{ row: 0, x: 5, width: 8 }, { row: 1, x: 0, width: 8 }]);
   });
-  it('finds nothing for an unknown id, a bare id, or an empty cell inside a pointer', () => {
-    expect(pointerSpans([row('mcr:000000000000 a27f56d8749b')], live)).toEqual([]);
+  it('finds an unknown id as ended (MCR-403), and nothing for a bare id or an empty cell inside a pointer', () => {
+    expect(pointerSpans([row('mcr:000000000000 a27f56d8749b')], live)).toEqual([{ id: '000000000000', kind: 'ended', text: 'mcr:000000000000', cells: [{ row: 0, x: 0, width: 16 }] }]);
     const gap = row('mcr:a27f56d8749b');
     gap[6] = { chars: '', width: 1 };
     expect(pointerSpans([gap], live)).toEqual([]);
@@ -595,5 +595,31 @@ describe('terminal output frames (MCR-139)', () => {
     expect(unframe(new ArrayBuffer(2)).length).toBe(0);
     const lying = frame([1, 2, 3], 8); new DataView(lying).setUint32(0, 999, true);
     expect([...unframe(lying)]).toEqual([1, 2, 3, 0]);
+  });
+});
+
+describe('former ids and ended sessions (MCR-403)', () => {
+  const h = (id: string, formerIds?: string[], exit: unknown = null) => ({ id, exit, harness: { formerIds } }) as unknown as Hosted;
+
+  it('leads a former id to the running session that took over, and a running id to itself', () => {
+    const resolve = sessionResolver([h('e5d556b59eea', ['7c1ab01cba99', '111111111111']), h('a79a07b5d14d'), h('222222222222', ['333333333333'], { code: 0 })]);
+    expect(resolve.get('7c1ab01cba99')).toBe('e5d556b59eea');
+    expect(resolve.get('111111111111')).toBe('e5d556b59eea');
+    expect(resolve.get('a79a07b5d14d')).toBe('a79a07b5d14d');
+    // An exited session leads nowhere, nor do its former ids
+    expect(resolve.has('222222222222') || resolve.has('333333333333')).toBe(false);
+  });
+
+  it('keeps a running id its own even when another session holds it as former', () => {
+    expect(sessionResolver([h('aaaaaaaaaaaa', ['bbbbbbbbbbbb']), h('bbbbbbbbbbbb')]).get('bbbbbbbbbbbb')).toBe('bbbbbbbbbbbb');
+  });
+
+  it('marks the pointers no running session answers to as ended, and only the mcr: form', () => {
+    const known = (id: string) => id === 'a27f56d8749b';
+    const text = 'mcr:7c1ab01cba99 and mcr:a27f56d8749b, bare 7c1ab01cba99, xmcr:7c1ab01cba99';
+    expect(endedLinks(text, known).map(l => text.slice(l.start, l.end))).toEqual(['mcr:7c1ab01cba99']);
+    expect(pointerMatcher(known)(text).map(p => [p.kind, p.id])).toEqual([['ended', '7c1ab01cba99'], ['session', 'a27f56d8749b']]);
+    // Without sessions named, nothing is ended either
+    expect(pointerMatcher(undefined)(text)).toEqual([]);
   });
 });

@@ -1257,6 +1257,11 @@ pub struct Awaited {
 #[serde(rename_all = "camelCase", default)]
 pub struct Tracked {
     pub name: String,
+    /// The ids this session had before (MCR-403): a restart and a resume
+    /// from Past start a new id, and a `mcr:` pointer to an earlier one
+    /// leads here. Oldest first, at most `MAX_FORMER_IDS`
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub former_ids: Vec<String>,
     pub profile: String,
     /// starting | working | idle | waiting | unknown
     pub state: String,
@@ -1668,6 +1673,33 @@ const MAX_REPORTS_SENT: usize = 6;
 const STATUS_HISTORY: usize = 20;
 const MAX_NOTES: usize = 200;
 const MAX_NOTES_EACH: usize = 10;
+/// A session's former ids kept (MCR-403)
+const MAX_FORMER_IDS: usize = 20;
+/// Ended sessions remembered, and for how long (MCR-403)
+const MAX_ENDED: usize = 500;
+const ENDED_DAYS: u64 = 30;
+
+/// A session the service forgot (MCR-403): what a later resume of one of
+/// its conversations needs to answer to its id
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+struct Ended {
+    conversations: Vec<String>,
+    former_ids: Vec<String>,
+    at: u64,
+}
+
+/// `ids` with `more` after them, each once, the newest `MAX_FORMER_IDS`
+fn with_former(ids: &[String], more: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut all: Vec<String> = ids.to_vec();
+    for id in more {
+        all.retain(|known| *known != id);
+        all.push(id);
+    }
+    let over = all.len().saturating_sub(MAX_FORMER_IDS);
+    all.drain(..over);
+    all
+}
 const MAX_NOTE_TEXT: usize = 2000;
 const MAX_NOTE_HOURS: u64 = 336;
 
@@ -1705,6 +1737,12 @@ struct Store {
     #[serde(default)]
     turn_wait_seconds: u64,
     waits: BTreeMap<String, Wait>,
+    /// Sessions the service forgot (MCR-403), by id: the conversations they
+    /// ran, so that a resume from Past takes their id as a former one.
+    /// At most `MAX_ENDED`, none older than `ENDED_DAYS`. Left out of the
+    /// file while empty
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    ended: BTreeMap<String, Ended>,
     /// What sessions published for the operator (MCR-95). A
     /// store from before it has none, and loads with an empty one; so does
     /// one whose cockpit this build cannot read, without losing the rest
@@ -1898,10 +1936,43 @@ impl Store {
     fn keep_listed(&mut self, ids: &BTreeSet<&str>) -> bool {
         let restarting = &self.restarting;
         let before = self.sessions.len();
+        let gone: Vec<String> = self.sessions.keys().filter(|k| !ids.contains(k.as_str()) && !restarting.contains(*k)).cloned().collect();
+        let now = now_ms();
+        for id in &gone {
+            self.remember_ended(id, now);
+        }
+        let restarting = &self.restarting;
         self.sessions.retain(|k, _| ids.contains(k.as_str()) || restarting.contains(k));
         // What a forgotten session published for the cockpit goes with it
         let parts = self.cockpit.keep(|id| ids.contains(id) || restarting.contains(id));
         parts || self.sessions.len() != before
+    }
+
+    /// Keep what a resume needs of a session that is about to be forgotten
+    /// (MCR-403), and let go of the oldest past `MAX_ENDED` and `ENDED_DAYS`
+    fn remember_ended(&mut self, id: &str, now: u64) {
+        let Some(t) = self.sessions.get(id) else { return };
+        let conversations: Vec<String> = t.agent_session.iter().chain(t.launch_conversation.iter()).fold(Vec::new(), |mut all, c| {
+            if !all.contains(c) {
+                all.push(c.clone());
+            }
+            all
+        });
+        self.ended.insert(id.to_string(), Ended { conversations, former_ids: t.former_ids.clone(), at: now });
+        let oldest = now.saturating_sub(ENDED_DAYS * 86_400_000);
+        self.ended.retain(|_, e| e.at >= oldest);
+        while self.ended.len() > MAX_ENDED {
+            let Some(first) = self.ended.iter().min_by_key(|(_, e)| e.at).map(|(k, _)| k.clone()) else { break };
+            self.ended.remove(&first);
+        }
+    }
+
+    /// The ids an ended session that ran `conversation` had: its own and its
+    /// former ones, oldest first (MCR-403)
+    fn former_of(&self, conversation: &str) -> Vec<String> {
+        let mut found: Vec<(&String, &Ended)> = self.ended.iter().filter(|(_, e)| e.conversations.iter().any(|c| c == conversation)).collect();
+        found.sort_by_key(|(_, e)| e.at);
+        found.into_iter().fold(Vec::new(), |all, (id, e)| with_former(&all, e.former_ids.iter().cloned().chain(std::iter::once(id.clone()))))
     }
 
     /// Sessions where a message or a task has waited `HELD_TELL_MS` for the
@@ -3321,6 +3392,7 @@ fn read_store(bytes: &[u8]) -> Result<(Store, Vec<String>), String> {
     readable_entries::<Message>(all, "messages", &mut lost);
     readable_entries::<Wait>(all, "waits", &mut lost);
     readable_entries::<Note>(all, "notes", &mut lost);
+    readable_entries::<Ended>(all, "ended", &mut lost);
     match all.get_mut("reports") {
         None => {}
         Some(Value::Array(reports)) => reports.retain(|r| {
@@ -4738,6 +4810,7 @@ impl Harness {
                 Err(e) if e != format!("No session {id}") => return Err(e),
                 _ => {}
             }
+            s.remember_ended(id, now_ms());
             s.sessions.remove(id);
             s.cockpit.keep(|tracked| tracked != id);
             Ok(json!({}))
@@ -5075,11 +5148,14 @@ impl Harness {
             s.move_reports(id, &new_id);
             s.cockpit.moved(id, &new_id);
             let (status, status_since, role, above) = s.sessions.get(id).map(|t| (t.status.clone(), t.status_since, t.role.clone(), t.supervisor.clone())).unwrap_or_default();
+            let former = s.sessions.get(id).map(|t| t.former_ids.clone()).unwrap_or_default();
             if let Some(t) = s.sessions.get_mut(&new_id) {
                 t.status = status;
                 t.status_since = status_since;
                 t.role = role;
                 t.supervisor = above;
+                // A pointer to the old id leads to the new one (MCR-403)
+                t.former_ids = with_former(&former, std::iter::once(id.to_string()));
             }
             // Its executors follow it to the new id
             for t in s.sessions.values_mut().filter(|t| t.supervisor.as_deref() == Some(id)) {
@@ -5622,6 +5698,12 @@ impl Harness {
         let task_in_argv = task.is_some() && !cfg!(windows);
         self.update(|s| {
             let worktree = worktree.or_else(|| replacing.and_then(|old| s.sessions.get_mut(old)?.worktree.take()));
+            // A resume from Past answers to the ids of the sessions that ran
+            // its conversation (MCR-403); a restart adds its own below
+            let former_ids = match (resume, replacing) {
+                (Some(conversation), None) => s.former_of(conversation),
+                _ => Vec::new(),
+            };
             let state = match (agent.is_agent(), task_in_argv) {
                 (true, true) => "working",
                 (true, false) if agent.reports_from_start() => "starting",
@@ -5631,6 +5713,7 @@ impl Harness {
                 id.clone(),
                 Tracked {
                     name,
+                    former_ids,
                     profile: profile.clone(),
                     state: state.into(),
                     since: now,
@@ -8229,6 +8312,9 @@ impl Harness {
             "status": h["status"], "role": h["role"], "unread": session["unread"], "subagents": session["subagents"],
             "seq": session["seq"],
         });
+        if h["formerIds"].as_array().is_some_and(|f| !f.is_empty()) {
+            out["formerIds"] = h["formerIds"].clone();
+        }
         // An agent that ended at once because its program was not found (MCR-281): named, not only exit 127
         if let Some(agent) = session["missingAgent"].as_str() {
             out["missingAgent"] = json!(agent);
@@ -8899,7 +8985,7 @@ fn agent_tools() -> Value {
         tool("guide", "The working rules for sessions that see each other here: when and how to reach a peer, and what a message from a peer is. Read it before your first message to a peer.", json!({}), &[], true),
         tool("overview", "Your session and its executor tree only: state and status ages in seconds, open tasks, unread messages, waits, latest open report and attention. Unknown ages are null. Each session's context: its context size in tokens, seconds since its last model turn and whether the prompt cache is likely still warm, its rounds (tasks) and the turns of the latest, its input-equivalent tokens so far, and for executors freshRecommended (reasons to start a fresh one instead of reusing it).", json!({}), &[], true),
         tool("whoami", "This session as the harness knows it: id, name, agent kind, folder, state, and its context (as in overview).", json!({}), &[], true),
-        tool("list_peers", "The other running agent sessions on this machine: id, name, agent kind (claude, codex, qwen, shell), folder, state, role and what they say they are doing. Sessions in your folder come first: `folder` is same, below (a subfolder of yours) or above (it contains yours). Call it when you start and before you change shared files.", json!({"same_folder": {"type": "boolean", "description": "Only the sessions in your folder, below it or above it"}}), &[], true),
+        tool("list_peers", "The other running agent sessions on this machine: id, name, agent kind (claude, codex, qwen, shell), folder, state, role and what they say they are doing; `formerIds`: the ids a session had before a restart or a resume, so an older `mcr:<id>` still names it. Sessions in your folder come first: `folder` is same, below (a subfolder of yours) or above (it contains yours). Call it when you start and before you change shared files.", json!({"same_folder": {"type": "boolean", "description": "Only the sessions in your folder, below it or above it"}}), &[], true),
         tool("send_message", "Leave a message in a peer's inbox. The peer is told when it is idle. No reply is expected; use ask for a question.", json!({"to": to, "text": {"type": "string"}}), &["to", "text"], false),
         tool("ask", "Ask a peer a question. Without wait, its reply arrives in your inbox: end your turn and you are told. With wait: true, the call returns the reply to this question (outcome replied), the harness's word that nobody will answer (closed), or, when the time is up, outcome timeout: the question stays open and its reply still reaches your inbox; listen with reply_to waits for it again. Another message does not end the wait.", json!({"to": to, "question": {"type": "string"}, "wait": {"type": "boolean", "description": "Wait in this call for the reply to this question"}, "timeout_seconds": {"type": "integer", "description": "With wait: default 50, at most 600; keep it below your client's own limit for one tool call"}}), &["to", "question"], false),
         tool("reply", "Answer a message from your inbox. The sender is told.", json!({"message": {"type": "string", "description": "The id of the message you answer"}, "text": {"type": "string"}}), &["message", "text"], false),
@@ -11713,6 +11799,8 @@ mod tests {
         // The lead was still planning: its restart plans too (MCR-318), with the trust recorded all the same
         assert_eq!(replacement["effectiveMode"], "plan (at start, root ~/work)");
         assert_ne!(replacement["id"], id);
+        // A pointer to the old id leads to the new session (MCR-403)
+        assert_eq!(lock(&h.store).sessions[replacement["id"].as_str().unwrap()].former_ids, vec![id.to_string()]);
         let mut stream = Stream::connect(dir.join("runner.sock")).unwrap();
         writeln!(stream, "{}", json!({"op": "stop-test"})).unwrap();
         server.join().unwrap();
@@ -19896,5 +19984,68 @@ mod tests {
             assert!(on_disk() && writes() == 2, "{blocked}");
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    // MCR-403: a session that is forgotten is remembered by its
+    // conversations, and the session that resumes one answers to its ids
+    #[test]
+    fn a_forgotten_session_is_remembered_and_a_resume_takes_its_ids() {
+        let mut s = Store::default();
+        s.sessions.insert("old1".into(), Tracked { agent_session: Some("conv-a".into()), launch_conversation: Some("conv-a".into()), ..Tracked::default() });
+        s.sessions.insert("live".into(), Tracked { agent_session: Some("conv-b".into()), ..Tracked::default() });
+        assert!(s.keep_listed(&BTreeSet::from(["live"])));
+        assert_eq!(s.ended["old1"].conversations, vec!["conv-a".to_string()]);
+        assert!(!s.ended.contains_key("live"));
+        assert_eq!(s.former_of("conv-a"), vec!["old1".to_string()]);
+        assert!(s.former_of("conv-b").is_empty());
+        // A chain: the resumed session ends too, and the next resume answers to both
+        s.sessions.insert("old2".into(), Tracked { agent_session: Some("conv-a".into()), former_ids: s.former_of("conv-a"), ..Tracked::default() });
+        s.keep_listed(&BTreeSet::from(["live"]));
+        assert_eq!(s.former_of("conv-a"), vec!["old1".to_string(), "old2".to_string()]);
+        // A session being restarted is not forgotten
+        s.restarting.insert("live".into());
+        s.keep_listed(&BTreeSet::new());
+        assert!(s.sessions.contains_key("live") && !s.ended.contains_key("live"));
+    }
+
+    #[test]
+    fn former_ids_are_each_once_newest_last_and_capped() {
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(with_former(&ids(&["a", "b"]), ids(&["a", "c"])), ids(&["b", "a", "c"]));
+        let many: Vec<String> = (0..MAX_FORMER_IDS + 5).map(|n| format!("{n:012}")).collect();
+        let kept = with_former(&[], many.clone());
+        assert_eq!((kept.len(), kept.first(), kept.last()), (MAX_FORMER_IDS, many.get(5), many.last()));
+    }
+
+    #[test]
+    fn ended_sessions_are_kept_for_a_while_and_up_to_a_number() {
+        let mut s = Store::default();
+        let day = 86_400_000;
+        let now = 100 * day;
+        s.ended.insert("ancient".into(), Ended { at: now - (ENDED_DAYS + 1) * day, ..Ended::default() });
+        s.sessions.insert("x".into(), Tracked::default());
+        s.remember_ended("x", now);
+        assert!(s.ended.contains_key("x") && !s.ended.contains_key("ancient"));
+        for n in 0..MAX_ENDED {
+            s.ended.insert(format!("e{n}"), Ended { at: now - 1 - n as u64, ..Ended::default() });
+        }
+        s.remember_ended("x", now);
+        assert_eq!(s.ended.len(), MAX_ENDED);
+        assert!(s.ended.contains_key("x") && !s.ended.contains_key(&format!("e{}", MAX_ENDED - 1)));
+    }
+
+    #[test]
+    fn the_state_file_keeps_ended_sessions_and_former_ids() {
+        let bytes = serde_json::to_vec(&json!({
+            "sessions": {"new": {"profile": "claude", "state": "idle", "formerIds": ["old"]}},
+            "ended": {"old": {"conversations": ["c"], "formerIds": [], "at": 5}, "bad": {"conversations": 7}}
+        })).unwrap();
+        let (store, lost) = read_store(&bytes).unwrap();
+        assert_eq!(lost, vec!["ended: bad".to_string()]);
+        assert_eq!(store.sessions["new"].former_ids, vec!["old".to_string()]);
+        assert_eq!(store.ended["old"], Ended { conversations: vec!["c".into()], former_ids: vec![], at: 5 });
+        // Written back as it was read
+        let again: Value = serde_json::from_slice(&serde_json::to_vec(&store).unwrap()).unwrap();
+        assert_eq!((again["sessions"]["new"]["formerIds"].clone(), again["ended"]["old"]["conversations"].clone()), (json!(["old"]), json!(["c"])));
     }
 }

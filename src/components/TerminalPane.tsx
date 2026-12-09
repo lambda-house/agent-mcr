@@ -127,7 +127,7 @@ class TerminalView {
  * with no text is saved and its path typed. Ctrl-V reaches the agent as ^V
  * (Claude Code reads the clipboard image itself).
  */
-export default function TerminalPane({ id, name, active, focusOnMount = false, onQuit, isSession, onSession, needs, onNeed, focusAt, onFocused, newLineOnShiftEnter = false }: {
+export default function TerminalPane({ id, name, active, focusOnMount = false, onQuit, isSession, onSession, onEnded, needs, onNeed, focusAt, onFocused, newLineOnShiftEnter = false }: {
   id: string; active: boolean;
   /** An agent chat: Shift+Enter types a new line (LF) instead of sending the line */
   newLineOnShiftEnter?: boolean;
@@ -141,6 +141,8 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
   isSession?: (id: string) => boolean;
   /** A click on such a link */
   onSession?: (id: string) => void;
+  /** A click on `mcr:<id>` of a session that ended (MCR-403) */
+  onEnded?: (id: string) => void;
   /** The open needs: `need:<part>/<id>`, and a bare id of this session's own, are then links (MCR-219) */
   needs?: NeedLinks;
   /** A click on a need link, with its part and id. It opens the need's card and answers nothing */
@@ -152,8 +154,8 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
 }) {
   const quit = useRef(onQuit);
   quit.current = onQuit;
-  const sessions = useRef({ isSession, onSession, needs, onNeed, onFocused });
-  sessions.current = { isSession, onSession, needs, onNeed, onFocused };
+  const sessions = useRef({ isSession, onSession, onEnded, needs, onNeed, onFocused });
+  sessions.current = { isSession, onSession, onEnded, needs, onNeed, onFocused };
   // What is a link now: sessions that run, needs that are open
   const matcher = (): PointerMatcher | null => {
     const { isSession: known, needs: open } = sessions.current;
@@ -323,14 +325,17 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
         const found = [
           ...(known ? pointerSpans(rows, known) : []).map(p => ({
             cells: p.cells, text: p.text,
+            // What an ended pointer means, under the mouse (MCR-403)
+            title: p.kind === 'ended' ? `Session ${p.id} has ended, or is not one of this Mac's. Click to look for it in Past.` : undefined,
             activate: () => {
               if (p.kind === 'session') return sessions.current.onSession?.(p.id);
+              if (p.kind === 'ended') return sessions.current.onEnded?.(p.id);
               const at = p.id.indexOf('/');
               sessions.current.onNeed?.(p.id.slice(0, at), p.id.slice(at + 1));
             },
           })),
           // A web address opens in the browser
-          ...textSpans(rows, webLinks).map(w => ({ cells: w.cells, text: w.url, activate: (e: MouseEvent) => { if (clicked(e)) web.current(w.url); } })),
+          ...textSpans(rows, webLinks).map(w => ({ cells: w.cells, text: w.url, title: undefined as string | undefined, activate: (e: MouseEvent) => { if (clicked(e)) web.current(w.url); } })),
         ]
           .filter(l => l.cells.some(c => first + c.row === y - 1))
           .map(l => {
@@ -340,6 +345,10 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
               range: { start: { x: start.x + 1, y: first + start.row + 1 }, end: { x: end.x + end.width, y: first + end.row + 1 } },
               text: l.text,
               activate: l.activate,
+              ...(l.title ? {
+                hover: () => { if (host.current) host.current.title = l.title ?? ''; },
+                leave: () => { if (host.current) host.current.title = ''; },
+              } : {}),
             };
           });
         done(found.length ? found : undefined);
@@ -351,16 +360,16 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
     // text, so the cells, the selection, what is copied and the click are
     // xterm's as before. The rows that are drawn are looked at again on every
     // render, so a line rewritten in place or a session that ended loses it.
-    type Mark = { marker: IMarker; decoration: IDecoration; x: number; width: number; id: string };
+    type Mark = { marker: IMarker; decoration: IDecoration; x: number; width: number; id: string; ended: boolean };
     let marks: Mark[] = [];
     const unmark = (m: Mark) => { marks = marks.filter(other => other !== m); m.decoration.dispose(); m.marker.dispose(); };
-    const mark = (row: number, x: number, width: number, id: string) => {
+    const mark = (row: number, x: number, width: number, id: string, ended: boolean) => {
       const marker = t.registerMarker(row - (buffer().baseY + buffer().cursorY));
       if (!marker) return;
       const decoration = t.registerDecoration({ marker, x, width, layer: 'top' });
       if (!decoration) { marker.dispose(); return; }
-      decoration.onRender(element => element.classList.add('hs-pointer'));
-      const m = { marker, decoration, x, width, id };
+      decoration.onRender(element => element.classList.add('hs-pointer', ...(ended ? ['hs-pointer-ended'] : [])));
+      const m = { marker, decoration, x, width, id, ended };
       marks.push(m);
       // The row left the scrollback
       marker.onDispose(() => { if (marks.includes(m)) unmark(m); });
@@ -377,11 +386,11 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
         if (looked.has(y) || !buffer().getLine(y)) continue;
         const { first, last, rows } = lineAt(y, text => !!known?.(text).length);
         for (let r = first; r <= last; r++) looked.add(r);
-        const want = known ? pointerSpans(rows, known).flatMap(p => p.cells.map(c => ({ row: first + c.row, x: c.x, width: c.width, id: p.id }))) : [];
-        const same = (m: Mark, w: (typeof want)[number]) => m.marker.line === w.row && m.x === w.x && m.width === w.width && m.id === w.id;
+        const want = known ? pointerSpans(rows, known).flatMap(p => p.cells.map(c => ({ row: first + c.row, x: c.x, width: c.width, id: p.id, ended: p.kind === 'ended' }))) : [];
+        const same = (m: Mark, w: (typeof want)[number]) => m.marker.line === w.row && m.x === w.x && m.width === w.width && m.id === w.id && m.ended === w.ended;
         const have = marks.filter(m => m.marker.line >= first && m.marker.line <= last);
         have.filter(m => !want.some(w => same(m, w))).forEach(unmark);
-        want.filter(w => !have.some(m => same(m, w))).forEach(w => mark(w.row, w.x, w.width, w.id));
+        want.filter(w => !have.some(m => same(m, w))).forEach(w => mark(w.row, w.x, w.width, w.id, w.ended));
       }
     };
     const rendered = t.onRender(({ start, end }) => remark(start, end));

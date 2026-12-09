@@ -4422,6 +4422,13 @@
       },
       "codex_hooks": false,
       "codex_hooks_seen": "",
+      "ended": {
+        "q": {
+          "at": 0,
+          "conversations": [],
+          "formerIds": []
+        }
+      },
       "messages": {
         "#0": {
           "answered": false,
