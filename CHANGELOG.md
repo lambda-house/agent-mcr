@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Install
+
+- Agent MCR runs on Intel Macs too: the macOS release is one universal app for Apple silicon and Intel, on macOS 26 or later. The disk image is now `Agent-MCR_<version>_universal.dmg`, and the Homebrew cask installs on both.
+
 ## Agent MCR 0.3.1 (2026-12-09)
 
 ### Updates

@@ -70,7 +70,8 @@ jobs:
   build:
     needs: check
     # The standard arm64 runner with the macOS 26 SDK: free in a public
-    # repository, where larger runners (-large, -xlarge) are billed (17707)
+    # repository, where larger runners (-large, -xlarge) are billed (17707).
+    # It builds one universal app, for Apple silicon and Intel Macs
     runs-on: macos-26
     timeout-minutes: 90
     # It compiles third-party code (npm, cargo): no write token, no OIDC, no
@@ -98,7 +99,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master of 2026-11-15
         with:
           toolchain: stable
-          targets: aarch64-apple-darwin
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - run: npm ci
 
@@ -107,10 +108,10 @@ jobs:
       # third-party code runs (MCR-9). The disk image is made there too, from
       # the signed app.
       - name: Build the app
-        run: npm run tauri -- build --bundles app --target aarch64-apple-darwin
+        run: npm run tauri -- build --bundles app --target universal-apple-darwin
 
       - name: Check the app, archive it, write SHA256SUMS
-        run: packaging/release/check-bundle.sh src-tauri/target/aarch64-apple-darwin/release/bundle "${TAG#v}" out
+        run: packaging/release/check-bundle.sh src-tauri/target/universal-apple-darwin/release/bundle "${TAG#v}" out
 
       - name: Say the archive's checksum as this job's output
         id: sums
@@ -255,7 +256,7 @@ jobs:
             false) ;;
             *) other "it is a draft that was never published, or the tag has more than one release" ;;
           esac
-          dmg="Agent-MCR_${version}_aarch64.dmg" setup="Agent-MCR_${version}_x64-setup.exe"
+          dmg="Agent-MCR_${version}_universal.dmg" setup="Agent-MCR_${version}_x64-setup.exe"
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir out \
             --pattern "$dmg" --pattern "$setup" --pattern SHA256SUMS || other "it does not hold $dmg, $setup and SHA256SUMS"
           # The whole list, byte for byte, as this job writes it: the two
@@ -315,12 +316,12 @@ jobs:
             fi
             (cd "$dir" && shasum -a 256 --check --strict SHA256SUMS)
           }
-          expect builds/macos "Agent-MCR_${version}_aarch64.app.tar" "$MACOS_SHA256"
+          expect builds/macos "Agent-MCR_${version}_universal.app.tar" "$MACOS_SHA256"
           expect builds/windows "Agent-MCR_${version}_x64-setup.exe" "$WINDOWS_SHA256"
 
           # The archive holds the app and nothing beside it. tar refuses `..`
           # and a path through a link by itself; the app has no links at all
-          archive="builds/macos/Agent-MCR_${version}_aarch64.app.tar"
+          archive="builds/macos/Agent-MCR_${version}_universal.app.tar"
           # The whole listing first: a grep that stops at its match would end
           # tar with SIGPIPE, and pipefail would hide the match (17714 P3-1)
           listing=$(tar -tf "$archive")
@@ -409,7 +410,7 @@ jobs:
         run: |
           version=${TAG#v}
           mkdir out
-          mv "signed/Agent-MCR_${version}_aarch64.dmg" "builds/windows/Agent-MCR_${version}_x64-setup.exe" out/
+          mv "signed/Agent-MCR_${version}_universal.dmg" "builds/windows/Agent-MCR_${version}_x64-setup.exe" out/
           cat signed/SHA256SUMS builds/windows/SHA256SUMS > out/SHA256SUMS
           cd out || exit 1
           shasum -a 256 --check --strict SHA256SUMS
@@ -418,7 +419,7 @@ jobs:
         if: steps.release.outputs.published != 'true'
         with:
           subject-path: |
-            out/Agent-MCR_*_aarch64.dmg
+            out/Agent-MCR_*_universal.dmg
             out/Agent-MCR_*_x64-setup.exe
             out/SHA256SUMS
 
@@ -437,11 +438,11 @@ jobs:
 
               brew install --cask lambda-house/tap/agent-mcr
 
-          or download \`Agent-MCR_${version}_aarch64.dmg\` below and drag Agent MCR to Applications.
+          or download \`Agent-MCR_${version}_universal.dmg\` below and drag Agent MCR to Applications.
 
           The app and the disk image are signed with an Apple Developer ID and notarized by Apple, so macOS opens them without the "Open Anyway" step the earlier previews needed.
 
-          It does not update itself: \`brew upgrade --cask agent-mcr\` installs a newer preview.
+          One app for Apple silicon and Intel Macs, on macOS 26 or later. From 0.3.1 on, Agent MCR offers a newer preview in the app and updates through Homebrew; an earlier one updates with \`brew upgrade --cask agent-mcr\`.
 
           ## Windows (preview)
 
@@ -470,7 +471,7 @@ jobs:
             exit 0
           fi
           version=${TAG#v}
-          sha=$(awk -v f="Agent-MCR_${version}_aarch64.dmg" '$2 == f { print $1 }' out/SHA256SUMS)
+          sha=$(awk -v f="Agent-MCR_${version}_universal.dmg" '$2 == f { print $1 }' out/SHA256SUMS)
 
           install -m 600 /dev/null "$RUNNER_TEMP/key"
           trap 'rm -f "$RUNNER_TEMP/key"' EXIT

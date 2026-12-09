@@ -5,7 +5,7 @@
 # the disk image is signed with a Developer ID and notarized (MCR-9), so the
 # cask says nothing about Gatekeeper.
 #
-#   cask.sh <version> <sha256 of Agent-MCR_<version>_aarch64.dmg>
+#   cask.sh <version> <sha256 of Agent-MCR_<version>_universal.dmg>
 #
 # The two LaunchAgents are removed under `zap` only: Homebrew runs every
 # `uninstall` directive but `signal:` on `brew upgrade` as well, and removing
@@ -13,7 +13,7 @@
 set -euo pipefail
 
 if [ $# -ne 2 ]; then
-  echo "usage: $0 <version> <sha256 of the aarch64 dmg>" >&2
+  echo "usage: $0 <version> <sha256 of the universal dmg>" >&2
   exit 2
 fi
 version=$1 sha=$2
@@ -31,7 +31,7 @@ cask "agent-mcr" do
   version "$version"
   sha256 "$sha"
 
-  url "https://github.com/lambda-house/agent-mcr/releases/download/v#{version}/Agent-MCR_#{version}_aarch64.dmg"
+  url "https://github.com/lambda-house/agent-mcr/releases/download/v#{version}/Agent-MCR_#{version}_universal.dmg"
   name "Agent MCR"
   desc "Host Claude Code and Codex sessions that keep running when the window closes"
   homepage "https://github.com/lambda-house/agent-mcr"
@@ -52,7 +52,6 @@ cask "agent-mcr" do
     end
   end
 
-  depends_on arch: :arm64
   depends_on macos: :tahoe
 
   app "Agent MCR.app"

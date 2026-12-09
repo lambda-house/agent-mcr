@@ -3,7 +3,7 @@
 # <version>, unless the tap already installs a newer one (MCR-251, review
 # 17714 P3-3: a re-run of an older tag must not take the tap back).
 #
-#   update-tap.sh <version> <sha256 of the aarch64 dmg> <tap checkout>
+#   update-tap.sh <version> <sha256 of the universal dmg> <tap checkout>
 #
 # It changes the file only; the release workflow commits and pushes it.
 set -euo pipefail

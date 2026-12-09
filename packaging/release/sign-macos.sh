@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Signs the app the release build made with the Developer ID certificate and
 # the hardened runtime, has Apple notarize it, and makes the disk image that
-# is published (MCR-9): <out>/Agent-MCR_<version>_aarch64.dmg and SHA256SUMS.
+# is published (MCR-9): <out>/Agent-MCR_<version>_universal.dmg and SHA256SUMS.
 #
 #   sign-macos.sh <Agent MCR.app> <version> <out folder>
 #
@@ -158,7 +158,7 @@ xcrun stapler validate "$staged"
 gatekeeper --type execute "$staged"
 
 mkdir -p "$out"
-dmg="$out/Agent-MCR_${version}_aarch64.dmg"
+dmg="$out/Agent-MCR_${version}_universal.dmg"
 ln -s /Applications "$work/stage/Applications"
 retry hdiutil create -quiet -volname "Agent MCR" -srcfolder "$work/stage" -fs HFS+ -format UDZO -ov "$dmg" || fail "hdiutil could not make the disk image"
 codesign --force --timestamp --sign "$SIGN_IDENTITY" ${keychain[@]+"${keychain[@]}"} "$dmg"
@@ -167,4 +167,4 @@ retry xcrun stapler staple "$dmg" || fail "The disk image's ticket could not be 
 xcrun stapler validate "$dmg"
 gatekeeper --type open --context context:primary-signature "$dmg"
 
-(cd "$out" && shasum -a 256 -- "Agent-MCR_${version}_aarch64.dmg" > SHA256SUMS && cat SHA256SUMS)
+(cd "$out" && shasum -a 256 -- "Agent-MCR_${version}_universal.dmg" > SHA256SUMS && cat SHA256SUMS)
