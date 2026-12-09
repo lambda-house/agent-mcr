@@ -1,6 +1,6 @@
 [package]
 name = "agent-mcr"
-version = "0.3.1"
+version = "0.3.2"
 description = "Agent Mission Control Room"
 authors = ["Lambda House"]
 license = "MIT"

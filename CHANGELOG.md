@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## Agent MCR 0.3.2 (2026-12-09)
 
 ### Install
 
