@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { RoleAgent, RoleDef } from './harness';
-import { clean, inShort, lineupText, newName, onAgent, parseList, renamed, validName } from './roles';
+import { clean, inShort, lineupText, newName, onAgent, parseList, renamed, roleModes, validName } from './roles';
 
 const agent = (id: string, over: Partial<RoleAgent> = {}): RoleAgent => ({
   id, label: id === 'claude' ? 'Claude Code' : id === 'codex' ? 'Codex' : id, supervises: id === 'claude', takesTasks: ['claude', 'codex', 'qwen'].includes(id),
@@ -37,6 +37,14 @@ describe('roles form', () => {
     expect(onAgent('notes', onLocal, agent('pi'), endpoints).cleared).toContain('endpoint and its model');
     expect(lineupText(onLocal, [agent('qwen')])).toBe('qwen · qwen3:8b on local');
     expect(inShort('notes', { agent: 'qwen', endpoint: 'local' }, agent('qwen'), false).join(' ')).toContain('Runs on your endpoint "local" (Settings → Inference) with its default model');
+  });
+
+  it('moves the Supervisor onto a mode the file check takes, never plan or auto (review r14)', () => {
+    expect(roleModes('supervisor', agent('claude'))).toEqual(['manual', 'acceptEdits']);
+    expect(roleModes('lead', agent('claude'))).toEqual(['plan', 'manual', 'acceptEdits', 'auto']);
+    const { def, cleared } = onAgent('supervisor', { agent: 'codex', permissions: { mode: 'workspace-write' } }, agent('claude'));
+    expect(def.permissions?.mode).toBe('manual');
+    expect(cleared).toEqual(['mode (now manual)']);
   });
 
   it('keeps the force-push denies of a delivering lead on an agent with tool rules', () => {

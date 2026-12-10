@@ -5404,6 +5404,19 @@ impl Harness {
             (None, None) => asked.to_string(),
         };
         let label = profiles().iter().find(|p| p.id == profile).ok_or_else(|| format!("Unknown profile {profile:?}"))?.label;
+        // A role's retry names the agent its install check was for: a role that resolves to another now (its file
+        // changed after the page looked) is refused, never started on an agent nobody checked (review r15)
+        if let Some(expected) = req["agent"].as_str().filter(|a| !a.is_empty()) {
+            if expected != profile {
+                let was = profiles().iter().find(|p| p.id == expected).map_or(expected, |p| p.label);
+                return Err(format!("{asked} now starts {label}, not {was}: start it again from the menu"));
+            }
+        }
+        // A terminal (a shell, Pi), or an agent with no turn-end signal (OpenCode, Antigravity), takes no task
+        // on any path: nothing says when its turn ends, so the task would stay working for good (review r13, 1; r14, 3)
+        if req["task"].as_str().is_some_and(|t| !t.trim().is_empty()) && !adapter(&profile).is_agent() {
+            return Err(format!("{profile} takes no task: the harness can't tell when it finishes a turn. Start it without one and work in its terminal"));
+        }
         let worktree = if req["worktree"].is_null() {
             None
         } else {
@@ -14965,6 +14978,15 @@ mod tests {
         let refused = |args: Value| harness.tool("session_create", &args).unwrap_err();
         assert!(refused(json!({"profile": "shell", "cwd": "/tmp", "task": "ls"})).contains("a task for a shell"));
         assert!(refused(json!({"profile": "pi", "cwd": "/tmp", "task": "go"})).contains("can't tell when this agent finishes"));
+        // The app's start, and any other path through the launch, refuses it too (review r13, 1)
+        let e = harness.launch_as(&json!({"profile": "pi", "cwd": "/tmp", "task": "go"}), false, None, None, Origin::Operator).unwrap_err();
+        assert!(e.contains("pi takes no task: the harness can't tell when it finishes a turn"), "{e}");
+        // A role's retry that expects another agent than the role now resolves to is refused (review r15)
+        let e = harness.launch_as(&json!({"profile": "lead@lead", "cwd": "/tmp", "agent": "codex"}), false, None, None, Origin::Operator).unwrap_err();
+        assert!(e.contains("lead@lead now starts Claude Code, not Codex"), "{e}");
+        let e = harness.launch_as(&json!({"profile": "lead@lead", "cwd": "/tmp", "agent": "claude"}), false, None, None, Origin::Operator).unwrap_err();
+        assert!(!e.contains("now starts"), "the expected agent passes: {e}");
+        assert!(lock(&harness.store).sessions.is_empty());
         // A resume names no profile: it is not taken for a shell (MCR-76), and an id without a transcript is `create`'s to refuse
         let none = "00000000-0000-4000-8000-000000000000";
         assert_eq!(refused(json!({"resume": none, "task": "go"})), format!("No Claude Code, Codex or Qwen Code session {none} to resume"));

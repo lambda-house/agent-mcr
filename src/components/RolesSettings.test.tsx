@@ -64,8 +64,8 @@ it('shows the lineup beside the selected role, without buttons on the rows', asy
   // An agent that cannot supervise is not offered to the Supervisor
   expect([...q<HTMLSelectElement>('select[aria-label="Agent"]').options].find(o => o.value === 'codex')?.disabled).toBe(true);  // It never starts with a plan, so the form does not offer it (review r11)
   expect(host.textContent).not.toContain('Show me its plan first');
-  // Nor plan mode (review r12)
-  expect([...q<HTMLSelectElement>('select[aria-label="Mode"]').options].map(o => o.value)).toEqual(['manual', 'acceptEdits', 'auto']);
+  // Nor plan mode (review r12) or auto (review r13), which the file check refuses
+  expect([...q<HTMLSelectElement>('select[aria-label="Mode"]').options].map(o => o.value)).toEqual(['manual', 'acceptEdits']);
 });
 
 it('says a hand-written plan_first on the Supervisor is not used, and takes it out on a click (review r11)', async () => {

@@ -788,7 +788,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     return bare(p);
   };
   const notOffered = (what: string) => `${agentShort(what)} is not started by the running harness service. Restart it from Settings → Harnesses → Background processes, then start again.`;
-  const start = async (overrideProfile?: string, overrideCwd?: string, overrideResume?: string, from: 'app' | 'plugin' = 'app', check = true, plan?: boolean, resumeAgent?: string) => {
+  const start = async (overrideProfile?: string, overrideCwd?: string, overrideResume?: string, from: 'app' | 'plugin' = 'app', check = true, plan?: boolean, resumeAgent?: string, expectAgent?: string) => {
     const p = overrideProfile ?? profile;
     const dir = overrideCwd ?? cwd;
     const res = overrideResume ?? resume;
@@ -812,7 +812,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
         }
       }
       // The choice of the New agent dialog only: any other start leaves plan mode to the service (MCR-318)
-      const h = res ? await harnessApi.spawn('', '', 120, 32, res) : plan === undefined ? await harnessApi.spawn(p, dir, 120, 32) : await harnessApi.spawn(p, dir, 120, 32, undefined, undefined, plan);
+      const h = res ? await harnessApi.spawn('', '', 120, 32, res) : expectAgent ? await harnessApi.spawn(p, dir, 120, 32, undefined, undefined, plan, expectAgent) : plan === undefined ? await harnessApi.spawn(p, dir, 120, 32) : await harnessApi.spawn(p, dir, 120, 32, undefined, undefined, plan);
       setResume(''); setNewAgentOpen(false); setMissing(null); await refresh(); select(h.id); loadResumable();
       pluginRegistry.emitEvent('session:started', { id: h.id, profile: p, cwd: h.cwd });
     }
@@ -861,15 +861,23 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
    * outlived the update lists only agents it starts with this build's line, so a retry never starts
    * Antigravity in `auto`, as the menus never do
    */
-  const launchable = (target: MissingStart) => target.root ? !!status?.supervisorAgent : (status?.profiles ?? []).some(p => p.id === target.agent) && offeredNow(target.profile, target.resume, target.agent);
+  // A Supervisor's panel starts the Supervisor's current agent only: one that ended on another agent (a bare
+  // Codex Supervisor of an earlier build) offers no start there, whose check proves nothing (review r13, 2)
+  // A role's start, likewise, only while the role is still on the agent the panel checked: a role moved to another
+  // agent since would start that one (review r14, 1). An id the list does not hold (an earlier name such as
+  // validator@codex) is the service's to resolve: the retry sends the agent it expects, and the service refuses
+  // a role that now resolves to another, also when the file changed after this page looked (review r15)
+  const roleMoved = (target: MissingStart) => { const r = target.profile.includes('@') ? status?.agentProfiles?.find(x => x.id === target.profile) : undefined; return !!r && r.adapter !== target.agent; };
+  const expected = (target: MissingStart) => target.profile.includes('@') ? target.agent : undefined;
+  const launchable = (target: MissingStart) => target.root ? !!status?.supervisorAgent && target.agent === status.supervisorAgent : (status?.profiles ?? []).some(p => p.id === target.agent) && !roleMoved(target) && offeredNow(target.profile, target.resume, target.agent);
   /** The start the panel was for; `check` false is Start anyway */
   const startAgain = (target: MissingStart, check = true) => {
     if (!launchable(target)) { setError(notOffered(target.agent)); return; }
     setMissing(null);
     // The Supervisor starts as the Supervisor, in its own folder and seat, never as a plain session there (r2, 4)
     if (target.root) void openSupervisor(true);
-    else if (target.supervisor) void startExecutor(target.cwd, target.supervisor, target.profile, check);
-    else void start(target.profile, target.cwd, target.resume, 'app', check, target.plan, target.resume ? target.agent : undefined);
+    else if (target.supervisor) void startExecutor(target.cwd, target.supervisor, target.profile, check, expected(target));
+    else void start(target.profile, target.cwd, target.resume, 'app', check, target.plan, target.resume ? target.agent : undefined, target.resume ? undefined : expected(target));
   };
   const supervisor = hosted.find(h => !h.exit && isSupervisor(h));
   // The one read of the cockpit (MCR-219): its panel over the Supervisor's terminal, and the need links in every terminal
@@ -1005,7 +1013,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     return () => window.removeEventListener(SESSIONS_MOVED, moved);
   }, [refresh, loadResumable]);
   /** A new session that works for `supervisorId`, in `dir`; its agent is checked first as in `start` (MCR-281) */
-  const startExecutor = async (dir: string, supervisorId: string, profile: string, check = true) => {
+  const startExecutor = async (dir: string, supervisorId: string, profile: string, check = true, expectAgent?: string) => {
     setStarting(true); setError('');
     try {
       if (!offeredNow(profile)) throw new Error(notOffered(profile));
@@ -1015,7 +1023,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
         setMissing({ agent, profile, cwd: dir, resume: '', supervisor: supervisorId, check: asked.check });
         return;
       }
-      const x = await harnessApi.spawn(profile, dir, 120, 32, undefined, supervisorId); setMissing(null); await refresh(); select(x.id); loadResumable();
+      const x = expectAgent ? await harnessApi.spawn(profile, dir, 120, 32, undefined, supervisorId, undefined, expectAgent) : await harnessApi.spawn(profile, dir, 120, 32, undefined, supervisorId); setMissing(null); await refresh(); select(x.id); loadResumable();
     }
     catch (e) { setError(err(e)); }
     finally { setStarting(false); }
