@@ -355,15 +355,32 @@ pub struct Launch<'a> {
     pub home: Option<&'a str>,
 }
 
-impl Launch<'_> {
+impl<'a> Launch<'a> {
     /// The home of an endpoint launch, which every endpoint launch has
     fn endpoint_home(&self) -> Result<&str, String> {
         self.home.filter(|h| !h.is_empty()).ok_or_else(|| "An endpoint launch needs its own home".to_string())
     }
-    /// The endpoint's model goes on the line only when the profile names
-    /// none: a profile's own model is already there, and is the same
+    /// The endpoint's model: on an endpoint launch the only model on the
+    /// line (`line_profile` leaves the profile's out)
     fn endpoint_model(&self) -> Option<&str> {
-        self.inference.filter(|_| self.agent.is_none_or(|p| p.inference.model.is_none())).map(|r| r.model.as_str())
+        self.inference.map(|r| r.model.as_str())
+    }
+    /// The profile as a line renders it. On an endpoint launch without its
+    /// model and fallback model: the endpoint's model is the one the session
+    /// uses (`Resolved::model`, the profile's when it names that endpoint),
+    /// so no vendor model of a role goes to the endpoint, as after a resume
+    /// that runs a conversation where it is (review of 0800a02)
+    fn line_profile(&self) -> Option<std::borrow::Cow<'a, crate::profiles::AgentProfile>> {
+        let p = self.agent?;
+        Some(match self.inference {
+            None => std::borrow::Cow::Borrowed(p),
+            Some(_) => {
+                let mut p = p.clone();
+                p.inference.model = None;
+                p.inference.fallback_model = None;
+                std::borrow::Cow::Owned(p)
+            }
+        })
     }
 }
 
@@ -1184,8 +1201,8 @@ impl Claude {
 
     fn launch_words(&self, l: &Launch, cmd_exe: bool) -> Vec<String> {
         let mode = l.claude_mode();
-        let mut words = match l.agent {
-            Some(p) => self.profile_launch_words(p, mode, cmd_exe, &config_guard(Path::new(l.settings).parent().unwrap_or(Path::new("")))),
+        let mut words = match l.line_profile() {
+            Some(p) => self.profile_launch_words(&p, mode, cmd_exe, &config_guard(Path::new(l.settings).parent().unwrap_or(Path::new("")))),
             None => vec!["--permission-mode".into(), mode.into()],
         };
         if !l.agent.is_some_and(crate::profiles::AgentProfile::delivers) {
@@ -1464,8 +1481,8 @@ impl Codex {
     /// profile takes the place of `--sandbox workspace-write` (MCR-162);
     /// `--ask-for-approval on-request` and everything else stay
     fn sandbox_words(&self, l: &Launch, os: &str) -> Result<Vec<String>, String> {
-        let mut words = match l.agent {
-            Some(p) => self.profile_words(p)?,
+        let mut words = match l.line_profile() {
+            Some(p) => self.profile_words(&p)?,
             None => CODEX_BARE.map(str::to_owned).to_vec(),
         };
         let at = words.windows(2).position(|w| w[0] == "--sandbox" && w[1] == "workspace-write");
@@ -2213,6 +2230,31 @@ mod tests {
                 assert_eq!(env.get("HOME").map(String::as_str), Some("/real home"), "{}", a.id());
                 assert!(!env.contains_key("TZ"), "an unset kept variable stays unset");
             }
+        }
+    }
+
+    /// On an endpoint launch the endpoint's model is the only model: a
+    /// role's vendor model and fallback never go to the endpoint, as when a
+    /// conversation resumes on the endpoint whose home holds it (review of
+    /// 0800a02). Without an endpoint the role's models stay
+    #[test]
+    fn an_endpoint_launch_names_only_the_endpoints_model() {
+        let parse = |adapter: &str, inference: &str, mode: &str| crate::profiles::parse(&format!("id = \"custom@x\"\nversion = 1\nrole = \"custom\"\nadapter = \"{adapter}\"\n[inference]\n{inference}[permissions]\nmode = \"{mode}\"\n"), crate::profiles::Origin::Operator).unwrap();
+        let claude = parse("claude", "model = \"opus\"\nfallback_model = \"sonnet\"\n", "manual");
+        let codex = parse("codex", "model = \"gpt-6.1-sol\"\n", "workspace-write");
+        for (p, api, vendor) in [(&claude, Api::AnthropicMessages, ["opus", "sonnet"]), (&codex, Api::OpenaiResponses, ["gpt-6.1-sol", "gpt-6.1-sol"])] {
+            let a = adapter(&p.adapter);
+            let (settings, mcp) = a.file_names(false, false);
+            let r = Resolved { endpoint: crate::inference::tests::endpoint("e", api), model: "qwen3:8b".into() };
+            let on = Launch { profile: a.id(), exe: "/x/mcr", settings, mcp, agent: Some(p), inference: Some(&r), home: Some("/h/e"), ..Default::default() };
+            let line = command_line(&on).unwrap();
+            let env: Vec<String> = a.env(&on).into_iter().map(|(n, v)| format!("{n}={v}")).collect();
+            for m in vendor {
+                assert!(!line.contains(&format!("'{m}'")) && !line.contains(&format!(" {m} ")) && env.iter().all(|e| !e.ends_with(&format!("={m}"))), "{}: {line}", a.id());
+            }
+            assert!(line.contains("qwen3:8b") || env.iter().any(|e| e.ends_with("=qwen3:8b")), "{}: {line}", a.id());
+            let off = Launch { inference: None, home: None, ..on };
+            assert!(command_line(&off).unwrap().contains(vendor[0]), "{}", a.id());
         }
     }
 

@@ -54,6 +54,7 @@ impl Adapter for OpenCode {
     }
     #[cfg(any(windows, test))]
     fn windows_line(&self, l: &super::super::Launch, _task: Option<&str>) -> Result<Vec<String>, String> {
+        checked(l)?;
         let mut args: Vec<String> = ["opencode", "--standalone"].into_iter().map(str::to_owned).collect();
         if let Some(id) = l.resume {
             args.extend(["--session".into(), id.to_owned()]);
@@ -69,6 +70,7 @@ impl Adapter for OpenCode {
         if l.inference.is_some() {
             l.endpoint_home()?;
         }
+        checked(l)?;
         let mut cmd = format!("{}{base} --standalone", super::super::exec_words(l, &self.env(l)));
         if let Some(id) = l.resume { cmd += &format!(" --session {}", sh(id)); }
         if let Some(t) = cli_prompt(l) { cmd += &format!(" --prompt {}", sh(&t)); }
@@ -94,6 +96,13 @@ impl Adapter for OpenCode {
             ]);
         }
         env
+    }
+    /// Its folders in an endpoint home, made and checked before it starts
+    /// (`harness::endpoint_home`): none of them, nor anything directly in
+    /// them, may be a link to the person's own settings or logins (review
+    /// of 0800a02)
+    fn home_dirs(&self) -> &'static [&'static str] {
+        &[".config/opencode", ".local/share/opencode", ".local/state/opencode", ".opencode"]
     }
     /// The plugin that tells the harness which conversation the session
     /// started (`PLUGIN`), written before every launch like Claude's hooks
@@ -169,6 +178,16 @@ export default {{
 "#,
         hook = serde_json::to_string(crate::agents::OPENCODE_HOOK).unwrap_or_default(),
     )
+}
+
+/// The config a launch writes holds nothing OpenCode would replace with a
+/// variable or a file (`inference::substitutes`): checked at every launch,
+/// on top of the endpoint's own rules at its save
+fn checked(l: &super::super::Launch) -> Result<(), String> {
+    match crate::inference::substitutes(&config(l).to_string()) {
+        true => Err("OpenCode's configuration would hold {env:…} or {file:…}, which OpenCode replaces with a variable or a file: rename the endpoint (Settings → Inference), or the folder Agent MCR runs from".into()),
+        false => Ok(()),
+    }
 }
 
 /// The `mcr` server (and `mcr-memory` while memory is on), started by the
@@ -273,6 +292,22 @@ mod tests {
         assert!(config(&Launch { profile: "opencode", exe, ..Default::default() }).get("plugins").is_none());
         assert_eq!(OpenCode.nested_marker(), Some("OPENCODE_SESSION_ID"));
         assert_eq!(OpenCode.conversation_hook(), Some(crate::agents::OPENCODE_HOOK));
+    }
+
+    /// A config that would hold what OpenCode replaces with a variable or a
+    /// file stops the launch on both systems, whatever let it through
+    /// (review of 0800a02, P1)
+    #[test]
+    fn a_config_with_a_substitution_is_never_launched() {
+        let mut on = local();
+        on.endpoint.name = "Lab {file:~/.ssh/id_rsa}".into();
+        let l = Launch { profile: "opencode", exe: "/x", inference: Some(&on), home: Some("/h/oc"), ..Default::default() };
+        assert!(OpenCode.command_line("opencode", &l).unwrap_err().contains("{file:"));
+        assert!(OpenCode.windows_line(&l, None).unwrap_err().contains("{file:"));
+        let l = Launch { profile: "opencode", exe: "/{env:HOME}/mcr", ..Default::default() };
+        assert!(OpenCode.command_line("opencode", &l).is_err());
+        let l = Launch { profile: "opencode", exe: "/x", ..Default::default() };
+        assert!(OpenCode.command_line("opencode", &l).is_ok());
     }
 
     #[test]

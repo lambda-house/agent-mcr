@@ -308,68 +308,210 @@ pub(crate) fn session_argv(cmd: String, tmpdir: Option<&str>) -> Vec<String> {
 /// (`Launch::home`). Nothing is copied from the person's own homes, and
 /// nothing the agent keeps there is written over.
 ///
-/// Every folder from the config folder down is asked as it is, never
-/// through a link, and must be the person's own: the config folder, then
-/// `endpoint-homes`, the home and the agent's folders below it
-/// (`Adapter::home_dirs`) are made or kept private (0700, set again on one
-/// that was not). A fresh home's files (`Adapter::home_files`) are written
-/// whole to a file of their own (`O_EXCL|O_NOFOLLOW`, 0600), synced, and
-/// linked into place, which fails where a file is: so a seed is never
-/// seen half written, and never replaces one (review of f45eabb). Endpoint
-/// ids are lower-case letters, digits and `-` (`inference::Endpoint::validate`)
+/// Worked from handles, down from the config folder (review of 0800a02):
+/// that folder must be the person's and writable by nobody else (as
+/// `ipc::private_dir` makes it); below it `endpoint-homes`, the home and
+/// the agent's folders (`Adapter::home_dirs`) are each opened with
+/// `O_NOFOLLOW|O_DIRECTORY` from the one above, made 0700 where missing,
+/// checked to be the person's (`fstat`) and set 0700 again (`fchmod`) where
+/// they were not. None of them, and nothing directly in them, may be a
+/// link: a link there could feed the person's own settings or logins in.
+/// A fresh home's files (`Adapter::home_files`) are written whole to a
+/// file of their own (`O_EXCL|O_NOFOLLOW`, 0600) in their folder's handle,
+/// synced, and linked into place, which fails where anything is: a seed is
+/// never seen half written and never replaces a file; one that is there
+/// must be a regular file of the person's. These checks fail closed and
+/// are no wall against another program of the same user. Endpoint ids are
+/// lower-case letters, digits and `-` (`inference::Endpoint::validate`)
 #[cfg(unix)]
 pub(crate) fn endpoint_home(dir: &Path, agent: &dyn crate::agents::Adapter, endpoint: &str) -> Result<PathBuf, String> {
     use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let name = endpoint_home_name(agent.id(), endpoint).ok_or("Invalid endpoint id")?;
     let home = dir.join(ENDPOINT_HOMES).join(&name);
-    let fail = |at: &Path, e: std::io::Error| format!("The endpoint's home {} could not be made: {e}", at.display());
+    let fail = |at: &str, e: std::io::Error| format!("The endpoint's home {}: {e}", home.join(at).display());
     // SAFETY: geteuid has no preconditions and cannot fail
     let me = unsafe { libc::geteuid() };
-    let owned = |at: &Path, private: bool| -> Result<(), String> {
-        let m = std::fs::symlink_metadata(at).map_err(|e| fail(at, e))?;
-        if !m.is_dir() || m.uid() != me {
-            return Err(format!("The endpoint's home: {} is not a folder of yours (a link, or another user's)", at.display()));
+    let top = home_fs::open(dir).map_err(|e| format!("The config folder {}: {e}", dir.display()))?;
+    let m = top.metadata().map_err(|e| format!("The config folder {}: {e}", dir.display()))?;
+    if m.uid() != me || m.mode() & 0o022 != 0 {
+        return Err(format!("The config folder {} is not yours alone: no endpoint home is made in it", dir.display()));
+    }
+    // A folder below `parent`, made where missing, never through a link
+    let down = |parent: &std::fs::File, part: &str, at: &str| -> Result<std::fs::File, String> {
+        home_fs::make_at(parent, part).map_err(|e| fail(at, e))?;
+        let f = home_fs::at(parent, part).map_err(|e| fail(at, e))?;
+        let m = f.metadata().map_err(|e| fail(at, e))?;
+        if m.uid() != me {
+            return Err(format!("The endpoint's home: {} is not a folder of yours", home.join(at).display()));
         }
-        if private && m.permissions().mode() & 0o777 != 0o700 {
-            std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o700)).map_err(|e| fail(at, e))?;
+        if m.mode() & 0o777 != 0o700 {
+            f.set_permissions(std::fs::Permissions::from_mode(0o700)).map_err(|e| fail(at, e))?;
+        }
+        Ok(f)
+    };
+    let homes = down(&top, ENDPOINT_HOMES, "..")?;
+    let root = down(&homes, &name, "")?;
+    let walk = |rel: &str| -> Result<std::fs::File, String> {
+        let mut f = root.try_clone().map_err(|e| fail(rel, e))?;
+        let mut at = String::new();
+        for part in rel.split('/').filter(|p| !p.is_empty()) {
+            at = if at.is_empty() { part.to_string() } else { format!("{at}/{part}") };
+            f = down(&f, part, &at)?;
+        }
+        Ok(f)
+    };
+    // No link directly in the home or in one of its folders
+    let no_links = |rel: &str| -> Result<(), String> {
+        for entry in std::fs::read_dir(home.join(rel)).map_err(|e| fail(rel, e))? {
+            let entry = entry.map_err(|e| fail(rel, e))?;
+            if entry.file_type().map_err(|e| fail(rel, e))?.is_symlink() {
+                return Err(format!("The endpoint's home holds a link, {}: remove it, so nothing of yours is read through it", entry.path().display()));
+            }
         }
         Ok(())
     };
-    owned(dir, false)?;
-    let mut at = dir.to_path_buf();
-    let below: Vec<&str> = [ENDPOINT_HOMES, name.as_str()].into_iter().chain(agent.home_dirs().iter().flat_map(|d| d.split('/'))).collect();
-    for (i, part) in below.iter().enumerate() {
-        // The agent's folders below the home, after the home itself
-        if i == 2 {
-            at = home.clone();
+    for d in agent.home_dirs() {
+        walk(d)?;
+    }
+    no_links("")?;
+    for d in agent.home_dirs() {
+        let mut at = String::new();
+        for part in d.split('/') {
+            at = if at.is_empty() { part.to_string() } else { format!("{at}/{part}") };
+            no_links(&at)?;
         }
-        at.push(part);
-        match std::fs::DirBuilder::new().mode(0o700).create(&at) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(fail(&at, e)),
-        }
-        owned(&at, true)?;
     }
     for (file, content) in agent.home_files() {
-        let target = home.join(file);
-        if std::fs::symlink_metadata(&target).is_ok() {
+        let (folder, leaf) = file.rsplit_once('/').unwrap_or(("", file));
+        let parent = walk(folder)?;
+        let regular = |parent: &std::fs::File| -> Result<bool, String> {
+            match home_fs::stat_at(parent, leaf).map_err(|e| fail(file, e))? {
+                None => Ok(false),
+                Some((true, uid)) if uid == me => Ok(true),
+                Some(_) => Err(format!("The endpoint's home: {} is not a file of yours (a link, a folder, another user's)", home.join(file).display())),
+            }
+        };
+        if regular(&parent)? {
             continue;
         }
-        let tmp = target.with_file_name(format!(".seed.{}.{}", std::process::id(), runner::random_id()));
-        let seeded = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&tmp)
+        let tmp = format!(".seed.{}.{}", std::process::id(), runner::random_id());
+        let seeded = home_fs::create_at(&parent, &tmp)
             .and_then(|mut f| f.write_all(content.as_bytes()).and_then(|()| f.sync_all()))
-            .and_then(|()| std::fs::hard_link(&tmp, &target));
-        let _ = std::fs::remove_file(&tmp);
+            .and_then(|()| home_fs::link_at(&parent, &tmp, leaf));
+        let _ = home_fs::remove_at(&parent, &tmp);
         match seeded {
             Ok(()) => {}
-            // Written meanwhile by the agent or another launch: theirs stays
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(fail(&target, e)),
+            // Written meanwhile by the agent or another launch: theirs stays, if it is a file of theirs
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                regular(&parent)?;
+            }
+            Err(e) => return Err(fail(file, e)),
         }
     }
     Ok(home)
+}
+
+/// The file system by handle, for the endpoint homes: each name below a
+/// folder handle, never through a link (`O_NOFOLLOW`, `AT_SYMLINK_NOFOLLOW`)
+#[cfg(unix)]
+mod home_fs {
+    use std::ffi::CString;
+    use std::fs::File;
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    const DIR: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+
+    /// One name below a folder: no `/`, `.` or `..`
+    fn name(part: &str) -> io::Result<CString> {
+        if part.is_empty() || part == "." || part == ".." || part.contains('/') {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        CString::new(part).map_err(|_| io::ErrorKind::InvalidInput.into())
+    }
+
+    fn owned(fd: libc::c_int) -> io::Result<File> {
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a descriptor just returned by the system, owned by nothing else
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    fn done(r: libc::c_int) -> io::Result<()> {
+        if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    }
+
+    /// A folder by its path, the last part not a link
+    pub fn open(path: &Path) -> io::Result<File> {
+        let c = CString::new(path.as_os_str().as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        // SAFETY: a valid C string; the flags open no file for writing
+        owned(unsafe { libc::open(c.as_ptr(), DIR) })
+    }
+
+    /// A folder below `parent`
+    pub fn at(parent: &File, part: &str) -> io::Result<File> {
+        let c = name(part)?;
+        // SAFETY: a valid descriptor and C string
+        owned(unsafe { libc::openat(parent.as_raw_fd(), c.as_ptr(), DIR) })
+    }
+
+    /// A private folder below `parent`, where none is
+    pub fn make_at(parent: &File, part: &str) -> io::Result<()> {
+        let c = name(part)?;
+        // SAFETY: a valid descriptor and C string
+        match done(unsafe { libc::mkdirat(parent.as_raw_fd(), c.as_ptr(), 0o700) }) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            r => r,
+        }
+    }
+
+    /// What is at `part`, not following a link: whether it is a regular
+    /// file, and its owner. None: nothing is there
+    pub fn stat_at(parent: &File, part: &str) -> io::Result<Option<(bool, libc::uid_t)>> {
+        let c = name(part)?;
+        // SAFETY: zeroed is a valid stat; fstatat fills it
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid descriptor, C string and stat
+        match done(unsafe { libc::fstatat(parent.as_raw_fd(), c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) }) {
+            Ok(()) => Ok(Some((st.st_mode & libc::S_IFMT == libc::S_IFREG, st.st_uid))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// A new file of the person's alone, below `parent`
+    pub fn create_at(parent: &File, part: &str) -> io::Result<File> {
+        let c = name(part)?;
+        let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: a valid descriptor and C string; the mode is the variadic argument O_CREAT takes
+        owned(unsafe { libc::openat(parent.as_raw_fd(), c.as_ptr(), flags, 0o600 as libc::c_uint) })
+    }
+
+    /// `to` as a second name of `from`, both below `parent`: fails where `to` is
+    pub fn link_at(parent: &File, from: &str, to: &str) -> io::Result<()> {
+        let (from, to) = (name(from)?, name(to)?);
+        // SAFETY: a valid descriptor and C strings
+        done(unsafe { libc::linkat(parent.as_raw_fd(), from.as_ptr(), parent.as_raw_fd(), to.as_ptr(), 0) })
+    }
+
+    pub fn remove_at(parent: &File, part: &str) -> io::Result<()> {
+        let c = name(part)?;
+        // SAFETY: a valid descriptor and C string
+        done(unsafe { libc::unlinkat(parent.as_raw_fd(), c.as_ptr(), 0) })
+    }
+
+    /// The folder at `parts` below `top`, each opened from the one above
+    pub fn walk(top: &File, parts: &[&str]) -> io::Result<File> {
+        let mut f = top.try_clone()?;
+        for part in parts {
+            f = at(&f, part)?;
+        }
+        Ok(f)
+    }
 }
 
 /// The folder below the config folder that holds the endpoint homes
@@ -389,7 +531,17 @@ pub(crate) fn endpoint_home_name(agent: &str, endpoint: &str) -> Option<String> 
 pub(crate) fn endpoint_home_at(dir: &Path, name: &str) -> Option<PathBuf> {
     let (agent, endpoint) = name.split_once('-')?;
     let name = endpoint_home_name(agent, endpoint)?;
-    let home = dir.join(ENDPOINT_HOMES).join(name);
+    let home = dir.join(ENDPOINT_HOMES).join(&name);
+    // Opened from the config folder down, never through a link, and the person's (review of 0800a02)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let top = home_fs::open(dir).ok()?;
+        let f = home_fs::walk(&top, &[ENDPOINT_HOMES, &name]).ok()?;
+        // SAFETY: geteuid has no preconditions and cannot fail
+        (f.metadata().ok()?.uid() == unsafe { libc::geteuid() }).then_some(home)
+    }
+    #[cfg(not(unix))]
     std::fs::symlink_metadata(&home).ok().filter(|m| m.is_dir()).map(|_| home)
 }
 
@@ -659,6 +811,16 @@ pub fn find_resumable_anywhere(dir: &Path, home: &Path, id: &str) -> Option<(Res
         let at = endpoint_home_at(dir, &name)?;
         find_resumable(&at, id).filter(|r| name.split_once('-').is_some_and(|(agent, _)| agent == r.agent)).map(|r| (r, Some(name)))
     })
+}
+
+/// A conversation of a session to restart or replace: in its own endpoint
+/// home only when it was started on one (`Tracked::endpoint_home`), so a
+/// copy of its transcript below the person's home never moves it off its
+/// endpoint (review of 0800a02); otherwise as `find_resumable_anywhere`
+pub fn find_resumable_of(dir: &Path, home: &Path, id: &str, on: Option<&str>) -> Option<(Resumable, Option<String>)> {
+    let Some(name) = on else { return find_resumable_anywhere(dir, home, id) };
+    let at = endpoint_home_at(dir, name)?;
+    find_resumable(&at, id).filter(|r| name.split_once('-').is_some_and(|(agent, _)| agent == r.agent)).map(|r| (r, Some(name.to_string())))
 }
 
 /// The agent kind a `session_create` starts: the resumed transcript's, as
@@ -2966,6 +3128,9 @@ struct Seat {
     executor: bool,
     /// Its tasks that were started: when, and when they ended (0: still open)
     rounds: Vec<(u64, u64)>,
+    /// Its endpoint home's folder name (`Tracked::endpoint_home`): its
+    /// transcript is below that home, not the person's
+    on: Option<String>,
 }
 
 /// The real location of an agent's transcript folder (see `transcript_stats::real_root`).
@@ -5148,15 +5313,22 @@ impl Harness {
         let home = self.launch_home().ok();
         let subagents: BTreeMap<String, Vec<Subagent>> = match &home {
             Some(home) => {
-                let wants: Vec<(String, SubagentWant)> = {
+                let wants: Vec<(String, Option<String>, SubagentWant)> = {
                     let store = lock(&self.store);
                     infos
                         .iter()
                         .filter(|i| i["exit"].is_null())
                         .filter_map(|i| i["id"].as_str())
-                        .filter_map(|id| store.sessions.get(id).map(|t| (id.to_string(), SubagentWant { home: home.clone(), profile: t.profile.clone(), transcript: t.transcript.clone(), conversation: t.agent_session.clone() })))
+                        .filter_map(|id| store.sessions.get(id).map(|t| (id.to_string(), t.endpoint_home.clone(), SubagentWant { home: home.clone(), profile: t.profile.clone(), transcript: t.transcript.clone(), conversation: t.agent_session.clone() })))
                         .collect()
                 };
+                // An endpoint session's are below its own home (review of 0800a02), asked with no lock held
+                let wants = wants.into_iter().filter_map(|(id, on, mut want)| {
+                    if let Some(name) = on {
+                        want.home = endpoint_home_at(&self.dir, &name)?;
+                    }
+                    Some((id, want))
+                }).collect();
                 self.subagents.get(wants)
             }
             None => BTreeMap::new(),
@@ -5352,8 +5524,10 @@ impl Harness {
         }
         let home = self.launch_home()?;
         let keep = keeps_conversation(bare_root, launch.as_ref().map(|l| l.profile.adapter.as_str()), &profile);
-        // In the person's home or the session's endpoint home (review of f45eabb)
-        let resume = old["harness"]["agentSession"].as_str().filter(|c| keep && find_resumable_anywhere(&self.dir, &home, c).is_some()).map(str::to_owned);
+        // In the session's endpoint home, else anywhere (reviews of f45eabb and 0800a02);
+        // the name is taken under the store's lock, the file system asked after it
+        let on = lock(&self.store).sessions.get(id).and_then(|t| t.endpoint_home.clone());
+        let resume = old["harness"]["agentSession"].as_str().filter(|c| keep && find_resumable_of(&self.dir, &home, c, on.as_deref()).is_some()).map(str::to_owned);
         let mut req = json!({"cwd": old["cwd"], "cols": old["cols"], "rows": old["rows"]});
         if old["harness"]["named"] == true {
             req["name"] = old["harness"]["name"].clone();
@@ -5592,9 +5766,11 @@ impl Harness {
         let home = self.launch_home()?;
         let resume = req["resume"].as_str().filter(|s| !s.is_empty());
         // Where it is decides its endpoint, below (`find_resumable_anywhere`)
+        // A restart's conversation is looked for in its session's endpoint home only, when it has one
+        let replaced_on = replacing.and_then(|old| lock(&self.store).sessions.get(old).and_then(|t| t.endpoint_home.clone()));
         let (found, resumed_on) = match resume {
             Some(id) => {
-                let (r, on) = find_resumable_anywhere(&self.dir, &home, id).ok_or_else(|| format!("No Claude Code, Codex or Qwen Code session {id} to resume"))?;
+                let (r, on) = find_resumable_of(&self.dir, &home, id, replaced_on.as_deref()).ok_or_else(|| format!("No Claude Code, Codex or Qwen Code session {id} to resume"))?;
                 (Some(r), on)
             }
             None => (None, None),
@@ -8719,19 +8895,24 @@ impl Harness {
                 let mut rounds: Vec<(u64, u64)> = store.tasks.values().filter(|k| k.session == *id && k.started > 0).map(|k| (k.started, k.finished)).collect();
                 rounds.sort_unstable();
                 let leads = t.agent_profile.as_ref().is_some_and(|p| p.role == "lead" || p.role == "supervisor") || !store.executors(id).is_empty();
-                Some((id.to_string(), Seat { profile: t.profile.clone(), transcript: t.transcript.clone(), conversation: t.agent_session.clone(), executor: t.supervisor.is_some() && !leads, rounds }))
+                Some((id.to_string(), Seat { profile: t.profile.clone(), transcript: t.transcript.clone(), conversation: t.agent_session.clone(), executor: t.supervisor.is_some() && !leads, rounds, on: t.endpoint_home.clone() }))
             }).collect();
             // Ended and forgotten sessions are not followed
             (seats, store.sessions.iter().filter(|(_, t)| t.state != ENDED).map(|(id, _)| id.clone()).collect())
         };
         let Ok(home) = self.launch_home() else { return BTreeMap::new() };
-        // A session is followed only with a conversation id and an agent that keeps transcripts
+        // A session is followed only with a conversation id and an agent that keeps transcripts,
+        // below its endpoint home when it has one (review of 0800a02), asked with no lock held
         let wants: Vec<(String, crate::transcript_stats::Want)> = seats.iter().filter_map(|(id, seat)| {
+            let home = match &seat.on {
+                Some(name) => endpoint_home_at(&self.dir, name)?,
+                None => home.clone(),
+            };
             let (folder, depth) = adapter(&seat.profile).transcripts()?;
             let conversation = seat.conversation.clone().filter(|c| is_uuid(c))?;
             // Only an agent whose records the parser knows; never one format read as another's
             let records = adapter(&seat.profile).records()?;
-            Some((id.clone(), crate::transcript_stats::Want { home: home.clone(), folder, depth, conversation, reported: seat.transcript.clone(), records }))
+            Some((id.clone(), crate::transcript_stats::Want { home, folder, depth, conversation, reported: seat.transcript.clone(), records }))
         }).collect();
         let mut answers = self.contexts.ask(wants, |id| known.contains(id), CONTEXT_BUDGET);
         let now = now_ms();
@@ -11081,6 +11262,8 @@ mod tests {
     fn an_endpoint_home_is_private_starts_with_its_files_and_keeps_what_the_agent_wrote() {
         use std::os::unix::fs::PermissionsExt;
         let dir = state_dir(None);
+        // As `ipc::private_dir` makes the config folder, whatever the umask
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let claude = crate::agents::adapters().find(|a| a.id() == "claude").unwrap();
         let home = endpoint_home(&dir, claude, "lab-1").unwrap();
         assert_eq!(home, dir.join("endpoint-homes/claude-lab-1"));
@@ -11112,8 +11295,36 @@ mod tests {
         assert!(endpoint_home(&dir, claude, "inner").is_err());
         std::fs::create_dir_all(dir.join("endpoint-homes/claude-seed/.claude")).unwrap();
         std::os::unix::fs::symlink(elsewhere.join("target.json"), dir.join("endpoint-homes/claude-seed/.claude/.claude.json")).unwrap();
-        assert!(endpoint_home(&dir, claude, "seed").is_ok());
+        assert!(endpoint_home(&dir, claude, "seed").is_err(), "a linked seed is refused (review of 0800a02)");
         assert!(!elsewhere.join("target.json").exists(), "a seed never goes through a link");
+        std::fs::write(elsewhere.join("real.json"), "{}").unwrap();
+        std::fs::remove_file(dir.join("endpoint-homes/claude-seed/.claude/.claude.json")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("real.json"), dir.join("endpoint-homes/claude-seed/.claude/.claude.json")).unwrap();
+        assert!(endpoint_home(&dir, claude, "seed").is_err(), "a seed linked to an existing file is refused too");
+        // Any link directly in the agent's folders: its settings, its logins
+        let codex = crate::agents::adapters().find(|a| a.id() == "codex").unwrap();
+        let codex_home = endpoint_home(&dir, codex, "lab-1").unwrap();
+        assert!(codex_home.join(".codex").is_dir());
+        std::os::unix::fs::symlink(elsewhere.join("real.json"), codex_home.join(".codex/auth.json")).unwrap();
+        assert!(endpoint_home(&dir, codex, "lab-1").unwrap_err().contains("auth.json"));
+        // OpenCode's XDG folders, a link at any of their levels
+        let opencode = crate::agents::adapters().find(|a| a.id() == "opencode").unwrap();
+        let oc = endpoint_home(&dir, opencode, "lab-1").unwrap();
+        for at in [".config/opencode", ".local/share/opencode", ".local/state/opencode", ".opencode"] {
+            assert_eq!(std::fs::metadata(oc.join(at)).unwrap().permissions().mode() & 0o777, 0o700, "{at}");
+        }
+        std::fs::remove_dir(oc.join(".config/opencode")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, oc.join(".config/opencode")).unwrap();
+        assert!(endpoint_home(&dir, opencode, "lab-1").is_err());
+        std::fs::remove_file(oc.join(".config/opencode")).unwrap();
+        std::fs::remove_dir_all(oc.join(".local")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, oc.join(".local")).unwrap();
+        assert!(endpoint_home(&dir, opencode, "lab-1").is_err());
+        assert!(endpoint_home_at(&dir, "opencode-lab-1").is_some());
+        // A config folder others may write: nothing is made in it
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(endpoint_home(&dir, claude, "lab-1").unwrap_err().contains("not yours alone"));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         // A folder that was opened up is made private again
         std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
         endpoint_home(&dir, claude, "lab-1").unwrap();
@@ -11123,6 +11334,12 @@ mod tests {
         for name in ["claude", "../claude-lab-1", "claude-../x", "Claude-lab-1", "claude-nothing"] {
             assert_eq!(endpoint_home_at(&dir, name), None, "{name}");
         }
+        // A linked `endpoint-homes` is not followed to a home
+        let moved = dir.join("moved");
+        std::fs::rename(dir.join("endpoint-homes"), &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, dir.join("endpoint-homes")).unwrap();
+        assert_eq!(endpoint_home_at(&dir, "claude-lab-1"), None);
+        assert!(endpoint_home(&dir, claude, "lab-1").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

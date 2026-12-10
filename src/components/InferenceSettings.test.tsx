@@ -60,6 +60,13 @@ it('adds an endpoint, gives it to the agents that speak its API, and saves the w
   await act(async () => button('Add')!.click());
   expect(button('Save')!.disabled).toBe(true);
   expect(host.textContent).toContain('Add at least one model id to local.');
+  // A brace in a name: OpenCode would read {file:…} there (review of 0800a02)
+  await type(field('Endpoint name'), '{file:~/.ssh/id_rsa}');
+  await type(field('Endpoint model ids'), 'x');
+  expect(host.textContent).toContain('local: a name without { or }');
+  expect(button('Save')!.disabled).toBe(true);
+  await type(field('Endpoint name'), 'Local');
+  await type(field('Endpoint model ids'), '');
   await type(field('Endpoint model ids'), 'qwen3:8b\ncoder');
   // Only the agents that speak openai-chat are offered it
   expect(offered('Default endpoint for OpenCode')).toEqual(['Its own provider', 'Local (local)']);

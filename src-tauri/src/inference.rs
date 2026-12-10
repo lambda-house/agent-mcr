@@ -108,6 +108,20 @@ pub(crate) fn endpoint_id(s: &str) -> bool {
 /// name them (`qwen3:8b`, `org/model-7B.gguf`, `hf.co/x/y:Q4_K_M`). One
 /// argv word on every system: no space, quote or `%`; never starting with
 /// `-`, so a CLI never takes it for an option (review of 66d756c, P2 8)
+/// Whether text holds what OpenCode 2.4.5 replaces in its config before it
+/// reads it: `{env:NAME}` with a variable, `{file:path}` with a file's
+/// content (review of 0800a02, P1). Asked of the whole config a launch
+/// writes, as text, so a name, URL, model id or path that holds one stops
+/// the launch, whatever let it pass before. Without regard to case, and
+/// with any space after the brace, so a reader looser than 2.4.5 is covered
+pub(crate) fn substitutes(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower.match_indices('{').any(|(i, _)| {
+        let after = lower[i + 1..].trim_start();
+        after.starts_with("env:") || after.starts_with("file:")
+    })
+}
+
 pub(crate) fn model_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= MAX_MODEL_ID && !s.starts_with('-') && s.chars().all(|c| c.is_ascii_alphanumeric() || "._:/@-".contains(c))
 }
@@ -121,6 +135,11 @@ impl Endpoint {
         let name = self.name.trim();
         if name.is_empty() || name.chars().count() > MAX_NAME || !crate::profiles::shown(name) {
             return Err(format!("{}: a name of 1 to {MAX_NAME} printable characters", self.id));
+        }
+        // OpenCode reads `{env:…}` and `{file:…}` in its config (`substitutes`):
+        // no brace in a name, so none can bring a variable or a file into it
+        if name.contains(['{', '}']) {
+            return Err(format!("{}: a name without {{ or }}", self.id));
         }
         check_url(&self.base_url).map_err(|e| format!("{}: {e}", self.id))?;
         // Claude Code adds `/v1/messages` to the base URL itself
@@ -373,8 +392,25 @@ impl Legacy {
             Some(_) => self.agents.iter().map(|a| (a.clone(), LEGACY_ID.to_string())).collect(),
             None => Default::default(),
         };
-        let endpoint = Endpoint { id: LEGACY_ID.into(), name: self.name, base_url: self.base_url, api: Api::OpenaiChat, models, default_model, keyed: false };
+        let endpoint = Endpoint { id: LEGACY_ID.into(), name: legacy_name(&self.name), base_url: self.base_url, api: Api::OpenaiChat, models, default_model, keyed: false };
         Settings { endpoints: vec![endpoint], defaults }
+    }
+}
+
+/// A 0.3.x name as an endpoint's name takes it (review of 0800a02): 0.3.x
+/// refused only control characters, so the invisible ones a name may no
+/// longer hold (an emoji's joiner, a direction mark) are left out, and a
+/// brace becomes a parenthesis (`substitutes`). A name left empty is the
+/// card's own, so the file never stops a launch for its name
+fn legacy_name(name: &str) -> String {
+    let kept: String = name.chars()
+        .filter(|c| crate::profiles::shown(c.encode_utf8(&mut [0; 4])))
+        .map(|c| match c { '{' => '(', '}' => ')', c => c })
+        .collect();
+    let kept: String = kept.trim().chars().take(MAX_NAME).collect();
+    match kept.trim() {
+        "" => "Local model server".into(),
+        k => k.into(),
     }
 }
 
@@ -564,6 +600,28 @@ pub(crate) mod tests {
         let s = older(r#"{"name":"m","baseUrl":"http://127.0.0.1:11434/v1","models":["-x","b"],"defaultModel":"-x","agents":["opencode"]}"#).unwrap();
         assert_eq!((s.endpoints[0].models.clone(), s.endpoints[0].default_model.clone(), s.defaults.len()), (vec!["b".to_string()], None, 0));
         assert_eq!(older(r#"{"name":"m","baseUrl":"http://127.0.0.1:11434/v1","models":["-x"],"agents":[]}"#), Ok(Settings::default()));
+        // A name 0.3.x took is carried over as a name may be now
+        for (was, now) in [("Mac 👩\u{200d}💻", "Mac 👩💻"), ("{file:~/.ssh/id_rsa}", "(file:~/.ssh/id_rsa)"), ("\u{200b}", "Local model server")] {
+            let s = older(&format!(r#"{{"name":"{was}","baseUrl":"http://127.0.0.1:11434/v1","models":["a"]}}"#)).unwrap();
+            assert_eq!(s.endpoints[0].name, now, "{was}");
+        }
+    }
+
+    /// What OpenCode would replace in its config is refused in a name at
+    /// the save, and found anywhere in a config's text (review of 0800a02)
+    #[test]
+    fn no_name_carries_what_opencode_would_replace() {
+        for text in ["{env:HOME}", "{file:~/.codex/auth.json}", "x {ENV:A}", "{ file:/etc/passwd}", "{\tenv:A}"] {
+            assert!(substitutes(text), "{text}");
+        }
+        for text in ["{}", "{\"name\":\"envoy\"}", "{envs:x}", "env:{x}", "(file:x)"] {
+            assert!(!substitutes(text), "{text}");
+        }
+        let mut s = settings();
+        s.endpoints[0].name = "Lab {file:~/.ssh/id_rsa}".into();
+        assert!(s.validate().unwrap_err().contains("without {"));
+        s.endpoints[0].name = "Lab }".into();
+        assert!(s.validate().is_err());
     }
 
     /// Asked at the save itself, after the write: a file that cannot be

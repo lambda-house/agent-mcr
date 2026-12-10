@@ -91,7 +91,7 @@ export default function InferenceSettingsPage() {
   // A file that is not valid is replaced by any save, even of an empty list
   const changed = !!saved && (!!broken || same(next) !== same(saved));
   // What the service would refuse anyway, said before the click
-  const missing = next.endpoints.map(e => !e.id ? 'Give every endpoint an id.' : !e.name ? `Give ${e.id} a name.` : !e.baseUrl ? `Give ${e.id} a base URL.` : e.models.length === 0 ? `Add at least one model id to ${e.id}.` : '').find(Boolean) ?? '';
+  const missing = next.endpoints.map(e => !e.id ? 'Give every endpoint an id.' : !e.name ? `Give ${e.id} a name.` : /[{}]/.test(e.name) ? `${e.id}: a name without { or } (OpenCode would read {env:…} or {file:…} there).` : !e.baseUrl ? `Give ${e.id} a base URL.` : e.models.length === 0 ? `Add at least one model id to ${e.id}.` : '').find(Boolean) ?? '';
   // An edit makes the last refusal or note stale
   const touched = () => { if (!unread) setError(''); setNote(''); };
   const editAt = (i: number, patch: Partial<Draft>) => { setDrafts(ds => ds.map((d, j) => j === i ? { ...d, ...patch } : d)); touched(); };
