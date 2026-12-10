@@ -11,6 +11,7 @@ use crate::features::Channel;
 #[cfg(test)]
 use crate::agents::Facts;
 use serde_json::{json, Value};
+use std::path::Path;
 
 pub struct OpenCode;
 
@@ -30,6 +31,7 @@ pub static ENVELOPE: Envelope = Envelope {
     signals: Signals { state: State::None, prompt: Prompt::None, conversation: Conversation::Hook(crate::agents::OPENCODE_HOOK), empty_box: false, faint_placeholder: false, child_dialogs_outlive_turn: false, nested: Some(NESTED), title_prefix: None },
     intake: Intake { mcp: Mcp::Env, note: Note::Prompt },
     surface: Surface { expresses: Expresses::NONE, bare_mode: None, under_root: UnderRoot::Nothing, private_tmp: false, supervision: false },
+    inference: &[crate::inference::Api::OpenaiChat],
     history: History { store: Store::Database, resume: true },
     stop: Envelope::stop_with(Interrupt::Signal("INT")),
 };
@@ -40,8 +42,20 @@ pub static ENVELOPE: Envelope = Envelope {
 /// does not (OpenCode 2.4.5)
 pub const CONFIG_VAR: &str = "OPENCODE_CONFIG_CONTENT";
 
-/// Our provider's id: a name of our own, so none of the person's is replaced
+/// Our provider's id: a name of our own, so none of the person's is
+/// replaced. One name for every launch, so OpenCode's favourites and recent
+/// models keep it: OpenCode merges this config into the person's, so a
+/// provider of that name there lends it what it sets, and is theirs to keep
+/// apart (a known limit, owner 10 Dec 2026)
 pub const PROVIDER: &str = "mcr-local";
+
+/// What OpenCode reads in each folder from the session's up to `/` that
+/// can carry a header, a provider or an agent (`OpenCode::endpoint_refusal`),
+/// asked as OpenCode opens them, case as written.
+/// It reads `.agents` too, for skills only (no agent in `.agents/agent(s)`
+/// loaded, `opencode debug agents`, 10 Dec 2026), and `.claude`, which
+/// `OPENCODE_DISABLE_CLAUDE_CODE` turns off
+const READ_ABOVE: [&str; 3] = [".opencode", "opencode.json", "opencode.jsonc"];
 
 impl Adapter for OpenCode {
     fn envelope(&self) -> &'static Envelope {
@@ -49,6 +63,7 @@ impl Adapter for OpenCode {
     }
     #[cfg(any(windows, test))]
     fn windows_line(&self, l: &super::super::Launch, _task: Option<&str>) -> Result<Vec<String>, String> {
+        checked(l)?;
         let mut args: Vec<String> = ["opencode", "--standalone"].into_iter().map(str::to_owned).collect();
         if let Some(id) = l.resume {
             args.extend(["--session".into(), id.to_owned()]);
@@ -61,15 +76,63 @@ impl Adapter for OpenCode {
     fn command_line(&self, base: &str, l: &Launch) -> Result<String, String> {
         // A private server keeps CLI-tool process ancestry inside this hosted
         // session, and is the only one that reads `CONFIG_VAR`
-        let mut cmd = format!("exec {base} --standalone");
+        if l.inference.is_some() {
+            l.endpoint_home()?;
+        }
+        checked(l)?;
+        // OpenCode opens a session in the folder it stored, wherever it was
+        // moved since (its UI reconnects to `location.directory`), whose
+        // config was never checked: no session is continued on an endpoint
+        // (review of 603d5fd). Agent MCR resumes no OpenCode session yet
+        if l.inference.is_some() && l.resume.is_some() {
+            return Err("OpenCode continues a session in the folder it stored, which was not checked for this endpoint. Start a new session instead".into());
+        }
+        let mut cmd = format!("{}{base} --standalone", super::super::exec_words(l, &self.env(l))?);
         if let Some(id) = l.resume { cmd += &format!(" --session {}", sh(id)); }
         if let Some(t) = cli_prompt(l) { cmd += &format!(" --prompt {}", sh(&t)); }
         Ok(cmd)
     }
-    /// Through the environment on every system: the JSON never stands in a
-    /// command line, so it needs no quoting there
+    /// Through the environment on every system. Against an endpoint, its own
+    /// home (owner, 10 Dec 2026): the XDG folders hold its config, logins
+    /// and state; `OPENCODE_TEST_HOME` moves what it reads of the home
+    /// (`~/.opencode`) without changing `HOME` for the commands it runs (a
+    /// variable OpenCode does not document, checked live in MCR-417); and
+    /// Claude Code's files are not read. The cache stays shared: it holds
+    /// downloaded packages, no config. In the Unix line these go to
+    /// `env -i` (`exec_words`), so the JSON stands in that line then
     fn env(&self, l: &super::super::Launch) -> Vec<(&'static str, String)> {
-        vec![(CONFIG_VAR, config(l).to_string())]
+        let mut env = vec![(CONFIG_VAR, config(l).to_string())];
+        if let (Some(_), Ok(home)) = (l.inference, l.endpoint_home()) {
+            env.extend([
+                ("XDG_CONFIG_HOME", format!("{home}/.config")),
+                ("XDG_DATA_HOME", format!("{home}/.local/share")),
+                ("XDG_STATE_HOME", format!("{home}/.local/state")),
+                ("OPENCODE_TEST_HOME", home.to_owned()),
+                ("OPENCODE_DISABLE_CLAUDE_CODE", "1".to_owned()),
+            ]);
+        }
+        env
+    }
+    /// OpenCode 2.4.5 walks from the session's folder up to `/` and reads
+    /// every `.opencode`, `.agents`, `opencode.json` and `opencode.jsonc` it
+    /// finds (`ConfigDiscovery.discover`, `FileSystem.up` with no stop, read
+    /// from its bundle and shown with `opencode debug config`, 10 Dec 2026).
+    /// `OPENCODE_TEST_HOME` moves only its global ones. Refused, by name, is
+    /// what can carry a request header, a provider or an agent in any folder
+    /// above the session's, up to `/`: a `.opencode`, an `opencode.json`, an
+    /// `opencode.jsonc` (owner, 10 Dec 2026; reviews of af7820e and
+    /// c0909b4). No project root is looked for, so one at the root of the
+    /// session's repository refuses too. A `.agents` holds skills only and
+    /// is left: a documented limit
+    fn endpoint_refusal(&self, cwd: &Path, own: &Path) -> Result<(), String> {
+        super::super::held_above(cwd, &READ_ABOVE, own, None).map_err(|at| at.refusal("OpenCode", "its config, agents and plugins"))
+    }
+    /// Its folders in an endpoint home, made and checked before it starts
+    /// (`harness::endpoint_home`): none of them, nor anything directly in
+    /// them, may be a link to the person's own settings or logins (review
+    /// of 0800a02)
+    fn home_dirs(&self) -> &'static [&'static str] {
+        &[".config/opencode", ".local/share/opencode", ".local/state/opencode", ".opencode"]
     }
     /// The plugin that tells the harness which conversation the session
     /// started (`PLUGIN`), written before every launch like Claude's hooks
@@ -147,10 +210,20 @@ export default {{
     )
 }
 
+/// The config a launch writes holds nothing OpenCode would replace with a
+/// variable or a file (`inference::substitutes`): checked at every launch,
+/// on top of the endpoint's own rules at its save
+fn checked(l: &super::super::Launch) -> Result<(), String> {
+    match crate::inference::substitutes(&config(l).to_string()) {
+        true => Err("OpenCode's configuration would hold {env:…} or {file:…}, which OpenCode replaces with a variable or a file: rename the endpoint (Settings → Inference), or the folder Agent MCR runs from".into()),
+        false => Ok(()),
+    }
+}
+
 /// The `mcr` server (and `mcr-memory` while memory is on), started by the
 /// private server below the session, so `peer.rs` finds the session in its
-/// ancestry; the plugin's folder (`plugin`); and the local model server
-/// when it is given to OpenCode.
+/// ancestry; the plugin's folder (`plugin`); and the launch's inference
+/// endpoint (MCR-408), as the provider `mcr-local` with its model.
 ///
 /// Never the `supervisor` server: `terminal_write` is only for a Supervisor
 /// whose agent asks the operator at each call (MCR-76). An OpenCode
@@ -170,14 +243,18 @@ pub fn config(l: &super::super::Launch) -> Value {
     if let Some(dir) = std::path::Path::new(l.settings).parent().filter(|_| !l.settings.is_empty()) {
         c["plugins"] = json!([dir.display().to_string()]);
     }
-    if let Some(m) = l.local_model.filter(|m| m.agents.iter().any(|a| a == "opencode")) {
-        let models: serde_json::Map<String, Value> = m.models.iter().map(|id| (id.clone(), json!({ "name": id }))).collect();
-        c["provider"] = json!({ PROVIDER: { "npm": "@ai-sdk/openai-compatible", "name": m.name.trim(), "options": { "baseURL": m.base_url }, "models": models } });
-        // A profile names no model for OpenCode (`profile_words` refuses
-        // one), so the setting's default is the session's model
-        if let Some(d) = &m.default_model {
-            c["model"] = json!(format!("{PROVIDER}/{d}"));
-        }
+    // The provider's id stays `mcr-local` (0.3.x), so a session resumed from
+    // then finds its model under the same name
+    if let Some(r) = l.inference {
+        let e = &r.endpoint;
+        let models: serde_json::Map<String, Value> = e.models.iter().map(|id| (id.clone(), json!({ "name": id }))).collect();
+        // The key and its header are set to `KEYLESS`: OpenCode merges this
+        // over the person's and the project's config, so a provider of the
+        // same name there cannot lend its key to this host (review of
+        // 66d756c, P1 2)
+        let options = json!({ "baseURL": e.base_url, "apiKey": crate::inference::KEYLESS, "headers": { "Authorization": format!("Bearer {}", crate::inference::KEYLESS) } });
+        c["provider"] = json!({ PROVIDER: { "npm": "@ai-sdk/openai-compatible", "name": e.name.trim(), "options": options, "models": models } });
+        c["model"] = json!(format!("{PROVIDER}/{}", r.model));
     }
     c
 }
@@ -185,11 +262,10 @@ pub fn config(l: &super::super::Launch) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local_model::LocalModelServer;
+    use crate::inference::{tests::endpoint, Api, Resolved};
 
-    fn local(given: bool) -> LocalModelServer {
-        let agents = if given { vec!["opencode".into()] } else { vec![] };
-        LocalModelServer { name: "mermaid".into(), base_url: "http://100.64.148.61:8080/v1".into(), models: vec!["qwen3:8b".into(), "coder".into()], default_model: Some("coder".into()), agents }
+    fn local() -> Resolved {
+        Resolved { endpoint: endpoint("mermaid", Api::OpenaiChat), model: "hf.co/org/coder-7B:Q4_K_M".into() }
     }
 
     #[test]
@@ -208,22 +284,19 @@ mod tests {
     }
 
     #[test]
-    fn config_adds_the_local_server_only_while_it_is_given_to_opencode() {
-        let on = local(true);
-        let l = Launch { profile: "opencode", exe: "/x", local_model: Some(&on), ..Default::default() };
+    fn config_adds_the_endpoint_as_a_provider_with_its_model() {
+        let on = local();
+        let l = Launch { profile: "opencode", exe: "/x", inference: Some(&on), ..Default::default() };
         let c = config(&l);
         let p = &c["provider"][PROVIDER];
         assert_eq!(p["npm"], "@ai-sdk/openai-compatible");
         assert_eq!(p["name"], "mermaid");
-        assert_eq!(p["options"], json!({ "baseURL": "http://100.64.148.61:8080/v1" }));
-        assert_eq!(p["models"], json!({ "qwen3:8b": { "name": "qwen3:8b" }, "coder": { "name": "coder" } }));
-        assert_eq!(c["model"], "mcr-local/coder");
-        assert!(!c.to_string().to_lowercase().contains("apikey"));
-        let none = LocalModelServer { default_model: None, ..local(true) };
-        let c = config(&Launch { profile: "opencode", exe: "/x", local_model: Some(&none), ..Default::default() });
-        assert!(c.get("model").is_none() && c["provider"][PROVIDER].is_object());
-        let off = local(false);
-        let c = config(&Launch { profile: "opencode", exe: "/x", local_model: Some(&off), ..Default::default() });
+        // The key and its header are the fixed word, over any of the person's config (review of 66d756c)
+        assert_eq!(p["options"], json!({ "baseURL": "http://100.64.148.61:8080/v1", "apiKey": crate::inference::KEYLESS, "headers": { "Authorization": format!("Bearer {}", crate::inference::KEYLESS) } }));
+        assert_eq!(p["models"], json!({ "qwen3:8b": { "name": "qwen3:8b" }, "hf.co/org/coder-7B:Q4_K_M": { "name": "hf.co/org/coder-7B:Q4_K_M" } }));
+        assert_eq!(c["model"], "mcr-local/hf.co/org/coder-7B:Q4_K_M");
+        assert_eq!(c.to_string().to_lowercase().matches("apikey").count(), 1);
+        let c = config(&Launch { profile: "opencode", exe: "/x", ..Default::default() });
         assert!(c.get("provider").is_none() && c.get("model").is_none());
     }
 
@@ -251,16 +324,80 @@ mod tests {
         assert_eq!(OpenCode.conversation_hook(), Some(crate::agents::OPENCODE_HOOK));
     }
 
+    /// OpenCode reads `.opencode`, `.agents` and `opencode.json(c)` in every
+    /// folder up to `/`. On an endpoint a `.opencode` or `opencode.json(c)`
+    /// in any folder above the session's refuses the launch by name, the
+    /// repository's root too; `.agents` with skills does not (owner, 10 Dec
+    /// 2026; reviews of af7820e and c0909b4)
+    #[cfg(unix)]
     #[test]
-    fn the_config_goes_through_the_environment_never_the_line() {
-        let on = local(true);
-        let l = Launch { profile: "opencode", exe: "/x", local_model: Some(&on), resume: Some("ses_1"), ..Default::default() };
+    fn an_endpoint_launch_is_refused_while_a_folder_above_the_session_holds_opencode_config() {
+        let base = tempfile::tempdir().unwrap();
+        let top = dunce::canonicalize(base.path()).unwrap();
+        let (up, repo, own) = (top.join("up"), top.join("up/mid/repo"), top.join("own"));
+        let sub = repo.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::create_dir(repo.join(".git")).unwrap();
+        // The session's own folder, and the person's skills above
+        std::fs::write(sub.join("opencode.json"), "{}").unwrap();
+        std::fs::create_dir_all(up.join(".agents/skills/close-out")).unwrap();
+        std::fs::write(up.join(".agents/skills/close-out/SKILL.md"), "---\nname: close-out\n---\n").unwrap();
+        assert_eq!(OpenCode.endpoint_refusal(&sub, &own), Ok(()));
+        for (at, dir) in [(up.join(".opencode"), true), (up.join("opencode.json"), false), (up.join("opencode.jsonc"), false), (repo.join(".opencode"), true)] {
+            if dir { std::fs::create_dir(&at).unwrap() } else { std::fs::write(&at, "{}").unwrap() }
+            let why = OpenCode.endpoint_refusal(&sub, &own).unwrap_err();
+            assert!(why.contains(&at.display().to_string()), "{why}");
+            if dir { std::fs::remove_dir(&at).unwrap() } else { std::fs::remove_file(&at).unwrap() }
+        }
+        // A stale `.git` above, as in a home: the folder above it is still asked
+        std::fs::write(up.join(".git"), "gitdir: /nowhere\n").unwrap();
+        std::fs::create_dir(top.join(".opencode")).unwrap();
+        assert!(OpenCode.endpoint_refusal(&sub, &own).unwrap_err().contains(&top.join(".opencode").display().to_string()));
+    }
+
+    /// A config that would hold what OpenCode replaces with a variable or a
+    /// file stops the launch on both systems, whatever let it through
+    /// (review of 0800a02, P1)
+    #[test]
+    fn a_config_with_a_substitution_is_never_launched() {
+        let mut on = local();
+        on.endpoint.name = "Lab {file:~/.ssh/id_rsa}".into();
+        let l = Launch { profile: "opencode", exe: "/x", inference: Some(&on), home: Some("/h/oc"), cwd: Some("/w"), ..Default::default() };
+        assert!(OpenCode.command_line("opencode", &l).unwrap_err().contains("{file:"));
+        assert!(OpenCode.windows_line(&l, None).unwrap_err().contains("{file:"));
+        let l = Launch { profile: "opencode", exe: "/{env:HOME}/mcr", ..Default::default() };
+        assert!(OpenCode.command_line("opencode", &l).is_err());
+        // What OpenCode leaves as it is stays a path (review of af7820e)
+        let l = Launch { profile: "opencode", exe: "/{ENV:HOME}/mcr", ..Default::default() };
+        assert!(OpenCode.command_line("opencode", &l).is_ok());
+        let l = Launch { profile: "opencode", exe: "/x", ..Default::default() };
+        assert!(OpenCode.command_line("opencode", &l).is_ok());
+    }
+
+    #[test]
+    fn an_endpoint_session_has_its_own_home_and_an_ordinary_one_its_line() {
+        let on = local();
+        let l = Launch { profile: "opencode", exe: "/x", inference: Some(&on), resume: Some("ses_1"), home: Some("/h/oc"), cwd: Some("/w"), ..Default::default() };
         let env = OpenCode.env(&l);
-        assert_eq!(env.len(), 1);
         assert_eq!(env[0].0, CONFIG_VAR);
         assert_eq!(serde_json::from_str::<Value>(&env[0].1).unwrap(), config(&l));
-        let line = OpenCode.command_line("opencode", &l).unwrap();
-        assert_eq!(line, "exec opencode --standalone --session 'ses_1'");
+        let named: std::collections::BTreeMap<&str, &str> = env.iter().map(|(n, v)| (*n, v.as_str())).collect();
+        assert_eq!(named["XDG_CONFIG_HOME"], "/h/oc/.config");
+        assert_eq!(named["XDG_DATA_HOME"], "/h/oc/.local/share");
+        assert_eq!(named["XDG_STATE_HOME"], "/h/oc/.local/state");
+        assert_eq!(named["OPENCODE_TEST_HOME"], "/h/oc");
+        assert_eq!(named["OPENCODE_DISABLE_CLAUDE_CODE"], "1");
+        assert!(!named.contains_key("HOME") && !named.contains_key("XDG_CACHE_HOME"));
+        // On an endpoint a session is not continued: OpenCode would go to its stored folder
+        assert!(OpenCode.command_line("opencode", &l).unwrap_err().contains("folder it stored"));
+        let fresh = Launch { profile: "opencode", exe: "/x", inference: Some(&on), home: Some("/h/oc"), cwd: Some("/w"), ..Default::default() };
+        let line = OpenCode.command_line("opencode", &fresh).unwrap();
+        assert!(line.starts_with("{ \\builtin cd -P -- '/w' 2>/dev/null || \\command cd -P -- '/w'; } && exec /usr/bin/env -i /bin/sh -c ") && line.ends_with(" opencode --standalone"), "{line}");
+        // Without an endpoint: the config through the environment, the line as it was
+        let plain = Launch { inference: None, ..l };
+        assert_eq!(OpenCode.env(&plain).iter().map(|(n, _)| *n).collect::<Vec<_>>(), [CONFIG_VAR]);
+        assert_eq!(OpenCode.command_line("opencode", &plain).unwrap(), "exec opencode --standalone --session 'ses_1'");
         assert!(OpenCode.takes_mcp());
     }
 }

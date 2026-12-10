@@ -6,7 +6,9 @@
     "gaps": [],
     "history": "jsonl",
     "id": "claude",
-    "inference": [],
+    "inference": [
+      "anthropic-messages"
+    ],
     "installDocs": "https://code.claude.com/docs/en/setup",
     "installed": null,
     "isAgent": true,
@@ -31,7 +33,9 @@
     "gaps": [],
     "history": "jsonl",
     "id": "codex",
-    "inference": [],
+    "inference": [
+      "openai-responses"
+    ],
     "installDocs": "https://github.com/openai/codex#quickstart",
     "installed": null,
     "isAgent": true,
@@ -148,7 +152,9 @@
     ],
     "history": "database",
     "id": "opencode",
-    "inference": [],
+    "inference": [
+      "openai-chat"
+    ],
     "installDocs": "https://opencode.ai/docs/",
     "installed": null,
     "isAgent": false,

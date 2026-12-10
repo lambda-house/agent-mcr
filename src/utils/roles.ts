@@ -1,4 +1,4 @@
-import type { RoleAgent, RoleDef, RolesFile } from './harness';
+import type { InferenceEndpoint, RoleAgent, RoleDef, RolesFile } from './harness';
 
 // Settings → Roles (MCR-400): the pure part of the form. The file's own rules
 // are checked in Rust (`roles.rs`, `profiles::check`); what is here only keeps
@@ -59,11 +59,17 @@ export function roleModes(name: string, a: RoleAgent | undefined): string[] {
   return (a?.modes ?? []).filter(m => !(name === SUPERVISOR && (m === 'plan' || m === 'auto')));
 }
 
-export function onAgent(name: string, def: RoleDef, a: RoleAgent): { def: RoleDef; cleared: string[] } {
+export function onAgent(name: string, def: RoleDef, a: RoleAgent, endpoints: InferenceEndpoint[] = []): { def: RoleDef; cleared: string[] } {
   const cleared: string[] = [];
   const next: RoleDef = { ...def, agent: a.id, permissions: { ...def.permissions } };
   const p = next.permissions!;
-  if (next.model && !a.model) { delete next.model; cleared.push('model'); }
+  // An endpoint stays where the agent speaks its API, with its model (MCR-408)
+  if (next.endpoint) {
+    const speaks = a.inference ?? [];
+    const e = endpoints.find(x => x.id === next.endpoint);
+    if (!speaks.length || (e && !speaks.includes(e.api))) { delete next.endpoint; delete next.model; cleared.push('endpoint and its model'); }
+  }
+  if (next.model && !a.model && !next.endpoint) { delete next.model; cleared.push('model'); }
   if (next.fallback_model && !a.fallbackModel) { delete next.fallback_model; cleared.push('fallback model'); }
   if (next.effort && !a.efforts.includes(next.effort)) { delete next.effort; cleared.push('effort'); }
   const modes = roleModes(name, a);
@@ -97,7 +103,7 @@ export function renamed(file: RolesFile, from: string, to: string): RolesFile {
 /** One line for the lineup: the agent, the model, the effort, and delivery */
 export function lineupText(def: RoleDef, agents: RoleAgent[]): string {
   const agent = agents.find(a => a.id === def.agent)?.label ?? def.agent;
-  return [agent, def.model, def.effort, def.permissions?.push === 'delivery' ? 'pushes and merges' : ''].filter(Boolean).join(' · ');
+  return [agent, def.endpoint ? `${def.model ?? 'default model'} on ${def.endpoint}` : def.model, def.effort, def.permissions?.push === 'delivery' ? 'pushes and merges' : ''].filter(Boolean).join(' · ');
 }
 
 /** What the role may do, in fixed sentences: the words the first design's approval dialog had */
@@ -116,6 +122,7 @@ export function inShort(name: string, def: RoleDef, a: RoleAgent | undefined, de
   const denied = p.deny_sets?.includes('push-and-merge') || (p.deny?.includes('Bash(git push:*)') && p.deny?.includes('Bash(gh pr merge:*)'));
   if (a.tools && p.push !== 'delivery' && !denied) out.push('No rule of it denies git push and gh pr merge: it asks you first, as for any command.');
   if (!a.tools) out.push(`${a.label} takes no deny rules from a role.`);
-  if (def.model) out.push(`The model name "${def.model}" is passed to ${a.label} as written.`);
+  if (def.endpoint) out.push(`Runs on your endpoint "${def.endpoint}" (Settings → Inference) with ${def.model ? `its model "${def.model}"` : 'its default model'}, not on ${a.label}'s own provider.`);
+  else if (def.model) out.push(`The model name "${def.model}" is passed to ${a.label} as written.`);
   return out;
 }

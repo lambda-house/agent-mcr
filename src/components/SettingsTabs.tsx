@@ -12,7 +12,7 @@ import { useStore } from '../store';
 import { useSessionsView } from '../sessionsView';
 import { pluginRegistry } from '../plugins';
 import HarnessSettingsSection from './HarnessSettingsSection';
-import LocalModelServerSettings from './LocalModelServer';
+import InferenceSettingsPage from './InferenceSettings';
 import RolesSettings from './RolesSettings';
 import AgentsSettings from './AgentsSettings';
 import FeaturesSettings, { FeatureGate } from './FeaturesSettings';
@@ -84,7 +84,7 @@ export function appSettingsTabs(): SettingsTab[] {
     { id: 'agents', label: 'Agents', icon: <Bot size={15} />, group: 'Workspace & Agent', order: 69, render: () => <AgentsSettings /> },
     { id: 'harnesses', label: 'Harnesses', icon: <Terminal size={15} />, group: 'Workspace & Agent', order: 70, render: () => <HarnessSettingsSection /> },
     { id: 'roles', label: 'Roles', icon: <Users size={15} />, group: 'Workspace & Agent', order: 71, render: () => <FeatureGate id={FEATURE.supervision}><RolesSettings /></FeatureGate> },
-    { id: 'local-model', label: 'Local model server', icon: <Server size={15} />, group: 'Workspace & Agent', order: 72, render: () => <FeatureGate id={FEATURE.localModel}><LocalModelServerSettings /></FeatureGate> },
+    { id: 'inference', label: 'Inference', icon: <Server size={15} />, group: 'Workspace & Agent', order: 72, render: () => <FeatureGate id={FEATURE.localModel}><InferenceSettingsPage /></FeatureGate> },
     { id: 'features', label: 'Features', icon: <FlaskConical size={15} />, group: 'Application', order: 80, render: () => <FeaturesSettings /> },
     pluginsTab(pluginRegistry.workbench, <>Plugins are auto-discovered from <code>src/plugins/*/index.ts(x)</code>.</>),
   ];

@@ -25,6 +25,7 @@ pub static ENVELOPE: Envelope = Envelope {
     signals: Signals { state: State::None, prompt: Prompt::Screen, conversation: Conversation::None, empty_box: false, faint_placeholder: false, child_dialogs_outlive_turn: false, nested: None, title_prefix: None },
     intake: Intake { mcp: Mcp::None, note: Note::Prompt },
     surface: Surface { expresses: Expresses::NONE, bare_mode: Some("accept-edits"), under_root: UnderRoot::Nothing, private_tmp: false, supervision: false },
+    inference: &[],
     history: History { store: Store::None, resume: true },
     stop: Envelope::stop_with(Interrupt::Key("\x1b")),
 };

@@ -139,6 +139,10 @@ pub struct RoleDef {
     pub fallback_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// An endpoint of Settings → Inference by id (MCR-408); `model` is then
+    /// one of its models
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
     #[serde(default)]
     pub permissions: RolePermissions,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -251,7 +255,7 @@ pub fn expand(name: &str, r: &RoleDef) -> Result<AgentProfile, String> {
         label: r.label.clone(),
         summary: r.summary.clone(),
         definition: r.definition.trim_end().to_string(),
-        inference: Inference { source: Default::default(), model: r.model.clone(), fallback_model: r.fallback_model.clone(), effort: r.effort.clone() },
+        inference: Inference { source: Default::default(), model: r.model.clone(), fallback_model: r.fallback_model.clone(), effort: r.effort.clone(), endpoint: r.endpoint.clone() },
         // The Supervisor never starts with a plan (MCR-318): its plan_first is not used, so it
         // cannot make the role fail its check either; the file keeps it, the screen says so (review r12)
         permissions: Permissions { mode: r.permissions.mode.clone(), start: r.permissions.plan_first.then(|| "plan".to_string()).filter(|_| role != Role::Supervisor), push: r.permissions.push, worktree: r.permissions.worktree },
@@ -266,7 +270,8 @@ pub fn expand(name: &str, r: &RoleDef) -> Result<AgentProfile, String> {
 
 /// A fault of `profiles::check` in the role file's words
 fn in_file_terms(e: &str) -> String {
-    const NAMES: [(&str, &str); 11] = [
+    const NAMES: [(&str, &str); 12] = [
+        ("inference.endpoint", "endpoint"),
         ("inference.model", "model"),
         ("inference.fallback_model", "fallback_model"),
         ("inference.effort", "effort"),
@@ -458,18 +463,26 @@ pub fn agents() -> Vec<serde_json::Value> {
                 "id": a.id(), "label": a.profile().label,
                 "supervises": a.can_supervise(), "takesTasks": level >= profiles::Level::C2,
                 "model": can.model, "fallbackModel": can.fallback_model, "efforts": can.efforts, "modes": can.modes, "tools": can.tools, "planFirst": can.plan_first,
+                "inference": a.envelope().inference,
             })
         })
         .collect()
 }
 
 /// What the Roles screen shows of a file: each role with the id it is
-/// started as, or its fault; whether its launch pushes and merges unasked
-pub fn view(file: &RolesFile) -> serde_json::Value {
+/// started as, or its fault; whether its launch pushes and merges unasked.
+/// With Settings → Inference read (`endpoints`), a role that names an
+/// endpoint is checked against it as its launch will be: one the agent does
+/// not speak, or a model it does not serve, is its fault now rather than at
+/// the start (review of 66d756c, P2 6)
+pub fn view(file: &RolesFile, endpoints: Option<&crate::inference::Settings>) -> serde_json::Value {
     let roles: Vec<serde_json::Value> = file
         .roles
         .iter()
-        .map(|(name, def)| match expand(name, def) {
+        .map(|(name, def)| match expand(name, def).and_then(|p| match (endpoints, &p.inference.endpoint) {
+            (Some(s), Some(_)) => s.resolve(&p.adapter, Some(&p.inference)).map(|_| p),
+            _ => Ok(p),
+        }) {
             Ok(p) => serde_json::json!({ "name": name, "id": p.id, "deliversWithoutAsking": crate::agents::adapter(&p.adapter).delivers_unasked(&p) }),
             Err(fault) => serde_json::json!({ "name": name, "fault": fault }),
         })
@@ -525,6 +538,27 @@ mod tests {
             let strip = |p: &AgentProfile| AgentProfile { id: String::new(), version: 1, label: String::new(), definition: String::new(), ..p.clone() };
             assert_eq!(strip(&now), strip(&was), "{name}");
         }
+    }
+
+    /// Review of 66d756c, P2 6: a role on an endpoint its agent cannot use,
+    /// or with a model the endpoint does not serve, shows its fault on the
+    /// Roles screen, as its launch would refuse it
+    #[test]
+    fn a_role_on_an_endpoint_it_cannot_use_shows_its_fault() {
+        use crate::inference::{tests::endpoint, Api, Settings};
+        let mut file = parse(SEED).unwrap();
+        let name = file.roles.iter().find(|(n, r)| r.agent == "claude" && n.as_str() != SUPERVISOR).map(|(n, _)| n.clone()).unwrap();
+        let settings = Settings { endpoints: vec![endpoint("chat", Api::OpenaiChat), endpoint("msgs", Api::AnthropicMessages)], ..Default::default() };
+        let fault = |file: &RolesFile, s: Option<&Settings>| view(file, s)["roles"].as_array().unwrap().iter().find(|r| r["name"] == name.as_str()).unwrap()["fault"].as_str().map(str::to_owned);
+        let role = file.roles.get_mut(&name).unwrap();
+        (role.endpoint, role.model, role.fallback_model) = (Some("chat".into()), None, None);
+        assert!(fault(&file, Some(&settings)).unwrap().contains("speaks anthropic-messages"));
+        // Unread settings: the launch reports it, the screen does not guess
+        assert_eq!(fault(&file, None), None);
+        file.roles.get_mut(&name).unwrap().endpoint = Some("msgs".into());
+        assert_eq!(fault(&file, Some(&settings)), None);
+        file.roles.get_mut(&name).unwrap().model = Some("not-served".into());
+        assert!(fault(&file, Some(&settings)).unwrap().contains("not one of the models"));
     }
 
     #[test]
@@ -674,7 +708,7 @@ mod tests {
     fn the_screen_sees_each_role_with_its_id_or_its_fault() {
         let mut file = parse(SEED).unwrap();
         file.roles["sre"].permissions.mode = Some("auto".into());
-        let v = view(&file);
+        let v = view(&file, None);
         let role = |n: &str| v["roles"].as_array().unwrap().iter().find(|r| r["name"] == n).unwrap().clone();
         assert_eq!((role("lead")["id"].as_str(), role("lead")["deliversWithoutAsking"].as_bool()), (Some("lead@lead"), Some(true)));
         assert_eq!(role("lead-codex")["deliversWithoutAsking"], false);
