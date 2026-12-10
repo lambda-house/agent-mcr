@@ -40,17 +40,12 @@ pub static ENVELOPE: Envelope = Envelope {
 /// private server (`--standalone`) reads it: the shared background service
 /// does not (OpenCode 2.4.5)
 pub const CONFIG_VAR: &str = "OPENCODE_CONFIG_CONTENT";
-/// The same config under a name of Agent MCR's, which the Unix line copies
-/// into `CONFIG_VAR` after the login shell's files: one of those that
-/// exports `CONFIG_VAR` cannot replace the endpoint or the servers, and the
-/// JSON never stands in the line (review of d3f8914, P1 3)
-pub const KEPT_VAR: &str = "AMCR_OPENCODE_CONFIG";
 
 /// Our provider's id: a name of our own, so none of the person's is
-/// replaced, with `launch_nonce` after it: OpenCode merges this config into
-/// the person's, so a provider of theirs with a fixed name of ours could
-/// lend it headers (review of d3f8914, P1 3). No session resumes on it
-/// (OpenCode's resume is a known gap, MCR-410)
+/// replaced. One name for every launch, so OpenCode's favourites and recent
+/// models keep it: OpenCode merges this config into the person's, so a
+/// provider of that name there lends it what it sets, and is theirs to keep
+/// apart (a known limit, owner 10 Dec 2026)
 pub const PROVIDER: &str = "mcr-local";
 
 impl Adapter for OpenCode {
@@ -71,8 +66,7 @@ impl Adapter for OpenCode {
     fn command_line(&self, base: &str, l: &Launch) -> Result<String, String> {
         // A private server keeps CLI-tool process ancestry inside this hosted
         // session, and is the only one that reads `CONFIG_VAR`
-        // The config again after the login shell's files (`KEPT_VAR`)
-        let mut cmd = format!("export {CONFIG_VAR}=\"${KEPT_VAR}\" && exec {base} --standalone");
+        let mut cmd = format!("exec {base} --standalone");
         if let Some(id) = l.resume { cmd += &format!(" --session {}", sh(id)); }
         if let Some(t) = cli_prompt(l) { cmd += &format!(" --prompt {}", sh(&t)); }
         Ok(cmd)
@@ -80,8 +74,7 @@ impl Adapter for OpenCode {
     /// Through the environment on every system: the JSON never stands in a
     /// command line, so it needs no quoting there
     fn env(&self, l: &super::super::Launch) -> Vec<(&'static str, String)> {
-        let c = config(l).to_string();
-        vec![(CONFIG_VAR, c.clone()), (KEPT_VAR, c)]
+        vec![(CONFIG_VAR, config(l).to_string())]
     }
     /// The plugin that tells the harness which conversation the session
     /// started (`PLUGIN`), written before every launch like Claude's hooks
@@ -192,9 +185,8 @@ pub fn config(l: &super::super::Launch) -> Value {
         // same name there cannot lend its key to this host (review of
         // 66d756c, P1 2)
         let options = json!({ "baseURL": e.base_url, "apiKey": crate::inference::KEYLESS, "headers": { "Authorization": format!("Bearer {}", crate::inference::KEYLESS) } });
-        let id = format!("{PROVIDER}-{}", crate::agents::launch_nonce());
-        c["provider"] = json!({ id.clone(): { "npm": "@ai-sdk/openai-compatible", "name": e.name.trim(), "options": options, "models": models } });
-        c["model"] = json!(format!("{id}/{}", r.model));
+        c["provider"] = json!({ PROVIDER: { "npm": "@ai-sdk/openai-compatible", "name": e.name.trim(), "options": options, "models": models } });
+        c["model"] = json!(format!("{PROVIDER}/{}", r.model));
     }
     c
 }
@@ -228,13 +220,13 @@ mod tests {
         let on = local();
         let l = Launch { profile: "opencode", exe: "/x", inference: Some(&on), ..Default::default() };
         let c = config(&l);
-        let p = &c["provider"][format!("{PROVIDER}-0000000000000000")];
+        let p = &c["provider"][PROVIDER];
         assert_eq!(p["npm"], "@ai-sdk/openai-compatible");
         assert_eq!(p["name"], "mermaid");
         // The key and its header are the fixed word, over any of the person's config (review of 66d756c)
         assert_eq!(p["options"], json!({ "baseURL": "http://100.64.148.61:8080/v1", "apiKey": crate::inference::KEYLESS, "headers": { "Authorization": format!("Bearer {}", crate::inference::KEYLESS) } }));
         assert_eq!(p["models"], json!({ "qwen3:8b": { "name": "qwen3:8b" }, "hf.co/org/coder-7B:Q4_K_M": { "name": "hf.co/org/coder-7B:Q4_K_M" } }));
-        assert_eq!(c["model"], "mcr-local-0000000000000000/hf.co/org/coder-7B:Q4_K_M");
+        assert_eq!(c["model"], "mcr-local/hf.co/org/coder-7B:Q4_K_M");
         assert_eq!(c.to_string().to_lowercase().matches("apikey").count(), 1);
         let c = config(&Launch { profile: "opencode", exe: "/x", ..Default::default() });
         assert!(c.get("provider").is_none() && c.get("model").is_none());
@@ -269,12 +261,11 @@ mod tests {
         let on = local();
         let l = Launch { profile: "opencode", exe: "/x", inference: Some(&on), resume: Some("ses_1"), ..Default::default() };
         let env = OpenCode.env(&l);
-        assert_eq!(env.iter().map(|(n, _)| *n).collect::<Vec<_>>(), [CONFIG_VAR, KEPT_VAR]);
+        assert_eq!(env.len(), 1);
+        assert_eq!(env[0].0, CONFIG_VAR);
         assert_eq!(serde_json::from_str::<Value>(&env[0].1).unwrap(), config(&l));
-        assert_eq!(env[0].1, env[1].1);
-        // Copied after the login shell's files; the JSON is never in the line
         let line = OpenCode.command_line("opencode", &l).unwrap();
-        assert_eq!(line, "export OPENCODE_CONFIG_CONTENT=\"$AMCR_OPENCODE_CONFIG\" && exec opencode --standalone --session 'ses_1'");
+        assert_eq!(line, "exec opencode --standalone --session 'ses_1'");
         assert!(OpenCode.takes_mcp());
     }
 }

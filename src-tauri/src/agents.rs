@@ -380,6 +380,8 @@ fn claude_endpoint_env(r: &Resolved) -> Vec<(&'static str, String)> {
 /// the person's never rides along to the endpoint's host or into the
 /// session (review of 66d756c, P1 3)
 const OPENAI_CLEARED: [&str; 3] = ["OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL"];
+/// Codex's own key variables besides (review of 1bc7d42)
+const CODEX_CLEARED: [&str; 5] = ["OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"];
 
 /// The start of a Unix line that empties `emptied` and sets `set` after the
 /// login shell read its files, each step joined by `&&`: a variable that
@@ -394,43 +396,20 @@ fn cleared_first(emptied: &[&str], set: &[(&str, String)]) -> String {
     steps.join(" && ") + " && "
 }
 
-/// A suffix no config of the person's names, for the provider an endpoint
-/// launch defines: Codex merges a `-c` table into one of the same name in
-/// `config.toml`, and OpenCode its config into the person's, so a provider
-/// of a fixed name could take another one's key or headers (review of
-/// d3f8914, P1 1 and 3). New for each launch (64 bits); fixed under test, so the
-/// golden record holds
-pub(crate) fn launch_nonce() -> String {
-    #[cfg(test)]
-    return "0000000000000000".into();
-    // Unlike any name a person wrote, not a secret: std's hasher keys are
-    // random for each process, and the time and process are hashed in
-    #[cfg(not(test))]
-    {
-        use std::hash::{BuildHasher, Hasher};
-        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-        h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
-        h.write_u32(std::process::id());
-        format!("{:016x}", h.finish())
-    }
-}
-
 /// The provider Codex is given for an endpoint, defined on its command line
 /// (`model_providers`; Codex speaks only the Responses API). No `env_key`:
 /// Codex sends no key to it. A name of our own, as Codex reserves its
-/// built-in ids, with `launch_nonce` after it
+/// built-in ids. One name for every launch, so a stored child agent wakes on
+/// it after a restart: a table of that name in the person's config.toml is
+/// merged in, and is theirs to keep apart (a known limit, owner 10 Dec 2026)
 pub const CODEX_PROVIDER: &str = "agent-mcr";
 /// The `-c` words, the same on both systems: TOML literal strings, and no
-/// value can hold a quote (`inference::Endpoint::validate`). Codex merges a
-/// `-c` table into one of the same name in the person's config.toml, so the
-/// provider's id is new for each launch (`launch_nonce`) and no table there
-/// can lend it an `env_key` or headers (review of d3f8914, P1 1)
+/// value can hold a quote (`inference::Endpoint::validate`)
 fn codex_endpoint_words(l: &Launch) -> Vec<String> {
     let Some(r) = l.inference else { return Vec::new() };
     let mut w = Vec::new();
-    let id = format!("{CODEX_PROVIDER}-{}", launch_nonce());
-    let table = format!("model_providers.{id}={{name='{}',base_url='{}',wire_api='responses'}}", r.endpoint.id, r.endpoint.base_url);
-    for kv in [format!("model_provider='{id}'"), table] {
+    let table = format!("model_providers.{CODEX_PROVIDER}={{name='{}',base_url='{}',wire_api='responses'}}", r.endpoint.id, r.endpoint.base_url);
+    for kv in [format!("model_provider='{CODEX_PROVIDER}'"), table] {
         w.extend(["-c".to_string(), kv]);
     }
     if let Some(m) = l.endpoint_model() {
@@ -1191,7 +1170,7 @@ impl Adapter for Codex {
     /// unsets them (Windows), as its Unix line does
     fn env(&self, l: &Launch) -> Vec<(&'static str, String)> {
         match l.inference {
-            Some(_) => OPENAI_CLEARED.map(|n| (n, String::new())).to_vec(),
+            Some(_) => CODEX_CLEARED.map(|n| (n, String::new())).to_vec(),
             None => Vec::new(),
         }
     }
@@ -1250,7 +1229,7 @@ impl Adapter for Codex {
         }
         let mut cmd = format!("exec {head}");
         if l.inference.is_some() {
-            cmd = format!("{}{cmd}", cleared_first(&OPENAI_CLEARED, &[]));
+            cmd = format!("{}{cmd}", cleared_first(&CODEX_CLEARED, &[]));
         }
         if l.resume.is_some() {
             cmd += " resume";
@@ -2160,7 +2139,7 @@ mod tests {
         const SENTINEL: &str = "sentinel-not-a-credential";
         for (id, api, inherited) in [
             ("claude", Api::AnthropicMessages, &["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"][..]),
-            ("codex", Api::OpenaiResponses, &OPENAI_CLEARED[..]),
+            ("codex", Api::OpenaiResponses, &CODEX_CLEARED[..]),
             ("qwen", Api::OpenaiChat, &OPENAI_CLEARED[..]),
         ] {
             let r = Resolved { endpoint: crate::inference::tests::endpoint("e", api), model: "m".into() };

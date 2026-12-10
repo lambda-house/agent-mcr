@@ -34,16 +34,27 @@ export const canonical = (v: unknown): string => JSON.stringify(v, (_, x) => x &
 /** What two settings are compared by: content, not key order, and `keyed: false` as absent */
 const same = (s: InferenceSettings) => canonical({ endpoints: s.endpoints.map(({ keyed, ...e }) => keyed ? { ...e, keyed } : e), defaults: s.defaults ?? {} });
 
-/** Drafts keep the model ids as typed; this is what is saved */
-export interface Draft { endpoint: InferenceEndpoint; ids: string }
-const toDrafts = (s: InferenceSettings): Draft[] => s.endpoints.map(endpoint => ({ endpoint, ids: endpoint.models.join('\n') }));
-export const fromDrafts = (drafts: Draft[], defaults: Record<string, string>, speaks: Record<string, InferenceApi[]>): InferenceSettings => ({
+/**
+ * Drafts keep the model ids as typed; this is what is saved. `key` stays with
+ * an endpoint while its id is typed, so the defaults point at the endpoint, not
+ * at the text of its id: a rename, even through another endpoint's id, keeps
+ * them, and a removed endpoint takes them with it (review of 1bc7d42)
+ */
+export interface Draft { key: number; endpoint: InferenceEndpoint; ids: string }
+const toDrafts = (s: InferenceSettings): Draft[] => s.endpoints.map((endpoint, key) => ({ key, endpoint, ids: endpoint.models.join('\n') }));
+/** The saved defaults as draft keys: the first endpoint of that id */
+const toKeys = (s: InferenceSettings, drafts: Draft[]): Record<string, number> =>
+  Object.fromEntries(Object.entries(s.defaults ?? {}).flatMap(([agent, id]) => { const d = drafts.find(d => d.endpoint.id === id); return d ? [[agent, d.key]] : []; }));
+export const fromDrafts = (drafts: Draft[], defaults: Record<string, number>, speaks: Record<string, InferenceApi[]>): InferenceSettings => ({
   endpoints: drafts.map(({ endpoint: e, ids }) => {
     const models = parseModelIds(ids);
     return { ...e, id: e.id.trim(), name: e.name.trim(), baseUrl: e.baseUrl.trim(), models, defaultModel: e.defaultModel && models.includes(e.defaultModel) ? e.defaultModel : null };
   }),
   // A default whose endpoint was removed, or no longer speaks the agent's API, is dropped with it
-  defaults: Object.fromEntries(Object.entries(defaults).filter(([agent, id]) => drafts.some(d => d.endpoint.id.trim() === id && (speaks[agent] ?? []).includes(d.endpoint.api)))),
+  defaults: Object.fromEntries(Object.entries(defaults).flatMap(([agent, key]) => {
+    const d = drafts.find(d => d.key === key);
+    return d && (speaks[agent] ?? []).includes(d.endpoint.api) ? [[agent, d.endpoint.id.trim()]] : [];
+  })),
 });
 
 /** Settings → Inference (MCR-408): the endpoints, and the endpoint each agent uses by default. One Save. */
@@ -51,7 +62,7 @@ export default function InferenceSettingsPage() {
   const [saved, setSaved] = useState<InferenceSettings | null>(null);
   const [speaks, setSpeaks] = useState<Record<string, InferenceApi[]>>({});
   const [drafts, setDrafts] = useState<Draft[]>([]);
-  const [defaults, setDefaults] = useState<Record<string, string>>({});
+  const [defaults, setDefaults] = useState<Record<string, number>>({});
   const [loaded, setLoaded] = useState(false);
   // Settings the page could not read are never written over
   const [unread, setUnread] = useState(false);
@@ -65,8 +76,9 @@ export default function InferenceSettingsPage() {
     setBroken(r.error ?? '');
     setSaved(r.settings);
     setSpeaks(r.speaks ?? {});
-    setDrafts(toDrafts(r.settings));
-    setDefaults(r.settings.defaults ?? {});
+    const ds = toDrafts(r.settings);
+    setDrafts(ds);
+    setDefaults(toKeys(r.settings, ds));
   };
   useEffect(() => {
     let active = true;
@@ -83,31 +95,21 @@ export default function InferenceSettingsPage() {
   // An edit makes the last refusal or note stale
   const touched = () => { if (!unread) setError(''); setNote(''); };
   const editAt = (i: number, patch: Partial<Draft>) => { setDrafts(ds => ds.map((d, j) => j === i ? { ...d, ...patch } : d)); touched(); };
-  // A renamed endpoint keeps its defaults under its new id, so none is left
-  // under the old one for an endpoint added later with it (review of d3f8914)
-  const editEndpoint = (i: number, patch: Partial<InferenceEndpoint>) => {
-    const was = drafts[i].endpoint.id.trim();
-    if (patch.id !== undefined && patch.id.trim() !== was && !drafts.some((d, j) => j !== i && d.endpoint.id.trim() === was)) {
-      const now = patch.id.trim();
-      setDefaults(d => Object.fromEntries(Object.entries(d).map(([agent, e]) => [agent, e === was ? now : e])));
-    }
-    editAt(i, { endpoint: { ...drafts[i].endpoint, ...patch } });
-  };
+  const editEndpoint = (i: number, patch: Partial<InferenceEndpoint>) => editAt(i, { endpoint: { ...drafts[i].endpoint, ...patch } });
   const add = () => {
     const first = APIS[0];
-    setDrafts(ds => [...ds, { endpoint: { id: newEndpointId(ds.map(d => d.endpoint)), name: 'Local', baseUrl: first.url, api: first.api, models: [], defaultModel: null }, ids: '' }]);
+    setDrafts(ds => [...ds, { key: Math.max(-1, ...ds.map(d => d.key)) + 1, endpoint: { id: newEndpointId(ds.map(d => d.endpoint)), name: 'Local', baseUrl: first.url, api: first.api, models: [], defaultModel: null }, ids: '' }]);
     touched();
   };
   // Its defaults go with it, so an endpoint added later with the same id does not take them over
   const remove = (i: number) => {
-    const id = drafts[i].endpoint.id.trim();
-    const rest = drafts.filter((_, j) => j !== i);
-    if (!rest.some(d => d.endpoint.id.trim() === id)) setDefaults(d => Object.fromEntries(Object.entries(d).filter(([, e]) => e !== id)));
-    setDrafts(rest);
+    const key = drafts[i].key;
+    setDefaults(d => Object.fromEntries(Object.entries(d).filter(([, k]) => k !== key)));
+    setDrafts(drafts.filter((_, j) => j !== i));
     touched();
   };
-  const setDefault = (agent: string, id: string) => {
-    setDefaults(d => { const out = { ...d }; if (id) out[agent] = id; else delete out[agent]; return out; });
+  const setDefault = (agent: string, key: string) => {
+    setDefaults(d => { const out = { ...d }; if (key) out[agent] = Number(key); else delete out[agent]; return out; });
     touched();
   };
 
@@ -129,10 +131,10 @@ export default function InferenceSettingsPage() {
     : changed ? 'Not saved yet.' : next.endpoints.length ? 'Saved.' : 'No endpoint is set.';
   const agentIds = Object.keys(speaks);
   return <SettingsSection title="Inference" description={INFERENCE_DESCRIPTION}>
-    {drafts.map(({ endpoint: e, ids }, i) => {
+    {drafts.map(({ key, endpoint: e, ids }, i) => {
       const models = parseModelIds(ids);
       const who = agentIds.filter(a => speaks[a].includes(e.api)).map(agentLabel);
-      return <div className="settings-card" key={i} aria-label={`Endpoint ${e.id}`}>
+      return <div className="settings-card" key={key} aria-label={`Endpoint ${e.id}`}>
         <SettingRow label="Id" description="What a role's endpoint names: lower-case letters, digits and -." control={
           <input type="text" className="hs-local-field hs-local-url" aria-label="Endpoint id" value={e.id} maxLength={32} spellCheck={false} disabled={busy} onChange={ev => editEndpoint(i, { id: ev.target.value.toLowerCase() })}/>
         }/>
@@ -168,11 +170,11 @@ export default function InferenceSettingsPage() {
     </div>
     {agentIds.length > 0 && <div className="settings-card">
       {agentIds.map(agent => {
-        const fits = next.endpoints.filter(e => speaks[agent].includes(e.api));
+        const fits = drafts.filter(d => speaks[agent].includes(d.endpoint.api));
         return <SettingRow key={agent} label={agentLabel(agent)} description={`Used when ${agentLabel(agent)}'s role names neither a model nor an endpoint, and by a plain start.`} control={
-          <select aria-label={`Default endpoint for ${agentLabel(agent)}`} value={fits.some(e => e.id === defaults[agent]) ? defaults[agent] : ''} disabled={busy || unread} onChange={ev => setDefault(agent, ev.target.value)}>
+          <select aria-label={`Default endpoint for ${agentLabel(agent)}`} value={fits.some(d => d.key === defaults[agent]) ? String(defaults[agent]) : ''} disabled={busy || unread} onChange={ev => setDefault(agent, ev.target.value)}>
             <option value="">Its own provider</option>
-            {fits.map(e => <option key={e.id} value={e.id}>{e.name} ({e.id})</option>)}
+            {fits.map(d => <option key={d.key} value={String(d.key)}>{d.endpoint.name.trim()} ({d.endpoint.id.trim()})</option>)}
           </select>
         }/>;
       })}

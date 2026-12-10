@@ -8273,6 +8273,11 @@ impl Harness {
                 use crate::inference::Settings;
                 if !req["settings"].is_null() {
                     let s: Settings = serde_json::from_value(req["settings"].clone()).map_err(|e| e.to_string())?;
+                    // Asked again at the save: a file that became unreadable
+                    // since the page read it is never written over (review of 1bc7d42)
+                    if let Err(crate::inference::Unreadable::Io(e)) = Settings::read(&self.dir) {
+                        return Err(format!("{e}: nothing was saved over it"));
+                    }
                     s.save(&self.dir)?;
                 }
                 let speaks: serde_json::Map<String, Value> = crate::agents::adapters().filter(|a| !a.envelope().inference.is_empty()).map(|a| (a.id().to_string(), json!(a.envelope().inference))).collect();
@@ -10899,6 +10904,28 @@ mod tests {
         let mut value = serde_json::to_value(&s).unwrap();
         value["tasks"] = json!({"t1": serde_json::to_value(Task { id: "t1".into(), session: "b".into(), text: "do it".into(), state: "queued".into(), created: 1, started: 0, finished: 0, result: None, by: "a".into(), told: false }).unwrap()});
         value
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inference_settings_that_cannot_be_read_are_never_saved_over() {
+        let dir = state_dir(None);
+        let h = Harness::open(&dir);
+        let file = dir.join(crate::inference::FILE);
+        let save = json!({"op": "inference", "settings": {"endpoints": [], "defaults": {}}});
+        // Read and not valid: shown with its error, and a save replaces it
+        std::fs::write(&file, "broken").unwrap();
+        assert!(h.control(&json!({"op": "inference"})).unwrap()["error"].is_string());
+        assert!(h.control(&save).unwrap()["error"].is_null());
+        // Not readable (a link here) when the save comes: refused, left as it was
+        let real = dir.join("elsewhere.json");
+        std::fs::write(&real, "{}").unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&real, &file).unwrap();
+        assert!(h.control(&json!({"op": "inference"})).is_err());
+        assert!(h.control(&save).unwrap_err().contains("nothing was saved"));
+        assert!(std::fs::symlink_metadata(&file).unwrap().file_type().is_symlink());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

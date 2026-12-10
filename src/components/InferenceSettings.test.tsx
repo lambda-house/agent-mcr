@@ -24,6 +24,10 @@ const type = async (el: HTMLInputElement | HTMLTextAreaElement, value: string) =
 const choose = async (el: HTMLSelectElement, value: string) => {
   await act(async () => { el.value = value; el.dispatchEvent(new Event('change', { bubbles: true })); });
 };
+/** What a default endpoint picker shows: its options name the endpoint, their values are the page's own keys */
+const shown = (label: string) => { const el = field<HTMLSelectElement>(label); return el.options[el.selectedIndex]?.textContent; };
+const offered = (label: string) => [...field<HTMLSelectElement>(label).options].map(o => o.textContent);
+const pick = (label: string, text: string) => { const el = field<HTMLSelectElement>(label); return choose(el, [...el.options].find(o => o.textContent === text)!.value); };
 const SPEAKS = { claude: ['anthropic-messages'], codex: ['openai-responses'], qwen: ['openai-chat'], opencode: ['openai-chat'] } as InferenceRead['speaks'];
 const read = (settings: InferenceSettings): InferenceRead => ({ settings, speaks: SPEAKS });
 const ollama: InferenceEndpoint = { id: 'local', name: 'Ollama', baseUrl: 'http://127.0.0.1:11434/v1', api: 'openai-chat', models: ['qwen3:8b', 'coder'], defaultModel: 'coder' };
@@ -43,8 +47,8 @@ it('reads model ids one per line, without blanks or repeats, and names a new end
 });
 
 it('drops a default whose endpoint went, or no longer speaks the agent\'s API', () => {
-  const drafts = [{ endpoint: ollama, ids: 'qwen3:8b' }];
-  expect(fromDrafts(drafts, { qwen: 'local', codex: 'local', claude: 'gone' }, SPEAKS).defaults).toEqual({ qwen: 'local' });
+  const drafts = [{ key: 0, endpoint: ollama, ids: 'qwen3:8b' }];
+  expect(fromDrafts(drafts, { qwen: 0, codex: 0, claude: 7 }, SPEAKS).defaults).toEqual({ qwen: 'local' });
   // A default model taken out of the list is not sent
   expect(fromDrafts(drafts, {}, SPEAKS).endpoints[0]).toEqual({ ...ollama, models: ['qwen3:8b'], defaultModel: null });
 });
@@ -58,9 +62,9 @@ it('adds an endpoint, gives it to the agents that speak its API, and saves the w
   expect(host.textContent).toContain('Add at least one model id to local.');
   await type(field('Endpoint model ids'), 'qwen3:8b\ncoder');
   // Only the agents that speak openai-chat are offered it
-  expect([...field<HTMLSelectElement>('Default endpoint for Qwen Code').options].map(o => o.value)).toEqual(['', 'local']);
-  expect([...field<HTMLSelectElement>('Default endpoint for Codex').options].map(o => o.value)).toEqual(['']);
-  await choose(field('Default endpoint for Qwen Code'), 'local');
+  expect(offered('Default endpoint for Qwen Code')).toEqual(['Its own provider', 'Local (local)']);
+  expect(offered('Default endpoint for Codex')).toEqual(['Its own provider']);
+  await pick('Default endpoint for Qwen Code', 'Local (local)');
   await choose(field('Endpoint default model'), 'coder');
   await act(async () => button('Save')!.click()); await flush();
   expect(harnessApi.saveInference).toHaveBeenLastCalledWith({ endpoints: [{ id: 'local', name: 'Local', baseUrl: 'http://127.0.0.1:11434/v1', api: 'openai-chat', models: ['qwen3:8b', 'coder'], defaultModel: 'coder' }], defaults: { qwen: 'local' } });
@@ -69,7 +73,7 @@ it('adds an endpoint, gives it to the agents that speak its API, and saves the w
   // Another API takes the endpoint from the agents that no longer speak it
   await choose(field('Endpoint API'), 'openai-responses');
   expect(field<HTMLSelectElement>('Default endpoint for Qwen Code').value).toBe('');
-  await choose(field('Default endpoint for Codex'), 'local');
+  await pick('Default endpoint for Codex', 'Local (local)');
   await act(async () => button('Save')!.click()); await flush();
   expect(vi.mocked(harnessApi.saveInference).mock.lastCall![0].defaults).toEqual({ codex: 'local' });
 });
@@ -77,7 +81,7 @@ it('adds an endpoint, gives it to the agents that speak its API, and saves the w
 it('shows what the service refused, and removes an endpoint with its defaults', async () => {
   vi.mocked(harnessApi.inference).mockResolvedValue(read({ endpoints: [ollama], defaults: { opencode: 'local' } }));
   await act(async () => root.render(<InferenceSettingsPage/>)); await flush();
-  expect(field<HTMLSelectElement>('Default endpoint for OpenCode').value).toBe('local');
+  expect(shown('Default endpoint for OpenCode')).toBe('Ollama (local)');
   vi.mocked(harnessApi.saveInference).mockRejectedValue('local: Base URL: no user name or password: the server is used without a key');
   await type(field('Endpoint base URL'), 'http://u:p@host/v1');
   await act(async () => button('Save')!.click()); await flush();
@@ -116,12 +120,21 @@ it('moves a renamed endpoint\'s defaults with it, and shows unchanged settings a
   expect(host.textContent).not.toContain('Not saved yet');
   expect(button('Save')!.disabled).toBe(true);
   await type(field('Endpoint id'), 'lab');
-  expect(field<HTMLSelectElement>('Default endpoint for OpenCode').value).toBe('lab');
+  expect(shown('Default endpoint for OpenCode')).toBe('Ollama (lab)');
   await act(async () => button('Remove')!.click());
   await act(async () => button('Add')!.click());
   await type(field('Endpoint model ids'), 'm');
   await act(async () => button('Save')!.click()); await flush();
   expect(vi.mocked(harnessApi.saveInference).mock.lastCall![0]).toMatchObject({ endpoints: [{ id: 'local' }], defaults: {} });
+});
+
+it('keeps a default on its endpoint while its id is typed through another endpoint\'s (review of 1bc7d42)', async () => {
+  vi.mocked(harnessApi.inference).mockResolvedValue(read({ endpoints: [{ ...ollama, id: 'a' }, { ...ollama, id: 'ab', name: 'Other' }], defaults: { opencode: 'a' } }));
+  await act(async () => root.render(<InferenceSettingsPage/>)); await flush();
+  for (const id of ['ab', 'abc']) await type(fields<HTMLInputElement>('Endpoint id')[0], id);
+  expect(shown('Default endpoint for OpenCode')).toBe('Ollama (abc)');
+  await act(async () => button('Save')!.click()); await flush();
+  expect(vi.mocked(harnessApi.saveInference).mock.lastCall![0].defaults).toEqual({ opencode: 'abc' });
 });
 
 it('never saves over settings it could not read', async () => {
