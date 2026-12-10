@@ -62,7 +62,18 @@ it('shows the lineup beside the selected role, without buttons on the rows', asy
   expect(q<HTMLInputElement>('input[aria-label="Name"]').disabled).toBe(true);
   expect(q('select[aria-label="Harness rules"]')).toBeNull();
   // An agent that cannot supervise is not offered to the Supervisor
-  expect([...q<HTMLSelectElement>('select[aria-label="Agent"]').options].find(o => o.value === 'codex')?.disabled).toBe(true);
+  expect([...q<HTMLSelectElement>('select[aria-label="Agent"]').options].find(o => o.value === 'codex')?.disabled).toBe(true);  // It never starts with a plan, so the form does not offer it (review r11)
+  expect(host.textContent).not.toContain('Show me its plan first');
+});
+
+it('says a hand-written plan_first on the Supervisor is not used, and takes it out on a click (review r11)', async () => {
+  const planned: RolesFile = { roles: { ...file.roles, supervisor: { ...file.roles.supervisor, permissions: { mode: 'acceptEdits', plan_first: true } } } };
+  vi.mocked(harnessApi.roles).mockResolvedValue({ text: TEXT, saved: true, view: view(planned), agents });
+  await act(async () => root.render(<RolesSettings/>)); await flush();
+  await act(async () => (host.querySelector('[data-role-row="supervisor"]') as HTMLButtonElement).click()); await flush();
+  expect(host.textContent).toContain('Its plan_first is not used.');
+  await act(async () => button('Take it out')!.click()); await flush();
+  expect(harnessApi.renderRoles).toHaveBeenLastCalledWith({ roles: { ...planned.roles, supervisor: { label: 'Supervisor', agent: 'claude', model: 'opus', permissions: { mode: 'acceptEdits' } } } });
 });
 
 it('edits, deletes and adds roles in the draft, and saves the text', async () => {

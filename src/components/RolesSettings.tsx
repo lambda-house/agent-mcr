@@ -297,9 +297,11 @@ function RoleForm({ name, def, info, agents, endpoints, file, busy, cleared, onC
           </select>
         </Field>
       : <Field label="Mode"><small className="roles-hint">{a.label} is started as its own settings say. A role cannot set how it asks.</small></Field>)}
-    {a?.planFirst && <Field label="Start">
+    {/* The Supervisor never starts in plan mode: it acts on your requests (MCR-318). Not offered for it; a file that sets it is told so (review r11) */}
+    {a?.planFirst && !supervisor && <Field label="Start">
       <label className="roles-check"><input type="checkbox" checked={!!p.plan_first} disabled={busy} onChange={e => perm({ plan_first: e.target.checked })}/> Show me its plan first</label>
     </Field>}
+    {supervisor && p.plan_first && <Field label="Start"><small className="roles-hint">The Supervisor never starts with a plan: it acts on your requests. Its plan_first is not used. </small><Button variant="ghost" size="sm" disabled={busy} onClick={() => perm({ plan_first: undefined })}>Take it out</Button></Field>}
     {(def.rules === 'lead' || p.push === 'delivery') && <Field label="Push">
       <select aria-label="Push" value={p.push ?? 'none'} disabled={busy} onChange={e => {
         const push = e.target.value as 'none' | 'delivery';
