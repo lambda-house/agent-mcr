@@ -190,6 +190,7 @@ describe('Work pane', () => {
     await choose('a-secret-plan');
     expect(host.textContent).toContain('Ready one');
     // Account B connects; A's row is opened under B
+    signedIn('run-a:2');
     vi.mocked(harnessApi.workItem).mockResolvedValue({ state: 'changed', memory: 'mcr-agents', project: 'a-secret-plan' });
     const before = sent().length;
     await act(async () => rowOf('w-1').querySelector('button')!.click()); await flush();
@@ -200,8 +201,7 @@ describe('Work pane', () => {
     expect(sent().length).toBe(before);
     expect(localStorage.getItem('hs-work-choice') ?? '').not.toContain('a-secret-plan');
     expect((host.querySelector('input[aria-label="Project name"]') as HTMLInputElement).value).toBe('');
-    // B chooses a project: bound to B's sign-in, read as B's from now on
-    signedIn('run-a:2');
+    // B chooses a project: bound to B's sign-in, which the pane looked up after the drop, read as B's from now on
     vi.mocked(harnessApi.work).mockResolvedValue({ ...project, signIn: 'run-a:2' });
     await choose('main');
     expect(sent().slice(before)).toEqual(['main']);
@@ -288,13 +288,43 @@ describe('Work pane', () => {
   it('takes no choice it cannot bind to a sign-in', async () => {
     await act(async () => root.render(<WorkPanel/>)); await flush();
     vi.mocked(harnessApi.workItem).mockResolvedValue({ state: 'changed', memory: 'mcr-agents', project: 'main' });
-    await act(async () => rowOf('w-1').querySelector('button')!.click()); await flush();
-    // Dropped: the next choice asks the service for its sign-in, which is not connected
+    // Dropped: the pane asks the service for the sign-in a next choice is bound to; memory is not connected
     vi.mocked(harnessApi.workSignIn).mockResolvedValue({ state: 'not_connected', memory: 'mcr-agents', project: '' });
+    await act(async () => rowOf('w-1').querySelector('button')!.click()); await flush();
+    expect((host.querySelector('form[aria-label="Project"] button[type="submit"]') as HTMLButtonElement).disabled).toBe(true);
     const before = vi.mocked(harnessApi.work).mock.calls.length;
     await choose('teob-lean');
     expect(vi.mocked(harnessApi.work).mock.calls.length).toBe(before);
     expect(localStorage.getItem('hs-work-choice') ?? '').not.toContain('teob-lean');
     expect(host.textContent).toContain('Memory is not connected');
+  });
+
+  // Review round 9 P2: the sign-in is known before a typed name can be submitted, and taken at the submit
+  it('takes no typed name until it knows the sign-in, and binds it to the one it holds at the submit', async () => {
+    // A pane whose project was dropped: it looks up the sign-in a next choice is bound to; the lookup is still out
+    localStorage.setItem('hs-work-choice', JSON.stringify({ project: null }));
+    useWork.setState(initialWork());
+    let lookedUp!: (signIn: string) => void;
+    vi.mocked(harnessApi.workSignIn).mockImplementationOnce(() => new Promise(resolve => { lookedUp = signIn => resolve({ state: 'ok', memory: 'mcr-agents', signIn }); }));
+    vi.mocked(harnessApi.work).mockResolvedValue({ ...project, project: 'a-secret-plan', signIn: 'run-a:1' });
+    await act(async () => root.render(<WorkPanel/>)); await flush();
+    const form = host.querySelector('form[aria-label="Project"]') as HTMLFormElement;
+    const button = form.querySelector('button[type="submit"]') as HTMLButtonElement;
+    await type(host.querySelector('input[aria-label="Project name"]') as HTMLInputElement, 'a-secret-plan');
+    expect(button.disabled).toBe(true);
+    // Submitted anyway (Enter): nothing is kept or read
+    await act(async () => form.requestSubmit()); await flush();
+    expect(harnessApi.work).not.toHaveBeenCalled();
+    expect(localStorage.getItem('hs-work-choice') ?? '').not.toContain('a-secret-plan');
+    // A's sign-in comes: Show can submit
+    await act(async () => lookedUp('run-a:1')); await flush();
+    expect(button.disabled).toBe(false);
+    // B connects from now on: a lookup made after the click would name B
+    signedIn('run-b:2');
+    await act(async () => form.requestSubmit()); await flush();
+    // The name is bound to the sign-in held at the submit; the service refuses it if that changed since
+    expect(harnessApi.work).toHaveBeenCalledTimes(1);
+    expect(harnessApi.work).toHaveBeenCalledWith('a-secret-plan', 'run-a:1');
+    expect(JSON.parse(localStorage.getItem('hs-work-choice')!)).toEqual({ project: 'a-secret-plan', signIn: 'run-a:1' });
   });
 });
