@@ -823,10 +823,18 @@ impl Link {
     /// numbered under that lock and written under `written`, and one older than
     /// the copy written last is not written: the file ends with the last change
     fn change(&self, with: impl FnOnce(&mut State)) {
+        self.change_if(|state| {
+            with(state);
+            true
+        });
+    }
+
+    /// `change`, when `with` says it changed something: a look at the state and
+    /// the change it decides are one step
+    fn change_if(&self, with: impl FnOnce(&mut State) -> bool) {
         let (bytes, copy) = {
             let mut state = lock(&self.state);
-            with(&mut state);
-            if self.frozen {
+            if !with(&mut state) || self.frozen {
                 return;
             }
             let Ok(bytes) = serde_json::to_vec_pretty(&*state) else { return };
@@ -937,9 +945,39 @@ impl Link {
         }
     }
 
-    fn problem(&self, fail: &Fail) {
+    /// Note what went wrong for the operator, only while the sign-in the call
+    /// was made under (`of`) is the one: an answer that comes after a
+    /// disconnect or another sign-in says nothing of that one. Looked at under
+    /// `state`, which every sign-in and end of one takes after its number moved
+    fn problem(&self, of: u64, fail: &Fail) {
         let problem = Problem { kind: fail.kind().into(), text: fail.text(), at: now_ms() };
-        self.change(|s| s.problem = Some(problem));
+        self.change_if(|s| {
+            let ours = self.epoch() == of;
+            if ours {
+                s.problem = Some(problem);
+            }
+            ours
+        });
+    }
+
+    /// A call under the sign-in `of` got through: the earlier trouble with the
+    /// service or the vault is over, but not while a renewed token is one the
+    /// vault did not keep (that lasts until a write succeeds), and not for
+    /// another sign-in. Looked at and cleared in one step under `state`, so a
+    /// warning set meanwhile is never cleared (MCR-426 round 5): `unsaved`
+    /// sets its token (`unkept`, `RENEW_NOW`) before its problem. A tool list
+    /// from the cache asks nobody: it does not clear macOS's question while it
+    /// is open (review 17872 P3-3)
+    fn cleared(&self, of: u64) {
+        self.change_if(|s| {
+            let unwritten = lock(&self.unkept).is_some() || s.access_expires == RENEW_NOW;
+            let over = s.problem.as_ref().is_some_and(|p| ["unreachable", "vault_unavailable", UNSAVED, "refused"].contains(&p.kind.as_str()) || (p.kind == "keychain_question" && !self.asking()));
+            let clear = self.epoch() == of && over && !unwritten;
+            if clear {
+                s.problem = None;
+            }
+            clear
+        });
     }
 
     /// Take every token out of the vault, under both sets of names, in one
@@ -1094,30 +1132,29 @@ impl Link {
         self.change(|s| s.problem = Some(Problem { kind: UNSAVED.into(), text, at: now_ms() }));
     }
 
-    /// Whether a renewed token is one the vault did not keep: a rotated
-    /// refresh token held in memory, or an access token due to be renewed
-    /// again because it was not written (`RENEW_NOW`)
-    fn unwritten(&self) -> bool {
-        lock(&self.unkept).is_some() || self.snapshot().access_expires == RENEW_NOW
-    }
-
     /// The rotated refresh token of this sign-in that the vault did not keep
     fn unkept(&self, epoch: u64) -> Option<String> {
         lock(&self.unkept).as_ref().filter(|(of, _)| *of == epoch).map(|(_, token)| token.clone())
     }
 
     /// Write a rotated refresh token the vault did not keep once more; one of
-    /// an earlier sign-in is dropped
+    /// an earlier sign-in is dropped. `unkept` is not held across the write
+    /// (MCR-426 round 4): a call that got through looks at it (`cleared`)
+    /// without waiting for a vault macOS may hold. The write is under
+    /// `keeping`, as every change of `unkept` is
     fn keep_unkept(&self, epoch: u64) {
         let _kept = lock(&self.keeping);
-        let mut unkept = lock(&self.unkept);
-        let written = match unkept.as_ref() {
+        let held = lock(&self.unkept).clone();
+        let written = match &held {
             None => return,
             Some((of, _)) if *of != epoch || self.epoch() != epoch => true,
             Some((_, token)) => self.vault.set(&self.account("refresh"), token).is_ok(),
         };
         if written {
-            *unkept = None;
+            let mut unkept = lock(&self.unkept);
+            if *unkept == held {
+                *unkept = None;
+            }
         }
     }
 
@@ -1635,6 +1672,9 @@ pub struct Memory {
     flow: AtomicU64,
     /// What the Work pane read last, by sign-in, memory and project (MCR-426, `work.rs`)
     pub(crate) work: crate::work::Cache,
+    /// Run once, by the next call that got through, just before it clears the earlier trouble
+    #[cfg(test)]
+    before_clear: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// What was found about the default memory, for one sign-in (`epoch`). In
@@ -1696,7 +1736,7 @@ impl Memory {
     fn with(dir: &Path, vault: Box<dyn Vault>, backend: Option<Box<dyn Backend>>) -> Arc<Self> {
         let link = Arc::new(Link::open(dir, vault));
         let backend = backend.unwrap_or_else(|| Box::new(RemoteMcp::new(link.clone())));
-        Arc::new(Self { link, backend, tools: Mutex::new(None), look: Mutex::new(Look::default()), look_every: AtomicU64::new(LOOK_EVERY.as_millis() as u64), flow: AtomicU64::new(0), work: Default::default() })
+        Arc::new(Self { link, backend, tools: Mutex::new(None), look: Mutex::new(Look::default()), look_every: AtomicU64::new(LOOK_EVERY.as_millis() as u64), flow: AtomicU64::new(0), work: Default::default(), #[cfg(test)] before_clear: Mutex::new(None) })
     }
 
     /// A memory whose `RemoteMcp` a test sets its own times on
@@ -1704,7 +1744,7 @@ impl Memory {
     fn tuned(dir: &Path, vault: Box<dyn Vault>, tune: impl FnOnce(RemoteMcp) -> RemoteMcp) -> Arc<Self> {
         let link = Arc::new(Link::open(dir, vault));
         let backend: Box<dyn Backend> = Box::new(tune(RemoteMcp::new(link.clone())));
-        Arc::new(Self { link, backend, tools: Mutex::new(None), look: Mutex::new(Look::default()), look_every: AtomicU64::new(LOOK_EVERY.as_millis() as u64), flow: AtomicU64::new(0), work: Default::default() })
+        Arc::new(Self { link, backend, tools: Mutex::new(None), look: Mutex::new(Look::default()), look_every: AtomicU64::new(LOOK_EVERY.as_millis() as u64), flow: AtomicU64::new(0), work: Default::default(), #[cfg(test)] before_clear: Mutex::new(None) })
     }
 
     /// For the app: where the connection stands. No token, no tool result.
@@ -1774,7 +1814,7 @@ impl Memory {
         // its six seconds are no judge of a service that is slow, and it starts no new MCP
         // session when the service forgot one (review 17872 P3-2)
         let answer = match self.backend.call_tool_within("memory_classes", json!({}), LOOK_WAIT) {
-            told @ (Ok(_) | Err(Fail::KeychainQuestion)) => self.noted(told),
+            told @ (Ok(_) | Err(Fail::KeychainQuestion)) => self.noted(epoch, told),
             other => other,
         };
         let Some(found) = answer.ok().and_then(|result| reaches(&result, DEFAULT_MEMORY)) else { return };
@@ -1804,15 +1844,9 @@ impl Memory {
             return Err(Fail::KeychainQuestion);
         }
         match self.backend.call_tool_under(name, args, wait, sign_in) {
-            // Noted only for the sign-in that made the read, looked at in one step
-            // with a sign-in or a disconnect (`keeping`, tried, never waited for:
-            // one under way may hold it over the vault): an answer that comes after
-            // another sign-in leaves its status alone (review round 8 P3). When
-            // `keeping` is busy nothing is noted; the next read notes it
-            told @ (Ok(_) | Err(Fail::KeychainQuestion)) => match self.link.keeping.try_lock() {
-                Ok(_kept) if self.link.epoch() == sign_in => self.noted(told),
-                _ => told,
-            },
+            // Noted only for the sign-in that made the read (`noted`): an answer that
+            // comes after another sign-in leaves its status alone (review round 8 P3)
+            told @ (Ok(_) | Err(Fail::KeychainQuestion)) => self.noted(sign_in, told),
             other => other,
         }
     }
@@ -2201,17 +2235,23 @@ impl Memory {
         Ok(tools)
     }
 
-    /// The backend's answer, with what it says about the connection kept for the operator.
-    fn noted<T>(&self, result: Result<T, Fail>) -> Result<T, Fail> {
+    /// The backend's answer, with what it says about the connection kept for
+    /// the operator, for the sign-in the call was made under (`of`) only: an
+    /// answer that comes after a disconnect or another sign-in leaves that
+    /// one's status alone. The answer itself is passed on unchanged.
+    fn noted<T>(&self, of: u64, result: Result<T, Fail>) -> Result<T, Fail> {
         match &result {
-            Err(fail @ (Fail::NoModelKey | Fail::Unreachable(_) | Fail::KeychainQuestion | Fail::Vault(_) | Fail::Unusable | Fail::Refused(_))) => self.link.problem(fail),
-            // A call that got through says the earlier trouble with the service or the vault is over,
-            // but not while a renewed token is one the vault did not keep: that lasts until a write succeeds
-            // A tool list from the cache asks nobody: it does not clear macOS's question while it is open (review 17872 P3-3)
-            Ok(_) if !self.link.unwritten()
-                && self.link.snapshot().problem.as_ref().is_some_and(|p| ["unreachable", "vault_unavailable", UNSAVED, "refused"].contains(&p.kind.as_str()) || (p.kind == "keychain_question" && !self.link.asking())) =>
-            {
-                self.link.change(|s| s.problem = None)
+            Err(fail @ (Fail::NoModelKey | Fail::Unreachable(_) | Fail::KeychainQuestion | Fail::Vault(_) | Fail::Unusable | Fail::Refused(_))) => self.link.problem(of, fail),
+            // A call that got through says the earlier trouble with the service or the vault is over (`cleared`)
+            Ok(_) => {
+                #[cfg(test)]
+                {
+                    let meanwhile = lock(&self.before_clear).take();
+                    if let Some(meanwhile) = meanwhile {
+                        meanwhile();
+                    }
+                }
+                self.link.cleared(of)
             }
             _ => {}
         }
@@ -2229,6 +2269,8 @@ impl Memory {
         let done = |result: Value| Some(json!({"jsonrpc": "2.0", "id": id, "result": result}));
         let error = |code: i64, message: &str| Some(json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}));
         let told = |text: String| json!({"content": [{"type": "text", "text": text}], "isError": true});
+        // The sign-in this frame is answered under: what its calls say is noted for that one only
+        let of = self.link.epoch();
         let open = match me {
             Err(why) => Err(why.clone()),
             // Turned off since this session started with the server (MCR-246)
@@ -2244,7 +2286,7 @@ impl Memory {
                     Err(why) => why.clone(),
                     Ok(_) => {
                         let ours = format!("{DATA_NOTE} A call that leaves `memory` out goes to the memory `{DEFAULT_MEMORY}`.");
-                        match self.noted(self.backend.info(AT_START)) {
+                        match self.noted(of, self.backend.info(AT_START)) {
                             Ok(info) => match info["instructions"].as_str().filter(|t| !t.trim().is_empty()) {
                                 Some(theirs) => format!("{ours}\n\nFrom the memory service:\n{theirs}"),
                                 None => ours,
@@ -2263,7 +2305,7 @@ impl Memory {
             "ping" => done(json!({})),
             "tools/list" => match &open {
                 Err(_) => done(json!({"tools": []})),
-                Ok(_) => match self.noted(self.tool_list()) {
+                Ok(_) => match self.noted(of, self.tool_list()) {
                     Ok(tools) => done(tools),
                     Err(Fail::Rpc(e)) => Some(json!({"jsonrpc": "2.0", "id": id, "error": e})),
                     Err(fail) => error(-32000, &fail.text()),
@@ -2283,7 +2325,7 @@ impl Memory {
                 // the agents' own. Whether the tool takes a memory is in its schema. When that
                 // cannot be had, the call is not sent on: without the default the other side
                 // would pick a memory itself, and for a write that is the wrong one
-                let tools = match self.noted(self.tool_list()) {
+                let tools = match self.noted(of, self.tool_list()) {
                     Ok(tools) => tools,
                     Err(Fail::Rpc(e)) => return Some(json!({"jsonrpc": "2.0", "id": id, "error": e})),
                     Err(fail) => return done(told(fail.text())),
@@ -2296,10 +2338,10 @@ impl Memory {
                 // Who called what: here only, never sent on (per-session identity is parked)
                 let name_logged: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').take(64).collect();
                 eprintln!("memory: session {session} calls {name_logged}");
-                match self.noted(self.backend.call_tool(name, args)) {
+                match self.noted(of, self.backend.call_tool(name, args)) {
                     Ok(result) => {
                         if lacks_model_key(&result) {
-                            self.link.problem(&Fail::NoModelKey);
+                            self.link.problem(of, &Fail::NoModelKey);
                         }
                         done(result)
                     }
@@ -2418,6 +2460,8 @@ pub(crate) mod tests {
         sent: Vec<String>,
         /// The next refusal of a token (401) is answered only once let go, after saying it came (`Rig::hold_refusal`)
         hold_refusal: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+        /// Calls of this tool are answered HTTP 503, as by a service that is away
+        fail_tool: Option<String>,
         /// The next call of one tool is answered as it arrives, and the answer given only once let go (`Rig::hold_tool`)
         hold_tool: Option<(String, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     }
@@ -2517,6 +2561,9 @@ pub(crate) mod tests {
                     return res(404, Value::Null);
                 }
                 if w.list_fails && method == "tools/list" {
+                    return res(503, Value::Null);
+                }
+                if method == "tools/call" && w.fail_tool.is_some() && message["params"]["name"].as_str() == w.fail_tool.as_deref() {
                     return res(503, Value::Null);
                 }
                 w.mcp.push(message.clone());
@@ -3941,7 +3988,7 @@ pub(crate) mod tests {
         came.recv_timeout(HEARD).expect("came: never heard");
         rig.memory.disconnect();
         rig.sign_in();
-        rig.memory.link.problem(&Fail::Unreachable("B's trouble".into()));
+        rig.memory.link.problem(rig.memory.sign_in_number(), &Fail::Unreachable("B's trouble".into()));
         go.send(()).unwrap();
         assert!(read.join().unwrap().is_ok());
         assert_eq!(rig.memory.status()["problem"]["kind"], "unreachable", "{}", rig.memory.status());
@@ -4525,6 +4572,108 @@ pub(crate) mod tests {
         second.join().unwrap();
         assert_eq!(file(&rig.dir)["since"], 2);
         assert_eq!(rig.memory.link.snapshot().since, 2);
+    }
+
+    /// MCR-426 round 4: a call that got through does not wait for another
+    /// call writing a held rotated token to the vault (as macOS may hold it),
+    /// and the warning stays until that write succeeds
+    #[test]
+    fn a_call_that_got_through_does_not_wait_for_a_held_token_being_written() {
+        let rig = Arc::new(Rig::signed_in());
+        // A renewal whose rotated token the vault did not keep: it is held, and written again at each call
+        rig.vault.refuse_set("refresh.2", Some(Unavailable("the Keychain is locked")));
+        rig.renew();
+        assert_eq!(rig.memory.status()["problem"]["kind"], UNSAVED);
+        // B has its token (its own write failed again) and its answer waits at the service
+        let (b_came, b_go) = rig.hold_tool("clock");
+        let (b_done, b_answered) = std::sync::mpsc::channel();
+        let b = {
+            let rig = rig.clone();
+            std::thread::spawn(move || {
+                let _ = b_done.send(rig.call("clock", json!({})));
+            })
+        };
+        b_came.recv_timeout(HEARD).expect("B never came");
+        // The vault keeps again, but A's write of the held token is held
+        rig.vault.refuse_set("refresh.2", None);
+        let (w_came, w_go) = rig.vault.hold_set("refresh.2");
+        let a = {
+            let rig = rig.clone();
+            std::thread::spawn(move || rig.call("clock", json!({})))
+        };
+        w_came.recv_timeout(HEARD).expect("A's write never began");
+        b_go.send(()).unwrap();
+        let answered = b_answered.recv_timeout(HEARD);
+        let problem = rig.memory.status()["problem"]["kind"].clone();
+        w_go.send(()).unwrap();
+        assert_eq!(answered.expect("B waited for A's write")["result"]["isError"], false);
+        assert_eq!(problem, UNSAVED, "the warning went before the token was kept");
+        b.join().unwrap();
+        assert_eq!(a.join().unwrap()["result"]["isError"], false);
+        // A's write kept the token, and A's answer cleared the warning
+        assert!(rig.memory.status()["problem"].is_null(), "{}", rig.memory.status());
+    }
+
+    /// MCR-426 round 5: a call that got through clears the earlier trouble
+    /// only if no renewal left a token unsaved meanwhile; the look and the
+    /// clear are one step
+    #[test]
+    fn a_warning_set_while_a_call_clears_the_earlier_trouble_stays() {
+        let rig = Arc::new(Rig::signed_in());
+        rig.memory.link.change(|s| s.problem = Some(Problem { kind: "unreachable".into(), text: "away".into(), at: 1 }));
+        let meanwhile = rig.clone();
+        *lock(&rig.memory.before_clear) = Some(Box::new(move || {
+            // Another call renews, and the vault does not keep the rotated token
+            meanwhile.vault.refuse_set("refresh.2", Some(Unavailable("the Keychain is locked")));
+            meanwhile.memory.link.change(|s| s.access_expires = 1);
+            assert_eq!(meanwhile.call("clock", json!({}))["result"]["isError"], false);
+        }));
+        assert_eq!(rig.call("clock", json!({}))["result"]["isError"], false);
+        assert!(lock(&rig.memory.before_clear).is_none(), "the call cleared nothing");
+        assert_eq!(rig.memory.status()["problem"]["kind"], UNSAVED, "{}", rig.memory.status());
+    }
+
+    /// An agent's call answered after another sign-in leaves that sign-in's
+    /// status alone: a success clears nothing of it
+    #[test]
+    fn a_late_answer_of_an_agents_call_leaves_the_next_sign_ins_status_alone() {
+        let rig = Arc::new(Rig::signed_in());
+        assert_eq!(rig.call("clock", json!({}))["result"]["isError"], false);
+        let (came, go) = rig.hold_tool("clock");
+        let caller = {
+            let rig = rig.clone();
+            std::thread::spawn(move || rig.call("clock", json!({})))
+        };
+        came.recv_timeout(HEARD).expect("came: never heard");
+        rig.memory.disconnect();
+        rig.sign_in();
+        let trouble = Problem { kind: "unreachable".into(), text: "B's own".into(), at: 1 };
+        rig.memory.link.change(|s| s.problem = Some(trouble.clone()));
+        go.send(()).unwrap();
+        assert_eq!(caller.join().unwrap()["result"]["isError"], false);
+        assert_eq!(rig.memory.link.snapshot().problem, Some(trouble));
+    }
+
+    /// ...and a failure is not shown under it
+    #[test]
+    fn a_late_failure_of_an_agents_call_is_not_shown_under_the_next_sign_in() {
+        let rig = Arc::new(Rig::signed_in());
+        assert_eq!(rig.call("clock", json!({}))["result"]["isError"], false);
+        lock(&rig.world).fail_tool = Some("clock".into());
+        let (came, go) = rig.hold_tool("clock");
+        let caller = {
+            let rig = rig.clone();
+            std::thread::spawn(move || rig.call("clock", json!({})))
+        };
+        came.recv_timeout(HEARD).expect("came: never heard");
+        rig.memory.disconnect();
+        rig.sign_in();
+        go.send(()).unwrap();
+        assert_eq!(caller.join().unwrap()["result"]["isError"], true);
+        assert_eq!(rig.memory.link.snapshot().problem, None);
+        // A failure under the sign-in there is is shown, as before
+        assert_eq!(rig.call("clock", json!({}))["result"]["isError"], true);
+        assert_eq!(rig.memory.status()["problem"]["kind"], "unreachable");
     }
 
     /// MCR-432: a disconnect takes no tool-list lock. A kept list carries the
