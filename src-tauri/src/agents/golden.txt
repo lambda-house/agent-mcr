@@ -7,12 +7,12 @@ history: records=Some(Claude) transcripts=Some((".claude/projects", 1)) interrup
   file sup=false mem=true claude-hooks.json: 1429 bytes, fnv a47cf26d09944bf2
   file sup=false mem=true claude-mcp.json: 220 bytes, fnv 89536cd2e3c9cd2a
   file sup=false mem=true claude-plugin/.claude-plugin/plugin.json: 111 bytes, fnv 9f12a209fb7b00bf
-  file sup=false mem=true claude-plugin/skills/peers/SKILL.md: 7314 bytes, fnv e450e114cf547fe9
+  file sup=false mem=true claude-plugin/skills/peers/SKILL.md: 8613 bytes, fnv 17df29c30ca8b907
   file sup=false mem=true claude-plugin/skills/reporting/SKILL.md: 10398 bytes, fnv 9b41a0a0bcf54614
   file sup=true mem=false claude-supervisor-hooks-no-memory.json: 2521 bytes, fnv 590fceafb715821e
   file sup=true mem=false claude-supervisor-mcp-no-memory.json: 219 bytes, fnv 6424a669b0369f0c
   file sup=true mem=false claude-plugin/.claude-plugin/plugin.json: 111 bytes, fnv 9f12a209fb7b00bf
-  file sup=true mem=false claude-plugin/skills/peers/SKILL.md: 7314 bytes, fnv e450e114cf547fe9
+  file sup=true mem=false claude-plugin/skills/peers/SKILL.md: 8613 bytes, fnv 17df29c30ca8b907
   file sup=true mem=false claude-plugin/skills/reporting/SKILL.md: 10398 bytes, fnv 9b41a0a0bcf54614
   [bare]
     unix: Ok("exec claude --permission-mode acceptEdits '--allowedTools' 'mcp__mcr' 'mcp__mcr-memory' --mcp-config 'claude-mcp.json' --settings 'claude-hooks.json' --plugin-dir '/cfg/claude-plugin' --append-system-prompt '<PEER_NOTE>' --session-id 11111111-2222-3333-4444-555555555555 -- 'fix '\\''quoted'\\'' input'")

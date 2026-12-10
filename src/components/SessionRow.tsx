@@ -81,6 +81,7 @@ export function HostedRow({ hosted: h, label, tooltip = label, session, detail =
       {!h.exit && (h.waits ?? []).map(w => <small key={w.id} className={`hs-wait${w.overdue ? ' overdue' : ''}`}
         title={`Registered by the session ${formatAge(w.since)}: ${w.kind}${w.ref ? ` · ${w.ref}` : ''}\n${w.overdue ? `Expected to be over ${formatAge(w.expectBy)}${w.escalated ? `; ${w.escalated === 'operator' ? 'you were' : 'its supervisor was'} told` : ''}` : `Expected to be over ${formatUntil(w.expectBy)}`}`}>
         <Hourglass size={10}/> waits for {w.on}{w.overdue ? ' · late' : ''}</small>)}
+      {!h.exit && <WorkRefs hosted={h}/>}
       {summary?.text && <small className="hs-status" title={summary.full || undefined}>{summary.text}</small>}
       <ProgramLine hosted={h}/>
     </span>
@@ -97,6 +98,23 @@ export function HostedRow({ hosted: h, label, tooltip = label, session, detail =
       </span>}
     </span>
   </>;
+}
+
+/**
+ * What a session works on (MCR-427): the items its last task, report or wait
+ * named, and the items of memory it holds a claim on. Text only: the row is a
+ * button, so no link sits in it (the Work pane has the item's Jira link).
+ */
+export function WorkRefs({ hosted: h }: { hosted: Hosted }) {
+  const refs = h.harness?.refs ?? [];
+  const holds = h.holds ?? [];
+  const named = refs.filter(r => !holds.includes(r));
+  if (!refs.length && !holds.length) return null;
+  const text = [holds.length ? `holds ${holds.join(', ')}` : '', named.length ? `on ${named.join(', ')}` : ''].filter(Boolean).join(' · ');
+  return <small className="hs-work-refs" title={[
+    holds.length ? `Claimed in memory by this session: ${holds.join(', ')}` : '',
+    refs.length ? `Named by its last task, report or wait: ${refs.join(', ')}` : '',
+  ].filter(Boolean).join('\n')}>{text}</small>;
 }
 
 /** A conversation that is not running: the agent mark, its title and its age. */

@@ -8,7 +8,7 @@ import { isTauri, openExternal } from '../utils/tauri';
 import { formatAge } from '../utils/agent';
 import { sharedPoll } from '../utils/sharedPoll';
 import { FEATURE, useFeature } from '../utils/features';
-import { WORK_GROUPS, jiraKey, jiraLabel, jiraUrl, keepChoice, keptChoice, projectNameOk, waitsFor, workGroups, type WorkAway, type WorkItem, type WorkLine, type WorkProject } from '../utils/work';
+import { WORK_GROUPS, boundText, jiraKey, jiraLabel, jiraUrl, keepChoice, keptChoice, projectNameOk, waitsFor, workGroups, type WorkAway, type WorkBound, type WorkItem, type WorkLine, type WorkProject } from '../utils/work';
 import { FeatureGate } from './FeaturesSettings';
 import '../styles/harness.css';
 import '../styles/work.css';
@@ -33,6 +33,11 @@ import '../styles/work.css';
 // the opened row go, the pane looks up the sign-in there is now, and no
 // project is read until one is chosen again. The service keeps answers per
 // sign-in (`work.rs`).
+//
+// MCR-427: `bound` names this app's sessions behind an item (memory's claim,
+// the last work call, the refs that name it). The service recorded it under
+// the sign-in the answer carries and joins only that sign-in's records, so it
+// is dropped with the rows at a change. Shown as text, never as a link.
 
 const err = (e: unknown) => e instanceof Error ? e.message : String(e);
 const READ_EVERY_MS = 30_000;
@@ -165,13 +170,15 @@ function Opened({ project, id, signIn }: { project: string; id: string; signIn?:
   </div>;
 }
 
-function Row({ line, group, project, signIn, open, onToggle }: { line: WorkLine; group: string; project: string; signIn?: string; open: boolean; onToggle: () => void }) {
+function Row({ line, group, project, signIn, bound, open, onToggle }: { line: WorkLine; group: string; project: string; signIn?: string; bound?: WorkBound; open: boolean; onToggle: () => void }) {
   const { row, why } = line;
   const age = group === 'closed' ? (row.closed ? `closed ${formatAge(row.closed)}` : 'closed') : (row.created ? `created ${formatAge(row.created)}` : '');
   const detail = group === 'inWork' && why?.claim
     ? `held by ${why.claim.holder}${why.claim.until ? `, claim ends ${formatUntil(why.claim.until)}` : ''}${why.waitingFor.length || why.gates.length ? ` · ${waitsFor(why)}` : ''}`
     : group === 'held' && why ? waitsFor(why)
     : group === 'closed' && row.outcome ? row.outcome : '';
+  // This app's sessions behind it, recorded under the sign-in these rows were read with: text only
+  const sessions = boundText(bound, formatAge);
   return <li className={open ? 'open' : undefined}>
     <div className="hs-work-row">
       <button type="button" className="hs-work-toggle" aria-expanded={open} title={open ? 'Close' : 'Show its text, comments and links'} onClick={onToggle}>
@@ -179,6 +186,7 @@ function Row({ line, group, project, signIn, open, onToggle }: { line: WorkLine;
         <span className="hs-item-text">
           <strong><span className="hs-work-id">{row.id}</span> {row.title}</strong>
           {detail && <span className="hs-work-why">{detail}</span>}
+          {sessions && <span className="hs-work-bound" title="This app's sessions, as the service saw their work calls and refs">{sessions}</span>}
           <small>{[row.kind, row.priority != null ? `P${row.priority}` : '', age].filter(Boolean).join(' · ')}</small>
         </span>
       </button>
@@ -199,7 +207,7 @@ function Project({ answer }: { answer: WorkProject }) {
       : `Project ${answer.project} of ${answer.memory} has no items. Memory has no list of its projects yet, so check the name.`}</p>}
     {shown.map(g => <div key={g.key} className="hs-board-group" role="group" aria-label={g.title}>
       <h3 className="hs-board-group-head"><strong>{g.title}</strong><small>{groups[g.key].length}</small></h3>
-      <ul>{groups[g.key].map(line => <Row key={line.row.id} line={line} group={g.key} project={answer.project} signIn={answer.signIn} open={open.has(line.row.id)} onToggle={() => toggle(line.row.id)}/>)}</ul>
+      <ul>{groups[g.key].map(line => <Row key={line.row.id} line={line} group={g.key} project={answer.project} signIn={answer.signIn} bound={answer.bound?.[line.row.id]} open={open.has(line.row.id)} onToggle={() => toggle(line.row.id)}/>)}</ul>
     </div>)}
     {(answer.omitted > 0 || answer.closedEarlier > 0) && <p className="hs-board-help">
       {answer.omitted > 0 ? `${answer.omitted} more items matched than were read. ` : ''}

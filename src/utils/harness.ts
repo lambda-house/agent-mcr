@@ -106,6 +106,8 @@ export interface Tracked {
   draft?: boolean;
   /** The session it works for (id): that one gives it tasks and reads its results */
   supervisor?: string | null;
+  /** What it works on, as its last task, report or wait named it (MCR-427): `<project>/w-<N>` or `jira:<KEY>`, checked by the service; absent when none */
+  refs?: string[];
 }
 /** A subagent a Claude session started, as its files show it (activity, not verified liveness). */
 export interface Subagent { id: string; description: string; agentType: string; model: string; started: number; lastActivity: number; finished?: boolean }
@@ -157,6 +159,8 @@ export interface Hosted {
   subagents?: Subagent[];
   /** What it registered that it waits for outside itself, oldest first */
   waits?: SessionWait[];
+  /** Work items of memory it holds a claim on, as the service saw it claim them under memory's sign-in now (MCR-427); absent when none */
+  holds?: string[];
 }
 
 /** How long an ended session stays in Live without an open report. */

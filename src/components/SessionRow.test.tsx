@@ -73,3 +73,18 @@ it('draws the meters in their own column: working filled, done with a check, the
   expect(host.querySelector('.hs-dot')).toBeNull();
   expect(host.querySelector('.hs-board-mark')).toBeNull();
 });
+
+it('says which work items a session holds and works on, as text with no link (MCR-427)', async () => {
+  const base = hosted();
+  const h = hosted({ holds: ['demo/w-5'], harness: { ...base.harness!, refs: ['demo/w-5', 'jira:MCR-30', 'demo/w-4'] } });
+  await act(async () => root.render(<HostedRow hosted={h} label="build"/>));
+  const line = host.querySelector('.hs-work-refs')!;
+  expect(line.textContent).toBe('holds demo/w-5 · on jira:MCR-30, demo/w-4');
+  expect(line.getAttribute('title')).toContain('Claimed in memory by this session: demo/w-5');
+  expect(line.querySelector('a, button')).toBeNull();
+  // Nothing named, nothing drawn; an ended session shows none
+  await act(async () => root.render(<HostedRow hosted={hosted()} label="build"/>));
+  expect(host.querySelector('.hs-work-refs')).toBeNull();
+  await act(async () => root.render(<HostedRow hosted={{ ...h, exit: { code: 0, signal: null, at: now } }} label="build"/>));
+  expect(host.querySelector('.hs-work-refs')).toBeNull();
+});

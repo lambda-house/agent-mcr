@@ -1103,6 +1103,9 @@ fn check_need(path: &str, n: &Need, key: &str, part: &Part, who: &Who, facts: &F
     for (i, r) in n.refs.iter().enumerate() {
         if r.starts_with("https://") {
             web_link(r).map(|_| ()).or_else(|why| refuse(&format!("{path}.refs[{i}]"), why))?;
+        } else if crate::refs::claims_form(r) && !crate::refs::ok(r) {
+            // A work item or a Jira issue the Work pane joins on (MCR-427): strict, or refused
+            return refuse(&format!("{path}.refs[{i}]"), "is not a ref: <project>/w-<N> (a work item of memory mcr-agents) or jira:<KEY>");
         } else {
             required(&format!("{path}.refs[{i}]"), r, MAX_REF)?;
         }
