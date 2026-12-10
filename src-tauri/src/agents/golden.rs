@@ -5,13 +5,14 @@
 //! launch regenerates it (`AGENT_GOLDEN=update cargo test golden`) and the
 //! diff shows exactly what changed, in the same PR.
 //!
-//! The record is the same on every system the tests run on (MCR-418): a Unix
-//! line is rendered as on macOS (Codex's socket profile is passed there only,
-//! MCR-162) and the files as on both macOS and Windows (the hook commands'
-//! quoting), through `with_host_os`, so CI's Linux and Windows jobs check it
-//! too. The Windows lines are made for Windows on any system (`windows_args`),
-//! with the `cmd.exe` launch they become (`windows_launch_for`). Line ends
-//! are compared without `\r`, as a Windows checkout may add them.
+//! The record is the same on every system the tests run on (MCR-418),
+//! through `with_host_os`, so CI's Linux and Windows jobs check it too. A
+//! Unix line is rendered as on macOS (Codex's socket profile is passed there
+//! only, MCR-162), and as on Linux where that differs; the Windows lines
+//! (`windows_args`) and the `cmd.exe` launch they become
+//! (`windows_launch_for`) as on Windows; the files as on both macOS and
+//! Windows (the hook commands' quoting). Line ends are compared without
+//! `\r`, as a Windows checkout may add them.
 
 use super::*;
 use std::fmt::Write as _;
@@ -94,15 +95,29 @@ fn facts(out: &mut String, a: &dyn Adapter) {
     );
 }
 
-/// One launch. Its files are those its own switches select, as the harness
-/// selects them (review of caf187c, P2 1)
+/// The config directory the record's files are in, absolute as the service's
+/// is: a guard drawn from it (`config_guard`) shows in the record
+const CONFIG_DIR: &str = "/cfg";
+
+/// One launch. Its files are those its own switches select, joined to the
+/// config directory, as the harness selects them (review of caf187c, P2 1;
+/// review of bb7a398, P2 1). The Unix line is rendered as on macOS, and as on
+/// Linux where that differs; the Windows lines as on Windows
 fn launch(out: &mut String, name: &str, l: &Launch) {
     let (settings, mcp) = adapter(l.profile).file_names(l.supervisor, l.memory);
-    let l = &Launch { settings, mcp, ..*l };
+    let (settings, mcp) = (format!("{CONFIG_DIR}/{settings}"), format!("{CONFIG_DIR}/{mcp}"));
+    let l = &Launch { settings: &settings, mcp: &mcp, ..*l };
     let _ = writeln!(out, "  [{name}]");
-    let _ = writeln!(out, "    unix: {:?}", command_line(l).map(short));
-    let _ = writeln!(out, "    windows: {:?}", windows_args(l).map(|w| w.into_iter().map(short).collect::<Vec<_>>()));
-    let _ = writeln!(out, "    cmd: {:?}", crate::harness::windows_launch_for(l).map(|(argv, env)| (argv, env.into_iter().map(|(k, v)| short(format!("{k}={v}"))).collect::<Vec<_>>())));
+    let unix = command_line(l).map(short);
+    let _ = writeln!(out, "    unix: {unix:?}");
+    let linux = with_host_os("linux", || command_line(l).map(short));
+    if linux != unix {
+        let _ = writeln!(out, "    linux: {linux:?}");
+    }
+    with_host_os("windows", || {
+        let _ = writeln!(out, "    windows: {:?}", windows_args(l).map(|w| w.into_iter().map(short).collect::<Vec<_>>()));
+        let _ = writeln!(out, "    cmd: {:?}", crate::harness::windows_launch_for(l).map(|(argv, env)| (argv, env.into_iter().map(|(k, v)| short(format!("{k}={v}"))).collect::<Vec<_>>())));
+    });
     let env: Vec<_> = adapter(l.profile).env(l).into_iter().map(|(k, v)| short(format!("{k}={v}"))).collect();
     let _ = writeln!(out, "    env: {env:?}");
     let _ = writeln!(out, "    mode: macos={:?} linux={:?}", l.effective_mode_on(&[], "macos"), l.effective_mode_on(&[], "linux"));

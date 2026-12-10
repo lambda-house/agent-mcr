@@ -1075,7 +1075,7 @@ pub async fn harness_spawn(
     let install = install.filter(|i| !i.is_empty());
     if let Some(id) = &install {
         crate::agent_install::runnable(id, crate::agent_install::System::here())?;
-        if profile != "shell" || resume.as_deref().is_some_and(|r| !r.is_empty()) || supervisor.as_deref().is_some_and(|s| !s.is_empty()) {
+        if !crate::agents::known_adapter(&profile).is_some_and(|a| crate::agents::Facts::is_shell(a)) || resume.as_deref().is_some_and(|r| !r.is_empty()) || supervisor.as_deref().is_some_and(|s| !s.is_empty()) {
             return Err("An install runs in a plain terminal of its own".into());
         }
     }
