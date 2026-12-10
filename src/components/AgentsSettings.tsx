@@ -25,7 +25,8 @@ export function agentFacts(a: AgentInfo): string {
   if (a.kind === 'terminal') return a.program ? `Terminal: Agent MCR hosts it, and gives it no tasks, roles or supervisor seat. Runs ${a.program}.` : 'Terminal: your login shell.';
   const parts = [
     `Agent, level ${a.level}${a.takesTasks ? ', takes tasks' : ''}${a.canSupervise ? ', can be the Supervisor' : ''}`,
-    a.rungs.length ? `modes ${a.rungs.join(', ')}${a.bareMode ? ` (starts in ${a.bareMode})` : ''}` : 'no modes a role can set',
+    // The launch mode stands apart from the modes a role can set: Antigravity starts in accept-edits, and no role sets one (review r6, 5)
+    a.rungs.length ? `modes ${a.rungs.join(', ')}${a.bareMode ? ` (starts in ${a.bareMode})` : ''}` : `${a.bareMode ? `starts in ${a.bareMode}, ` : ''}no modes a role can set`,
     `history: ${HISTORY[a.history]}${a.resume ? ', resumable' : ''}`,
   ];
   if (a.inference.length) parts.push(`inference: ${a.inference.join(', ')}`);
@@ -61,6 +62,8 @@ export const AgentsSettings: React.FC = () => {
     if (found?.elsewhere) return <span title={check?.profile ? `Add this line to ${check.profile}: ${found.elsewhere.line}` : `Run this once in PowerShell: ${found.elsewhere.line}`}>Not on PATH: {found.elsewhere.path}</span>;
     if (checking) return <span role="status">Checking…</span>;
     if (!done) return <span>Could not check</span>;
+    // PATH reads the working folder: not found here may be found in a project (review r7, 3)
+    if (check?.byFolder) return <span title="Your PATH looks in the project folder: it is checked when a session starts there">Per project</span>;
     return <span>Not installed{a.installDocs && <> · <a href={a.installDocs} onClick={e => { e.preventDefault(); void openExternal(a.installDocs!).catch(() => {}); }}>Install guide</a></>}</span>;
   };
   return (

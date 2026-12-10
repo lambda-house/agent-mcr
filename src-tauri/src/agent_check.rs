@@ -156,8 +156,9 @@ pub struct Check {
     /// The login shell's PATH has an entry that is not absolute (a project's
     /// `node_modules/.bin`, or empty: the working folder): what it finds
     /// depends on the folder, so a check for no folder cannot say what a
-    /// folder lacks (MCR-406 review r1)
-    #[serde(skip)]
+    /// folder lacks (MCR-406 review r1). The page reads it too: Welcome takes
+    /// such an answer as no answer, as the menus do (review r6, 4)
+    #[serde(rename = "byFolder")]
     pub by_folder: bool,
     /// The shell ended by itself after its answer; a PATH line read before a
     /// deadline (a startup that left a process holding stdout) is `Done` for
@@ -629,8 +630,12 @@ fn offered_from(check: &Check) -> Option<Vec<&'static str>> {
 
 /// What the kept answer (asked for no folder, younger than `READY_FOR`)
 /// says is installed, with each version it read; never asks the shell
-pub fn kept_versions() -> Option<Vec<(&'static str, Option<String>)>> {
-    kept().map(|check| check.agents.iter().filter(|f| f.here()).map(|f| (f.id, f.version.clone())).collect())
+/// The agents the kept check found, each with its version, and whether its
+/// PATH reads the working folder (`Check::by_folder`): then a miss is unknown
+pub type KeptFound = (Vec<(&'static str, Option<String>)>, bool);
+
+pub fn kept_versions() -> Option<KeptFound> {
+    kept().map(|check| (check.agents.iter().filter(|f| f.here()).map(|f| (f.id, f.version.clone())).collect(), check.by_folder))
 }
 
 fn kept() -> Option<Check> {

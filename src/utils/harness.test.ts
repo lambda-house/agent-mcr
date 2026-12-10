@@ -90,6 +90,9 @@ describe('harness helpers', () => {
     // ... not under an older service, whose restart refuses it (review r2)
     expect(canRestart(on('pi', 'supervisor'), true)).toBe(false);
     expect(canRestart(on('claude', 'supervisor'), true)).toBe(true);
+    // ... nor a bare Codex one there: the older service would start another bare Codex Supervisor (review r6, 2)
+    expect(canRestart(on('codex', 'supervisor'), true)).toBe(false);
+    expect(canRestart(on('codex', 'supervisor'))).toBe(true);
   });
   it('escapes pasted paths the way Terminal does for dropped files', () => {
     expect(shellQuote('/Users/me/Library/Caches/agent-mcr/a.png')).toBe('/Users/me/Library/Caches/agent-mcr/a.png');

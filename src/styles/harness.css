@@ -328,7 +328,7 @@
 .hs-welcome-go .hs-gate-go { margin-top: 0; }
 .hs-welcome-go small { color: var(--text-muted); }
 .hs-welcome-found { color: var(--text); }
-.hs-welcome-missing { color: var(--text-muted); }
+.hs-welcome-missing, .hs-welcome-unknown { color: var(--text-muted); }
 .hs-welcome-install { margin: 0; padding-left: 16px; display: flex; flex-direction: column; gap: 4px; color: var(--text-muted); }
 .hs-welcome-install code { overflow-wrap: anywhere; color: var(--text); }
 /* The install panel (MCR-281): over the focused pane before a start, above an agent's ended terminal, above an install's terminal */

@@ -91,6 +91,8 @@ function OnThisMac({ check, checked }: { check: AgentCheck | null; checked: Agen
   else line = checked.map(({ id, label: name }, i) => {
     const found = check.agents.find(a => a.id === id);
     const sep = i > 0 ? ' · ' : '';
+    // PATH reads the working folder: a miss here says nothing of a project's own (review r7, 3)
+    if ((!found || !(found.path || found.function)) && check.byFolder) return <span key={id} className="hs-welcome-unknown" title="Your PATH looks in the project folder: it is checked when a session starts there">{sep}? {name}: per project</span>;
     if (!found || !(found.path || found.function)) return <span key={id} className="hs-welcome-missing">{sep}✗ {name} not found</span>;
     return <span key={id} className="hs-welcome-found" title={found.path ?? 'a zsh function'}>{sep}✓ {name}{found.version ? ` ${found.version}` : ''}</span>;
   });
@@ -242,7 +244,9 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
 
   const agents = (status?.profiles ?? []).filter(p => checked.some(a => a.id === p.id));
   const terminal = status?.profiles.find(p => p.id === 'shell');
-  const result = check?.checked === 'done' ? check : null;
+  // An answer that depends on the folder says nothing of a project's own agents: every one is offered, and the
+  // start checks in its folder, as the menus do (review r6, 4)
+  const result = check?.checked === 'done' && !check.byFolder ? check : null;
   const found = result ? foundIds(result, checked) : [];
   const startable = result ? agents.filter(p => found.includes(p.id)) : agents;
   const unfinished = check?.checked === 'timeout' || check?.checked === 'no_answer';

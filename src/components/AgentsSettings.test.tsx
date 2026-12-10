@@ -42,6 +42,7 @@ describe('Settings → Agents (MCR-406)', () => {
   });
 
   it('says each level and what an agent still lacks', () => {
+    expect(agentFacts(agentInfo('antigravity')!)).toContain('starts in accept-edits, no modes a role can set');
     const agy = agentInfo('antigravity')!;
     expect(agentFacts(agy)).toContain(`level ${agy.level}`);
     for (const gap of agy.gaps) expect(agentFacts(agy)).toContain(GAP_TEXT[gap]);
@@ -75,6 +76,14 @@ describe('Settings → Agents (MCR-406)', () => {
     vi.mocked(harnessApi.agentCheck).mockResolvedValue({ ...answer([{ ...offPath, elsewhere: { path: 'C:\\Users\\me\\.local\\bin\\claude.exe', line: 'setx PATH x' } }]), profile: '' });
     await act(async () => root.render(<AgentsSettings/>)); await flush();
     expect([...host.querySelectorAll('span')].find(x => x.textContent?.startsWith('Not on PATH'))!.getAttribute('title')).toBe('Run this once in PowerShell: setx PATH x');
+  });
+
+  it('says per project, with no installer, where PATH reads the project folder (review r7, 3)', async () => {
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue({ ...answer([found('claude'), missing('opencode')]), byFolder: true });
+    await act(async () => root.render(<AgentsSettings/>)); await flush();
+    expect(host.textContent).toContain('Per project');
+    expect(host.textContent).not.toContain('Not installed');
+    expect([...host.querySelectorAll('a')].some(a => a.textContent === 'Install guide')).toBe(false);
   });
 
   it('says it is checking, and could not check, rather than not installed', async () => {

@@ -325,6 +325,8 @@ export interface AgentCheck {
   profile?: string;
   /** This system's install commands, in the table's order */
   installs?: InstallOffer[];
+  /** PATH has an entry read from the working folder: a check for no folder cannot say what a folder lacks (MCR-406) */
+  byFolder?: boolean;
 }
 /** The backend's answer while the background processes are not allowed (`runner::NOT_ALLOWED`). */
 export const notAllowed = (e: unknown) => String(e instanceof Error ? e.message : e).includes('Background processes are not allowed');
@@ -1089,7 +1091,14 @@ export function sessionReference(h: Hosted, titles: Record<string, string> = {})
  * Not under an older service that outlived the update (`legacyService`): its
  * restart refuses what is not an agent (review r2)
  */
-export const canRestart = (h: Hosted, legacyService = false) => !h.exit && ((h.meta.role === 'supervisor' && !legacyService) || !!agentInfo(h.harness?.profile || h.meta.profile || '')?.isAgent);
+export const canRestart = (h: Hosted, legacyService = false) => {
+  if (h.exit) return false;
+  const agent = agentInfo(h.harness?.profile || h.meta.profile || '');
+  // A Supervisor: this build restarts it as its role; an older service restarts it bare on its own agent,
+  // so there only on one this build seats, never a new bare Codex or Pi Supervisor (review r6, 2)
+  if (h.meta.role === 'supervisor') return !legacyService || !!agent?.canSupervise;
+  return !!agent?.isAgent;
+};
 
 /** How long something has been running, short: 40s, 12m, 3h 5m. */
 export function runningFor(started: number, now: number): string {

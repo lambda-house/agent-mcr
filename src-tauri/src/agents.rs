@@ -1847,7 +1847,9 @@ pub fn for_page() -> Vec<serde_json::Value> {
         .map(|a| {
             let e = a.envelope();
             let program = !e.command.is_empty();
-            let found = kept.as_ref().map(|k| k.iter().find(|(id, _)| *id == e.id));
+            let found = kept.as_ref().map(|(k, _)| k.iter().find(|(id, _)| *id == e.id));
+            // A miss from a check whose PATH reads the working folder is no answer (review r7, 3)
+            let by_folder = kept.as_ref().is_some_and(|(_, b)| *b);
             let level = crate::profiles::level(a);
             serde_json::json!({
                 "id": e.id,
@@ -1868,7 +1870,7 @@ pub fn for_page() -> Vec<serde_json::Value> {
                 "gaps": envelope::conform(e),
                 "installDocs": e.install.docs,
                 // The shell is always there; a program as the kept check found it
-                "installed": if program { found.map(|f| f.is_some()) } else { Some(true) },
+                "installed": if program { found.and_then(|f| if f.is_some() { Some(true) } else if by_folder { None } else { Some(false) }) } else { Some(true) },
                 "version": found.flatten().and_then(|(_, v)| v.clone()),
             })
         })

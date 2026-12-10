@@ -4486,6 +4486,15 @@ thread_local! {
 }
 
 /// What a restart starts in place of a session, recorded before it ends.
+/// Whether a restart continues the session's conversation. Only a bare root
+/// Supervisor of an earlier build moving to its role's other agent starts a
+/// new one (MCR-406). Any other session keeps it, so a role refreshed onto
+/// another agent is refused by the launch before the old process is stopped,
+/// as it was before E2 (review r6, 1)
+fn keeps_conversation(bare_root: bool, launch_adapter: Option<&str>, profile: &str) -> bool {
+    !bare_root || launch_adapter.is_none_or(|a| a == profile)
+}
+
 /// Whether `agent`'s program is surely found where a session of it would
 /// start: a fresh check in that folder that finished and found it
 /// (`agent_check::found_now`, one login shell); a shell that did not answer
@@ -5144,9 +5153,8 @@ impl Harness {
             return Err("The session is in the middle of a turn; restarting would cut it off. Wait for it, or restart with force".into());
         }
         let home = self.launch_home()?;
-        // A bare root of another agent than the role's starts a new conversation
-        let same_agent = launch.as_ref().is_none_or(|l| l.profile.adapter == profile);
-        let resume = old["harness"]["agentSession"].as_str().filter(|c| same_agent && find_resumable(&home, c).is_some()).map(str::to_owned);
+        let keep = keeps_conversation(bare_root, launch.as_ref().map(|l| l.profile.adapter.as_str()), &profile);
+        let resume = old["harness"]["agentSession"].as_str().filter(|c| keep && find_resumable(&home, c).is_some()).map(str::to_owned);
         let mut req = json!({"cwd": old["cwd"], "cols": old["cols"], "rows": old["rows"]});
         if old["harness"]["named"] == true {
             req["name"] = old["harness"]["name"].clone();
@@ -12506,6 +12514,15 @@ mod tests {
         writeln!(stream, "{}", json!({"op": "stop-test"})).unwrap();
         server.join().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_a_bare_root_moving_agent_starts_a_new_conversation() {
+        assert!(!keeps_conversation(true, Some("claude"), "pi"));
+        assert!(keeps_conversation(true, Some("claude"), "claude"));
+        // Review r6, 1: a role refreshed onto another agent keeps its conversation, so the launch refuses the change
+        assert!(keeps_conversation(false, Some("codex"), "claude"));
+        assert!(keeps_conversation(false, None, "claude"));
     }
 
     /// MCR-406: the Supervisor starts from its role, pinned; a bare one of an

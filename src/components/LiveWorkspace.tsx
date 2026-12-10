@@ -794,7 +794,8 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     setStarting(true); setError('');
     try {
       if (!offeredNow(p, res, resumeAgent)) throw new (from === 'plugin' ? AgentMissing : Error)(notOffered(resumeAgent ?? agentToCheck(p, res, status.agentProfiles ?? [], resumable) ?? p));
-      const agent = check ? agentToCheck(p, res, status.agentProfiles ?? [], resumable) : null;
+      // A resume's agent as the caller knows it (the Journal's, older than Live's list), so its install is checked (review r6, 3)
+      const agent = check ? resumeAgent ?? agentToCheck(p, res, status.agentProfiles ?? [], resumable) : null;
       if (agent) {
         // In the folder the session runs in: a resumed one's own
         const folder = (res && resumable.find(r => r.id === res)?.cwd) || dir || '';
