@@ -207,7 +207,7 @@ describe('Work pane', () => {
     // The next look names the sign-in the project was chosen under; the service says it changed
     vi.mocked(harnessApi.work).mockResolvedValue({ state: 'changed', memory: 'mcr-agents', project: 'a-secret-plan' });
     await act(async () => { await refreshWork(); }); await flush();
-    expect(vi.mocked(harnessApi.work).mock.calls.at(-1)).toEqual(['a-secret-plan', 'run-a:1']);
+    expect(harnessApi.work).toHaveBeenLastCalledWith('a-secret-plan', 'run-a:1');
     expect(host.textContent).not.toContain('Ready one');
     expect(host.textContent).toContain('sign-in changed');
     const before = sent().length;
