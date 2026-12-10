@@ -17,8 +17,8 @@ pub use envelope::{Envelope, Facts};
 use envelope::{Conversation, History, Install, Intake, Kind, Mcp, Note, Prompt, Screen, Signals, State, Store, Surface, UnderRoot};
 use crate::features::Channel;
 use crate::inference::{Api, Resolved, KEYLESS};
-// The golden record is macOS's launches (golden.rs)
-#[cfg(all(test, target_os = "macos"))]
+// The golden record, the same on every system (golden.rs, MCR-418)
+#[cfg(test)]
 mod golden;
 
 #[derive(Serialize, Clone, Debug)]
@@ -609,7 +609,7 @@ impl Launch<'_> {
     }
 
     pub fn effective_mode(&self, notes: &[String]) -> Option<String> {
-        self.effective_mode_on(notes, std::env::consts::OS)
+        self.effective_mode_on(notes, host_os())
     }
 
     fn effective_mode_on(&self, notes: &[String], os: &str) -> Option<String> {
@@ -714,6 +714,11 @@ pub trait Adapter: Sync {
     /// command line cannot carry: on Windows there is no shell line to set
     /// a variable in
     fn env(&self, _l: &Launch) -> Vec<(&'static str, String)> {
+        Vec::new()
+    }
+    /// What it adds when a Supervisor or lead manages the session (or the
+    /// session it replaces was managed)
+    fn supervised_env(&self) -> Vec<(&'static str, String)> {
         Vec::new()
     }
     /// Files a fresh endpoint home starts with (`Launch::home`), as paths
@@ -1235,6 +1240,11 @@ impl Adapter for Claude {
     fn endpoint_refusal(&self, cwd: &Path, own: &Path) -> Result<(), String> {
         held_above(cwd, &[".mcp.json", ".claude/agents"], own, None).map_err(|at| at.refusal("Claude Code", "MCP servers and agents"))
     }
+    /// MCR-147: Claude's suggested next prompt can be submitted as a separate
+    /// turn before the supervisor has assigned its next task
+    fn supervised_env(&self) -> Vec<(&'static str, String)> {
+        vec![("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "false".into())]
+    }
     fn resumable(&self, path: &Path) -> Option<Resumable> {
         let id = path.file_stem()?.to_str()?.to_string();
         if !is_uuid(&id) {
@@ -1268,7 +1278,7 @@ impl Adapter for Claude {
 /// verified, and a path holding text a rule cannot carry gets none
 pub fn config_guard(config_dir: &Path) -> Vec<String> {
     let dir = config_dir.to_string_lossy();
-    if !cfg!(unix) || !dir.starts_with('/') || dir.contains(['"', '%', '\'', '\\', '*', '(', ')']) {
+    if host_os() == "windows" || !dir.starts_with('/') || dir.contains(['"', '%', '\'', '\\', '*', '(', ')']) {
         return Vec::new();
     }
     let dir = dir.trim_end_matches('/');
@@ -1444,8 +1454,8 @@ impl Adapter for Codex {
     fn command_line(&self, base: &str, l: &Launch) -> Result<String, String> {
         let (head, flags) = base.split_once(' ').unwrap_or((base, ""));
         let worded;
-        let flags = if l.agent.is_some() || l.codex_sockets_on(std::env::consts::OS) || l.sockets_refused.is_some() {
-            worded = self.sandbox_words(l, std::env::consts::OS)?.iter().map(|w| sh(w)).collect::<Vec<_>>().join(" ");
+        let flags = if l.agent.is_some() || l.codex_sockets_on(host_os()) || l.sockets_refused.is_some() {
+            worded = self.sandbox_words(l, host_os())?.iter().map(|w| sh(w)).collect::<Vec<_>>().join(" ");
             worded.as_str()
         } else {
             flags
@@ -2256,6 +2266,38 @@ pub fn plain_terminal(profile: &str) -> bool {
 /// The adapter of a profile; anything unknown is treated as a plain shell.
 pub fn adapter(profile: &str) -> &'static dyn Adapter {
     adapters().find(|a| a.id() == profile).unwrap_or(&Shell)
+}
+
+#[cfg(test)]
+thread_local! {
+    static HOST_OS: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// The system launches are rendered for: this build's. A test may name
+/// another for its own thread (`with_host_os`), so the golden record is
+/// the same wherever it runs (MCR-418)
+pub fn host_os() -> &'static str {
+    #[cfg(test)]
+    if let Some(os) = HOST_OS.with(|h| h.get()) {
+        return os;
+    }
+    std::env::consts::OS
+}
+
+/// Runs `f` with launches rendered as on `os`, on this thread only
+#[cfg(test)]
+pub fn with_host_os<T>(os: &'static str, f: impl FnOnce() -> T) -> T {
+    let before = HOST_OS.with(|h| h.replace(Some(os)));
+    let out = f();
+    HOST_OS.with(|h| h.set(before));
+    out
+}
+
+/// The adapter of this id, and none for an id this build does not know
+/// (`adapter` falls back to the shell, which must not pass a check that is
+/// about the shell itself)
+pub fn known_adapter(profile: &str) -> Option<&'static dyn Adapter> {
+    adapters().find(|a| a.id() == profile)
 }
 
 /// The command line run in the login shell (empty for a plain shell).

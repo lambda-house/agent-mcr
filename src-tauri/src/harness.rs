@@ -19,7 +19,7 @@ use crate::peer;
 use crate::memory::{self, Memory};
 use crate::slack::{self, Slack};
 use crate::harness_perf::Perf;
-use crate::agents::{adapter, is_uuid, modified_ms, sh, Interrupt, adapters, profiles};
+use crate::agents::{adapter, is_uuid, known_adapter, modified_ms, sh, Interrupt, adapters, profiles};
 use crate::runner::{self, lock, now_ms, Client, Unit};
 use crate::session_mcp::{read_frame, Protocol, Server};
 use serde::{Deserialize, Serialize};
@@ -253,7 +253,7 @@ fn new_uuid() -> String {
 #[cfg(any(windows, test))]
 pub fn windows_launch_for(l: &Launch) -> Result<(Vec<String>, BTreeMap<String, String>), String> {
     let args = windows_args(l)?;
-    if l.profile == "shell" {
+    if adapter(l.profile).is_shell() {
         return Ok((args, BTreeMap::new()));
     }
     let mut env = BTreeMap::new();
@@ -605,7 +605,7 @@ pub fn report_hooks(exe: &str) -> serde_json::Map<String, Value> {
 /// `report_hooks`' shape for the events an agent names (Qwen Code's are
 /// `agents::QWEN_HOOKS`)
 pub fn hooks_for(exe: &str, events: &[&str]) -> serde_json::Map<String, Value> {
-    let hook = |event: &str| json!([{ "hooks": [{ "type": "command", "command": claude_hook_command(exe, event, cfg!(windows)), "timeout": 5 }] }]);
+    let hook = |event: &str| json!([{ "hooks": [{ "type": "command", "command": claude_hook_command(exe, event, crate::agents::host_os() == "windows"), "timeout": 5 }] }]);
     events.iter().map(|event| (event.to_string(), hook(event))).collect()
 }
 
@@ -686,7 +686,7 @@ pub fn claude_settings(exe: &str, supervisor: bool, memory: bool) -> Value {
     // Before the plan dialog (MCR-318): the one tool whose start is reported,
     // by its matcher, so no other tool call runs a hook twice. Silent like
     // the others: the operator answers the plan, never the hook (D6)
-    hooks.insert("PreToolUse".into(), json!([{ "matcher": PLAN_TOOL, "hooks": [{ "type": "command", "command": claude_hook_command(exe, "PreToolUse", cfg!(windows)), "timeout": 5 }] }]));
+    hooks.insert("PreToolUse".into(), json!([{ "matcher": PLAN_TOOL, "hooks": [{ "type": "command", "command": claude_hook_command(exe, "PreToolUse", crate::agents::host_os() == "windows"), "timeout": 5 }] }]));
     // The harness tools need no approval: they only reach other sessions' inboxes.
     // The memory tools need none either (owner's decision of 2026-11-19, MCR-49):
     // they read and write the connected memory and run nothing here. The rule names
@@ -5945,7 +5945,7 @@ impl Harness {
         if cfg!(windows) {
             if let Some(text) = task {
                 if !agent.reports_from_start() && !agent.detects_prompt() {
-                    return Err(if profile == "shell" {
+                    return Err(if agent.is_shell() {
                         "A shell has no session to resume and takes no task"
                     } else {
                         "This harness cannot accept a first task on Windows until its prompt is detected"
@@ -6051,9 +6051,12 @@ impl Harness {
         // (MCR-162 review 17269 P3): an unreadable auto-mode.json never stops
         // a Codex launch, it only keeps the plain line, and says so
         let codex_could = Launch { profile: &profile, supervisor, agent: chosen.as_ref().map(|c| &c.profile), ..Default::default() }.codex_could_take_sockets(self.launch_os());
-        let (root, mut rejected) = match profile.as_str() {
-            "codex" if !codex_could => (None, Vec::new()),
-            "codex" => match auto_mode::matching_root(&self.dir, &home, &dir, &profile, supervisor) {
+        // An agent whose root only widens its sandbox (`UnderRoot::Sockets`)
+        // keeps its plain line when the roots cannot be read; for the others
+        // an unreadable file refuses the start (MCR-418)
+        let (root, mut rejected) = match agent.envelope().surface.under_root {
+            crate::agents::envelope::UnderRoot::Sockets if !codex_could => (None, Vec::new()),
+            crate::agents::envelope::UnderRoot::Sockets => match auto_mode::matching_root(&self.dir, &home, &dir, &profile, supervisor) {
                 Ok(m) => (m.root, m.rejected),
                 Err(e) => {
                     let note = format!("auto-mode roots not used: {e}");
@@ -6183,10 +6186,8 @@ impl Harness {
         let supervised = above.is_some() || replacing.is_some_and(|id| {
             lock(&self.store).sessions.get(id).is_some_and(|t| t.supervisor.is_some())
         });
-        if profile == "claude" && supervised {
-            // MCR-147: Claude's suggested next prompt can be submitted as a
-            // separate turn before the supervisor has assigned its next task.
-            spawn_env.insert("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION".into(), "false".into());
+        if supervised {
+            spawn_env.extend(agent.supervised_env().into_iter().map(|(name, value)| (name.to_string(), value)));
         }
         spawn_env.extend(own_env);
         let name: String = req["name"].as_str().unwrap_or("").trim().chars().filter(|c| !c.is_control()).take(80).collect();
@@ -9098,7 +9099,7 @@ impl Harness {
                 out["tasks"] = json!(tasks);
                 Ok(out)
             }
-            "session_create" if tasked.as_deref() == Some("shell") => {
+            "session_create" if tasked.as_deref().is_some_and(|p| known_adapter(p).is_some_and(|a| a.is_shell())) => {
                 Err("Refused: a task for a shell is a command, and commands need the operator. Start the shell without one; terminal_write asks the operator.".into())
             }
             // No turn-end signal: the task would stay open for good
@@ -9411,7 +9412,7 @@ fn install_request(req: &Value, origin: Origin, supervisor: bool, relaunch: bool
     if origin != Origin::Operator || supervisor || relaunch {
         return Err("An install starts only from the app".into());
     }
-    if req["profile"] != "shell" {
+    if !req["profile"].as_str().and_then(known_adapter).is_some_and(|a| a.is_shell()) {
         return Err("An install runs in a plain terminal".into());
     }
     let extra = ["resume", "task", "worktree", "supervisor", "by"].iter().any(|k| req[*k].as_str().map_or(!req[*k].is_null(), |v| !v.is_empty()));
