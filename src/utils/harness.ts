@@ -16,12 +16,19 @@ export interface Profile {
 export const HARNESS_PREFERENCES_CHANGED = 'harness-preferences-changed';
 /** A completed install check in Settings → Agents, its answer as `detail`: Live asks again which agents are installed (MCR-406 review r19, 3), and the welcome card takes it (review r20, 2) */
 export const AGENTS_CHECKED = 'agents-checked';
+
+/** The wire API an inference endpoint speaks (`inference.rs`, MCR-408) */
+export type InferenceApi = 'openai-chat' | 'openai-responses' | 'anthropic-messages';
 /**
- * The local OpenAI-compatible model server (`local_model.rs`), and the agents (`agents`: today only
- * `opencode`, as the provider `mcr-local`) whose new sessions get it. Keyless: there is no key field,
- * and a URL with credentials is refused.
+ * An inference endpoint of the owner's own. Keyless: there is no key field, a URL with credentials is
+ * refused, and `keyed` is refused until MCR-409.
  */
-export interface LocalModelServer { name: string; baseUrl: string; models: string[]; defaultModel: string | null; agents: string[] }
+export interface InferenceEndpoint { id: string; name: string; baseUrl: string; api: InferenceApi; models: string[]; defaultModel: string | null; keyed?: boolean }
+/** inference.json: the endpoints, and per agent the one its launches use when a role names neither a model nor an endpoint */
+export interface InferenceSettings { endpoints: InferenceEndpoint[]; defaults: Record<string, string> }
+/** The settings, and the APIs each agent that can be pointed at an endpoint speaks */
+/** `error`: inference.json is there but not valid; `settings` is then empty, and a save replaces the file */
+export interface InferenceRead { settings: InferenceSettings; speaks: Record<string, InferenceApi[]>; error?: string }
 
 /** One role of roles.yaml (MCR-400), in the file's own field names; a field left out is not set */
 export interface RoleDef {
@@ -35,6 +42,8 @@ export interface RoleDef {
   model?: string;
   fallback_model?: string;
   effort?: string;
+  /** An endpoint of Settings → Inference by id (MCR-408); `model` is then one of its models */
+  endpoint?: string;
   permissions?: {
     mode?: string;
     plan_first?: boolean;
@@ -56,6 +65,8 @@ export interface RolesView { roles: { name: string; id?: string; fault?: string;
 export interface RoleAgent {
   id: string; label: string; supervises: boolean; takesTasks: boolean;
   model: boolean; fallbackModel: boolean; efforts: string[]; modes: string[]; tools: boolean; planFirst: boolean;
+  /** The endpoint APIs it speaks (MCR-408); absent from an older service: none */
+  inference?: InferenceApi[];
 }
 /** Whether Homebrew has a newer Agent MCR (MCR-401): `via` null when Homebrew did not install this app */
 export type UpdateCheck = { via: null; running: string } | { via: 'brew'; running: string; latest: string; newer: boolean; installed?: string; install?: string; updateFailed?: string | null;
@@ -726,11 +737,10 @@ export const harnessApi = {
   },
   /** The programs the login shell finds: the kept answer, else one check without versions. Null: the shell did not answer */
   installedAgents: () => invoke<string[] | null>('harness_agents_installed'),
-  /** The local model server and the agents it is given to; null when none is set */
-  localModelServer: async () => (await invoke<{ server: LocalModelServer | null }>('harness_local_model_server', {})).server,
-  /** Saves it (validated by the service), or takes it away with null */
-  saveLocalModelServer: async (server: LocalModelServer | null) =>
-    (await invoke<{ server: LocalModelServer | null }>('harness_local_model_server', server ? { server } : { clear: true })).server,
+  /** Settings → Inference: the endpoints, the agents' defaults and what each agent speaks */
+  inference: () => invoke<InferenceRead>('harness_inference', {}),
+  /** Saves them whole (validated by the service) and reads them back */
+  saveInference: (settings: InferenceSettings) => invoke<InferenceRead>('harness_inference', { settings }),
   /** The roles file and what the Roles screen needs (MCR-400) */
   roles: () => invoke<RolesRead>('roles_read'),
   /** The YAML view's text read as roles, or the error with its line */

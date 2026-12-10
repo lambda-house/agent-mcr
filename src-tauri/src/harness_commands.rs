@@ -383,11 +383,12 @@ pub async fn roles_read() -> Result<Value, String> {
     blocking(|| {
         let dir = config_dir()?;
         let read = crate::roles::read(&dir);
+        let endpoints = endpoints();
         let agents = crate::roles::agents();
         // Whether the file changed outside this screen: the service keeps what was saved here
         let outside = service(json!({"op": "roles_changed"})).unwrap_or_else(|e| json!({ "unknown": e }));
         Ok(match (&read.text, &read.roles) {
-            (_, Ok(file)) => json!({ "text": read.shown(), "saved": read.text.is_some(), "view": crate::roles::view(file), "agents": agents, "outside": outside }),
+            (_, Ok(file)) => json!({ "text": read.shown(), "saved": read.text.is_some(), "view": crate::roles::view(file, endpoints.as_ref()), "agents": agents, "outside": outside }),
             (Some(text), Err(error)) => json!({ "text": text, "saved": true, "error": error, "agents": agents, "outside": outside }),
             (None, Err(error)) => json!({ "saved": false, "error": error, "unreadable": true, "agents": agents }),
         })
@@ -400,7 +401,7 @@ pub async fn roles_read() -> Result<Value, String> {
 pub async fn roles_parse(text: String) -> Result<Value, String> {
     blocking(move || {
         Ok(match crate::roles::parse(&text) {
-            Ok(file) => json!({ "view": crate::roles::view(&file) }),
+            Ok(file) => json!({ "view": crate::roles::view(&file, endpoints().as_ref()) }),
             Err(error) => json!({ "error": error }),
         })
     })
@@ -410,7 +411,13 @@ pub async fn roles_parse(text: String) -> Result<Value, String> {
 /// The form's roles as the file's text, written anew (comments are not kept)
 #[tauri::command]
 pub async fn roles_render(file: crate::roles::RolesFile) -> Result<Value, String> {
-    blocking(move || Ok(json!({ "text": crate::roles::render(&file)?, "view": crate::roles::view(&file) }))).await
+    blocking(move || Ok(json!({ "text": crate::roles::render(&file)?, "view": crate::roles::view(&file, endpoints().as_ref()) }))).await
+}
+
+/// Settings → Inference as the roles are checked against it; none when it
+/// cannot be read, and the launch reports that
+fn endpoints() -> Option<crate::inference::Settings> {
+    config_dir().ok().and_then(|d| crate::inference::Settings::load(&d).ok())
 }
 
 /// Writes the roles file on the person's Save. No approval (the owner's
@@ -484,11 +491,11 @@ pub fn update_restart(app: tauri::AppHandle) {
     }
 }
 
-/// The local model server and the agents it is given to: read it, set it
-/// (`server`), or take it away (`clear`). Validated by the service
+/// Settings → Inference (MCR-408): read, or set and read back. The settings
+/// pass as the page sent them: the service checks them
 #[tauri::command]
-pub async fn harness_local_model_server(server: Option<crate::local_model::LocalModelServer>, clear: Option<bool>) -> Result<Value, String> {
-    blocking(move || service(json!({"op": "local_model_server", "server": server, "clear": clear == Some(true)}))).await
+pub async fn harness_inference(settings: Option<Value>) -> Result<Value, String> {
+    blocking(move || service(json!({"op": "inference", "settings": settings}))).await
 }
 
 /// The background processes and whether the person allowed them. Starts nothing.
@@ -1115,7 +1122,7 @@ pub async fn harness_spawn(
     let install = install.filter(|i| !i.is_empty());
     if let Some(id) = &install {
         crate::agent_install::runnable(id, crate::agent_install::System::here())?;
-        if profile != "shell" || resume.as_deref().is_some_and(|r| !r.is_empty()) || supervisor.as_deref().is_some_and(|s| !s.is_empty()) {
+        if !crate::agents::known_adapter(&profile).is_some_and(crate::agents::Facts::is_shell) || resume.as_deref().is_some_and(|r| !r.is_empty()) || supervisor.as_deref().is_some_and(|s| !s.is_empty()) {
             return Err("An install runs in a plain terminal of its own".into());
         }
     }

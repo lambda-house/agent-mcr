@@ -270,6 +270,11 @@ pub struct Inference {
     pub fallback_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// An endpoint of Settings → Inference by id (MCR-408); `model` is then
+    /// one of its models. Omitted: the agent's default endpoint when the
+    /// profile names no model, else the agent's own provider
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
@@ -589,9 +594,10 @@ fn ident(s: &str, max: usize, extra: &str) -> bool {
         && s.chars().all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
 }
 
-/// A model id: letters, digits and `._:-`, plus the `[…]` of a context variant (`opus[1m]`)
+/// A model id: letters, digits and `._:/@-`, plus the `[…]` of a context
+/// variant (`opus[1m]`). `/` and `@` for a gateway's names (MCR-408)
 fn model_id(s: &str) -> bool {
-    ident(s, 64, "._:-[]")
+    ident(s, 64, "._:/@-[]")
 }
 
 /// Text shown as written: no control, format or direction characters
@@ -661,12 +667,28 @@ pub fn check(p: &AgentProfile, origin: Origin) -> Result<(), String> {
     if p.inference.source == Source::Gateway {
         return Err("inference.source: gateway inference is parked (owner's decision 7); use own".into());
     }
-    if let Some(m) = &p.inference.model {
-        if !can.model {
-            return Err(format!("inference.model: {} takes no model", p.adapter));
+    // An endpoint (MCR-408): named here, found and fitted at launch
+    // (`inference::Settings::resolve`), where Settings → Inference is read
+    if let Some(e) = &p.inference.endpoint {
+        if a.envelope().inference.is_empty() {
+            return Err(format!("inference.endpoint: {} cannot be pointed at an endpoint", p.adapter));
         }
-        if !model_id(m) {
-            return Err("inference.model: letters, digits and ._:-[] only, at most 64".into());
+        if !crate::inference::endpoint_id(e) {
+            return Err("inference.endpoint: an endpoint id of lower-case letters, digits and -".into());
+        }
+        if p.inference.fallback_model.is_some() {
+            return Err("inference.fallback_model: none with an endpoint; its models are the endpoint's".into());
+        }
+    }
+    if let Some(m) = &p.inference.model {
+        if p.inference.endpoint.is_some() {
+            if !crate::inference::model_id(m) {
+                return Err(format!("inference.model: letters, digits and ._:/@- only, at most {}", crate::inference::MAX_MODEL_ID));
+            }
+        } else if !can.model {
+            return Err(format!("inference.model: {} takes no model", p.adapter));
+        } else if !model_id(m) {
+            return Err("inference.model: letters, digits and ._:/@-[] only, at most 64".into());
         }
     }
     if let Some(m) = &p.inference.fallback_model {
@@ -674,7 +696,7 @@ pub fn check(p: &AgentProfile, origin: Origin) -> Result<(), String> {
             return Err(format!("inference.fallback_model: {} has no fallback model", p.adapter));
         }
         if !model_id(m) {
-            return Err("inference.fallback_model: letters, digits and ._:-[] only, at most 64".into());
+            return Err("inference.fallback_model: letters, digits and ._:/@-[] only, at most 64".into());
         }
     }
     if let Some(e) = &p.inference.effort {
@@ -1597,6 +1619,27 @@ mod tests {
         assert!(parse(&format!("{claude}[inference]\nmodel = \"opus[1m]\"\neffort = \"max\"\nfallback_model = \"sonnet\"\n"), Origin::Operator).is_ok());
         assert!(refused(&format!("{claude}[inference]\nmodel = \"opus --dangerously-skip-permissions\"\n")).contains("inference.model"));
         assert!(refused(&format!("{claude}[inference]\nsource = \"gateway\"\n")).contains("parked"));
+    }
+
+    /// MCR-408: a profile names an endpoint by id; its model is then the
+    /// endpoint's (found and fitted at launch, `inference::Settings::resolve`)
+    #[test]
+    fn an_endpoint_is_named_where_the_adapter_speaks_an_api() {
+        let claude = base("claude", "implementer", "acceptEdits");
+        let p = parse(&format!("{claude}[inference]\nendpoint = \"mermaid\"\nmodel = \"hf.co/org/coder-7B:Q4_K_M\"\n"), Origin::Operator).unwrap();
+        assert_eq!(p.inference.endpoint.as_deref(), Some("mermaid"));
+        // A vendor's name with / or @ (a gateway's), without an endpoint
+        assert!(parse(&format!("{claude}[inference]\nmodel = \"anthropic/claude@v1\"\n"), Origin::Operator).is_ok());
+        assert!(refused(&format!("{claude}[inference]\nendpoint = \"Mermaid Box\"\n")).contains("inference.endpoint"));
+        assert!(refused(&format!("{claude}[inference]\nendpoint = \"m\"\nfallback_model = \"sonnet\"\n")).contains("none with an endpoint"));
+        assert!(refused(&format!("{claude}[inference]\nendpoint = \"m\"\nmodel = \"a b\"\n")).contains("inference.model"));
+        // OpenCode takes a model only with an endpoint
+        let opencode = "id = \"custom@oc\"\nversion = 1\nrole = \"custom\"\nadapter = \"opencode\"\n";
+        assert!(parse(&format!("{opencode}[inference]\nendpoint = \"m\"\nmodel = \"qwen3:8b\"\n"), Origin::Operator).is_ok());
+        assert!(refused(&format!("{opencode}[inference]\nmodel = \"qwen3:8b\"\n")).contains("takes no model"));
+        // Antigravity speaks no endpoint API
+        let agy = "id = \"custom@agy\"\nversion = 1\nrole = \"custom\"\nadapter = \"antigravity\"\n";
+        assert!(refused(&format!("{agy}[inference]\nendpoint = \"m\"\n")).contains("cannot be pointed at an endpoint"));
     }
 
     #[test]
