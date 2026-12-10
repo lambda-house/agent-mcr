@@ -700,6 +700,9 @@ pub struct Link {
     /// Held while the state file is written, never with `state`: the number of
     /// the copy written last. Only writers of the file wait for the disk
     written: Mutex<u64>,
+    /// Hears each renewal on a worker end: whether it took its turn
+    #[cfg(test)]
+    ended: Mutex<Option<std::sync::mpsc::Sender<bool>>>,
     /// The next write of the state file waits for a test's word (`hold_write`)
     #[cfg(test)]
     hold_write: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
@@ -755,7 +758,7 @@ impl Link {
         }
         let open = Arc::new(Open::default());
         let vault = Box::new(Watched { vault, open: open.clone() });
-        let link = Self { dir: dir.to_path_buf(), frozen, names: Mutex::new(None), agent: agent(), vault, open, question_after: Mutex::new(QUESTION_AFTER), warming: std::sync::atomic::AtomicBool::new(false), warmed: AtomicU64::new(0), state: Mutex::new(state), meta: Mutex::new(None), refreshing: Mutex::new(()), keeping: Mutex::new(()), unkept: Mutex::new(None), epoch: AtomicU64::new(0), copies: AtomicU64::new(0), written: Mutex::new(0), #[cfg(test)] hold_write: Mutex::new(None) };
+        let link = Self { dir: dir.to_path_buf(), frozen, names: Mutex::new(None), agent: agent(), vault, open, question_after: Mutex::new(QUESTION_AFTER), warming: std::sync::atomic::AtomicBool::new(false), warmed: AtomicU64::new(0), state: Mutex::new(state), meta: Mutex::new(None), refreshing: Mutex::new(()), keeping: Mutex::new(()), unkept: Mutex::new(None), epoch: AtomicU64::new(0), copies: AtomicU64::new(0), written: Mutex::new(0), #[cfg(test)] ended: Mutex::new(None), #[cfg(test)] hold_write: Mutex::new(None) };
         if decided {
             // Written once, so the decision is the file's from now on
             link.change(|_| {});
@@ -869,6 +872,14 @@ impl Link {
         let (go, wait) = std::sync::mpsc::channel();
         *lock(&self.hold_write) = Some((came, wait));
         (heard, go)
+    }
+
+    /// A renewal on a worker ended, having taken its turn or not
+    #[cfg(test)]
+    fn renewal_ended(&self, took: bool) {
+        if let Some(ended) = lock(&self.ended).as_ref() {
+            let _ = ended.send(took);
+        }
     }
 
     #[cfg(test)]
@@ -1394,6 +1405,8 @@ impl RemoteMcp {
         let (link, spent) = (self.link.clone(), spent.map(str::to_string));
         std::thread::spawn(move || {
             let _ = done.send(link.bearer(spent.as_deref()));
+            #[cfg(test)]
+            link.renewal_ended(true);
         });
         result.recv_timeout(left(until)).unwrap_or_else(|_| Err(self.link.late("renewing the sign-in takes longer than this call may wait")))
     }
@@ -4116,11 +4129,16 @@ pub(crate) mod tests {
         let link = memory.link.clone();
         let renewal = std::thread::spawn(move || link.bearer(None).map(drop));
         began.recv().unwrap();
+        // The look's own renewal is handed to a worker, which waits for the turn the renewal above holds
+        let (ended, worker) = std::sync::mpsc::channel();
+        *lock(&memory.link.ended) = Some(ended);
         memory.looked();
         let problem = &memory.status()["problem"];
         assert_eq!((problem["kind"].as_str(), problem["text"].as_str()), (Some("keychain_question"), Some(Fail::KeychainQuestion.text().as_str())));
         go.send(()).unwrap();
         assert_eq!(renewal.join().unwrap(), Ok(()));
+        // MCR-440: that worker's own vault reads, open, would count as the question (`question_after` is zero)
+        worker.recv_timeout(HEARD).expect("the look's renewal never ended");
         // Answered: the status no longer says so, before any look (review 17872 P3-1)
         assert!(memory.status()["problem"].is_null(), "{}", memory.status());
         assert_eq!(memory.link.snapshot().problem.map(|p| p.kind).as_deref(), Some("keychain_question"));
