@@ -805,16 +805,54 @@ fn read_list(drafts: &Mutex<BTreeMap<String, Draft>>) -> Result<Value, String> {
 #[tauri::command]
 pub async fn harness_list_since(stamp: Option<String>, state: State<'_, HarnessState>) -> Result<Value, String> {
     let drafts = state.drafts.clone();
-    blocking(move || stamped_list(|| read_list(&drafts), stamp.as_deref(), crate::banner::current)).await
+    blocking(move || stamped_list(|| read_list(&drafts), || bounded(read_sign_in, SIGN_IN_WAIT), stamp.as_deref(), crate::banner::current)).await
+}
+
+/// How long a list waits for memory's sign-in after its rows (MCR-427); past
+/// it the list goes without one and the page shows no row's last work call
+const SIGN_IN_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Memory's sign-in now, by the service's `work_sign_in` (which asks memory
+/// nothing: whether the app's connection is up, and the run and sign-in
+/// number); none when memory is off, not connected, or the call fails
+fn read_sign_in() -> Option<String> {
+    let dir = config_dir().ok()?;
+    let reply = Client::connect_with_timeout(&harness::socket(&dir), SIGN_IN_WAIT).ok()?.call(with_window_generation(json!({"op": "work_sign_in"}))).ok()?;
+    sign_in_of(&reply)
+}
+
+/// The sign-in of an `ok` answer, only in the form `work::identity` makes
+/// (`<run>:<number>`); nothing else of the answer goes on to the page
+fn sign_in_of(reply: &Value) -> Option<String> {
+    let text = reply["signIn"].as_str().filter(|_| reply["state"] == "ok")?;
+    let (run, number) = text.split_once(':')?;
+    let ok = text.len() <= 64 && !run.is_empty() && run.bytes().all(|b| b.is_ascii_alphanumeric()) && !number.is_empty() && number.len() <= 20 && number.bytes().all(|b| b.is_ascii_digit());
+    ok.then(|| text.to_string())
+}
+
+/// `read`'s answer if it comes within `wait`, else none: the read goes on
+/// alone (its own socket waits at most `SIGN_IN_WAIT`) and the list is never
+/// held up by it
+fn bounded(read: impl FnOnce() -> Option<String> + Send + 'static, wait: std::time::Duration) -> Option<String> {
+    let (sent, answer) = std::sync::mpsc::channel();
+    std::thread::Builder::new().name("list-sign-in".into()).spawn(move || { let _ = sent.send(read()); }).ok()?;
+    answer.recv_timeout(wait).ok().flatten()
 }
 
 /// The list answer with the banner hold read before and after its rows
 /// (MCR-180): the page opens a clicked session only from rows read after that
 /// click and before any newer one, so a click during the read is never
 /// decided on older rows.
-fn stamped_list(read: impl FnOnce() -> Result<Value, String>, stamp: Option<&str>, hold: impl Fn() -> crate::banner::Snapshot) -> Result<Value, String> {
+///
+/// Memory's sign-in is read after the rows and named with them
+/// (`workSignIn`, MCR-427): the page shows a row's last work call only when it
+/// was made under that one, so a list the service built just before a change
+/// of sign-in shows none of it. It is part of the stamp: a change of it alone
+/// sends the rows again.
+fn stamped_list(read: impl FnOnce() -> Result<Value, String>, sign_in: impl FnOnce() -> Option<String>, stamp: Option<&str>, hold: impl Fn() -> crate::banner::Snapshot) -> Result<Value, String> {
     let before = hold();
-    let (answer, full) = list_since_sized(read()?, stamp)?;
+    let rows = read()?;
+    let (answer, full) = list_since_signed(rows, sign_in().as_deref(), stamp)?;
     // Full list or "unchanged", for the bench (MCR-155)
     crate::app_counters::LIVE_LIST.record(full);
     Ok(with_banner(answer, before.at, &hold()))
@@ -839,6 +877,19 @@ pub fn harness_banner() -> crate::banner::Snapshot {
 #[cfg(test)]
 fn list_since(list: Value, held: Option<&str>) -> Result<Value, String> {
     list_since_sized(list, held).map(|(answer, _)| answer)
+}
+
+/// `list_since_sized` with memory's sign-in read after the rows: named in the
+/// answer and part of its stamp (MCR-427)
+fn list_since_signed(list: Value, sign_in: Option<&str>, held: Option<&str>) -> Result<(Value, Option<usize>), String> {
+    let Some(sign_in) = sign_in else { return list_since_sized(list, held) };
+    // The stamp of these rows under this sign-in: the rows' own, keyed by it
+    let held = held.and_then(|h| h.strip_suffix(&format!("@{sign_in}")));
+    let (mut answer, full) = list_since_sized(list, held)?;
+    let stamp = format!("{}@{sign_in}", answer["stamp"].as_str().unwrap_or_default());
+    answer["stamp"] = json!(stamp);
+    answer["workSignIn"] = json!(sign_in);
+    Ok((answer, full))
 }
 
 /// `list_since`, and the bytes of the list when it is sent in full.
@@ -1898,15 +1949,61 @@ mod tests {
         let now = || hold.borrow().snapshot();
         let rows = || Ok(json!({"sessions": [{"id": "r1", "exit": null}]}));
         // No click during the read: the rows are as new as the click the answer names
-        let quiet = stamped_list(rows, None, now).unwrap();
+        let quiet = stamped_list(rows, || None, None, now).unwrap();
         assert_eq!((quiet["banner"]["at"].as_u64(), quiet["banner"]["rowsAfter"].as_u64()), (Some(10), Some(10)));
         // A click lands while the rows are read: the answer names it, and says the rows are older
         let read = || {
             hold.borrow_mut().click(Some("r3".into()), 20);
             rows()
         };
-        let answer = stamped_list(read, None, now).unwrap();
+        let answer = stamped_list(read, || None, None, now).unwrap();
         assert_eq!((answer["banner"]["at"].as_u64(), answer["banner"]["session"].as_str(), answer["banner"]["rowsAfter"].as_u64()), (Some(20), Some("r3"), Some(10)));
+    }
+
+    /// MCR-427: the list names the memory sign-in read after its rows, so the
+    /// page shows a row's last work call only under the sign-in there was
+    /// then; a change of sign-in alone sends the rows again.
+    #[test]
+    fn a_list_names_the_sign_in_read_after_its_rows_and_a_change_of_it_sends_them_again() {
+        let order = &std::cell::RefCell::new(Vec::new());
+        let now = crate::banner::current;
+        let rows = move || { order.borrow_mut().push("rows"); Ok(json!({"sessions": [{"id": "r1", "exit": null}]})) };
+        let under = move |n: &'static str| move || { order.borrow_mut().push("signIn"); Some(format!("0a1b:{n}")) };
+        let first = stamped_list(rows, under("1"), None, now).unwrap();
+        assert_eq!(*order.borrow(), ["rows", "signIn"], "the sign-in is read after the rows");
+        assert_eq!(first["workSignIn"], "0a1b:1", "{first}");
+        let stamp = first["stamp"].as_str().unwrap().to_string();
+        assert!(stamped_list(rows, under("1"), Some(&stamp), now).unwrap()["sessions"].is_null(), "nothing changed");
+        let again = stamped_list(rows, under("2"), Some(&stamp), now).unwrap();
+        assert_eq!((again["sessions"][0]["id"].clone(), again["workSignIn"].clone()), (json!("r1"), json!("0a1b:2")), "{again}");
+        // No sign-in known: none named, and the rows go again
+        let none = stamped_list(rows, || None, Some(again["stamp"].as_str().unwrap()), now).unwrap();
+        assert!(none.get("workSignIn").is_none() && none["sessions"].is_array(), "{none}");
+    }
+
+    /// MCR-427: the sign-in read never fails or holds up the list. A read
+    /// that does not answer in time, fails, or answers other than a sign-in
+    /// leaves the list without one; only the sign-in's text is passed on.
+    #[test]
+    fn a_sign_in_read_that_fails_is_slow_or_odd_leaves_the_list_without_one() {
+        // Slow: answered once the test has its answer, or after 10 s (a bound that did not hold)
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let started = std::time::Instant::now();
+        let slow = bounded(move || { let _ = wait.recv_timeout(std::time::Duration::from_secs(10)); Some("0a1b:1".into()) }, std::time::Duration::from_millis(20));
+        assert_eq!(slow, None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "it did not wait for the read");
+        drop(go);
+        assert_eq!(bounded(|| Some("0a1b:1".into()), std::time::Duration::from_secs(10)), Some("0a1b:1".into()));
+        // The list goes without it when it is not there
+        let rows = || Ok(json!({"sessions": []}));
+        let answer = stamped_list(rows, || bounded(|| None, std::time::Duration::from_secs(10)), None, crate::banner::current).unwrap();
+        assert!(answer.get("workSignIn").is_none() && answer["sessions"] == json!([]), "{answer}");
+        // Only an `ok` answer's sign-in, of the form `work::identity` makes
+        assert_eq!(sign_in_of(&json!({"state": "ok", "memory": "mcr-agents", "signIn": "9f3c:12"})), Some("9f3c:12".into()));
+        for odd in [json!({"state": "away", "why": "off", "signIn": "9f3c:12"}), json!({"error": "no"}), json!({"state": "ok", "signIn": "9f3c"}), json!({"state": "ok", "signIn": "<b>x</b>:1"}),
+            json!({"state": "ok", "signIn": "9f3c:"}), json!({"state": "ok", "signIn": ":3"}), json!({"state": "ok", "signIn": format!("{}:1", "a".repeat(80))}), json!({"state": "ok", "signIn": 7})] {
+            assert_eq!(sign_in_of(&odd), None, "{odd}");
+        }
     }
 
     /// Where a command file may acknowledge or write to a terminal view
