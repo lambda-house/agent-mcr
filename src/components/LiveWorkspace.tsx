@@ -350,6 +350,8 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   }, [status, foundAgents]);
   /** Still asking the login shell which agents are installed */
   const lookingForAgents = !!status?.agents && foundAgents === null;
+  // A new Supervisor's agent, where the install check says for sure it is missing (review r11): a running one stays reachable
+  const supervisorMissing = !!status?.supervisorAgent && Array.isArray(foundAgents) && !foundAgents.includes(status.supervisorAgent);
   // Which agents are installed, for the start menus: kept for minutes, so a focus asks no shell
   // again; asked again when an install here ended well, which checked afresh (MCR-406 review r1)
   const lookForAgents = useCallback(() => {
@@ -914,6 +916,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     if (openingSupervisor.current) return;
     // Nothing before the status says what the running service starts (review r5)
     if (!status) { setError('The harness service has not answered yet. Try again in a moment.'); return; }
+    if (supervisorMissing) { setError(`${agentLabel(status.supervisorAgent!)} is not installed, so no Supervisor can start. Install it (Settings → Agents), then open the Supervisor again.`); return; }
     if (status.legacyService && !status.supervisorAgent) { setError('The running harness service starts no Supervisor with this build. Restart it from Settings → Harnesses → Background processes.'); return; }
     openingSupervisor.current = true;
     setStarting(true); setError('');
@@ -1278,8 +1281,8 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
         </div>
       ))}
       {(supervisor || supervisionOn) && <div className={`hs-supervisor${supervisor ? ' running' : ''}${supervisor && supervisor.id === selected ? ' selected' : ''}${supervisor && needsYou(supervisor) ? ' needs-you' : ''}${supervisorColour ? ' tagged' : ''}`} style={tileStyle(supervisorColour)}>
-        <button type="button" className="hs-supervisor-open" disabled={!status || starting || (!supervisor && !status.supervisorAgent)} onClick={() => void openSupervisor()}
-          title={`Supervisor: ${agentLabel(supervisor?.meta.profile ?? status?.supervisorAgent ?? 'none')}. It sees and directs the other sessions. Only you can answer their permission prompts. Its agent is the supervisor role's, in Settings → Roles.`}>
+        <button type="button" className="hs-supervisor-open" disabled={!status || starting || (!supervisor && (!status.supervisorAgent || supervisorMissing))} onClick={() => void openSupervisor()}
+          title={`Supervisor: ${agentLabel(supervisor?.meta.profile ?? status?.supervisorAgent ?? 'none')}${!supervisor && supervisorMissing ? ', not installed' : ''}. It sees and directs the other sessions. Only you can answer their permission prompts. Its agent is the supervisor role's, in Settings → Roles.`}>
           <Radar size={15}/>
           <span className="hs-item-text">
             <strong>{supervisor ? 'Supervisor' : 'Open supervisor'}{supervisor && <span className={`hs-dot ${hostedState(supervisor)}`} aria-label={STATE_LABEL[hostedState(supervisor)]}/>}</strong>

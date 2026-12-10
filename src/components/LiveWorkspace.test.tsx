@@ -461,6 +461,20 @@ describe('Live workspace', () => {
     expect(host.textContent).toContain('Fixing tests');
   });
 
+  // Review r11: a new Supervisor needs its agent; the install check that found it missing for sure says so
+  it('opens no new Supervisor whose agent the install check found missing', async () => {
+    vi.mocked(harnessApi.installedAgents).mockResolvedValue(['codex']);
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    const open = host.querySelector('.hs-supervisor-open') as HTMLButtonElement;
+    expect(open.disabled).toBe(true);
+    expect(open.getAttribute('title')).toContain('Supervisor: Claude Code, not installed');
+    expect(harnessApi.supervisor).not.toHaveBeenCalled();
+    // When the check cannot tell (PATH reads the folder), it is offered
+    vi.mocked(harnessApi.installedAgents).mockResolvedValue(null);
+    await act(async () => window.dispatchEvent(new Event('focus'))); await flush();
+    expect((host.querySelector('.hs-supervisor-open') as HTMLButtonElement).disabled).toBe(false);
+  });
+
   // Owner, 10 Dec 2026 (MCR-406): the "+" menu offers what is installed, and only the terminal when nothing is
   describe('offers only installed agents', () => {
     const plus = async () => {
