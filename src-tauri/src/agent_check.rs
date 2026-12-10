@@ -398,7 +398,8 @@ pub fn check_in(argv: &[String], nonce: &str, shell: &str, home: Option<&Path>, 
     let real_home = home;
     let home = home.filter(|_| line_shell == "bash");
     // Read from the folder the line runs in: an entry that is not absolute (or empty), and `~` but in bash
-    answer.by_folder = path.split(':').any(|entry| !entry.starts_with('/') && !(line_shell == "bash" && entry.starts_with('~')));
+    // A PATH longer than the search reads is no answer either: a miss may sit past its end (review r8)
+    answer.by_folder = path.split(':').count() > MAX_ENTRIES || path.split(':').any(|entry| !entry.starts_with('/') && !(line_shell == "bash" && entry.starts_with('~')));
     answer.profile = profile_file(line_shell).to_owned();
     answer.installs = offers(System::Unix, |needs| search(&path, needs.program(), home).is_some());
     let functions = &functions;
@@ -479,7 +480,7 @@ pub fn windows_check_in(path: &str, pathext: &str, folder: Option<&Path>, places
     answer.ended = true;
     // An entry that is not a whole path (`node_modules\.bin`) is read from
     // the folder the line runs in (review r2, 3)
-    answer.by_folder = path.split(';').map(|e| e.trim().trim_matches('"')).filter(|e| !e.is_empty()).any(|e| !windows_absolute(e));
+    answer.by_folder = path.split(';').count() > MAX_ENTRIES || path.split(';').map(|e| e.trim().trim_matches('"')).filter(|e| !e.is_empty()).any(|e| !windows_absolute(e));
     for found in &mut answer.agents {
         found.path = windows_search_in(path, pathext, program(found.id), folder, is_file).map(|p| p.display().to_string());
     }
@@ -628,12 +629,12 @@ fn offered_from(check: &Check) -> Option<Vec<&'static str>> {
     (!check.by_folder).then(|| here(check))
 }
 
-/// What the kept answer (asked for no folder, younger than `READY_FOR`)
-/// says is installed, with each version it read; never asks the shell
 /// The agents the kept check found, each with its version, and whether its
 /// PATH reads the working folder (`Check::by_folder`): then a miss is unknown
 pub type KeptFound = (Vec<(&'static str, Option<String>)>, bool);
 
+/// What the kept answer (asked for no folder, younger than `READY_FOR`)
+/// says is installed, with each version it read; never asks the shell
 pub fn kept_versions() -> Option<KeptFound> {
     kept().map(|check| (check.agents.iter().filter(|f| f.here()).map(|f| (f.id, f.version.clone())).collect(), check.by_folder))
 }
@@ -782,6 +783,10 @@ mod tests {
         assert!(!windows_check("C:\\Tools;\\\\srv\\bin", ".EXE", |_| Vec::new(), |_: &Path| false).by_folder);
         let project = windows_check("C:\\Tools;node_modules\\.bin", ".EXE", |_| Vec::new(), |_: &Path| false);
         assert!(project.by_folder && offered_from(&project).is_none());
+        // A PATH longer than the search reads: a miss may sit past its end (review r8)
+        let long = vec!["C:\\T"; MAX_ENTRIES + 1].join(";");
+        assert!(windows_check(&long, ".EXE", |_| Vec::new(), |_: &Path| false).by_folder);
+        assert!(!windows_check(&vec!["C:\\T"; MAX_ENTRIES].join(";"), ".EXE", |_| Vec::new(), |_: &Path| false).by_folder);
         let none = windows_check("", "", |_| Vec::new(), |_: &Path| false);
         assert_eq!(none.installs.iter().find(|o| o.install.id == "codex-npm-windows").map(|o| o.ready), Some(false));
         assert_eq!(windows_places("codex", None, Some(Path::new("C:\\A")), Some(Path::new("C:\\L"))), [Path::new("C:\\A").join("npm").join("codex.cmd"), Path::new("C:\\L").join("Programs").join("OpenAI").join("Codex").join("bin").join("codex.exe")]);

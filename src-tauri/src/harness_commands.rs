@@ -319,19 +319,18 @@ struct LaunchChoices {
 /// agent this build gives the seat (review r5). All return once the service
 /// is this build's
 fn launch_choices(settings: &Value, role_agent: Option<String>, picker: Vec<Value>) -> LaunchChoices {
-    let Some(supervisor) = settings.get("supervisorProfile") else {
+    // Its `supervisorProfile` marks an older service; what it names is not offered (review r8)
+    if settings.get("supervisorProfile").is_none() {
         return LaunchChoices { profiles: json!(crate::agents::profiles()), supervisor_agent: json!(role_agent), agent_profiles: picker, legacy: false };
-    };
+    }
     let now = crate::agents::profiles();
     let same_line = |p: &Value| now.iter().any(|n| p["id"] == n.id && p["command"] == n.command);
     let enabled: Vec<Value> = settings["profiles"].as_array().into_iter().flatten().filter(|p| same_line(p)).cloned().collect();
-    let on = |a: &str| enabled.iter().any(|p| p["id"] == a);
     // No role: that service reads a role from its own files when it starts one, so what this page
-    // checked is not what it would start (review r5). And a Supervisor only on an agent this build
-    // gives the seat: a new one is never a bare Pi or Codex
-    let seat = |s: &&str| on(s) && crate::agents::adapters().any(|a| a.id() == *s && crate::agents::Facts::can_supervise(a));
-    let supervisor_agent = supervisor.as_str().filter(seat).map_or(Value::Null, |s| json!(s));
-    LaunchChoices { profiles: Value::Array(enabled), supervisor_agent, agent_profiles: Vec::new(), legacy: true }
+    // checked is not what it would start (review r5). And no new Supervisor: that service starts one
+    // bare, outside its role's rules (its executor limit among them), so only a service that starts
+    // the role creates one (review r8). A Supervisor already running stays reachable on the page
+    LaunchChoices { profiles: Value::Array(enabled), supervisor_agent: Value::Null, agent_profiles: Vec::new(), legacy: true }
 }
 
 /// The service's settings when it runs: what decides which features are in
@@ -1786,7 +1785,8 @@ mod tests {
         assert_eq!(then.profiles.as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect::<Vec<_>>(), ["claude", "pi", "shell"]);
         assert!(then.agent_profiles.is_empty(), "no role: that service reads it from its own files when it starts it (review r5)");
         let claude_seat = json!({"profiles": [line("claude"), line("pi")], "supervisorProfile": "claude"});
-        assert_eq!(launch_choices(&claude_seat, None, picker.clone()).supervisor_agent, "claude", "the agent that service starts, never this build's role");
+        // Not even on Claude: that service would start it bare, outside the role's limits (review r8)
+        assert!(launch_choices(&claude_seat, Some("claude".into()), picker.clone()).supervisor_agent.is_null());
         let agy = json!({"profiles": [line("claude"), {"id": "antigravity", "command": "agy --mode auto"}], "supervisorProfile": "antigravity"});
         assert!(launch_choices(&agy, None, Vec::new()).supervisor_agent.is_null(), "no Supervisor on a line this build would not start");
         // ... and with no Supervisor chosen there, none is offered

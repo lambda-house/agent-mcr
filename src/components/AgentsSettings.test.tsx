@@ -83,7 +83,13 @@ describe('Settings → Agents (MCR-406)', () => {
     await act(async () => root.render(<AgentsSettings/>)); await flush();
     expect(host.textContent).toContain('Per project');
     expect(host.textContent).not.toContain('Not installed');
-    expect([...host.querySelectorAll('a')].some(a => a.textContent === 'Install guide')).toBe(false);
+    expect([...host.querySelectorAll('a')].some(a => a.textContent === 'Install guide')).toBe(false);    // A copy off PATH too: per project still leads, the copy is detail (review r8)
+    act(() => root.unmount()); root = createRoot(host);
+    const both: AgentFound = { ...missing('opencode'), elsewhere: { path: '/Users/me/.local/bin/opencode', line: 'export PATH=x' } };
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue({ ...answer([found('claude'), both]), byFolder: true, profile: '~/.zshrc' });
+    await act(async () => root.render(<AgentsSettings/>)); await flush();
+    expect(host.textContent).not.toContain('Not on PATH');
+    expect([...host.querySelectorAll('span')].find(x => x.textContent === 'Per project' && x.title.includes('/Users/me/.local/bin/opencode'))).toBeDefined();
   });
 
   it('says it is checking, and could not check, rather than not installed', async () => {

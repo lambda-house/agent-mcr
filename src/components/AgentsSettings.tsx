@@ -57,13 +57,15 @@ export const AgentsSettings: React.FC = () => {
     if (!a.program) return <span>Always there</span>;
     const found = check?.agents.find(f => f.id === a.id);
     if (found && (found.path || found.function)) return <span title={found.path ?? 'a zsh function'}>Installed{found.version ? ` ${found.version}` : ''}</span>;
-    // Installed, but where no session's line looks (review r4): the fix is a PATH line, not an install
+    // PATH reads the working folder, or is longer than the check reads: a miss here may be found where the
+    // session starts (review r7, 3), so this comes before any copy off PATH, kept as detail (review r8)
+    const offPath = found?.elsewhere ? (check?.profile ? `Add this line to ${check.profile}: ${found.elsewhere.line}` : `Run this once in PowerShell: ${found.elsewhere.line}`) : '';
+    if (done && check?.byFolder) return <span title={`Your PATH looks in the project folder, or is too long to read whole: each start checks in its folder.${found?.elsewhere ? ` Another copy is at ${found.elsewhere.path}, not on PATH. ${offPath}` : ''}`}>Per project</span>;
+    // Installed, but where no session's line looks (review r4): the fix is a PATH line, not an install.
     // On Windows (no profile) the line is a one-time PowerShell command that sets the user PATH (review r5)
-    if (found?.elsewhere) return <span title={check?.profile ? `Add this line to ${check.profile}: ${found.elsewhere.line}` : `Run this once in PowerShell: ${found.elsewhere.line}`}>Not on PATH: {found.elsewhere.path}</span>;
+    if (found?.elsewhere) return <span title={offPath}>Not on PATH: {found.elsewhere.path}</span>;
     if (checking) return <span role="status">Checking…</span>;
     if (!done) return <span>Could not check</span>;
-    // PATH reads the working folder: not found here may be found in a project (review r7, 3)
-    if (check?.byFolder) return <span title="Your PATH looks in the project folder: it is checked when a session starts there">Per project</span>;
     return <span>Not installed{a.installDocs && <> · <a href={a.installDocs} onClick={e => { e.preventDefault(); void openExternal(a.installDocs!).catch(() => {}); }}>Install guide</a></>}</span>;
   };
   return (
