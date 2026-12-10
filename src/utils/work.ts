@@ -138,19 +138,34 @@ export function jiraUrl(labels: readonly string[]): string | undefined {
   return key ? JIRA_BROWSE + key : undefined;
 }
 
-/** The project the pane shows, kept for this viewer; `main` until one is typed */
-const PROJECT_KEY = 'hs-work-project';
+/**
+ * The project the pane shows and the sign-in it was chosen under (`signIn` of
+ * the service's answers: the run of the service and its sign-in number), kept
+ * for this viewer. The project is read under that sign-in only: at any other,
+ * the service answers `changed` and asks memory nothing, and the pane drops
+ * the choice (`project: null`) until a project is chosen again. `signIn` is
+ * unset until the first answer read for the choice names it. With nothing
+ * kept, the project is `main`.
+ */
+export interface WorkChoice { project: string | null; signIn?: string }
+const CHOICE_KEY = 'hs-work-choice';
 export const DEFAULT_PROJECT = 'main';
 /** The names the service takes (`work.rs`, teob memory's own rule): checked here too, so a typo is said at once */
 export const projectNameOk = (name: string) => /^[a-z0-9][a-z0-9._-]{0,39}$/.test(name);
 
-export function keptProject(): string {
+export function keptChoice(): WorkChoice {
   try {
-    const kept = localStorage.getItem(PROJECT_KEY) ?? '';
-    return projectNameOk(kept) ? kept : DEFAULT_PROJECT;
-  } catch { return DEFAULT_PROJECT; }
+    const kept = JSON.parse(localStorage.getItem(CHOICE_KEY) ?? 'null') as unknown;
+    if (kept && typeof kept === 'object') {
+      const { project, signIn } = kept as Record<string, unknown>;
+      // Dropped at a change of sign-in: none until one is chosen
+      if (project === null) return { project: null };
+      if (typeof project === 'string' && projectNameOk(project)) return { project, ...typeof signIn === 'string' && signIn ? { signIn } : {} };
+    }
+  } catch { /* none kept that can be read */ }
+  return { project: DEFAULT_PROJECT };
 }
 
-export function keepProject(name: string): void {
-  try { localStorage.setItem(PROJECT_KEY, name); } catch { /* kept for this window only */ }
+export function keepChoice(choice: WorkChoice): void {
+  try { localStorage.setItem(CHOICE_KEY, JSON.stringify(choice)); } catch { /* kept for this window only */ }
 }

@@ -1,5 +1,6 @@
+// @vitest-environment happy-dom
 import { describe, expect, it } from 'vitest';
-import { JIRA_BROWSE, jiraKey, jiraUrl, waitsFor, workGroups, type WorkProject, type WorkRow } from './work';
+import { JIRA_BROWSE, jiraKey, jiraUrl, keepChoice, keptChoice, waitsFor, workGroups, type WorkProject, type WorkRow } from './work';
 
 const row = (id: string, extra: Partial<WorkRow> = {}): WorkRow => ({ id, title: `Title ${id}`, kind: 'task', status: 'open', priority: 2, labels: [], created: 1, ...extra });
 const why = (id: string, extra = {}) => ({ id, parked: false, waitingFor: [], claim: null, gates: [], failed: [], ...extra });
@@ -52,5 +53,21 @@ describe('jira link', () => {
     for (const label of hostile) expect(jiraUrl([label]), label).toBeUndefined();
     // The first label that is a key wins; the others are not looked at
     expect(jiraUrl(['jira:javascript:x', 'jira:MEM-519', 'jira:MCR-1'])).toBe('https://teob.atlassian.net/browse/MEM-519');
+  });
+});
+
+describe('kept choice', () => {
+  it('is the project with the sign-in it was chosen under; dropped is none; anything else is main', () => {
+    keepChoice({ project: 'teob-lean', signIn: 'run-a:1' });
+    expect(keptChoice()).toEqual({ project: 'teob-lean', signIn: 'run-a:1' });
+    // Dropped at a change of sign-in: no project, not main
+    keepChoice({ project: null });
+    expect(keptChoice()).toEqual({ project: null });
+    for (const kept of ['teob-lean', '{"project":"../x"}', '{"project":3}', 'null', '[]']) {
+      localStorage.setItem('hs-work-choice', kept);
+      expect(keptChoice(), kept).toEqual({ project: 'main' });
+    }
+    localStorage.removeItem('hs-work-choice');
+    expect(keptChoice()).toEqual({ project: 'main' });
   });
 });

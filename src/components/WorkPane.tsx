@@ -8,7 +8,7 @@ import { isTauri, openExternal } from '../utils/tauri';
 import { formatAge } from '../utils/agent';
 import { sharedPoll } from '../utils/sharedPoll';
 import { FEATURE, useFeature } from '../utils/features';
-import { WORK_GROUPS, jiraKey, jiraLabel, jiraUrl, keepProject, keptProject, projectNameOk, waitsFor, workGroups, type WorkAway, type WorkItem, type WorkLine, type WorkProject } from '../utils/work';
+import { WORK_GROUPS, jiraKey, jiraLabel, jiraUrl, keepChoice, keptChoice, projectNameOk, waitsFor, workGroups, type WorkAway, type WorkItem, type WorkLine, type WorkProject } from '../utils/work';
 import { FeatureGate } from './FeaturesSettings';
 import '../styles/harness.css';
 import '../styles/work.css';
@@ -20,26 +20,53 @@ import '../styles/work.css';
 // link is a row's Jira issue: `jiraUrl` builds it from the fixed site and a key
 // that passes `JIRA_KEY` (owner's decision on the review of PR #95: "keep both"),
 // and the click opens it with `openExternal` (http, https and mailto only).
+//
+// One sign-in for everything the pane shows (review 19220 P2). A project is
+// chosen under a sign-in (`chosenUnder`, the `signIn` of the rows shown when
+// it was typed, else of its first answer) and kept with it; every read names
+// it, and the service asks memory nothing under another (`changed`). At a
+// change, seen by a read or by an opened row, the choice, the rows and the
+// opened row go and nothing more is read (the poll asks nothing) until a
+// project is chosen again. The service keeps answers per sign-in (`work.rs`).
 
 const err = (e: unknown) => e instanceof Error ? e.message : String(e);
 const READ_EVERY_MS = 30_000;
 
 interface WorkFeed {
-  project: string;
+  /** None: dropped at a change of sign-in, until one is chosen */
+  project: string | null;
+  /** The sign-in the project was chosen under; unset until an answer names it */
+  chosenUnder?: string;
+  /** The project was dropped because memory's sign-in changed */
+  dropped: boolean;
   answer: WorkProject | WorkAway | null;
   error: string;
 }
 
-export const useWork = create<WorkFeed>(() => ({ project: keptProject(), answer: null, error: '' }));
+/** What the pane starts with: the choice kept for this viewer */
+export function initialWork(): WorkFeed {
+  const { project, signIn } = keptChoice();
+  return { project, chosenUnder: signIn, dropped: project === null, answer: null, error: '' };
+}
 
-/** Read the project the pane shows; only the newest read changes what is shown */
+export const useWork = create<WorkFeed>(initialWork);
+
+/** Read the project the pane shows, under the sign-in it was chosen under; only the newest read changes what is shown */
 let asked = 0;
 export async function refreshWork(): Promise<void> {
-  const project = useWork.getState().project;
+  const { project, chosenUnder } = useWork.getState();
+  // None chosen under this sign-in: nothing is asked
+  if (!project) return;
   const mine = ++asked;
   try {
-    const answer = await harnessApi.work(project);
+    const answer = await harnessApi.work(project, chosenUnder);
     if (mine !== asked) return;
+    if (answer.state === 'changed' || (answer.state === 'ok' && chosenUnder && answer.signIn !== chosenUnder)) { dropProject(); return; }
+    // The first answer for a choice names the sign-in it is kept with
+    if (answer.state === 'ok' && !chosenUnder && answer.signIn) {
+      keepChoice({ project, signIn: answer.signIn });
+      useWork.setState({ chosenUnder: answer.signIn });
+    }
     useWork.setState(held => ({ answer: keepSame(held.answer, answer), error: '' }));
   } catch (e) {
     // What was shown is not shown under a failed read: it may be another sign-in's
@@ -49,11 +76,20 @@ export async function refreshWork(): Promise<void> {
 
 const useWorkPoll = sharedPoll(refreshWork, READ_EVERY_MS);
 
-/** Show another project: kept for this viewer, read at once */
+/** Show another project: chosen under the sign-in of the rows shown, kept for this viewer, read at once */
 export function showProject(name: string): void {
-  keepProject(name);
-  useWork.setState({ project: name, answer: null, error: '' });
+  const shown = useWork.getState().answer;
+  const chosenUnder = shown?.state === 'ok' ? shown.signIn : undefined;
+  keepChoice({ project: name, ...chosenUnder ? { signIn: chosenUnder } : {} });
+  useWork.setState({ project: name, chosenUnder, dropped: false, answer: null, error: '' });
   void refreshWork();
+}
+
+/** Memory's sign-in changed: the choice, the rows and the opened row go, and no read is answered or asked until a project is chosen */
+export function dropProject(): void {
+  asked++;
+  keepChoice({ project: null });
+  useWork.setState({ project: null, chosenUnder: undefined, dropped: true, answer: null, error: '' });
 }
 
 const AWAY: Record<WorkAway['state'], string> = {
@@ -82,10 +118,9 @@ function Opened({ project, id, signIn }: { project: string; id: string; signIn?:
     harnessApi.workItem(project, id, signIn ?? '').then(r => {
       if (!live) return;
       // Read, or asked, under another sign-in than the rows around it: none of it is
-      // shown, the rows (and this opened row with them) go, and they are read again
+      // shown, and the project chosen under the rows' sign-in goes with them
       if (r.state === 'changed' || (r.state === 'ok' && r.signIn !== signIn)) {
-        useWork.setState({ answer: null, error: '' });
-        void refreshWork();
+        dropProject();
         return;
       }
       setShown(r);
@@ -161,10 +196,10 @@ export function WorkPanel() {
   const shown = useSurfaceShown() && (pane?.visible ?? true);
   useEffect(() => { if (!isTauri()) useWork.setState({ error: 'Open the desktop app to see the work graph.' }); }, []);
   useWorkPoll(memoryOn && shown && isTauri());
-  const { project, answer, error } = useWork();
-  const [draft, setDraft] = useState(project);
+  const { project, dropped, answer, error } = useWork();
+  const [draft, setDraft] = useState(project ?? '');
   const [typo, setTypo] = useState('');
-  useEffect(() => setDraft(project), [project]);
+  useEffect(() => setDraft(project ?? ''), [project]);
   const show = () => {
     const name = draft.trim();
     if (!projectNameOk(name)) { setTypo('A project’s name has lower-case letters, digits and . _ - only, at most 40'); return; }
@@ -187,6 +222,7 @@ export function WorkPanel() {
         {/* Keyed by its sign-in: rows opened under another sign-in close */}
         {answer?.state === 'ok' ? <Project key={answer.signIn ?? ''} answer={answer}/>
           : answer ? <p className="hs-empty">{AWAY[answer.state]}</p>
+          : !project ? <p className="hs-empty">{dropped ? 'Memory’s sign-in changed since the project was chosen, so it is no longer read. Type the project to read under this sign-in.' : 'Type a project to read.'}</p>
           : !error && <p className="hs-empty">Reading {project}…</p>}
       </>}
     </div>

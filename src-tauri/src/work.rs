@@ -14,9 +14,12 @@
 //! days. An answer that does not have the work graph's shape is refused
 //! whole (`checked`), never shown in part. The answer is kept `FRESH` per
 //! sign-in and project, a failure `AFTER_FAIL`, so a pane that polls asks the
-//! memory service at most twice a minute; an answer read across a change of
-//! sign-in is not shown. `item` reads one item with `work_show` when the
-//! person opens its row, not kept.
+//! memory service at most twice a minute. The page names the sign-in it chose
+//! the project under (`signIn` of an earlier answer: this run of the service
+//! and its sign-in number); under another, and for a read across a change of
+//! sign-in, the answer is `changed`, memory is asked nothing more and the page
+//! drops the project (WorkPane.tsx). `item` reads one item with `work_show`
+//! when the person opens its row, under its rows' sign-in only, not kept.
 //!
 //! What memory returns is data: plain text for the page, never a command, a
 //! link or a click. Every string is cut to a bound, every list too.
@@ -69,11 +72,21 @@ pub struct Cache {
     fresh: AtomicU64,
     /// How long a failure is said again, ms (`AFTER_FAIL`; tests shorten it)
     after_fail: AtomicU64,
+    /// How many reads wait for their turn (`one_read`), for the tests to wait on
+    #[cfg(test)]
+    pub(crate) waiting: AtomicU64,
 }
 
 impl Default for Cache {
     fn default() -> Self {
-        Self { kept: Mutex::new(Vec::new()), reading: Mutex::new(()), fresh: AtomicU64::new(FRESH.as_millis() as u64), after_fail: AtomicU64::new(AFTER_FAIL.as_millis() as u64) }
+        Self {
+            kept: Mutex::new(Vec::new()),
+            reading: Mutex::new(()),
+            fresh: AtomicU64::new(FRESH.as_millis() as u64),
+            after_fail: AtomicU64::new(AFTER_FAIL.as_millis() as u64),
+            #[cfg(test)]
+            waiting: AtomicU64::new(0),
+        }
     }
 }
 
@@ -87,14 +100,19 @@ struct Kept {
 impl Cache {
     /// The right to ask memory for the app, waited for until `until`
     fn one_read(&self, until: Instant) -> Option<std::sync::MutexGuard<'_, ()>> {
-        loop {
+        #[cfg(test)]
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        let turn = loop {
             match self.reading.try_lock() {
-                Ok(held) => return Some(held),
-                Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
-                Err(std::sync::TryLockError::WouldBlock) if Instant::now() >= until => return None,
+                Ok(held) => break Some(held),
+                Err(std::sync::TryLockError::Poisoned(e)) => break Some(e.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) if Instant::now() >= until => break None,
                 Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
             }
-        }
+        };
+        #[cfg(test)]
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
+        turn
     }
     fn get(&self, sign_in: u64, project: &str) -> Option<Result<Value, String>> {
         let fresh = Duration::from_millis(self.fresh.load(Ordering::Relaxed));
@@ -280,9 +298,11 @@ fn why_not_ready(blocked: &Value) -> Result<Value, String> {
     }))
 }
 
-/// The project for the Work pane: `{state: "ok", items, blocked, ...}`, or the
+/// The project for the Work pane: `{state: "ok", items, blocked, ...}`, the
 /// state of a memory that cannot be asked (`off`, `not_connected`,
-/// `signed_out`). An error is a read that failed or an answer of another shape.
+/// `signed_out`), or `changed`: the project was chosen under another sign-in
+/// (`signIn`), or the sign-in changed during the read. An error is a read that
+/// failed or an answer of another shape.
 pub fn read(memory: &Memory, req: &Value) -> Result<Value, String> {
     let project = project_of(req)?;
     // A memory that is off or not connected says so at once, kept answers or not
@@ -290,6 +310,13 @@ pub fn read(memory: &Memory, req: &Value) -> Result<Value, String> {
         return away(&fail, &project).ok_or_else(|| failed("The project could not be read", fail));
     }
     let sign_in = memory.sign_in_number();
+    // The sign-in the page chose the project under: under another, memory is
+    // asked nothing and nothing kept is given (review 19220 P2). None named: a
+    // project just chosen, read under the sign-in there is
+    let chosen = &req["signIn"];
+    if !(chosen.is_null() || *chosen == "") && chosen.as_str() != Some(identity(sign_in).as_str()) {
+        return Ok(rows_changed(&project));
+    }
     let kept = |sign_in| kept_under(memory, sign_in, &project);
     if let Some(kept) = kept(sign_in) {
         return kept;
@@ -308,7 +335,7 @@ pub fn read(memory: &Memory, req: &Value) -> Result<Value, String> {
     // Read across a disconnect or another sign-in: not shown and not kept, under
     // either, and said so whatever the read answered
     if memory.sign_in_number() != sign_in {
-        return Err(CHANGED.into());
+        return Ok(rows_changed(&project));
     }
     let answer = match asked {
         // Memory that cannot be asked says so at once, every time
@@ -329,7 +356,7 @@ pub fn read(memory: &Memory, req: &Value) -> Result<Value, String> {
 /// a disconnect between reading the number and the lookup shows nothing of it
 fn kept_under(memory: &Memory, sign_in: u64, project: &str) -> Option<Result<Value, String>> {
     let kept = memory.work.get(sign_in, project)?;
-    Some(if memory.sign_in_number() == sign_in { kept } else { Err(CHANGED.into()) })
+    Some(if memory.sign_in_number() == sign_in { kept } else { Ok(rows_changed(project)) })
 }
 
 /// A call to memory only while some of the read's time is left. A
@@ -352,13 +379,11 @@ fn identity(sign_in: u64) -> String {
     format!("{}:{sign_in}", RUN.get_or_init(crate::runner::random_id))
 }
 
-/// The answer for a row whose rows were read under another sign-in: the page
-/// drops the rows and reads them again
+/// The answer for a read or a row under another sign-in than the page's: the
+/// page drops the project chosen under its own, its rows and its opened row
 fn rows_changed(project: &str) -> Value {
     json!({"state": "changed", "memory": DEFAULT_MEMORY, "project": project})
 }
-
-const CHANGED: &str = "Memory's sign-in changed while the project was read: it is read again at the next look";
 
 /// The two reads, one after the other, both answered by `until`, and the
 /// answer made of them; `Ok(Err(state))` for a memory that cannot be asked
@@ -467,11 +492,13 @@ pub fn item(memory: &Memory, req: &Value) -> Result<Value, String> {
     // The row already shows the rest; the issue's "opening a row reads work_show
     // (body, comments, links)": the body, never the close reason
     let item = json!({"id": raw["id"], "body": text(&raw["body"], BODY_MAX)});
-    // A list that is there and is no list is refused, not read as empty
-    let list = |field: &str| match &shown[field] {
-        Value::Null => Ok(Vec::new()),
-        Value::Array(all) => Ok(all.clone()),
-        _ => Err(malformed(TOOL, &format!("{field} that are no list"))),
+    // The work graph writes both as lists: one that is not there is none; one
+    // that is there and is no list, `null` included, is refused, never read as
+    // empty (review 19220 P3)
+    let list = |field: &str| match shown.get(field) {
+        None => Ok(Vec::new()),
+        Some(Value::Array(all)) => Ok(all.clone()),
+        Some(_) => Err(malformed(TOOL, &format!("{field} that are no list"))),
     };
     let comments = list("comments")?;
     let earlier = comments.len().saturating_sub(COMMENTS_MAX);
@@ -658,6 +685,15 @@ mod tests {
         rig.hang(false);
     }
 
+    /// Wait for `done`, for five seconds at most
+    fn until(done: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(Instant::now() < end, "waited in vain");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// The request to open a row, under the sign-in its rows were read with
     fn opened(rig: &Rig, id: &str) -> Value {
         json!({"project": "main", "id": id, "signIn": identity(rig.memory.sign_in_number())})
@@ -704,25 +740,23 @@ mod tests {
     fn a_row_opened_while_another_read_asks_sends_nothing_to_a_sign_in_that_came_meanwhile() {
         let rig = connected();
         rig.memory.work.fresh.store(0, Ordering::Relaxed);
-        // A read of the rows holds the turn; the row is opened under account A and waits for it
-        rig.slow_tool("work_list", Duration::from_millis(600));
+        // A read of the rows holds the turn (its work_list is out); the row is opened under account A
+        rig.slow_tool("work_list", Duration::from_millis(1500));
         let memory = rig.memory.clone();
         let rows = std::thread::spawn(move || read(&memory, &json!({"project": "main"})));
-        std::thread::sleep(Duration::from_millis(100));
+        until(|| rig.sent("work_list") == 1);
         let memory = rig.memory.clone();
         let req = opened(&rig, "w-12");
         let row = std::thread::spawn(move || item(&memory, &req));
-        std::thread::sleep(Duration::from_millis(100));
-        // Account B connects while the row waits
+        // Account B connects only once the row waits for the turn (review 19220 P3)
+        until(|| rig.memory.work.waiting.load(Ordering::SeqCst) == 1);
         rig.memory.disconnect();
         rig.sign_in();
-        let b_from = rig.calls("work_show").len();
         let _ = rows.join().unwrap();
         assert_eq!(row.join().unwrap().unwrap(), rows_changed("main"));
         rig.slow_tool("work_list", Duration::ZERO);
-        // B got no work_show, so neither A's project nor A's item id
-        assert_eq!(rig.calls("work_show").len(), b_from);
-        assert_eq!(b_from, 0);
+        // Nothing of the row reached the memory service, with B's token or A's: counted before authentication
+        assert_eq!(rig.sent("work_show"), 0);
         // The rows read meanwhile were not shown either; read again, they are B's
         assert_eq!(read(&rig.memory, &json!({"project": "main"})).unwrap()["state"], "ok");
     }
@@ -734,6 +768,14 @@ mod tests {
         for (field, value) in [("comments", json!("none")), ("comments", json!({"a": 1})), ("links", json!(3)), ("links", json!("w-21"))] {
             let mut shown = json!({"item": item_ok, "comments": [], "links": []});
             shown[field] = value;
+            rig.answer("work_show", ok(shown));
+            let error = item(&rig.memory, &opened(&rig, "w-12")).unwrap_err();
+            assert!(error.contains(&format!("{field} that are no list")), "{error}");
+        }
+        // There and null: refused too (review 19220 P3). The work graph writes both as lists
+        for field in ["comments", "links"] {
+            let mut shown = json!({"item": item_ok, "comments": [], "links": []});
+            shown[field] = Value::Null;
             rig.answer("work_show", ok(shown));
             let error = item(&rig.memory, &opened(&rig, "w-12")).unwrap_err();
             assert!(error.contains(&format!("{field} that are no list")), "{error}");
@@ -921,7 +963,27 @@ mod tests {
         assert!(kept_under(&rig.memory, second, "main").unwrap().is_ok());
         rig.memory.disconnect();
         rig.sign_in();
-        assert_eq!(kept_under(&rig.memory, second, "main").unwrap().unwrap_err(), CHANGED);
+        assert_eq!(kept_under(&rig.memory, second, "main").unwrap().unwrap(), rows_changed("main"));
+    }
+
+    /// Review 19220 P2: the page names the sign-in its project was chosen
+    /// under; under another, memory is asked nothing, kept answers included
+    #[test]
+    fn a_project_chosen_under_another_sign_in_is_not_read() {
+        let rig = connected();
+        let a = read(&rig.memory, &json!({"project": "a-secret-plan"})).unwrap()["signIn"].clone();
+        assert_eq!(read(&rig.memory, &json!({"project": "a-secret-plan", "signIn": a})).unwrap()["state"], "ok");
+        rig.memory.disconnect();
+        rig.sign_in();
+        let sent = rig.sent("work_list");
+        assert_eq!(read(&rig.memory, &json!({"project": "a-secret-plan", "signIn": a})).unwrap(), rows_changed("a-secret-plan"));
+        // Another run of the service, or a sign-in the page made up
+        assert_eq!(read(&rig.memory, &json!({"project": "a-secret-plan", "signIn": "another-run:0"})).unwrap(), rows_changed("a-secret-plan"));
+        assert_eq!(rig.sent("work_list"), sent);
+        // A project chosen now, with no sign-in named yet, is read and names B's
+        let b = read(&rig.memory, &json!({"project": "main"})).unwrap()["signIn"].clone();
+        assert_ne!(a, b);
+        assert_eq!(read(&rig.memory, &json!({"project": "main", "signIn": b})).unwrap()["state"], "ok");
     }
 
     #[test]
@@ -933,8 +995,8 @@ mod tests {
         std::thread::sleep(Duration::from_millis(150));
         rig.memory.disconnect();
         rig.sign_in();
-        let error = reading.join().unwrap().unwrap_err();
-        assert!(error.contains("sign-in changed"), "{error}");
+        // The page drops the project it chose under the other sign-in
+        assert_eq!(reading.join().unwrap().unwrap(), rows_changed("main"));
         rig.slow(Duration::ZERO);
         // Nothing of it was kept for the new sign-in
         let asked = rig.calls("work_list").len();

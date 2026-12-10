@@ -805,7 +805,8 @@ export const harnessApi = {
   /** What sessions reported to the person, and the live notes of the bulletin board */
   board: () => invoke<Board>('harness_board'),
   /** The Work pane (MCR-426): one work-graph project of the service's own memory (`mcr-agents`), read only */
-  work: (project: string) => invoke<WorkProject | WorkAway>('harness_work', { project }),
+  /** `signIn`: the one the project was chosen under; under another the service asks nothing and answers `changed` */
+  work: (project: string, signIn?: string) => invoke<WorkProject | WorkAway | WorkChanged>('harness_work', { project, signIn: signIn ?? null }),
   /** One item of it, when its row is opened (`work_show`) */
   /** `signIn`: the one the row was read under; memory is asked under that one only */
   workItem: (project: string, id: string, signIn: string) => invoke<WorkItem | WorkAway | WorkChanged>('harness_work_item', { project, id, signIn }),
