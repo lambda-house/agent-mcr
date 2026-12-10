@@ -11,6 +11,7 @@ use crate::features::Channel;
 #[cfg(test)]
 use crate::agents::Facts;
 use serde_json::{json, Value};
+use std::path::Path;
 
 pub struct OpenCode;
 
@@ -47,6 +48,11 @@ pub const CONFIG_VAR: &str = "OPENCODE_CONFIG_CONTENT";
 /// provider of that name there lends it what it sets, and is theirs to keep
 /// apart (a known limit, owner 10 Dec 2026)
 pub const PROVIDER: &str = "mcr-local";
+
+/// What OpenCode reads in each folder from the session's up to `/`
+/// (`OpenCode::endpoint_refusal`); `.claude` too, which
+/// `OPENCODE_DISABLE_CLAUDE_CODE` turns off
+const READ_ABOVE: [&str; 4] = [".opencode", ".agents", "opencode.json", "opencode.jsonc"];
 
 impl Adapter for OpenCode {
     fn envelope(&self) -> &'static Envelope {
@@ -96,6 +102,29 @@ impl Adapter for OpenCode {
             ]);
         }
         env
+    }
+    /// OpenCode 2.4.5 walks from the session's folder up to `/` and reads
+    /// every `.opencode`, `.agents`, `opencode.json` and `opencode.jsonc` it
+    /// finds, its names matched without regard to case
+    /// (`ConfigDiscovery.discover`, `FileSystem.up` with no stop, read from
+    /// its bundle and shown with `opencode debug config`, 10 Dec 2026).
+    /// `OPENCODE_TEST_HOME` moves only its global ones, so one in a folder
+    /// above the project (its git root, else the session's folder) is the
+    /// person's, not the project's: refused, by name (review of af7820e).
+    /// A folder that cannot be listed is asked for each name, and anything
+    /// but "not there" refuses
+    fn endpoint_refusal(&self, cwd: &Path, _home: &Path) -> Result<(), String> {
+        let root = cwd.ancestors().find(|d| d.join(".git").symlink_metadata().is_ok()).unwrap_or(cwd);
+        for dir in root.ancestors().skip(1) {
+            let found = match std::fs::read_dir(dir) {
+                Ok(entries) => entries.flatten().map(|e| e.file_name()).find(|n| n.to_str().is_some_and(|n| READ_ABOVE.contains(&n.to_lowercase().as_str()))).map(|n| dir.join(n)),
+                Err(_) => READ_ABOVE.iter().map(|n| dir.join(n)).find(|p| !matches!(std::fs::metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound)),
+            };
+            if let Some(path) = found {
+                return Err(format!("OpenCode would read {} on this endpoint: it reads such files in every folder above the project ({}). Move or rename it, or start this session without an endpoint", path.display(), root.display()));
+            }
+        }
+        Ok(())
     }
     /// Its folders in an endpoint home, made and checked before it starts
     /// (`harness::endpoint_home`): none of them, nor anything directly in
@@ -294,6 +323,44 @@ mod tests {
         assert_eq!(OpenCode.conversation_hook(), Some(crate::agents::OPENCODE_HOOK));
     }
 
+    /// OpenCode reads `.opencode`, `.agents` and `opencode.json(c)` in every
+    /// folder up to `/`: on an endpoint one above the project (its git root,
+    /// else the session's folder) refuses the launch by name, in any case;
+    /// the project's own stay (review of af7820e)
+    #[cfg(unix)]
+    #[test]
+    fn an_endpoint_launch_is_refused_while_a_folder_above_the_project_holds_opencode_config() {
+        let base = tempfile::tempdir().unwrap();
+        let top = dunce::canonicalize(base.path()).unwrap();
+        let (up, repo) = (top.join("up"), top.join("up/mid/repo"));
+        let sub = repo.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir(repo.join(".git")).unwrap();
+        // The project's own, at its root and below
+        std::fs::create_dir(repo.join(".opencode")).unwrap();
+        std::fs::write(sub.join("opencode.json"), "{}").unwrap();
+        let home = top.join("home");
+        assert_eq!(OpenCode.endpoint_refusal(&sub, &home), Ok(()));
+        for (name, dir) in [(".OpenCode", true), ("opencode.json", false), ("OPENCODE.JSONC", false), (".agents", true)] {
+            let at = up.join(name);
+            if dir { std::fs::create_dir(&at).unwrap() } else { std::fs::write(&at, "{}").unwrap() }
+            let why = OpenCode.endpoint_refusal(&sub, &home).unwrap_err();
+            assert!(why.contains(&at.display().to_string()) && why.contains(&repo.display().to_string()), "{why}");
+            if dir { std::fs::remove_dir(&at).unwrap() } else { std::fs::remove_file(&at).unwrap() }
+        }
+        // A dangling link counts as being there
+        std::os::unix::fs::symlink(top.join("nowhere"), up.join(".opencode")).unwrap();
+        assert!(OpenCode.endpoint_refusal(&sub, &home).is_err());
+        std::fs::remove_file(up.join(".opencode")).unwrap();
+        // Without git the session's folder is the project
+        std::fs::remove_dir(repo.join(".git")).unwrap();
+        assert_eq!(OpenCode.endpoint_refusal(&repo, &home), Ok(()));
+        assert!(OpenCode.endpoint_refusal(&sub, &home).unwrap_err().contains(&repo.join(".opencode").display().to_string()));
+        std::fs::remove_dir(repo.join(".opencode")).unwrap();
+        std::fs::write(repo.join("opencode.jsonc"), "{}").unwrap();
+        assert!(OpenCode.endpoint_refusal(&sub, &home).unwrap_err().contains("opencode.jsonc"));
+    }
+
     /// A config that would hold what OpenCode replaces with a variable or a
     /// file stops the launch on both systems, whatever let it through
     /// (review of 0800a02, P1)
@@ -306,6 +373,9 @@ mod tests {
         assert!(OpenCode.windows_line(&l, None).unwrap_err().contains("{file:"));
         let l = Launch { profile: "opencode", exe: "/{env:HOME}/mcr", ..Default::default() };
         assert!(OpenCode.command_line("opencode", &l).is_err());
+        // What OpenCode leaves as it is stays a path (review of af7820e)
+        let l = Launch { profile: "opencode", exe: "/{ENV:HOME}/mcr", ..Default::default() };
+        assert!(OpenCode.command_line("opencode", &l).is_ok());
         let l = Launch { profile: "opencode", exe: "/x", ..Default::default() };
         assert!(OpenCode.command_line("opencode", &l).is_ok());
     }

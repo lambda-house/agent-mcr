@@ -813,12 +813,14 @@ pub fn find_resumable_anywhere(dir: &Path, home: &Path, id: &str) -> Option<(Res
     })
 }
 
-/// A conversation of a session to restart or replace: in its own endpoint
-/// home only when it was started on one (`Tracked::endpoint_home`), so a
-/// copy of its transcript below the person's home never moves it off its
-/// endpoint (review of 0800a02); otherwise as `find_resumable_anywhere`
+/// A conversation of a session to restart or replace, where that session
+/// ran: in its own endpoint home when it was started on one
+/// (`Tracked::endpoint_home`), so a copy of its transcript below the
+/// person's home never moves it off its endpoint (review of 0800a02);
+/// otherwise below the person's home only, so a copy in an endpoint home
+/// never moves an ordinary session onto an endpoint (review of af7820e)
 pub fn find_resumable_of(dir: &Path, home: &Path, id: &str, on: Option<&str>) -> Option<(Resumable, Option<String>)> {
-    let Some(name) = on else { return find_resumable_anywhere(dir, home, id) };
+    let Some(name) = on else { return find_resumable(home, id).map(|r| (r, None)) };
     let at = endpoint_home_at(dir, name)?;
     find_resumable(&at, id).filter(|r| name.split_once('-').is_some_and(|(agent, _)| agent == r.agent)).map(|r| (r, Some(name.to_string())))
 }
@@ -5770,7 +5772,12 @@ impl Harness {
         let replaced_on = replacing.and_then(|old| lock(&self.store).sessions.get(old).and_then(|t| t.endpoint_home.clone()));
         let (found, resumed_on) = match resume {
             Some(id) => {
-                let (r, on) = find_resumable_of(&self.dir, &home, id, replaced_on.as_deref()).ok_or_else(|| format!("No Claude Code, Codex or Qwen Code session {id} to resume"))?;
+                // A restart where its session ran; an explicit resume wherever the conversation is
+                let looked = match replacing {
+                    Some(_) => find_resumable_of(&self.dir, &home, id, replaced_on.as_deref()),
+                    None => find_resumable_anywhere(&self.dir, &home, id),
+                };
+                let (r, on) = looked.ok_or_else(|| format!("No Claude Code, Codex or Qwen Code session {id} to resume"))?;
                 (Some(r), on)
             }
             None => (None, None),
@@ -5990,6 +5997,11 @@ impl Harness {
         };
         #[cfg(not(unix))]
         let endpoint_home: Option<PathBuf> = None;
+        // What the agent would still read of the person's on the endpoint,
+        // which no setting turns off: refused, by name (review of af7820e)
+        if inference.is_some() {
+            agent.endpoint_refusal(&dir, &home)?;
+        }
         let endpoint_home_text = endpoint_home.as_ref().map(|h| h.display().to_string());
         // What the agent reads its config below: the endpoint home, else the person's
         let agent_home = endpoint_home.clone().unwrap_or_else(|| home.clone());
@@ -8032,7 +8044,12 @@ impl Harness {
         // (review of f45eabb), else the person's. The name is taken under the
         // store's lock, the file system asked after it
         let endpoint_home = lock(&self.store).sessions.get(session).and_then(|t| t.endpoint_home.clone());
-        let session_home = endpoint_home.and_then(|name| endpoint_home_at(&self.dir, &name)).or_else(dirs::home_dir);
+        // One whose endpoint home is gone or fails its check gets none: never
+        // the person's home in its place (review of af7820e)
+        let session_home = match endpoint_home {
+            Some(name) => endpoint_home_at(&self.dir, &name),
+            None => dirs::home_dir(),
+        };
         if let (Some(thread), Some(home)) = (thread, session_home.as_ref()) {
             payload["top-level"] = json!(top_level_thread(home, thread));
         }
@@ -11364,6 +11381,10 @@ mod tests {
         let (r, on) = find_resumable_anywhere(&dir, &home, id).unwrap();
         assert_eq!((r.agent, r.cwd.as_str(), on.as_deref()), ("codex", "/work/app", Some("codex-lab")));
         assert_eq!(asked_profile(&dir, &home, &json!({"resume": id})).as_deref(), Some("codex"));
+        // A restart looks where its session ran: an ordinary one in the person's home only (review of af7820e)
+        assert!(find_resumable_of(&dir, &home, id, None).is_none());
+        assert_eq!(find_resumable_of(&dir, &home, id, Some("codex-lab")).unwrap().1.as_deref(), Some("codex-lab"));
+        assert!(find_resumable_of(&dir, &home, id, Some("claude-lab")).is_none());
         rollout(&home);
         assert_eq!(find_resumable_anywhere(&dir, &home, id).unwrap().1, None);
         let _ = std::fs::remove_dir_all(&dir);

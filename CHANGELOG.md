@@ -32,6 +32,8 @@
 - What that doesn't cover: what the agent can reach with its own tools once it runs (a shell command can still read files in your home or run your login profile again), and the project's or your organisation's own settings, which apply as they do without an endpoint.
 - Endpoint sessions ask to trust each new folder, and their conversations don't appear in History yet. A restart or a resume of one stays on its endpoint. On an endpoint, a session uses the endpoint's model, also when its role names a vendor model.
 - An endpoint's name can't contain `{` or `}`: OpenCode would read `{env:…}` or `{file:…}` there as a variable or a file. A 0.3.x server's name is carried over with parentheses in their place, and without invisible characters.
+- Some endpoint launches are refused, with the file named, because the agent would still read something of yours that no setting turns off: OpenCode when a folder above the project holds `.opencode`, `.agents`, `opencode.json` or `opencode.jsonc` (for example `~/.opencode`), and Codex while `~/.agents/skills` holds skills. Move it, or start that session without an endpoint.
+- Also not covered: a link you or a program of yours places inside an endpoint home, and another account that can write a folder above Agent MCR's config folder.
 - **Windows: known regression.** Every launch on an endpoint is refused on Windows for now, including OpenCode with the local model server from 0.3.x, which worked there before. Start those sessions without an endpoint until it's fixed.
 - Your local model server from 0.3.x becomes the endpoint `local`. When you had chosen a default model for it, OpenCode uses it by default as before; otherwise give OpenCode a default endpoint in Settings → Inference.
 

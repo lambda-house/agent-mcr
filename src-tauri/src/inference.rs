@@ -112,13 +112,16 @@ pub(crate) fn endpoint_id(s: &str) -> bool {
 /// reads it: `{env:NAME}` with a variable, `{file:path}` with a file's
 /// content (review of 0800a02, P1). Asked of the whole config a launch
 /// writes, as text, so a name, URL, model id or path that holds one stops
-/// the launch, whatever let it pass before. Without regard to case, and
-/// with any space after the brace, so a reader looser than 2.4.5 is covered
+/// the launch, whatever let it pass before. OpenCode's own syntax exactly
+/// (`/\{env:([^}]+)\}/g`, `/\{file:[^}]+\}/g`, read from its bundle): case
+/// matters, and at least one character other than `}` comes before the
+/// closing brace, so a path holding `{ENV:` stays a path (review of af7820e)
 pub(crate) fn substitutes(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    lower.match_indices('{').any(|(i, _)| {
-        let after = lower[i + 1..].trim_start();
-        after.starts_with("env:") || after.starts_with("file:")
+    ["{env:", "{file:"].iter().any(|open| {
+        text.match_indices(open).any(|(i, _)| {
+            let rest = &text[i + open.len()..];
+            rest.find('}').is_some_and(|end| end > 0)
+        })
     })
 }
 
@@ -611,10 +614,11 @@ pub(crate) mod tests {
     /// the save, and found anywhere in a config's text (review of 0800a02)
     #[test]
     fn no_name_carries_what_opencode_would_replace() {
-        for text in ["{env:HOME}", "{file:~/.codex/auth.json}", "x {ENV:A}", "{ file:/etc/passwd}", "{\tenv:A}"] {
+        for text in ["{env:HOME}", "{file:~/.codex/auth.json}", "x {env:A} y", "{file:a{b}", "{env:{x}"] {
             assert!(substitutes(text), "{text}");
         }
-        for text in ["{}", "{\"name\":\"envoy\"}", "{envs:x}", "env:{x}", "(file:x)"] {
+        // As OpenCode reads it: case matters, no space, a name and a closing brace
+        for text in ["{}", "{\"name\":\"envoy\"}", "{envs:x}", "env:{x}", "(file:x)", "{ENV:A}", "{File:x}", "{ file:/etc/passwd}", "{env:}", "{env:A", "{file:}"] {
             assert!(!substitutes(text), "{text}");
         }
         let mut s = settings();
