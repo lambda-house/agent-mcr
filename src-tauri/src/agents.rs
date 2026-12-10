@@ -692,10 +692,11 @@ pub trait Adapter: Sync {
         &[]
     }
     /// What the person keeps outside its home that the agent would still
-    /// read on an endpoint, which no setting turns off (review of af7820e):
-    /// an error naming it refuses the endpoint launch. `cwd` is the session's
-    /// folder, `home` the person's. Asked with no lock held
-    fn endpoint_refusal(&self, _cwd: &Path, _home: &Path) -> Result<(), String> {
+    /// read on an endpoint, which no setting turns off (reviews of af7820e
+    /// and c0909b4): an error naming it refuses the endpoint launch. `cwd`
+    /// is the session's folder, `own` its endpoint home. Asked with no lock
+    /// held
+    fn endpoint_refusal(&self, _cwd: &Path, _own: &Path) -> Result<(), String> {
         Ok(())
     }
     /// The input box is on screen (the markers depend on the agent's version).
@@ -974,6 +975,52 @@ fn claude_input_box_with_text(screen: &str) -> bool {
     !text.is_empty() && !menu && at >= 1 && named_rule(lines[at - 1]) && low - at <= 8 && !lines[at + 1..low].iter().any(|l| named_rule(l))
 }
 
+/// What `held_above` found
+#[derive(Debug, PartialEq)]
+pub(crate) enum Above {
+    /// A file or folder the agent would read
+    Found(std::path::PathBuf),
+    /// A folder above that could not be listed, or a name asked there that
+    /// gave no clear answer, with why
+    Unlisted(std::path::PathBuf, String),
+}
+
+impl Above {
+    /// The refusal of an endpoint launch, naming what was found
+    pub(crate) fn refusal(&self, agent: &str, what: &str) -> String {
+        match self {
+            Above::Found(path) => format!("{agent} would read {} on this endpoint: it reads {what} from every folder above the session's. Move or rename it, or start this session without an endpoint", path.display()),
+            Above::Unlisted(at, why) => format!("{agent} reads {what} from every folder above the session's, and {} could not be read ({why}), so this endpoint launch is refused", at.display()),
+        }
+    }
+}
+
+/// Whether any folder above `cwd`, up to `/`, holds one of `names`, as the
+/// agent opens it: each name asked as written, so a file system that
+/// ignores case finds `OPENCODE.JSON` as the agent does, and one that does
+/// not leaves it (review of c0909b4). No project root is looked for: a
+/// stale `.git` or another kind of repository would move it. `own`, the
+/// endpoint home, is skipped. Fails closed: a folder that cannot be listed
+/// to its end, or a name asked with any answer but "not there", is reported
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) fn held_above(cwd: &Path, names: &[&str], own: &Path) -> Result<(), Above> {
+    for dir in cwd.ancestors().skip(1).filter(|d| *d != own) {
+        let listed = std::fs::read_dir(dir).and_then(|entries| entries.into_iter().try_for_each(|e| e.map(drop)));
+        if let Err(e) = listed {
+            return Err(Above::Unlisted(dir.to_path_buf(), e.to_string()));
+        }
+        for name in names {
+            let path = dir.join(name);
+            match std::fs::symlink_metadata(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) => return Err(Above::Found(path)),
+                Err(e) => return Err(Above::Unlisted(path, e.to_string())),
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Adapter for Claude {
     fn envelope(&self) -> &'static Envelope {
         &CLAUDE_ENVELOPE
@@ -1079,6 +1126,19 @@ impl Adapter for Claude {
     }
     fn home_dirs(&self) -> &'static [&'static str] {
         &[CLAUDE_DIR]
+    }
+    /// Claude Code 2.1.341 reads `.mcp.json` in every folder above the
+    /// session's and starts its servers (two placed above a git root and
+    /// above a folder without git were both started in `-p`), and offers the
+    /// agents of `.claude/agents` above a folder without git (its first
+    /// request, caught on a local port, 10 Dec 2026). Either can carry
+    /// headers, `env` or a personal agent, so one in any folder above the
+    /// session's, up to `/`, refuses the endpoint launch (review of
+    /// c0909b4). Its `.claude/settings(.local).json` it reads in the
+    /// session's folder only (its debug log); `CLAUDE.md` above carries
+    /// instructions, a documented limit
+    fn endpoint_refusal(&self, cwd: &Path, own: &Path) -> Result<(), String> {
+        held_above(cwd, &[".mcp.json", ".claude/agents"], own).map_err(|at| at.refusal("Claude Code", "MCP servers and agents"))
     }
     fn resumable(&self, path: &Path) -> Option<Resumable> {
         let id = path.file_stem()?.to_str()?.to_string();
@@ -2238,6 +2298,92 @@ mod tests {
                 assert!(!env.contains_key("TZ"), "an unset kept variable stays unset");
             }
         }
+    }
+
+    /// What an agent reads above the session's folder is looked for in
+    /// every folder up to `/`, with no project root: a stale `~/.git` or a
+    /// `.hg` project inside a git tree moves nothing; a folder that cannot
+    /// be listed refuses; names are asked as the agent opens them; the
+    /// endpoint home is skipped (review of c0909b4)
+    #[cfg(unix)]
+    #[test]
+    fn what_an_agent_reads_above_the_session_is_found_in_every_folder_up_to_the_root() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tempfile::tempdir().unwrap();
+        let top = dunce::canonicalize(base.path()).unwrap();
+        let (home, own) = (top.join("home"), top.join("own"));
+        let (work, repo) = (home.join("work"), home.join("work/repo"));
+        let hg = repo.join("vendor/hg");
+        let cwd = hg.join("src");
+        for d in [&cwd, &own, &repo.join(".git"), &hg.join(".hg")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let names = ["x.json", ".x/agents"];
+        assert_eq!(held_above(&cwd, &names, &own), Ok(()));
+        // A stale `.git` in the home, a `.hg` project inside the git tree: each folder up to `/` is still asked
+        std::fs::write(home.join(".git"), "gitdir: /nowhere\n").unwrap();
+        for at in [home.join("x.json"), hg.join("x.json"), repo.join("x.json"), top.join("x.json")] {
+            std::fs::write(&at, "{}").unwrap();
+            assert_eq!(held_above(&cwd, &names, &own), Err(Above::Found(at.clone())));
+            std::fs::remove_file(&at).unwrap();
+        }
+        // A nested name, and a `.x` without it
+        std::fs::create_dir_all(work.join(".x")).unwrap();
+        assert_eq!(held_above(&cwd, &names, &own), Ok(()));
+        std::fs::create_dir(work.join(".x/agents")).unwrap();
+        assert_eq!(held_above(&cwd, &names, &own), Err(Above::Found(work.join(".x/agents"))));
+        std::fs::remove_dir(work.join(".x/agents")).unwrap();
+        // The session's own folder is not above it
+        std::fs::write(cwd.join("x.json"), "{}").unwrap();
+        assert_eq!(held_above(&cwd, &names, &own), Ok(()));
+        // Asked as written: found in another case only where the file system ignores case
+        std::fs::write(top.join("Probe"), "").unwrap();
+        let ignores_case = top.join("probe").exists();
+        std::fs::write(repo.join("X.JSON"), "{}").unwrap();
+        assert_eq!(held_above(&cwd, &names, &own).is_err(), ignores_case);
+        std::fs::remove_file(repo.join("X.JSON")).unwrap();
+        // A dangling link is there
+        std::os::unix::fs::symlink(top.join("nowhere"), repo.join("x.json")).unwrap();
+        assert_eq!(held_above(&cwd, &names, &own), Err(Above::Found(repo.join("x.json"))));
+        std::fs::remove_file(repo.join("x.json")).unwrap();
+        // The endpoint home is skipped
+        let inside = own.join("deep");
+        std::fs::create_dir(&inside).unwrap();
+        std::fs::write(own.join("x.json"), "{}").unwrap();
+        assert_eq!(held_above(&inside, &names, &own), Ok(()));
+        // A folder that cannot be listed refuses (not as root, who lists it anyway)
+        std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o311)).unwrap();
+        let unlisted = std::fs::read_dir(&work).is_err();
+        let found = held_above(&cwd, &names, &own);
+        std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if unlisted {
+            assert!(matches!(&found, Err(Above::Unlisted(at, _)) if *at == work), "{found:?}");
+            assert!(found.unwrap_err().refusal("Claude Code", "MCP servers").contains(&work.display().to_string()));
+        }
+    }
+
+    /// Claude Code reads `.mcp.json` and `.claude/agents` above the
+    /// session's folder: either refuses an endpoint launch, by name;
+    /// `CLAUDE.md` and settings above do not (review of c0909b4)
+    #[cfg(unix)]
+    #[test]
+    fn a_claude_endpoint_launch_is_refused_while_a_folder_above_holds_mcp_servers_or_agents() {
+        let base = tempfile::tempdir().unwrap();
+        let top = dunce::canonicalize(base.path()).unwrap();
+        let (home, own) = (top.join("home"), top.join("own"));
+        let cwd = home.join("plain");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(home.join(".claude/skills/close-out")).unwrap();
+        std::fs::write(home.join("CLAUDE.md"), "be brief").unwrap();
+        std::fs::write(home.join(".claude/settings.json"), "{}").unwrap();
+        assert_eq!(Claude.endpoint_refusal(&cwd, &own), Ok(()));
+        std::fs::write(home.join(".mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+        assert!(Claude.endpoint_refusal(&cwd, &own).unwrap_err().contains(&home.join(".mcp.json").display().to_string()));
+        std::fs::remove_file(home.join(".mcp.json")).unwrap();
+        std::fs::create_dir(home.join(".claude/agents")).unwrap();
+        assert!(Claude.endpoint_refusal(&cwd, &own).unwrap_err().contains(&home.join(".claude/agents").display().to_string()));
+        // Codex has nothing of the kind
+        assert_eq!(Codex.endpoint_refusal(&cwd, &own), Ok(()));
     }
 
     /// On an endpoint launch the endpoint's model is the only model: a

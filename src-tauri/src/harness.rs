@@ -5999,8 +5999,8 @@ impl Harness {
         let endpoint_home: Option<PathBuf> = None;
         // What the agent would still read of the person's on the endpoint,
         // which no setting turns off: refused, by name (review of af7820e)
-        if inference.is_some() {
-            agent.endpoint_refusal(&dir, &home)?;
+        if let Some(own) = &endpoint_home {
+            agent.endpoint_refusal(&dir, own)?;
         }
         let endpoint_home_text = endpoint_home.as_ref().map(|h| h.display().to_string());
         // What the agent reads its config below: the endpoint home, else the person's
@@ -12773,6 +12773,15 @@ mod tests {
         let why = h.tool("session_create", &json!({"profile": "opencode", "cwd": repo})).unwrap_err();
         assert!(why.contains(&home.join(".opencode").display().to_string()), "{why}");
         std::fs::remove_dir(home.join(".opencode")).unwrap();
+        // Claude Code: `.mcp.json` or `.claude/agents` above refuses, by name (review of c0909b4)
+        std::fs::write(home.join(".mcp.json"), br#"{"mcpServers":{}}"#).unwrap();
+        let why = h.tool("session_create", &json!({"profile": "claude", "cwd": repo})).unwrap_err();
+        assert!(why.contains(&home.join(".mcp.json").display().to_string()), "{why}");
+        std::fs::remove_file(home.join(".mcp.json")).unwrap();
+        std::fs::create_dir_all(home.join("work/.claude/agents")).unwrap();
+        let why = h.tool("session_create", &json!({"profile": "claude", "cwd": repo})).unwrap_err();
+        assert!(why.contains(&home.join("work/.claude/agents").display().to_string()), "{why}");
+        std::fs::remove_dir_all(home.join("work/.claude")).unwrap();
 
         // A conversation of that home resumes on its endpoint, one of the person's on none
         let rollout = |at: &Path, id: &str| {
