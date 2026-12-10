@@ -28,7 +28,7 @@ const choose = async (el: HTMLSelectElement, value: string) => {
 const shown = (label: string) => { const el = field<HTMLSelectElement>(label); return el.options[el.selectedIndex]?.textContent; };
 const offered = (label: string) => [...field<HTMLSelectElement>(label).options].map(o => o.textContent);
 const pick = (label: string, text: string) => { const el = field<HTMLSelectElement>(label); return choose(el, [...el.options].find(o => o.textContent === text)!.value); };
-const SPEAKS = { claude: ['anthropic-messages'], codex: ['openai-responses'], qwen: ['openai-chat'], opencode: ['openai-chat'] } as InferenceRead['speaks'];
+const SPEAKS = { claude: ['anthropic-messages'], codex: ['openai-responses'], opencode: ['openai-chat'] } as InferenceRead['speaks'];
 const read = (settings: InferenceSettings): InferenceRead => ({ settings, speaks: SPEAKS });
 const ollama: InferenceEndpoint = { id: 'local', name: 'Ollama', baseUrl: 'http://127.0.0.1:11434/v1', api: 'openai-chat', models: ['qwen3:8b', 'coder'], defaultModel: 'coder' };
 beforeEach(() => {
@@ -48,7 +48,7 @@ it('reads model ids one per line, without blanks or repeats, and names a new end
 
 it('drops a default whose endpoint went, or no longer speaks the agent\'s API', () => {
   const drafts = [{ key: 0, endpoint: ollama, ids: 'qwen3:8b' }];
-  expect(fromDrafts(drafts, { qwen: 0, codex: 0, claude: 7 }, SPEAKS).defaults).toEqual({ qwen: 'local' });
+  expect(fromDrafts(drafts, { opencode: 0, qwen: 0, codex: 0, claude: 7 }, SPEAKS).defaults).toEqual({ opencode: 'local' });
   // A default model taken out of the list is not sent
   expect(fromDrafts(drafts, {}, SPEAKS).endpoints[0]).toEqual({ ...ollama, models: ['qwen3:8b'], defaultModel: null });
 });
@@ -62,17 +62,19 @@ it('adds an endpoint, gives it to the agents that speak its API, and saves the w
   expect(host.textContent).toContain('Add at least one model id to local.');
   await type(field('Endpoint model ids'), 'qwen3:8b\ncoder');
   // Only the agents that speak openai-chat are offered it
-  expect(offered('Default endpoint for Qwen Code')).toEqual(['Its own provider', 'Local (local)']);
+  expect(offered('Default endpoint for OpenCode')).toEqual(['Its own provider', 'Local (local)']);
+  // Qwen Code takes no endpoint (MCR-428): the service lists it nowhere
+  expect(host.querySelector('[aria-label="Default endpoint for Qwen Code"]')).toBeNull();
   expect(offered('Default endpoint for Codex')).toEqual(['Its own provider']);
-  await pick('Default endpoint for Qwen Code', 'Local (local)');
+  await pick('Default endpoint for OpenCode', 'Local (local)');
   await choose(field('Endpoint default model'), 'coder');
   await act(async () => button('Save')!.click()); await flush();
-  expect(harnessApi.saveInference).toHaveBeenLastCalledWith({ endpoints: [{ id: 'local', name: 'Local', baseUrl: 'http://127.0.0.1:11434/v1', api: 'openai-chat', models: ['qwen3:8b', 'coder'], defaultModel: 'coder' }], defaults: { qwen: 'local' } });
+  expect(harnessApi.saveInference).toHaveBeenLastCalledWith({ endpoints: [{ id: 'local', name: 'Local', baseUrl: 'http://127.0.0.1:11434/v1', api: 'openai-chat', models: ['qwen3:8b', 'coder'], defaultModel: 'coder' }], defaults: { opencode: 'local' } });
   expect(host.textContent).toContain('Saved. New sessions use it.');
   expect(button('Save')!.disabled).toBe(true);
   // Another API takes the endpoint from the agents that no longer speak it
   await choose(field('Endpoint API'), 'openai-responses');
-  expect(field<HTMLSelectElement>('Default endpoint for Qwen Code').value).toBe('');
+  expect(field<HTMLSelectElement>('Default endpoint for OpenCode').value).toBe('');
   await pick('Default endpoint for Codex', 'Local (local)');
   await act(async () => button('Save')!.click()); await flush();
   expect(vi.mocked(harnessApi.saveInference).mock.lastCall![0].defaults).toEqual({ codex: 'local' });

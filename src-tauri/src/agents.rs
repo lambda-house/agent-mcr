@@ -347,8 +347,11 @@ pub struct Launch<'a> {
     pub inference: Option<&'a Resolved>,
     /// With `inference`: the session's own config home, one for each
     /// endpoint and agent (`harness::endpoint_home`), which none of the
-    /// person's agent config reaches (MCR-408 round 4). Required with an
-    /// endpoint; an ordinary launch has none
+    /// person's agent config reaches (MCR-408 round 4). Shaped as a home:
+    /// the agent's config folder is where it is below a home (`.claude`,
+    /// `.codex`, `.config`), so whatever finds a conversation, a rollout or
+    /// `config.toml` below a home finds the session's below this one.
+    /// Required with an endpoint; an ordinary launch has none
     pub home: Option<&'a str>,
 }
 
@@ -370,13 +373,18 @@ impl Launch<'_> {
 /// Every model alias names the endpoint's model, so no background request
 /// asks it for a Claude model
 fn claude_endpoint_env(r: &Resolved, home: &str) -> Vec<(&'static str, String)> {
-    let mut env = vec![("CLAUDE_CONFIG_DIR", home.to_owned()), ("ANTHROPIC_BASE_URL", r.endpoint.base_url.clone()), ("ANTHROPIC_AUTH_TOKEN", KEYLESS.to_owned())];
+    let mut env = vec![("CLAUDE_CONFIG_DIR", format!("{home}/{CLAUDE_DIR}")), ("ANTHROPIC_BASE_URL", r.endpoint.base_url.clone()), ("ANTHROPIC_AUTH_TOKEN", KEYLESS.to_owned())];
     for name in ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL"] {
         env.push((name, r.model.clone()));
     }
     env.extend([("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1".to_owned()), ("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", "1".to_owned())]);
     env
 }
+
+/// The agents' config folders below an endpoint home (`Launch::home`), as
+/// below a home
+pub const CLAUDE_DIR: &str = ".claude";
+pub const CODEX_DIR: &str = ".codex";
 
 /// What an endpoint session keeps of its login shell's environment
 /// (MCR-408 round 4): an allowlist, never a list of what to clear. The
@@ -654,9 +662,17 @@ pub trait Adapter: Sync {
         Vec::new()
     }
     /// Files a fresh endpoint home starts with (`Launch::home`), as paths
-    /// under it: written when absent, never over what the agent keeps there
+    /// under it: written when absent, never over what the agent keeps there.
+    /// Unix only, as endpoint launches are (MCR-424)
+    #[cfg_attr(windows, allow(dead_code))]
     fn home_files(&self) -> Vec<(&'static str, &'static str)> {
         Vec::new()
+    }
+    /// Folders below an endpoint home the agent needs before it starts, as
+    /// its config folder under a home (`.claude`, `.codex`)
+    #[cfg_attr(windows, allow(dead_code))]
+    fn home_dirs(&self) -> &'static [&'static str] {
+        &[]
     }
     /// The input box is on screen (the markers depend on the agent's version).
     /// False when unsure: text typed into a menu would answer it
@@ -867,7 +883,9 @@ pub static QWEN_ENVELOPE: Envelope = Envelope {
         private_tmp: false,
         supervision: false,
     },
-    inference: &[Api::OpenaiChat],
+    // No endpoint until Qwen Code can skip the person's home and upward
+    // `.env` and settings files (owner, 10 Dec 2026; MCR-428)
+    inference: &[],
     history: History { store: Store::Jsonl { root: ".qwen/projects", depth: 2, records: Records::Qwen }, resume: true },
     stop: envelope::Stop { idle: Interrupt::Key("\x1b"), working: Interrupt::Key("\x03") },
 };
@@ -1033,7 +1051,10 @@ impl Adapter for Claude {
     /// what Claude Code keeps there. Folder trust is not written: Claude Code
     /// asks the operator for each folder
     fn home_files(&self) -> Vec<(&'static str, &'static str)> {
-        vec![(".claude.json", "{\"hasCompletedOnboarding\": true}\n")]
+        vec![(".claude/.claude.json", "{\"hasCompletedOnboarding\": true}\n")]
+    }
+    fn home_dirs(&self) -> &'static [&'static str] {
+        &[CLAUDE_DIR]
     }
     fn resumable(&self, path: &Path) -> Option<Resumable> {
         let id = path.file_stem()?.to_str()?.to_string();
@@ -1201,7 +1222,7 @@ impl Adapter for Codex {
     /// `.env` or login of the person's
     fn env(&self, l: &Launch) -> Vec<(&'static str, String)> {
         match l.inference {
-            Some(_) => l.endpoint_home().map(|h| vec![("CODEX_HOME", h.to_owned())]).unwrap_or_default(),
+            Some(_) => l.endpoint_home().map(|h| vec![("CODEX_HOME", format!("{h}/{CODEX_DIR}"))]).unwrap_or_default(),
             None => Vec::new(),
         }
     }
@@ -1350,6 +1371,10 @@ impl Adapter for Codex {
             true => format!("{COMMAND_CENTER_NOTE} {question}"),
             false => question,
         })
+    }
+    /// `CODEX_HOME` must be there when Codex starts
+    fn home_dirs(&self) -> &'static [&'static str] {
+        &[CODEX_DIR]
     }
     /// Codex takes one `developer_instructions` value: the operator's own, if set, stays
     fn takes_note(&self, home: &Path) -> bool {
@@ -1568,15 +1593,6 @@ impl Qwen {
     /// the memory tools run nothing here (as for Claude Code, MCR-49)
     fn words(&self, l: &Launch) -> Result<Vec<String>, String> {
         let mut w = self.mode_words(l)?;
-        // An endpoint (MCR-408): Qwen Code's OpenAI provider, by flags that
-        // come before its environment and settings, with `KEYLESS` as the key
-        // so no `OPENAI_API_KEY` of the person's goes to that host
-        if let Some(r) = l.inference {
-            w.extend(["--auth-type".into(), "openai".into(), "--openai-base-url".into(), r.endpoint.base_url.clone(), "--openai-api-key".into(), KEYLESS.into()]);
-            if let Some(m) = l.endpoint_model() {
-                w.extend(["-m".into(), m.to_owned()]);
-            }
-        }
         w.extend(["--mcp-config".into(), l.mcp.to_owned()]);
         w.push(format!("--allowed-tools=mcp__{AGENT_SERVER}"));
         if l.memory {
@@ -1823,15 +1839,7 @@ impl Adapter for Qwen {
     #[cfg(any(unix, test))]
     fn command_line(&self, base: &str, l: &Launch) -> Result<String, String> {
         let program = base.split(' ').next().unwrap_or(base);
-        // Against an endpoint the variables go to `env -i` (`exec_words`):
-        // the nested mark is not kept, so it needs no unset
-        let mut cmd = match l.inference {
-            Some(_) => {
-                l.endpoint_home()?;
-                format!("{}{program}", exec_words(l, &self.env(l)))
-            }
-            None => format!("unset {QWEN_NESTED}; export {QWEN_DEFAULTS}={}; exec {program}", sh(l.settings)),
-        };
+        let mut cmd = format!("unset {QWEN_NESTED}; export {QWEN_DEFAULTS}={}; exec {program}", sh(l.settings));
         for word in self.words(l)? {
             cmd += &format!(" {}", sh(&word));
         }
@@ -1849,17 +1857,9 @@ impl Adapter for Qwen {
         qwen_file_names(memory)
     }
     /// Where no shell line sets them (Windows): the hooks file, and the
-    /// nested mark emptied, which the hook reads as not set. Against an
-    /// endpoint, its own `HOME` (owner, 10 Dec 2026): Qwen Code reads
-    /// `~/.env` and `~/.qwen/.env` of the real home even with `QWEN_HOME`
-    /// set, so the home itself is replaced, for Qwen Code and for the
-    /// commands it runs (no `~/.gitconfig`, ssh keys or toolchains there)
+    /// nested mark emptied, which the hook reads as not set
     fn env(&self, l: &Launch) -> Vec<(&'static str, String)> {
-        let mut env = vec![(QWEN_DEFAULTS, l.settings.to_owned()), (QWEN_NESTED, String::new())];
-        if let (Some(_), Ok(home)) = (l.inference, l.endpoint_home()) {
-            env.push(("HOME", home.to_owned()));
-        }
-        env
+        vec![(QWEN_DEFAULTS, l.settings.to_owned()), (QWEN_NESTED, String::new())]
     }
     /// The box is on screen (MCR-288). Its hooks report from the start, as
     /// Claude Code's, so the harness reads no screen for tasks or notices
@@ -2135,7 +2135,7 @@ mod tests {
     use super::*;
 
     /// MCR-408: an endpoint's launch carries no credential. Every variable
-    /// that can hold one is the fixed `KEYLESS`, the one key flag (Qwen's) is
+    /// that can hold one is the fixed `KEYLESS`, any key flag is
     /// `KEYLESS`, and no other line or file names a key. Windows refuses it
     #[test]
     fn no_endpoint_launch_carries_a_credential() {
@@ -2209,9 +2209,8 @@ mod tests {
                 }
                 assert_eq!(env.get("LANG").map(String::as_str), Some("a b\"c'd"), "{}: a kept value is kept whole", a.id());
                 assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin:/bin"));
-                // Qwen Code's home is its own; the others keep the person's for the commands they run
-                let home = if a.id() == "qwen" { "/h/e home" } else { "/real home" };
-                assert_eq!(env.get("HOME").map(String::as_str), Some(home), "{}", a.id());
+                // The commands it runs keep the person's home
+                assert_eq!(env.get("HOME").map(String::as_str), Some("/real home"), "{}", a.id());
                 assert!(!env.contains_key("TZ"), "an unset kept variable stays unset");
             }
         }

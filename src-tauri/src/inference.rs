@@ -210,7 +210,10 @@ impl Settings {
     pub fn applies(adapter: &str, profile: Option<&crate::profiles::Inference>) -> bool {
         let takes = adapters().find(|a| a.id() == adapter).is_some_and(|a| !a.envelope().inference.is_empty());
         let vendor = profile.is_some_and(|i| i.endpoint.is_none() && (i.model.is_some() || i.fallback_model.is_some()));
-        takes && !vendor
+        // A profile that names an endpoint is resolved, so an agent that takes
+        // none (Qwen Code, MCR-428) is refused there, never started without it
+        let named = profile.is_some_and(|i| i.endpoint.is_some());
+        (takes || named) && !vendor
     }
 
     /// Nothing set: an empty list. A file that does not parse or validate is
@@ -488,11 +491,11 @@ pub(crate) mod tests {
     #[test]
     fn a_default_needs_an_agent_that_speaks_the_endpoints_api() {
         let mut s = settings();
-        for (agent, id) in [("opencode", "chat"), ("qwen", "chat"), ("codex", "resp"), ("claude", "msgs")] {
+        for (agent, id) in [("opencode", "chat"), ("codex", "resp"), ("claude", "msgs")] {
             s.defaults = BTreeMap::from([(agent.to_string(), id.to_string())]);
             assert_eq!(s.validate(), Ok(()), "{agent} {id}");
         }
-        for (agent, id, why) in [("claude", "chat", "speaks anthropic-messages"), ("codex", "chat", "speaks openai-responses"), ("opencode", "msgs", "speaks openai-chat"), ("shell", "chat", "cannot be pointed"), ("pi", "chat", "cannot be pointed"), ("antigravity", "chat", "cannot be pointed"), ("nobody", "chat", "No agent"), ("claude", "gone", "no endpoint")] {
+        for (agent, id, why) in [("claude", "chat", "speaks anthropic-messages"), ("codex", "chat", "speaks openai-responses"), ("opencode", "msgs", "speaks openai-chat"), ("shell", "chat", "cannot be pointed"), ("pi", "chat", "cannot be pointed"), ("qwen", "chat", "cannot be pointed"), ("antigravity", "chat", "cannot be pointed"), ("nobody", "chat", "No agent"), ("claude", "gone", "no endpoint")] {
             s.defaults = BTreeMap::from([(agent.to_string(), id.to_string())]);
             assert!(s.validate().unwrap_err().contains(why), "{agent} {id}");
         }
@@ -504,14 +507,17 @@ pub(crate) mod tests {
     #[test]
     fn resolves_a_profile_endpoint_then_the_agents_default() {
         let mut s = settings();
-        s.defaults.insert("qwen".into(), "chat".into());
+        s.defaults.insert("opencode".into(), "chat".into());
         let i = |endpoint: Option<&str>, model: Option<&str>| Inference { endpoint: endpoint.map(Into::into), model: model.map(Into::into), ..Default::default() };
         // Bare: the default, and its default model
-        let r = s.resolve("qwen", None).unwrap().unwrap();
+        let r = s.resolve("opencode", None).unwrap().unwrap();
         assert_eq!((r.endpoint.id.as_str(), r.model.as_str()), ("chat", "qwen3:8b"));
-        assert_eq!(s.resolve("qwen", Some(&i(None, None))).unwrap().unwrap().endpoint.id, "chat");
+        assert_eq!(s.resolve("opencode", Some(&i(None, None))).unwrap().unwrap().endpoint.id, "chat");
         // A profile with a model and no endpoint: the agent's own provider
-        assert_eq!(s.resolve("qwen", Some(&i(None, Some("qwen3-coder-plus")))), Ok(None));
+        assert_eq!(s.resolve("opencode", Some(&i(None, Some("qwen3-coder-plus")))), Ok(None));
+        // Qwen Code takes no endpoint (MCR-428): one named for it is refused before the spawn
+        assert!(s.resolve("qwen", Some(&i(Some("chat"), None))).unwrap_err().contains("cannot be pointed"));
+        assert!(!Settings::applies("qwen", None) && Settings::applies("qwen", Some(&i(Some("chat"), None))));
         // No default: the agent's own provider
         assert_eq!(s.resolve("claude", None), Ok(None));
         // A profile's endpoint and model
@@ -642,7 +648,7 @@ pub(crate) mod tests {
         assert_eq!(s.resolve("claude", Some(&fallback)), Ok(None));
         assert!(!Settings::applies("claude", Some(&fallback)));
         assert!(!Settings::applies("shell", None) && !Settings::applies("pi", None));
-        assert!(Settings::applies("claude", None) && Settings::applies("qwen", Some(&crate::profiles::Inference::default())));
+        assert!(Settings::applies("claude", None) && Settings::applies("codex", Some(&crate::profiles::Inference::default())));
         assert!(!model_id("-preview") && model_id("qwen3:8b-preview"));
     }
 }

@@ -86,9 +86,9 @@ impl Adapter for OpenCode {
         let mut env = vec![(CONFIG_VAR, config(l).to_string())];
         if let (Some(_), Ok(home)) = (l.inference, l.endpoint_home()) {
             env.extend([
-                ("XDG_CONFIG_HOME", format!("{home}/config")),
-                ("XDG_DATA_HOME", format!("{home}/data")),
-                ("XDG_STATE_HOME", format!("{home}/state")),
+                ("XDG_CONFIG_HOME", format!("{home}/.config")),
+                ("XDG_DATA_HOME", format!("{home}/.local/share")),
+                ("XDG_STATE_HOME", format!("{home}/.local/state")),
                 ("OPENCODE_TEST_HOME", home.to_owned()),
                 ("OPENCODE_DISABLE_CLAUDE_CODE", "1".to_owned()),
             ]);
@@ -283,9 +283,9 @@ mod tests {
         assert_eq!(env[0].0, CONFIG_VAR);
         assert_eq!(serde_json::from_str::<Value>(&env[0].1).unwrap(), config(&l));
         let named: std::collections::BTreeMap<&str, &str> = env.iter().map(|(n, v)| (*n, v.as_str())).collect();
-        assert_eq!(named["XDG_CONFIG_HOME"], "/h/oc/config");
-        assert_eq!(named["XDG_DATA_HOME"], "/h/oc/data");
-        assert_eq!(named["XDG_STATE_HOME"], "/h/oc/state");
+        assert_eq!(named["XDG_CONFIG_HOME"], "/h/oc/.config");
+        assert_eq!(named["XDG_DATA_HOME"], "/h/oc/.local/share");
+        assert_eq!(named["XDG_STATE_HOME"], "/h/oc/.local/state");
         assert_eq!(named["OPENCODE_TEST_HOME"], "/h/oc");
         assert_eq!(named["OPENCODE_DISABLE_CLAUDE_CODE"], "1");
         assert!(!named.contains_key("HOME") && !named.contains_key("XDG_CACHE_HOME"));

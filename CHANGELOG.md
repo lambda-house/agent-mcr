@@ -26,10 +26,12 @@
 ### Inference endpoints
 
 - Settings → **Inference** replaces Local model server. Add your own model servers (Ollama, LM Studio, llama.cpp, vLLM, a gateway), each with the API it speaks: OpenAI chat completions, OpenAI Responses or Anthropic messages.
-- Every agent that speaks an endpoint's API can use it: Claude Code (Anthropic messages), Codex (Responses), Qwen Code and OpenCode (chat completions). Give an agent a default endpoint there, or name one in a role in Settings → Roles, with one of its models.
-- No key is used. A session on an endpoint runs apart from your own agent settings, logins and environment: in an agent home of its own under Agent MCR's folder, with only your PATH, home, locale and terminal passed on. So your claude.ai login, API keys and agent config never reach the endpoint. Qwen Code gets a home of its own too, so the commands it runs there don't see your git identity, ssh keys or toolchains in your home.
-- Endpoint sessions ask to trust each new folder, and their conversations don't appear in History yet.
-- Not on Windows yet: a launch on an endpoint is refused there.
+- Every agent that speaks an endpoint's API can use it: Claude Code (Anthropic messages), Codex (Responses) and OpenCode (chat completions). Give an agent a default endpoint there, or name one in a role in Settings → Roles, with one of its models.
+- Qwen Code can't use an endpoint yet: it reads `.env` files from your home and from the folders above the project, and nothing turns that off. A role that names an endpoint for Qwen Code is refused.
+- No key is used. Agent MCR never sends your credentials to an endpoint itself. A session on an endpoint starts apart from your own agent settings, logins and environment: in an agent home of its own under Agent MCR's folder, with only your PATH, home, locale and terminal passed on. Your claude.ai login, API keys and agent config are not in what it starts with.
+- What that doesn't cover: what the agent can reach with its own tools once it runs (a shell command can still read files in your home or run your login profile again), and the project's or your organisation's own settings, which apply as they do without an endpoint.
+- Endpoint sessions ask to trust each new folder, and their conversations don't appear in History yet. A restart or a resume of one stays on its endpoint.
+- **Windows: known regression.** Every launch on an endpoint is refused on Windows for now, including OpenCode with the local model server from 0.3.x, which worked there before. Start those sessions without an endpoint until it's fixed.
 - Your local model server from 0.3.x becomes the endpoint `local`. When you had chosen a default model for it, OpenCode uses it by default as before; otherwise give OpenCode a default endpoint in Settings → Inference.
 
 ### Update history

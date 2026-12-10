@@ -302,35 +302,95 @@ pub(crate) fn session_argv(cmd: String, tmpdir: Option<&str>) -> Vec<String> {
 }
 
 /// The config home of an agent's sessions on one endpoint (MCR-408 round
-/// 4): `<config>/endpoint-homes/<agent>-<endpoint>`, the same for every
-/// launch of the two, so a conversation resumes there and the agent's own
-/// lists keep their names. Made private to the person, with the files the
-/// adapter asks a fresh home to hold (`Adapter::home_files`), each only
-/// where none is: nothing is copied from the person's own homes, and
-/// nothing the agent keeps there is written over. Endpoint ids are
-/// lower-case letters, digits and `-` (`inference::Endpoint::validate`)
+/// 4): `<config>/endpoint-homes/<agent>-<endpoint>` (`endpoint_home_name`),
+/// the same for every launch of the two, so a conversation resumes there
+/// and the agent's own lists keep their names. Shaped as a home
+/// (`Launch::home`). Nothing is copied from the person's own homes, and
+/// nothing the agent keeps there is written over.
+///
+/// Every folder from the config folder down is asked as it is, never
+/// through a link, and must be the person's own: the config folder, then
+/// `endpoint-homes`, the home and the agent's folders below it
+/// (`Adapter::home_dirs`) are made or kept private (0700, set again on one
+/// that was not). A fresh home's files (`Adapter::home_files`) are written
+/// whole to a file of their own (`O_EXCL|O_NOFOLLOW`, 0600), synced, and
+/// linked into place, which fails where a file is: so a seed is never
+/// seen half written, and never replaces one (review of f45eabb). Endpoint
+/// ids are lower-case letters, digits and `-` (`inference::Endpoint::validate`)
 #[cfg(unix)]
 pub(crate) fn endpoint_home(dir: &Path, agent: &dyn crate::agents::Adapter, endpoint: &str) -> Result<PathBuf, String> {
     use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-    if endpoint.is_empty() || !endpoint.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
-        return Err("Invalid endpoint id".into());
-    }
-    let home = dir.join("endpoint-homes").join(format!("{}-{endpoint}", agent.id()));
-    let fail = |e: std::io::Error| format!("The endpoint's home {} could not be made: {e}", home.display());
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&home).map_err(fail)?;
-    // A link put there would lead the agent's config elsewhere
-    if !std::fs::symlink_metadata(&home).map_err(fail)?.is_dir() {
-        return Err(format!("The endpoint's home {} is not a folder", home.display()));
-    }
-    for (name, content) in agent.home_files() {
-        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(home.join(name)) {
-            Ok(mut f) => f.write_all(content.as_bytes()).map_err(fail)?,
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    let name = endpoint_home_name(agent.id(), endpoint).ok_or("Invalid endpoint id")?;
+    let home = dir.join(ENDPOINT_HOMES).join(&name);
+    let fail = |at: &Path, e: std::io::Error| format!("The endpoint's home {} could not be made: {e}", at.display());
+    // SAFETY: geteuid has no preconditions and cannot fail
+    let me = unsafe { libc::geteuid() };
+    let owned = |at: &Path, private: bool| -> Result<(), String> {
+        let m = std::fs::symlink_metadata(at).map_err(|e| fail(at, e))?;
+        if !m.is_dir() || m.uid() != me {
+            return Err(format!("The endpoint's home: {} is not a folder of yours (a link, or another user's)", at.display()));
+        }
+        if private && m.permissions().mode() & 0o777 != 0o700 {
+            std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o700)).map_err(|e| fail(at, e))?;
+        }
+        Ok(())
+    };
+    owned(dir, false)?;
+    let mut at = dir.to_path_buf();
+    let below: Vec<&str> = [ENDPOINT_HOMES, name.as_str()].into_iter().chain(agent.home_dirs().iter().flat_map(|d| d.split('/'))).collect();
+    for (i, part) in below.iter().enumerate() {
+        // The agent's folders below the home, after the home itself
+        if i == 2 {
+            at = home.clone();
+        }
+        at.push(part);
+        match std::fs::DirBuilder::new().mode(0o700).create(&at) {
+            Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(fail(e)),
+            Err(e) => return Err(fail(&at, e)),
+        }
+        owned(&at, true)?;
+    }
+    for (file, content) in agent.home_files() {
+        let target = home.join(file);
+        if std::fs::symlink_metadata(&target).is_ok() {
+            continue;
+        }
+        let tmp = target.with_file_name(format!(".seed.{}.{}", std::process::id(), runner::random_id()));
+        let seeded = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&tmp)
+            .and_then(|mut f| f.write_all(content.as_bytes()).and_then(|()| f.sync_all()))
+            .and_then(|()| std::fs::hard_link(&tmp, &target));
+        let _ = std::fs::remove_file(&tmp);
+        match seeded {
+            Ok(()) => {}
+            // Written meanwhile by the agent or another launch: theirs stays
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(fail(&target, e)),
         }
     }
     Ok(home)
+}
+
+/// The folder below the config folder that holds the endpoint homes
+pub(crate) const ENDPOINT_HOMES: &str = "endpoint-homes";
+
+/// An endpoint home's folder name, `<agent>-<endpoint>`: agent ids hold no
+/// `-`, endpoint ids are lower-case letters, digits and `-`. None for
+/// anything else, so a name can never leave `endpoint-homes`
+pub(crate) fn endpoint_home_name(agent: &str, endpoint: &str) -> Option<String> {
+    let plain = |s: &str, dash: bool| !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || (dash && b == b'-'));
+    (plain(agent, false) && plain(endpoint, true)).then(|| format!("{agent}-{endpoint}"))
+}
+
+/// An endpoint home by its folder name, as a session records it
+/// (`Tracked::endpoint_home`): the name is asked again, and the path is
+/// made here, never taken from the state file
+pub(crate) fn endpoint_home_at(dir: &Path, name: &str) -> Option<PathBuf> {
+    let (agent, endpoint) = name.split_once('-')?;
+    let name = endpoint_home_name(agent, endpoint)?;
+    let home = dir.join(ENDPOINT_HOMES).join(name);
+    std::fs::symlink_metadata(&home).ok().filter(|m| m.is_dir()).map(|_| home)
 }
 
 /// Whether a shell reads a command line quoted for a POSIX shell; fish and
@@ -582,11 +642,30 @@ pub fn find_resumable(home: &Path, id: &str) -> Option<Resumable> {
     })
 }
 
+/// A conversation to resume, where it is: below the person's home, or
+/// else in an endpoint home (MCR-408), with that home's folder name. The
+/// endpoint homes are listed by name and each name asked again
+/// (`endpoint_home_at`); a home of another agent than the conversation's
+/// is not taken. Where it is decides the launch: the person's home runs
+/// it without an endpoint, an endpoint home on that endpoint (review of
+/// f45eabb)
+pub fn find_resumable_anywhere(dir: &Path, home: &Path, id: &str) -> Option<(Resumable, Option<String>)> {
+    if let Some(r) = find_resumable(home, id) {
+        return Some((r, None));
+    }
+    let mut names: Vec<String> = std::fs::read_dir(dir.join(ENDPOINT_HOMES)).ok()?.flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
+    names.sort();
+    names.into_iter().find_map(|name| {
+        let at = endpoint_home_at(dir, &name)?;
+        find_resumable(&at, id).filter(|r| name.split_once('-').is_some_and(|(agent, _)| agent == r.agent)).map(|r| (r, Some(name)))
+    })
+}
+
 /// The agent kind a `session_create` starts: the resumed transcript's, as
 /// `create` takes it, else `profile`. `None`: no such transcript (`create` says so).
 fn asked_profile(config_dir: &Path, home: &Path, args: &Value) -> Option<String> {
     match args["resume"].as_str().filter(|s| !s.is_empty()) {
-        Some(id) => find_resumable(home, id).map(|r| r.agent.to_string()),
+        Some(id) => find_resumable_anywhere(config_dir, home, id).map(|(r, _)| r.agent.to_string()),
         // An agent profile's adapter (MCR-126); one that cannot be used is refused at the launch
         None => Some(args["profile"].as_str().unwrap_or("")).map(|p| crate::profiles::choose(config_dir, p).map(|l| l.profile.adapter).unwrap_or_else(|_| p.to_string())),
     }
@@ -1377,6 +1456,12 @@ pub struct Tracked {
     /// (review 17342, 4). Anything this build cannot read is none
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_id")]
     pub launch_conversation: Option<String>,
+    /// The folder name of its endpoint home (MCR-408, `endpoint_home_name`),
+    /// for a session started on an endpoint: where its conversation and its
+    /// agent's config are. The path is made from it again at each use
+    /// (`endpoint_home_at`). An earlier build drops it and has no endpoints
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint_home: Option<String>,
     /// A conversation its agent opened that is not the session's own: older
     /// than the launch, or another session's (MCR-179: Codex's Agent command
     /// center opens any task in the same terminal). Nothing is typed into it
@@ -5267,7 +5352,8 @@ impl Harness {
         }
         let home = self.launch_home()?;
         let keep = keeps_conversation(bare_root, launch.as_ref().map(|l| l.profile.adapter.as_str()), &profile);
-        let resume = old["harness"]["agentSession"].as_str().filter(|c| keep && find_resumable(&home, c).is_some()).map(str::to_owned);
+        // In the person's home or the session's endpoint home (review of f45eabb)
+        let resume = old["harness"]["agentSession"].as_str().filter(|c| keep && find_resumable_anywhere(&self.dir, &home, c).is_some()).map(str::to_owned);
         let mut req = json!({"cwd": old["cwd"], "cols": old["cols"], "rows": old["rows"]});
         if old["harness"]["named"] == true {
             req["name"] = old["harness"]["name"].clone();
@@ -5419,13 +5505,20 @@ impl Harness {
     /// Runs `codex_sockets::check` for a Codex launch in `dir`, with the
     /// variables its terminal will have (MCR-162), each line run as the
     /// session's is, with its own `TMPDIR` (MCR-243, `session_argv`)
-    fn codex_sockets_check(&self, exe: &str, dir: &Path, env: &[(String, String)], tmpdir: Option<&str>) -> SocketsVerdict {
+    /// `endpoint_home`: an endpoint session's home (MCR-408), whose Codex
+    /// config is the one its session reads, so it is the one checked
+    /// (review of f45eabb): its `CODEX_HOME` is set before the check's lines
+    fn codex_sockets_check(&self, exe: &str, dir: &Path, env: &[(String, String)], tmpdir: Option<&str>, endpoint_home: Option<&Path>) -> SocketsVerdict {
+        let codex_home = endpoint_home.map(|h| h.join(crate::agents::CODEX_DIR).display().to_string());
         #[cfg(unix)]
-        let login = |cmd: String| session_argv(cmd, tmpdir);
+        let login = |cmd: String| session_argv(match &codex_home {
+            Some(h) => format!("export CODEX_HOME={} && {cmd}", sh(h)),
+            None => cmd,
+        }, tmpdir);
         // No login shell and no Codex check there
         #[cfg(not(unix))]
         let login = |cmd: String| {
-            let _ = tmpdir;
+            let _ = (tmpdir, &codex_home);
             vec![cmd]
         };
         #[cfg(test)]
@@ -5498,9 +5591,13 @@ impl Harness {
     fn launch_as(&self, req: &Value, supervisor: bool, pinned: Option<crate::profiles::Launchable>, replacing: Option<&str>, origin: Origin) -> Result<Value, String> {
         let home = self.launch_home()?;
         let resume = req["resume"].as_str().filter(|s| !s.is_empty());
-        let found = match resume {
-            Some(id) => Some(find_resumable(&home, id).ok_or_else(|| format!("No Claude Code, Codex or Qwen Code session {id} to resume"))?),
-            None => None,
+        // Where it is decides its endpoint, below (`find_resumable_anywhere`)
+        let (found, resumed_on) = match resume {
+            Some(id) => {
+                let (r, on) = find_resumable_anywhere(&self.dir, &home, id).ok_or_else(|| format!("No Claude Code, Codex or Qwen Code session {id} to resume"))?;
+                (Some(r), on)
+            }
+            None => (None, None),
         };
         let asked = req["profile"].as_str().unwrap_or("");
         // An agent's install (MCR-281): an id of the fixed table, from the app
@@ -5676,6 +5773,50 @@ impl Harness {
             Some(pending) => pending.worktree().path.clone(),
             None => original_dir.expect("unmanaged working folder"),
         };
+        // The inference endpoint (Settings → Inference, MCR-408): the
+        // profile's, else the agent's default; read here, with no lock held.
+        // One that no longer fits refuses the start rather than starting the
+        // session against its own provider. Read only where an endpoint can
+        // apply, so a broken file stops only the launches it would decide.
+        // A resumed conversation runs where it is (`find_resumable_anywhere`):
+        // one in the person's home without an endpoint, one in an endpoint
+        // home on that endpoint, with the profile's model when the profile
+        // names that endpoint (review of f45eabb)
+        let wanted = chosen.as_ref().map(|c| &c.profile.inference);
+        // A profile that names another endpoint than the one the
+        // conversation is on is refused, never run elsewhere in silence
+        let on_endpoint = resumed_on.as_ref().and_then(|name| name.split_once('-')).map(|(_, e)| e.to_string());
+        if let (Some(_), Some(named)) = (&found, wanted.and_then(|w| w.endpoint.as_deref())) {
+            if on_endpoint.as_deref() != Some(named) {
+                let at = on_endpoint.as_deref().map_or_else(|| "with your own provider".to_string(), |e| format!("on the endpoint {e}"));
+                return Err(format!("The conversation to resume ran {at}; this profile names the endpoint {named}. Resume it without that profile"));
+            }
+        }
+        let inference = match (&found, &on_endpoint) {
+            (Some(_), None) => None,
+            (Some(_), Some(endpoint)) => {
+                let model = wanted.filter(|w| w.endpoint.as_deref() == Some(endpoint.as_str())).and_then(|w| w.model.clone());
+                let on = crate::profiles::Inference { endpoint: Some(endpoint.clone()), model, ..Default::default() };
+                crate::inference::Settings::load(&self.dir)?.resolve(&profile, Some(&on))?
+            }
+            (None, _) => match install.is_none() && crate::inference::Settings::applies(&profile, wanted) {
+                true => crate::inference::Settings::load(&self.dir)?.resolve(&profile, wanted)?,
+                false => None,
+            },
+        };
+        // Its own config home (MCR-408 round 4), made before anything asks
+        // the agent's config (the socket check, the peer note). On Windows an
+        // endpoint launch is refused (`agents::windows_args`)
+        #[cfg(unix)]
+        let endpoint_home = match &inference {
+            Some(r) => Some(endpoint_home(&self.dir, agent, &r.endpoint.id)?),
+            None => None,
+        };
+        #[cfg(not(unix))]
+        let endpoint_home: Option<PathBuf> = None;
+        let endpoint_home_text = endpoint_home.as_ref().map(|h| h.display().to_string());
+        // What the agent reads its config below: the endpoint home, else the person's
+        let agent_home = endpoint_home.clone().unwrap_or_else(|| home.clone());
         // Codex reads the roots only where a root could change its line
         // (MCR-162 review 17269 P3): an unreadable auto-mode.json never stops
         // a Codex launch, it only keeps the plain line, and says so
@@ -5721,7 +5862,7 @@ impl Harness {
             own_env.push(("TMPDIR".to_string(), value.clone()));
         }
         let (sockets_refused, codex_ports, ports_refused, network_off_checked) = match &root {
-            Some(_) if codex_could => match self.codex_sockets_check(&exe, &dir, &own_env, tmpdir.as_deref()) {
+            Some(_) if codex_could => match self.codex_sockets_check(&exe, &dir, &own_env, tmpdir.as_deref(), endpoint_home.as_deref()) {
                 Ok((ports, why)) => (None, ports, why, false),
                 Err((why, off)) => (Some(why), false, None, off),
             },
@@ -5748,30 +5889,12 @@ impl Harness {
                     None => origin == Origin::Operator && above.is_none() && task.is_none(),
                 },
             };
-        // The inference endpoint (Settings → Inference, MCR-408): the
-        // profile's, else the agent's default; read here, with no lock held.
-        // One that no longer fits refuses the start rather than starting the
-        // session against its own provider. Read only where an endpoint can
-        // apply, so a broken file stops only the launches it would decide
-        let wanted = chosen.as_ref().map(|c| &c.profile.inference);
-        let inference = match install.is_none() && crate::inference::Settings::applies(&profile, wanted) {
-            true => crate::inference::Settings::load(&self.dir)?.resolve(&profile, wanted)?,
-            false => None,
-        };
-        // Its own config home (MCR-408 round 4), made before the launch. On
-        // Windows an endpoint launch is refused (`agents::windows_args`)
-        #[cfg(unix)]
-        let endpoint_home = match &inference {
-            Some(r) => Some(endpoint_home(&self.dir, agent, &r.endpoint.id)?.display().to_string()),
-            None => None,
-        };
-        #[cfg(not(unix))]
-        let endpoint_home: Option<String> = None;
         let launch = Launch {
             supervisor,
             plan_first,
             plugin: &plugin.display().to_string(),
-            note: agent.takes_note(&home),
+            // Codex's own `developer_instructions`, in the home it reads (review of f45eabb)
+            note: agent.takes_note(&agent_home),
             profile: &profile,
             exe: &exe,
             settings: &settings.display().to_string(),
@@ -5790,7 +5913,7 @@ impl Harness {
             memory,
             tmpdir: tmpdir.as_deref(),
             inference: inference.as_ref(),
-            home: endpoint_home.as_deref(),
+            home: endpoint_home_text.as_deref(),
         };
         // What the session's plan bit begins as: the mode this start is in
         let planning = install.is_none() && launch.starts_in_plan();
@@ -5837,7 +5960,10 @@ impl Harness {
         if let Some(id) = install {
             meta["install"] = json!(id);
         }
-        if launch.claude_uses_auto() {
+        // Folder trust goes into the person's own Claude Code config only for
+        // a launch that reads it: an endpoint session's config is its own
+        // home's, where nothing is written (owner, 10 Dec 2026; review of f45eabb)
+        if launch.claude_uses_auto() && launch.inference.is_none() {
             #[cfg(not(test))]
             let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty()).map(PathBuf::from);
             #[cfg(test)]
@@ -5922,6 +6048,7 @@ impl Harness {
                     precise: agent.reports_from_start(),
                     agent_session: agent_session.clone().or(resume.map(str::to_owned)),
                     launch_conversation: agent_session.or(resume.map(str::to_owned)),
+                    endpoint_home: endpoint_home.as_ref().and_then(|h| h.file_name()).and_then(|n| n.to_str()).map(str::to_owned),
                     launched,
                     role: req["role"].as_str().unwrap_or("").chars().filter(|c| !c.is_control()).take(80).collect(),
                     cwd: dir.display().to_string(),
@@ -7725,8 +7852,13 @@ impl Harness {
             crate::agents::CODEX_HOOK => payload["session_id"].as_str(),
             _ => None,
         };
-        if let (Some(thread), Some(home)) = (thread, dirs::home_dir()) {
-            payload["top-level"] = json!(top_level_thread(&home, thread));
+        // The home its conversations are below: an endpoint session's own
+        // (review of f45eabb), else the person's. The name is taken under the
+        // store's lock, the file system asked after it
+        let endpoint_home = lock(&self.store).sessions.get(session).and_then(|t| t.endpoint_home.clone());
+        let session_home = endpoint_home.and_then(|name| endpoint_home_at(&self.dir, &name)).or_else(dirs::home_dir);
+        if let (Some(thread), Some(home)) = (thread, session_home.as_ref()) {
+            payload["top-level"] = json!(top_level_thread(home, thread));
         }
         // A conversation that is not the session's own (MCR-179). What its
         // transcript says (its age, or for a Codex thread its folder) is looked
@@ -7746,8 +7878,8 @@ impl Harness {
         }
         let (ready, waiting, foreign) = loop {
             // OpenCode's evidence is its id's date, given above
-            if let (true, Some(id), Some(home)) = (holding && event != crate::agents::OPENCODE_HOOK, id.as_deref(), dirs::home_dir()) {
-                conversation_evidence(&home, id, &known.2, &mut payload);
+            if let (true, Some(id), Some(home)) = (holding && event != crate::agents::OPENCODE_HOOK, id.as_deref(), session_home.as_ref()) {
+                conversation_evidence(home, id, &known.2, &mut payload);
             }
             let writer = holding.then(|| self.writer(session));
             let typing = writer.as_ref().map(|w| lock(w));
@@ -10952,8 +11084,13 @@ mod tests {
         let claude = crate::agents::adapters().find(|a| a.id() == "claude").unwrap();
         let home = endpoint_home(&dir, claude, "lab-1").unwrap();
         assert_eq!(home, dir.join("endpoint-homes/claude-lab-1"));
-        assert_eq!(std::fs::metadata(&home).unwrap().permissions().mode() & 0o777, 0o700);
-        let file = home.join(".claude.json");
+        // Shaped as a home: the agent's config folder below it, private too
+        for at in [&home, &home.join(".claude"), &dir.join("endpoint-homes")] {
+            assert_eq!(std::fs::metadata(at).unwrap().permissions().mode() & 0o777, 0o700, "{}", at.display());
+        }
+        let file = home.join(".claude/.claude.json");
+        // No seed's own file is left beside it
+        assert_eq!(std::fs::read_dir(home.join(".claude")).unwrap().count(), 1);
         assert!(std::fs::read_to_string(&file).unwrap().contains("hasCompletedOnboarding"));
         assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
         // What the agent keeps there is never written over, and the same home comes back
@@ -10968,7 +11105,50 @@ mod tests {
         std::fs::create_dir(&elsewhere).unwrap();
         std::os::unix::fs::symlink(&elsewhere, dir.join("endpoint-homes/claude-linked")).unwrap();
         assert!(endpoint_home(&dir, claude, "linked").is_err());
-        assert!(!elsewhere.join(".claude.json").exists());
+        assert!(!elsewhere.join(".claude").exists());
+        // A link anywhere below: the agent's folder, the seed file
+        std::fs::create_dir_all(dir.join("endpoint-homes/claude-inner")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.join("endpoint-homes/claude-inner/.claude")).unwrap();
+        assert!(endpoint_home(&dir, claude, "inner").is_err());
+        std::fs::create_dir_all(dir.join("endpoint-homes/claude-seed/.claude")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("target.json"), dir.join("endpoint-homes/claude-seed/.claude/.claude.json")).unwrap();
+        assert!(endpoint_home(&dir, claude, "seed").is_ok());
+        assert!(!elsewhere.join("target.json").exists(), "a seed never goes through a link");
+        // A folder that was opened up is made private again
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
+        endpoint_home(&dir, claude, "lab-1").unwrap();
+        assert_eq!(std::fs::metadata(&home).unwrap().permissions().mode() & 0o777, 0o700);
+        // Names: only what `endpoint_home_name` makes is ever taken back
+        assert_eq!(endpoint_home_at(&dir, "claude-lab-1"), Some(home.clone()));
+        for name in ["claude", "../claude-lab-1", "claude-../x", "Claude-lab-1", "claude-nothing"] {
+            assert_eq!(endpoint_home_at(&dir, name), None, "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A conversation in an endpoint home resumes there, and only for its
+    /// own agent; one in the person's home comes first (review of f45eabb)
+    #[cfg(unix)]
+    #[test]
+    fn a_conversation_is_found_in_its_endpoint_home() {
+        let dir = state_dir(None);
+        let home = dir.join("person");
+        let id = "3f0c1d52-8c1e-4f43-9a2c-5d9b0f7e1a24";
+        let rollout = |at: &Path| {
+            let day = at.join(".codex/sessions/2026/12/10");
+            std::fs::create_dir_all(&day).unwrap();
+            std::fs::write(day.join(format!("rollout-2026-12-10T10-00-00-{id}.jsonl")), format!("{}\n", json!({"type": "session_meta", "payload": {"id": id, "cwd": "/work/app", "thread_source": "user"}}))).unwrap();
+        };
+        assert!(find_resumable_anywhere(&dir, &home, id).is_none());
+        // Below a home of another agent: not taken
+        rollout(&dir.join("endpoint-homes/claude-lab"));
+        assert!(find_resumable_anywhere(&dir, &home, id).is_none());
+        rollout(&dir.join("endpoint-homes/codex-lab"));
+        let (r, on) = find_resumable_anywhere(&dir, &home, id).unwrap();
+        assert_eq!((r.agent, r.cwd.as_str(), on.as_deref()), ("codex", "/work/app", Some("codex-lab")));
+        assert_eq!(asked_profile(&dir, &home, &json!({"resume": id})).as_deref(), Some("codex"));
+        rollout(&home);
+        assert_eq!(find_resumable_anywhere(&dir, &home, id).unwrap().1, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -12301,6 +12481,66 @@ mod tests {
         // alone), then this host's own system
         codex_under_a_root_on(Some("linux"));
         codex_under_a_root_on(None);
+    }
+
+    /// An endpoint session under an auto-mode root (review of f45eabb):
+    /// Claude's launch writes no folder trust into the person's
+    /// `.claude.json`; Codex's socket check runs with the endpoint home's
+    /// `CODEX_HOME`; the session records its home; a resumed conversation
+    /// runs where it is, on its endpoint or on none
+    #[test]
+    #[cfg(unix)]
+    fn an_endpoint_session_reads_and_writes_its_own_home_only() {
+        use crate::inference::{tests::endpoint, Api, Settings};
+        let fixture = tempfile::Builder::new().prefix("mcr408-").tempdir_in(crate::ipc::test_socket_base()).unwrap();
+        let dir = dunce::canonicalize(fixture.path()).unwrap();
+        let home = dir.join("home");
+        let repo = home.join("work/repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(dir.join("auto-mode.json"), br#"{"roots":["~/work"]}"#).unwrap();
+        let person = br#"{"projects":{},"existing":42}"#;
+        std::fs::write(home.join(".claude.json"), person).unwrap();
+        let settings = Settings { endpoints: vec![endpoint("lab", Api::OpenaiResponses), endpoint("msgs", Api::AnthropicMessages)], defaults: BTreeMap::from([("codex".into(), "lab".into()), ("claude".into(), "msgs".into())]) };
+        std::fs::write(dir.join(crate::inference::FILE), serde_json::to_vec(&settings).unwrap()).unwrap();
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (spawned, server) = codex_root_runner(&dir, events.clone());
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(home.clone());
+        h.launch_os = Some(crate::agents::CODEX_SOCKETS_OS);
+        let lines: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = lines.clone();
+        *lock(&h.sockets_check) = Some(Box::new(move |_: &[(String, String)], login: &dyn Fn(String) -> Vec<String>| {
+            lock(&seen).push(login("exec probe".into()).last().unwrap().clone());
+            Ok((true, None))
+        }));
+        let codex_home = dir.join("endpoint-homes/codex-lab/.codex");
+
+        let claude = h.tool("session_create", &json!({"profile": "claude", "cwd": repo})).unwrap();
+        assert_eq!(std::fs::read(home.join(".claude.json")).unwrap(), person, "no trust written for an endpoint session");
+        assert!(dir.join("endpoint-homes/claude-msgs/.claude/.claude.json").is_file());
+        let codex = h.tool("session_create", &json!({"profile": "codex", "cwd": repo})).unwrap();
+        assert!(codex_home.is_dir(), "Codex starts only with its CODEX_HOME there");
+        let checked = lock(&lines).clone();
+        assert_eq!(checked.len(), 1, "{checked:?}");
+        assert!(checked[0].contains(&format!("export CODEX_HOME={} && exec probe", sh(&codex_home.display().to_string()))), "{checked:?}");
+        let recorded = |id: &Value| lock(&h.store).sessions.get(id.as_str().unwrap()).and_then(|t| t.endpoint_home.clone());
+        assert_eq!((recorded(&claude["id"]).as_deref(), recorded(&codex["id"]).as_deref()), (Some("claude-msgs"), Some("codex-lab")));
+
+        // A conversation of that home resumes on its endpoint, one of the person's on none
+        let rollout = |at: &Path, id: &str| {
+            let day = at.join("sessions/2026/12/10");
+            std::fs::create_dir_all(&day).unwrap();
+            std::fs::write(day.join(format!("rollout-2026-12-10T10-00-00-{id}.jsonl")), format!("{}\n", json!({"type": "session_meta", "payload": {"id": id, "cwd": repo, "thread_source": "user"}}))).unwrap();
+        };
+        let (on_lab, own) = ("7b2f6a10-4c3d-4e5f-8a9b-0c1d2e3f4a5b", "8c3a7b21-5d4e-4f60-9bac-1d2e3f4a5b6c");
+        rollout(&codex_home, on_lab);
+        h.tool("session_create", &json!({"resume": on_lab})).unwrap();
+        let line = |i: usize| lock(&spawned)[i].to_string();
+        assert!(line(2).contains("CODEX_HOME") && line(2).contains(on_lab), "{}", line(2));
+        rollout(&home.join(".codex"), own);
+        h.tool("session_create", &json!({"resume": own})).unwrap();
+        assert!(!line(3).contains("CODEX_HOME") && line(3).contains(own), "{}", line(3));
+        stop_test_runner(&dir, server);
     }
 
     #[cfg(unix)]
