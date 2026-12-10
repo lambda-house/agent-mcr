@@ -5462,12 +5462,23 @@ impl Harness {
             if let Some(c) = chosen.take() {
                 chosen = Some(crate::profiles::below(c, live["meta"]["role"] == "supervisor")?.0);
             }
+            // Its profile's limit holds for every session that works for it, from session_create
+            // as from executor_create (MCR-406 review r9: the Supervisor is pinned to its role).
+            // The pin is read with the store unlocked
+            let up_ref = lock(&self.store).sessions.get(up).and_then(|t| t.agent_profile.clone());
+            let up_max = match up_ref {
+                Some(r) => crate::profiles::pinned(&self.dir, &r).map_err(|e| format!("Refused: the profile of the session it would work for cannot be read ({e})"))?.profile.limits.max_executors,
+                None => None,
+            };
             let store = lock(&self.store);
             if store.chain(up).len() + 1 > MAX_DEPTH {
                 return Err(format!("Refused: more than {MAX_DEPTH} levels of supervisors"));
             }
             if store.executors(up).len() >= MAX_EXECUTORS {
                 return Err(format!("Refused: that session already has {MAX_EXECUTORS} executors"));
+            }
+            if let Some(max) = up_max.filter(|max| store.executors(up).len() >= *max as usize) {
+                return Err(format!("Refused: the profile of the session it would work for allows {max} executors, and it has them"));
             }
         }
         let assigner = req["by"].as_str().unwrap_or("").to_string();
@@ -11571,6 +11582,8 @@ mod tests {
         assert_eq!(record.ceiling.as_deref().map(|c| c.id.as_str()), Some("backlog@backlog"));
         // The lead's profile allows two executors: a third is refused (16771 M1)
         assert!(h.agent_tool("lead", "executor_create", &json!({"profile": "claude"})).unwrap_err().contains("allows 2 executors"));
+        // ... also as a session started for it through session_create (MCR-406 review r9)
+        assert!(h.tool("session_create", &json!({"profile": "claude", "cwd": cwd, "supervisor": "lead"})).unwrap_err().contains("allows 2 executors"), "the role's limit holds on every path");
         // A validator's allows none, so it starts no Codex that could edit what it reviews
         let validator = crate::profiles::choose(&dir, "validator@claude-opus").unwrap();
         crate::profiles::pin(&dir, &validator).unwrap();

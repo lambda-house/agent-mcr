@@ -165,17 +165,21 @@ pub struct Check {
     /// the menus but no proof for a step that stops what runs (review r4)
     #[serde(skip)]
     pub ended: bool,
+    /// PATH is longer than the search reads: a miss may sit past its end, so
+    /// it stops no start, in a folder or not (review r9); `by_folder` is set too
+    #[serde(skip)]
+    pub cut: bool,
 }
 
 impl Check {
     fn unchecked(checked: Checked, shell: String, posix: bool) -> Check {
-        Check { checked, shell, posix, agents: AGENTS.iter().map(|&id| Found::none(id)).collect(), profile: String::new(), installs: offers(System::here(), |_| false), by_folder: false, ended: false }
+        Check { checked, shell, posix, agents: AGENTS.iter().map(|&id| Found::none(id)).collect(), profile: String::new(), installs: offers(System::here(), |_| false), by_folder: false, ended: false, cut: false }
     }
     /// Whether a session of `agent` should start: not when the check ran
     /// and found it nowhere a session's line looks. A check that did not
     /// finish never stops a start (the 127 backstop still catches it)
     pub fn ready(&self, agent: &str) -> bool {
-        self.checked != Checked::Done || self.agents.iter().any(|f| f.id == agent && f.here())
+        self.checked != Checked::Done || self.cut || self.agents.iter().any(|f| f.id == agent && f.here())
     }
 }
 
@@ -398,8 +402,9 @@ pub fn check_in(argv: &[String], nonce: &str, shell: &str, home: Option<&Path>, 
     let real_home = home;
     let home = home.filter(|_| line_shell == "bash");
     // Read from the folder the line runs in: an entry that is not absolute (or empty), and `~` but in bash
-    // A PATH longer than the search reads is no answer either: a miss may sit past its end (review r8)
-    answer.by_folder = path.split(':').count() > MAX_ENTRIES || path.split(':').any(|entry| !entry.starts_with('/') && !(line_shell == "bash" && entry.starts_with('~')));
+    // A PATH longer than the search reads is no answer either: a miss may sit past its end (review r8, r9)
+    answer.cut = path.split(':').count() > MAX_ENTRIES;
+    answer.by_folder = answer.cut || path.split(':').any(|entry| !entry.starts_with('/') && !(line_shell == "bash" && entry.starts_with('~')));
     answer.profile = profile_file(line_shell).to_owned();
     answer.installs = offers(System::Unix, |needs| search(&path, needs.program(), home).is_some());
     let functions = &functions;
@@ -480,7 +485,8 @@ pub fn windows_check_in(path: &str, pathext: &str, folder: Option<&Path>, places
     answer.ended = true;
     // An entry that is not a whole path (`node_modules\.bin`) is read from
     // the folder the line runs in (review r2, 3)
-    answer.by_folder = path.split(';').count() > MAX_ENTRIES || path.split(';').map(|e| e.trim().trim_matches('"')).filter(|e| !e.is_empty()).any(|e| !windows_absolute(e));
+    answer.cut = path.split(';').count() > MAX_ENTRIES;
+    answer.by_folder = answer.cut || path.split(';').map(|e| e.trim().trim_matches('"')).filter(|e| !e.is_empty()).any(|e| !windows_absolute(e));
     for found in &mut answer.agents {
         found.path = windows_search_in(path, pathext, program(found.id), folder, is_file).map(|p| p.display().to_string());
     }
@@ -785,7 +791,11 @@ mod tests {
         assert!(project.by_folder && offered_from(&project).is_none());
         // A PATH longer than the search reads: a miss may sit past its end (review r8)
         let long = vec!["C:\\T"; MAX_ENTRIES + 1].join(";");
-        assert!(windows_check(&long, ".EXE", |_| Vec::new(), |_: &Path| false).by_folder);
+        let cut = windows_check(&long, ".EXE", |_| Vec::new(), |_: &Path| false);
+        assert!(cut.by_folder && cut.cut);
+        // ... and a start in a folder is not stopped by such a miss either, though nothing proves the agent (review r9)
+        let in_folder = windows_check_in(&long, ".EXE", Some(Path::new("C:\\w")), |_| Vec::new(), |_: &Path| false);
+        assert!(in_folder.ready("codex") && !surely_found(&in_folder, "codex"));
         assert!(!windows_check(&vec!["C:\\T"; MAX_ENTRIES].join(";"), ".EXE", |_| Vec::new(), |_: &Path| false).by_folder);
         let none = windows_check("", "", |_| Vec::new(), |_: &Path| false);
         assert_eq!(none.installs.iter().find(|o| o.install.id == "codex-npm-windows").map(|o| o.ready), Some(false));
