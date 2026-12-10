@@ -970,14 +970,14 @@ impl Link {
                     Ok(one) => break one,
                     Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
                     Err(std::sync::TryLockError::WouldBlock) if Instant::now() >= until => {
-                        return Err(Fail::Unreachable("the call this renewal was for ran out before its turn".into()));
+                        return Err(self.late("the call this renewal was for ran out before its turn"));
                     }
                     Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
                 }
             },
         };
         if until.is_some_and(|until| Instant::now() >= until) {
-            return Err(Fail::Unreachable("the call this renewal was for ran out before its turn".into()));
+            return Err(self.late("the call this renewal was for ran out before its turn"));
         }
         let epoch = self.epoch();
         let state = self.snapshot();
