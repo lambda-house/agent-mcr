@@ -66,15 +66,34 @@ impl Adapter for OpenCode {
     fn command_line(&self, base: &str, l: &Launch) -> Result<String, String> {
         // A private server keeps CLI-tool process ancestry inside this hosted
         // session, and is the only one that reads `CONFIG_VAR`
-        let mut cmd = format!("exec {base} --standalone");
+        if l.inference.is_some() {
+            l.endpoint_home()?;
+        }
+        let mut cmd = format!("{}{base} --standalone", super::super::exec_words(l, &self.env(l)));
         if let Some(id) = l.resume { cmd += &format!(" --session {}", sh(id)); }
         if let Some(t) = cli_prompt(l) { cmd += &format!(" --prompt {}", sh(&t)); }
         Ok(cmd)
     }
-    /// Through the environment on every system: the JSON never stands in a
-    /// command line, so it needs no quoting there
+    /// Through the environment on every system. Against an endpoint, its own
+    /// home (owner, 10 Dec 2026): the XDG folders hold its config, logins
+    /// and state; `OPENCODE_TEST_HOME` moves what it reads of the home
+    /// (`~/.opencode`) without changing `HOME` for the commands it runs (a
+    /// variable OpenCode does not document, checked live in MCR-417); and
+    /// Claude Code's files are not read. The cache stays shared: it holds
+    /// downloaded packages, no config. In the Unix line these go to
+    /// `env -i` (`exec_words`), so the JSON stands in that line then
     fn env(&self, l: &super::super::Launch) -> Vec<(&'static str, String)> {
-        vec![(CONFIG_VAR, config(l).to_string())]
+        let mut env = vec![(CONFIG_VAR, config(l).to_string())];
+        if let (Some(_), Ok(home)) = (l.inference, l.endpoint_home()) {
+            env.extend([
+                ("XDG_CONFIG_HOME", format!("{home}/config")),
+                ("XDG_DATA_HOME", format!("{home}/data")),
+                ("XDG_STATE_HOME", format!("{home}/state")),
+                ("OPENCODE_TEST_HOME", home.to_owned()),
+                ("OPENCODE_DISABLE_CLAUDE_CODE", "1".to_owned()),
+            ]);
+        }
+        env
     }
     /// The plugin that tells the harness which conversation the session
     /// started (`PLUGIN`), written before every launch like Claude's hooks
@@ -257,15 +276,25 @@ mod tests {
     }
 
     #[test]
-    fn the_config_goes_through_the_environment_never_the_line() {
+    fn an_endpoint_session_has_its_own_home_and_an_ordinary_one_its_line() {
         let on = local();
-        let l = Launch { profile: "opencode", exe: "/x", inference: Some(&on), resume: Some("ses_1"), ..Default::default() };
+        let l = Launch { profile: "opencode", exe: "/x", inference: Some(&on), resume: Some("ses_1"), home: Some("/h/oc"), ..Default::default() };
         let env = OpenCode.env(&l);
-        assert_eq!(env.len(), 1);
         assert_eq!(env[0].0, CONFIG_VAR);
         assert_eq!(serde_json::from_str::<Value>(&env[0].1).unwrap(), config(&l));
+        let named: std::collections::BTreeMap<&str, &str> = env.iter().map(|(n, v)| (*n, v.as_str())).collect();
+        assert_eq!(named["XDG_CONFIG_HOME"], "/h/oc/config");
+        assert_eq!(named["XDG_DATA_HOME"], "/h/oc/data");
+        assert_eq!(named["XDG_STATE_HOME"], "/h/oc/state");
+        assert_eq!(named["OPENCODE_TEST_HOME"], "/h/oc");
+        assert_eq!(named["OPENCODE_DISABLE_CLAUDE_CODE"], "1");
+        assert!(!named.contains_key("HOME") && !named.contains_key("XDG_CACHE_HOME"));
         let line = OpenCode.command_line("opencode", &l).unwrap();
-        assert_eq!(line, "exec opencode --standalone --session 'ses_1'");
+        assert!(line.starts_with("exec /usr/bin/env -i ") && line.ends_with(" opencode --standalone --session 'ses_1'"), "{line}");
+        // Without an endpoint: the config through the environment, the line as it was
+        let plain = Launch { inference: None, ..l };
+        assert_eq!(OpenCode.env(&plain).iter().map(|(n, _)| *n).collect::<Vec<_>>(), [CONFIG_VAR]);
+        assert_eq!(OpenCode.command_line("opencode", &plain).unwrap(), "exec opencode --standalone --session 'ses_1'");
         assert!(OpenCode.takes_mcp());
     }
 }

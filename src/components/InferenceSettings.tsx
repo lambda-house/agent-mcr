@@ -4,7 +4,7 @@ import { SettingsSection } from '@lambda-house/workbench';
 import { harnessApi, type InferenceApi, type InferenceEndpoint, type InferenceRead, type InferenceSettings } from '../utils/harness';
 import { agentLabel } from '../utils/agents';
 
-export const INFERENCE_DESCRIPTION = 'Model servers of your own (Ollama, LM Studio, llama.cpp, vLLM, a gateway), on this Mac or another, kept once and used by every agent that speaks their API. A role names one in Settings → Roles; an agent\'s default here is used when its role names neither a model nor an endpoint. No key is used: run a server that needs none. Agent MCR does not contact the servers; the agents do. Running sessions keep what they were started with.';
+export const INFERENCE_DESCRIPTION = 'Model servers of your own (Ollama, LM Studio, llama.cpp, vLLM, a gateway), on this Mac or another, kept once and used by every agent that speaks their API. A role names one in Settings → Roles; an agent\'s default here is used when its role names neither a model nor an endpoint. No key is used: run a server that needs none. Agent MCR does not contact the servers; the agents do. A session on an endpoint runs apart from your own agent settings, logins and environment: in its own agent home, with only your PATH, home, locale and terminal (Qwen Code with its own home too). Its conversations are not in History yet, and Windows does not start one yet. Running sessions keep what they were started with.';
 
 /** What each API is, which agents speak it, and the base URL it wants */
 export const APIS: { api: InferenceApi; label: string; url: string }[] = [

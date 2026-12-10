@@ -301,6 +301,38 @@ pub(crate) fn session_argv(cmd: String, tmpdir: Option<&str>) -> Vec<String> {
     })
 }
 
+/// The config home of an agent's sessions on one endpoint (MCR-408 round
+/// 4): `<config>/endpoint-homes/<agent>-<endpoint>`, the same for every
+/// launch of the two, so a conversation resumes there and the agent's own
+/// lists keep their names. Made private to the person, with the files the
+/// adapter asks a fresh home to hold (`Adapter::home_files`), each only
+/// where none is: nothing is copied from the person's own homes, and
+/// nothing the agent keeps there is written over. Endpoint ids are
+/// lower-case letters, digits and `-` (`inference::Endpoint::validate`)
+#[cfg(unix)]
+pub(crate) fn endpoint_home(dir: &Path, agent: &dyn crate::agents::Adapter, endpoint: &str) -> Result<PathBuf, String> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    if endpoint.is_empty() || !endpoint.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+        return Err("Invalid endpoint id".into());
+    }
+    let home = dir.join("endpoint-homes").join(format!("{}-{endpoint}", agent.id()));
+    let fail = |e: std::io::Error| format!("The endpoint's home {} could not be made: {e}", home.display());
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&home).map_err(fail)?;
+    // A link put there would lead the agent's config elsewhere
+    if !std::fs::symlink_metadata(&home).map_err(fail)?.is_dir() {
+        return Err(format!("The endpoint's home {} is not a folder", home.display()));
+    }
+    for (name, content) in agent.home_files() {
+        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(home.join(name)) {
+            Ok(mut f) => f.write_all(content.as_bytes()).map_err(fail)?,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(fail(e)),
+        }
+    }
+    Ok(home)
+}
+
 /// Whether a shell reads a command line quoted for a POSIX shell; fish and
 /// others read quotes differently, and agents' lines then go to zsh
 #[cfg(unix)]
@@ -5726,6 +5758,15 @@ impl Harness {
             true => crate::inference::Settings::load(&self.dir)?.resolve(&profile, wanted)?,
             false => None,
         };
+        // Its own config home (MCR-408 round 4), made before the launch. On
+        // Windows an endpoint launch is refused (`agents::windows_args`)
+        #[cfg(unix)]
+        let endpoint_home = match &inference {
+            Some(r) => Some(endpoint_home(&self.dir, agent, &r.endpoint.id)?.display().to_string()),
+            None => None,
+        };
+        #[cfg(not(unix))]
+        let endpoint_home: Option<String> = None;
         let launch = Launch {
             supervisor,
             plan_first,
@@ -5749,6 +5790,7 @@ impl Harness {
             memory,
             tmpdir: tmpdir.as_deref(),
             inference: inference.as_ref(),
+            home: endpoint_home.as_deref(),
         };
         // What the session's plan bit begins as: the mode this start is in
         let planning = install.is_none() && launch.starts_in_plan();
@@ -10904,6 +10946,34 @@ mod tests {
         let mut value = serde_json::to_value(&s).unwrap();
         value["tasks"] = json!({"t1": serde_json::to_value(Task { id: "t1".into(), session: "b".into(), text: "do it".into(), state: "queued".into(), created: 1, started: 0, finished: 0, result: None, by: "a".into(), told: false }).unwrap()});
         value
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_endpoint_home_is_private_starts_with_its_files_and_keeps_what_the_agent_wrote() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = state_dir(None);
+        let claude = crate::agents::adapters().find(|a| a.id() == "claude").unwrap();
+        let home = endpoint_home(&dir, claude, "lab-1").unwrap();
+        assert_eq!(home, dir.join("endpoint-homes/claude-lab-1"));
+        assert_eq!(std::fs::metadata(&home).unwrap().permissions().mode() & 0o777, 0o700);
+        let file = home.join(".claude.json");
+        assert!(std::fs::read_to_string(&file).unwrap().contains("hasCompletedOnboarding"));
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        // What the agent keeps there is never written over, and the same home comes back
+        std::fs::write(&file, "{\"kept\": true}").unwrap();
+        assert_eq!(endpoint_home(&dir, claude, "lab-1").unwrap(), home);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"kept\": true}");
+        // An id that could leave the folder, and a link in its place, are refused
+        for id in ["", "../x", "a/b", "A"] {
+            assert!(endpoint_home(&dir, claude, id).is_err(), "{id}");
+        }
+        let elsewhere = dir.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.join("endpoint-homes/claude-linked")).unwrap();
+        assert!(endpoint_home(&dir, claude, "linked").is_err());
+        assert!(!elsewhere.join(".claude.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

@@ -345,9 +345,18 @@ pub struct Launch<'a> {
     /// (`inference::Settings::resolve`); none: the agent's own provider.
     /// Its API is one the adapter's envelope lists
     pub inference: Option<&'a Resolved>,
+    /// With `inference`: the session's own config home, one for each
+    /// endpoint and agent (`harness::endpoint_home`), which none of the
+    /// person's agent config reaches (MCR-408 round 4). Required with an
+    /// endpoint; an ordinary launch has none
+    pub home: Option<&'a str>,
 }
 
 impl Launch<'_> {
+    /// The home of an endpoint launch, which every endpoint launch has
+    fn endpoint_home(&self) -> Result<&str, String> {
+        self.home.filter(|h| !h.is_empty()).ok_or_else(|| "An endpoint launch needs its own home".to_string())
+    }
     /// The endpoint's model goes on the line only when the profile names
     /// none: a profile's own model is already there, and is the same
     fn endpoint_model(&self) -> Option<&str> {
@@ -355,19 +364,13 @@ impl Launch<'_> {
     }
 }
 
-/// Claude Code against an Anthropic-messages endpoint (MCR-408). With only
-/// a base URL a saved claude.ai login stays the credential and its token
-/// goes to that host (the gateway guide), so the fixed `KEYLESS` word is the
-/// credential (`ANTHROPIC_AUTH_TOKEN` comes before any other) and the other
-/// credential variables are emptied (and unset in the Unix line, after the
-/// login shell's files). Every model alias names the endpoint's model, so
-/// no background request asks it for a Claude model
-/// The client certificate and its key go too: an endpoint that asks for a
-/// client certificate would get the person's (review of d3f8914, P1 4)
-const CLAUDE_CLEARED: [&str; 6] = ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CODE_CLIENT_CERT", "CLAUDE_CODE_CLIENT_KEY", "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE"];
-fn claude_endpoint_env(r: &Resolved) -> Vec<(&'static str, String)> {
-    let mut env = vec![("ANTHROPIC_BASE_URL", r.endpoint.base_url.clone()), ("ANTHROPIC_AUTH_TOKEN", KEYLESS.to_owned())];
-    env.extend(CLAUDE_CLEARED.map(|n| (n, String::new())));
+/// Claude Code against an Anthropic-messages endpoint (MCR-408), in its own
+/// config home (`CLAUDE_CONFIG_DIR`). The fixed `KEYLESS` word is the
+/// credential (`ANTHROPIC_AUTH_TOKEN`), so Claude Code asks for no login.
+/// Every model alias names the endpoint's model, so no background request
+/// asks it for a Claude model
+fn claude_endpoint_env(r: &Resolved, home: &str) -> Vec<(&'static str, String)> {
+    let mut env = vec![("CLAUDE_CONFIG_DIR", home.to_owned()), ("ANTHROPIC_BASE_URL", r.endpoint.base_url.clone()), ("ANTHROPIC_AUTH_TOKEN", KEYLESS.to_owned())];
     for name in ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL"] {
         env.push((name, r.model.clone()));
     }
@@ -375,25 +378,34 @@ fn claude_endpoint_env(r: &Resolved) -> Vec<(&'static str, String)> {
     env
 }
 
-/// The variables an OpenAI-compatible client may take a key or a host
-/// from: an endpoint launch of Codex or Qwen Code clears them, so a key of
-/// the person's never rides along to the endpoint's host or into the
-/// session (review of 66d756c, P1 3)
-const OPENAI_CLEARED: [&str; 3] = ["OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL"];
-/// Codex's own key variables besides (review of 1bc7d42)
-const CODEX_CLEARED: [&str; 5] = ["OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"];
-
-/// The start of a Unix line that empties `emptied` and sets `set` after the
-/// login shell read its files, each step joined by `&&`: a variable that
-/// cannot be set (`readonly` in a login file) stops the launch, never starts
-/// the agent with what it held (review of 66d756c, P1 1). Emptied, not
-/// unset: an agent that reads a `.env` file of its own (Qwen Code's
-/// `~/.qwen/.env`, Codex's) fills only what is not set, so an empty one
-/// stays empty (review of d3f8914, P1 2)
+/// What an endpoint session keeps of its login shell's environment
+/// (MCR-408 round 4): an allowlist, never a list of what to clear. The
+/// terminal, locale and paths, the session's `TMPDIR`, and the harness's
+/// own variables; nothing else the login files or the runner set
 #[cfg(any(unix, test))]
-fn cleared_first(emptied: &[&str], set: &[(&str, String)]) -> String {
-    let steps: Vec<String> = emptied.iter().map(|n| format!("export {n}=")).chain(set.iter().map(|(n, v)| format!("export {n}={}", sh(v)))).collect();
-    steps.join(" && ") + " && "
+pub(crate) const KEPT: [&str; 23] = [
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "COLORTERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION",
+    "LANG", "LC_ALL", "LC_CTYPE", "LC_COLLATE", "LC_MESSAGES", "LC_MONETARY", "LC_NUMERIC", "LC_TIME", "TZ", "TMPDIR",
+    "AGENT_MCR_PROFILE", "AGENT_MCR_SESSION", "AGENT_MCR_HARNESS", "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION",
+];
+
+/// How a Unix line runs its agent: `exec ` for an ordinary launch, its line
+/// as it was. An endpoint launch runs it under `/usr/bin/env -i`, after the
+/// login shell's files, with what `KEPT` names that is set and the
+/// adapter's own variables (`set`, its `env` for the launch: the endpoint and
+/// the home); a variable `set` names is not kept, and an empty one is left
+/// out. So nothing of the person's environment reaches the agent but what
+/// is listed here, and the agent reads its config from its own home
+#[cfg(any(unix, test))]
+pub(crate) fn exec_words(l: &Launch, set: &[(&'static str, String)]) -> String {
+    if l.inference.is_none() {
+        return "exec ".into();
+    }
+    let mut w = vec!["exec".to_string(), "/usr/bin/env".into(), "-i".into()];
+    // `${N+"N=$N"}`: one word when the variable is set, none when not
+    w.extend(KEPT.iter().filter(|n| !set.iter().any(|(s, _)| s == *n)).map(|n| format!("${{{n}+\"{n}=${n}\"}}")));
+    w.extend(set.iter().filter(|(_, v)| !v.is_empty()).map(|(n, v)| sh(&format!("{n}={v}"))));
+    w.join(" ") + " "
 }
 
 /// The provider Codex is given for an endpoint, defined on its command line
@@ -639,6 +651,11 @@ pub trait Adapter: Sync {
     /// command line cannot carry: on Windows there is no shell line to set
     /// a variable in
     fn env(&self, _l: &Launch) -> Vec<(&'static str, String)> {
+        Vec::new()
+    }
+    /// Files a fresh endpoint home starts with (`Launch::home`), as paths
+    /// under it: written when absent, never over what the agent keeps there
+    fn home_files(&self) -> Vec<(&'static str, &'static str)> {
         Vec::new()
     }
     /// The input box is on screen (the markers depend on the agent's version).
@@ -954,18 +971,19 @@ impl Adapter for Claude {
     }
     #[cfg(any(unix, test))]
     fn command_line(&self, base: &str, l: &Launch) -> Result<String, String> {
+        let exec = exec_words(l, &self.endpoint_env(l)?);
         let mut cmd = if l.agent.is_some() || l.auto_root.is_some() || l.plan_first {
-            format!("exec {} {}", base.split(' ').next().unwrap_or(base), self.launch_words(l, false).iter().map(|w| sh(w)).collect::<Vec<_>>().join(" "))
+            format!("{exec}{} {}", base.split(' ').next().unwrap_or(base), self.launch_words(l, false).iter().map(|w| sh(w)).collect::<Vec<_>>().join(" "))
         } else {
             // A bare line keeps its command and adds the harness rules (MCR-414)
             let rules = Self::harness_rules(l).iter().map(|w| sh(w)).collect::<Vec<_>>().join(" ");
-            format!("exec {base} {} {rules}", sh("--allowedTools"))
+            format!("{exec}{base} {} {rules}", sh("--allowedTools"))
         };
-        // An endpoint's variables are set after the login shell read its
-        // files, so none of those can put a credential back
-        if let Some(r) = l.inference {
-            let set: Vec<_> = claude_endpoint_env(r).into_iter().filter(|(n, _)| !CLAUDE_CLEARED.contains(n)).collect();
-            cmd = format!("{}{cmd}", cleared_first(&CLAUDE_CLEARED, &set));
+        // Its own home holds the user settings; the folder's local settings
+        // file is the person's, so it is not read (project settings, policy
+        // and `--settings` still are)
+        if l.inference.is_some() {
+            cmd += &format!(" --setting-sources {}", sh("user,project"));
         }
         if !l.mcp.is_empty() {
             cmd += &format!(" --mcp-config {}", sh(l.mcp));
@@ -1009,7 +1027,13 @@ impl Adapter for Claude {
     }
     /// An endpoint's variables (`claude_endpoint_env`); the only ones
     fn env(&self, l: &Launch) -> Vec<(&'static str, String)> {
-        l.inference.map(claude_endpoint_env).unwrap_or_default()
+        self.endpoint_env(l).unwrap_or_default()
+    }
+    /// A fresh home asks no first-run questions: written once, never over
+    /// what Claude Code keeps there. Folder trust is not written: Claude Code
+    /// asks the operator for each folder
+    fn home_files(&self) -> Vec<(&'static str, &'static str)> {
+        vec![(".claude.json", "{\"hasCompletedOnboarding\": true}\n")]
     }
     fn resumable(&self, path: &Path) -> Option<Resumable> {
         let id = path.file_stem()?.to_str()?.to_string();
@@ -1052,6 +1076,13 @@ pub fn config_guard(config_dir: &Path) -> Vec<String> {
 }
 
 impl Claude {
+    /// The endpoint's variables and the home (`claude_endpoint_env`), none without one
+    fn endpoint_env(&self, l: &Launch) -> Result<Vec<(&'static str, String)>, String> {
+        match l.inference {
+            Some(r) => Ok(claude_endpoint_env(r, l.endpoint_home()?)),
+            None => Ok(Vec::new()),
+        }
+    }
     /// The mode first, in place of the bare `--permission-mode acceptEdits`.
     /// The tool lists are variadic flags: each rule is a word of its own, and
     /// the harness's own flags (`--settings` always) follow them, so nothing
@@ -1166,11 +1197,11 @@ impl Adapter for Codex {
     fn envelope(&self) -> &'static Envelope {
         &CODEX_ENVELOPE
     }
-    /// Against an endpoint, the OpenAI variables emptied where no shell line
-    /// unsets them (Windows), as its Unix line does
+    /// Against an endpoint, its own home (`CODEX_HOME`): no `config.toml`,
+    /// `.env` or login of the person's
     fn env(&self, l: &Launch) -> Vec<(&'static str, String)> {
         match l.inference {
-            Some(_) => CODEX_CLEARED.map(|n| (n, String::new())).to_vec(),
+            Some(_) => l.endpoint_home().map(|h| vec![("CODEX_HOME", h.to_owned())]).unwrap_or_default(),
             None => Vec::new(),
         }
     }
@@ -1227,10 +1258,10 @@ impl Adapter for Codex {
         if l.memory {
             tools += &format!(" -c {} -c {}", sh(&format!("mcp_servers.{memory}.command={}", json!(l.exe))), sh(&format!("mcp_servers.{memory}.args=[\"--memory-mcp\"]")));
         }
-        let mut cmd = format!("exec {head}");
         if l.inference.is_some() {
-            cmd = format!("{}{cmd}", cleared_first(&CODEX_CLEARED, &[]));
+            l.endpoint_home()?;
         }
+        let mut cmd = format!("{}{head}", exec_words(l, &self.env(l)));
         if l.resume.is_some() {
             cmd += " resume";
         }
@@ -1792,11 +1823,13 @@ impl Adapter for Qwen {
     #[cfg(any(unix, test))]
     fn command_line(&self, base: &str, l: &Launch) -> Result<String, String> {
         let program = base.split(' ').next().unwrap_or(base);
-        // Against an endpoint every step must hold (`cleared_first`); an
-        // ordinary launch keeps its line, so a hooks variable a login file
-        // made readonly still starts it as before (review of d3f8914, P2 4)
+        // Against an endpoint the variables go to `env -i` (`exec_words`):
+        // the nested mark is not kept, so it needs no unset
         let mut cmd = match l.inference {
-            Some(_) => format!("unset {QWEN_NESTED} && {}exec {program}", cleared_first(&OPENAI_CLEARED, &[(QWEN_DEFAULTS, l.settings.to_owned())])),
+            Some(_) => {
+                l.endpoint_home()?;
+                format!("{}{program}", exec_words(l, &self.env(l)))
+            }
             None => format!("unset {QWEN_NESTED}; export {QWEN_DEFAULTS}={}; exec {program}", sh(l.settings)),
         };
         for word in self.words(l)? {
@@ -1816,11 +1849,15 @@ impl Adapter for Qwen {
         qwen_file_names(memory)
     }
     /// Where no shell line sets them (Windows): the hooks file, and the
-    /// nested mark emptied, which the hook reads as not set
+    /// nested mark emptied, which the hook reads as not set. Against an
+    /// endpoint, its own `HOME` (owner, 10 Dec 2026): Qwen Code reads
+    /// `~/.env` and `~/.qwen/.env` of the real home even with `QWEN_HOME`
+    /// set, so the home itself is replaced, for Qwen Code and for the
+    /// commands it runs (no `~/.gitconfig`, ssh keys or toolchains there)
     fn env(&self, l: &Launch) -> Vec<(&'static str, String)> {
         let mut env = vec![(QWEN_DEFAULTS, l.settings.to_owned()), (QWEN_NESTED, String::new())];
-        if l.inference.is_some() {
-            env.extend(OPENAI_CLEARED.map(|n| (n, String::new())));
+        if let (Some(_), Ok(home)) = (l.inference, l.endpoint_home()) {
+            env.push(("HOME", home.to_owned()));
         }
         env
     }
@@ -2080,17 +2117,26 @@ pub fn windows_args(l: &Launch) -> Result<Vec<String>, String> {
         return Err("Invalid session id to resume".into());
     }
     profile_fits(agent, l)?;
+    // An endpoint session's environment is an allowlist (`exec_words`),
+    // which the Windows runner cannot start yet (owner, 10 Dec 2026)
+    if l.inference.is_some() {
+        return Err(ENDPOINT_NOT_ON_WINDOWS.to_string());
+    }
     let task = l.task.map(str::trim).filter(|t| !t.is_empty());
     agent.windows_line(l, task)
 }
+
+/// Why an endpoint launch is refused on Windows
+#[cfg(any(windows, test))]
+pub const ENDPOINT_NOT_ON_WINDOWS: &str = "An inference endpoint is not used on Windows yet: its session would start with the whole environment of the runner (MCR-424). Start it without an endpoint.";
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// MCR-408: an endpoint's launch carries no credential. Every variable
-    /// that can hold one is emptied or set to the fixed `KEYLESS`, the one
-    /// key flag (Qwen's) is `KEYLESS`, and no other line or file names a key
+    /// that can hold one is the fixed `KEYLESS`, the one key flag (Qwen's) is
+    /// `KEYLESS`, and no other line or file names a key. Windows refuses it
     #[test]
     fn no_endpoint_launch_carries_a_credential() {
         let credential = |name: &str| ["KEY", "TOKEN", "HEADERS", "SECRET", "AUTH"].iter().any(|w| name.to_ascii_uppercase().contains(w));
@@ -2098,75 +2144,89 @@ mod tests {
             for api in a.envelope().inference {
                 let r = Resolved { endpoint: crate::inference::tests::endpoint("e", *api), model: "qwen3:8b".into() };
                 let (settings, mcp) = a.file_names(false, true);
-                let l = Launch { profile: a.id(), exe: "/x/mcr", settings, mcp, inference: Some(&r), ..Default::default() };
+                let l = Launch { profile: a.id(), exe: "/x/mcr", settings, mcp, inference: Some(&r), home: Some("/h/e"), ..Default::default() };
                 for (name, value) in a.env(&l) {
                     if credential(name) {
-                        assert!(value.is_empty() || value == KEYLESS, "{} {name}={value}", a.id());
+                        assert_eq!(value, KEYLESS, "{} {name}", a.id());
                     }
                     // OpenCode's provider names its key, as `KEYLESS` only
                     let keys = value.to_ascii_lowercase().matches("apikey").count();
                     assert_eq!(keys, value.matches(&format!("\"apiKey\":\"{KEYLESS}\"")).count(), "{} {name}", a.id());
                 }
-                let mut lines = vec![a.command_line(a.envelope().command, &l).unwrap()];
-                lines.push(a.windows_line(&l, None).unwrap().join(" "));
-                for line in lines {
-                    let words: Vec<&str> = line.split_whitespace().collect();
-                    for (i, w) in words.iter().enumerate() {
-                        let w = w.trim_matches('\'');
-                        if w.starts_with("--openai-api-key") {
-                            assert_eq!(words.get(i + 1).map(|v| v.trim_matches('\'')), Some(KEYLESS), "{}: {line}", a.id());
-                        }
-                        if let Some((name, value)) = w.strip_prefix("export ").unwrap_or(w).split_once('=') {
-                            if credential(name) && name.chars().all(|c| c.is_ascii_uppercase() || c == '_') {
-                                let value = value.trim_matches(['\'', ';']);
-                                assert!(value.is_empty() || value == KEYLESS, "{}: {name}", a.id());
-                            }
-                        }
-                        assert!(!w.contains("env_key") && !w.contains("bearer"), "{}: {line}", a.id());
+                let line = a.command_line(a.envelope().command, &l).unwrap();
+                let words: Vec<&str> = line.split_whitespace().collect();
+                for (i, w) in words.iter().enumerate() {
+                    let w = w.trim_matches('\'');
+                    if w.starts_with("--openai-api-key") {
+                        assert_eq!(words.get(i + 1).map(|v| v.trim_matches('\'')), Some(KEYLESS), "{}: {line}", a.id());
                     }
+                    if let Some((name, value)) = w.split_once('=') {
+                        if credential(name) && name.chars().all(|c| c.is_ascii_uppercase() || c == '_') {
+                            assert_eq!(value, KEYLESS, "{}: {name}", a.id());
+                        }
+                    }
+                    assert!(!w.contains("env_key") && !w.contains("bearer"), "{}: {line}", a.id());
                 }
+                assert_eq!(windows_args(&l), Err(ENDPOINT_NOT_ON_WINDOWS.to_string()), "{}", a.id());
+                // No home, no launch
+                assert!(a.command_line(a.envelope().command, &Launch { home: None, ..l }).is_err(), "{}", a.id());
             }
         }
     }
 
-    /// Review of 66d756c, P1 1 and 3: what a login shell's files leave in
-    /// the environment is gone before the agent starts, and a variable that
-    /// cannot be cleared (`readonly`) stops the launch. Run in `/bin/sh` with
-    /// harmless sentinels, the agent replaced by `env`
+    /// MCR-408 round 4: an endpoint session's environment is the allowlist
+    /// and the adapter's own variables, and nothing else of the login shell.
+    /// The start of each endpoint line run in `/bin/sh` with harmless
+    /// sentinels, the agent replaced by `env`; messages name variables only
     #[cfg(unix)]
     #[test]
-    fn an_endpoint_launch_clears_inherited_credentials_or_does_not_start() {
+    fn an_endpoint_session_gets_the_allowlist_and_its_own_home_only() {
         const SENTINEL: &str = "sentinel-not-a-credential";
-        for (id, api, inherited) in [
-            ("claude", Api::AnthropicMessages, &["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"][..]),
-            ("codex", Api::OpenaiResponses, &CODEX_CLEARED[..]),
-            ("qwen", Api::OpenaiChat, &OPENAI_CLEARED[..]),
-        ] {
-            let r = Resolved { endpoint: crate::inference::tests::endpoint("e", api), model: "m".into() };
-            let l = Launch { profile: id, exe: "/x/mcr", settings: "/cfg/s.json", mcp: "/cfg/m.json", inference: Some(&r), ..Default::default() };
-            let line = command_line(&l).unwrap();
-            let start = &line[..line.find("exec ").unwrap()];
-            let run = |script: String| {
+        let inherited = ["ANTHROPIC_API_KEY", "ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CONFIG_DIR", "OPENAI_API_KEY", "CODEX_HOME", "CODEX_API_KEY", "QWEN_HOME", "XDG_CONFIG_HOME", "OPENCODE_CONFIG_CONTENT", "SSH_AUTH_SOCK", "GITHUB_TOKEN", "QWEN_CODE"];
+        for a in adapters() {
+            for api in a.envelope().inference {
+                let r = Resolved { endpoint: crate::inference::tests::endpoint("e", *api), model: "m".into() };
+                let (settings, mcp) = a.file_names(false, true);
+                let l = Launch { profile: a.id(), exe: "/x/mcr", settings, mcp, inference: Some(&r), home: Some("/h/e home"), ..Default::default() };
+                let line = command_line(&l).unwrap();
+                let set = a.env(&l);
+                let exec = exec_words(&l, &set);
+                assert!(line.starts_with(&exec), "{}: the line runs under env -i", a.id());
                 let mut c = std::process::Command::new("/bin/sh");
-                c.arg("-c").arg(script);
+                c.arg("-c").arg(format!("{exec}/usr/bin/env")).env_clear().env("PATH", "/usr/bin:/bin").env("HOME", "/real home").env("LANG", "a b\"c'd");
                 for name in inherited {
                     c.env(name, SENTINEL);
                 }
-                c.output().unwrap()
-            };
-            let out = run(format!("{start}exec env"));
-            let env = String::from_utf8_lossy(&out.stdout);
-            assert!(out.status.success() && env.contains("PATH="), "{id}: {line}");
-            // Only the names are said, never what the environment holds (review of d3f8914, P2 5)
-            let left: Vec<&str> = env.lines().filter(|l| l.contains(SENTINEL)).filter_map(|l| l.split('=').next()).collect();
-            assert!(left.is_empty(), "{id}: still set: {left:?}");
-            if id == "claude" {
-                assert!(env.lines().any(|l| l == format!("ANTHROPIC_AUTH_TOKEN={KEYLESS}")), "claude: no placeholder token");
+                let out = c.output().unwrap();
+                assert!(out.status.success(), "{}", a.id());
+                let env: std::collections::BTreeMap<String, String> = String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.split_once('=')).map(|(n, v)| (n.to_string(), v.to_string())).collect();
+                let stray: Vec<&String> = env.keys().filter(|n| !KEPT.contains(&n.as_str()) && !set.iter().any(|(s, _)| s == n)).collect();
+                assert!(stray.is_empty(), "{}: not on the list: {stray:?}", a.id());
+                let left: Vec<&String> = env.iter().filter(|(_, v)| v.contains(SENTINEL)).map(|(n, _)| n).collect();
+                assert!(left.is_empty(), "{}: still set: {left:?}", a.id());
+                for (name, value) in set.iter().filter(|(_, v)| !v.is_empty()) {
+                    assert_eq!(env.get(*name), Some(value), "{}: {name}", a.id());
+                }
+                assert_eq!(env.get("LANG").map(String::as_str), Some("a b\"c'd"), "{}: a kept value is kept whole", a.id());
+                assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin:/bin"));
+                // Qwen Code's home is its own; the others keep the person's for the commands they run
+                let home = if a.id() == "qwen" { "/h/e home" } else { "/real home" };
+                assert_eq!(env.get("HOME").map(String::as_str), Some(home), "{}", a.id());
+                assert!(!env.contains_key("TZ"), "an unset kept variable stays unset");
             }
-            for name in inherited {
-                let out = run(format!("readonly {name}; {start}exec echo started"));
-                assert!(!String::from_utf8_lossy(&out.stdout).contains("started"), "{id}: readonly {name} still started: {line}");
-            }
+        }
+    }
+
+    /// An ordinary launch keeps its line: no `env -i`, no home (the golden
+    /// record holds each line whole)
+    #[test]
+    fn a_launch_without_an_endpoint_keeps_its_line() {
+        for a in adapters().filter(|a| !a.envelope().inference.is_empty()) {
+            let (settings, mcp) = a.file_names(false, true);
+            let l = Launch { profile: a.id(), exe: "/x/mcr", settings, mcp, home: Some("/h/e"), ..Default::default() };
+            let line = command_line(&l).unwrap();
+            assert!(!line.contains("env -i") && !line.contains("/h/e") && !line.contains("--setting-sources"), "{}: {line}", a.id());
+            assert!(a.env(&l).iter().all(|(_, v)| !v.contains("/h/e")), "{}", a.id());
         }
     }
 
