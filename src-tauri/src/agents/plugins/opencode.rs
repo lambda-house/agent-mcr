@@ -176,7 +176,12 @@ pub fn config(l: &super::super::Launch) -> Value {
     if let Some(r) = l.inference {
         let e = &r.endpoint;
         let models: serde_json::Map<String, Value> = e.models.iter().map(|id| (id.clone(), json!({ "name": id }))).collect();
-        c["provider"] = json!({ PROVIDER: { "npm": "@ai-sdk/openai-compatible", "name": e.name.trim(), "options": { "baseURL": e.base_url }, "models": models } });
+        // The key and its header are set to `KEYLESS`: OpenCode merges this
+        // over the person's and the project's config, so a provider of the
+        // same name there cannot lend its key to this host (review of
+        // 66d756c, P1 2)
+        let options = json!({ "baseURL": e.base_url, "apiKey": crate::inference::KEYLESS, "headers": { "Authorization": format!("Bearer {}", crate::inference::KEYLESS) } });
+        c["provider"] = json!({ PROVIDER: { "npm": "@ai-sdk/openai-compatible", "name": e.name.trim(), "options": options, "models": models } });
         c["model"] = json!(format!("{PROVIDER}/{}", r.model));
     }
     c
@@ -214,10 +219,11 @@ mod tests {
         let p = &c["provider"][PROVIDER];
         assert_eq!(p["npm"], "@ai-sdk/openai-compatible");
         assert_eq!(p["name"], "mermaid");
-        assert_eq!(p["options"], json!({ "baseURL": "http://100.64.148.61:8080/v1" }));
+        // The key and its header are the fixed word, over any of the person's config (review of 66d756c)
+        assert_eq!(p["options"], json!({ "baseURL": "http://100.64.148.61:8080/v1", "apiKey": crate::inference::KEYLESS, "headers": { "Authorization": format!("Bearer {}", crate::inference::KEYLESS) } }));
         assert_eq!(p["models"], json!({ "qwen3:8b": { "name": "qwen3:8b" }, "hf.co/org/coder-7B:Q4_K_M": { "name": "hf.co/org/coder-7B:Q4_K_M" } }));
         assert_eq!(c["model"], "mcr-local/hf.co/org/coder-7B:Q4_K_M");
-        assert!(!c.to_string().to_lowercase().contains("apikey"));
+        assert_eq!(c.to_string().to_lowercase().matches("apikey").count(), 1);
         let c = config(&Launch { profile: "opencode", exe: "/x", ..Default::default() });
         assert!(c.get("provider").is_none() && c.get("model").is_none());
     }

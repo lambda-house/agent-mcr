@@ -148,8 +148,13 @@ fn record() -> String {
             let r = endpoint(*api);
             launch(&mut out, &format!("endpoint {}", api.as_str()), &Launch { inference: Some(&r), ..base });
             // A role that names the endpoint and one of its models
-            if let Some(p) = seed.iter().find(|p| p.adapter == id && p.role != crate::profiles::Role::Supervisor) {
-                let mut p = p.clone();
+            // The bare profile where the seed has no role for the agent (Qwen Code); for an
+            // agent with no bare profile either (OpenCode, which takes no mode), Claude's
+            // given to it: only its endpoint and model differ in such a launch
+            let role = seed.iter().find(|p| p.adapter == id && p.role != crate::profiles::Role::Supervisor).cloned()
+                .or_else(|| crate::profiles::bare(id).map(|b| b.profile))
+                .or_else(|| crate::profiles::bare("claude").map(|b| crate::profiles::AgentProfile { id: format!("custom@{id}"), adapter: id.into(), permissions: crate::profiles::Permissions { mode: None, ..b.profile.permissions.clone() }, ..b.profile }));
+            if let Some(mut p) = role {
                 p.inference = crate::profiles::Inference { endpoint: Some("local".into()), model: Some("org/coder@q4".into()), ..Default::default() };
                 let r = crate::inference::Resolved { model: "org/coder@q4".into(), ..endpoint(*api) };
                 launch(&mut out, &format!("endpoint {} in {}", api.as_str(), p.id), &Launch { agent: Some(&p), inference: Some(&r), ..base });

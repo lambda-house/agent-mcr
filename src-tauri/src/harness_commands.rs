@@ -383,11 +383,12 @@ pub async fn roles_read() -> Result<Value, String> {
     blocking(|| {
         let dir = config_dir()?;
         let read = crate::roles::read(&dir);
+        let endpoints = endpoints();
         let agents = crate::roles::agents();
         // Whether the file changed outside this screen: the service keeps what was saved here
         let outside = service(json!({"op": "roles_changed"})).unwrap_or_else(|e| json!({ "unknown": e }));
         Ok(match (&read.text, &read.roles) {
-            (_, Ok(file)) => json!({ "text": read.shown(), "saved": read.text.is_some(), "view": crate::roles::view(file), "agents": agents, "outside": outside }),
+            (_, Ok(file)) => json!({ "text": read.shown(), "saved": read.text.is_some(), "view": crate::roles::view(file, endpoints.as_ref()), "agents": agents, "outside": outside }),
             (Some(text), Err(error)) => json!({ "text": text, "saved": true, "error": error, "agents": agents, "outside": outside }),
             (None, Err(error)) => json!({ "saved": false, "error": error, "unreadable": true, "agents": agents }),
         })
@@ -400,7 +401,7 @@ pub async fn roles_read() -> Result<Value, String> {
 pub async fn roles_parse(text: String) -> Result<Value, String> {
     blocking(move || {
         Ok(match crate::roles::parse(&text) {
-            Ok(file) => json!({ "view": crate::roles::view(&file) }),
+            Ok(file) => json!({ "view": crate::roles::view(&file, endpoints().as_ref()) }),
             Err(error) => json!({ "error": error }),
         })
     })
@@ -410,7 +411,13 @@ pub async fn roles_parse(text: String) -> Result<Value, String> {
 /// The form's roles as the file's text, written anew (comments are not kept)
 #[tauri::command]
 pub async fn roles_render(file: crate::roles::RolesFile) -> Result<Value, String> {
-    blocking(move || Ok(json!({ "text": crate::roles::render(&file)?, "view": crate::roles::view(&file) }))).await
+    blocking(move || Ok(json!({ "text": crate::roles::render(&file)?, "view": crate::roles::view(&file, endpoints().as_ref()) }))).await
+}
+
+/// Settings → Inference as the roles are checked against it; none when it
+/// cannot be read, and the launch reports that
+fn endpoints() -> Option<crate::inference::Settings> {
+    config_dir().ok().and_then(|d| crate::inference::Settings::load(&d).ok())
 }
 
 /// Writes the roles file on the person's Save. No approval (the owner's

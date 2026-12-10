@@ -144,6 +144,25 @@ it('offers the endpoints the agent speaks, and then only their models (MCR-408)'
   expect(harnessApi.renderRoles).toHaveBeenLastCalledWith({ roles: { ...file.roles, validator: { ...file.roles.validator, endpoint: 'vllm', model: 'org/big@q4' } } });
 });
 
+it('shows a role\'s endpoint its agent cannot use as it is, never as its own provider (review of 66d756c)', async () => {
+  const onChat = { ...file, roles: { ...file.roles, validator: { ...file.roles.validator, endpoint: 'ollama' } } };
+  vi.mocked(harnessApi.roles).mockResolvedValue({ text: TEXT, saved: true, view: view(onChat), agents });
+  vi.mocked(harnessApi.inference).mockResolvedValue({ settings: { endpoints: [
+    { id: 'ollama', name: 'Ollama', baseUrl: 'http://h/v1', api: 'openai-chat', models: ['qwen3:8b'], defaultModel: null },
+  ], defaults: {} }, speaks: {} });
+  await act(async () => root.render(<RolesSettings/>)); await flush();
+  await act(async () => (host.querySelector('[data-role-row="validator"]') as HTMLButtonElement).click()); await flush();
+  const endpoint = q<HTMLSelectElement>('select[aria-label="Endpoint"]');
+  expect(endpoint.value).toBe('ollama');
+  expect(endpoint.selectedOptions[0].textContent).toContain('Codex cannot use it');
+  // Unread settings: said so, not "not in Settings → Inference"
+  vi.mocked(harnessApi.inference).mockRejectedValue('no service');
+  await act(async () => root.unmount()); root = createRoot(host);
+  await act(async () => root.render(<RolesSettings/>)); await flush();
+  await act(async () => (host.querySelector('[data-role-row="validator"]') as HTMLButtonElement).click()); await flush();
+  expect(q<HTMLSelectElement>('select[aria-label="Endpoint"]').selectedOptions[0].textContent).toContain('could not be read');
+});
+
 it('cannot edit a file it cannot read', async () => {
   vi.mocked(harnessApi.roles).mockResolvedValue({ saved: false, unreadable: true, error: 'roles.yaml is not a regular file (a link is never followed)', agents });
   await act(async () => root.render(<RolesSettings/>)); await flush();

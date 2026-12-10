@@ -23,8 +23,8 @@ export default function RolesSettings() {
   const [error, setError] = useState('');
   const [cleared, setCleared] = useState('');
   const [formEdited, setFormEdited] = useState(false);
-  // Settings → Inference's endpoints, for the endpoint picker; none from an older service
-  const [endpoints, setEndpoints] = useState<InferenceEndpoint[]>([]);
+  // Settings → Inference's endpoints, for the endpoint picker; null until read, or when they could not be
+  const [endpoints, setEndpoints] = useState<InferenceEndpoint[] | null>(null);
   // Only the answer to the newest change counts
   const seq = useRef(0);
 
@@ -45,7 +45,7 @@ export default function RolesSettings() {
   };
   useEffect(() => {
     load().catch(e => setError(String(e)));
-    harnessApi.inference().then(r => setEndpoints(r.settings.endpoints)).catch(() => setEndpoints([]));
+    harnessApi.inference().then(r => setEndpoints(r.error ? null : r.settings.endpoints)).catch(() => setEndpoints(null));
   }, []);
 
   if (!read) return error ? <SettingsSection title="Roles" description={ROLES_DESCRIPTION}><p role="alert" className="roles-error">{error}</p></SettingsSection> : null;
@@ -187,8 +187,8 @@ function Field({ label, children, hint, top }: { label: string; children: ReactN
   </div>;
 }
 
-function RoleForm({ name, def, info, agents, endpoints, file, busy, cleared, onChange, onRename, onDelete }: {
-  name: string; def: RoleDef; info: Info | undefined; agents: RoleAgent[]; endpoints: InferenceEndpoint[]; file: RolesFile; busy: boolean; cleared: string;
+function RoleForm({ name, def, info, agents, endpoints: read, file, busy, cleared, onChange, onRename, onDelete }: {
+  name: string; def: RoleDef; info: Info | undefined; agents: RoleAgent[]; endpoints: InferenceEndpoint[] | null; file: RolesFile; busy: boolean; cleared: string;
   onChange: (def: RoleDef, cleared?: string) => void; onRename: (to: string) => void; onDelete: () => void;
 }) {
   const [nameDraft, setNameDraft] = useState(name);
@@ -197,6 +197,9 @@ function RoleForm({ name, def, info, agents, endpoints, file, busy, cleared, onC
   const a = agents.find(x => x.id === def.agent);
   // The Supervisor is never in plan mode or auto: the file check refuses both (review r12, r13)
   const modes = roleModes(name, a);
+  const endpoints = read ?? [];
+  const current = def.endpoint ? endpoints.find(x => x.id === def.endpoint) : undefined;
+  const speaks = (x: InferenceEndpoint) => (a?.inference ?? []).includes(x.api);
   const p = def.permissions ?? {};
   const set = (patch: Partial<RoleDef>) => onChange(clean({ ...def, ...patch }));
   const perm = (patch: Partial<NonNullable<RoleDef['permissions']>>) => set({ permissions: { ...p, ...patch } });
@@ -260,8 +263,10 @@ function RoleForm({ name, def, info, agents, endpoints, file, busy, cleared, onC
     {a && (a.inference ?? []).length > 0 && <Field label="Endpoint" hint="One of your own model servers (Settings → Inference); its own provider: the agent's, or its default endpoint there.">
       <select aria-label="Endpoint" value={def.endpoint ?? ''} disabled={busy} onChange={e => set({ endpoint: e.target.value || undefined, model: undefined, fallback_model: undefined })}>
         <option value="">Its own provider</option>
-        {def.endpoint && !endpoints.some(x => x.id === def.endpoint) && <option value={def.endpoint}>{def.endpoint} (not in Settings → Inference)</option>}
-        {endpoints.filter(x => (a.inference ?? []).includes(x.api)).map(x => <option key={x.id} value={x.id}>{x.name} ({x.id})</option>)}
+        {/* The role's endpoint is always shown as it is, never as another choice (review of 66d756c, P2 9) */}
+        {def.endpoint && !current && <option value={def.endpoint}>{def.endpoint} ({read ? 'not in Settings → Inference' : 'Settings → Inference could not be read'})</option>}
+        {current && !speaks(current) && <option value={current.id}>{current.name} ({current.id}): {a.label} cannot use it</option>}
+        {endpoints.filter(speaks).map(x => <option key={x.id} value={x.id}>{x.name} ({x.id})</option>)}
       </select>
     </Field>}
     {a && def.endpoint
