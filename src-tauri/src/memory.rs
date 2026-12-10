@@ -820,6 +820,11 @@ impl Link {
 
     /// Whether macOS is asking now whether this program may use the vault's
     /// item: a vault call has been open for `question_after` (MCR-257)
+    /// Whether a token renewal is under way now; asks nothing and waits for nothing
+    fn renewing(&self) -> bool {
+        matches!(self.refreshing.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+    }
+
     fn asking(&self) -> bool {
         lock(&self.question_after).is_some_and(|after| self.open.longer_than(after))
     }
@@ -1598,20 +1603,32 @@ impl Memory {
     /// `looked`, only an answer and macOS's question are noted for the
     /// operator: a wait this short is no judge of a service that is slow.
     pub(crate) fn read_for_app(&self, name: &str, args: Value, wait: Duration) -> Result<Value, Fail> {
+        self.app_may_read()?;
+        match self.backend.call_tool_within(name, args, wait) {
+            told @ (Ok(_) | Err(Fail::KeychainQuestion)) => self.noted(told),
+            other => other,
+        }
+    }
+
+    /// Whether the app may be read for now: memory on, connected, macOS not
+    /// asking for the Keychain, and no token renewal under way. A call then
+    /// would only queue one more renewal behind it, and a renewal a timed-out
+    /// call left running is not cut short (`RemoteMcp::token`): so the app has
+    /// at most one renewal out at a time. Asks nobody.
+    pub(crate) fn app_may_read(&self) -> Result<(), Fail> {
         if !self.on() {
             return Err(Fail::Off);
         }
         if !self.connected() {
             return Err(if self.link.snapshot().state == "signed_out" { Fail::SignedOut } else { Fail::NotConnected });
         }
-        // While macOS asks, a call would only queue one more token renewal behind it
         if self.link.asking() {
             return Err(Fail::KeychainQuestion);
         }
-        match self.backend.call_tool_within(name, args, wait) {
-            told @ (Ok(_) | Err(Fail::KeychainQuestion)) => self.noted(told),
-            other => other,
+        if self.link.renewing() {
+            return Err(Fail::Unreachable("memory is still renewing its sign-in: it is read at the next look".into()));
         }
+        Ok(())
     }
 
     /// The number of the sign-in now: what was read under another is not shown under this one
@@ -3493,6 +3510,27 @@ pub(crate) mod tests {
         began.recv().unwrap();
         let asked = Instant::now();
         assert_eq!(memory.read_for_app("work_list", json!({"memory": "mcr-agents"}), Duration::from_secs(2)), Err(Fail::KeychainQuestion));
+        assert!(asked.elapsed() < Duration::from_millis(200), "{:?}", asked.elapsed());
+        assert!(rig.calls("work_list").is_empty());
+        go.send(()).unwrap();
+        assert_eq!(renewal.join().unwrap(), Ok(()));
+        assert!(memory.read_for_app("work_list", json!({"memory": "mcr-agents"}), Duration::from_secs(2)).is_ok());
+    }
+
+    #[test]
+    fn a_read_for_the_app_asks_nothing_while_a_renewal_is_out() {
+        // macOS asks nothing yet: the renewal is only slow, as before a question shows
+        let rig = Rig::signed_in();
+        let memory = Memory::with(&rig.dir, Box::new(rig.vault.clone()), None);
+        let (began, go) = rig.vault.block_next();
+        let link = memory.link.clone();
+        let renewal = std::thread::spawn(move || link.bearer(None).map(drop));
+        began.recv().unwrap();
+        assert!(!memory.link.asking());
+        let asked = Instant::now();
+        for _ in 0..3 {
+            assert!(matches!(memory.read_for_app("work_list", json!({"memory": "mcr-agents"}), Duration::from_secs(2)), Err(Fail::Unreachable(e)) if e.contains("renewing")));
+        }
         assert!(asked.elapsed() < Duration::from_millis(200), "{:?}", asked.elapsed());
         assert!(rig.calls("work_list").is_empty());
         go.send(()).unwrap();

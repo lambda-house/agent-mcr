@@ -49,6 +49,8 @@ export interface WorkProject {
   omitted: number;
   /** Closed items older than seven days, not sent */
   closedEarlier: number;
+  /** The sign-in it was read under: rows opened under another are closed */
+  signIn?: number;
 }
 
 export interface WorkItem {
@@ -107,10 +109,10 @@ export function waitsFor(why: WorkWhy): string {
 
 /**
  * Only a key of this shape becomes a link: an upper-case project key of 2 to
- * 10 letters and digits, a dash, and a number without a leading zero. Nothing
- * else of a label goes into the link.
+ * 10 letters and digits, a dash, and a number of 1 to 7 digits. Nothing else
+ * of a label goes into the link.
  */
-export const JIRA_KEY = /^[A-Z][A-Z0-9]{1,9}-[1-9][0-9]{0,6}$/;
+export const JIRA_KEY = /^[A-Z][A-Z0-9]{1,9}-[0-9]{1,7}$/;
 /** The fixed Jira site; a link is this and a key that passes `JIRA_KEY`, never anything memory wrote */
 export const JIRA_BROWSE = 'https://teob.atlassian.net/browse/';
 
@@ -122,6 +124,9 @@ export function jiraKey(labels: readonly string[]): string | undefined {
   }
   return undefined;
 }
+
+/** The first `jira:` label, whatever it holds: shown as text when it is no key */
+export const jiraLabel = (labels: readonly string[]) => labels.find(l => l.startsWith('jira:'));
 
 /** The one link a row may have: the fixed Jira site and its strict key, else none */
 export function jiraUrl(labels: readonly string[]): string | undefined {

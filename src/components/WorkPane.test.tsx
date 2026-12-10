@@ -73,9 +73,11 @@ describe('Work pane', () => {
     await act(async () => links[0].click());
     expect(openExternal).toHaveBeenCalledTimes(1);
     expect(openExternal).toHaveBeenCalledWith('https://teob.atlassian.net/browse/MCR-426');
-    // A label that is no key is no link, and shows no key
+    // A jira: label that is no key is no link: it shows as text
     expect(rowOf('w-2').querySelector('a, .hs-work-jira')).toBeNull();
-    expect(rowOf('w-3').querySelector('a, .hs-work-jira')).toBeNull();
+    expect(rowOf('w-2').querySelector('.hs-work-jira-text')?.textContent).toBe('jira:mcr-2');
+    expect(rowOf('w-3').querySelector('a')).toBeNull();
+    expect(rowOf('w-3').querySelector('.hs-work-jira-text')?.textContent).toBe('jira:MCR-3/../x');
   });
 
   it('opens a row with what work_show answers, as text', async () => {
@@ -136,6 +138,19 @@ describe('Work pane', () => {
     await type(input, 'main');
     await act(async () => (host.querySelector('form[aria-label="Project"]') as HTMLFormElement).requestSubmit()); await flush();
     expect(host.querySelector('[role="alert"]')?.textContent).toContain('could not be reached: timed out');
+  });
+
+  it('closes an opened row when the next read is of another sign-in', async () => {
+    vi.mocked(harnessApi.work).mockResolvedValue({ ...project, signIn: 1 });
+    vi.mocked(harnessApi.workItem).mockResolvedValue({ state: 'ok', item: { id: 'w-1', body: 'first account' }, claim: null, waitingFor: [], links: [], comments: [], commentsEarlier: 0 });
+    await act(async () => root.render(<WorkPanel/>)); await flush();
+    await act(async () => rowOf('w-1').querySelector('button')!.click()); await flush();
+    expect(rowOf('w-1').textContent).toContain('first account');
+    // The same project, ids and groups, read under a new sign-in
+    vi.mocked(harnessApi.work).mockResolvedValue({ ...project, signIn: 2, readAt: 2 });
+    await act(async () => (host.querySelector('form[aria-label="Project"]') as HTMLFormElement).requestSubmit()); await flush();
+    expect(rowOf('w-1').querySelector('.hs-work-opened')).toBeNull();
+    expect(host.textContent).not.toContain('first account');
   });
 
   it('shows no rows of an earlier read once a read fails', async () => {

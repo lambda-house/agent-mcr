@@ -8,7 +8,7 @@ import { isTauri, openExternal } from '../utils/tauri';
 import { formatAge } from '../utils/agent';
 import { sharedPoll } from '../utils/sharedPoll';
 import { FEATURE, useFeature } from '../utils/features';
-import { WORK_GROUPS, jiraKey, jiraUrl, keepProject, keptProject, projectNameOk, waitsFor, workGroups, type WorkAway, type WorkItem, type WorkLine, type WorkProject } from '../utils/work';
+import { WORK_GROUPS, jiraKey, jiraLabel, jiraUrl, keepProject, keptProject, projectNameOk, waitsFor, workGroups, type WorkAway, type WorkItem, type WorkLine, type WorkProject } from '../utils/work';
 import { FeatureGate } from './FeaturesSettings';
 import '../styles/harness.css';
 import '../styles/work.css';
@@ -62,11 +62,14 @@ const AWAY: Record<WorkAway['state'], string> = {
   signed_out: 'Memory’s sign-in is no longer valid. Sign in again in Settings, Memory.',
 };
 
-/** The row's Jira issue: a link only for a strict key on the fixed site, else nothing */
+/** The row's Jira issue: a link only for a strict key on the fixed site; another `jira:` label as text */
 function JiraLink({ labels }: { labels: string[] }) {
   const key = jiraKey(labels);
   const href = jiraUrl(labels);
-  if (!key || !href) return null;
+  if (!key || !href) {
+    const label = jiraLabel(labels);
+    return label ? <span className="hs-work-jira-text" title="Not a Jira key this pane links">{label}</span> : null;
+  }
   return <a className="hs-work-jira" href={href} title={`Open ${key} in Jira`} onClick={e => { e.preventDefault(); void openExternal(href).catch(() => {}); }}>{key}</a>;
 }
 
@@ -171,7 +174,8 @@ export function WorkPanel() {
         </form>
         {typo && <div className="hs-error" role="alert">{typo}</div>}
         {error && <div className="hs-error" role="alert">{error}</div>}
-        {answer?.state === 'ok' ? <Project answer={answer}/>
+        {/* Keyed by its sign-in: rows opened under another sign-in close */}
+        {answer?.state === 'ok' ? <Project key={answer.signIn ?? 0} answer={answer}/>
           : answer ? <p className="hs-empty">{AWAY[answer.state]}</p>
           : !error && <p className="hs-empty">Reading {project}…</p>}
       </>}

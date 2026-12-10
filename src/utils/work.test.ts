@@ -32,7 +32,7 @@ describe('work groups', () => {
 describe('jira key', () => {
   it('takes only a strict key from a jira: label', () => {
     expect(jiraKey(['harness', 'jira:MCR-426'])).toBe('MCR-426');
-    expect(jiraKey(['jira:mcr-1', 'jira:MCR-0', 'jira:MCR-1/x', 'jira:MCR-1?a=b', 'jira:A-1', 'jira:ABCDEFGHIJK-1', 'jira: MCR-1', 'MCR-1'])).toBeUndefined();
+    expect(jiraKey(['jira:mcr-1', 'jira:MCR-12345678', 'jira:MCR-1/x', 'jira:MCR-1?a=b', 'jira:A-1', 'jira:ABCDEFGHIJK-1', 'jira: MCR-1', 'MCR-1'])).toBeUndefined();
     expect(jiraKey(['jira:MCR-1 ', 'jira:MEM-519'])).toBe('MEM-519');
   });
 });
@@ -41,10 +41,12 @@ describe('jira link', () => {
   it('is the fixed site and the strict key, and nothing for a hostile label', () => {
     expect(JIRA_BROWSE).toBe('https://teob.atlassian.net/browse/');
     expect(jiraUrl(['jira:MCR-426'])).toBe('https://teob.atlassian.net/browse/MCR-426');
+    // A key Jira may have, a leading zero included
+    expect(jiraUrl(['jira:AB-01'])).toBe('https://teob.atlassian.net/browse/AB-01');
     const hostile = [
       'jira:javascript:alert(1)', 'jira:https://evil.example/MCR-1', 'jira://evil.example', 'jira:MCR-1@evil.example',
       'jira:MCR-1#x', 'jira:MCR-1?x=1', 'jira:MCR-1/../../x', 'jira:MCR-1\n', 'jira:MCR-1\u0000', 'jira:MCR-1%2F',
-      'jira:ＭCR-1', 'jira:MCR\u20111', 'jira:MCR-01', 'jira:MCR-12345678', 'jira:M-1', 'jira:mcr-1', 'jira:', 'jira:-1',
+      'jira:ＭCR-1', 'jira:MCR\u20111', 'jira:MCR-12345678', 'jira:M-1', 'jira:mcr-1', 'jira:', 'jira:-1',
       'JIRA:MCR-1', 'jira :MCR-1', 'link:https://evil.example', 'https://teob.atlassian.net/browse/MCR-1',
     ];
     for (const label of hostile) expect(jiraUrl([label]), label).toBeUndefined();
