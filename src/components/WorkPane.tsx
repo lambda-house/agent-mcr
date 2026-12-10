@@ -74,7 +74,7 @@ function JiraLink({ labels }: { labels: string[] }) {
 }
 
 /** What an opened row shows: memory's `work_show`, as text */
-function Opened({ project, id, signIn }: { project: string; id: string; signIn?: number }) {
+function Opened({ project, id, signIn }: { project: string; id: string; signIn?: string }) {
   const [shown, setShown] = useState<WorkItem | WorkAway | null>(null);
   const [error, setError] = useState('');
   useEffect(() => {
@@ -110,7 +110,7 @@ function Opened({ project, id, signIn }: { project: string; id: string; signIn?:
   </div>;
 }
 
-function Row({ line, group, project, signIn, open, onToggle }: { line: WorkLine; group: string; project: string; signIn?: number; open: boolean; onToggle: () => void }) {
+function Row({ line, group, project, signIn, open, onToggle }: { line: WorkLine; group: string; project: string; signIn?: string; open: boolean; onToggle: () => void }) {
   const { row, why } = line;
   const age = group === 'closed' ? (row.closed ? `closed ${formatAge(row.closed)}` : 'closed') : (row.created ? `created ${formatAge(row.created)}` : '');
   const detail = group === 'inWork' && why?.claim
@@ -184,7 +184,7 @@ export function WorkPanel() {
         {typo && <div className="hs-error" role="alert">{typo}</div>}
         {error && <div className="hs-error" role="alert">{error}</div>}
         {/* Keyed by its sign-in: rows opened under another sign-in close */}
-        {answer?.state === 'ok' ? <Project key={answer.signIn ?? 0} answer={answer}/>
+        {answer?.state === 'ok' ? <Project key={answer.signIn ?? ''} answer={answer}/>
           : answer ? <p className="hs-empty">{AWAY[answer.state]}</p>
           : !error && <p className="hs-empty">Reading {project}…</p>}
       </>}

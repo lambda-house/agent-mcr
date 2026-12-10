@@ -141,22 +141,22 @@ describe('Work pane', () => {
   });
 
   it('closes an opened row when the next read is of another sign-in', async () => {
-    vi.mocked(harnessApi.work).mockResolvedValue({ ...project, signIn: 1 });
-    vi.mocked(harnessApi.workItem).mockResolvedValue({ state: 'ok', signIn: 1, item: { id: 'w-1', body: 'first account' }, claim: null, waitingFor: [], links: [], comments: [], commentsEarlier: 0 });
+    vi.mocked(harnessApi.work).mockResolvedValue({ ...project, signIn: 'run-a:0' });
+    vi.mocked(harnessApi.workItem).mockResolvedValue({ state: 'ok', signIn: 'run-a:0', item: { id: 'w-1', body: 'first account' }, claim: null, waitingFor: [], links: [], comments: [], commentsEarlier: 0 });
     await act(async () => root.render(<WorkPanel/>)); await flush();
     await act(async () => rowOf('w-1').querySelector('button')!.click()); await flush();
     expect(rowOf('w-1').textContent).toContain('first account');
-    // The same project, ids and groups, read under a new sign-in
-    vi.mocked(harnessApi.work).mockResolvedValue({ ...project, signIn: 2, readAt: 2 });
+    // The same project, ids and groups, read under another sign-in: the service started again, its number 0 again
+    vi.mocked(harnessApi.work).mockResolvedValue({ ...project, signIn: 'run-b:0', readAt: 2 });
     await act(async () => (host.querySelector('form[aria-label="Project"]') as HTMLFormElement).requestSubmit()); await flush();
     expect(rowOf('w-1').querySelector('.hs-work-opened')).toBeNull();
     expect(host.textContent).not.toContain('first account');
   });
 
   it('shows nothing of an opened row read under another sign-in, and reads the rows again', async () => {
-    vi.mocked(harnessApi.work).mockResolvedValue({ ...project, signIn: 1 });
-    // Another account was connected before the next poll: the row is opened under it
-    vi.mocked(harnessApi.workItem).mockResolvedValue({ state: 'ok', signIn: 2, item: { id: 'w-1', body: 'other account' }, claim: null, waitingFor: [], links: [], comments: [{ text: 'theirs' }], commentsEarlier: 0 });
+    vi.mocked(harnessApi.work).mockResolvedValue({ ...project, signIn: 'run-a:0' });
+    // Another account was connected before the next poll, on another run of the service with the same number: the row is opened under it
+    vi.mocked(harnessApi.workItem).mockResolvedValue({ state: 'ok', signIn: 'run-b:0', item: { id: 'w-1', body: 'other account' }, claim: null, waitingFor: [], links: [], comments: [{ text: 'theirs' }], commentsEarlier: 0 });
     await act(async () => root.render(<WorkPanel/>)); await flush();
     const reads = vi.mocked(harnessApi.work).mock.calls.length;
     await act(async () => rowOf('w-1').querySelector('button')!.click()); await flush();

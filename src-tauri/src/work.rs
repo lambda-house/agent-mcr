@@ -314,7 +314,7 @@ pub fn read(memory: &Memory, req: &Value) -> Result<Value, String> {
     }
     let answer = answer.map(|mut a| {
         // Which sign-in it was read under, so the page closes what it opened under another
-        a["signIn"] = json!(sign_in);
+        a["signIn"] = json!(identity(sign_in));
         a
     });
     memory.work.put(sign_in, &project, &answer);
@@ -328,14 +328,24 @@ fn kept_under(memory: &Memory, sign_in: u64, project: &str) -> Option<Result<Val
     Some(if memory.sign_in_number() == sign_in { kept } else { Err(CHANGED.into()) })
 }
 
-/// A call to memory only when it fits before `until`: a connection may take
-/// `TO_CONNECT` whatever the call's own limit, so with less left the call is
-/// not started and the control client's ten seconds are kept
+/// A call to memory only while some of the read's time is left. A
+/// connection's time is not asked for here: it is already kept between
+/// `WAIT` and the control client's ten seconds (`WAIT`), and an open
+/// connection needs none
 fn within(until: Instant, call: impl FnOnce() -> Result<Value, Fail>) -> Result<Value, Fail> {
-    if until.saturating_duration_since(Instant::now()) <= crate::memory::TO_CONNECT {
-        return Err(Fail::Unreachable("too little of this read's time is left to ask memory again".into()));
+    if until.saturating_duration_since(Instant::now()).is_zero() {
+        return Err(Fail::Unreachable("this read's time ran out before memory was asked again".into()));
     }
     call()
+}
+
+/// The sign-in an answer was read under, as the page compares it: this run
+/// of the service and its sign-in number. The number starts again at each
+/// start of the service, so the run is named too: two accounts on two runs
+/// never match
+fn identity(sign_in: u64) -> String {
+    static RUN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    format!("{}:{sign_in}", RUN.get_or_init(crate::runner::random_id))
 }
 
 const CHANGED: &str = "Memory's sign-in changed while the project was read: it is read again at the next look";
@@ -440,7 +450,7 @@ pub fn item(memory: &Memory, req: &Value) -> Result<Value, String> {
         "state": "ok",
         "memory": DEFAULT_MEMORY,
         "project": project,
-        "signIn": sign_in,
+        "signIn": identity(sign_in),
         "item": item,
         "claim": claim(&shown["claim"], TOOL)?,
         "waitingFor": ids(&shown["waitingFor"], TOOL)?,
@@ -739,19 +749,22 @@ mod tests {
     }
 
     #[test]
-    fn a_read_that_cannot_fit_in_the_time_left_is_not_started() {
+    fn a_second_read_is_asked_with_the_time_left_and_none_once_it_ran_out() {
         let rig = connected();
         read(&rig.memory, &json!({"project": "main"})).unwrap();
         rig.memory.work.fresh.store(0, Ordering::Relaxed);
-        // The first read leaves less than a connection may take of the two seconds
-        rig.slow(WAIT - crate::memory::TO_CONNECT + Duration::from_millis(100));
+        // The first read leaves less than a connection's time: the second, on the open connection, still answers
+        rig.slow_tool("work_list", WAIT - crate::memory::TO_CONNECT + Duration::from_millis(100));
         let blocked = rig.calls("work_blocked").len();
-        let asked = Instant::now();
-        let error = read(&rig.memory, &json!({"project": "main"})).unwrap_err();
-        rig.slow(Duration::ZERO);
-        assert!(error.contains("too little"), "{error}");
-        assert_eq!(rig.calls("work_blocked").len(), blocked, "the second read was started");
-        assert!(asked.elapsed() < WAIT, "{:?}", asked.elapsed());
+        let answer = read(&rig.memory, &json!({"project": "main"})).unwrap();
+        assert_eq!(answer["state"], "ok", "{answer}");
+        assert_eq!(rig.calls("work_blocked").len(), blocked + 1);
+        // Nothing of the time left: the second is not asked
+        rig.memory.work.fresh.store(0, Ordering::Relaxed);
+        rig.memory.work.after_fail.store(0, Ordering::Relaxed);
+        let until = Instant::now();
+        assert!(within(until, || panic!("asked after the read's time ran out")).unwrap_err().text().contains("ran out"));
+        rig.slow_tool("work_list", Duration::ZERO);
     }
 
     #[test]
@@ -774,13 +787,20 @@ mod tests {
     #[test]
     fn an_answer_says_its_sign_in_and_a_kept_one_needs_the_same() {
         let rig = connected();
-        let first = read(&rig.memory, &json!({"project": "main"})).unwrap()["signIn"].as_u64().unwrap();
+        let first = read(&rig.memory, &json!({"project": "main"})).unwrap()["signIn"].as_str().unwrap().to_string();
+        // This run of the service is named with the number, which starts again at the next run
+        let (run, number) = first.split_once(':').unwrap();
+        assert!(run.len() >= 16, "{first}");
+        assert_eq!(number, rig.memory.sign_in_number().to_string());
         rig.memory.disconnect();
         // Kept or not, a memory that is not connected says so
         assert_eq!(read(&rig.memory, &json!({"project": "main"})).unwrap()["state"], "not_connected");
         rig.sign_in();
-        let second = read(&rig.memory, &json!({"project": "main"})).unwrap()["signIn"].as_u64().unwrap();
-        assert_ne!(first, second);
+        let second_answer = read(&rig.memory, &json!({"project": "main"})).unwrap();
+        let second_text = second_answer["signIn"].as_str().unwrap();
+        assert_ne!(first, second_text);
+        assert!(second_text.starts_with(&format!("{run}:")));
+        let second = rig.memory.sign_in_number();
         // A sign-in that changes between reading its number and the lookup: what was kept is not given
         assert!(kept_under(&rig.memory, second, "main").unwrap().is_ok());
         rig.memory.disconnect();
