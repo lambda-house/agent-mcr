@@ -960,17 +960,20 @@ impl Link {
         Fail::SignedOut
     }
 
-    /// The token for a call, and the memory service's address it goes to
-    /// (`resource`), told in one step so a token never goes to another
-    /// sign-in's address. `spent` is a token the memory service just
-    /// refused: it is replaced unless somebody already did that.
+    /// `bearer_by` with no deadline and any sign-in, for the tests
+    #[cfg(test)]
     fn bearer(&self, spent: Option<&str>) -> Result<(String, String), Fail> {
         self.bearer_by(spent, None, None)
     }
 
-    /// `bearer` for a caller that gives up at `until`: a renewal that only
-    /// got its turn after that never starts, so no work goes on to the vault
-    /// for a call that ran out. One that started runs to its end (`token`).
+    /// The token for a call, and the memory service's address it goes to
+    /// (`resource`), told in one step so a token never goes to another
+    /// sign-in's address. `spent` is a token the memory service just
+    /// refused: it is replaced unless somebody already did that.
+    ///
+    /// `until`: the caller gives up then; a renewal that only got its turn
+    /// after that never starts, so no work goes on to the vault for a call
+    /// that ran out. One that started runs to its end (`token`).
     ///
     /// `of`: the sign-in number the token must belong to: under another, none
     /// is given (the check after the vault read below keeps the two together)
