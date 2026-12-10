@@ -63,7 +63,8 @@ describe('kept choice', () => {
     // Dropped at a change of sign-in: no project, not main
     keepChoice({ project: null });
     expect(keptChoice()).toEqual({ project: null });
-    for (const kept of ['teob-lean', '{"project":"../x"}', '{"project":3}', 'null', '[]']) {
+    // A project without the sign-in it was chosen under is none of it: the default, bound at its first look
+    for (const kept of ['teob-lean', '{"project":"teob-lean"}', '{"project":"teob-lean","signIn":""}', '{"project":"../x","signIn":"r:1"}', '{"project":3}', 'null', '[]']) {
       localStorage.setItem('hs-work-choice', kept);
       expect(keptChoice(), kept).toEqual({ project: 'main' });
     }

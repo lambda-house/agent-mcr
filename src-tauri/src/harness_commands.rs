@@ -906,6 +906,13 @@ pub async fn harness_work(project: String, sign_in: Option<String>) -> Result<Va
     blocking(move || service(json!({"op": "work", "project": project, "signIn": sign_in}))).await
 }
 
+/// The sign-in a project the person chooses in the Work pane is bound to
+/// before the page keeps or reads it. Asks memory nothing.
+#[tauri::command]
+pub async fn harness_work_sign_in() -> Result<Value, String> {
+    blocking(|| service(json!({"op": "work_sign_in"}))).await
+}
+
 /// One item of the Work pane, when the person opens its row (`work_show`).
 #[tauri::command]
 pub async fn harness_work_item(project: String, id: String, sign_in: String) -> Result<Value, String> {

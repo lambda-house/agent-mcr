@@ -143,9 +143,9 @@ export function jiraUrl(labels: readonly string[]): string | undefined {
  * the service's answers: the run of the service and its sign-in number), kept
  * for this viewer. The project is read under that sign-in only: at any other,
  * the service answers `changed` and asks memory nothing, and the pane drops
- * the choice (`project: null`) until a project is chosen again. `signIn` is
- * unset until the first answer read for the choice names it. With nothing
- * kept, the project is `main`.
+ * the choice (`project: null`) until a project is chosen again. A choice is
+ * bound to its sign-in before it is kept (WorkPane.tsx). With nothing kept,
+ * the project is `main`, bound at its first look.
  */
 export interface WorkChoice { project: string | null; signIn?: string }
 const CHOICE_KEY = 'hs-work-choice';
@@ -160,7 +160,8 @@ export function keptChoice(): WorkChoice {
       const { project, signIn } = kept as Record<string, unknown>;
       // Dropped at a change of sign-in: none until one is chosen
       if (project === null) return { project: null };
-      if (typeof project === 'string' && projectNameOk(project)) return { project, ...typeof signIn === 'string' && signIn ? { signIn } : {} };
+      // A project without the sign-in it is bound to is none of it
+      if (typeof project === 'string' && projectNameOk(project) && typeof signIn === 'string' && signIn) return { project, signIn };
     }
   } catch { /* none kept that can be read */ }
   return { project: DEFAULT_PROJECT };

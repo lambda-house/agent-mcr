@@ -21,13 +21,16 @@ import '../styles/work.css';
 // that passes `JIRA_KEY` (owner's decision on the review of PR #95: "keep both"),
 // and the click opens it with `openExternal` (http, https and mailto only).
 //
-// One sign-in for everything the pane shows (review 19220 P2). A project is
-// chosen under a sign-in (`chosenUnder`, the `signIn` of the rows shown when
-// it was typed, else of its first answer) and kept with it; every read names
-// it, and the service asks memory nothing under another (`changed`). At a
-// change, seen by a read or by an opened row, the choice, the rows and the
-// opened row go and nothing more is read (the poll asks nothing) until a
-// project is chosen again. The service keeps answers per sign-in (`work.rs`).
+// One sign-in for everything the pane shows (review 19220 P2, round 8). A
+// project is bound to a sign-in before it is kept or read (`chosenUnder`):
+// the one the pane knows, kept across failed and pending reads, else the one
+// the service names now (`workSignIn`, which asks memory nothing); a choice
+// that cannot be bound is not taken. Every read names it, and the service
+// refuses a read under another sign-in, or under none, as `changed`, asking
+// memory nothing. At a change, seen by a read or by an opened row, the
+// choice, the rows and the opened row go and nothing more is read (the poll
+// asks nothing) until a project is chosen again. The service keeps answers
+// per sign-in (`work.rs`).
 
 const err = (e: unknown) => e instanceof Error ? e.message : String(e);
 const READ_EVERY_MS = 30_000;
@@ -35,7 +38,7 @@ const READ_EVERY_MS = 30_000;
 interface WorkFeed {
   /** None: dropped at a change of sign-in, until one is chosen */
   project: string | null;
-  /** The sign-in the project was chosen under; unset until an answer names it */
+  /** The sign-in the project is bound to; unset only for the default before its first look, and after a drop */
   chosenUnder?: string;
   /** The project was dropped because memory's sign-in changed */
   dropped: boolean;
@@ -51,7 +54,22 @@ export function initialWork(): WorkFeed {
 
 export const useWork = create<WorkFeed>(initialWork);
 
-/** Read the project the pane shows, under the sign-in it was chosen under; only the newest read changes what is shown */
+/**
+ * The sign-in the service names now, which `project` is bound to and kept
+ * with; none when memory cannot be asked (its state is shown) or a newer read
+ * came. Only for a choice made now: the person's (`showProject`), or the
+ * default before its first look
+ */
+async function bindNow(project: string, mine: number): Promise<string | undefined> {
+  const now = await harnessApi.workSignIn();
+  if (mine !== asked) return undefined;
+  if (now.state !== 'ok') { useWork.setState({ answer: now, error: '' }); return undefined; }
+  keepChoice({ project, signIn: now.signIn });
+  useWork.setState({ project, chosenUnder: now.signIn, dropped: false });
+  return now.signIn;
+}
+
+/** Read the project the pane shows, under the sign-in it is bound to; only the newest read changes what is shown */
 let asked = 0;
 export async function refreshWork(): Promise<void> {
   const { project, chosenUnder } = useWork.getState();
@@ -59,30 +77,37 @@ export async function refreshWork(): Promise<void> {
   if (!project) return;
   const mine = ++asked;
   try {
-    const answer = await harnessApi.work(project, chosenUnder);
+    // Unbound is only the default before its first look (`keptChoice`): no one's choice
+    const under = chosenUnder ?? await bindNow(project, mine);
+    if (!under) return;
+    const answer = await harnessApi.work(project, under);
     if (mine !== asked) return;
-    if (answer.state === 'changed' || (answer.state === 'ok' && chosenUnder && answer.signIn !== chosenUnder)) { dropProject(); return; }
-    // The first answer for a choice names the sign-in it is kept with
-    if (answer.state === 'ok' && !chosenUnder && answer.signIn) {
-      keepChoice({ project, signIn: answer.signIn });
-      useWork.setState({ chosenUnder: answer.signIn });
-    }
+    if (answer.state === 'changed' || (answer.state === 'ok' && answer.signIn !== under)) { dropProject(); return; }
     useWork.setState(held => ({ answer: keepSame(held.answer, answer), error: '' }));
   } catch (e) {
-    // What was shown is not shown under a failed read: it may be another sign-in's
+    // What was shown is not shown under a failed read: it may be another sign-in's. The sign-in the pane knows stays
     if (mine === asked) useWork.setState({ answer: null, error: err(e) });
   }
 }
 
 const useWorkPoll = sharedPoll(refreshWork, READ_EVERY_MS);
 
-/** Show another project: chosen under the sign-in of the rows shown, kept for this viewer, read at once */
-export function showProject(name: string): void {
-  const shown = useWork.getState().answer;
-  const chosenUnder = shown?.state === 'ok' ? shown.signIn : undefined;
-  keepChoice({ project: name, ...chosenUnder ? { signIn: chosenUnder } : {} });
-  useWork.setState({ project: name, chosenUnder, dropped: false, answer: null, error: '' });
-  void refreshWork();
+/** Show another project: bound to the sign-in the pane knows, else to the one there is now, then kept and read */
+export async function showProject(name: string): Promise<void> {
+  if (!useWork.getState().chosenUnder) {
+    const mine = ++asked;
+    try {
+      if (!await bindNow(name, mine)) return;
+    } catch (e) {
+      if (mine === asked) useWork.setState({ answer: null, error: err(e) });
+      return;
+    }
+  }
+  const { chosenUnder } = useWork.getState();
+  if (!chosenUnder) return;
+  keepChoice({ project: name, signIn: chosenUnder });
+  useWork.setState({ project: name, dropped: false, answer: null, error: '' });
+  await refreshWork();
 }
 
 /** Memory's sign-in changed: the choice, the rows and the opened row go, and no read is answered or asked until a project is chosen */
@@ -204,7 +229,7 @@ export function WorkPanel() {
     const name = draft.trim();
     if (!projectNameOk(name)) { setTypo('A project’s name has lower-case letters, digits and . _ - only, at most 40'); return; }
     setTypo('');
-    if (name === project) void refreshWork(); else showProject(name);
+    if (name === project) void refreshWork(); else void showProject(name);
   };
 
   return <Pane as="section" className="hs-board hs-work" aria-label="Work" title="Work">

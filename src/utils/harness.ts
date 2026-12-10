@@ -807,6 +807,8 @@ export const harnessApi = {
   /** The Work pane (MCR-426): one work-graph project of the service's own memory (`mcr-agents`), read only */
   /** `signIn`: the one the project was chosen under; under another the service asks nothing and answers `changed` */
   work: (project: string, signIn?: string) => invoke<WorkProject | WorkAway | WorkChanged>('harness_work', { project, signIn: signIn ?? null }),
+  /** The sign-in a project chosen now is bound to before it is kept or read; asks memory nothing */
+  workSignIn: () => invoke<{ state: 'ok'; memory: string; signIn: string } | WorkAway>('harness_work_sign_in'),
   /** One item of it, when its row is opened (`work_show`) */
   /** `signIn`: the one the row was read under; memory is asked under that one only */
   workItem: (project: string, id: string, signIn: string) => invoke<WorkItem | WorkAway | WorkChanged>('harness_work_item', { project, id, signIn }),

@@ -8,12 +8,12 @@ import { openExternal } from '../utils/tauri';
 import { useFeatures } from '../utils/features';
 import type { WorkItem, WorkProject } from '../utils/work';
 
-vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { work: vi.fn(), workItem: vi.fn() } }));
+vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { work: vi.fn(), workItem: vi.fn(), workSignIn: vi.fn() } }));
 vi.mock('../utils/tauri', () => ({ isTauri: () => true, openExternal: vi.fn() }));
 vi.mock('../utils/agent', () => ({ formatAge: () => 'just now' }));
 
 const project: WorkProject = {
-  state: 'ok', memory: 'mcr-agents', project: 'main', readAt: 1, matched: 6, omitted: 2, closedEarlier: 14,
+  state: 'ok', memory: 'mcr-agents', project: 'main', readAt: 1, matched: 6, omitted: 2, closedEarlier: 14, signIn: 'run-a:1',
   items: [
     { id: 'w-1', title: 'Ready one', kind: 'task', status: 'open', priority: 1, labels: ['jira:MCR-426'], created: 1 },
     { id: 'w-2', title: 'Taken one', kind: 'bug', status: 'open', priority: 2, labels: ['jira:mcr-2'], created: 1 },
@@ -29,6 +29,8 @@ const project: WorkProject = {
 };
 
 let root: Root; let host: HTMLDivElement;
+/** The sign-in the service names (`work_sign_in`) */
+const signedIn = (signIn: string) => vi.mocked(harnessApi.workSignIn).mockResolvedValue({ state: 'ok', memory: 'mcr-agents', signIn });
 const flush = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); }); };
 const type = async (el: HTMLInputElement, value: string) => {
   await act(async () => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, value); el.dispatchEvent(new Event('input', { bubbles: true })); });
@@ -44,6 +46,7 @@ beforeEach(() => {
   host = document.createElement('div'); document.body.appendChild(host); root = createRoot(host);
   localStorage.removeItem('hs-work-choice');
   vi.mocked(harnessApi.work).mockResolvedValue(project);
+  signedIn('run-a:1');
   useWork.setState(initialWork());
 });
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
@@ -51,7 +54,9 @@ afterEach(async () => { await act(async () => root.unmount()); host.remove(); })
 describe('Work pane', () => {
   it('shows the project by group, with who holds an item and what one waits for', async () => {
     await act(async () => root.render(<WorkPanel/>)); await flush();
-    expect(harnessApi.work).toHaveBeenCalledWith('main', undefined);
+    // The default project is bound to the sign-in there is before it is read
+    expect(harnessApi.workSignIn).toHaveBeenCalledTimes(1);
+    expect(harnessApi.work).toHaveBeenCalledWith('main', 'run-a:1');
     expect(groups()).toEqual([
       ['Ready', ['w-1']], ['In work', ['w-2']], ['Held', ['w-3']], ['Parked', ['w-4']], ['Closed in the last 7 days', ['w-5']],
     ]);
@@ -82,7 +87,7 @@ describe('Work pane', () => {
 
   it('opens a row with what work_show answers, as text', async () => {
     const shown: WorkItem = {
-      state: 'ok', claim: { holder: 'Codex', until: Date.now() + 5 * 60_000 }, waitingFor: ['w-32'],
+      state: 'ok', signIn: 'run-a:1', claim: { holder: 'Codex', until: Date.now() + 5 * 60_000 }, waitingFor: ['w-32'],
       item: { id: 'w-3', body: 'Run <script>alert(1)</script> now' },
       links: [{ from: 'w-32', kind: 'blocks', to: 'w-3' }],
       comments: [{ at: 1, by: 'Claude Code', text: 'Tried it' }], commentsEarlier: 3,
@@ -92,7 +97,7 @@ describe('Work pane', () => {
     const toggle = rowOf('w-3').querySelector('button')!;
     expect(toggle.getAttribute('aria-expanded')).toBe('false');
     await act(async () => toggle.click()); await flush();
-    expect(harnessApi.workItem).toHaveBeenCalledWith('main', 'w-3', '');
+    expect(harnessApi.workItem).toHaveBeenCalledWith('main', 'w-3', 'run-a:1');
     const opened = rowOf('w-3').querySelector('.hs-work-opened')!;
     expect(opened.querySelector('script')).toBeNull();
     expect(opened.textContent).toContain('Run <script>alert(1)</script> now');
@@ -122,7 +127,7 @@ describe('Work pane', () => {
     vi.mocked(harnessApi.work).mockResolvedValue({ ...project, project: 'teob-lean', items: [], blocked: [], omitted: 0, closedEarlier: 3 });
     await type(input, ' teob-lean ');
     await act(async () => form.requestSubmit()); await flush();
-    expect(harnessApi.work).toHaveBeenLastCalledWith('teob-lean', undefined);
+    expect(harnessApi.work).toHaveBeenLastCalledWith('teob-lean', 'run-a:1');
     expect(JSON.parse(localStorage.getItem('hs-work-choice')!).project).toBe('teob-lean');
     expect(host.textContent).toContain('Project teob-lean has no open items and none closed in the last 7 days.');
     expect(host.textContent).toContain('3 items closed earlier are not shown.');
@@ -141,6 +146,7 @@ describe('Work pane', () => {
   });
 
   it('drops the project and its opened row when a read answers under another sign-in', async () => {
+    signedIn('run-a:0');
     vi.mocked(harnessApi.work).mockResolvedValue({ ...project, signIn: 'run-a:0' });
     vi.mocked(harnessApi.workItem).mockResolvedValue({ state: 'ok', signIn: 'run-a:0', item: { id: 'w-1', body: 'first account' }, claim: null, waitingFor: [], links: [], comments: [], commentsEarlier: 0 });
     await act(async () => root.render(<WorkPanel/>)); await flush();
@@ -155,6 +161,7 @@ describe('Work pane', () => {
   });
 
   it('shows nothing of an opened row read under another sign-in, and reads nothing more', async () => {
+    signedIn('run-a:0');
     vi.mocked(harnessApi.work).mockResolvedValue({ ...project, signIn: 'run-a:0' });
     // Another account was connected before the next poll, on another run of the service with the same number: the row is opened under it
     vi.mocked(harnessApi.workItem).mockResolvedValue({ state: 'ok', signIn: 'run-b:0', item: { id: 'w-1', body: 'other account' }, claim: null, waitingFor: [], links: [], comments: [{ text: 'theirs' }], commentsEarlier: 0 });
@@ -193,10 +200,12 @@ describe('Work pane', () => {
     expect(sent().length).toBe(before);
     expect(localStorage.getItem('hs-work-choice') ?? '').not.toContain('a-secret-plan');
     expect((host.querySelector('input[aria-label="Project name"]') as HTMLInputElement).value).toBe('');
-    // B chooses a project: read as B's from now on
+    // B chooses a project: bound to B's sign-in, read as B's from now on
+    signedIn('run-a:2');
     vi.mocked(harnessApi.work).mockResolvedValue({ ...project, signIn: 'run-a:2' });
     await choose('main');
     expect(sent().slice(before)).toEqual(['main']);
+    expect(harnessApi.work).toHaveBeenLastCalledWith('main', 'run-a:2');
     expect(host.textContent).toContain('Ready one');
   });
 
@@ -241,5 +250,51 @@ describe('Work pane', () => {
     expect(host.querySelector('section[aria-label="Work"]')).not.toBeNull();
     expect(host.querySelector('.hs-feature-off')).not.toBeNull();
     expect(harnessApi.work).not.toHaveBeenCalled();
+    expect(harnessApi.workSignIn).not.toHaveBeenCalled();
+  });
+
+  // Review round 8 P2, the exact sequence
+  it('binds a project chosen while no rows show to the sign-in it knows, so a poll after another sign-in never reads it unbound', async () => {
+    // The service as it decides: A's sign-in until B connects; a read under another, or none, is `changed`
+    let current = 'run-a:1';
+    let failing = false;
+    vi.mocked(harnessApi.workSignIn).mockImplementation(async () => ({ state: 'ok', memory: 'mcr-agents', signIn: current }));
+    vi.mocked(harnessApi.work).mockImplementation(async (name: string, signIn?: string) => {
+      if (signIn !== current) return { state: 'changed', memory: 'mcr-agents', project: name };
+      if (failing) throw new Error('The project’s items could not be read: timed out');
+      return { ...project, project: name, signIn: current };
+    });
+    await act(async () => root.render(<WorkPanel/>)); await flush();
+    expect(host.textContent).toContain('Ready one');
+    // (1) A poll fails: the rows go, the sign-in the pane knows stays
+    failing = true;
+    await act(async () => { await refreshWork(); }); await flush();
+    expect(host.querySelector('[role="group"]')).toBeNull();
+    // (2) A chooses another project; its first read fails too. It is bound to A's sign-in before it is kept or read
+    await choose('a-secret-plan');
+    expect(harnessApi.work).toHaveBeenLastCalledWith('a-secret-plan', 'run-a:1');
+    expect(JSON.parse(localStorage.getItem('hs-work-choice')!)).toEqual({ project: 'a-secret-plan', signIn: 'run-a:1' });
+    // (3) B connects
+    current = 'run-b:2'; failing = false;
+    // (4) The next poll names A's sign-in: the service says changed, and the pane drops the project
+    await act(async () => { await refreshWork(); }); await flush();
+    expect(harnessApi.work).toHaveBeenLastCalledWith('a-secret-plan', 'run-a:1');
+    expect(vi.mocked(harnessApi.work).mock.calls.every(([, signIn]) => typeof signIn === 'string' && signIn !== '')).toBe(true);
+    expect(host.textContent).not.toContain('Ready one');
+    expect(host.textContent).toContain('sign-in changed');
+    expect(localStorage.getItem('hs-work-choice') ?? '').not.toContain('a-secret-plan');
+  });
+
+  it('takes no choice it cannot bind to a sign-in', async () => {
+    await act(async () => root.render(<WorkPanel/>)); await flush();
+    vi.mocked(harnessApi.workItem).mockResolvedValue({ state: 'changed', memory: 'mcr-agents', project: 'main' });
+    await act(async () => rowOf('w-1').querySelector('button')!.click()); await flush();
+    // Dropped: the next choice asks the service for its sign-in, which is not connected
+    vi.mocked(harnessApi.workSignIn).mockResolvedValue({ state: 'not_connected', memory: 'mcr-agents', project: '' });
+    const before = vi.mocked(harnessApi.work).mock.calls.length;
+    await choose('teob-lean');
+    expect(vi.mocked(harnessApi.work).mock.calls.length).toBe(before);
+    expect(localStorage.getItem('hs-work-choice') ?? '').not.toContain('teob-lean');
+    expect(host.textContent).toContain('Memory is not connected');
   });
 });
