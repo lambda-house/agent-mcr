@@ -27,8 +27,10 @@
 
 - Settings → **Inference** replaces Local model server. Add your own model servers (Ollama, LM Studio, llama.cpp, vLLM, a gateway), each with the API it speaks: OpenAI chat completions, OpenAI Responses or Anthropic messages.
 - Every agent that speaks an endpoint's API can use it: Claude Code (Anthropic messages), Codex (Responses), Qwen Code and OpenCode (chat completions). Give an agent a default endpoint there, or name one in a role in Settings → Roles, with one of its models.
-- No key is used. Claude Code is started so that your claude.ai login or API key is never sent to the endpoint; Codex and Qwen Code send none either.
-- Your local model server from 0.3.x becomes the endpoint `local`, still given to the agents it was given to.
+- No key is used. A session on an endpoint runs apart from your own agent settings, logins and environment: in an agent home of its own under Agent MCR's folder, with only your PATH, home, locale and terminal passed on. So your claude.ai login, API keys and agent config never reach the endpoint. Qwen Code gets a home of its own too, so the commands it runs there don't see your git identity, ssh keys or toolchains in your home.
+- Endpoint sessions ask to trust each new folder, and their conversations don't appear in History yet.
+- Not on Windows yet: a launch on an endpoint is refused there.
+- Your local model server from 0.3.x becomes the endpoint `local`. When you had chosen a default model for it, OpenCode uses it by default as before; otherwise give OpenCode a default endpoint in Settings → Inference.
 
 ### Update history
 

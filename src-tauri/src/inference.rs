@@ -233,7 +233,13 @@ impl Settings {
     /// Written whole through a temporary file of its own, made new
     /// (`create_new`: never one left behind, nor a link) and private from
     /// the start, then renamed over the file; two saves never share one
-    /// (review of 66d756c, P1 5)
+    /// (review of 66d756c, P1 5). The file is read again right before the
+    /// rename, once the temporary one is written and synced: one that cannot
+    /// be read then (`Unreadable::Io`: its content unknown) is never
+    /// replaced, also when it became so while the page was open or the
+    /// write ran (reviews of 1bc7d42 and 6af57cf). What another program of
+    /// the same user does between that read and the rename is not stopped:
+    /// no wall between same-user programs
     pub fn save(&self, dir: &Path) -> Result<(), String> {
         use std::io::Write;
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -250,12 +256,14 @@ impl Settings {
             opts.mode(0o600);
         }
         let mut file = opts.open(&tmp).map_err(|e| e.to_string())?;
-        let written = file.write_all(&bytes).and_then(|_| file.sync_all()).and_then(|_| std::fs::rename(&tmp, dir.join(FILE)));
-        if let Err(e) = written {
+        let written = file.write_all(&bytes).and_then(|_| file.sync_all()).map_err(|e| e.to_string()).and_then(|()| match Self::read(dir) {
+            Err(Unreadable::Io(e)) => Err(format!("{e}: nothing was saved over it")),
+            _ => std::fs::rename(&tmp, dir.join(FILE)).map_err(|e| e.to_string()),
+        });
+        if written.is_err() {
             let _ = std::fs::remove_file(&tmp);
-            return Err(e.to_string());
         }
-        Ok(())
+        written
     }
 
     /// An endpoint is set (the feature list's "in use"). An empty list is
@@ -344,9 +352,25 @@ struct Legacy {
 }
 
 impl Legacy {
+    /// As 0.3.x used it (review of 6af57cf). It set OpenCode's model only
+    /// when a default model was chosen; with "The first" OpenCode kept its
+    /// own choice. So an agent default is made only then, and otherwise the
+    /// endpoint is kept with no agent's default, for the operator to give.
+    /// 0.3.x took a model id starting with `-`, which no command line may
+    /// carry now (`model_id`): such an id is left out, with the default it
+    /// was, and a server left with no model is not carried over. So a file
+    /// 0.3.x accepted never stops a launch now
     fn into_settings(self) -> Settings {
-        let defaults = self.agents.iter().map(|a| (a.clone(), LEGACY_ID.to_string())).collect();
-        let endpoint = Endpoint { id: LEGACY_ID.into(), name: self.name, base_url: self.base_url, api: Api::OpenaiChat, models: self.models, default_model: self.default_model, keyed: false };
+        let models: Vec<String> = self.models.into_iter().filter(|m| !m.starts_with('-')).collect();
+        let default_model = self.default_model.filter(|d| models.contains(d));
+        if models.is_empty() {
+            return Settings::default();
+        }
+        let defaults = match &default_model {
+            Some(_) => self.agents.iter().map(|a| (a.clone(), LEGACY_ID.to_string())).collect(),
+            None => Default::default(),
+        };
+        let endpoint = Endpoint { id: LEGACY_ID.into(), name: self.name, base_url: self.base_url, api: Api::OpenaiChat, models, default_model, keyed: false };
         Settings { endpoints: vec![endpoint], defaults }
     }
 }
@@ -517,6 +541,38 @@ pub(crate) mod tests {
         s.save(dir.path()).unwrap();
         assert!(dir.path().join(LEGACY_FILE).exists());
         assert_eq!(Settings::load(dir.path()), Ok(s));
+    }
+
+    /// Review of 6af57cf: as 0.3.x used it. "The first" gave OpenCode no
+    /// model, so no default; an id starting with `-`, which 0.3.x took, is
+    /// left out and never stops a launch
+    #[test]
+    fn the_older_file_keeps_its_meaning_and_never_stops_a_launch() {
+        let older = |json: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join(LEGACY_FILE), json).unwrap();
+            Settings::load(dir.path())
+        };
+        let s = older(r#"{"name":"m","baseUrl":"http://127.0.0.1:11434/v1","models":["a","b"],"agents":["opencode"]}"#).unwrap();
+        assert_eq!((s.endpoints[0].models.len(), s.defaults.len()), (2, 0));
+        let s = older(r#"{"name":"m","baseUrl":"http://127.0.0.1:11434/v1","models":["-x","b"],"defaultModel":"-x","agents":["opencode"]}"#).unwrap();
+        assert_eq!((s.endpoints[0].models.clone(), s.endpoints[0].default_model.clone(), s.defaults.len()), (vec!["b".to_string()], None, 0));
+        assert_eq!(older(r#"{"name":"m","baseUrl":"http://127.0.0.1:11434/v1","models":["-x"],"agents":[]}"#), Ok(Settings::default()));
+    }
+
+    /// Asked at the save itself, after the write: a file that cannot be
+    /// read is never replaced (reviews of 1bc7d42 and 6af57cf)
+    #[cfg(unix)]
+    #[test]
+    fn a_save_never_replaces_a_file_it_cannot_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.json");
+        std::fs::write(&real, b"{}").unwrap();
+        std::os::unix::fs::symlink(&real, dir.path().join(FILE)).unwrap();
+        assert!(settings().save(dir.path()).unwrap_err().contains("nothing was saved"));
+        assert!(std::fs::symlink_metadata(dir.path().join(FILE)).unwrap().file_type().is_symlink());
+        // No temporary file is left behind
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]

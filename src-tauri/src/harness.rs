@@ -8315,11 +8315,7 @@ impl Harness {
                 use crate::inference::Settings;
                 if !req["settings"].is_null() {
                     let s: Settings = serde_json::from_value(req["settings"].clone()).map_err(|e| e.to_string())?;
-                    // Asked again at the save: a file that became unreadable
-                    // since the page read it is never written over (review of 1bc7d42)
-                    if let Err(crate::inference::Unreadable::Io(e)) = Settings::read(&self.dir) {
-                        return Err(format!("{e}: nothing was saved over it"));
-                    }
+                    // Refused when the file cannot be read at the save (`save`)
                     s.save(&self.dir)?;
                 }
                 let speaks: serde_json::Map<String, Value> = crate::agents::adapters().filter(|a| !a.envelope().inference.is_empty()).map(|a| (a.id().to_string(), json!(a.envelope().inference))).collect();
