@@ -1719,7 +1719,7 @@ mod tests {
             words[start..].iter().take_while(|word| !word.starts_with("--"))
         };
         for mid_empty in [false, true] {
-            let allowed = |cmd| rules("--allowedTools").any(|rule| bash_rule_matches(rule, cmd, mid_empty));
+            let allowed = |cmd| rules("--allowedTools").filter(|rule| rule.starts_with("Bash(")).any(|rule| bash_rule_matches(rule, cmd, mid_empty));
             let denied = |cmd| rules("--disallowedTools").filter(|rule| rule.starts_with("Bash(")).any(|rule| bash_rule_matches(rule, cmd, mid_empty));
             for cmd in ["git push origin feature-branch", "gh pr merge --merge -- 6"] {
                 assert!(allowed(cmd) && !denied(cmd), "{cmd}");
@@ -1866,7 +1866,7 @@ mod tests {
             // What the launcher controls: the cmd.exe line carries no `"` rule, the other eleven (ten names, `refs/tags/`)
             assert_eq!(rules("--disallowedTools").filter(|rule| rule.starts_with("Bash(")).filter(|rule| rule.contains('"')).count(), if cmd_exe { 0 } else { 11 }, "cmd.exe {cmd_exe}");
             for mid_empty in [false, true] {
-                let allowed = |cmd: &str| rules("--allowedTools").any(|rule| bash_rule_matches(rule, cmd, mid_empty));
+                let allowed = |cmd: &str| rules("--allowedTools").filter(|rule| rule.starts_with("Bash(")).any(|rule| bash_rule_matches(rule, cmd, mid_empty));
                 let denied = |cmd: &str| rules("--disallowedTools").filter(|rule| rule.starts_with("Bash(")).any(|rule| bash_rule_matches(rule, cmd, mid_empty));
                 let at = format!("(cmd.exe {cmd_exe}, mid_empty {mid_empty})");
                 if !cmd_exe {

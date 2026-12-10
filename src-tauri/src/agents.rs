@@ -823,7 +823,9 @@ impl Adapter for Claude {
         let mut cmd = if l.agent.is_some() || l.auto_root.is_some() || l.plan_first {
             format!("exec {} {}", base.split(' ').next().unwrap_or(base), self.launch_words(l, false).iter().map(|w| sh(w)).collect::<Vec<_>>().join(" "))
         } else {
-            format!("exec {base}")
+            // A bare line keeps its command and adds the harness rules (MCR-414)
+            let rules = Self::harness_rules(l).iter().map(|w| sh(w)).collect::<Vec<_>>().join(" ");
+            format!("exec {base} {} {rules}", sh("--allowedTools"))
         };
         if !l.mcp.is_empty() {
             cmd += &format!(" --mcp-config {}", sh(l.mcp));
@@ -906,8 +908,8 @@ impl Adapter for Claude {
     /// `--model`, `--fallback-model`, `--effort`, `--permission-mode`,
     /// `--tools` and `--disallowedTools` (Claude Code 2.1.330). Profile
     /// authors cannot supply `--allowedTools`: it skips the operator's prompt.
-    /// The launcher supplies allow rules for delivery leads (MCR-143) and
-    /// auto-mode roots (MCR-152).
+    /// The launcher supplies allow rules for the harness tools on every
+    /// launch (MCR-414), delivery leads (MCR-143) and auto-mode roots (MCR-152).
     fn expresses(&self) -> Expresses {
         Expresses {
             model: true,
@@ -1026,18 +1028,29 @@ impl Claude {
             Some(p) => self.profile_launch_words(p, mode, cmd_exe, &config_guard(Path::new(l.settings).parent().unwrap_or(Path::new("")))),
             None => vec!["--permission-mode".into(), mode.into()],
         };
+        if !l.agent.is_some_and(crate::profiles::AgentProfile::delivers) {
+            words.push("--allowedTools".into());
+        }
+        words.extend(Self::harness_rules(l));
         if l.claude_uses_auto() {
-            if !l.agent.is_some_and(crate::profiles::AgentProfile::delivers) {
-                words.push("--allowedTools".into());
-            }
-            words.extend(["mcp__teob-memory", "mcp__teob-harness"].map(String::from));
-            // Our memory server only while it is passed (MCR-246)
-            if l.memory {
-                words.push(format!("mcp__{}", crate::memory::SERVER));
-            }
-            words.push("mcp__atlassian".into());
+            words.extend(["mcp__teob-memory", "mcp__teob-harness", "mcp__atlassian"].map(String::from));
         }
         words
+    }
+
+    /// The allow rules every launch carries on its command line, whatever its
+    /// profile, mode or root (MCR-414): the harness tools, and the memory
+    /// server only while it is passed (MCR-246). `claude_settings` allows
+    /// them too, but in `auto` and `plan` Claude Code (2.1.341) does not apply
+    /// rules read from files to them and asked before each one. The
+    /// Supervisor's server is never named here: `terminal_write` asks at each
+    /// call (D5, MCR-76)
+    fn harness_rules(l: &Launch) -> Vec<String> {
+        let mut rules = vec![format!("mcp__{AGENT_SERVER}")];
+        if l.memory {
+            rules.push(format!("mcp__{}", crate::memory::SERVER));
+        }
+        rules
     }
 }
 
@@ -2773,6 +2786,36 @@ mod tests {
         assert!(!shell_words(&command_line(&bare).unwrap()).iter().any(|w| w.starts_with("Edit(")));
     }
 
+    /// MCR-414: every Claude launch, whatever its profile, mode or root,
+    /// allows the harness tools on its command line, and the memory server
+    /// exactly while memory is on. Never the Supervisor's tools: its
+    /// `terminal_write` asks at each call
+    #[test]
+    fn every_claude_launch_allows_the_harness_tools_on_its_line() {
+        let config = Path::new("/nonexistent-config-dir");
+        let loaded = crate::profiles::load(config);
+        let mut agents: Vec<Option<&crate::profiles::AgentProfile>> = vec![None];
+        agents.extend(loaded.profiles.iter().map(|e| &e.profile).filter(|p| p.adapter == "claude").map(Some));
+        assert!(agents.len() > 3, "the built-in Claude profiles");
+        for agent in agents {
+            let supervisor = agent.is_some_and(|p| p.role == crate::profiles::Role::Supervisor);
+            for (root, plan_first, memory, resume) in [(None, false, false, None), (Some("~/work"), false, true, None), (None, true, true, None), (Some("~/work"), true, false, Some("11111111-2222-3333-4444-555555555555"))] {
+                let l = Launch { profile: "claude", agent, supervisor, auto_root: root, plan_first, memory, resume, exe: "/x/mcr", settings: "/cfg/claude-hooks.json", mcp: "/cfg/claude-mcp.json", ..Default::default() };
+                let unix = shell_words(&command_line(&l).unwrap());
+                let win = windows_args(&l).unwrap();
+                for words in [&unix[..], &win[..]] {
+                    let what = format!("{:?} root {root:?} plan {plan_first} memory {memory}: {words:?}", agent.map(|p| &p.id));
+                    assert_eq!(words.iter().filter(|w| *w == "--allowedTools").count(), 1, "{what}");
+                    let at = words.iter().position(|w| w == "--allowedTools").unwrap();
+                    let allowed: Vec<&str> = words[at + 1..].iter().take_while(|w| !w.starts_with("--")).map(String::as_str).collect();
+                    assert_eq!(allowed.iter().filter(|r| **r == "mcp__mcr").count(), 1, "{what}");
+                    assert_eq!(allowed.contains(&"mcp__mcr-memory"), memory, "{what}");
+                    assert!(!words.iter().any(|w| w.contains("supervisor__") || w.contains("terminal_write")), "{what}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn profiles_reach_both_launch_paths_through_the_mapping_only() {
         use crate::profiles::{choose, lower_of, Push};
@@ -2800,11 +2843,14 @@ mod tests {
                 assert!(cmd_line(&win).is_ok(), "{}", p.id);
                 for (words, cmd_exe) in [(&unix[1..], false), (&win[..], true)] {
                     let refused = refused_words(words);
-                    if p.adapter == "claude" && p.delivers() {
+                    if p.adapter == "claude" {
+                        // The launcher's allow rules: delivery's, then the harness's (MCR-414)
                         assert_eq!(refused, ["--allowedTools"], "{}", p.id);
                         let at = words.iter().position(|w| w == "--allowedTools").unwrap();
-                        assert_eq!(&words[at + 1..at + 3], ["Bash(git push origin *)", "Bash(gh pr merge --merge -- *)"]);
-                        assert_eq!(words[at + 3], "--mcp-config");
+                        let delivery: &[&str] = if p.delivers() { &["Bash(git push origin *)", "Bash(gh pr merge --merge -- *)"] } else { &[] };
+                        let end = at + 1 + delivery.len();
+                        assert_eq!(&words[at + 1..end], delivery, "{}", p.id);
+                        assert_eq!(&words[end..end + 2], ["mcp__mcr", "--mcp-config"], "{}", p.id);
                     } else {
                         assert!(refused.is_empty(), "{}: {refused:?}", p.id);
                     }
@@ -2860,9 +2906,9 @@ mod tests {
                 assert_eq!(unix[1], p.adapter);
             }
         }
-        // A bare launch is today's line
+        // A bare launch is today's line with the harness rules (MCR-414)
         let bare = command_line(&Launch { profile: "claude", settings: "/s", ..Default::default() }).unwrap();
-        assert!(bare.starts_with("exec claude --permission-mode acceptEdits --settings"));
+        assert!(bare.starts_with("exec claude --permission-mode acceptEdits '--allowedTools' 'mcp__mcr' --settings"), "{bare}");
         assert_eq!(&windows_args(&Launch { profile: "codex", exe: "/x", ..Default::default() }).unwrap()[1..5], ["--sandbox", "workspace-write", "--ask-for-approval", "on-request"]);
     }
 

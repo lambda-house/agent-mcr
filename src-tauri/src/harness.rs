@@ -11146,7 +11146,7 @@ mod tests {
         let id = new_uuid();
         assert!(is_uuid(&id), "{id}");
         let claude = command_line(&Launch { agent_session: Some(&id), task: Some("fix it's bug"), ..launch("claude") }).unwrap();
-        assert_eq!(claude, format!("exec claude --permission-mode acceptEdits --settings '/cfg dir/claude-hooks.json' --session-id {id} -- 'fix it'\\''s bug'"));
+        assert_eq!(claude, format!("exec claude --permission-mode acceptEdits '--allowedTools' 'mcp__mcr' --settings '/cfg dir/claude-hooks.json' --session-id {id} -- 'fix it'\\''s bug'"));
         let resumed = command_line(&Launch { resume: Some(&id), ..launch("claude") }).unwrap();
         assert!(resumed.ends_with(&format!("--resume {id}")));
         let codex = command_line(&Launch { resume: Some(&id), ..launch("codex") }).unwrap();
@@ -11450,7 +11450,7 @@ mod tests {
         let id = started["id"].as_str().unwrap().to_string();
         let first = line(0);
         let guard = crate::agents::config_guard(&dir).iter().map(|r| format!("'{r}'")).collect::<Vec<_>>().join(" ");
-        assert!(first.contains(&format!("exec claude '--permission-mode' 'acceptEdits' '--model' 'opus' '--fallback-model' 'sonnet' '--effort' 'high' '--disallowedTools' 'Bash(git push:*)' 'Bash(gh pr merge:*)' {guard} --mcp-config")), "{first}");
+        assert!(first.contains(&format!("exec claude '--permission-mode' 'acceptEdits' '--model' 'opus' '--fallback-model' 'sonnet' '--effort' 'high' '--disallowedTools' 'Bash(git push:*)' 'Bash(gh pr merge:*)' {guard} '--allowedTools' 'mcp__mcr' --mcp-config")), "{first}");
         assert!(guard.contains("Edit(//") && guard.contains("/**)"), "{guard}");
         assert!(first.contains("claude-plugin-implementer"), "{first}");
         assert!(dir.join("claude-plugin-implementer/skills/role/SKILL.md").is_file());
@@ -11460,7 +11460,7 @@ mod tests {
         assert_eq!(crate::profiles::pinned(&dir, &recorded).unwrap().profile.id, "implementer@implementer");
         // A bare launch is today's line, with no record
         h.tool("session_create", &json!({"profile": "claude", "cwd": cwd})).unwrap();
-        assert!(line(1).contains("exec claude --permission-mode acceptEdits --mcp-config"));
+        assert!(line(1).contains("exec claude --permission-mode acceptEdits '--allowedTools' 'mcp__mcr' --mcp-config"));
         assert!(lock(&h.store).sessions.values().filter(|t| t.agent_profile.is_some()).count() == 1);
 
         // Refused before anything starts
@@ -11485,7 +11485,7 @@ mod tests {
         let out = h.agent_tool("lead", "executor_create", &json!({"profile": "implementer@claude-opus", "name": "worker"})).unwrap();
         assert!(out["lowered"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().contains("lowered to manual")), "{out}");
         let lowered = line(2);
-        assert!(lowered.contains("'--permission-mode' 'manual'") && lowered.contains(&format!("'--disallowedTools' 'Bash(git push:*)' 'Bash(gh pr merge:*)' 'Edit' 'Write' {guard} --mcp-config")), "{lowered}");
+        assert!(lowered.contains("'--permission-mode' 'manual'") && lowered.contains(&format!("'--disallowedTools' 'Bash(git push:*)' 'Bash(gh pr merge:*)' 'Edit' 'Write' {guard} '--allowedTools' 'mcp__mcr' --mcp-config")), "{lowered}");
         let record = lock(&h.store).sessions[out["id"].as_str().unwrap()].agent_profile.clone().unwrap();
         assert!(record.lowered && record.id == "implementer@implementer");
         assert!(crate::profiles::pinned(&dir, &record).unwrap().profile.tools.deny.contains(&"Edit".to_string()));
@@ -11705,11 +11705,13 @@ mod tests {
             for tool in ["mcp__teob-memory", "mcp__teob-harness", "mcp__atlassian"] {
                 assert_eq!(line.contains(tool), expected_auto, "{line}");
             }
+            // The harness tools on every line, root or not (MCR-414)
+            assert_eq!(line.matches("'mcp__mcr'").count(), 1, "{line}");
             // Memory is off here, as on a fresh install (MCR-246): its server is neither passed nor allowed
             assert!(!line.contains("mcr-memory"), "{line}");
         }
         let first = spawned[0].0["argv"].as_array().unwrap().last().unwrap().as_str().unwrap();
-        assert!(first.contains("'--allowedTools' 'Bash(git push origin *)' 'Bash(gh pr merge --merge -- *)' 'mcp__teob-memory'"));
+        assert!(first.contains("'--allowedTools' 'Bash(git push origin *)' 'Bash(gh pr merge --merge -- *)' 'mcp__mcr' 'mcp__teob-memory'"));
         assert!(first.contains("'Bash(gh pr merge * --admin*)'"));
         let second = spawned[1].0["argv"].as_array().unwrap().last().unwrap().as_str().unwrap();
         for deny in crate::profiles::NO_DELIVERY_DENIES {
@@ -12877,24 +12879,24 @@ mod tests {
 
         // The operator's bare Claude session: it explores
         let loose = by_hand(json!({"profile": "claude", "cwd": cwd}));
-        assert!(line(0).contains("exec claude '--permission-mode' 'plan' --mcp-config"), "{}", line(0));
+        assert!(line(0).contains("exec claude '--permission-mode' 'plan' '--allowedTools' 'mcp__mcr' --mcp-config"), "{}", line(0));
         // As the app gets it
         assert_eq!((loose["harness"]["effectiveMode"].as_str(), loose["harness"]["planning"].as_bool()), (Some("plan (at start, adapter default)"), Some(true)));
         assert!(planning(&id_of(&loose)));
         // They turned it off in the New agent dialog: today's line
         let plain = by_hand(json!({"profile": "claude", "cwd": cwd, "plan": false}));
-        assert!(line(1).contains("exec claude --permission-mode acceptEdits --mcp-config"), "{}", line(1));
+        assert!(line(1).contains("exec claude --permission-mode acceptEdits '--allowedTools' 'mcp__mcr' --mcp-config"), "{}", line(1));
         assert!(plain["harness"]["planning"].is_null() && !planning(&id_of(&plain)));
         // With a task it has something to do
         by_hand(json!({"profile": "claude", "cwd": cwd, "task": "Fix the test"}));
-        assert!(line(2).contains("exec claude --permission-mode acceptEdits --mcp-config"), "{}", line(2));
+        assert!(line(2).contains("exec claude --permission-mode acceptEdits '--allowedTools' 'mcp__mcr' --mcp-config"), "{}", line(2));
         // Another agent has no plan mode to start in, whatever is asked
         let codex = by_hand(json!({"profile": "codex", "cwd": cwd, "plan": true}));
         assert!(line(3).contains("exec codex --sandbox workspace-write --ask-for-approval on-request") && !line(3).contains("permission-mode"), "{}", line(3));
         assert!(!planning(&id_of(&codex)));
         // An agent's bare session does not explore, and an agent does not choose
         let made = h.tool("session_create", &json!({"profile": "claude", "cwd": cwd, "plan": true})).unwrap();
-        assert!(line(4).contains("exec claude --permission-mode acceptEdits --mcp-config"), "{}", line(4));
+        assert!(line(4).contains("exec claude --permission-mode acceptEdits '--allowedTools' 'mcp__mcr' --mcp-config"), "{}", line(4));
         assert!(!planning(&id_of(&made)));
 
         // The lead by its profile, whoever starts it; its mode stays what it works in afterwards
@@ -13355,7 +13357,7 @@ mod tests {
     #[test]
     fn launches_carry_the_harness_tools() {
         let claude = command_line(&Launch { mcp: "/cfg dir/claude-mcp.json", ..launch("claude") }).unwrap();
-        assert_eq!(claude, "exec claude --permission-mode acceptEdits --mcp-config '/cfg dir/claude-mcp.json' --settings '/cfg dir/claude-hooks.json'");
+        assert_eq!(claude, "exec claude --permission-mode acceptEdits '--allowedTools' 'mcp__mcr' --mcp-config '/cfg dir/claude-mcp.json' --settings '/cfg dir/claude-hooks.json'");
         let codex = command_line(&Launch { memory: true, ..launch("codex") }).unwrap();
         assert!(codex.contains(" -c 'mcp_servers.mcr.command=\"/Apps/Agent MCR.app/agent-mcr\"' -c 'mcp_servers.mcr.args=[\"--harness-mcp\"]'"), "{codex}");
         assert_eq!(claude_settings("/x", false, true)["permissions"]["allow"], json!(["mcp__mcr", "mcp__mcr-memory"]));
