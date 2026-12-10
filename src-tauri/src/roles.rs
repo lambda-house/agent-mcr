@@ -450,12 +450,19 @@ pub fn agents() -> Vec<serde_json::Value> {
 }
 
 /// What the Roles screen shows of a file: each role with the id it is
-/// started as, or its fault; whether its launch pushes and merges unasked
-pub fn view(file: &RolesFile) -> serde_json::Value {
+/// started as, or its fault; whether its launch pushes and merges unasked.
+/// With Settings → Inference read (`endpoints`), a role that names an
+/// endpoint is checked against it as its launch will be: one the agent does
+/// not speak, or a model it does not serve, is its fault now rather than at
+/// the start (review of 66d756c, P2 6)
+pub fn view(file: &RolesFile, endpoints: Option<&crate::inference::Settings>) -> serde_json::Value {
     let roles: Vec<serde_json::Value> = file
         .roles
         .iter()
-        .map(|(name, def)| match expand(name, def) {
+        .map(|(name, def)| match expand(name, def).and_then(|p| match (endpoints, &p.inference.endpoint) {
+            (Some(s), Some(_)) => s.resolve(&p.adapter, Some(&p.inference)).map(|_| p),
+            _ => Ok(p),
+        }) {
             Ok(p) => serde_json::json!({ "name": name, "id": p.id, "deliversWithoutAsking": crate::agents::adapter(&p.adapter).delivers_unasked(&p) }),
             Err(fault) => serde_json::json!({ "name": name, "fault": fault }),
         })
@@ -491,6 +498,27 @@ mod tests {
             let strip = |p: &AgentProfile| AgentProfile { id: String::new(), version: 1, label: String::new(), definition: String::new(), ..p.clone() };
             assert_eq!(strip(&now), strip(&was), "{name}");
         }
+    }
+
+    /// Review of 66d756c, P2 6: a role on an endpoint its agent cannot use,
+    /// or with a model the endpoint does not serve, shows its fault on the
+    /// Roles screen, as its launch would refuse it
+    #[test]
+    fn a_role_on_an_endpoint_it_cannot_use_shows_its_fault() {
+        use crate::inference::{tests::endpoint, Api, Settings};
+        let mut file = parse(SEED).unwrap();
+        let name = file.roles.iter().find(|(n, r)| r.agent == "claude" && n.as_str() != SUPERVISOR).map(|(n, _)| n.clone()).unwrap();
+        let settings = Settings { endpoints: vec![endpoint("chat", Api::OpenaiChat), endpoint("msgs", Api::AnthropicMessages)], ..Default::default() };
+        let fault = |file: &RolesFile, s: Option<&Settings>| view(file, s)["roles"].as_array().unwrap().iter().find(|r| r["name"] == name.as_str()).unwrap()["fault"].as_str().map(str::to_owned);
+        let role = file.roles.get_mut(&name).unwrap();
+        (role.endpoint, role.model, role.fallback_model) = (Some("chat".into()), None, None);
+        assert!(fault(&file, Some(&settings)).unwrap().contains("speaks anthropic-messages"));
+        // Unread settings: the launch reports it, the screen does not guess
+        assert_eq!(fault(&file, None), None);
+        file.roles.get_mut(&name).unwrap().endpoint = Some("msgs".into());
+        assert_eq!(fault(&file, Some(&settings)), None);
+        file.roles.get_mut(&name).unwrap().model = Some("not-served".into());
+        assert!(fault(&file, Some(&settings)).unwrap().contains("not one of the models"));
     }
 
     #[test]
@@ -640,7 +668,7 @@ mod tests {
     fn the_screen_sees_each_role_with_its_id_or_its_fault() {
         let mut file = parse(SEED).unwrap();
         file.roles["sre"].permissions.mode = Some("auto".into());
-        let v = view(&file);
+        let v = view(&file, None);
         let role = |n: &str| v["roles"].as_array().unwrap().iter().find(|r| r["name"] == n).unwrap().clone();
         assert_eq!((role("lead")["id"].as_str(), role("lead")["deliversWithoutAsking"].as_bool()), (Some("lead@lead"), Some(true)));
         assert_eq!(role("lead-codex")["deliversWithoutAsking"], false);

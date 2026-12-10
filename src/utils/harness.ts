@@ -23,7 +23,8 @@ export interface InferenceEndpoint { id: string; name: string; baseUrl: string; 
 /** inference.json: the endpoints, and per agent the one its launches use when a role names neither a model nor an endpoint */
 export interface InferenceSettings { endpoints: InferenceEndpoint[]; defaults: Record<string, string> }
 /** The settings, and the APIs each agent that can be pointed at an endpoint speaks */
-export interface InferenceRead { settings: InferenceSettings; speaks: Record<string, InferenceApi[]> }
+/** `error`: inference.json is there but not valid; `settings` is then empty, and a save replaces the file */
+export interface InferenceRead { settings: InferenceSettings; speaks: Record<string, InferenceApi[]>; error?: string }
 
 /** One role of roles.yaml (MCR-400), in the file's own field names; a field left out is not set */
 export interface RoleDef {

@@ -5640,8 +5640,13 @@ impl Harness {
         // The inference endpoint (Settings → Inference, MCR-408): the
         // profile's, else the agent's default; read here, with no lock held.
         // One that no longer fits refuses the start rather than starting the
-        // session against its own provider
-        let inference = crate::inference::Settings::load(&self.dir)?.resolve(&profile, chosen.as_ref().map(|c| &c.profile.inference))?;
+        // session against its own provider. Read only where an endpoint can
+        // apply, so a broken file stops only the launches it would decide
+        let wanted = chosen.as_ref().map(|c| &c.profile.inference);
+        let inference = match install.is_none() && crate::inference::Settings::applies(&profile, wanted) {
+            true => crate::inference::Settings::load(&self.dir)?.resolve(&profile, wanted)?,
+            false => None,
+        };
         let launch = Launch {
             supervisor,
             plan_first,
@@ -8058,7 +8063,12 @@ impl Harness {
                     s.save(&self.dir)?;
                 }
                 let speaks: serde_json::Map<String, Value> = crate::agents::adapters().filter(|a| !a.envelope().inference.is_empty()).map(|a| (a.id().to_string(), json!(a.envelope().inference))).collect();
-                Ok(json!({ "settings": Settings::load(&self.dir)?, "speaks": speaks }))
+                // A file that cannot be read comes back as its error with an
+                // empty list, so the page shows it and a save replaces it
+                Ok(match Settings::load(&self.dir) {
+                    Ok(settings) => json!({ "settings": settings, "speaks": speaks }),
+                    Err(error) => json!({ "settings": Settings::default(), "speaks": speaks, "error": error }),
+                })
             }
             // The operator checked the box and dismissed the hold in the cockpit.
             // The timestamp prevents a stale row from clearing a newer draft.

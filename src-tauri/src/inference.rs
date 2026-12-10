@@ -106,9 +106,10 @@ pub(crate) fn endpoint_id(s: &str) -> bool {
 
 /// A model id an endpoint serves: what Ollama, llama.cpp and Hugging Face
 /// name them (`qwen3:8b`, `org/model-7B.gguf`, `hf.co/x/y:Q4_K_M`). One
-/// argv word on every system: no space, quote or `%`
+/// argv word on every system: no space, quote or `%`; never starting with
+/// `-`, so a CLI never takes it for an option (review of 66d756c, P2 8)
 pub(crate) fn model_id(s: &str) -> bool {
-    !s.is_empty() && s.len() <= MAX_MODEL_ID && s.chars().all(|c| c.is_ascii_alphanumeric() || "._:/@-".contains(c))
+    !s.is_empty() && s.len() <= MAX_MODEL_ID && !s.starts_with('-') && s.chars().all(|c| c.is_ascii_alphanumeric() || "._:/@-".contains(c))
 }
 
 impl Endpoint {
@@ -134,7 +135,7 @@ impl Endpoint {
         }
         for (i, id) in self.models.iter().enumerate() {
             if !model_id(id) {
-                return Err(format!("{}: model id {id:?}: 1 to {MAX_MODEL_ID} of letters, digits and . _ : / @ -", self.id));
+                return Err(format!("{}: model id {id:?}: 1 to {MAX_MODEL_ID} of letters, digits and . _ : / @ -, not starting with -", self.id));
             }
             if self.models[..i].contains(id) {
                 return Err(format!("{}: model id {id:?} is listed twice", self.id));
@@ -183,13 +184,16 @@ impl Settings {
     /// What one launch uses. A profile's `endpoint` first; then, for a
     /// profile that names no model (and a bare launch), the agent's
     /// default; none: the agent's own provider. A profile that names a
-    /// model without an endpoint means the agent's own provider
+    /// model or a fallback model without an endpoint means the agent's own
+    /// provider: its fallback is a vendor model (review of 66d756c, P2 7)
     pub fn resolve(&self, adapter: &str, profile: Option<&crate::profiles::Inference>) -> Result<Option<Resolved>, String> {
+        if !Self::applies(adapter, profile) {
+            return Ok(None);
+        }
         let (named, model) = (profile.and_then(|i| i.endpoint.as_deref()), profile.and_then(|i| i.model.as_deref()));
-        let id = match (named, model) {
-            (Some(id), _) => id,
-            (None, Some(_)) => return Ok(None),
-            (None, None) => match self.defaults.get(adapter) {
+        let id = match named {
+            Some(id) => id,
+            None => match self.defaults.get(adapter) {
                 Some(id) => id.as_str(),
                 None => return Ok(None),
             },
@@ -199,8 +203,21 @@ impl Settings {
         Ok(Some(Resolved { endpoint: e.clone(), model: e.model(model)? }))
     }
 
+    /// Whether an endpoint can apply to this launch at all, so the file is
+    /// read only then: never for an agent that takes none (the shell, an
+    /// install, Pi), nor for a profile that names its vendor's model without
+    /// an endpoint (review of 66d756c, P2 11)
+    pub fn applies(adapter: &str, profile: Option<&crate::profiles::Inference>) -> bool {
+        let takes = adapters().find(|a| a.id() == adapter).is_some_and(|a| !a.envelope().inference.is_empty());
+        let vendor = profile.is_some_and(|i| i.endpoint.is_none() && (i.model.is_some() || i.fallback_model.is_some()));
+        takes && !vendor
+    }
+
     /// Nothing set: an empty list. A file that does not parse or validate is
-    /// moved aside and read as nothing, as `harness-preferences.json` was
+    /// an error that stays until it is fixed or replaced from Settings →
+    /// Inference: read as nothing, a launch could go to another host than
+    /// the one set (review of 66d756c, P1 4). The older file is read only
+    /// when `inference.json` is not there at all; an empty one is kept
     pub fn load(dir: &Path) -> Result<Self, String> {
         match read::<Self>(dir, FILE)? {
             Some(s) => Ok(s),
@@ -208,26 +225,39 @@ impl Settings {
         }
     }
 
+    /// Written whole through a temporary file of its own, made new
+    /// (`create_new`: never one left behind, nor a link) and private from
+    /// the start, then renamed over the file; two saves never share one
+    /// (review of 66d756c, P1 5)
     pub fn save(&self, dir: &Path) -> Result<(), String> {
         use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         self.validate()?;
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
-        let tmp = dir.join(format!("{FILE}.tmp"));
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let tmp = dir.join(format!(".{FILE}.{}.{nanos}.{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
         let mut file = opts.open(&tmp).map_err(|e| e.to_string())?;
-        file.write_all(&bytes).and_then(|_| file.sync_all()).map_err(|e| e.to_string())?;
-        std::fs::rename(tmp, dir.join(FILE)).map_err(|e| e.to_string())
+        let written = file.write_all(&bytes).and_then(|_| file.sync_all()).and_then(|_| std::fs::rename(&tmp, dir.join(FILE)));
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+        Ok(())
     }
 
-    /// Something is set (the feature list's "in use")
+    /// An endpoint is set (the feature list's "in use"). An empty list is
+    /// not; a file that cannot be read counts as in use, so the switch is
+    /// not turned off under it (review of 66d756c, P2 12)
     pub fn present(dir: &Path) -> bool {
-        dir.join(FILE).exists() || dir.join(LEGACY_FILE).exists()
+        Self::load(dir).map_or(true, |s| !s.endpoints.is_empty())
     }
 }
 
@@ -245,23 +275,34 @@ fn fits(agent: &str, e: &Endpoint) -> Result<(), String> {
     Ok(())
 }
 
+/// The most a settings file may hold: far more than 16 endpoints need
+const MAX_FILE: u64 = 256 * 1024;
+
+/// A regular file of at most `MAX_FILE`, asked before it is opened, so a
+/// FIFO or a device never holds the caller (review of 66d756c, P2 11). Not
+/// there: none. Anything else that is wrong is an error, never nothing
 fn read<T: serde::de::DeserializeOwned + Valid>(dir: &Path, name: &str) -> Result<Option<T>, String> {
+    use std::io::Read;
     let path = dir.join(name);
-    match std::fs::read(&path) {
-        Ok(bytes) => {
-            let parsed = serde_json::from_slice::<T>(&bytes).map_err(|e| format!("Invalid inference setting {name}: {e}")).and_then(|v| v.valid().map(|()| v));
-            match parsed {
-                Ok(v) => Ok(Some(v)),
-                Err(e) => {
-                    eprintln!("{e}; ignoring it");
-                    let _ = std::fs::rename(&path, dir.join(format!("{name}.corrupt")));
-                    Ok(None)
-                }
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("Cannot read the inference setting {name}: {e}")),
+    let cannot = |e: &dyn std::fmt::Display| format!("Cannot read the inference setting {name}: {e}");
+    let meta = match std::fs::metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(cannot(&e)),
+    };
+    if !meta.is_file() || meta.len() > MAX_FILE {
+        return Err(cannot(&format!("not a regular file of at most {} KiB", MAX_FILE / 1024)));
     }
+    let mut bytes = Vec::new();
+    std::fs::File::open(&path).and_then(|f| f.take(MAX_FILE + 1).read_to_end(&mut bytes)).map_err(|e| cannot(&e))?;
+    if bytes.len() as u64 > MAX_FILE {
+        return Err(cannot(&"it grew past the limit"));
+    }
+    serde_json::from_slice::<T>(&bytes)
+        .map_err(|e| e.to_string())
+        .and_then(|v| v.valid().map(|()| v))
+        .map(Some)
+        .map_err(|e| format!("The inference setting {name} is not valid ({e}): fix it, or save Settings → Inference to replace it"))
 }
 
 trait Valid {
@@ -468,7 +509,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn persists_and_moves_a_broken_file_aside() {
+    fn persists_and_keeps_a_broken_file_an_error_until_it_is_replaced() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = settings();
         s.defaults.insert("codex".into(), "resp".into());
@@ -477,9 +518,53 @@ pub(crate) mod tests {
         let mut bad = s.clone();
         bad.endpoints[0].base_url = "http://u@h".into();
         assert!(bad.save(dir.path()).is_err());
-        assert_eq!(Settings::load(dir.path()), Ok(s));
+        assert_eq!(Settings::load(dir.path()), Ok(s.clone()));
+        // Review of 66d756c, P1 4: a broken file is an error on every read,
+        // never nothing and never the older file, and stays where it is
+        std::fs::write(dir.path().join(LEGACY_FILE), br#"{"name":"old","baseUrl":"http://old:1/v1","models":["m"],"agents":["opencode"]}"#).unwrap();
         std::fs::write(dir.path().join(FILE), b"broken").unwrap();
+        for _ in 0..2 {
+            assert!(Settings::load(dir.path()).unwrap_err().contains("not valid"));
+        }
+        assert!(Settings::present(dir.path()));
+        // Saving replaces it
+        s.save(dir.path()).unwrap();
+        assert_eq!(Settings::load(dir.path()), Ok(s.clone()));
+        // An empty list is kept over the older file, and is not "in use" (P2 12)
+        Settings::default().save(dir.path()).unwrap();
         assert_eq!(Settings::load(dir.path()), Ok(Settings::default()));
-        assert_eq!(std::fs::read(dir.path().join(format!("{FILE}.corrupt"))).unwrap(), b"broken");
+        assert!(!Settings::present(dir.path()));
+        // Saves leave no temporary file behind (P1 5)
+        let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        assert!(names.iter().all(|n| !n.ends_with(".tmp")), "{names:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_save_is_private_and_a_fifo_or_large_file_is_refused_unread() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        settings().save(dir.path()).unwrap();
+        assert_eq!(std::fs::metadata(dir.path().join(FILE)).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::remove_file(dir.path().join(FILE)).unwrap();
+        let fifo = std::process::Command::new("mkfifo").arg(dir.path().join(FILE)).status().unwrap();
+        assert!(fifo.success());
+        assert!(Settings::load(dir.path()).unwrap_err().contains("not a regular file"));
+        std::fs::remove_file(dir.path().join(FILE)).unwrap();
+        std::fs::write(dir.path().join(FILE), vec![b' '; MAX_FILE as usize + 1]).unwrap();
+        assert!(Settings::load(dir.path()).unwrap_err().contains("not a regular file"));
+    }
+
+    /// Review of 66d756c, P2 7, 8 and 11
+    #[test]
+    fn a_vendor_model_or_fallback_keeps_the_vendor_and_skips_the_file() {
+        let mut s = settings();
+        s.defaults.insert("claude".into(), "msgs".into());
+        let fallback = crate::profiles::Inference { fallback_model: Some("sonnet".into()), ..Default::default() };
+        assert_eq!(s.resolve("claude", Some(&fallback)), Ok(None));
+        assert!(!Settings::applies("claude", Some(&fallback)));
+        assert!(!Settings::applies("shell", None) && !Settings::applies("pi", None));
+        assert!(Settings::applies("claude", None) && Settings::applies("qwen", Some(&crate::profiles::Inference::default())));
+        assert!(!model_id("-preview") && model_id("qwen3:8b-preview"));
     }
 }

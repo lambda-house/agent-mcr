@@ -49,11 +49,14 @@ export default function InferenceSettingsPage() {
   const [loaded, setLoaded] = useState(false);
   // Settings the page could not read are never written over
   const [unread, setUnread] = useState(false);
+  // inference.json is there but not valid: shown until a save replaces it
+  const [broken, setBroken] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [note, setNote] = useState('');
 
   const show = (r: InferenceRead) => {
+    setBroken(r.error ?? '');
     setSaved(r.settings);
     setSpeaks(r.speaks ?? {});
     setDrafts(toDrafts(r.settings));
@@ -67,7 +70,8 @@ export default function InferenceSettingsPage() {
   }, []);
 
   const next = fromDrafts(drafts, defaults, speaks);
-  const changed = !!saved && JSON.stringify(next) !== JSON.stringify(saved);
+  // A file that is not valid is replaced by any save, even of an empty list
+  const changed = !!saved && (!!broken || JSON.stringify(next) !== JSON.stringify(saved));
   // What the service would refuse anyway, said before the click
   const missing = next.endpoints.map(e => !e.id ? 'Give every endpoint an id.' : !e.name ? `Give ${e.id} a name.` : !e.baseUrl ? `Give ${e.id} a base URL.` : e.models.length === 0 ? `Add at least one model id to ${e.id}.` : '').find(Boolean) ?? '';
   // An edit makes the last refusal or note stale
@@ -79,7 +83,14 @@ export default function InferenceSettingsPage() {
     setDrafts(ds => [...ds, { endpoint: { id: newEndpointId(ds.map(d => d.endpoint)), name: 'Local', baseUrl: first.url, api: first.api, models: [], defaultModel: null }, ids: '' }]);
     touched();
   };
-  const remove = (i: number) => { setDrafts(ds => ds.filter((_, j) => j !== i)); touched(); };
+  // Its defaults go with it, so an endpoint added later with the same id does not take them over
+  const remove = (i: number) => {
+    const id = drafts[i].endpoint.id.trim();
+    const rest = drafts.filter((_, j) => j !== i);
+    if (!rest.some(d => d.endpoint.id.trim() === id)) setDefaults(d => Object.fromEntries(Object.entries(d).filter(([, e]) => e !== id)));
+    setDrafts(rest);
+    touched();
+  };
   const setDefault = (agent: string, id: string) => {
     setDefaults(d => { const out = { ...d }; if (id) out[agent] = id; else delete out[agent]; return out; });
     touched();
@@ -97,6 +108,7 @@ export default function InferenceSettingsPage() {
   if (!loaded) return null;
   const status = error
     ? <span role="alert" className="hs-local-error">{unread ? `The saved endpoints could not be read, so nothing can be saved over them: ${error}` : error}</span>
+    : broken ? <span role="alert" className="hs-local-error">{`The saved endpoints are not valid, so no session uses them until they are fixed: ${broken} Set them here and save to replace the file.`}{missing && changed ? ` ${missing}` : ''}</span>
     : missing && changed ? <span role="status">{missing}</span>
     : note ? <span role="status">{note}</span>
     : changed ? 'Not saved yet.' : next.endpoints.length ? 'Saved.' : 'No endpoint is set.';

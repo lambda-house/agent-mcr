@@ -508,7 +508,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         set(dir.path(), &Change { preset: Some(Channel::Stable), ..Default::default() }, None).unwrap();
         std::fs::write(dir.path().join("memory-state.json"), r#"{"on": true}"#).unwrap();
-        std::fs::write(dir.path().join(crate::inference::FILE), "{}").unwrap();
+        // An endpoint is set: an empty list would not be in use (MCR-408 review)
+        std::fs::write(dir.path().join(crate::inference::FILE), r#"{"endpoints":[{"id":"local","name":"Local","baseUrl":"http://127.0.0.1:11434/v1","api":"openai-chat","models":["m"]}]}"#).unwrap();
         let settings = json!({"programQuery": true, "outsideSupervisors": false});
         assert!(on(dir.path(), Some(&settings), MEMORY));
         assert!(on(dir.path(), Some(&settings), LOCAL_MODEL));

@@ -373,16 +373,36 @@ fn claude_endpoint_env(r: &Resolved) -> Vec<(&'static str, String)> {
     env
 }
 
+/// The variables an OpenAI-compatible client may take a key or a host
+/// from: an endpoint launch of Codex or Qwen Code clears them, so a key of
+/// the person's never rides along to the endpoint's host or into the
+/// session (review of 66d756c, P1 3)
+const OPENAI_CLEARED: [&str; 3] = ["OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL"];
+
+/// The start of a Unix line that clears `unset` and sets `set` after the
+/// login shell read its files, each step joined by `&&`: a variable that
+/// cannot be unset or set (`readonly` in a login file) stops the launch,
+/// never starts the agent with what it held (review of 66d756c, P1 1)
+fn cleared_first(unset: &[&str], set: &[(&str, String)]) -> String {
+    let mut steps = vec![format!("unset {}", unset.join(" "))];
+    steps.extend(set.iter().map(|(n, v)| format!("export {n}={}", sh(v))));
+    steps.join(" && ") + " && "
+}
+
 /// The provider Codex is given for an endpoint, defined on its command line
 /// (`model_providers`; Codex speaks only the Responses API). No `env_key`:
 /// Codex sends no key to it. A name of our own, as Codex reserves its built-in ids
 pub const CODEX_PROVIDER: &str = "agent-mcr";
 /// The `-c` words, the same on both systems: TOML literal strings, and no
-/// value can hold a quote (`inference::Endpoint::validate`)
+/// value can hold a quote (`inference::Endpoint::validate`). The provider is
+/// one inline table: Codex sets a `-c` value whole at its key, so a table of
+/// that name in the person's config.toml (an `env_key`, headers) is
+/// replaced, never merged into (review of 66d756c, P1 2)
 fn codex_endpoint_words(l: &Launch) -> Vec<String> {
     let Some(r) = l.inference else { return Vec::new() };
     let mut w = Vec::new();
-    for kv in [format!("model_provider='{CODEX_PROVIDER}'"), format!("model_providers.{CODEX_PROVIDER}.name='{}'", r.endpoint.id), format!("model_providers.{CODEX_PROVIDER}.base_url='{}'", r.endpoint.base_url), format!("model_providers.{CODEX_PROVIDER}.wire_api='responses'")] {
+    let table = format!("model_providers.{CODEX_PROVIDER}={{name='{}',base_url='{}',wire_api='responses'}}", r.endpoint.id, r.endpoint.base_url);
+    for kv in [format!("model_provider='{CODEX_PROVIDER}'"), table] {
         w.extend(["-c".to_string(), kv]);
     }
     if let Some(m) = l.endpoint_model() {
@@ -932,9 +952,8 @@ impl Adapter for Claude {
         // An endpoint's variables are set after the login shell read its
         // files, so none of those can put a credential back
         if let Some(r) = l.inference {
-            let env = claude_endpoint_env(r);
-            let set: Vec<String> = env.iter().filter(|(n, _)| !CLAUDE_CLEARED.contains(n)).map(|(n, v)| format!("export {n}={}", sh(v))).collect();
-            cmd = format!("unset {}; {}; {cmd}", CLAUDE_CLEARED.join(" "), set.join("; "));
+            let set: Vec<_> = claude_endpoint_env(r).into_iter().filter(|(n, _)| !CLAUDE_CLEARED.contains(n)).collect();
+            cmd = format!("{}{cmd}", cleared_first(&CLAUDE_CLEARED, &set));
         }
         if !l.mcp.is_empty() {
             cmd += &format!(" --mcp-config {}", sh(l.mcp));
@@ -1140,6 +1159,14 @@ impl Adapter for Codex {
     fn envelope(&self) -> &'static Envelope {
         &CODEX_ENVELOPE
     }
+    /// Against an endpoint, the OpenAI variables emptied where no shell line
+    /// unsets them (Windows), as its Unix line does
+    fn env(&self, l: &Launch) -> Vec<(&'static str, String)> {
+        match l.inference {
+            Some(_) => OPENAI_CLEARED.map(|n| (n, String::new())).to_vec(),
+            None => Vec::new(),
+        }
+    }
     /// The arguments of a Windows launch (`windows_args`)
     #[cfg(any(windows, test))]
     fn windows_line(&self, l: &Launch, _task: Option<&str>) -> Result<Vec<String>, String> {
@@ -1194,6 +1221,9 @@ impl Adapter for Codex {
             tools += &format!(" -c {} -c {}", sh(&format!("mcp_servers.{memory}.command={}", json!(l.exe))), sh(&format!("mcp_servers.{memory}.args=[\"--memory-mcp\"]")));
         }
         let mut cmd = format!("exec {head}");
+        if l.inference.is_some() {
+            cmd = format!("{}{cmd}", cleared_first(&OPENAI_CLEARED, &[]));
+        }
         if l.resume.is_some() {
             cmd += " resume";
         }
@@ -1708,7 +1738,11 @@ impl Adapter for Qwen {
     #[cfg(any(unix, test))]
     fn command_line(&self, base: &str, l: &Launch) -> Result<String, String> {
         let program = base.split(' ').next().unwrap_or(base);
-        let mut cmd = format!("unset {QWEN_NESTED}; export {QWEN_DEFAULTS}={}; exec {program}", sh(l.settings));
+        let mut unset = vec![QWEN_NESTED];
+        if l.inference.is_some() {
+            unset.extend(OPENAI_CLEARED);
+        }
+        let mut cmd = format!("{}exec {program}", cleared_first(&unset, &[(QWEN_DEFAULTS, l.settings.to_owned())]));
         for word in self.words(l)? {
             cmd += &format!(" {}", sh(&word));
         }
@@ -1728,7 +1762,11 @@ impl Adapter for Qwen {
     /// Where no shell line sets them (Windows): the hooks file, and the
     /// nested mark emptied, which the hook reads as not set
     fn env(&self, l: &Launch) -> Vec<(&'static str, String)> {
-        vec![(QWEN_DEFAULTS, l.settings.to_owned()), (QWEN_NESTED, String::new())]
+        let mut env = vec![(QWEN_DEFAULTS, l.settings.to_owned()), (QWEN_NESTED, String::new())];
+        if l.inference.is_some() {
+            env.extend(OPENAI_CLEARED.map(|n| (n, String::new())));
+        }
+        env
     }
     /// The box is on screen (MCR-288). Its hooks report from the start, as
     /// Claude Code's, so the harness reads no screen for tasks or notices
@@ -2041,7 +2079,9 @@ mod tests {
                     if credential(name) {
                         assert!(value.is_empty() || value == KEYLESS, "{} {name}={value}", a.id());
                     }
-                    assert!(!value.to_ascii_lowercase().contains("apikey"), "{} {name}", a.id());
+                    // OpenCode's provider names its key, as `KEYLESS` only
+                    let keys = value.to_ascii_lowercase().matches("apikey").count();
+                    assert_eq!(keys, value.matches(&format!("\"apiKey\":\"{KEYLESS}\"")).count(), "{} {name}", a.id());
                 }
                 let mut lines = vec![a.command_line(a.envelope().command, &l).unwrap()];
                 lines.push(a.windows_line(&l, None).unwrap().join(" "));
@@ -2060,6 +2100,45 @@ mod tests {
                         assert!(!w.contains("env_key") && !w.contains("bearer"), "{}: {line}", a.id());
                     }
                 }
+            }
+        }
+    }
+
+    /// Review of 66d756c, P1 1 and 3: what a login shell's files leave in
+    /// the environment is gone before the agent starts, and a variable that
+    /// cannot be cleared (`readonly`) stops the launch. Run in `/bin/sh` with
+    /// harmless sentinels, the agent replaced by `env`
+    #[cfg(unix)]
+    #[test]
+    fn an_endpoint_launch_clears_inherited_credentials_or_does_not_start() {
+        const SENTINEL: &str = "sentinel-not-a-credential";
+        for (id, api, inherited) in [
+            ("claude", Api::AnthropicMessages, &["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"][..]),
+            ("codex", Api::OpenaiResponses, &OPENAI_CLEARED[..]),
+            ("qwen", Api::OpenaiChat, &OPENAI_CLEARED[..]),
+        ] {
+            let r = Resolved { endpoint: crate::inference::tests::endpoint("e", api), model: "m".into() };
+            let l = Launch { profile: id, exe: "/x/mcr", settings: "/cfg/s.json", mcp: "/cfg/m.json", inference: Some(&r), ..Default::default() };
+            let line = command_line(&l).unwrap();
+            let start = &line[..line.find("exec ").unwrap()];
+            let run = |script: String| {
+                let mut c = std::process::Command::new("/bin/sh");
+                c.arg("-c").arg(script);
+                for name in inherited {
+                    c.env(name, SENTINEL);
+                }
+                c.output().unwrap()
+            };
+            let out = run(format!("{start}exec env"));
+            let env = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && env.contains("PATH="), "{id}: {line}");
+            assert!(!env.contains(SENTINEL), "{id}: {env}");
+            if id == "claude" {
+                assert!(env.contains(&format!("ANTHROPIC_AUTH_TOKEN={KEYLESS}")), "{env}");
+            }
+            for name in inherited {
+                let out = run(format!("readonly {name}; {start}exec echo started"));
+                assert!(!String::from_utf8_lossy(&out.stdout).contains("started"), "{id}: readonly {name} still started: {line}");
             }
         }
     }
@@ -2540,7 +2619,7 @@ mod tests {
         assert_eq!(
             line,
             format!(
-                "unset QWEN_CODE; export QWEN_CODE_SYSTEM_DEFAULTS_PATH='/cfg dir/qwen-hooks.json'; exec qwen '--approval-mode' 'auto-edit' '--mcp-config' '/cfg dir/qwen-mcp.json' '--allowed-tools=mcp__mcr' '--allowed-tools=mcp__mcr-memory' '--append-system-prompt' {} '--session-id' '{QWEN_ID}'",
+                "unset QWEN_CODE && export QWEN_CODE_SYSTEM_DEFAULTS_PATH='/cfg dir/qwen-hooks.json' && exec qwen '--approval-mode' 'auto-edit' '--mcp-config' '/cfg dir/qwen-mcp.json' '--allowed-tools=mcp__mcr' '--allowed-tools=mcp__mcr-memory' '--append-system-prompt' {} '--session-id' '{QWEN_ID}'",
                 sh(PEER_NOTE)
             )
         );

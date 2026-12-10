@@ -88,6 +88,27 @@ it('shows what the service refused, and removes an endpoint with its defaults', 
   expect(harnessApi.saveInference).toHaveBeenLastCalledWith({ endpoints: [], defaults: {} });
 });
 
+it('gives a removed endpoint\'s defaults to none that is added later with its id (review of 66d756c)', async () => {
+  vi.mocked(harnessApi.inference).mockResolvedValue(read({ endpoints: [ollama], defaults: { opencode: 'local' } }));
+  await act(async () => root.render(<InferenceSettingsPage/>)); await flush();
+  await act(async () => button('Remove')!.click());
+  await act(async () => button('Add')!.click());
+  expect(field<HTMLInputElement>('Endpoint id').value).toBe('local');
+  await type(field('Endpoint model ids'), 'm');
+  await act(async () => button('Save')!.click()); await flush();
+  expect(vi.mocked(harnessApi.saveInference).mock.lastCall![0].defaults).toEqual({});
+});
+
+it('shows a file that is not valid, and replaces it on save (review of 66d756c)', async () => {
+  vi.mocked(harnessApi.inference).mockResolvedValue({ ...read({ endpoints: [], defaults: {} }), error: 'The inference setting inference.json is not valid (expected value)' });
+  await act(async () => root.render(<InferenceSettingsPage/>)); await flush();
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('not valid');
+  expect(button('Save')!.disabled).toBe(false);
+  await act(async () => button('Save')!.click()); await flush();
+  expect(harnessApi.saveInference).toHaveBeenLastCalledWith({ endpoints: [], defaults: {} });
+  expect(host.querySelector('[role="alert"]')).toBeNull();
+});
+
 it('never saves over settings it could not read', async () => {
   vi.mocked(harnessApi.inference).mockRejectedValue('Unknown request "inference"');
   await act(async () => root.render(<InferenceSettingsPage/>)); await flush();
