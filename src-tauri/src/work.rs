@@ -32,8 +32,12 @@ const FRESH: Duration = Duration::from_secs(30);
 /// How long a failed read is said again without asking (a pane polls; a slow
 /// service is not asked again while it is still slow)
 const AFTER_FAIL: Duration = Duration::from_secs(10);
-/// Each read is answered inside the control client's ten seconds (`FOR_THE_APP` in memory.rs)
-const WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 7 });
+/// Each read is answered inside the control client's ten seconds
+/// (`runner::CONTROL_WAIT`), connections included: no request to memory starts
+/// after `WAIT` (`RemoteMcp::signed`, `within`), and one that started outlasts
+/// it by a connection's time at most (`CONNECT_LIVE`, 4 s), so 5 s + 4 s < 10 s
+const WAIT: Duration = if cfg!(test) { Duration::from_secs(2) } else { WAIT_LIVE };
+const WAIT_LIVE: Duration = Duration::from_secs(5);
 /// Closed items are shown for this long after they closed
 const CLOSED_FOR_MS: u64 = 7 * 24 * 3600 * 1000;
 /// The most items one list asks for and takes; memory says how many more matched (`omitted`)
@@ -726,6 +730,12 @@ mod tests {
         let asked = Instant::now();
         assert_eq!(read(&rig.memory, &json!({"project": "main"})).unwrap(), first);
         assert!(asked.elapsed() < Duration::from_millis(100), "{:?}", asked.elapsed());
+    }
+
+    #[test]
+    fn the_whole_read_fits_the_control_clients_time() {
+        // The last request may start just before the deadline and take a whole connection's time; a second of margin
+        assert!(WAIT_LIVE + crate::memory::CONNECT_LIVE + Duration::from_secs(1) <= crate::runner::CONTROL_WAIT);
     }
 
     #[test]

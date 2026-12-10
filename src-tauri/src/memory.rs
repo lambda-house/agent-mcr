@@ -106,7 +106,9 @@ fn names_of(names: u8, account: &str) -> String {
 }
 /// How long a session's `initialize` waits for the memory service. An agent
 /// shows a server that starts slowly as failed, so this stays short.
-const AT_START: Duration = Duration::from_millis(if cfg!(test) { 400 } else { 4000 });
+const AT_START: Duration = if cfg!(test) { Duration::from_millis(400) } else { CONNECT_LIVE };
+/// `AT_START` and `TO_CONNECT` outside tests: the longest a connection may take
+pub(crate) const CONNECT_LIVE: Duration = Duration::from_millis(4000);
 /// How long a connection may take to open. `ureq` bounds connecting by this
 /// alone and not by a request's own timeout, so it is the shortest wait there
 /// is: with a longer one a start-up or a call for the app waits for a host
@@ -1284,11 +1286,17 @@ impl RemoteMcp {
 
     /// POST with the sign-in, answered by `until`, which a renewal the call
     /// waits for itself moves on (`token`): a refused token is renewed once.
+    ///
+    /// No request starts once `until` passed: one that started may outlast it
+    /// by a connection's time (`TO_CONNECT`) at most, which the app's reads
+    /// count on (work.rs, `WAIT`).
     fn signed(&self, session: Option<&Session>, message: &Value, until: &mut Instant) -> Result<(Option<Value>, Option<String>), Fail> {
         let (token, to) = self.token(None, until)?;
+        self.in_time(*until)?;
         match self.post(&to, &token, session, message, left(*until)) {
             Err(Http::Status(401)) => {
                 let (token, to) = self.token(Some(&token), until)?;
+                self.in_time(*until)?;
                 match self.post(&to, &token, session, message, left(*until)) {
                     Err(Http::Status(401)) => Err(Fail::Refused("the memory service does not accept the renewed sign-in".into())),
                     other => other.map_err(Self::fail),
@@ -1296,6 +1304,14 @@ impl RemoteMcp {
             }
             other => other.map_err(Self::fail),
         }
+    }
+
+    /// A request only before the call's deadline
+    fn in_time(&self, until: Instant) -> Result<(), Fail> {
+        if Instant::now() >= until {
+            return Err(self.link.late("the memory service is slow to answer"));
+        }
+        Ok(())
     }
 
     fn fail(e: Http) -> Fail {
@@ -3556,6 +3572,27 @@ pub(crate) mod tests {
         drop(go);
         assert_eq!(renewal.join().unwrap(), Ok(()));
         assert!(memory.read_for_app("work_list", json!({"memory": "mcr-agents"}), Duration::from_secs(2)).is_ok());
+    }
+
+    #[test]
+    fn no_request_starts_once_the_calls_time_ran_out() {
+        let rig = Rig::new();
+        rig.sign_in();
+        rig.answer("work_list", json!({"content": [], "structuredContent": {"items": []}, "isError": false}));
+        // The call waits for its token itself, so the token is in hand however little time is left
+        let remote = RemoteMcp { waits_itself: Duration::ZERO, ..RemoteMcp::new(rig.memory.link.clone()) };
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "work_list", "arguments": {}}});
+        // The token came in time; the deadline passed before the request
+        let mut until = Instant::now() + Duration::from_secs(2);
+        remote.token(None, &mut until).unwrap();
+        let sent = || lock(&rig.world).mcp_given.len();
+        let before = sent();
+        let mut past = Instant::now() - Duration::from_millis(1);
+        assert!(remote.signed(None, &call, &mut past).is_err());
+        assert_eq!(sent(), before, "a request started after the deadline");
+        // In time, it is sent
+        assert!(remote.signed(None, &call, &mut until).is_ok());
+        assert_eq!(sent(), before + 1);
     }
 
     #[test]
