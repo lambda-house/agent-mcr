@@ -228,7 +228,10 @@ fn ids(list: &Value, tool: &str) -> Result<Vec<Value>, String> {
         return Ok(Vec::new());
     }
     let all = list.as_array().ok_or_else(|| malformed(tool, "a list of items that is no list"))?;
-    all.iter().take(LINKS_MAX).map(|i| i.as_str().filter(|i| id_ok(i)).map(|i| json!(i)).ok_or_else(|| malformed(tool, "an item id that is none"))).collect()
+    if all.len() > LINKS_MAX {
+        return Err(malformed(tool, "more than this version shows"));
+    }
+    all.iter().map(|i| i.as_str().filter(|i| id_ok(i)).map(|i| json!(i)).ok_or_else(|| malformed(tool, "an item id that is none"))).collect()
 }
 
 /// Why an open item is not ready: what it waits for, who holds it, its gates
@@ -242,20 +245,25 @@ fn why_not_ready(blocked: &Value) -> Result<Value, String> {
     }
     let gates = match &blocked["gates"] {
         Value::Null => Vec::new(),
+        Value::Array(gates) if gates.len() > LINKS_MAX => return Err(malformed(TOOL, "more than this version shows")),
         Value::Array(gates) => gates
             .iter()
-            .take(LINKS_MAX)
             .map(|g| {
                 let id = g["id"].as_str().filter(|id| !id.is_empty()).ok_or_else(|| malformed(TOOL, "a gate without its id"))?;
                 let kind = g["condition"]["type"].as_str().filter(|k| !k.trim().is_empty()).ok_or_else(|| malformed(TOOL, "a gate without its kind"))?;
-                Ok(json!({"id": cut(id, 120), "type": if GATES.contains(&kind) { kind } else { "other" }, "deadline": ms(&g["deadline"])}))
+                // A kind this version does not know is refused, never said as another
+                if !GATES.contains(&kind) {
+                    return Err(malformed(TOOL, "a gate of a kind this version does not know"));
+                }
+                Ok(json!({"id": cut(id, 120), "type": kind, "deadline": ms(&g["deadline"])}))
             })
             .collect::<Result<Vec<_>, String>>()?,
         _ => return Err(malformed(TOOL, "gates that are no list")),
     };
     let failed = match &blocked["failed"] {
         Value::Null => Vec::new(),
-        Value::Array(failed) => failed.iter().take(LINKS_MAX).map(|f| f.as_str().map(|f| json!(cut(f, TEXT_MAX))).ok_or_else(|| malformed(TOOL, "a failed gate that is no text"))).collect::<Result<Vec<_>, String>>()?,
+        Value::Array(failed) if failed.len() > LINKS_MAX => return Err(malformed(TOOL, "more than this version shows")),
+        Value::Array(failed) => failed.iter().map(|f| f.as_str().map(|f| json!(cut(f, TEXT_MAX))).ok_or_else(|| malformed(TOOL, "a failed gate that is no text"))).collect::<Result<Vec<_>, String>>()?,
         _ => return Err(malformed(TOOL, "failed gates that are no list")),
     };
     Ok(json!({
@@ -278,11 +286,7 @@ pub fn read(memory: &Memory, req: &Value) -> Result<Value, String> {
         return away(&fail, &project).ok_or_else(|| failed("The project could not be read", fail));
     }
     let sign_in = memory.sign_in_number();
-    let kept = |sign_in| -> Option<Result<Value, String>> {
-        let kept = memory.work.get(sign_in, &project)?;
-        // Kept under the sign-in that is still the one: a change in between shows nothing of it
-        Some(if memory.sign_in_number() == sign_in { kept } else { Err(CHANGED.into()) })
-    };
+    let kept = |sign_in| kept_under(memory, sign_in, &project);
     if let Some(kept) = kept(sign_in) {
         return kept;
     }
@@ -311,6 +315,13 @@ pub fn read(memory: &Memory, req: &Value) -> Result<Value, String> {
     });
     memory.work.put(sign_in, &project, &answer);
     answer
+}
+
+/// What is kept for `sign_in`, given only while that is still the sign-in:
+/// a disconnect between reading the number and the lookup shows nothing of it
+fn kept_under(memory: &Memory, sign_in: u64, project: &str) -> Option<Result<Value, String>> {
+    let kept = memory.work.get(sign_in, project)?;
+    Some(if memory.sign_in_number() == sign_in { kept } else { Err(CHANGED.into()) })
 }
 
 const CHANGED: &str = "Memory's sign-in changed while the project was read: it is read again at the next look";
@@ -652,10 +663,17 @@ mod tests {
         rig.answer("work_list", ok(json!({"items": [{"title": "t", "status": "open"}], "matched": 1, "omitted": 0})));
         rig.answer("work_blocked", ok(json!({"blocked": []})));
         assert!(read(&rig.memory, &json!({"project": "main"})).unwrap_err().contains("work_list"));
-        // A gate kind this version does not know is said as other, never passed on
+        // A gate kind this version does not know is refused, never relabelled
+        assert!(refused(json!({"item": open("w-1"), "gates": [{"id": "w-1:1", "condition": {"type": "<b>Oracle</b>"}}]})).contains("kind this version does not know"));
+        // Reasons over their bound are refused, never cut
+        let many = |make: fn(usize) -> Value| (0..=LINKS_MAX).map(make).collect::<Vec<_>>();
+        assert!(refused(json!({"item": open("w-1"), "waitingFor": many(|n| json!(format!("w-{n}")))})).contains("more than"));
+        assert!(refused(json!({"item": open("w-1"), "gates": many(|n| json!({"id": format!("g-{n}"), "condition": {"type": "Timer"}}))})).contains("more than"));
+        assert!(refused(json!({"item": open("w-1"), "failed": many(|n| json!(format!("g-{n}")))})).contains("more than"));
+        // At the bound, all of it is taken
         rig.answer("work_list", ok(json!({"items": [open("w-1")], "matched": 1, "omitted": 0})));
-        rig.answer("work_blocked", ok(json!({"blocked": [{"item": open("w-1"), "gates": [{"id": "w-1:1", "condition": {"type": "<b>Oracle</b>"}}]}]})));
-        assert_eq!(read(&rig.memory, &json!({"project": "main"})).unwrap()["blocked"][0]["gates"][0]["type"], "other");
+        rig.answer("work_blocked", ok(json!({"blocked": [{"item": open("w-1"), "failed": (0..LINKS_MAX).map(|n| format!("g-{n}")).collect::<Vec<_>>()}]})));
+        assert_eq!(read(&rig.memory, &json!({"project": "main"})).unwrap()["blocked"][0]["failed"].as_array().unwrap().len(), LINKS_MAX);
     }
 
     #[test]
@@ -718,6 +736,11 @@ mod tests {
         rig.sign_in();
         let second = read(&rig.memory, &json!({"project": "main"})).unwrap()["signIn"].as_u64().unwrap();
         assert_ne!(first, second);
+        // A sign-in that changes between reading its number and the lookup: what was kept is not given
+        assert!(kept_under(&rig.memory, second, "main").unwrap().is_ok());
+        rig.memory.disconnect();
+        rig.sign_in();
+        assert_eq!(kept_under(&rig.memory, second, "main").unwrap().unwrap_err(), CHANGED);
     }
 
     #[test]

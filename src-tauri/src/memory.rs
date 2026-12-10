@@ -960,7 +960,17 @@ impl Link {
     /// sign-in's address. `spent` is a token the memory service just
     /// refused: it is replaced unless somebody already did that.
     fn bearer(&self, spent: Option<&str>) -> Result<(String, String), Fail> {
+        self.bearer_by(spent, None)
+    }
+
+    /// `bearer` for a caller that gives up at `until`: a renewal that only
+    /// got its turn after that never starts, so no work goes on to the vault
+    /// for a call that ran out. One that started runs to its end (`token`).
+    fn bearer_by(&self, spent: Option<&str>, until: Option<Instant>) -> Result<(String, String), Fail> {
         let _one = lock(&self.refreshing);
+        if until.is_some_and(|until| Instant::now() >= until) {
+            return Err(Fail::Unreachable("the call this renewal was for ran out before its turn".into()));
+        }
         let epoch = self.epoch();
         let state = self.snapshot();
         match state.state.as_str() {
@@ -1259,7 +1269,7 @@ impl RemoteMcp {
         let (done, result) = std::sync::mpsc::channel();
         let (link, spent) = (self.link.clone(), spent.map(str::to_string));
         std::thread::spawn(move || {
-            let _ = done.send(link.bearer(spent.as_deref()));
+            let _ = done.send(link.bearer_by(spent.as_deref(), Some(until)));
         });
         result.recv_timeout(left(until)).unwrap_or_else(|_| Err(self.link.late("renewing the sign-in takes longer than this call may wait")))
     }
@@ -3536,6 +3546,28 @@ pub(crate) mod tests {
         go.send(()).unwrap();
         assert_eq!(renewal.join().unwrap(), Ok(()));
         assert!(memory.read_for_app("work_list", json!({"memory": "mcr-agents"}), Duration::from_secs(2)).is_ok());
+    }
+
+    #[test]
+    fn a_renewal_whose_call_ran_out_before_its_turn_never_reaches_the_vault() {
+        let rig = Rig::signed_in();
+        let memory = Memory::with(&rig.dir, Box::new(rig.vault.clone()), None);
+        // A read of the vault would be heard here
+        let (began, go) = rig.vault.block_next();
+        let held = lock(&memory.link.refreshing);
+        let link = memory.link.clone();
+        let until = Instant::now() + Duration::from_millis(50);
+        let late = std::thread::spawn(move || link.bearer_by(None, Some(until)));
+        std::thread::sleep(Duration::from_millis(100));
+        drop(held);
+        let reached = began.recv_timeout(Duration::from_millis(300)).is_ok();
+        // Let a read that began go on, so a failing test ends instead of hanging
+        drop(go);
+        let late = late.join().unwrap();
+        assert!(!reached, "the vault was read after the call ran out");
+        assert!(matches!(late, Err(Fail::Unreachable(ref e)) if e.contains("ran out")), "{late:?}");
+        // Within its time it renews as before
+        assert!(memory.link.bearer_by(None, Some(Instant::now() + Duration::from_secs(2))).is_ok());
     }
 
     #[test]
