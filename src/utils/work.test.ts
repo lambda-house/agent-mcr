@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { jiraKey, waitsFor, workGroups, type WorkProject, type WorkRow } from './work';
+import { JIRA_BROWSE, jiraKey, jiraUrl, waitsFor, workGroups, type WorkProject, type WorkRow } from './work';
 
 const row = (id: string, extra: Partial<WorkRow> = {}): WorkRow => ({ id, title: `Title ${id}`, kind: 'task', status: 'open', priority: 2, labels: [], created: 1, ...extra });
 const why = (id: string, extra = {}) => ({ id, parked: false, waitingFor: [], claim: null, gates: [], failed: [], ...extra });
@@ -34,5 +34,21 @@ describe('jira key', () => {
     expect(jiraKey(['harness', 'jira:MCR-426'])).toBe('MCR-426');
     expect(jiraKey(['jira:mcr-1', 'jira:MCR-0', 'jira:MCR-1/x', 'jira:MCR-1?a=b', 'jira:A-1', 'jira:ABCDEFGHIJK-1', 'jira: MCR-1', 'MCR-1'])).toBeUndefined();
     expect(jiraKey(['jira:MCR-1 ', 'jira:MEM-519'])).toBe('MEM-519');
+  });
+});
+
+describe('jira link', () => {
+  it('is the fixed site and the strict key, and nothing for a hostile label', () => {
+    expect(JIRA_BROWSE).toBe('https://teob.atlassian.net/browse/');
+    expect(jiraUrl(['jira:MCR-426'])).toBe('https://teob.atlassian.net/browse/MCR-426');
+    const hostile = [
+      'jira:javascript:alert(1)', 'jira:https://evil.example/MCR-1', 'jira://evil.example', 'jira:MCR-1@evil.example',
+      'jira:MCR-1#x', 'jira:MCR-1?x=1', 'jira:MCR-1/../../x', 'jira:MCR-1\n', 'jira:MCR-1\u0000', 'jira:MCR-1%2F',
+      'jira:ＭCR-1', 'jira:MCR\u20111', 'jira:MCR-01', 'jira:MCR-12345678', 'jira:M-1', 'jira:mcr-1', 'jira:', 'jira:-1',
+      'JIRA:MCR-1', 'jira :MCR-1', 'link:https://evil.example', 'https://teob.atlassian.net/browse/MCR-1',
+    ];
+    for (const label of hostile) expect(jiraUrl([label]), label).toBeUndefined();
+    // The first label that is a key wins; the others are not looked at
+    expect(jiraUrl(['jira:javascript:x', 'jira:MEM-519', 'jira:MCR-1'])).toBe('https://teob.atlassian.net/browse/MEM-519');
   });
 });

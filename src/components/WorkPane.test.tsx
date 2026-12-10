@@ -65,20 +65,23 @@ describe('Work pane', () => {
     expect(host.textContent).toContain('2 more items matched than were read. 14 items closed earlier are not shown.');
   });
 
-  it('links a strict jira key only, and opens it in the browser', async () => {
+  it('links a strict jira key only, to the fixed site, and opens it in the browser', async () => {
     await act(async () => root.render(<WorkPanel/>)); await flush();
     const links = [...host.querySelectorAll('a')];
     expect(links.map(a => a.getAttribute('href'))).toEqual(['https://teob.atlassian.net/browse/MCR-426']);
+    expect(links[0].textContent).toBe('MCR-426');
     await act(async () => links[0].click());
+    expect(openExternal).toHaveBeenCalledTimes(1);
     expect(openExternal).toHaveBeenCalledWith('https://teob.atlassian.net/browse/MCR-426');
-    // A label that is no key stays as text in the opened row, never a link
-    expect(rowOf('w-2').querySelector('a')).toBeNull();
+    // A label that is no key is no link, and shows no key
+    expect(rowOf('w-2').querySelector('a, .hs-work-jira')).toBeNull();
+    expect(rowOf('w-3').querySelector('a, .hs-work-jira')).toBeNull();
   });
 
   it('opens a row with what work_show answers, as text', async () => {
     const shown: WorkItem = {
       state: 'ok', claim: { holder: 'Codex', until: Date.now() + 5 * 60_000 }, waitingFor: ['w-32'],
-      item: { id: 'w-3', title: 'Waiting one', status: 'open', labels: ['jira:MCR-3/../x'], body: 'Run <script>alert(1)</script> now', closeReason: null },
+      item: { id: 'w-3', body: 'Run <script>alert(1)</script> now' },
       links: [{ from: 'w-32', kind: 'blocks', to: 'w-3' }],
       comments: [{ at: 1, by: 'Claude Code', text: 'Tried it' }], commentsEarlier: 3,
     };
@@ -105,9 +108,14 @@ describe('Work pane', () => {
     await act(async () => root.render(<WorkPanel/>)); await flush();
     const input = host.querySelector('input[aria-label="Project name"]') as HTMLInputElement;
     const form = host.querySelector('form[aria-label="Project"]') as HTMLFormElement;
+    for (const name of ['../etc', 'Main', 'x'.repeat(41)]) {
+      await type(input, name);
+      await act(async () => form.requestSubmit()); await flush();
+      expect(host.querySelector('[role="alert"]')?.textContent).toContain('lower-case letters');
+    }
     await type(input, '../etc');
     await act(async () => form.requestSubmit()); await flush();
-    expect(host.querySelector('[role="alert"]')?.textContent).toContain('letters, digits');
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('lower-case letters');
     expect(harnessApi.work).toHaveBeenCalledTimes(1);
     vi.mocked(harnessApi.work).mockResolvedValue({ ...project, project: 'teob-lean', items: [], blocked: [], omitted: 0, closedEarlier: 3 });
     await type(input, ' teob-lean ');
@@ -128,6 +136,15 @@ describe('Work pane', () => {
     await type(input, 'main');
     await act(async () => (host.querySelector('form[aria-label="Project"]') as HTMLFormElement).requestSubmit()); await flush();
     expect(host.querySelector('[role="alert"]')?.textContent).toContain('could not be reached: timed out');
+  });
+
+  it('shows no rows of an earlier read once a read fails', async () => {
+    await act(async () => root.render(<WorkPanel/>)); await flush();
+    expect(host.querySelectorAll('[role="group"]').length).toBe(5);
+    vi.mocked(harnessApi.work).mockRejectedValue(new Error('Memory’s sign-in changed while the project was read'));
+    await act(async () => (host.querySelector('form[aria-label="Project"]') as HTMLFormElement).requestSubmit()); await flush();
+    expect(host.querySelector('[role="group"]')).toBeNull();
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('sign-in changed');
   });
 
   it('shows the off note in place of its body while memory is off, and asks nothing', async () => {

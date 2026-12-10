@@ -1604,6 +1604,10 @@ impl Memory {
         if !self.connected() {
             return Err(if self.link.snapshot().state == "signed_out" { Fail::SignedOut } else { Fail::NotConnected });
         }
+        // While macOS asks, a call would only queue one more token renewal behind it
+        if self.link.asking() {
+            return Err(Fail::KeychainQuestion);
+        }
         match self.backend.call_tool_within(name, args, wait) {
             told @ (Ok(_) | Err(Fail::KeychainQuestion)) => self.noted(told),
             other => other,
@@ -2185,6 +2189,8 @@ pub(crate) mod tests {
         classes: Value,
         /// What a tool answers, by its name, in place of the echo (`work.rs`'s tests)
         answers: BTreeMap<String, Value>,
+        /// How long the MCP side takes to answer
+        mcp_slow: Duration,
     }
 
     impl World {
@@ -2331,11 +2337,14 @@ pub(crate) mod tests {
     /// What the fake memory service does with one request, as its connection
     /// did over TCP: `None` is a connection that closes without an answer.
     fn exchange(world: &Mutex<World>, req: &Req) -> Option<Res> {
-        let (slow, revoke_slow, hangs) = {
+        let (slow, revoke_slow, hangs, mcp_slow) = {
             let mut w = lock(world);
             w.arrived.push(req.path.clone());
-            (w.token_slow, w.revoke_slow, w.hangs)
+            (w.token_slow, w.revoke_slow, w.hangs, w.mcp_slow)
         };
+        if req.path == "/mcp" {
+            std::thread::sleep(mcp_slow);
+        }
         if req.path == "/oauth/token" {
             std::thread::sleep(slow);
         }
@@ -2658,6 +2667,10 @@ pub(crate) mod tests {
         /// The memory service takes requests and answers none (for four seconds), or answers again
         pub(crate) fn hang(&self, hangs: bool) {
             lock(&self.world).hangs = hangs;
+        }
+        /// The memory service's MCP side takes this long to answer
+        pub(crate) fn slow(&self, slow: Duration) {
+            lock(&self.world).mcp_slow = slow;
         }
         fn at(world: Arc<Mutex<World>>) -> Self {
             let dir = std::env::temp_dir().join(format!("mcr-memory-{}", crate::runner::random_id()));
@@ -3465,6 +3478,26 @@ pub(crate) mod tests {
         // A session that starts now is not told of the question any more
         let hello = memory.handle(&Ok("s2".into()), &json!({"jsonrpc": "2.0", "id": 3, "method": "initialize", "params": {}})).unwrap();
         assert!(!hello["result"]["instructions"].as_str().unwrap().contains("did not answer"), "{hello}");
+    }
+
+    /// MCR-426 review: the app's reads ask nothing while macOS asks, so a pane
+    /// that polls queues no token renewals behind the open question
+    #[test]
+    fn a_read_for_the_app_asks_nothing_while_macos_asks() {
+        let rig = Rig::signed_in();
+        let memory = Memory::with(&rig.dir, Box::new(rig.vault.clone()), None);
+        *lock(&memory.link.question_after) = Some(Duration::ZERO);
+        let (began, go) = rig.vault.block_next();
+        let link = memory.link.clone();
+        let renewal = std::thread::spawn(move || link.bearer(None).map(drop));
+        began.recv().unwrap();
+        let asked = Instant::now();
+        assert_eq!(memory.read_for_app("work_list", json!({"memory": "mcr-agents"}), Duration::from_secs(2)), Err(Fail::KeychainQuestion));
+        assert!(asked.elapsed() < Duration::from_millis(200), "{:?}", asked.elapsed());
+        assert!(rig.calls("work_list").is_empty());
+        go.send(()).unwrap();
+        assert_eq!(renewal.join().unwrap(), Ok(()));
+        assert!(memory.read_for_app("work_list", json!({"memory": "mcr-agents"}), Duration::from_secs(2)).is_ok());
     }
 
     #[test]

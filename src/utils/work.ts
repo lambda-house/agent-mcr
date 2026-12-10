@@ -1,7 +1,7 @@
 // The Work pane's data (MCR-426): a work-graph project of teob memory as the
 // service reads it (`work.rs`), and how the pane groups it. Everything here
 // came from memory: text to show, never a command, a link or a click, except a
-// `jira:KEY` label whose key passes `jiraKey`.
+// `jira:KEY` label whose key passes `jiraKey`: `jiraUrl` makes its one link.
 
 /** An item as a row shows it: never its body (the service leaves it out) */
 export interface WorkRow {
@@ -53,7 +53,8 @@ export interface WorkProject {
 
 export interface WorkItem {
   state: 'ok';
-  item: WorkRow & { body?: string | null; closeReason?: string | null };
+  /** The row shows the rest; the close reason stays with memory */
+  item: { id: string; body?: string | null };
   claim: WorkClaim | null;
   waitingFor: string[];
   links: { from?: string | null; kind?: string | null; to?: string | null }[];
@@ -104,8 +105,13 @@ export function waitsFor(why: WorkWhy): string {
   return parts.join(' · ') || 'not ready';
 }
 
-/** Only a key of this shape becomes a link to Jira: a project key and a number, nothing else */
-const JIRA_KEY = /^[A-Z][A-Z0-9]{1,9}-[1-9][0-9]{0,6}$/;
+/**
+ * Only a key of this shape becomes a link: an upper-case project key of 2 to
+ * 10 letters and digits, a dash, and a number without a leading zero. Nothing
+ * else of a label goes into the link.
+ */
+export const JIRA_KEY = /^[A-Z][A-Z0-9]{1,9}-[1-9][0-9]{0,6}$/;
+/** The fixed Jira site; a link is this and a key that passes `JIRA_KEY`, never anything memory wrote */
 export const JIRA_BROWSE = 'https://teob.atlassian.net/browse/';
 
 /** The Jira key of a row's first `jira:KEY` label that is a key, if any */
@@ -117,11 +123,17 @@ export function jiraKey(labels: readonly string[]): string | undefined {
   return undefined;
 }
 
+/** The one link a row may have: the fixed Jira site and its strict key, else none */
+export function jiraUrl(labels: readonly string[]): string | undefined {
+  const key = jiraKey(labels);
+  return key ? JIRA_BROWSE + key : undefined;
+}
+
 /** The project the pane shows, kept for this viewer; `main` until one is typed */
 const PROJECT_KEY = 'hs-work-project';
 export const DEFAULT_PROJECT = 'main';
-/** The names the service takes (`work.rs`): checked here too, so a typo is said at once */
-export const projectNameOk = (name: string) => /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name);
+/** The names the service takes (`work.rs`, teob memory's own rule): checked here too, so a typo is said at once */
+export const projectNameOk = (name: string) => /^[a-z0-9][a-z0-9._-]{0,39}$/.test(name);
 
 export function keptProject(): string {
   try {

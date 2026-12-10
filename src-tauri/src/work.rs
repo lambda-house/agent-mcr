@@ -2,14 +2,19 @@
 //! read for the app through the service's own sign-in (`Memory::read_for_app`).
 //! Read only: no tool that writes is ever called from here.
 //!
+//! The memory is the service's own choice, `DEFAULT_MEMORY`: the page names
+//! only a project, so it cannot point the service's grant at another memory.
 //! `read` asks `work_list` (every item, open and closed) and `work_blocked`
 //! (each open item that is not ready, with what it waits for and who holds
 //! it) side by side, within the control client's ten seconds. The two answers
 //! carry every item's full body today (MEM-753): only the fields a row shows
 //! go on to the app (`ROW`, `slim`), closed items only from the last seven
-//! days, and the answer is kept `FRESH` per sign-in, memory and project, so a
-//! pane that polls asks the memory service at most twice a minute. `item`
-//! reads one item with `work_show` when the person opens its row, not kept.
+//! days. An answer that does not have the work graph's shape is refused
+//! whole (`checked`), never shown in part. The answer is kept `FRESH` per
+//! sign-in and project, a failure `AFTER_FAIL`, so a pane that polls asks the
+//! memory service at most twice a minute; an answer read across a change of
+//! sign-in is not shown. `item` reads one item with `work_show` when the
+//! person opens its row, not kept.
 //!
 //! What memory returns is data: plain text for the page, never a command, a
 //! link or a click. Every string is cut to a bound, every list too.
@@ -22,94 +27,105 @@ use std::time::{Duration, Instant};
 
 /// How long an answer is shown again without asking the memory service
 const FRESH: Duration = Duration::from_secs(30);
+/// How long a failed read is said again without asking (a pane polls; a slow
+/// service is not asked again while it is still slow)
+const AFTER_FAIL: Duration = Duration::from_secs(10);
 /// Each read is answered inside the control client's ten seconds (`FOR_THE_APP` in memory.rs)
 const WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 7 });
 /// Closed items are shown for this long after they closed
 const CLOSED_FOR_MS: u64 = 7 * 24 * 3600 * 1000;
-/// The most items one list asks for; memory says how many more matched (`omitted`)
-const MAX_ITEMS: u64 = 1000;
-/// The most answers kept at once (memories and projects the person typed)
+/// The most items one list asks for and takes; memory says how many more matched (`omitted`)
+const MAX_ITEMS: usize = 1000;
+/// The most answers kept at once (projects the person typed)
 const KEPT: usize = 16;
 /// What a row shows of an item; a body never goes to the app with the list
 const ROW: [&str; 8] = ["id", "title", "kind", "status", "disposition", "source", "outcome", "superseded_by"];
+/// The gate kinds of the work graph (`GateCondition`); another is shown as `other`
+const GATES: [&str; 4] = ["Webhook", "Timer", "Approval", "Poll"];
 const TEXT_MAX: usize = 500;
 const LABELS_MAX: usize = 40;
 const BODY_MAX: usize = 64 * 1024;
 const COMMENT_MAX: usize = 8 * 1024;
 const COMMENTS_MAX: usize = 100;
 const LINKS_MAX: usize = 200;
+/// The most bytes of rows and reasons one answer takes to the app (and the
+/// cache): rows past it count as omitted. Each remote answer is itself at most
+/// `MAX_ANSWER` (4 MB) in memory.rs
+const ANSWER_BYTES: usize = 1024 * 1024;
 
-/// The answers read for the app, by sign-in, memory and project
+/// The answers read for the app, by sign-in and project
 pub struct Cache {
     kept: Mutex<Vec<Kept>>,
     /// How long an answer is fresh, ms (`FRESH`; tests shorten it)
     fresh: AtomicU64,
+    /// How long a failure is said again, ms (`AFTER_FAIL`; tests shorten it)
+    after_fail: AtomicU64,
 }
 
 impl Default for Cache {
     fn default() -> Self {
-        Self { kept: Mutex::new(Vec::new()), fresh: AtomicU64::new(FRESH.as_millis() as u64) }
+        Self { kept: Mutex::new(Vec::new()), fresh: AtomicU64::new(FRESH.as_millis() as u64), after_fail: AtomicU64::new(AFTER_FAIL.as_millis() as u64) }
     }
 }
 
 struct Kept {
     sign_in: u64,
-    memory: String,
     project: String,
     at: Instant,
-    answer: Value,
+    answer: Result<Value, String>,
 }
 
 impl Cache {
-    fn get(&self, sign_in: u64, memory: &str, project: &str) -> Option<Value> {
+    fn get(&self, sign_in: u64, project: &str) -> Option<Result<Value, String>> {
         let fresh = Duration::from_millis(self.fresh.load(Ordering::Relaxed));
+        let after_fail = Duration::from_millis(self.after_fail.load(Ordering::Relaxed));
         let kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
-        kept.iter().find(|k| k.sign_in == sign_in && k.memory == memory && k.project == project && k.at.elapsed() < fresh).map(|k| k.answer.clone())
+        kept.iter()
+            .find(|k| k.sign_in == sign_in && k.project == project && k.at.elapsed() < if k.answer.is_ok() { fresh } else { after_fail })
+            .map(|k| k.answer.clone())
     }
-    fn put(&self, sign_in: u64, memory: &str, project: &str, answer: &Value) {
+    fn put(&self, sign_in: u64, project: &str, answer: &Result<Value, String>) {
         let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
-        // Only this sign-in's answers stay: a new sign-in may reach other memories
-        kept.retain(|k| k.sign_in == sign_in && !(k.memory == memory && k.project == project));
+        // Only this sign-in's answers stay
+        kept.retain(|k| k.sign_in == sign_in && k.project != project);
         if kept.len() >= KEPT {
             kept.remove(0);
         }
-        kept.push(Kept { sign_in, memory: memory.to_string(), project: project.to_string(), at: Instant::now(), answer: answer.clone() });
+        kept.push(Kept { sign_in, project: project.to_string(), at: Instant::now(), answer: answer.clone() });
     }
 }
 
-/// A memory, project or item name as the work tools take it: letters, digits
-/// and `. _ -`, starting with a letter or a digit, at most 64; a memory may be
-/// `class/id`. Anything else is refused before memory is asked.
-fn name_ok(name: &str, slash: bool) -> bool {
-    let part = |p: &str| !p.is_empty() && p.len() <= 64 && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) && p.as_bytes()[0].is_ascii_alphanumeric();
-    match name.split_once('/') {
-        Some((class, id)) if slash => part(class) && part(id),
-        Some(_) => false,
-        None => part(name),
-    }
+/// A project's name as the work tools take it (teob memory's `ProjectName`:
+/// lower-case letters, digits and `. _ -`, starting with a letter or digit,
+/// at most 40). Anything else is refused before memory is asked.
+fn project_ok(name: &str) -> bool {
+    let b = name.as_bytes();
+    !b.is_empty() && b.len() <= 40 && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit()) && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"._-".contains(c))
 }
 
-fn names(req: &Value) -> Result<(String, String), String> {
-    let memory = req["memory"].as_str().map(str::trim).filter(|m| !m.is_empty()).unwrap_or(DEFAULT_MEMORY);
+/// An item's id: letters, digits and `. _ -`, starting with a letter or digit, at most 64
+fn id_ok(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.as_bytes()[0].is_ascii_alphanumeric() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+/// The project the page asks for; the memory is the service's own
+fn project_of(req: &Value) -> Result<String, String> {
     let project = req["project"].as_str().map(str::trim).unwrap_or("");
-    if !name_ok(memory, true) {
-        return Err("A memory's name has letters, digits and . _ - only, as class or class/id".into());
+    if !project_ok(project) {
+        return Err("A project's name has lower-case letters, digits and . _ - only, at most 40".into());
     }
-    if !name_ok(project, false) {
-        return Err("A project's name has letters, digits and . _ - only, at most 64".into());
-    }
-    Ok((memory.to_string(), project.to_string()))
+    Ok(project.to_string())
 }
 
 /// The pane's answer when memory cannot be asked at all: a state, not an error
-fn away(fail: &Fail, memory: &str, project: &str) -> Option<Value> {
+fn away(fail: &Fail, project: &str) -> Option<Value> {
     let state = match fail {
         Fail::Off => "off",
         Fail::NotConnected => "not_connected",
         Fail::SignedOut => "signed_out",
         _ => return None,
     };
-    Some(json!({"state": state, "memory": memory, "project": project}))
+    Some(json!({"state": state, "memory": DEFAULT_MEMORY, "project": project}))
 }
 
 /// Why a read failed, for the pane: memory's own words are data, cut short
@@ -146,6 +162,20 @@ fn ms(value: &Value) -> Value {
     value.as_str().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).and_then(|t| u64::try_from(t.timestamp_millis()).ok()).map(Value::from).unwrap_or(Value::Null)
 }
 
+/// The refusal of an answer that does not have the work graph's shape
+fn malformed(tool: &str, what: &str) -> String {
+    format!("Memory answered {tool} with {what}: this version shows nothing of it")
+}
+
+/// An item as the work graph writes it: an object with a usable id and an open or closed status
+fn item_checked(item: &Value, tool: &str) -> Result<(), String> {
+    let id = item["id"].as_str().filter(|id| id_ok(id)).ok_or_else(|| malformed(tool, "an item without a usable id"))?;
+    match item["status"].as_str() {
+        Some("open" | "closed") => Ok(()),
+        _ => Err(malformed(tool, &format!("{id} in a status this version does not know"))),
+    }
+}
+
 /// What a row shows of an item: never its body or its close reason
 fn slim(item: &Value) -> Value {
     let mut row = Map::new();
@@ -163,112 +193,174 @@ fn slim(item: &Value) -> Value {
     Value::Object(row)
 }
 
-/// A claim as the work graph writes it (`holder`, `since`, `until`)
-fn claim(lease: &Value) -> Value {
-    if !lease.is_object() {
-        return Value::Null;
+/// A claim as the work graph writes it (`holder`, `since`, `until`): none, or all three
+fn claim(lease: &Value, tool: &str) -> Result<Value, String> {
+    if lease.is_null() {
+        return Ok(Value::Null);
     }
-    json!({"holder": text(&lease["holder"], TEXT_MAX), "since": ms(&lease["since"]), "until": ms(&lease["until"])})
+    let holder = lease["holder"].as_str().filter(|h| !h.trim().is_empty());
+    let (since, until) = (ms(&lease["since"]), ms(&lease["until"]));
+    if holder.is_none() || since.is_null() || until.is_null() {
+        return Err(malformed(tool, "a claim without its holder or its times"));
+    }
+    Ok(json!({"holder": text(&lease["holder"], TEXT_MAX), "since": since, "until": until}))
 }
 
-fn ids(list: &Value) -> Vec<Value> {
-    list.as_array().map(|l| l.iter().take(LINKS_MAX).map(|i| text(i, 120)).filter(|i| !i.is_null()).collect()).unwrap_or_default()
+/// A list of item ids: absent is none; anything but ids is refused
+fn ids(list: &Value, tool: &str) -> Result<Vec<Value>, String> {
+    if list.is_null() {
+        return Ok(Vec::new());
+    }
+    let all = list.as_array().ok_or_else(|| malformed(tool, "a list of items that is no list"))?;
+    all.iter().take(LINKS_MAX).map(|i| i.as_str().filter(|i| id_ok(i)).map(|i| json!(i)).ok_or_else(|| malformed(tool, "an item id that is none"))).collect()
 }
 
 /// Why an open item is not ready: what it waits for, who holds it, its gates
-fn why_not_ready(blocked: &Value) -> Value {
+fn why_not_ready(blocked: &Value) -> Result<Value, String> {
+    const TOOL: &str = "work_blocked";
     let item = &blocked["item"];
-    let gates: Vec<Value> = blocked["gates"].as_array().map(|g| g.iter().take(LINKS_MAX).map(|g| json!({"id": text(&g["id"], 120), "type": text(&g["condition"]["type"], 40), "deadline": ms(&g["deadline"])})).collect()).unwrap_or_default();
-    let failed: Vec<Value> = blocked["failed"].as_array().map(|f| f.iter().take(LINKS_MAX).map(|f| text(f, TEXT_MAX)).filter(|f| !f.is_null()).collect()).unwrap_or_default();
-    json!({
-        "id": text(&item["id"], 120),
+    item_checked(item, TOOL)?;
+    let gates = match &blocked["gates"] {
+        Value::Null => Vec::new(),
+        Value::Array(gates) => gates
+            .iter()
+            .take(LINKS_MAX)
+            .map(|g| {
+                let id = g["id"].as_str().filter(|id| !id.is_empty()).ok_or_else(|| malformed(TOOL, "a gate without its id"))?;
+                let kind = g["condition"]["type"].as_str().ok_or_else(|| malformed(TOOL, "a gate without its kind"))?;
+                Ok(json!({"id": cut(id, 120), "type": if GATES.contains(&kind) { kind } else { "other" }, "deadline": ms(&g["deadline"])}))
+            })
+            .collect::<Result<Vec<_>, String>>()?,
+        _ => return Err(malformed(TOOL, "gates that are no list")),
+    };
+    let failed = match &blocked["failed"] {
+        Value::Null => Vec::new(),
+        Value::Array(failed) => failed.iter().take(LINKS_MAX).map(|f| f.as_str().map(|f| json!(cut(f, TEXT_MAX))).ok_or_else(|| malformed(TOOL, "a failed gate that is no text"))).collect::<Result<Vec<_>, String>>()?,
+        _ => return Err(malformed(TOOL, "failed gates that are no list")),
+    };
+    Ok(json!({
+        "id": item["id"],
         "parked": item["disposition"] == "parked",
-        "waitingFor": ids(&blocked["waitingFor"]),
-        "claim": claim(&blocked["claimedBy"]),
+        "waitingFor": ids(&blocked["waitingFor"], TOOL)?,
+        "claim": claim(&blocked["claimedBy"], TOOL)?,
         "gates": gates,
         "failed": failed,
-    })
+    }))
 }
 
 /// The project for the Work pane: `{state: "ok", items, blocked, ...}`, or the
 /// state of a memory that cannot be asked (`off`, `not_connected`,
 /// `signed_out`). An error is a read that failed or an answer of another shape.
 pub fn read(memory: &Memory, req: &Value) -> Result<Value, String> {
-    let (name, project) = names(req)?;
+    let project = project_of(req)?;
     let sign_in = memory.sign_in_number();
-    if let Some(kept) = memory.work.get(sign_in, &name, &project) {
-        return Ok(kept);
+    if let Some(kept) = memory.work.get(sign_in, &project) {
+        return kept;
     }
-    let list_args = json!({"memory": name, "project": project, "status": "all", "limit": MAX_ITEMS});
-    let blocked_args = json!({"memory": name, "project": project});
+    let answer = match asked(memory, &project) {
+        // Memory that cannot be asked says so at once, every time
+        Ok(Err(state)) => return Ok(state),
+        Ok(Ok(answer)) => Ok(answer),
+        Err(error) => Err(error),
+    };
+    // Read across a disconnect or another sign-in: not shown and not kept, under either
+    if memory.sign_in_number() != sign_in {
+        return Err("Memory's sign-in changed while the project was read: it is read again at the next look".into());
+    }
+    memory.work.put(sign_in, &project, &answer);
+    answer
+}
+
+/// The two reads and the answer made of them; `Ok(Err(state))` for a memory that cannot be asked
+fn asked(memory: &Memory, project: &str) -> Result<Result<Value, Value>, String> {
+    let list_args = json!({"memory": DEFAULT_MEMORY, "project": project, "status": "all", "limit": MAX_ITEMS});
+    let blocked_args = json!({"memory": DEFAULT_MEMORY, "project": project});
     let (list, blocked) = std::thread::scope(|s| {
         let blocked = s.spawn(|| memory.read_for_app("work_blocked", blocked_args, WAIT));
         let list = memory.read_for_app("work_list", list_args, WAIT);
         (list, blocked.join().unwrap_or_else(|_| Err(Fail::Unreachable("the read stopped".into()))))
     });
     let (list, blocked) = match (list, blocked) {
-        (Err(fail), _) | (_, Err(fail)) if away(&fail, &name, &project).is_some() => return Ok(away(&fail, &name, &project).unwrap_or_default()),
+        (Err(fail), _) | (_, Err(fail)) if away(&fail, project).is_some() => return Ok(Err(away(&fail, project).unwrap_or_default())),
         (Err(fail), _) => return Err(failed("The project's items could not be read", fail)),
         (_, Err(fail)) => return Err(failed("What the project's items wait for could not be read", fail)),
         (Ok(list), Ok(blocked)) => (structured(list, "work_list")?, structured(blocked, "work_blocked")?),
     };
-    let Some(all) = list["items"].as_array() else { return Err("Memory answered work_list without items".into()) };
-    let Some(not_ready) = blocked["blocked"].as_array() else { return Err("Memory answered work_blocked without its list".into()) };
+    let all = list["items"].as_array().ok_or_else(|| malformed("work_list", "no list of items"))?;
+    let not_ready = blocked["blocked"].as_array().ok_or_else(|| malformed("work_blocked", "no list"))?;
+    // No more than was asked for is taken, whatever came back; the rest counts as omitted
+    let (all, beyond) = (&all[..all.len().min(MAX_ITEMS)], all.len().saturating_sub(MAX_ITEMS));
+    let not_ready = &not_ready[..not_ready.len().min(MAX_ITEMS)];
     let now = crate::runner::now_ms();
-    // Closed items of the last seven days only; the others are counted
-    let (mut items, mut closed_earlier) = (Vec::new(), 0u64);
-    for item in all {
+    // Why each open item is not ready, all of it or nothing: a row whose reason
+    // were left out would show as ready
+    let blocked = not_ready.iter().map(why_not_ready).collect::<Result<Vec<_>, String>>()?;
+    let mut bytes: usize = blocked.iter().map(|b| b.to_string().len()).sum();
+    if bytes > ANSWER_BYTES {
+        return Err(malformed("work_blocked", "more than this version shows"));
+    }
+    // Closed items of the last seven days only; the others are counted. Rows past the budget count as omitted
+    let (mut items, mut closed_earlier, mut beyond) = (Vec::new(), 0u64, beyond);
+    for (n, item) in all.iter().enumerate() {
+        item_checked(item, "work_list")?;
         let row = slim(item);
         if item["status"] == "closed" && row["closed"].as_u64().is_none_or(|at| now.saturating_sub(at) > CLOSED_FOR_MS) {
             closed_earlier += 1;
-        } else {
-            items.push(row);
+            continue;
         }
+        bytes += row.to_string().len();
+        if bytes > ANSWER_BYTES {
+            beyond += all.len() - n;
+            break;
+        }
+        items.push(row);
     }
-    let answer = json!({
+    Ok(Ok(json!({
         "state": "ok",
-        "memory": name,
+        "memory": DEFAULT_MEMORY,
         "project": project,
         "readAt": now,
         "items": items,
-        "blocked": not_ready.iter().take(MAX_ITEMS as usize).map(why_not_ready).collect::<Vec<_>>(),
+        "blocked": blocked,
         "matched": list["matched"].as_u64().unwrap_or(all.len() as u64),
-        "omitted": list["omitted"].as_u64().unwrap_or(0),
+        "omitted": list["omitted"].as_u64().unwrap_or(0).saturating_add(beyond as u64),
         "closedEarlier": closed_earlier,
-    });
-    memory.work.put(sign_in, &name, &project, &answer);
-    Ok(answer)
+    })))
 }
 
 /// One item for the opened row (`work_show`): its body, comments, links and
-/// claim, each cut to a bound. Not kept: it is asked when the person opens it.
+/// claim, each cut to a bound; no other field of the item, and no close
+/// reason. Not kept: it is asked when the person opens it.
 pub fn item(memory: &Memory, req: &Value) -> Result<Value, String> {
-    let (name, project) = names(req)?;
+    const TOOL: &str = "work_show";
+    let project = project_of(req)?;
     let id = req["id"].as_str().map(str::trim).unwrap_or("");
-    if !name_ok(id, false) {
+    if !id_ok(id) {
         return Err("An item's id has letters, digits and . _ - only, such as w-12".into());
     }
-    let shown = match memory.read_for_app("work_show", json!({"memory": name, "project": project, "id": id}), WAIT) {
-        Err(fail) => return away(&fail, &name, &project).ok_or_else(|| failed("The item could not be read", fail)),
-        Ok(result) => structured(result, "work_show")?,
+    let sign_in = memory.sign_in_number();
+    let shown = match memory.read_for_app(TOOL, json!({"memory": DEFAULT_MEMORY, "project": project, "id": id}), WAIT) {
+        Err(fail) => return away(&fail, &project).ok_or_else(|| failed("The item could not be read", fail)),
+        Ok(result) => structured(result, TOOL)?,
     };
-    let raw = &shown["item"];
-    if !raw.is_object() {
-        return Err("Memory answered work_show without the item".into());
+    if memory.sign_in_number() != sign_in {
+        return Err("Memory's sign-in changed while the item was read: open it again".into());
     }
-    let mut item = slim(raw);
-    item["body"] = text(&raw["body"], BODY_MAX);
-    item["closeReason"] = text(&raw["closeReason"], COMMENT_MAX);
+    let raw = &shown["item"];
+    item_checked(raw, TOOL)?;
+    // The row already shows the rest; the issue's "opening a row reads work_show
+    // (body, comments, links)": the body, never the close reason
+    let item = json!({"id": raw["id"], "body": text(&raw["body"], BODY_MAX)});
     let comments = shown["comments"].as_array().cloned().unwrap_or_default();
     let earlier = comments.len().saturating_sub(COMMENTS_MAX);
     let links: Vec<Value> = shown["links"].as_array().map(|l| l.iter().take(LINKS_MAX).map(|l| json!({"from": text(&l["from"], 120), "kind": text(&l["kind"], 40), "to": text(&l["to"], 120)})).collect()).unwrap_or_default();
     Ok(json!({
         "state": "ok",
-        "memory": name,
+        "memory": DEFAULT_MEMORY,
         "project": project,
         "item": item,
-        "claim": claim(&shown["claim"]),
-        "waitingFor": ids(&shown["waitingFor"]),
+        "claim": claim(&shown["claim"], TOOL)?,
+        "waitingFor": ids(&shown["waitingFor"], TOOL)?,
         "links": links,
         // The latest ones; how many earlier ones are not shown
         "comments": comments[earlier..].iter().map(|c| json!({"at": ms(&c["at"]), "by": text(&c["by"], 200), "text": text(&c["text"], COMMENT_MAX)})).collect::<Vec<_>>(),
@@ -336,10 +428,11 @@ mod tests {
         // The default memory is named by the service itself: it is added to agents' calls only
         assert_eq!(rig.calls("work_list"), vec![json!({"memory": "mcr-agents", "project": "main", "status": "all", "limit": 1000})]);
         assert_eq!(rig.calls("work_blocked"), vec![json!({"memory": "mcr-agents", "project": "main"})]);
-        // Another memory, as typed
-        let other = read(&rig.memory, &json!({"project": "main", "memory": "worker/w1"})).unwrap();
-        assert_eq!(other["memory"], "worker/w1");
-        assert_eq!(rig.calls("work_list")[1]["memory"], "worker/w1");
+        // A memory the page names is not taken: the service reads its own
+        let other = read(&rig.memory, &json!({"project": "teob-lean", "memory": "worker/w1"})).unwrap();
+        assert_eq!(other["memory"], "mcr-agents");
+        assert_eq!(rig.calls("work_list")[1]["memory"], "mcr-agents");
+        assert_eq!(rig.calls("work_blocked")[1]["memory"], "mcr-agents");
         // No body and no close reason reach the app; a closed item of a month ago is counted, not sent
         let text = answer.to_string();
         assert!(!text.contains("bbbb") && !text.contains("at length") && !text.contains("body"), "{text}");
@@ -397,28 +490,33 @@ mod tests {
     #[test]
     fn names_that_are_not_names_are_refused_before_memory_is_asked() {
         let rig = connected();
-        for req in [json!({}), json!({"project": ""}), json!({"project": "../x"}), json!({"project": "a b"}), json!({"project": "x".repeat(65)}), json!({"project": "-x"}), json!({"project": "main", "memory": "a/b/c"}), json!({"project": "main", "memory": "a/"}), json!({"project": "ü"})] {
+        // teob memory's own rule for a project's name: lower case, at most 40
+        for req in [json!({}), json!({"project": ""}), json!({"project": "../x"}), json!({"project": "a b"}), json!({"project": "x".repeat(41)}), json!({"project": "-x"}), json!({"project": "Main"}), json!({"project": "a/b"}), json!({"project": "ü"})] {
             assert!(read(&rig.memory, &req).is_err(), "{req}");
         }
         for id in ["", "w 1", "w-1;x", "../w-1"] {
             assert!(item(&rig.memory, &json!({"project": "main", "id": id})).is_err(), "{id:?}");
         }
         assert!(rig.calls("work_list").is_empty() && rig.calls("work_show").is_empty());
-        assert!(name_ok("teob-lean", false) && name_ok("mcr-agents/mcr-mem546-1794777907541", true) && name_ok("w-12", false));
+        assert!(project_ok("teob-lean") && project_ok(&"x".repeat(40)) && project_ok("0.a_b") && id_ok("w-12"));
     }
 
     #[test]
-    fn a_failing_remote_is_an_error_and_nothing_is_kept() {
+    fn a_failing_remote_is_an_error_said_again_for_ten_seconds() {
         let rig = connected();
         rig.answer("work_blocked", json!({"content": [{"type": "text", "text": "no such project"}], "isError": true}));
         let error = read(&rig.memory, &json!({"project": "main"})).unwrap_err();
         assert!(error.contains("no such project"), "{error}");
+        // A pane that polls does not ask a failing service again at once
+        assert_eq!(read(&rig.memory, &json!({"project": "main"})).unwrap_err(), error);
+        assert_eq!(rig.calls("work_blocked").len(), 1);
+        rig.memory.work.after_fail.store(0, Ordering::Relaxed);
         // An answer of another shape
         rig.answer("work_blocked", json!({"content": [{"type": "text", "text": "17 blocked"}], "isError": false}));
         assert!(read(&rig.memory, &json!({"project": "main"})).unwrap_err().contains("shape"));
         rig.answer("work_blocked", ok(json!({"items": []})));
-        assert!(read(&rig.memory, &json!({"project": "main"})).unwrap_err().contains("without its list"));
-        // Nothing was kept: once memory answers, it is read
+        assert!(read(&rig.memory, &json!({"project": "main"})).unwrap_err().contains("work_blocked with no list"));
+        // Once memory answers, it is read
         project(&rig);
         assert_eq!(read(&rig.memory, &json!({"project": "main"})).unwrap()["state"], "ok");
         assert_eq!(rig.calls("work_list").len(), 4);
@@ -443,7 +541,7 @@ mod tests {
         let now = crate::runner::now_ms();
         let comments: Vec<Value> = (0..120).map(|n| json!({"at": iso(now), "by": "Claude Code", "text": format!("comment {n} {}", "c".repeat(9000))})).collect();
         rig.answer("work_show", ok(json!({
-            "item": {"id": "w-12", "title": "Re-entry read", "kind": "task", "priority": 2, "status": "open", "labels": ["jira:MEM-519"], "body": "x".repeat(70_000), "closeReason": null, "createdAt": iso(now)},
+            "item": {"id": "w-12", "title": "Re-entry read", "kind": "task", "priority": 2, "status": "open", "labels": ["jira:MEM-519"], "body": "x".repeat(70_000), "closeReason": "kept with memory", "createdAt": iso(now)},
             "links": [{"from": "w-12", "kind": "blocks", "to": "w-21"}],
             "waitingFor": ["w-32"],
             "comments": comments,
@@ -452,6 +550,8 @@ mod tests {
         let shown = item(&rig.memory, &json!({"project": "main", "id": "w-12"})).unwrap();
         assert_eq!(rig.calls("work_show"), vec![json!({"memory": "mcr-agents", "project": "main", "id": "w-12"})]);
         assert_eq!(shown["item"]["body"].as_str().unwrap().chars().count(), BODY_MAX + 1);
+        // The body and the id only: the close reason and the rest stay with memory
+        assert_eq!(shown["item"].as_object().unwrap().keys().collect::<Vec<_>>(), ["body", "id"]);
         assert_eq!((shown["comments"].as_array().unwrap().len(), shown["commentsEarlier"].as_u64()), (COMMENTS_MAX, Some(20)));
         assert!(shown["comments"][0]["text"].as_str().unwrap().starts_with("comment 20 "));
         assert_eq!(shown["comments"][0]["text"].as_str().unwrap().chars().count(), COMMENT_MAX + 1);
@@ -463,6 +563,82 @@ mod tests {
         // An item memory does not know
         rig.answer("work_show", json!({"content": [{"type": "text", "text": "no item w-99"}], "isError": true}));
         assert!(item(&rig.memory, &json!({"project": "main", "id": "w-99"})).unwrap_err().contains("no item w-99"));
+    }
+
+    #[test]
+    fn an_answer_without_the_work_graphs_shape_is_refused_whole() {
+        let rig = connected();
+        rig.memory.work.after_fail.store(0, Ordering::Relaxed);
+        let now = crate::runner::now_ms();
+        let open = |id: &str| json!({"id": id, "title": "t", "status": "open", "labels": []});
+        let refused = |blocked: Value| {
+            rig.answer("work_list", ok(json!({"items": [open("w-1")], "matched": 1, "omitted": 0})));
+            rig.answer("work_blocked", ok(json!({"blocked": [blocked]})));
+            read(&rig.memory, &json!({"project": "main"})).unwrap_err()
+        };
+        // An entry whose item has no id would leave its row ready
+        assert!(refused(json!({"item": {"title": "t", "status": "open"}, "waitingFor": []})).contains("without a usable id"));
+        assert!(refused(json!({"item": open("w-1"), "claimedBy": {"holder": "Codex"}})).contains("claim without"));
+        assert!(refused(json!({"item": open("w-1"), "claimedBy": {"holder": "", "since": iso(now), "until": iso(now)}})).contains("claim without"));
+        assert!(refused(json!({"item": open("w-1"), "gates": [{"condition": {"type": "Timer"}}]})).contains("gate without its id"));
+        assert!(refused(json!({"item": open("w-1"), "gates": "w-1:1"})).contains("no list"));
+        assert!(refused(json!({"item": open("w-1"), "waitingFor": [3]})).contains("item id"));
+        assert!(refused(json!({"item": {"id": "w-1", "status": "doing"}})).contains("status"));
+        // An item of the list without an id
+        rig.answer("work_list", ok(json!({"items": [{"title": "t", "status": "open"}], "matched": 1, "omitted": 0})));
+        rig.answer("work_blocked", ok(json!({"blocked": []})));
+        assert!(read(&rig.memory, &json!({"project": "main"})).unwrap_err().contains("work_list"));
+        // A gate kind this version does not know is said as other, never passed on
+        rig.answer("work_list", ok(json!({"items": [open("w-1")], "matched": 1, "omitted": 0})));
+        rig.answer("work_blocked", ok(json!({"blocked": [{"item": open("w-1"), "gates": [{"id": "w-1:1", "condition": {"type": "<b>Oracle</b>"}}]}]})));
+        assert_eq!(read(&rig.memory, &json!({"project": "main"})).unwrap()["blocked"][0]["gates"][0]["type"], "other");
+    }
+
+    #[test]
+    fn no_more_items_than_asked_for_are_taken() {
+        let rig = connected();
+        let items: Vec<Value> = (0..MAX_ITEMS + 500).map(|n| json!({"id": format!("w-{n}"), "title": "t", "status": "open", "labels": []})).collect();
+        rig.answer("work_list", ok(json!({"items": items, "matched": MAX_ITEMS + 500, "omitted": 0})));
+        rig.answer("work_blocked", ok(json!({"blocked": []})));
+        let answer = read(&rig.memory, &json!({"project": "main"})).unwrap();
+        assert_eq!(answer["items"].as_array().unwrap().len(), MAX_ITEMS);
+        assert_eq!(answer["omitted"], 500);
+        // Nor more bytes than the budget: long titles and labels fill it first, the rest is omitted
+        rig.memory.work.fresh.store(0, Ordering::Relaxed);
+        rig.memory.work.after_fail.store(0, Ordering::Relaxed);
+        // A remote answer over 4 MB is not read at all (memory.rs, `MAX_ANSWER`)
+        let huge: Vec<Value> = (0..MAX_ITEMS).map(|n| json!({"id": format!("w-{n}"), "title": "t".repeat(5000), "status": "open", "labels": []})).collect();
+        rig.answer("work_list", ok(json!({"items": huge, "matched": MAX_ITEMS, "omitted": 0})));
+        assert!(read(&rig.memory, &json!({"project": "main"})).unwrap_err().contains("larger than 4 MB"));
+        let items: Vec<Value> = (0..600).map(|n| json!({"id": format!("w-{n}"), "title": "t".repeat(500), "status": "open", "labels": vec!["l".repeat(120); 40]})).collect();
+        rig.answer("work_list", ok(json!({"items": items, "matched": 600, "omitted": 0})));
+        let answer = read(&rig.memory, &json!({"project": "main"})).unwrap();
+        let rows = answer["items"].as_array().unwrap().len();
+        assert!(rows > 100 && rows < 600, "{rows}");
+        assert_eq!(answer["omitted"].as_u64().unwrap() as usize, 600 - rows);
+        assert!(answer.to_string().len() < ANSWER_BYTES + 64 * 1024);
+        // Reasons past the budget are refused whole: a row without its reason would show ready
+        let blocked: Vec<Value> = (0..400).map(|n| json!({"item": {"id": format!("w-{n}"), "status": "open"}, "failed": vec!["f".repeat(500); 6]})).collect();
+        rig.answer("work_blocked", ok(json!({"blocked": blocked})));
+        assert!(read(&rig.memory, &json!({"project": "main"})).unwrap_err().contains("more than this version shows"));
+    }
+
+    #[test]
+    fn an_answer_read_across_a_new_sign_in_is_not_shown_or_kept() {
+        let rig = connected();
+        rig.slow(Duration::from_millis(600));
+        let memory = rig.memory.clone();
+        let reading = std::thread::spawn(move || read(&memory, &json!({"project": "main"})));
+        std::thread::sleep(Duration::from_millis(150));
+        rig.memory.disconnect();
+        rig.sign_in();
+        let error = reading.join().unwrap().unwrap_err();
+        assert!(error.contains("sign-in changed"), "{error}");
+        rig.slow(Duration::ZERO);
+        // Nothing of it was kept for the new sign-in
+        let asked = rig.calls("work_list").len();
+        assert_eq!(read(&rig.memory, &json!({"project": "main"})).unwrap()["state"], "ok");
+        assert_eq!(rig.calls("work_list").len(), asked + 1);
     }
 
     #[test]

@@ -8,7 +8,7 @@ import { isTauri, openExternal } from '../utils/tauri';
 import { formatAge } from '../utils/agent';
 import { sharedPoll } from '../utils/sharedPoll';
 import { FEATURE, useFeature } from '../utils/features';
-import { JIRA_BROWSE, WORK_GROUPS, jiraKey, keepProject, keptProject, projectNameOk, waitsFor, workGroups, type WorkAway, type WorkItem, type WorkLine, type WorkProject } from '../utils/work';
+import { WORK_GROUPS, jiraKey, jiraUrl, keepProject, keptProject, projectNameOk, waitsFor, workGroups, type WorkAway, type WorkItem, type WorkLine, type WorkProject } from '../utils/work';
 import { FeatureGate } from './FeaturesSettings';
 import '../styles/harness.css';
 import '../styles/work.css';
@@ -17,7 +17,9 @@ import '../styles/work.css';
 // beside Reports and Bulletin. The service reads it with its own sign-in and
 // keeps each answer 30 s (`work.rs`); the pane reads it every 30 s while it is
 // on screen. What memory returns is data: plain text, no action on it. The one
-// link is a `jira:KEY` label whose key passes `jiraKey`.
+// link is a row's Jira issue: `jiraUrl` builds it from the fixed site and a key
+// that passes `JIRA_KEY` (owner's decision on the review of PR #95: "keep both"),
+// and the click opens it with `openExternal` (http, https and mailto only).
 
 const err = (e: unknown) => e instanceof Error ? e.message : String(e);
 const READ_EVERY_MS = 30_000;
@@ -40,7 +42,8 @@ export async function refreshWork(): Promise<void> {
     if (mine !== asked) return;
     useWork.setState(held => ({ answer: keepSame(held.answer, answer), error: '' }));
   } catch (e) {
-    if (mine === asked) useWork.setState({ error: err(e) });
+    // What was shown is not shown under a failed read: it may be another sign-in's
+    if (mine === asked) useWork.setState({ answer: null, error: err(e) });
   }
 }
 
@@ -59,10 +62,11 @@ const AWAY: Record<WorkAway['state'], string> = {
   signed_out: 'Memory’s sign-in is no longer valid. Sign in again in Settings, Memory.',
 };
 
+/** The row's Jira issue: a link only for a strict key on the fixed site, else nothing */
 function JiraLink({ labels }: { labels: string[] }) {
   const key = jiraKey(labels);
-  if (!key) return null;
-  const href = JIRA_BROWSE + key;
+  const href = jiraUrl(labels);
+  if (!key || !href) return null;
   return <a className="hs-work-jira" href={href} title={`Open ${key} in Jira`} onClick={e => { e.preventDefault(); void openExternal(href).catch(() => {}); }}>{key}</a>;
 }
 
@@ -82,10 +86,8 @@ function Opened({ project, id }: { project: string; id: string }) {
   return <div className="hs-work-opened" aria-label={`${id} as memory holds it`}>
     {claim?.holder && <p className="hs-work-meta">Held by {claim.holder}{claim.until ? `, claim ends ${formatUntil(claim.until)}` : ''}</p>}
     {!!waitingFor.length && <p className="hs-work-meta">Waits for {waitingFor.join(', ')}</p>}
-    {item.closeReason && <p className="hs-board-text"><b>Closed{item.outcome ? ` (${item.outcome})` : ''}:</b> {item.closeReason}</p>}
     {item.body && <p className="hs-board-text">{item.body}</p>}
     {!!links.length && <p className="hs-work-meta">{links.map(l => `${l.from} ${l.kind} ${l.to}`).join(' · ')}</p>}
-    {!!item.labels.length && <p className="hs-work-meta">Labels: {item.labels.join(', ')}</p>}
     {!!comments.length && <ul className="hs-work-comments" aria-label="Comments">
       {commentsEarlier > 0 && <li className="hs-work-meta">{commentsEarlier} earlier comments not shown</li>}
       {comments.map((c, n) => <li key={n}>
@@ -152,7 +154,7 @@ export function WorkPanel() {
   useEffect(() => setDraft(project), [project]);
   const show = () => {
     const name = draft.trim();
-    if (!projectNameOk(name)) { setTypo('A project’s name has letters, digits and . _ - only'); return; }
+    if (!projectNameOk(name)) { setTypo('A project’s name has lower-case letters, digits and . _ - only, at most 40'); return; }
     setTypo('');
     if (name === project) void refreshWork(); else showProject(name);
   };
