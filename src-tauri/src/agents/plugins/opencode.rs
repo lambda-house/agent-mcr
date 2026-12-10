@@ -31,7 +31,10 @@ pub static ENVELOPE: Envelope = Envelope {
     intake: Intake { mcp: Mcp::Env, note: Note::Prompt },
     surface: Surface { expresses: Expresses::NONE, bare_mode: None, under_root: UnderRoot::Nothing, private_tmp: false, supervision: false },
     inference: &[crate::inference::Api::OpenaiChat],
-    history: History { store: Store::Database, resume: true },
+    // Its CLI resumes by `--session ses_…`, but the harness takes only UUID
+    // ids at the launch builders and in the service's lookup, so a resume
+    // never reaches it: a gap until MCR-410 (MCR-418)
+    history: History { store: Store::Database, resume: false },
     stop: Envelope::stop_with(Interrupt::Signal("INT")),
 };
 
