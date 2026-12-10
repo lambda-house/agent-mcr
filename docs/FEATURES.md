@@ -66,7 +66,7 @@ Every agent is on (MCR-406): an installed one is offered, and Settings → Agent
 
 | Feature (flag) | Why experimental | Gate points |
 |---|---|---|
-| Memory for agents (`memory`) | D16 is unsigned; no live sign-in run against the real service | Settings → Memories (`App.tsx`). The Live card shows only while memory is on. |
+| Memory for agents (`memory`) | D16 is unsigned; no live sign-in run against the real service | Settings → Memories (`App.tsx`). The Live card shows only while memory is on. Live's Work pane (MCR-426) shows its off note in place of its body. |
 | Slack (`slack`) | Many paths have not been run live (HD §Slack); gaps MCR-29 to MCR-37 | The Integrations view (`SessionWorkspace`), and the body of Slack's four panes wherever Live mounts them (`SlackPane`) |
 | Inference endpoints (`local-model`) | Shared by every agent that speaks their API since MCR-408 (was the 0.3.0 local model server); keyless; live check owed (MCR-417) | Settings → Inference |
 | Codex hooks (`codex-hooks`) | Off by default; no effect on Windows | Settings → Harnesses row, kept while the setting is on |

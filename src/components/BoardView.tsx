@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { ArrowRight, ClipboardList, StickyNote, X } from 'lucide-react';
+import { ArrowRight, ClipboardList, ListTodo, StickyNote, X } from 'lucide-react';
 import { create } from 'zustand';
 import { Pane, usePane, useSurfaceShown, type PaneType } from '@lambda-house/workbench';
 import { Button, Segmented, keepSame } from '@lambda-house/ui';
@@ -8,6 +8,7 @@ import { isTauri } from '../utils/tauri';
 import { formatAge } from '../utils/agent';
 import { sharedPoll } from '../utils/sharedPoll';
 import { useSessionsView } from '../sessionsView';
+import { WorkPanel } from './WorkPane';
 import '../styles/harness.css';
 
 // Board: what sessions reported to the person (their `report` tool), and the
@@ -204,4 +205,6 @@ export function NotesPanel() {
 export const boardPanes: PaneType[] = [
   { type: 'board-reports', label: 'reports', title: 'Reports', icon: <ClipboardList size={14}/>, switchable: true, singleton: true, min: PANEL_MIN, render: () => <ReportsPanel/> },
   { type: 'board-notes', label: 'bulletin board', title: 'Bulletin board', icon: <StickyNote size={14}/>, switchable: true, singleton: true, min: PANEL_MIN, render: () => <NotesPanel/> },
+  // MCR-426: a work-graph project of memory, read only (WorkPane.tsx); its body only while memory is on
+  { type: 'board-work', label: 'work', title: 'Work', icon: <ListTodo size={14}/>, switchable: true, singleton: true, min: PANEL_MIN, render: () => <WorkPanel/> },
 ];

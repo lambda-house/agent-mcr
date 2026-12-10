@@ -903,6 +903,30 @@ pub async fn harness_board() -> Result<Value, String> {
     blocking(|| service(json!({"op": "board"}))).await
 }
 
+/// The Work pane (MCR-426): one work-graph project of the service's own
+/// memory, read only. The page names the project, never the memory; the
+/// service checks the name and asks memory within the control client's time.
+/// `sign_in`: the one the project was chosen under; under another, memory is
+/// asked nothing and the answer is `changed`.
+#[tauri::command]
+pub async fn harness_work(project: String, sign_in: Option<String>) -> Result<Value, String> {
+    blocking(move || service(json!({"op": "work", "project": project, "signIn": sign_in}))).await
+}
+
+/// The sign-in a project the person chooses in the Work pane is bound to
+/// before the page keeps or reads it. Asks memory nothing.
+#[tauri::command]
+pub async fn harness_work_sign_in() -> Result<Value, String> {
+    blocking(|| service(json!({"op": "work_sign_in"}))).await
+}
+
+/// One item of the Work pane, when the person opens its row (`work_show`).
+#[tauri::command]
+pub async fn harness_work_item(project: String, id: String, sign_in: String) -> Result<Value, String> {
+    // The sign-in the row was read under: the service asks memory under that one only
+    blocking(move || service(json!({"op": "work_item", "project": project, "id": id, "signIn": sign_in}))).await
+}
+
 /// The cockpit (MCR-95): what sessions published for the person,
 /// joined with what the service knows. Text only: the page shows it.
 /// `session`: a session board, that session's part and those of the

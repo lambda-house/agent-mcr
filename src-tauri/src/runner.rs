@@ -1213,6 +1213,9 @@ pub fn serve(socket: &Path) -> Result<(), String> {
 }
 
 /// A control connection.
+/// How long a client waits for the service's answer (`Client::connect`)
+pub const CONTROL_WAIT: Duration = Duration::from_secs(10);
+
 pub struct Client {
     reader: BufReader<Stream>,
     writer: Stream,
@@ -1220,7 +1223,7 @@ pub struct Client {
 
 impl Client {
     pub fn connect(socket: &Path) -> Result<Self, String> {
-        Self::connect_with_timeout(socket, Duration::from_secs(10))
+        Self::connect_with_timeout(socket, CONTROL_WAIT)
     }
 
     pub fn connect_with_timeout(socket: &Path, timeout: Duration) -> Result<Self, String> {

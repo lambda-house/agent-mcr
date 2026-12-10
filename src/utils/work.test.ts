@@ -1,0 +1,74 @@
+// @vitest-environment happy-dom
+import { describe, expect, it } from 'vitest';
+import { JIRA_BROWSE, jiraKey, jiraUrl, keepChoice, keptChoice, waitsFor, workGroups, type WorkProject, type WorkRow } from './work';
+
+const row = (id: string, extra: Partial<WorkRow> = {}): WorkRow => ({ id, title: `Title ${id}`, kind: 'task', status: 'open', priority: 2, labels: [], created: 1, ...extra });
+const why = (id: string, extra = {}) => ({ id, parked: false, waitingFor: [], claim: null, gates: [], failed: [], ...extra });
+
+describe('work groups', () => {
+  it('puts each item in one group: ready, in work, held, parked, closed', () => {
+    const project: WorkProject = {
+      state: 'ok', memory: 'mcr-agents', project: 'main', readAt: 10, matched: 7, omitted: 0, closedEarlier: 0,
+      items: [row('w-1'), row('w-2'), row('w-3'), row('w-4', { disposition: 'parked' }), row('w-5', { status: 'closed', closed: 5 }), row('w-6', { status: 'closed', closed: 8 }), row('w-7', { disposition: 'parked' })],
+      // A claimed item is in work even while it also waits; a parked one that is claimed too
+      blocked: [why('w-2', { claim: { holder: 'Codex', until: 20 }, waitingFor: ['w-1'] }), why('w-3', { waitingFor: ['w-1'] }), why('w-4', { parked: true }), why('w-7', { parked: true, claim: { holder: 'Claude' } })],
+    };
+    const groups = workGroups(project);
+    const ids = (key: keyof typeof groups) => groups[key].map(l => l.row.id);
+    expect(ids('ready')).toEqual(['w-1']);
+    expect(ids('inWork')).toEqual(['w-2', 'w-7']);
+    expect(ids('held')).toEqual(['w-3']);
+    expect(ids('parked')).toEqual(['w-4']);
+    // Newest closed first
+    expect(ids('closed')).toEqual(['w-6', 'w-5']);
+  });
+
+  it('says what a held item waits for', () => {
+    expect(waitsFor(why('w-3', { waitingFor: ['w-1', 'w-2'], gates: [{ id: 'w-3:1', type: 'Approval' }], failed: ['w-3:2 timed out'] })))
+      .toBe('waits for w-1, w-2 · gate w-3:1 (approval) · failed gate w-3:2 timed out');
+    expect(waitsFor(why('w-3'))).toBe('not ready');
+  });
+});
+
+describe('jira key', () => {
+  it('takes only a strict key from a jira: label', () => {
+    expect(jiraKey(['harness', 'jira:MCR-426'])).toBe('MCR-426');
+    expect(jiraKey(['jira:mcr-1', 'jira:MCR-12345678', 'jira:MCR-1/x', 'jira:MCR-1?a=b', 'jira:A-1', 'jira:ABCDEFGHIJK-1', 'jira: MCR-1', 'MCR-1'])).toBeUndefined();
+    expect(jiraKey(['jira:MCR-1 ', 'jira:MEM-519'])).toBe('MEM-519');
+  });
+});
+
+describe('jira link', () => {
+  it('is the fixed site and the strict key, and nothing for a hostile label', () => {
+    expect(JIRA_BROWSE).toBe('https://teob.atlassian.net/browse/');
+    expect(jiraUrl(['jira:MCR-426'])).toBe('https://teob.atlassian.net/browse/MCR-426');
+    // A key Jira may have, a leading zero included
+    expect(jiraUrl(['jira:AB-01'])).toBe('https://teob.atlassian.net/browse/AB-01');
+    const hostile = [
+      'jira:javascript:alert(1)', 'jira:https://evil.example/MCR-1', 'jira://evil.example', 'jira:MCR-1@evil.example',
+      'jira:MCR-1#x', 'jira:MCR-1?x=1', 'jira:MCR-1/../../x', 'jira:MCR-1\n', 'jira:MCR-1\u0000', 'jira:MCR-1%2F',
+      'jira:ＭCR-1', 'jira:MCR\u20111', 'jira:MCR-12345678', 'jira:M-1', 'jira:mcr-1', 'jira:', 'jira:-1',
+      'JIRA:MCR-1', 'jira :MCR-1', 'link:https://evil.example', 'https://teob.atlassian.net/browse/MCR-1',
+    ];
+    for (const label of hostile) expect(jiraUrl([label]), label).toBeUndefined();
+    // The first label that is a key wins; the others are not looked at
+    expect(jiraUrl(['jira:javascript:x', 'jira:MEM-519', 'jira:MCR-1'])).toBe('https://teob.atlassian.net/browse/MEM-519');
+  });
+});
+
+describe('kept choice', () => {
+  it('is the project with the sign-in it was chosen under; dropped is none; anything else is main', () => {
+    keepChoice({ project: 'teob-lean', signIn: 'run-a:1' });
+    expect(keptChoice()).toEqual({ project: 'teob-lean', signIn: 'run-a:1' });
+    // Dropped at a change of sign-in: no project, not main
+    keepChoice({ project: null });
+    expect(keptChoice()).toEqual({ project: null });
+    // A project without the sign-in it was chosen under is none of it: the default, bound at its first look
+    for (const kept of ['teob-lean', '{"project":"teob-lean"}', '{"project":"teob-lean","signIn":""}', '{"project":"../x","signIn":"r:1"}', '{"project":3}', 'null', '[]']) {
+      localStorage.setItem('hs-work-choice', kept);
+      expect(keptChoice(), kept).toEqual({ project: 'main' });
+    }
+    localStorage.removeItem('hs-work-choice');
+    expect(keptChoice()).toEqual({ project: 'main' });
+  });
+});
