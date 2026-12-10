@@ -7538,13 +7538,15 @@ impl Harness {
             let writer = holding.then(|| self.writer(session));
             let typing = writer.as_ref().map(|w| lock(w));
             let payload = &payload;
+            // Asked of the file system before the store is locked (MCR-406 review r10)
+            let program = if event == crate::agents::CODEX_HOOK { this_program() } else { String::new() };
             let outcome = self.update(|s| {
                 if !holding && reported_conversation(event, payload).is_some_and(|id| !takes_conversation(s, session, event, id, payload)) {
                     return None;
                 }
                 let before = s.sessions.get(session).map(|t| (t.state.clone(), t.foreign.clone()));
                 if event == crate::agents::CODEX_HOOK && s.sessions.contains_key(session) {
-                    s.codex_hooks_seen = this_program();
+                    s.codex_hooks_seen = program.clone();
                 }
                 let ready = apply_hook(s, session, event, payload);
                 let tracked = s.sessions.get(session);
@@ -8028,8 +8030,10 @@ impl Harness {
                 if req["storeNoticeSeen"] == true && !self.frozen {
                     self.update(|s| s.notice = None);
                 }
+                // The program's path is asked of the file system before the store is locked (review r10)
+                let program = this_program();
                 let s = lock(&self.store);
-                Ok(json!({ "outsideSupervisors": s.outside_supervisors, "codexHooks": s.codex_hooks, "codexHooksReporting": s.codex_hooks_seen == this_program(), "programQuery": s.program_query, "turnWaitSeconds": s.turn_wait_ms() / 1000, "storeNotice": s.notice }))
+                Ok(json!({ "outsideSupervisors": s.outside_supervisors, "codexHooks": s.codex_hooks, "codexHooksReporting": s.codex_hooks_seen == program, "programQuery": s.program_query, "turnWaitSeconds": s.turn_wait_ms() / 1000, "storeNotice": s.notice }))
             }
             // The inference endpoints and the agents' defaults (MCR-408): read,
             // or set (`settings`), with what each agent speaks

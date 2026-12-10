@@ -147,12 +147,25 @@ describe('Sessions workspace', () => {
     try {
       await act(async () => root.render(<SessionWorkspace/>)); await flush();
       expect(host.querySelector('.ss-results .hs-resume')?.textContent).toContain(session.title);
+      // The running service, asked before the continue (MCR-406 review r10)
+      vi.mocked(harnessApi.status).mockResolvedValueOnce({ profiles: [{ id: 'codex' }] } as never);
       await act(async () => button('resume in live').click()); await flush();
       expect(harnessApi.spawn).toHaveBeenCalledWith('', '', 120, 32, session.id);
       // Live is shown, with the resumed session brought forward
       expect(useSessionsView.getState().view).toBe('live');
       expect(selected).toHaveBeenCalledWith('session:selected', { id: 'resumed' });
     } finally { selected.mockRestore(); }
+  });
+  it('a continue is not sent to an older service that does not start its agent (MCR-406 review r10)', async () => {
+    const ended: Hosted = { id: 'old', pid: 42, argv: ['codex'], cwd: session.cwd, started: 1, cols: 120, rows: 32, title: '',
+      exit: { code: 0, signal: null, at: 2 }, meta: { profile: 'codex' }, harness: { profile: 'codex', agentSession: session.id } as Hosted['harness'] };
+    vi.mocked(harnessApi.listSince).mockResolvedValue({ stamp: 'ended', sessions: [ended] });
+    await act(async () => root.render(<SessionWorkspace/>)); await flush();
+    vi.mocked(harnessApi.status).mockResolvedValueOnce({ legacyService: true, profiles: [{ id: 'claude' }] } as never);
+    await act(async () => button('resume in live').click()); await flush();
+    expect(harnessApi.agentReady).not.toHaveBeenCalled();
+    expect(harnessApi.spawn).not.toHaveBeenCalled();
+    expect(host.textContent).toContain('Codex is not started by the running harness service');
   });
   it('a continue whose agent is missing shows Live with its install panel instead (review 17904 P3-1)', async () => {
     const ended: Hosted = { id: 'old', pid: 42, argv: ['codex'], cwd: session.cwd, started: 1, cols: 120, rows: 32, title: '',
@@ -163,6 +176,7 @@ describe('Sessions workspace', () => {
     const openMissing = vi.spyOn(useSessionsView.getState(), 'openMissing');
     try {
       await act(async () => root.render(<SessionWorkspace/>)); await flush();
+      vi.mocked(harnessApi.status).mockResolvedValueOnce({ profiles: [{ id: 'codex' }] } as never);
       await act(async () => button('resume in live').click()); await flush();
       expect(harnessApi.agentReady).toHaveBeenCalledWith(session.provider, session.cwd);
       expect(harnessApi.spawn).not.toHaveBeenCalled();
