@@ -97,7 +97,12 @@ pub struct Signals {
     pub state: State,
     pub prompt: Prompt,
     pub conversation: Conversation,
-    /// `empty_input_box` can ever be true; where not, no screen is read for it
+    /// Draft clearing may rely on the screen: an unsent line the operator
+    /// left (MCR-85) ends once `empty_input_box` proves the box empty. Where
+    /// false, it ends at Enter or Ctrl+C only, and `answered` clears a draft a
+    /// key made answering a prompt. Qwen's box can be proved empty, but that
+    /// proof is often defeated (its survey line, a suggestion in the box), so
+    /// it says false (MCR-288 review)
     pub empty_box: bool,
     /// Its input box draws a placeholder or a suggestion faint (SGR 2) and
     /// the operator's text never faint: `empty_input_box` is asked of the
@@ -245,6 +250,8 @@ pub trait Facts {
     /// Takes prompts and ends turns (a shell does neither)
     fn is_agent(&self) -> bool;
     fn is_plain_terminal(&self) -> bool;
+    /// The login shell itself: a terminal with no program of its own
+    fn is_shell(&self) -> bool;
     /// May hold the Supervisor seat: an agent with hooks from its first
     /// moment (C3) that asks before `terminal_write` (MCR-76, MCR-406). The
     /// rule `profiles::check` applies to the supervisor role
@@ -290,6 +297,10 @@ impl<T: Adapter + ?Sized> Facts for T {
     fn is_plain_terminal(&self) -> bool {
         let e = self.envelope();
         e.kind == Kind::Terminal && e.screen == Screen::Shell
+    }
+    fn is_shell(&self) -> bool {
+        let e = self.envelope();
+        e.kind == Kind::Terminal && e.command.is_empty()
     }
     fn can_supervise(&self) -> bool {
         self.is_agent() && self.reports_from_start() && self.envelope().surface.supervision
@@ -428,8 +439,23 @@ mod tests {
         ("shell", &[]),
         ("antigravity", &[Gap::Turns, Gap::Conversation, Gap::Mcp, Gap::Permissions, Gap::History]),
         ("pi", &[]),
-        ("opencode", &[Gap::Turns, Gap::Prompt, Gap::Permissions]),
+        ("opencode", &[Gap::Turns, Gap::Prompt, Gap::Permissions, Gap::Resume]),
     ];
+
+    /// MCR-418: what the harness asked by name it now asks the envelope or
+    /// the adapter. Only the login shell is the shell; only Claude adds a
+    /// variable when supervised; only Codex's root merely widens a sandbox
+    #[test]
+    fn what_was_asked_by_name_is_a_fact_of_the_envelope() {
+        let shells: Vec<_> = adapters().filter(|a| a.is_shell()).map(|a| a.id()).collect();
+        assert_eq!(shells, ["shell"]);
+        assert!(crate::agents::known_adapter("no-such-agent").is_none() && crate::agents::adapter("no-such-agent").is_shell());
+        let supervised: Vec<_> = adapters().filter(|a| !a.supervised_env().is_empty()).map(|a| a.id()).collect();
+        assert_eq!(supervised, ["claude"]);
+        assert_eq!(crate::agents::adapter("claude").supervised_env(), [("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "false".to_string())]);
+        let sockets: Vec<_> = adapters().filter(|a| a.envelope().surface.under_root == UnderRoot::Sockets).map(|a| a.id()).collect();
+        assert_eq!(sockets, ["codex"]);
+    }
 
     #[test]
     fn every_adapter_meets_the_contract_but_for_its_known_gaps() {
