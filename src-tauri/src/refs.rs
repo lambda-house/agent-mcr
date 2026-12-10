@@ -48,7 +48,8 @@ pub fn claims_form(r: &str) -> bool {
 const FORMS: &str = "a ref is <project>/w-<N> (a work item of memory mcr-agents, e.g. demo/w-12) or jira:<KEY> (e.g. jira:MCR-30)";
 
 /// The `refs` of a tool call: none when absent or null; else a list of at
-/// most `MAX_REFS` refs, each of a form above, duplicates dropped in order.
+/// most `MAX_REFS` entries as given, each a ref of a form above, duplicates
+/// dropped in order.
 /// Anything else refuses the call, naming what is wrong.
 pub fn of_args(args: &Value) -> Result<Vec<String>, String> {
     let list = match args.get("refs") {
@@ -56,17 +57,19 @@ pub fn of_args(args: &Value) -> Result<Vec<String>, String> {
         Some(Value::Array(list)) => list,
         Some(_) => return Err(format!("refs is a list: {FORMS}")),
     };
+    // The list as given, before any entry is read (review r1, P2-4)
+    if list.len() > MAX_REFS {
+        return Err(format!("refs has more than {MAX_REFS} entries"));
+    }
+    let mut seen = std::collections::BTreeSet::new();
     let mut refs: Vec<String> = Vec::new();
     for (i, r) in list.iter().enumerate() {
         let Some(r) = r.as_str().filter(|r| ok(r)) else {
             return Err(format!("refs[{i}] is not a ref: {FORMS}"));
         };
-        if !refs.iter().any(|known| known == r) {
+        if seen.insert(r) {
             refs.push(r.to_string());
         }
-    }
-    if refs.len() > MAX_REFS {
-        return Err(format!("refs has more than {MAX_REFS} entries"));
     }
     Ok(refs)
 }
@@ -113,6 +116,16 @@ mod tests {
         assert!(ok(&format!("{}/w-1", "a".repeat(40))) && !ok(&format!("{}/w-1", "a".repeat(41))));
     }
 
+    /// Review r1, P2-4: the cap is on the list as given, before an entry is read
+    #[test]
+    fn nine_copies_of_one_ref_are_more_than_eight() {
+        let nine = vec!["demo/w-1"; 9];
+        assert!(of_args(&json!({"refs": nine})).unwrap_err().contains("more than 8"));
+        let mut eight_and_a_bad = vec![json!("demo/w-1"); 8];
+        eight_and_a_bad.push(json!(1));
+        assert!(of_args(&json!({"refs": eight_and_a_bad})).unwrap_err().contains("more than 8"));
+    }
+
     #[test]
     fn refs_of_a_call_are_checked_whole_and_kept_in_order_once() {
         assert_eq!(of_args(&json!({})).unwrap(), Vec::<String>::new());
@@ -125,8 +138,8 @@ mod tests {
         let nine: Vec<String> = (1..=9).map(|n| format!("demo/w-{n}")).collect();
         assert!(of_args(&json!({"refs": nine})).unwrap_err().contains("more than 8"));
         // Duplicates do not count against the bound
-        let eight_twice: Vec<String> = (1..=8).chain(1..=8).map(|n| format!("demo/w-{n}")).collect();
-        assert_eq!(of_args(&json!({"refs": eight_twice})).unwrap().len(), 8);
+        let four_twice: Vec<String> = (1..=4).chain(1..=4).map(|n| format!("demo/w-{n}")).collect();
+        assert_eq!(of_args(&json!({"refs": four_twice})).unwrap(), ["demo/w-1", "demo/w-2", "demo/w-3", "demo/w-4"]);
     }
 
     #[test]
