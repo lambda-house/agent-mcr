@@ -27,6 +27,18 @@ describe('roles form', () => {
     expect(opencode.cleared).toContain('executors');
   });
 
+  it('keeps an endpoint where the next agent speaks its API, and its model with it (MCR-408)', () => {
+    const endpoints = [{ id: 'local', name: 'Ollama', baseUrl: 'http://h/v1', api: 'openai-chat' as const, models: ['qwen3:8b'], defaultModel: null }];
+    const onLocal: RoleDef = { agent: 'qwen', endpoint: 'local', model: 'qwen3:8b' };
+    // OpenCode takes no model of its own, but takes one of an endpoint
+    expect(onAgent('notes', onLocal, agent('opencode', { inference: ['openai-chat'] }), endpoints)).toEqual({ def: { agent: 'opencode', endpoint: 'local', model: 'qwen3:8b' }, cleared: [] });
+    const codex = onAgent('notes', onLocal, agent('codex', { inference: ['openai-responses'] }), endpoints);
+    expect([codex.def.endpoint, codex.def.model, codex.cleared[0]]).toEqual([undefined, undefined, 'endpoint and its model']);
+    expect(onAgent('notes', onLocal, agent('pi'), endpoints).cleared).toContain('endpoint and its model');
+    expect(lineupText(onLocal, [agent('qwen')])).toBe('qwen · qwen3:8b on local');
+    expect(inShort('notes', { agent: 'qwen', endpoint: 'local' }, agent('qwen'), false).join(' ')).toContain('Runs on your endpoint "local" (Settings → Inference) with its default model');
+  });
+
   it('moves the Supervisor onto a mode the file check takes, never plan or auto (review r14)', () => {
     expect(roleModes('supervisor', agent('claude'))).toEqual(['manual', 'acceptEdits']);
     expect(roleModes('lead', agent('claude'))).toEqual(['plan', 'manual', 'acceptEdits', 'auto']);
