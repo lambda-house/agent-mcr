@@ -256,7 +256,9 @@ pub fn expand(name: &str, r: &RoleDef) -> Result<AgentProfile, String> {
         summary: r.summary.clone(),
         definition: r.definition.trim_end().to_string(),
         inference: Inference { source: Default::default(), model: r.model.clone(), fallback_model: r.fallback_model.clone(), effort: r.effort.clone(), endpoint: r.endpoint.clone() },
-        permissions: Permissions { mode: r.permissions.mode.clone(), start: r.permissions.plan_first.then(|| "plan".to_string()), push: r.permissions.push, worktree: r.permissions.worktree },
+        // The Supervisor never starts with a plan (MCR-318): its plan_first is not used, so it
+        // cannot make the role fail its check either; the file keeps it, the screen says so (review r12)
+        permissions: Permissions { mode: r.permissions.mode.clone(), start: r.permissions.plan_first.then(|| "plan".to_string()).filter(|_| role != Role::Supervisor), push: r.permissions.push, worktree: r.permissions.worktree },
         tools: Tools { deny, only: r.permissions.only.clone() },
         context: Context { skills: r.skills.clone(), mcp: Mcp { require: r.mcp.clone() } },
         contract: Contract { done: r.contract.done.clone(), report_status_every_min: r.contract.report_status_every_min, owner_words: r.contract.owner_words.clone(), independent: role == Role::Validator },
@@ -505,6 +507,27 @@ mod tests {
         let mut second = lead.clone();
         second.rules = Some("supervisor".into());
         assert!(expand("boss", &second).unwrap_err().contains("one Supervisor"));
+    }
+
+    /// Review r12: the Supervisor never starts with a plan (MCR-318). Its plan_first is not
+    /// used and fails nothing, so a role that denies the plan tool still stands; plan mode is refused
+    #[test]
+    fn the_supervisor_ignores_plan_first_and_is_never_in_plan_mode() {
+        let file = parse(SEED).unwrap();
+        let mut r = file.roles[SUPERVISOR].clone();
+        r.permissions.plan_first = true;
+        r.permissions.deny.push(crate::harness::PLAN_TOOL.into());
+        r.limits = Limits { max_executors: Some(0), ..Default::default() };
+        let p = expand(SUPERVISOR, &r).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((p.permissions.start, p.limits.max_executors), (None, Some(0)));
+        let mut r = file.roles[SUPERVISOR].clone();
+        r.permissions.mode = Some("plan".into());
+        assert!(expand(SUPERVISOR, &r).unwrap_err().starts_with("permissions.mode: never plan"));
+        // Another role keeps both
+        let mut r = file.roles["lead"].clone();
+        r.permissions.mode = Some("plan".into());
+        r.permissions.plan_first = true;
+        assert_eq!(expand("lead", &r).unwrap().permissions.start.as_deref(), Some("plan"));
     }
 
     #[test]

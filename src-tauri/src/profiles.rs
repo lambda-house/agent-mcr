@@ -719,6 +719,10 @@ pub fn check(p: &AgentProfile, origin: Origin) -> Result<(), String> {
         }
         _ => {}
     }
+    // The Supervisor acts on the operator's requests: never in plan mode, which only plans (review r12)
+    if mode == Some("plan") && p.role == Role::Supervisor {
+        return Err("permissions.mode: never plan for the supervisor: it acts on your requests".into());
+    }
     if mode == Some("auto") {
         return Err(match p.role {
             Role::Supervisor | Role::Validator => format!("permissions.mode: never auto for the {} (MCR-126 M8)", p.role.as_str()),
