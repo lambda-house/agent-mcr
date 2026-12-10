@@ -23,6 +23,13 @@
 - Pi is a terminal: Agent MCR hosts it, and gives it no tasks, roles or supervisor seat.
 - Antigravity starts in `accept-edits`, not `auto`.
 
+### Inference endpoints
+
+- Settings → **Inference** replaces Local model server. Add your own model servers (Ollama, LM Studio, llama.cpp, vLLM, a gateway), each with the API it speaks: OpenAI chat completions, OpenAI Responses or Anthropic messages.
+- Every agent that speaks an endpoint's API can use it: Claude Code (Anthropic messages), Codex (Responses), Qwen Code and OpenCode (chat completions). Give an agent a default endpoint there, or name one in a role in Settings → Roles, with one of its models.
+- No key is used. Claude Code is started so that your claude.ai login or API key is never sent to the endpoint; Codex and Qwen Code send none either.
+- Your local model server from 0.3.x becomes the endpoint `local`, still given to the agents it was given to.
+
 ### Update history
 
 - Settings → About → **Update history** shows what changed in each version, newest first.

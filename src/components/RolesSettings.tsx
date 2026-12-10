@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Button } from '@lambda-house/ui';
 import { SettingsSection } from '@lambda-house/workbench';
-import { harnessApi, type RoleAgent, type RoleDef, type RolesFile, type RolesRead, type RolesView } from '../utils/harness';
+import { harnessApi, type InferenceEndpoint, type RoleAgent, type RoleDef, type RolesFile, type RolesRead, type RolesView } from '../utils/harness';
 import { DONE_FIELDS, RULES, SUPERVISOR, clean, inShort, lineupText, newName, onAgent, parseList, renamed, validName } from '../utils/roles';
 
 export const ROLES_DESCRIPTION = 'Every role the app offers, in one file, roles.yaml, in its config folder. Each role runs on one agent and is checked before a session starts with it. There is always a Supervisor. Saving needs no approval: any program you run can change the file too, so read a role before you start it. A running session keeps the role it was started with until it is restarted.';
@@ -23,6 +23,8 @@ export default function RolesSettings() {
   const [error, setError] = useState('');
   const [cleared, setCleared] = useState('');
   const [formEdited, setFormEdited] = useState(false);
+  // Settings → Inference's endpoints, for the endpoint picker; none from an older service
+  const [endpoints, setEndpoints] = useState<InferenceEndpoint[]>([]);
   // Only the answer to the newest change counts
   const seq = useRef(0);
 
@@ -41,7 +43,10 @@ export default function RolesSettings() {
     if (r.view) { show(r.view); setYamlError(''); }
     else { setFile(null); setInfo([]); setYamlError(r.error ?? ''); if (!r.unreadable) setView('yaml'); }
   };
-  useEffect(() => { load().catch(e => setError(String(e))); }, []);
+  useEffect(() => {
+    load().catch(e => setError(String(e)));
+    harnessApi.inference().then(r => setEndpoints(r.settings.endpoints)).catch(() => setEndpoints([]));
+  }, []);
 
   if (!read) return error ? <SettingsSection title="Roles" description={ROLES_DESCRIPTION}><p role="alert" className="roles-error">{error}</p></SettingsSection> : null;
   if (read.unreadable) {
@@ -125,7 +130,7 @@ export default function RolesSettings() {
         </div>
       : <div className="roles-split">
           <Lineup file={file} info={info} agents={agents} selected={selected} onSelect={name => { setSelected(name); setCleared(''); }}/>
-          {file.roles[selected] && <RoleForm key={selected} name={selected} def={file.roles[selected]} info={info.find(r => r.name === selected)} agents={agents} file={file} busy={busy} cleared={cleared}
+          {file.roles[selected] && <RoleForm key={selected} name={selected} def={file.roles[selected]} info={info.find(r => r.name === selected)} agents={agents} endpoints={endpoints} file={file} busy={busy} cleared={cleared}
             onChange={(def, gone) => { setCleared(gone ?? ''); editFile({ ...file, roles: { ...file.roles, [selected]: def } }); }}
             onRename={to => { setSelected(to); editFile(renamed(file, selected, to)); }}
             onDelete={() => {
@@ -182,8 +187,8 @@ function Field({ label, children, hint, top }: { label: string; children: ReactN
   </div>;
 }
 
-function RoleForm({ name, def, info, agents, file, busy, cleared, onChange, onRename, onDelete }: {
-  name: string; def: RoleDef; info: Info | undefined; agents: RoleAgent[]; file: RolesFile; busy: boolean; cleared: string;
+function RoleForm({ name, def, info, agents, endpoints, file, busy, cleared, onChange, onRename, onDelete }: {
+  name: string; def: RoleDef; info: Info | undefined; agents: RoleAgent[]; endpoints: InferenceEndpoint[]; file: RolesFile; busy: boolean; cleared: string;
   onChange: (def: RoleDef, cleared?: string) => void; onRename: (to: string) => void; onDelete: () => void;
 }) {
   const [nameDraft, setNameDraft] = useState(name);
@@ -241,7 +246,7 @@ function RoleForm({ name, def, info, agents, file, busy, cleared, onChange, onRe
       <select aria-label="Agent" value={def.agent} disabled={busy} onChange={e => {
         const next = agents.find(x => x.id === e.target.value);
         if (!next) return;
-        const r = onAgent(name, def, next);
+        const r = onAgent(name, def, next, endpoints);
         onChange(r.def, r.cleared.length ? `Cleared, because ${next.label} does not take it: ${r.cleared.join(', ')}.` : '');
       }}>
         {!a && <option value={def.agent}>{def.agent} (not in this app)</option>}
@@ -250,7 +255,22 @@ function RoleForm({ name, def, info, agents, file, busy, cleared, onChange, onRe
         </option>)}
       </select>
     </Field>
-    {a && (a.model
+    {a && (a.inference ?? []).length > 0 && <Field label="Endpoint" hint="One of your own model servers (Settings → Inference); its own provider: the agent's, or its default endpoint there.">
+      <select aria-label="Endpoint" value={def.endpoint ?? ''} disabled={busy} onChange={e => set({ endpoint: e.target.value || undefined, model: undefined, fallback_model: undefined })}>
+        <option value="">Its own provider</option>
+        {def.endpoint && !endpoints.some(x => x.id === def.endpoint) && <option value={def.endpoint}>{def.endpoint} (not in Settings → Inference)</option>}
+        {endpoints.filter(x => (a.inference ?? []).includes(x.api)).map(x => <option key={x.id} value={x.id}>{x.name} ({x.id})</option>)}
+      </select>
+    </Field>}
+    {a && def.endpoint
+      ? <Field label="Model" hint="One the endpoint serves.">
+          <select aria-label="Model" value={def.model ?? ''} disabled={busy} onChange={e => set({ model: e.target.value || undefined })}>
+            <option value="">The endpoint's default</option>
+            {def.model && !endpoints.find(x => x.id === def.endpoint)?.models.includes(def.model) && <option value={def.model}>{def.model}</option>}
+            {(endpoints.find(x => x.id === def.endpoint)?.models ?? []).map(m => <option key={m} value={m}>{m}</option>)}
+          </select>
+        </Field>
+      : a && (a.model
       ? <>
           <Field label="Model" hint={`Passed to ${a.label} as written; empty: its own choice.`}>
             <input type="text" aria-label="Model" className="roles-input roles-mono" value={def.model ?? ''} spellCheck={false} disabled={busy} onChange={e => set({ model: e.target.value.trim() || undefined })}/>

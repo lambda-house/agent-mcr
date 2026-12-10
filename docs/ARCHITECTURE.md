@@ -30,6 +30,7 @@ Some sections are one long paragraph from the old file (the harness service, the
     - [A session's conversation](#a-sessions-conversation)
     - [Auto-mode roots](#auto-mode-roots)
     - [The agent contract (envelope.rs, MCR-404)](#the-agent-contract-envelopers-mcr-404)
+    - [Inference endpoints (inference.rs, MCR-408)](#inference-endpoints-inferencers-mcr-408)
     - [Qwen Code (MCR-285)](#qwen-code-mcr-285)
     - [OpenCode's conversation and usage](#opencodes-conversation-and-usage)
     - [Tools between sessions, the Live list and terminals](#tools-between-sessions-the-live-list-and-terminals)
@@ -239,7 +240,7 @@ Feature channels (owner's decisions of 10 Dec 2026). `docs/FEATURES.md` gives ea
 "In use" (`used`, one feature at a time; `on` reads only the asked feature's state, so supervision never parses Slack's history) comes from each feature's own state:
 - `memory-state.json` `on`, or a 0.2.0 file without the switch;
 - `slack-state.json` `enabled`;
-- the local model server's file;
+- `inference.json`, or the 0.3.x `local-model-server.json` (`inference::Settings::present`);
 - the service's settings `codexHooks`, `programQuery` and `outsideSupervisors`, read only while the service runs (`settings_if_running` never starts it).
 
 `set` refuses to switch off a feature that is in use: it is turned off in its own settings.
@@ -376,7 +377,7 @@ Every agent program the harness hosts is one adapter (`agents.rs`, `agents/plugi
 
 `Adapter` keeps only the behaviour that needs code: the command line on Unix and Windows (`command_line`, `windows_line`), the files and environment of a launch, the screen readers (`at_prompt`, `input_box` and the rest, `question`, `fresh_conversation`), `resumable`, `subagents`, `profile_words`, `takes_note` (which reads the person's Codex config). Every fact the harness decides by is answered by `Facts`, a blanket impl over the envelope (`is_agent`, `reports_from_start`, `sees_prompt`, `takes_mcp`, `records`, `transcripts`, `expresses`, `interrupt_in`, `profile` and the rest), so an adapter cannot answer one differently from what it declares: a new fact goes into the envelope, never into an override. `is_agent` is an agent kind with a turn signal; `detects_prompt` and `sees_prompt` both mean the prompt is seen on screen; `profile()` is built from the envelope, so its `taskTracking` and `planFirst` cannot disagree with it.
 
-The per-agent name compares went with it. `windows_args` makes its checks and calls the adapter's `windows_line`. `effectiveMode` is the profile's mode or the bare line's, and what the root makes of it by `UnderRoot` (Claude's `auto` from acceptEdits or manual, Codex's sockets); `Launch::claude_uses_auto`, `codex_sockets` and `auto_mode::matching_root` ask `UnderRoot`, not an id. Still by id, and moved by later slices: the local model's agent list (MCR-408); the hook event names of Codex, OpenCode and Antigravity in `harness.rs`; `transcripts::Records` is a record format the envelope names, not an agent.
+The per-agent name compares went with it. `windows_args` makes its checks and calls the adapter's `windows_line`. `effectiveMode` is the profile's mode or the bare line's, and what the root makes of it by `UnderRoot` (Claude's `auto` from acceptEdits or manual, Codex's sockets); `Launch::claude_uses_auto`, `codex_sockets` and `auto_mode::matching_root` ask `UnderRoot`, not an id. Still by id, and moved by later slices: the hook event names of Codex, OpenCode and Antigravity in `harness.rs`; `transcripts::Records` is a record format the envelope names, not an agent.
 
 `conform(&Envelope)` lists what an agent lacks (`Gap`): turns, a prompt signal (D6 rests on the operator's eyes without one), conversation binding (MCR-179), MCP, permissions a profile can set, history, resume. The test holds every adapter's list exactly, so a slice that closes a gap, or an adapter that opens one, changes it in the same PR; a new agent kind is added only through the envelope and this test, never by an override or a name compare. The lists today: Antigravity lacks turns, conversation, MCP, permissions and history; OpenCode turns, prompt and permissions; Claude Code, Codex and Qwen Code nothing; Pi and the shell are terminals.
 
@@ -389,6 +390,25 @@ The per-agent name compares went with it. `windows_args` makes its checks and ca
 - **Antigravity** starts at the edit rung, `--mode accept-edits` (owner, 10 Dec), not `auto`; the rest of the ladder is MCR-407.
 
 `agents/golden.rs` keeps a record of every adapter's facts, its Unix and Windows lines, environment, files (by digest) and effective mode for bare, supervisor, resume, root, plan-first, local-model and each seed role launch (`golden.txt`). The record is macOS's and the test runs there only: a Unix line depends on the system it is made on (Codex's socket profile is passed on macOS only, MCR-162) and the hook files on its quoting; the Windows lines are made for Windows on any system. The envelope refactor left it unchanged; a change that means to change a launch regenerates it with `AGENT_GOLDEN=update cargo test golden`, and its diff shows what changed.
+
+#### Inference endpoints (inference.rs, MCR-408)
+
+The owner's model servers (Ollama, LM Studio, llama.cpp, vLLM, a gateway), kept once and used by every agent that speaks their API (owner, 10 Dec 2026). It replaced the 0.3.0 local model server, which only OpenCode used.
+
+- **The file.** `inference.json` in the config folder, `{ endpoints: [{ id, name, baseUrl, api, models, defaultModel, keyed }], defaults: { <adapter id>: <endpoint id> } }`. Only the app writes it, through the service's `inference` op (Settings → Inference), which answers with the settings and what each agent speaks. `deny_unknown_fields` everywhere, so no key field can be added by hand; a file that does not parse or validate is moved aside as `.corrupt`.
+- **The 0.3.x file.** When `inference.json` is absent, `local-model-server.json` is read as the endpoint `local` (OpenAI chat), with a default for each agent it was given to. It is left in place for an older build; the first save writes `inference.json`.
+- **Rules.** The base URL keeps the old rules (`check_url`: http or https, no credentials, query, fragment or `%`). For `anthropic-messages` a trailing `/v1` is refused: Claude Code adds `/v1/messages` itself. Ids are lower-case letters, digits and `-`. A model id is letters, digits and `._:/@-`, at most 128, one argv word on every system. `keyed: true` is refused until MCR-409. At most 16 endpoints of 32 models.
+- **Who speaks what.** `Envelope::inference` lists the APIs an adapter can be pointed at: Claude `anthropic-messages`; Codex `openai-responses` (codex-cli 0.174 refuses `wire_api = "chat"`); Qwen and OpenCode `openai-chat`; Antigravity, Pi and the shell none. A default or a role naming an endpoint of another API is refused (`fits`).
+- **Which a launch uses.** `Settings::resolve(adapter, profile)`: the profile's `endpoint` first, with its `model` (one of the endpoint's) or the endpoint's default (else its first model); for a profile that names neither a model nor an endpoint, and a bare launch, the agent's default; otherwise the agent's own provider. A profile's model without an endpoint means the agent's own provider, so a default never overrides a role's model. The harness resolves before the launch, with no lock held; an endpoint gone or of another API refuses the start rather than silently using the agent's own provider. `Launch::inference` carries the result.
+- **Roles.** A role has `endpoint` beside `model`; `profiles::check` checks its form and that the adapter speaks some API (whether it exists is a launch question: `check` reads no file). With an endpoint, `model` may be set even where the adapter takes no model of its own (OpenCode), and `fallback_model` is refused. Vendor model ids now take `/` and `@` too.
+
+Rendering, each keyless:
+- **Claude Code** (`claude_endpoint_env`). With only `ANTHROPIC_BASE_URL` a saved claude.ai login stays the credential and its token goes to that host (Claude Code's gateway guide). So `ANTHROPIC_AUTH_TOKEN` is the fixed word `agent-mcr-keyless`, first in Claude Code's credential order; `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN` and `ANTHROPIC_CUSTOM_HEADERS` are emptied in the environment and unset in the Unix line after the login shell's files. `ANTHROPIC_MODEL`, the three `ANTHROPIC_DEFAULT_*_MODEL` and `CLAUDE_CODE_SUBAGENT_MODEL` are the endpoint's model, so no background request asks it for a Claude model; nonessential traffic and experimental betas are off. Unverified live: that `/status` shows the placeholder as the credential with a saved login present (MCR-417).
+- **Codex** (`codex_endpoint_words`). `-c model_provider='agent-mcr'` and `model_providers.agent-mcr.{name,base_url,wire_api='responses'}` on the line, a provider id of our own (Codex reserves its built-in ones), with no `env_key`, so Codex sends no key. `-m` is the endpoint's model when the profile names none (two `-m` would be refused).
+- **Qwen Code.** `--auth-type openai --openai-base-url <url> --openai-api-key agent-mcr-keyless`, flags that come before its environment and settings, so no `OPENAI_API_KEY` of the person's goes to the host; `-m` as for Codex.
+- **OpenCode.** The provider `mcr-local` in `OPENCODE_CONFIG_CONTENT`, as before, now from the endpoint, with `model` set to `mcr-local/<model>` (the id is kept so a 0.3.x session resumes on the same name).
+
+`agents::tests::no_endpoint_launch_carries_a_credential` renders every adapter against every API it speaks and checks that each variable that can hold a credential is empty or the fixed word, and that Qwen's key flag is the fixed word. The golden record holds each adapter's endpoint launches, bare and under a role.
 
 #### Qwen Code (MCR-285)
 

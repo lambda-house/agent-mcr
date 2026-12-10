@@ -17,7 +17,7 @@ export interface AgentInfo {
   rungs: string[];
   /** The mode its bare line starts in */
   bareMode: string | null;
-  /** Wire APIs it can be pointed at (none until MCR-408) */
+  /** The endpoint APIs it can be pointed at (Settings → Inference, MCR-408) */
   inference: string[];
   history: 'jsonl' | 'database' | 'none';
   resume: boolean;

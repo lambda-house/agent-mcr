@@ -1857,8 +1857,8 @@ pub fn for_page() -> Vec<serde_json::Value> {
                 "level": level.as_str(),
                 "rungs": e.surface.expresses.modes,
                 "bareMode": e.surface.bare_mode,
-                // Wire APIs it can be pointed at: none until MCR-408
-                "inference": Vec::<&str>::new(),
+                // The endpoint APIs it can be pointed at (MCR-408)
+                "inference": e.inference,
                 "history": match e.history.store { Store::Jsonl { .. } => "jsonl", Store::Database => "database", Store::None => "none" },
                 "resume": e.history.resume,
                 "isAgent": a.is_agent(),

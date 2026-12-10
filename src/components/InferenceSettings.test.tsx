@@ -1,0 +1,97 @@
+// @vitest-environment happy-dom
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import InferenceSettingsPage, { fromDrafts, newEndpointId, parseModelIds } from './InferenceSettings';
+import { harnessApi, type InferenceEndpoint, type InferenceRead, type InferenceSettings } from '../utils/harness';
+
+vi.mock('../utils/harness', async importOriginal => ({
+  ...await importOriginal<object>(),
+  harnessApi: { inference: vi.fn(), saveInference: vi.fn() },
+}));
+let root: Root; let host: HTMLDivElement;
+const flush = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); }); };
+const fields = <T extends Element>(label: string) => [...host.querySelectorAll(`[aria-label="${label}"]`)] as unknown as T[];
+const field = <T extends Element>(label: string) => fields<T>(label)[0];
+const button = (text: string) => [...host.querySelectorAll('button')].find(b => b.textContent === text) as HTMLButtonElement | undefined;
+/** React tracks the value it set; the native setter makes the change visible to it */
+const type = async (el: HTMLInputElement | HTMLTextAreaElement, value: string) => {
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value')!.set!.call(el, value);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+};
+const choose = async (el: HTMLSelectElement, value: string) => {
+  await act(async () => { el.value = value; el.dispatchEvent(new Event('change', { bubbles: true })); });
+};
+const SPEAKS = { claude: ['anthropic-messages'], codex: ['openai-responses'], qwen: ['openai-chat'], opencode: ['openai-chat'] } as InferenceRead['speaks'];
+const read = (settings: InferenceSettings): InferenceRead => ({ settings, speaks: SPEAKS });
+const ollama: InferenceEndpoint = { id: 'local', name: 'Ollama', baseUrl: 'http://127.0.0.1:11434/v1', api: 'openai-chat', models: ['qwen3:8b', 'coder'], defaultModel: 'coder' };
+beforeEach(() => {
+  vi.resetAllMocks();
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host);
+  vi.mocked(harnessApi.inference).mockResolvedValue(read({ endpoints: [], defaults: {} }));
+  vi.mocked(harnessApi.saveInference).mockImplementation(async s => read(s));
+});
+afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
+
+it('reads model ids one per line, without blanks or repeats, and names a new endpoint', () => {
+  expect(parseModelIds(' qwen3:8b\n\ncoder, qwen3:8b  hf.co/org/m-7B:Q4_K_M\n')).toEqual(['qwen3:8b', 'coder', 'hf.co/org/m-7B:Q4_K_M']);
+  expect(newEndpointId([])).toBe('local');
+  expect(newEndpointId([ollama, { ...ollama, id: 'local-2' }])).toBe('local-3');
+});
+
+it('drops a default whose endpoint went, or no longer speaks the agent\'s API', () => {
+  const drafts = [{ endpoint: ollama, ids: 'qwen3:8b' }];
+  expect(fromDrafts(drafts, { qwen: 'local', codex: 'local', claude: 'gone' }, SPEAKS).defaults).toEqual({ qwen: 'local' });
+  // A default model taken out of the list is not sent
+  expect(fromDrafts(drafts, {}, SPEAKS).endpoints[0]).toEqual({ ...ollama, models: ['qwen3:8b'], defaultModel: null });
+});
+
+it('adds an endpoint, gives it to the agents that speak its API, and saves the whole file', async () => {
+  await act(async () => root.render(<InferenceSettingsPage/>)); await flush();
+  expect(host.querySelector('h3')?.textContent).toBe('Inference');
+  expect(host.textContent).toContain('No endpoint is set.');
+  await act(async () => button('Add')!.click());
+  expect(button('Save')!.disabled).toBe(true);
+  expect(host.textContent).toContain('Add at least one model id to local.');
+  await type(field('Endpoint model ids'), 'qwen3:8b\ncoder');
+  // Only the agents that speak openai-chat are offered it
+  expect([...field<HTMLSelectElement>('Default endpoint for Qwen Code').options].map(o => o.value)).toEqual(['', 'local']);
+  expect([...field<HTMLSelectElement>('Default endpoint for Codex').options].map(o => o.value)).toEqual(['']);
+  await choose(field('Default endpoint for Qwen Code'), 'local');
+  await choose(field('Endpoint default model'), 'coder');
+  await act(async () => button('Save')!.click()); await flush();
+  expect(harnessApi.saveInference).toHaveBeenLastCalledWith({ endpoints: [{ id: 'local', name: 'Local', baseUrl: 'http://127.0.0.1:11434/v1', api: 'openai-chat', models: ['qwen3:8b', 'coder'], defaultModel: 'coder' }], defaults: { qwen: 'local' } });
+  expect(host.textContent).toContain('Saved. New sessions use it.');
+  expect(button('Save')!.disabled).toBe(true);
+  // Another API takes the endpoint from the agents that no longer speak it
+  await choose(field('Endpoint API'), 'openai-responses');
+  expect(field<HTMLSelectElement>('Default endpoint for Qwen Code').value).toBe('');
+  await choose(field('Default endpoint for Codex'), 'local');
+  await act(async () => button('Save')!.click()); await flush();
+  expect(vi.mocked(harnessApi.saveInference).mock.lastCall![0].defaults).toEqual({ codex: 'local' });
+});
+
+it('shows what the service refused, and removes an endpoint with its defaults', async () => {
+  vi.mocked(harnessApi.inference).mockResolvedValue(read({ endpoints: [ollama], defaults: { opencode: 'local' } }));
+  await act(async () => root.render(<InferenceSettingsPage/>)); await flush();
+  expect(field<HTMLSelectElement>('Default endpoint for OpenCode').value).toBe('local');
+  vi.mocked(harnessApi.saveInference).mockRejectedValue('local: Base URL: no user name or password: the server is used without a key');
+  await type(field('Endpoint base URL'), 'http://u:p@host/v1');
+  await act(async () => button('Save')!.click()); await flush();
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('no user name or password');
+  vi.mocked(harnessApi.saveInference).mockImplementation(async s => read(s));
+  await act(async () => button('Remove')!.click());
+  await act(async () => button('Save')!.click()); await flush();
+  expect(harnessApi.saveInference).toHaveBeenLastCalledWith({ endpoints: [], defaults: {} });
+});
+
+it('never saves over settings it could not read', async () => {
+  vi.mocked(harnessApi.inference).mockRejectedValue('Unknown request "inference"');
+  await act(async () => root.render(<InferenceSettingsPage/>)); await flush();
+  expect(button('Add')!.disabled).toBe(true);
+  expect(button('Save')!.disabled).toBe(true);
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('could not be read');
+});

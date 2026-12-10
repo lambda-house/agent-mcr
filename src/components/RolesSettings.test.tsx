@@ -7,12 +7,12 @@ import { harnessApi, type RoleAgent, type RolesFile, type RolesView } from '../u
 
 vi.mock('../utils/harness', async importOriginal => ({
   ...await importOriginal<object>(),
-  harnessApi: { roles: vi.fn(), parseRoles: vi.fn(), renderRoles: vi.fn(), saveRoles: vi.fn(), acceptRoles: vi.fn() },
+  harnessApi: { roles: vi.fn(), parseRoles: vi.fn(), renderRoles: vi.fn(), saveRoles: vi.fn(), acceptRoles: vi.fn(), inference: vi.fn() },
 }));
 
 const agents: RoleAgent[] = [
   { id: 'claude', label: 'Claude Code', supervises: true, takesTasks: true, model: true, fallbackModel: true, efforts: ['low', 'medium', 'high', 'xhigh', 'max'], modes: ['plan', 'manual', 'acceptEdits', 'auto'], tools: true, planFirst: true },
-  { id: 'codex', label: 'Codex', supervises: false, takesTasks: true, model: true, fallbackModel: false, efforts: ['low', 'medium', 'high', 'xhigh'], modes: ['read-only', 'workspace-write'], tools: false, planFirst: false },
+  { id: 'codex', label: 'Codex', supervises: false, takesTasks: true, model: true, fallbackModel: false, efforts: ['low', 'medium', 'high', 'xhigh'], modes: ['read-only', 'workspace-write'], tools: false, planFirst: false, inference: ['openai-responses'] },
 ];
 const file: RolesFile = { roles: {
   supervisor: { label: 'Supervisor', agent: 'claude', model: 'opus', permissions: { mode: 'acceptEdits' } },
@@ -44,6 +44,7 @@ beforeEach(() => {
   vi.mocked(harnessApi.roles).mockResolvedValue({ text: TEXT, saved: true, view: view(file), agents });
   vi.mocked(harnessApi.renderRoles).mockImplementation(async f => ({ text: `rendered ${Object.keys(f.roles).join(',')}`, view: view(f) }));
   vi.mocked(harnessApi.saveRoles).mockResolvedValue();
+  vi.mocked(harnessApi.inference).mockResolvedValue({ settings: { endpoints: [], defaults: {} }, speaks: {} });
 });
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
 
@@ -110,6 +111,24 @@ it('says what a change of agent took out', async () => {
   await act(async () => { select.value = 'codex'; select.dispatchEvent(new Event('change', { bubbles: true })); }); await flush();
   expect(host.textContent).toContain('Cleared, because Codex does not take it: mode (now read-only), deny rules.');
   expect(harnessApi.renderRoles).toHaveBeenLastCalledWith({ roles: { ...file.roles, lead: { label: 'Lead', rules: 'lead', agent: 'codex', model: 'opus', permissions: { mode: 'read-only', push: 'delivery' } } } });
+});
+
+it('offers the endpoints the agent speaks, and then only their models (MCR-408)', async () => {
+  vi.mocked(harnessApi.inference).mockResolvedValue({ settings: { endpoints: [
+    { id: 'vllm', name: 'vLLM', baseUrl: 'http://h/v1', api: 'openai-responses', models: ['coder', 'org/big@q4'], defaultModel: null },
+    { id: 'ollama', name: 'Ollama', baseUrl: 'http://h/v1', api: 'openai-chat', models: ['qwen3:8b'], defaultModel: null },
+  ], defaults: {} }, speaks: { codex: ['openai-responses'] } });
+  await act(async () => root.render(<RolesSettings/>)); await flush();
+  // Claude Code speaks none of them here: no picker
+  expect(q('select[aria-label="Endpoint"]')).toBeNull();
+  await act(async () => (host.querySelector('[data-role-row="validator"]') as HTMLButtonElement).click()); await flush();
+  const endpoint = q<HTMLSelectElement>('select[aria-label="Endpoint"]');
+  expect([...endpoint.options].map(o => o.value)).toEqual(['', 'vllm']);
+  await act(async () => { endpoint.value = 'vllm'; endpoint.dispatchEvent(new Event('change', { bubbles: true })); }); await flush();
+  const model = q<HTMLSelectElement>('select[aria-label="Model"]');
+  expect([...model.options].map(o => o.value)).toEqual(['', 'coder', 'org/big@q4']);
+  await act(async () => { model.value = 'org/big@q4'; model.dispatchEvent(new Event('change', { bubbles: true })); }); await flush();
+  expect(harnessApi.renderRoles).toHaveBeenLastCalledWith({ roles: { ...file.roles, validator: { ...file.roles.validator, endpoint: 'vllm', model: 'org/big@q4' } } });
 });
 
 it('cannot edit a file it cannot read', async () => {
