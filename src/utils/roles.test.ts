@@ -21,6 +21,10 @@ describe('roles form', () => {
     expect(pi.def).toEqual({ label: 'Lead', agent: 'pi' });
     expect(pi.cleared).toContain('harness rules');
     expect(pi.cleared).toContain('push');
+    // ... and its executor limit, which the file check refuses on an agent without tasks (review r10)
+    const opencode = onAgent('implementer', { agent: 'claude', rules: 'implementer', limits: { max_executors: 2 } }, agent('opencode'));
+    expect(opencode.def.limits?.max_executors).toBeUndefined();
+    expect(opencode.cleared).toContain('executors');
   });
 
   it('keeps an endpoint where the next agent speaks its API, and its model with it (MCR-408)', () => {

@@ -76,6 +76,8 @@ export function onAgent(name: string, def: RoleDef, a: RoleAgent, endpoints: Inf
   if (name !== SUPERVISOR && next.rules && !a.takesTasks) { delete next.rules; cleared.push('harness rules'); }
   if (p.push === 'delivery' && next.rules !== 'lead') { delete p.push; cleared.push('push'); }
   if (p.worktree && !a.takesTasks) { delete p.worktree; cleared.push('worktree'); }
+  // An agent that takes no tasks has no executors: the file check refuses a limit on one (review r10)
+  if (next.limits?.max_executors !== undefined && !a.takesTasks) { next.limits = { ...next.limits }; delete next.limits.max_executors; cleared.push('executors'); }
   if (p.push === 'delivery' && a.tools && !p.deny_sets?.includes('force-push')) p.deny_sets = [...(p.deny_sets ?? []), 'force-push'];
   return { def: clean(next), cleared };
 }
