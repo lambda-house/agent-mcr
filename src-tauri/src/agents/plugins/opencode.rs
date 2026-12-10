@@ -80,7 +80,7 @@ impl Adapter for OpenCode {
             l.endpoint_home()?;
         }
         checked(l)?;
-        let mut cmd = format!("{}{base} --standalone", super::super::exec_words(l, &self.env(l)));
+        let mut cmd = format!("{}{base} --standalone", super::super::exec_words(l, &self.env(l))?);
         if let Some(id) = l.resume { cmd += &format!(" --session {}", sh(id)); }
         if let Some(t) = cli_prompt(l) { cmd += &format!(" --prompt {}", sh(&t)); }
         Ok(cmd)
@@ -118,7 +118,7 @@ impl Adapter for OpenCode {
     /// session's repository refuses too. A `.agents` holds skills only and
     /// is left: a documented limit
     fn endpoint_refusal(&self, cwd: &Path, own: &Path) -> Result<(), String> {
-        super::super::held_above(cwd, &READ_ABOVE, own).map_err(|at| at.refusal("OpenCode", "its config, agents and plugins"))
+        super::super::held_above(cwd, &READ_ABOVE, own, None).map_err(|at| at.refusal("OpenCode", "its config, agents and plugins"))
     }
     /// Its folders in an endpoint home, made and checked before it starts
     /// (`harness::endpoint_home`): none of them, nor anything directly in
@@ -356,7 +356,7 @@ mod tests {
     fn a_config_with_a_substitution_is_never_launched() {
         let mut on = local();
         on.endpoint.name = "Lab {file:~/.ssh/id_rsa}".into();
-        let l = Launch { profile: "opencode", exe: "/x", inference: Some(&on), home: Some("/h/oc"), ..Default::default() };
+        let l = Launch { profile: "opencode", exe: "/x", inference: Some(&on), home: Some("/h/oc"), cwd: Some("/w"), ..Default::default() };
         assert!(OpenCode.command_line("opencode", &l).unwrap_err().contains("{file:"));
         assert!(OpenCode.windows_line(&l, None).unwrap_err().contains("{file:"));
         let l = Launch { profile: "opencode", exe: "/{env:HOME}/mcr", ..Default::default() };
@@ -371,7 +371,7 @@ mod tests {
     #[test]
     fn an_endpoint_session_has_its_own_home_and_an_ordinary_one_its_line() {
         let on = local();
-        let l = Launch { profile: "opencode", exe: "/x", inference: Some(&on), resume: Some("ses_1"), home: Some("/h/oc"), ..Default::default() };
+        let l = Launch { profile: "opencode", exe: "/x", inference: Some(&on), resume: Some("ses_1"), home: Some("/h/oc"), cwd: Some("/w"), ..Default::default() };
         let env = OpenCode.env(&l);
         assert_eq!(env[0].0, CONFIG_VAR);
         assert_eq!(serde_json::from_str::<Value>(&env[0].1).unwrap(), config(&l));
@@ -383,7 +383,7 @@ mod tests {
         assert_eq!(named["OPENCODE_DISABLE_CLAUDE_CODE"], "1");
         assert!(!named.contains_key("HOME") && !named.contains_key("XDG_CACHE_HOME"));
         let line = OpenCode.command_line("opencode", &l).unwrap();
-        assert!(line.starts_with("exec /usr/bin/env -i ") && line.ends_with(" opencode --standalone --session 'ses_1'"), "{line}");
+        assert!(line.starts_with("cd -P -- '/w' && exec /usr/bin/env -i ") && line.ends_with(" opencode --standalone --session 'ses_1'"), "{line}");
         // Without an endpoint: the config through the environment, the line as it was
         let plain = Launch { inference: None, ..l };
         assert_eq!(OpenCode.env(&plain).iter().map(|(n, _)| *n).collect::<Vec<_>>(), [CONFIG_VAR]);

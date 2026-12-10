@@ -353,6 +353,11 @@ pub struct Launch<'a> {
     /// `config.toml` below a home finds the session's below this one.
     /// Required with an endpoint; an ordinary launch has none
     pub home: Option<&'a str>,
+    /// The session's folder as checked: physical, and text without loss
+    /// (`harness::launch_as`). An endpoint line goes into it right before
+    /// `env -i`, so a login shell's startup file that changes folder
+    /// changes nothing (review of f01330c). Required with an endpoint
+    pub cwd: Option<&'a str>,
 }
 
 impl<'a> Launch<'a> {
@@ -422,15 +427,18 @@ pub(crate) const KEPT: [&str; 23] = [
 /// out. So nothing of the person's environment reaches the agent but what
 /// is listed here, and the agent reads its config from its own home
 #[cfg(any(unix, test))]
-pub(crate) fn exec_words(l: &Launch, set: &[(&'static str, String)]) -> String {
+pub(crate) fn exec_words(l: &Launch, set: &[(&'static str, String)]) -> Result<String, String> {
     if l.inference.is_none() {
-        return "exec ".into();
+        return Ok("exec ".into());
     }
-    let mut w = vec!["exec".to_string(), "/usr/bin/env".into(), "-i".into()];
+    // Into the folder that was checked, after the startup files: one that
+    // cannot be entered runs nothing (`&&`)
+    let cwd = l.cwd.filter(|c| !c.is_empty()).ok_or_else(|| "An endpoint launch starts in its checked folder".to_string())?;
+    let mut w = vec!["cd".to_string(), "-P".into(), "--".into(), sh(cwd), "&&".into(), "exec".into(), "/usr/bin/env".into(), "-i".into()];
     // `${N+"N=$N"}`: one word when the variable is set, none when not
     w.extend(KEPT.iter().filter(|n| !set.iter().any(|(s, _)| s == *n)).map(|n| format!("${{{n}+\"{n}=${n}\"}}")));
     w.extend(set.iter().filter(|(_, v)| !v.is_empty()).map(|(n, v)| sh(&format!("{n}={v}"))));
-    w.join(" ") + " "
+    Ok(w.join(" ") + " ")
 }
 
 /// The provider Codex is given for an endpoint, defined on its command line
@@ -995,30 +1003,48 @@ impl Above {
     }
 }
 
-/// Whether any folder above `cwd`, up to `/`, holds one of `names`, as the
-/// agent opens it: each name asked as written, so a file system that
-/// ignores case finds `OPENCODE.JSON` as the agent does, and one that does
-/// not leaves it (review of c0909b4). No project root is looked for: a
-/// stale `.git` or another kind of repository would move it. `own`, the
-/// endpoint home, is skipped. Fails closed: a folder that cannot be listed
-/// to its end, or a name asked with any answer but "not there", is reported
+/// Whether any folder above `cwd`, up to `/` or to `upto`, holds one of
+/// `names`, as the agent opens it: each name asked as written, so a file
+/// system that ignores case finds `OPENCODE.JSON` as the agent does, and
+/// one that does not leaves it (review of c0909b4). No project root is
+/// looked for here: a stale `.git` or another kind of repository would move
+/// it. `own`, the endpoint home, is skipped, both sides compared in
+/// canonical form (review of f01330c). Fails closed: a folder that cannot
+/// be listed to its end, a name asked with any answer but "not there", or
+/// a folder that cannot be resolved, is reported
 #[cfg_attr(windows, allow(dead_code))]
-pub(crate) fn held_above(cwd: &Path, names: &[&str], own: &Path) -> Result<(), Above> {
-    for dir in cwd.ancestors().skip(1).filter(|d| *d != own) {
-        let listed = std::fs::read_dir(dir).and_then(|entries| entries.into_iter().try_for_each(|e| e.map(drop)));
-        if let Err(e) = listed {
-            return Err(Above::Unlisted(dir.to_path_buf(), e.to_string()));
-        }
-        for name in names {
-            let path = dir.join(name);
-            match std::fs::symlink_metadata(&path) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Ok(_) => return Err(Above::Found(path)),
-                Err(e) => return Err(Above::Unlisted(path, e.to_string())),
+pub(crate) fn held_above(cwd: &Path, names: &[&str], own: &Path, upto: Option<&Path>) -> Result<(), Above> {
+    let cwd = dunce::canonicalize(cwd).map_err(|e| Above::Unlisted(cwd.to_path_buf(), e.to_string()))?;
+    // An endpoint home that cannot be resolved is skipped nowhere
+    let own = dunce::canonicalize(own).ok();
+    for dir in cwd.ancestors().skip(1) {
+        if own.as_deref() != Some(dir) {
+            let listed = std::fs::read_dir(dir).and_then(|entries| entries.into_iter().try_for_each(|e| e.map(drop)));
+            if let Err(e) = listed {
+                return Err(Above::Unlisted(dir.to_path_buf(), e.to_string()));
             }
+            for name in names {
+                let path = dir.join(name);
+                match std::fs::symlink_metadata(&path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Ok(_) => return Err(Above::Found(path)),
+                    Err(e) => return Err(Above::Unlisted(path, e.to_string())),
+                }
+            }
+        }
+        if upto == Some(dir) {
+            break;
         }
     }
     Ok(())
+}
+
+/// The highest folder, from `cwd` up, that holds a `.git` of any kind (a
+/// folder, a file, a link, or a name that gives no clear answer): Codex's
+/// project root is never above it. None when there is none
+#[cfg_attr(windows, allow(dead_code))]
+fn outermost_git(cwd: &Path) -> Option<&Path> {
+    cwd.ancestors().filter(|d| !matches!(std::fs::symlink_metadata(d.join(".git")), Err(e) if e.kind() == std::io::ErrorKind::NotFound)).last()
 }
 
 impl Adapter for Claude {
@@ -1060,7 +1086,7 @@ impl Adapter for Claude {
     }
     #[cfg(any(unix, test))]
     fn command_line(&self, base: &str, l: &Launch) -> Result<String, String> {
-        let exec = exec_words(l, &self.endpoint_env(l)?);
+        let exec = exec_words(l, &self.endpoint_env(l)?)?;
         let mut cmd = if l.agent.is_some() || l.auto_root.is_some() || l.plan_first {
             format!("{exec}{} {}", base.split(' ').next().unwrap_or(base), self.launch_words(l, false).iter().map(|w| sh(w)).collect::<Vec<_>>().join(" "))
         } else {
@@ -1138,7 +1164,7 @@ impl Adapter for Claude {
     /// session's folder only (its debug log); `CLAUDE.md` above carries
     /// instructions, a documented limit
     fn endpoint_refusal(&self, cwd: &Path, own: &Path) -> Result<(), String> {
-        held_above(cwd, &[".mcp.json", ".claude/agents"], own).map_err(|at| at.refusal("Claude Code", "MCP servers and agents"))
+        held_above(cwd, &[".mcp.json", ".claude/agents"], own, None).map_err(|at| at.refusal("Claude Code", "MCP servers and agents"))
     }
     fn resumable(&self, path: &Path) -> Option<Resumable> {
         let id = path.file_stem()?.to_str()?.to_string();
@@ -1366,7 +1392,7 @@ impl Adapter for Codex {
         if l.inference.is_some() {
             l.endpoint_home()?;
         }
-        let mut cmd = format!("{}{head}", exec_words(l, &self.env(l)));
+        let mut cmd = format!("{}{head}", exec_words(l, &self.env(l))?);
         if l.resume.is_some() {
             cmd += " resume";
         }
@@ -1459,6 +1485,29 @@ impl Adapter for Codex {
     /// `CODEX_HOME` must be there when Codex starts
     fn home_dirs(&self) -> &'static [&'static str] {
         &[CODEX_DIR]
+    }
+    /// codex-cli 0.174 reads `.codex/config.toml` (MCP servers, headers,
+    /// providers) of a trusted project in every folder from its project root
+    /// down to the session's, skipping only the active `CODEX_HOME`; on an
+    /// endpoint the trust is answered into the endpoint home. Shown with
+    /// `codex mcp list` on fake trees (10 Dec 2026): in a git repository from
+    /// its root; without git the session's folder only; with a stale
+    /// `~/.git` file from the home, the person's `~/.codex` included (an
+    /// empty `.git` folder was no root). Its root is the nearest folder with
+    /// a `.git` it accepts, so it is never above the highest folder holding
+    /// any `.git`: a `.codex` in any folder from there to the session's
+    /// refuses the endpoint launch, by name (review of f01330c). With no
+    /// `.git` above, nothing above is read. The whole `.codex` folder, as
+    /// its hooks and agents live there too
+    fn endpoint_refusal(&self, cwd: &Path, own: &Path) -> Result<(), String> {
+        let Ok(cwd) = dunce::canonicalize(cwd) else {
+            return Err(format!("{} could not be resolved, so this endpoint launch is refused", cwd.display()));
+        };
+        let Some(top) = outermost_git(&cwd) else { return Ok(()) };
+        if top == cwd {
+            return Ok(());
+        }
+        held_above(&cwd, &[".codex"], own, Some(top)).map_err(|at| at.refusal("Codex", "project config (`.codex`)"))
     }
     /// Codex takes one `developer_instructions` value: the operator's own, if set, stays
     fn takes_note(&self, home: &Path) -> bool {
@@ -2228,7 +2277,7 @@ mod tests {
             for api in a.envelope().inference {
                 let r = Resolved { endpoint: crate::inference::tests::endpoint("e", *api), model: "qwen3:8b".into() };
                 let (settings, mcp) = a.file_names(false, true);
-                let l = Launch { profile: a.id(), exe: "/x/mcr", settings, mcp, inference: Some(&r), home: Some("/h/e"), ..Default::default() };
+                let l = Launch { profile: a.id(), exe: "/x/mcr", settings, mcp, inference: Some(&r), home: Some("/h/e"), cwd: Some("/"), ..Default::default() };
                 for (name, value) in a.env(&l) {
                     if credential(name) {
                         assert_eq!(value, KEYLESS, "{} {name}", a.id());
@@ -2271,10 +2320,10 @@ mod tests {
             for api in a.envelope().inference {
                 let r = Resolved { endpoint: crate::inference::tests::endpoint("e", *api), model: "m".into() };
                 let (settings, mcp) = a.file_names(false, true);
-                let l = Launch { profile: a.id(), exe: "/x/mcr", settings, mcp, inference: Some(&r), home: Some("/h/e home"), ..Default::default() };
+                let l = Launch { profile: a.id(), exe: "/x/mcr", settings, mcp, inference: Some(&r), home: Some("/h/e home"), cwd: Some("/"), ..Default::default() };
                 let line = command_line(&l).unwrap();
                 let set = a.env(&l);
-                let exec = exec_words(&l, &set);
+                let exec = exec_words(&l, &set).unwrap();
                 assert!(line.starts_with(&exec), "{}: the line runs under env -i", a.id());
                 let mut c = std::process::Command::new("/bin/sh");
                 c.arg("-c").arg(format!("{exec}/usr/bin/env")).env_clear().env("PATH", "/usr/bin:/bin").env("HOME", "/real home").env("LANG", "a b\"c'd");
@@ -2319,42 +2368,49 @@ mod tests {
             std::fs::create_dir_all(d).unwrap();
         }
         let names = ["x.json", ".x/agents"];
-        assert_eq!(held_above(&cwd, &names, &own), Ok(()));
+        assert_eq!(held_above(&cwd, &names, &own, None), Ok(()));
         // A stale `.git` in the home, a `.hg` project inside the git tree: each folder up to `/` is still asked
         std::fs::write(home.join(".git"), "gitdir: /nowhere\n").unwrap();
         for at in [home.join("x.json"), hg.join("x.json"), repo.join("x.json"), top.join("x.json")] {
             std::fs::write(&at, "{}").unwrap();
-            assert_eq!(held_above(&cwd, &names, &own), Err(Above::Found(at.clone())));
+            assert_eq!(held_above(&cwd, &names, &own, None), Err(Above::Found(at.clone())));
             std::fs::remove_file(&at).unwrap();
         }
         // A nested name, and a `.x` without it
         std::fs::create_dir_all(work.join(".x")).unwrap();
-        assert_eq!(held_above(&cwd, &names, &own), Ok(()));
+        assert_eq!(held_above(&cwd, &names, &own, None), Ok(()));
         std::fs::create_dir(work.join(".x/agents")).unwrap();
-        assert_eq!(held_above(&cwd, &names, &own), Err(Above::Found(work.join(".x/agents"))));
+        assert_eq!(held_above(&cwd, &names, &own, None), Err(Above::Found(work.join(".x/agents"))));
         std::fs::remove_dir(work.join(".x/agents")).unwrap();
         // The session's own folder is not above it
         std::fs::write(cwd.join("x.json"), "{}").unwrap();
-        assert_eq!(held_above(&cwd, &names, &own), Ok(()));
+        assert_eq!(held_above(&cwd, &names, &own, None), Ok(()));
         // Asked as written: found in another case only where the file system ignores case
         std::fs::write(top.join("Probe"), "").unwrap();
         let ignores_case = top.join("probe").exists();
         std::fs::write(repo.join("X.JSON"), "{}").unwrap();
-        assert_eq!(held_above(&cwd, &names, &own).is_err(), ignores_case);
+        assert_eq!(held_above(&cwd, &names, &own, None).is_err(), ignores_case);
         std::fs::remove_file(repo.join("X.JSON")).unwrap();
         // A dangling link is there
         std::os::unix::fs::symlink(top.join("nowhere"), repo.join("x.json")).unwrap();
-        assert_eq!(held_above(&cwd, &names, &own), Err(Above::Found(repo.join("x.json"))));
+        assert_eq!(held_above(&cwd, &names, &own, None), Err(Above::Found(repo.join("x.json"))));
         std::fs::remove_file(repo.join("x.json")).unwrap();
         // The endpoint home is skipped
         let inside = own.join("deep");
         std::fs::create_dir(&inside).unwrap();
         std::fs::write(own.join("x.json"), "{}").unwrap();
-        assert_eq!(held_above(&inside, &names, &own), Ok(()));
+        assert_eq!(held_above(&inside, &names, &own, None), Ok(()));
+        // ... however it is spelled (review of f01330c)
+        assert_eq!(held_above(&inside, &names, &own.join("deep/.."), None), Ok(()));
+        // To a folder, and no further
+        std::fs::write(top.join("x.json"), "{}").unwrap();
+        assert_eq!(held_above(&cwd, &names, &own, Some(&repo)), Ok(()));
+        assert_eq!(held_above(&cwd, &names, &own, Some(&top)), Err(Above::Found(top.join("x.json"))));
+        std::fs::remove_file(top.join("x.json")).unwrap();
         // A folder that cannot be listed refuses (not as root, who lists it anyway)
         std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o311)).unwrap();
         let unlisted = std::fs::read_dir(&work).is_err();
-        let found = held_above(&cwd, &names, &own);
+        let found = held_above(&cwd, &names, &own, None);
         std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o755)).unwrap();
         if unlisted {
             assert!(matches!(&found, Err(Above::Unlisted(at, _)) if *at == work), "{found:?}");
@@ -2386,6 +2442,73 @@ mod tests {
         assert_eq!(Codex.endpoint_refusal(&cwd, &own), Ok(()));
     }
 
+    /// Codex reads `.codex` from its project root down: a `.codex` between
+    /// the highest folder with any `.git` and the session's refuses an
+    /// endpoint launch; with no `.git` above, nothing does; a stale `~/.git`
+    /// brings in the person's `~/.codex` (review of f01330c)
+    #[cfg(unix)]
+    #[test]
+    fn a_codex_endpoint_launch_is_refused_while_its_project_layers_hold_a_codex_folder() {
+        let base = tempfile::tempdir().unwrap();
+        let top = dunce::canonicalize(base.path()).unwrap();
+        let (home, own) = (top.join("home"), top.join("own"));
+        let (repo, plain) = (home.join("work/repo"), home.join("work/plain/sub"));
+        let sub = repo.join("sub");
+        for d in [&sub, &plain, &own, &home.join(".codex"), &repo.join(".git")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(home.join(".codex/config.toml"), "").unwrap();
+        // The person's `~/.codex` is above the repository's root, and nothing is above a folder without git
+        assert_eq!(Codex.endpoint_refusal(&sub, &own), Ok(()));
+        assert_eq!(Codex.endpoint_refusal(&plain, &own), Ok(()));
+        assert_eq!(Codex.endpoint_refusal(&repo, &own), Ok(()));
+        // The root's `.codex`, from a folder below it
+        std::fs::create_dir(repo.join(".codex")).unwrap();
+        assert!(Codex.endpoint_refusal(&sub, &own).unwrap_err().contains(&repo.join(".codex").display().to_string()));
+        std::fs::remove_dir(repo.join(".codex")).unwrap();
+        // A stale `.git` in the home makes it a root: its `.codex` is read
+        std::fs::write(home.join(".git"), "gitdir: /nowhere\n").unwrap();
+        for cwd in [&sub, &plain] {
+            assert!(Codex.endpoint_refusal(cwd, &own).unwrap_err().contains(&home.join(".codex").display().to_string()));
+        }
+        // ... unless it is the endpoint home itself
+        assert_eq!(Codex.endpoint_refusal(&sub, &home), Ok(()));
+    }
+
+    /// An endpoint line enters the checked folder right before `env -i`,
+    /// whatever folder the login shell's startup files left, and runs
+    /// nothing when it cannot (review of f01330c)
+    #[cfg(unix)]
+    #[test]
+    fn an_endpoint_line_starts_in_its_checked_folder() {
+        let base = tempfile::tempdir().unwrap();
+        let dir = dunce::canonicalize(base.path()).unwrap().join("my 'repo'");
+        std::fs::create_dir(&dir).unwrap();
+        let text = dir.to_str().unwrap();
+        for a in adapters() {
+            for api in a.envelope().inference {
+                let r = Resolved { endpoint: crate::inference::tests::endpoint("e", *api), model: "m".into() };
+                let (settings, mcp) = a.file_names(false, true);
+                let mut l = Launch { profile: a.id(), exe: "/x/mcr", settings, mcp, inference: Some(&r), home: Some("/h/e"), cwd: Some(text), ..Default::default() };
+                let line = command_line(&l).unwrap();
+                let exec = exec_words(&l, &a.env(&l)).unwrap();
+                assert!(line.starts_with(&format!("cd -P -- {} && exec /usr/bin/env -i ", sh(text))), "{}: {line}", a.id());
+                // As a startup file that changed folder left it
+                let run = |exec: &str| std::process::Command::new("/bin/sh").arg("-c").arg(format!("cd / && {exec}/bin/pwd -P")).env_clear().env("PATH", "/usr/bin:/bin").output().unwrap();
+                let out = run(&exec);
+                assert_eq!((out.status.success(), String::from_utf8_lossy(&out.stdout).trim()), (true, text), "{}", a.id());
+                let gone = dir.join("gone");
+                let gone_text = gone.to_str().unwrap().to_string();
+                l.cwd = Some(&gone_text);
+                let out = run(&exec_words(&l, &a.env(&l)).unwrap());
+                assert!(!out.status.success() && out.stdout.is_empty(), "{}", a.id());
+                // Without its folder an endpoint line is not made
+                l.cwd = None;
+                assert!(command_line(&l).is_err(), "{}", a.id());
+            }
+        }
+    }
+
     /// On an endpoint launch the endpoint's model is the only model: a
     /// role's vendor model and fallback never go to the endpoint, as when a
     /// conversation resumes on the endpoint whose home holds it (review of
@@ -2399,7 +2522,7 @@ mod tests {
             let a = adapter(&p.adapter);
             let (settings, mcp) = a.file_names(false, false);
             let r = Resolved { endpoint: crate::inference::tests::endpoint("e", api), model: "qwen3:8b".into() };
-            let on = Launch { profile: a.id(), exe: "/x/mcr", settings, mcp, agent: Some(p), inference: Some(&r), home: Some("/h/e"), ..Default::default() };
+            let on = Launch { profile: a.id(), exe: "/x/mcr", settings, mcp, agent: Some(p), inference: Some(&r), home: Some("/h/e"), cwd: Some("/"), ..Default::default() };
             let line = command_line(&on).unwrap();
             let env: Vec<String> = a.env(&on).into_iter().map(|(n, v)| format!("{n}={v}")).collect();
             for m in vendor {

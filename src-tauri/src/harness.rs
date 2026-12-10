@@ -5999,6 +5999,13 @@ impl Harness {
         let endpoint_home: Option<PathBuf> = None;
         // What the agent would still read of the person's on the endpoint,
         // which no setting turns off: refused, by name (review of af7820e)
+        // An endpoint session's folder is checked, entered and handed to the
+        // runner as one string, so it must be text without loss: a name that
+        // is not would reach the runner as another folder (review of f01330c)
+        if endpoint_home.is_some() && dir.to_str().is_none() {
+            return Err(format!("{} has a name that is not text, so it is not started on an endpoint. Start it without an endpoint", dir.display()));
+        }
+        let dir_text = dir.display().to_string();
         if let Some(own) = &endpoint_home {
             agent.endpoint_refusal(&dir, own)?;
         }
@@ -6102,6 +6109,7 @@ impl Harness {
             tmpdir: tmpdir.as_deref(),
             inference: inference.as_ref(),
             home: endpoint_home_text.as_deref(),
+            cwd: Some(&dir_text),
         };
         // What the session's plan bit begins as: the mode this start is in
         let planning = install.is_none() && launch.starts_in_plan();
@@ -6187,7 +6195,7 @@ impl Harness {
             "op": "spawn",
             "id": id,
             "argv": argv,
-            "cwd": dir.display().to_string(),
+            "cwd": dir_text,
             "env": spawn_env,
             "meta": meta,
             "cols": req["cols"].as_u64().unwrap_or(120),

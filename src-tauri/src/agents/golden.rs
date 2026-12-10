@@ -110,6 +110,8 @@ fn record() -> String {
     // An endpoint of each API an adapter speaks (MCR-408)
     // The endpoint's own home (`harness::endpoint_home`)
     const HOME: &str = "/cfg/endpoint-homes/agent-local";
+    /// An endpoint session's checked folder, entered before `env -i`
+    const CWD: &str = "/work/my repo";
     let endpoint = |api: crate::inference::Api| crate::inference::Resolved {
         endpoint: crate::inference::Endpoint { id: "local".into(), name: "Local".into(), base_url: if api == crate::inference::Api::AnthropicMessages { "http://127.0.0.1:11434" } else { "http://127.0.0.1:11434/v1" }.into(), api, models: vec!["qwen3:8b".into(), "org/coder@q4".into()], default_model: Some("qwen3:8b".into()), keyed: false },
         model: "qwen3:8b".into(),
@@ -149,7 +151,7 @@ fn record() -> String {
         launch(&mut out, "tmpdir", &Launch { tmpdir: Some("/tmp/mcr-s"), ..base });
         for api in a.envelope().inference {
             let r = endpoint(*api);
-            launch(&mut out, &format!("endpoint {}", api.as_str()), &Launch { inference: Some(&r), home: Some(HOME), ..base });
+            launch(&mut out, &format!("endpoint {}", api.as_str()), &Launch { inference: Some(&r), home: Some(HOME), cwd: Some(CWD), ..base });
             // A role that names the endpoint and one of its models
             // The bare profile where the seed has no role for the agent (Qwen Code); for an
             // agent with no bare profile either (OpenCode, which takes no mode), Claude's
@@ -160,7 +162,7 @@ fn record() -> String {
             if let Some(mut p) = role {
                 p.inference = crate::profiles::Inference { endpoint: Some("local".into()), model: Some("org/coder@q4".into()), ..Default::default() };
                 let r = crate::inference::Resolved { model: "org/coder@q4".into(), ..endpoint(*api) };
-                launch(&mut out, &format!("endpoint {} in {}", api.as_str(), p.id), &Launch { agent: Some(&p), inference: Some(&r), home: Some(HOME), ..base });
+                launch(&mut out, &format!("endpoint {} in {}", api.as_str(), p.id), &Launch { agent: Some(&p), inference: Some(&r), home: Some(HOME), cwd: Some(CWD), ..base });
             }
         }
         if let Some(b) = crate::profiles::bare(id) {
