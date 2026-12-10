@@ -12738,7 +12738,9 @@ mod tests {
         std::fs::write(dir.join("auto-mode.json"), br#"{"roots":["~/work"]}"#).unwrap();
         let person = br#"{"projects":{},"existing":42}"#;
         std::fs::write(home.join(".claude.json"), person).unwrap();
-        let settings = Settings { endpoints: vec![endpoint("lab", Api::OpenaiResponses), endpoint("msgs", Api::AnthropicMessages)], defaults: BTreeMap::from([("codex".into(), "lab".into()), ("claude".into(), "msgs".into())]) };
+        let settings = Settings { endpoints: vec![endpoint("lab", Api::OpenaiResponses), endpoint("msgs", Api::AnthropicMessages), endpoint("chat", Api::OpenaiChat)], defaults: BTreeMap::from([("codex".into(), "lab".into()), ("claude".into(), "msgs".into()), ("opencode".into(), "chat".into())]) };
+        // The person's skills: a documented limit, never a refusal (owner, 10 Dec 2026)
+        std::fs::create_dir_all(home.join(".agents/skills/close-out")).unwrap();
         std::fs::write(dir.join(crate::inference::FILE), serde_json::to_vec(&settings).unwrap()).unwrap();
         let events = Arc::new(Mutex::new(Vec::<String>::new()));
         let (spawned, server) = codex_root_runner(&dir, events.clone());
@@ -12763,6 +12765,14 @@ mod tests {
         assert!(checked[0].contains(&format!("export CODEX_HOME={} && exec probe", sh(&codex_home.display().to_string()))), "{checked:?}");
         let recorded = |id: &Value| lock(&h.store).sessions.get(id.as_str().unwrap()).and_then(|t| t.endpoint_home.clone());
         assert_eq!((recorded(&claude["id"]).as_deref(), recorded(&codex["id"]).as_deref()), (Some("claude-msgs"), Some("codex-lab")));
+        // OpenCode too, below a home whose `.agents` holds skills
+        let opencode = h.tool("session_create", &json!({"profile": "opencode", "cwd": repo})).unwrap();
+        assert_eq!(recorded(&opencode["id"]).as_deref(), Some("opencode-chat"));
+        // A `.opencode` above the project still refuses, by name, before anything starts
+        std::fs::create_dir(home.join(".opencode")).unwrap();
+        let why = h.tool("session_create", &json!({"profile": "opencode", "cwd": repo})).unwrap_err();
+        assert!(why.contains(&home.join(".opencode").display().to_string()), "{why}");
+        std::fs::remove_dir(home.join(".opencode")).unwrap();
 
         // A conversation of that home resumes on its endpoint, one of the person's on none
         let rollout = |at: &Path, id: &str| {
@@ -12774,10 +12784,10 @@ mod tests {
         rollout(&codex_home, on_lab);
         h.tool("session_create", &json!({"resume": on_lab})).unwrap();
         let line = |i: usize| lock(&spawned)[i].to_string();
-        assert!(line(2).contains("CODEX_HOME") && line(2).contains(on_lab), "{}", line(2));
+        assert!(line(3).contains("CODEX_HOME") && line(3).contains(on_lab), "{}", line(3));
         rollout(&home.join(".codex"), own);
         h.tool("session_create", &json!({"resume": own})).unwrap();
-        assert!(!line(3).contains("CODEX_HOME") && line(3).contains(own), "{}", line(3));
+        assert!(!line(4).contains("CODEX_HOME") && line(4).contains(own), "{}", line(4));
         stop_test_runner(&dir, server);
     }
 

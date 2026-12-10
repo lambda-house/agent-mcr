@@ -1400,25 +1400,6 @@ impl Adapter for Codex {
     fn home_dirs(&self) -> &'static [&'static str] {
         &[CODEX_DIR]
     }
-    /// codex-cli 0.174 adds `~/.agents/skills` of the real home as a user
-    /// skill root, whatever `CODEX_HOME` is, and puts each skill's name,
-    /// description and path into its first prompt. No setting leaves that
-    /// root out (`skip_host_skill_discovery` does not; checked with
-    /// `codex debug prompt-input`, 10 Dec 2026), so an endpoint launch is
-    /// refused while it holds anything (review of af7820e)
-    fn endpoint_refusal(&self, _cwd: &Path, home: &Path) -> Result<(), String> {
-        let skills = home.join(".agents/skills");
-        let holds = match std::fs::read_dir(&skills) {
-            Ok(mut entries) => entries.next().is_some(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            // Unreadable: fail closed
-            Err(_) => true,
-        };
-        match holds {
-            true => Err(format!("Codex would put your skills in {} into its first prompt to the endpoint, and no setting leaves them out. Move them, or start this session without an endpoint", skills.display())),
-            false => Ok(()),
-        }
-    }
     /// Codex takes one `developer_instructions` value: the operator's own, if set, stays
     fn takes_note(&self, home: &Path) -> bool {
         !std::fs::read_to_string(home.join(".codex/config.toml")).is_ok_and(|c| c.lines().any(|l| l.trim_start().starts_with("developer_instructions")))
@@ -2257,21 +2238,6 @@ mod tests {
                 assert!(!env.contains_key("TZ"), "an unset kept variable stays unset");
             }
         }
-    }
-
-    /// Codex reads `~/.agents/skills` of the real home on any `CODEX_HOME`:
-    /// an endpoint launch is refused while it holds anything (review of af7820e)
-    #[test]
-    fn a_codex_endpoint_launch_is_refused_while_the_person_has_user_skills() {
-        let home = tempfile::tempdir().unwrap();
-        let cwd = home.path().join("work");
-        assert_eq!(Codex.endpoint_refusal(&cwd, home.path()), Ok(()));
-        std::fs::create_dir_all(home.path().join(".agents/skills")).unwrap();
-        assert_eq!(Codex.endpoint_refusal(&cwd, home.path()), Ok(()));
-        std::fs::create_dir(home.path().join(".agents/skills/close-out")).unwrap();
-        assert!(Codex.endpoint_refusal(&cwd, home.path()).unwrap_err().contains(".agents/skills"));
-        // The other agents leave it to the launch
-        assert_eq!(Claude.endpoint_refusal(&cwd, home.path()), Ok(()));
     }
 
     /// On an endpoint launch the endpoint's model is the only model: a

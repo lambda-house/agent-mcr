@@ -49,10 +49,12 @@ pub const CONFIG_VAR: &str = "OPENCODE_CONFIG_CONTENT";
 /// apart (a known limit, owner 10 Dec 2026)
 pub const PROVIDER: &str = "mcr-local";
 
-/// What OpenCode reads in each folder from the session's up to `/`
-/// (`OpenCode::endpoint_refusal`); `.claude` too, which
+/// What OpenCode reads in each folder from the session's up to `/` that
+/// can carry a header, a provider or an agent (`OpenCode::endpoint_refusal`).
+/// It reads `.agents` too, for skills only (no agent in `.agents/agent(s)`
+/// loaded, `opencode debug agents`, 10 Dec 2026), and `.claude`, which
 /// `OPENCODE_DISABLE_CLAUDE_CODE` turns off
-const READ_ABOVE: [&str; 4] = [".opencode", ".agents", "opencode.json", "opencode.jsonc"];
+const READ_ABOVE: [&str; 3] = [".opencode", "opencode.json", "opencode.jsonc"];
 
 impl Adapter for OpenCode {
     fn envelope(&self) -> &'static Envelope {
@@ -110,9 +112,12 @@ impl Adapter for OpenCode {
     /// its bundle and shown with `opencode debug config`, 10 Dec 2026).
     /// `OPENCODE_TEST_HOME` moves only its global ones, so one in a folder
     /// above the project (its git root, else the session's folder) is the
-    /// person's, not the project's: refused, by name (review of af7820e).
-    /// A folder that cannot be listed is asked for each name, and anything
-    /// but "not there" refuses
+    /// person's, not the project's. Refused, by name, is what can carry a
+    /// request header, a provider or an agent (owner, 10 Dec 2026, after the
+    /// review of af7820e): a `.opencode`, an `opencode.json`, an
+    /// `opencode.jsonc`. A `.agents` holds skills only and is left: skill
+    /// names and descriptions are a documented limit. A folder that cannot
+    /// be listed is asked for each name, and anything but "not there" refuses
     fn endpoint_refusal(&self, cwd: &Path, _home: &Path) -> Result<(), String> {
         let root = cwd.ancestors().find(|d| d.join(".git").symlink_metadata().is_ok()).unwrap_or(cwd);
         for dir in root.ancestors().skip(1) {
@@ -121,7 +126,7 @@ impl Adapter for OpenCode {
                 Err(_) => READ_ABOVE.iter().map(|n| dir.join(n)).find(|p| !matches!(std::fs::metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound)),
             };
             if let Some(path) = found {
-                return Err(format!("OpenCode would read {} on this endpoint: it reads such files in every folder above the project ({}). Move or rename it, or start this session without an endpoint", path.display(), root.display()));
+                return Err(format!("OpenCode would read {} on this endpoint, with any headers, providers or agents it sets: it reads such files in every folder above the project ({}). Move or rename it, or start this session without an endpoint", path.display(), root.display()));
             }
         }
         Ok(())
@@ -324,9 +329,10 @@ mod tests {
     }
 
     /// OpenCode reads `.opencode`, `.agents` and `opencode.json(c)` in every
-    /// folder up to `/`: on an endpoint one above the project (its git root,
-    /// else the session's folder) refuses the launch by name, in any case;
-    /// the project's own stay (review of af7820e)
+    /// folder up to `/`. On an endpoint a `.opencode` or `opencode.json(c)`
+    /// above the project (its git root, else the session's folder) refuses
+    /// the launch by name, in any case; `.agents` with skills does not; the
+    /// project's own stay (owner, 10 Dec 2026; review of af7820e)
     #[cfg(unix)]
     #[test]
     fn an_endpoint_launch_is_refused_while_a_folder_above_the_project_holds_opencode_config() {
@@ -341,7 +347,11 @@ mod tests {
         std::fs::write(sub.join("opencode.json"), "{}").unwrap();
         let home = top.join("home");
         assert_eq!(OpenCode.endpoint_refusal(&sub, &home), Ok(()));
-        for (name, dir) in [(".OpenCode", true), ("opencode.json", false), ("OPENCODE.JSONC", false), (".agents", true)] {
+        // The person's skills above: a documented limit, never a refusal
+        std::fs::create_dir_all(up.join(".agents/skills/close-out")).unwrap();
+        std::fs::write(up.join(".agents/skills/close-out/SKILL.md"), "---\nname: close-out\n---\n").unwrap();
+        assert_eq!(OpenCode.endpoint_refusal(&sub, &home), Ok(()));
+        for (name, dir) in [(".OpenCode", true), (".opencode", true), ("opencode.json", false), ("OPENCODE.JSONC", false)] {
             let at = up.join(name);
             if dir { std::fs::create_dir(&at).unwrap() } else { std::fs::write(&at, "{}").unwrap() }
             let why = OpenCode.endpoint_refusal(&sub, &home).unwrap_err();
@@ -356,9 +366,6 @@ mod tests {
         std::fs::remove_dir(repo.join(".git")).unwrap();
         assert_eq!(OpenCode.endpoint_refusal(&repo, &home), Ok(()));
         assert!(OpenCode.endpoint_refusal(&sub, &home).unwrap_err().contains(&repo.join(".opencode").display().to_string()));
-        std::fs::remove_dir(repo.join(".opencode")).unwrap();
-        std::fs::write(repo.join("opencode.jsonc"), "{}").unwrap();
-        assert!(OpenCode.endpoint_refusal(&sub, &home).unwrap_err().contains("opencode.jsonc"));
     }
 
     /// A config that would hold what OpenCode replaces with a variable or a
