@@ -257,6 +257,11 @@ pub struct Surface {
     /// A temporary folder of its own as `TMPDIR` on macOS (MCR-243): its OS
     /// sandbox may write its `TMPDIR`
     pub private_tmp: bool,
+    /// A profile may leave out its mode, and then runs on the bare rung with
+    /// the bare launch's guards: the agents whose profile could not set a
+    /// mode before MCR-407 (OpenCode, Antigravity), so a roles.yaml written
+    /// for them still loads (MCR-407 B)
+    pub mode_optional: bool,
     /// The rungs an auto-mode root promotes to its Auto rung (MCR-152,
     /// MCR-160): only where the operator configured a root
     pub promotes_under_root: &'static [Rung],
@@ -283,6 +288,16 @@ impl Surface {
     pub fn bare_word(&self) -> Option<&'static str> {
         self.bare.and_then(|r| self.word(r))
     }
+    /// The rung a profile's mode runs on: its word's, or without one the
+    /// bare rung where the mode may be left out (`mode_optional`); never Auto
+    /// by default
+    pub fn rung_of_mode(&self, mode: Option<&str>) -> Option<Rung> {
+        match mode {
+            Some(m) => self.rung(m),
+            None if self.mode_optional => self.bare.filter(|r| *r < Rung::Auto),
+            None => None,
+        }
+    }
 }
 
 /// The surface of a program the harness sets nothing of (a terminal)
@@ -295,6 +310,7 @@ pub const NO_SURFACE: Surface = Surface {
     guard: Guard::None,
     sandbox: false,
     private_tmp: false,
+    mode_optional: false,
     promotes_under_root: &[],
     under_root: UnderRoot::Nothing,
     supervision: false,
@@ -578,7 +594,7 @@ mod tests {
             }
             assert!(s.promotes_under_root.is_empty() || s.word(Rung::Auto).is_some(), "{}", a.id());
         }
-        assert_eq!(conform(crate::agents::adapter("opencode").envelope()).contains(&Gap::Permissions), false);
+        assert!(!conform(crate::agents::adapter("opencode").envelope()).contains(&Gap::Permissions));
     }
 
     /// How the config folder's guard reaches each agent; Antigravity's is a

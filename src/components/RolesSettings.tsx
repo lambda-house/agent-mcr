@@ -298,8 +298,8 @@ function RoleForm({ name, def, info, agents, endpoints: read, file, busy, cleare
     <h4>Permissions</h4>
     {a && (a.modes.length
       ? <Field label="Mode">
-          <select aria-label="Mode" value={p.mode ?? ''} disabled={busy} onChange={e => perm({ mode: e.target.value })}>
-            {!p.mode && <option value="">Choose</option>}
+          <select aria-label="Mode" value={p.mode ?? ''} disabled={busy} onChange={e => perm({ mode: e.target.value || undefined })}>
+            {a.modeOptional && a.bareMode ? <option value="">{a.bareMode} (adapter default)</option> : !p.mode && <option value="">Choose</option>}
             {p.mode && !modes.includes(p.mode) && <option value={p.mode}>{p.mode}</option>}
             {modes.map(m => <option key={m} value={m}>{m}</option>)}
           </select>

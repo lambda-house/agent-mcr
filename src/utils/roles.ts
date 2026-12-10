@@ -20,6 +20,10 @@ export const MODE_SAYS: Record<string, string> = {
   acceptEdits: 'Edits files in its folder without asking. Commands still ask.',
   'auto-edit': 'Edits files in its folder without asking. Commands still ask.',
   'workspace-write': 'Edits files and runs commands inside its folder without asking. Anything outside asks.',
+  // OpenCode and Antigravity (MCR-407)
+  ask: 'Asks you before every edit and every command.',
+  edit: 'Edits files in its folder without asking. Commands, the web and files outside its folder ask.',
+  'accept-edits': 'Edits files in its folder without asking. Commands still ask.',
 };
 
 /** A role's or skill's name: lower-case letters, digits and '-', at most 40 */
@@ -73,7 +77,11 @@ export function onAgent(name: string, def: RoleDef, a: RoleAgent, endpoints: Inf
   if (next.fallback_model && !a.fallbackModel) { delete next.fallback_model; cleared.push('fallback model'); }
   if (next.effort && !a.efforts.includes(next.effort)) { delete next.effort; cleared.push('effort'); }
   const modes = roleModes(name, a);
-  if (!p.mode || !modes.includes(p.mode)) {
+  if (a.modeOptional && p.mode && !modes.includes(p.mode)) {
+    // Left out, the mode is its bare rung (MCR-407)
+    cleared.push(`mode (now ${a.bareMode ?? 'its default'})`);
+    delete p.mode;
+  } else if (!a.modeOptional && (!p.mode || !modes.includes(p.mode))) {
     if (p.mode) cleared.push(modes.length ? `mode (now ${modes[0]})` : 'mode');
     if (modes.length) p.mode = modes[0]; else delete p.mode;
   }
@@ -117,6 +125,7 @@ export function inShort(name: string, def: RoleDef, a: RoleAgent | undefined, de
   // A mode the Supervisor never takes (plan, auto) refuses the role: the built-in Claude Supervisor starts instead,
   // and the summary says so rather than promise the mode (review r35)
   if (name === SUPERVISOR && p.mode && !roleModes(name, a).includes(p.mode)) out.push(`The Supervisor never starts in the mode ${p.mode}: this role is refused, and the built-in Claude Code Supervisor starts instead, editing files in its folder without asking.`);
+  else if (!p.mode && a.modeOptional && a.bareMode) out.push(`Starts in the mode ${a.bareMode}, its default.`);
   else out.push(p.mode && MODE_SAYS[p.mode] ? MODE_SAYS[p.mode] : p.mode ? `Starts in the mode ${p.mode}.` : `${a.label} is started as its own settings say. A role cannot set how it asks.`);
   // The Supervisor never starts in plan mode (roles.rs drops it): no promise of a plan (review r33, 2)
   if (p.plan_first && a.planFirst && name !== SUPERVISOR) out.push('Shows you its plan before it starts.');

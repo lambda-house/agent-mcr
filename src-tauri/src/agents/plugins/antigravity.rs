@@ -37,6 +37,8 @@ pub static ENVELOPE: Envelope = Envelope {
         guard: Guard::None,
         sandbox: false,
         private_tmp: false,
+        // A role from before MCR-407 has no mode: it runs on accept-edits
+        mode_optional: true,
         promotes_under_root: &[],
         under_root: UnderRoot::Nothing,
         supervision: false,
@@ -77,7 +79,7 @@ impl Adapter for Antigravity {
             return Err("antigravity takes no model, effort or tool list from a profile".into());
         }
         let surface = ENVELOPE.surface;
-        let word = p.permissions.mode.as_deref().and_then(|m| surface.rung(m)).filter(|r| *r < Rung::Auto).and_then(|r| surface.word(r));
+        let word = surface.rung_of_mode(p.permissions.mode.as_deref()).filter(|r| *r < Rung::Auto).and_then(|r| surface.word(r));
         Ok(vec!["--mode".into(), word.ok_or("antigravity takes plan or accept-edits")?.into()])
     }
     /// Its status line says "? for shortcuts" only at the input box: a turn

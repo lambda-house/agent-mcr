@@ -85,8 +85,8 @@ fn facts(out: &mut String, a: &dyn Adapter) {
     );
     let _ = writeln!(
         out,
-        "ladder: rungs={:?} bare={:?} tools={:?} mcp_preapprove={} guard={:?} sandbox={} promotes_under_root={:?} under_root={:?}",
-        s.rungs, s.bare, s.tools, s.mcp_preapprove, s.guard, s.sandbox, s.promotes_under_root, s.under_root
+        "ladder: rungs={:?} bare={:?} mode_optional={} tools={:?} mcp_preapprove={} guard={:?} sandbox={} promotes_under_root={:?} under_root={:?}",
+        s.rungs, s.bare, s.mode_optional, s.tools, s.mcp_preapprove, s.guard, s.sandbox, s.promotes_under_root, s.under_root
     );
     let _ = writeln!(
         out,

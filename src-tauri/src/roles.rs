@@ -462,7 +462,7 @@ pub fn agents() -> Vec<serde_json::Value> {
             serde_json::json!({
                 "id": a.id(), "label": a.profile().label,
                 "supervises": a.can_supervise(), "takesTasks": level >= profiles::Level::C2,
-                "model": can.model, "fallbackModel": can.fallback_model, "efforts": can.efforts, "modes": a.envelope().surface.words(), "tools": a.envelope().surface.tools.deny, "toolsOnly": a.envelope().surface.tools.only, "planFirst": can.plan_first,
+                "model": can.model, "fallbackModel": can.fallback_model, "efforts": can.efforts, "modes": a.envelope().surface.words(), "bareMode": a.envelope().surface.bare_word(), "modeOptional": a.envelope().surface.mode_optional, "tools": a.envelope().surface.tools.deny, "toolsOnly": a.envelope().surface.tools.only, "planFirst": can.plan_first,
                 "inference": a.envelope().inference,
             })
         })

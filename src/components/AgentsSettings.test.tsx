@@ -42,7 +42,10 @@ describe('Settings → Agents (MCR-406)', () => {
   });
 
   it('says each level and what an agent still lacks', () => {
-    expect(agentFacts(agentInfo('antigravity')!)).toContain('starts in accept-edits, no modes a role can set');
+    // Its rungs a role may name, never Auto (MCR-407)
+    expect(agentFacts(agentInfo('antigravity')!)).toContain('modes plan, accept-edits (starts in accept-edits)');
+    expect(agentFacts(agentInfo('opencode')!)).toContain('modes read-only, ask, edit (starts in edit)');
+    expect(agentFacts(agentInfo('claude')!)).toContain('modes plan, manual, acceptEdits (starts in acceptEdits)');
     const agy = agentInfo('antigravity')!;
     expect(agentFacts(agy)).toContain(`level ${agy.level}`);
     for (const gap of agy.gaps) expect(agentFacts(agy)).toContain(GAP_TEXT[gap]);

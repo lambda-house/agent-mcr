@@ -6,7 +6,9 @@ const agent = (id: string, over: Partial<RoleAgent> = {}): RoleAgent => ({
   id, label: id === 'claude' ? 'Claude Code' : id === 'codex' ? 'Codex' : id, supervises: id === 'claude', takesTasks: ['claude', 'codex', 'qwen'].includes(id),
   model: ['claude', 'codex', 'qwen'].includes(id), fallbackModel: ['claude', 'qwen'].includes(id),
   efforts: id === 'claude' ? ['low', 'medium', 'high', 'xhigh', 'max'] : id === 'codex' ? ['low', 'medium', 'high', 'xhigh'] : [],
-  modes: id === 'claude' ? ['plan', 'manual', 'acceptEdits', 'auto'] : id === 'codex' ? ['read-only', 'workspace-write'] : [],
+  modes: id === 'claude' ? ['plan', 'manual', 'acceptEdits', 'auto'] : id === 'codex' ? ['read-only', 'workspace-write'] : id === 'opencode' ? ['read-only', 'ask', 'edit'] : id === 'antigravity' ? ['plan', 'accept-edits', 'auto'] : [],
+  bareMode: ({ claude: 'acceptEdits', codex: 'workspace-write', opencode: 'edit', antigravity: 'accept-edits' } as Record<string, string>)[id] ?? null,
+  modeOptional: id === 'opencode' || id === 'antigravity',
   tools: id === 'claude', planFirst: id === 'claude', ...over,
 });
 const lead: RoleDef = { label: 'Lead', rules: 'lead', agent: 'claude', model: 'opus', effort: 'max', permissions: { mode: 'acceptEdits', plan_first: true, push: 'delivery', deny_sets: ['force-push'] } };
@@ -25,6 +27,18 @@ describe('roles form', () => {
     const opencode = onAgent('implementer', { agent: 'claude', rules: 'implementer', limits: { max_executors: 2 } }, agent('opencode'));
     expect(opencode.def.limits?.max_executors).toBeUndefined();
     expect(opencode.cleared).toContain('executors');
+  });
+
+  it('leaves the mode out on OpenCode and Antigravity, where it is the bare rung, and says so (MCR-407)', () => {
+    const onOpencode = onAgent('notes', { agent: 'claude', permissions: { mode: 'acceptEdits' } }, agent('opencode'));
+    expect(onOpencode.def.permissions?.mode).toBeUndefined();
+    expect(onOpencode.cleared).toContain('mode (now edit)');
+    // A rung of its own stays
+    expect(onAgent('notes', { agent: 'claude', permissions: { mode: 'plan' } }, agent('antigravity')).def.permissions?.mode).toBe('plan');
+    expect(inShort('notes', { agent: 'opencode' }, agent('opencode'), false)).toContain('Starts in the mode edit, its default.');
+    expect(inShort('notes', { agent: 'antigravity' }, agent('antigravity'), false)).toContain('Starts in the mode accept-edits, its default.');
+    // Every other agent gets a mode, as before
+    expect(onAgent('notes', { agent: 'opencode' }, agent('codex')).def.permissions?.mode).toBe('read-only');
   });
 
   it('keeps an endpoint where the next agent speaks its API, and its model with it (MCR-408)', () => {

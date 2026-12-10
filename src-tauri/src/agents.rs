@@ -404,7 +404,7 @@ impl<'a> Launch<'a> {
     fn rung_word(&self) -> Option<&'static str> {
         let surface = adapter(self.profile).envelope().surface;
         let p = self.line_profile()?;
-        let rung = surface.rung(p.permissions.mode.as_deref()?)?;
+        let rung = surface.rung_of_mode(p.permissions.mode.as_deref())?;
         surface.word(rung)
     }
 }
@@ -907,6 +907,7 @@ pub static CLAUDE_ENVELOPE: Envelope = Envelope {
         sandbox: false,
         private_tmp: false,
         // The root promotes acceptEdits and manual; plan keeps its mode (MCR-160)
+        mode_optional: false,
         promotes_under_root: &[Rung::Ask, Rung::Edit],
         under_root: UnderRoot::Nothing,
         supervision: true,
@@ -944,6 +945,7 @@ pub static CODEX_ENVELOPE: Envelope = Envelope {
         guard: Guard::Sandbox,
         sandbox: true,
         private_tmp: true,
+        mode_optional: false,
         promotes_under_root: &[],
         under_root: UnderRoot::Sockets,
         supervision: false,
@@ -987,6 +989,7 @@ pub static QWEN_ENVELOPE: Envelope = Envelope {
         guard: Guard::DenyRules,
         sandbox: false,
         private_tmp: false,
+        mode_optional: false,
         promotes_under_root: &[],
         under_root: UnderRoot::Nothing,
         supervision: false,
@@ -1499,9 +1502,16 @@ impl Adapter for Codex {
     }
     #[cfg(any(unix, test))]
     fn command_line(&self, base: &str, l: &Launch) -> Result<String, String> {
-        let head = base.split(' ').next().unwrap_or(base);
-        // From the profile, a bare line from the bare profile (MCR-407)
-        let flags = self.sandbox_words(l, host_os())?.iter().map(|w| sh(w)).collect::<Vec<_>>().join(" ");
+        let (head, flags) = base.split_once(' ').unwrap_or((base, ""));
+        // From the profile; a bare line keeps its command's own words, which
+        // are its bare profile's (`CODEX_BARE`, the same argv, MCR-407)
+        let worded;
+        let flags = if l.agent.is_some() || l.codex_sockets_on(host_os()) || l.sockets_refused.is_some() {
+            worded = self.sandbox_words(l, host_os())?.iter().map(|w| sh(w)).collect::<Vec<_>>().join(" ");
+            worded.as_str()
+        } else {
+            flags
+        };
         let notify = format!("notify={}", json!([l.exe, "--harness-hook", "codex-notify"]));
         // The harness tools and, while memory is on (MCR-246), the memory server, for this
         // launch only (values are TOML; a JSON string is one)
@@ -3328,7 +3338,7 @@ mod tests {
         assert_eq!(
             line,
             format!(
-                "unset QWEN_CODE; export QWEN_CODE_SYSTEM_DEFAULTS_PATH='/cfg dir/qwen-hooks.json'; exec qwen '--approval-mode' 'auto-edit' '--mcp-config' '/cfg dir/qwen-mcp.json' '--allowed-tools=mcp__mcr' '--allowed-tools=mcp__mcr-memory' '--append-system-prompt' {} '--session-id' '{QWEN_ID}'",
+                "unset QWEN_CODE; export QWEN_CODE_SYSTEM_DEFAULTS_PATH='/cfg dir/qwen-hooks.json'; exec qwen '--approval-mode' 'auto-edit' '--exclude-tools=Edit(//cfg dir/**)' '--exclude-tools=Write(//cfg dir/**)' '--mcp-config' '/cfg dir/qwen-mcp.json' '--allowed-tools=mcp__mcr' '--allowed-tools=mcp__mcr-memory' '--append-system-prompt' {} '--session-id' '{QWEN_ID}'",
                 sh(PEER_NOTE)
             )
         );
@@ -3680,9 +3690,11 @@ mod tests {
         // A path a rule cannot carry gets none, rather than a broken rule
         assert!(config_guard(Path::new("/Users/o'neil/cfg")).is_empty());
         assert!(config_guard(Path::new("relative")).is_empty());
-        // A bare launch is today's line: no guard
+        // A bare launch carries the guard too, as every launch goes through a
+        // profile (MCR-407); on Unix only, as the rules are
         let bare = Launch { profile: "claude", settings: "/cfg/claude-hooks.json", ..Default::default() };
-        assert!(!shell_words(&command_line(&bare).unwrap()).iter().any(|w| w.starts_with("Edit(")));
+        let words = with_host_os("macos", || shell_words(&command_line(&bare).unwrap()));
+        assert!(words.windows(3).any(|w| w == ["--disallowedTools", "Edit(//cfg/**)", "Write(//cfg/**)"]), "{words:?}");
     }
 
     /// MCR-414: every Claude launch, whatever its profile, mode or root,
@@ -3805,9 +3817,10 @@ mod tests {
                 assert_eq!(unix[1], p.adapter);
             }
         }
-        // A bare launch is today's line with the harness rules (MCR-414)
-        let bare = command_line(&Launch { profile: "claude", settings: "/s", ..Default::default() }).unwrap();
-        assert!(bare.starts_with("exec claude --permission-mode acceptEdits '--allowedTools' 'mcp__mcr' --settings"), "{bare}");
+        // A bare launch is its adapter's bare profile with the harness rules
+        // (MCR-414) and the guard (MCR-407)
+        let bare = with_host_os("macos", || command_line(&Launch { profile: "claude", settings: "/cfg/s", ..Default::default() })).unwrap();
+        assert!(bare.starts_with("exec claude '--permission-mode' 'acceptEdits' '--disallowedTools' 'Edit(//cfg/**)' 'Write(//cfg/**)' '--allowedTools' 'mcp__mcr' --settings"), "{bare}");
         assert_eq!(&windows_args(&Launch { profile: "codex", exe: "/x", ..Default::default() }).unwrap()[1..5], ["--sandbox", "workspace-write", "--ask-for-approval", "on-request"]);
     }
 
@@ -4055,6 +4068,11 @@ mod tests {
                 }
                 assert!(!line.contains("mcp__supervisor") && !line.contains("terminal_write") && !env.contains("terminal_write"), "{}", a.id());
             }
+            // Codex's bare line keeps its command's words: they are its bare
+            // profile's sandbox words
+            let bare = crate::profiles::bare("codex").unwrap().profile;
+            assert_eq!(Codex.envelope().command, format!("codex {}", CODEX_BARE.join(" ")));
+            assert_eq!(Codex.profile_words(&bare).unwrap()[..4], CODEX_BARE);
             // On Windows no path rule is passed (`config_guard`), as before
             let (settings, mcp) = Claude.file_names(false, true);
             let (settings, mcp) = (format!("/cfg/{settings}"), format!("/cfg/{mcp}"));
@@ -4134,6 +4152,35 @@ mod tests {
             for refused in ["auto", "--auto", "yolo", "allow"] {
                 assert!(parse(refused).is_err(), "{refused}");
             }
+        });
+    }
+
+    /// MCR-407 B: a role without a mode on OpenCode or Antigravity starts on
+    /// the bare rung with every guard the bare launch carries, and its
+    /// effective mode says it is the default
+    #[test]
+    fn a_role_without_a_mode_starts_like_the_bare_launch() {
+        with_host_os("macos", || {
+            for a in adapters().filter(|a| a.envelope().surface.mode_optional) {
+                let p = crate::profiles::parse(&format!("id = \"custom@old\"\nversion = 1\nrole = \"custom\"\nadapter = \"{}\"\n", a.id()), crate::profiles::Origin::Operator).unwrap();
+                let (settings, mcp) = a.file_names(false, true);
+                let (settings, mcp) = (format!("/cfg/{settings}"), format!("/cfg/{mcp}"));
+                let bare = bare_of(a.id(), &settings, &mcp);
+                let role = Launch { agent: Some(&p), ..bare_of(a.id(), &settings, &mcp) };
+                assert_eq!(role.rung_word(), a.envelope().surface.bare_word(), "{}", a.id());
+                assert_eq!(command_line(&role).unwrap(), command_line(&bare).unwrap(), "{}", a.id());
+                assert_eq!(a.env(&role), a.env(&bare), "{}", a.id());
+                assert_eq!(windows_args(&role).unwrap(), windows_args(&bare).unwrap(), "{}", a.id());
+                let word = a.envelope().surface.bare_word().unwrap();
+                assert_eq!(role.effective_mode(&[]), Some(format!("{word} (adapter default)")), "{}", a.id());
+            }
+            // The guard is there: OpenCode's block, Antigravity's accept-edits
+            let p = crate::profiles::parse("id = \"custom@old\"\nversion = 1\nrole = \"custom\"\nadapter = \"opencode\"\n", crate::profiles::Origin::Operator).unwrap();
+            let l = Launch { profile: "opencode", exe: "/x/mcr", settings: "/cfg/opencode-plugin/index.js", agent: Some(&p), ..Default::default() };
+            assert_eq!(crate::agents::plugins::opencode_permission(&l)["edit"], json!({ "*": "allow", "/cfg/**": "deny" }));
+            let p = crate::profiles::parse("id = \"custom@old\"\nversion = 1\nrole = \"custom\"\nadapter = \"antigravity\"\n", crate::profiles::Origin::Operator).unwrap();
+            let l = Launch { profile: "antigravity", exe: "/x/mcr", agent: Some(&p), ..Default::default() };
+            assert!(command_line(&l).unwrap().starts_with("exec agy --mode accept-edits"));
         });
     }
 }

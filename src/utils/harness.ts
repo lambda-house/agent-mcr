@@ -71,6 +71,10 @@ export interface RoleAgent {
   tools: boolean;
   /** Takes a list of the only tools it has; absent from an older service: as `tools` */
   toolsOnly?: boolean;
+  /** The mode its bare line starts in; absent from an older service */
+  bareMode?: string | null;
+  /** A role may leave its mode out and runs on `bareMode` (OpenCode, Antigravity; MCR-407) */
+  modeOptional?: boolean;
   planFirst: boolean;
   /** The endpoint APIs it speaks (MCR-408); absent from an older service: none */
   inference?: InferenceApi[];

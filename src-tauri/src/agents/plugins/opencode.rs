@@ -44,6 +44,8 @@ pub static ENVELOPE: Envelope = Envelope {
         guard: Guard::Permission,
         sandbox: false,
         private_tmp: false,
+        // A role from before MCR-407 has no mode: it runs on edit
+        mode_optional: true,
         promotes_under_root: &[],
         under_root: UnderRoot::Nothing,
         supervision: false,
@@ -174,7 +176,7 @@ impl Adapter for OpenCode {
         if (i.model.is_some() && i.endpoint.is_none()) || i.fallback_model.is_some() || i.effort.is_some() || !p.tools.deny.is_empty() || p.tools.only.is_some() {
             return Err("opencode takes no model of its own, effort or tool list from a profile".into());
         }
-        match p.permissions.mode.as_deref().and_then(|m| ENVELOPE.surface.rung(m)) {
+        match ENVELOPE.surface.rung_of_mode(p.permissions.mode.as_deref()) {
             Some(r) if r < Rung::Auto => Ok(Vec::new()),
             _ => Err("opencode takes read-only, ask or edit".into()),
         }
