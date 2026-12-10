@@ -676,9 +676,19 @@ pub trait Adapter: Sync {
     }
     /// Positive proof that the agent's input box is on screen and empty
     /// (MCR-122): a hold for an unsent line that is not there ends. False
-    /// when unsure; an agent whose empty box shows suggestions cannot say
+    /// when unsure; an agent whose empty box shows suggestions cannot say,
+    /// unless it draws them faint and is asked with faint cells marked
+    /// (`Signals::faint_placeholder`, MCR-355)
     fn empty_input_box(&self, _screen: &str) -> bool {
         false
+    }
+    /// The line of the screen the input box's mark is on, counted from the
+    /// top, and what the box holds, on a screen with faint cells marked
+    /// (`faint_placeholder`, MCR-355): a box the agent drew after the last
+    /// input is on the line it was on at that input and differs (reviews
+    /// r6, r7). None: no box seen, or an agent that does not say
+    fn marked_box_line(&self, _screen: &str) -> Option<(usize, String)> {
+        None
     }
     /// The agent's input box is on screen with text in it (MCR-154): an
     /// unsent line, or a suggestion the agent draws there. Only for saying
@@ -791,7 +801,7 @@ pub static CLAUDE_ENVELOPE: Envelope = Envelope {
     screen: Screen::Own,
     install: Install { docs: Some(crate::agent_install::CLAUDE_DOCS), version: true },
     channel: Channel::Stable,
-    signals: Signals { state: State::HooksFromStart, prompt: Prompt::Hooks, conversation: Conversation::AtLaunch, empty_box: true, child_dialogs_outlive_turn: false, nested: None, title_prefix: None },
+    signals: Signals { state: State::HooksFromStart, prompt: Prompt::Hooks, conversation: Conversation::AtLaunch, empty_box: true, faint_placeholder: false, child_dialogs_outlive_turn: false, nested: None, title_prefix: None },
     intake: Intake { mcp: Mcp::File, note: Note::SystemPrompt },
     surface: Surface {
         expresses: Expresses { model: true, fallback_model: true, efforts: &["low", "medium", "high", "xhigh", "max"], modes: &["plan", "manual", "acceptEdits", "auto"], tools: true, plan_first: true },
@@ -819,7 +829,7 @@ pub static CODEX_ENVELOPE: Envelope = Envelope {
     screen: Screen::Own,
     install: Install { docs: Some(crate::agent_install::CODEX_DOCS), version: true },
     channel: Channel::Stable,
-    signals: Signals { state: State::AfterFirstTurn, prompt: Prompt::Screen, conversation: Conversation::Reported, empty_box: false, child_dialogs_outlive_turn: false, nested: None, title_prefix: None },
+    signals: Signals { state: State::AfterFirstTurn, prompt: Prompt::Screen, conversation: Conversation::Reported, empty_box: true, faint_placeholder: true, child_dialogs_outlive_turn: false, nested: None, title_prefix: None },
     intake: Intake { mcp: Mcp::Flags, note: Note::Developer },
     surface: Surface {
         expresses: Expresses { model: true, fallback_model: false, efforts: &["low", "medium", "high", "xhigh"], modes: &["read-only", "workspace-write"], tools: false, plan_first: false },
@@ -852,7 +862,7 @@ pub static QWEN_ENVELOPE: Envelope = Envelope {
     screen: Screen::Own,
     install: Install { docs: Some(crate::agent_install::QWEN_DOCS), version: true },
     channel: Channel::Beta,
-    signals: Signals { state: State::HooksFromStart, prompt: Prompt::Hooks, conversation: Conversation::AtLaunch, empty_box: false, child_dialogs_outlive_turn: true, nested: Some(QWEN_NESTED), title_prefix: Some("Qwen - ") },
+    signals: Signals { state: State::HooksFromStart, prompt: Prompt::Hooks, conversation: Conversation::AtLaunch, empty_box: false, faint_placeholder: false, child_dialogs_outlive_turn: true, nested: Some(QWEN_NESTED), title_prefix: Some("Qwen - ") },
     intake: Intake { mcp: Mcp::File, note: Note::SystemPrompt },
     surface: Surface {
         expresses: Expresses { model: true, fallback_model: true, efforts: &[], modes: &["plan", "default", QWEN_MODE], tools: false, plan_first: false },
@@ -875,7 +885,7 @@ pub static SHELL_ENVELOPE: Envelope = Envelope {
     screen: Screen::Shell,
     install: Install { docs: None, version: false },
     channel: Channel::Stable,
-    signals: Signals { state: State::None, prompt: Prompt::None, conversation: Conversation::None, empty_box: false, child_dialogs_outlive_turn: false, nested: None, title_prefix: None },
+    signals: Signals { state: State::None, prompt: Prompt::None, conversation: Conversation::None, empty_box: false, faint_placeholder: false, child_dialogs_outlive_turn: false, nested: None, title_prefix: None },
     intake: Intake { mcp: Mcp::None, note: Note::Prompt },
     surface: Surface { expresses: Expresses::NONE, bare_mode: None, under_root: UnderRoot::Nothing, private_tmp: false, supervision: false },
     inference: &[],
@@ -1277,10 +1287,20 @@ impl Adapter for Codex {
     fn at_prompt(&self, screen: &str) -> bool {
         screen.contains("for shortcuts") && screen.lines().any(|l| l.starts_with('\u{203a}'))
     }
-    /// As for a task. Codex shows a suggestion in an empty box, so the line
-    /// after the mark proves nothing about emptiness: that is the app's witness
+    /// As for a task. Codex shows a suggestion in an empty box: on the plain
+    /// screen the line after the mark proves nothing about emptiness
     fn input_box(&self, screen: &str) -> bool {
         self.at_prompt(screen)
+    }
+    /// Asked of the screen with faint cells marked (`faint_placeholder`,
+    /// MCR-355): in the box's frame, the mark and its faint placeholder and
+    /// nothing else. Positive proof: Codex draws the placeholder only in an
+    /// empty box, and a line of the operator's is never faint (review r2)
+    fn empty_input_box(&self, screen: &str) -> bool {
+        codex_box_text(screen).is_some_and(|t| t.contains(crate::harness::FAINT_CELL) && t.chars().all(|c| c == crate::harness::FAINT_CELL || c == ' '))
+    }
+    fn marked_box_line(&self, screen: &str) -> Option<(usize, String)> {
+        codex_box_at(screen).map(|(at, text)| (at, text.to_string()))
     }
     /// A new conversation, as codex-cli 0.172 draws it (recorded 2026-11-26):
     /// its banner, nothing said yet, and the line under the input box naming
@@ -1618,6 +1638,43 @@ fn qwen_box_text(screen: &str) -> Option<String> {
         return None;
     }
     Some(prompt[1..].trim().to_string())
+}
+
+/// The text in Codex's input box, read from the visible screen with faint
+/// cells marked (`harness::screen_text_marked`, MCR-355), when the box's
+/// frame is whole. As codex-cli 0.172–0.174 draw it (recorded 2026-12-10),
+/// from the bottom: the hint line, which starts `? for shortcuts` or
+/// `← for agents · ? for shortcuts` and which Codex hides while the box
+/// holds text; right above it the status line (model `·` folder, and a
+/// title); above that one or two blank lines or `─` rules; and above those
+/// the `›` line. The `›` is bold, the placeholder or suggestion after it
+/// faint, typed or recalled text and a `[Pasted Content …]` element
+/// neither. The hint is matched from its start and the status line by its
+/// place, so a folder or a title cannot stand in for either (review r1,
+/// P1). A draft that fills the box can push the footer off the screen and
+/// draw rows of its own in its place (review r2): the frame alone proves
+/// nothing, `empty_input_box` also asks for the faint placeholder. None
+/// when unsure: a menu, an overlay, a frame cut short or drawn otherwise
+fn codex_box_text(screen: &str) -> Option<&str> {
+    codex_box_at(screen).map(|(_, text)| text)
+}
+
+/// `codex_box_text` and the line of the screen its mark is on, counted from the top
+fn codex_box_at(screen: &str) -> Option<(usize, &str)> {
+    let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
+    let hint = lines.iter().rposition(|l| !l.is_empty())?;
+    let h = lines[hint].trim_start();
+    if !(h.starts_with("? for shortcuts") || h.starts_with("\u{2190} for agents \u{b7} ? for shortcuts")) {
+        return None;
+    }
+    let status = hint.checked_sub(1)?;
+    if !lines[status].contains(" \u{b7} ") || lines[status].starts_with('\u{203a}') {
+        return None;
+    }
+    let rule = |l: &str| l.chars().count() >= 20 && l.chars().all(|c| c == '\u{2500}');
+    let gap = lines[..status].iter().rev().take_while(|l| l.trim().is_empty() || rule(l.trim())).count();
+    let at = status.checked_sub(gap + 1)?;
+    ((1..=2).contains(&gap) && lines[at].starts_with('\u{203a}')).then(|| (at, lines[at]['\u{203a}'.len_utf8()..].trim()))
 }
 
 /// Qwen Code's empty input box: the frame of `qwen_box_text`, the prompt
@@ -2490,6 +2547,78 @@ mod tests {
         let menu = "\u{203a} 1. Trust and continue\n  2. Back to Agent Command Center\n  ? for shortcuts\n";
         assert!(!codex.fresh_conversation(menu, "~/work/infra/wt/infra-253-skills"));
         assert!(!Claude.fresh_conversation(&fresh, "~/work/infra/wt/infra-253-skills"));
+    }
+
+    #[test]
+    fn codexs_empty_input_box_is_proved_by_its_faint_placeholder_on_the_marked_screen() {
+        // MCR-355: codex-cli 0.174 as recorded on 10 Dec, rows 4-8 of a 10x100 screen.
+        // The mark bold, the placeholder faint (SGR 2), the model and folder in colour
+        let codex = adapter("codex");
+        assert!(codex.shows_empty_input_box() && codex.faint_placeholder());
+        assert!(!Claude.faint_placeholder() && !Qwen.faint_placeholder() && !Shell.faint_placeholder());
+        let rule = "\u{2500}".repeat(100);
+        let hint = "\x1b[8;3H\x1b[1m\x1b[39;49m\u{2190}\x1b[22m for agents \u{b7} \x1b[1m?\x1b[22m for shortcuts";
+        let frame = |boxed: &str, hint: &str| {
+            let bytes = format!(
+                "\x1b[2J\x1b[1;1H\x1b[1m\u{2022}\x1b[22m Done.\x1b[4;1H\x1b[38;2;128;128;128;49m{rule}\x1b[5;1H\x1b[1m\x1b[39;49m\u{203a}\x1b[22m {boxed}\x1b[0m\x1b[6;1H\x1b[38;2;128;128;128;49m{rule}\x1b[7;1H\x1b[39;49m  \x1b[38;2;246;226;183;49mGPT-6.2-Astra high\x1b[39;49m \u{b7} \x1b[38;2;171;223;167;49m~/work/repo\x1b[0m{hint}\x1b[0m"
+            );
+            (crate::harness::screen_text(bytes.as_bytes(), 10, 100, 60), crate::harness::screen_text_marked(bytes.as_bytes(), 10, 100, 60))
+        };
+        let faint = |n: usize| crate::harness::FAINT_CELL.to_string().repeat(n);
+        // The placeholder (or another suggestion) alone: empty, read on the marked screen only
+        for suggestion in ["Ask Codex to do anything", "Explain this codebase"] {
+            let (plain, marked) = frame(&format!("\x1b[2m{suggestion}"), hint);
+            assert!(plain.contains(suggestion) && marked.contains(&format!("\u{203a} {}\n", faint(suggestion.len()))), "{marked}");
+            assert!(codex.input_box(&marked) && codex.empty_input_box(&marked), "{marked}");
+            assert!(!codex.empty_input_box(&plain));
+        }
+        // The older layout (0.172): a blank line where the rule is
+        let older = format!("\u{203a} {}\n\n  GPT-6.2-Sol high \u{b7} ~/work/repo\n  \u{2190} for agents \u{b7} ? for shortcuts\n", faint(24));
+        assert!(codex.empty_input_box(&older));
+        // Review r2: the frame alone proves nothing. Without the placeholder, a draft that fills the box
+        // and pushes the footer off the screen can draw its own rows where the frame stands
+        assert!(!codex.empty_input_box(&older.replace(&faint(24), "")));
+        assert!(!codex.empty_input_box("\u{203a}\n\n  a \u{b7} b\n  ? for shortcuts\n"));
+        // Text of the operator's beside a faint suggestion, or the mark that only a faint cell may make
+        let (_, marked) = frame("\x1b[0mfix \x1b[2mthe tests", hint);
+        assert!(marked.contains(&faint(9)) && !codex.empty_input_box(&marked), "{marked}");
+        let (_, marked) = frame("\x1b[0m\u{e000}\u{e000}", hint);
+        assert!(!marked.contains(crate::harness::FAINT_CELL) && !codex.empty_input_box(&marked), "{marked}");
+        // Text that is the operator's is never faint: typed, recalled, a pasted block
+        for text in ["\x1b[0mhello", "\x1b[0mreview slice 2", "\x1b[38;5;6;49m[Pasted Content 3000 chars]"] {
+            // Codex hides the hint while the box holds text; with it or without, no proof
+            for h in [hint, ""] {
+                let (_, marked) = frame(text, h);
+                assert!(!codex.empty_input_box(&marked), "{marked}");
+            }
+        }
+        // The frame's own guards (review r3, P2): each screen below carries the faint placeholder after
+        // the mark, so only the frame can refuse it. First the frame whole, at the very top of the screen
+        let r = "\u{2500}".repeat(40);
+        let ph = format!("\u{203a} {}", faint(24));
+        let status = "  GPT-6.2 high \u{b7} ~/work/repo";
+        assert!(codex.empty_input_box(&format!("{ph}\n{r}\n{status}\n  ? for shortcuts\n")));
+        assert!(codex.empty_input_box(&format!("{ph}\n\n{r}\n{status}\n  ? for shortcuts\n")));
+        // A line between the mark and the rule; three gap lines; none; a frame cut short; nothing
+        assert!(!codex.empty_input_box(&format!("{ph}\n  second line\n{r}\n{status}\n  ? for shortcuts\n")));
+        assert!(!codex.empty_input_box(&format!("{ph}\n\n{r}\n\n{status}\n  ? for shortcuts\n")));
+        assert!(!codex.empty_input_box(&format!("{ph}\n{status}\n  ? for shortcuts\n")));
+        assert!(!codex.empty_input_box(&format!("{ph}\n")) && !codex.empty_input_box(&format!("{ph}\n{r}\n{status}\n")));
+        assert!(!codex.empty_input_box(&format!("{r}\n{status}\n  ? for shortcuts\n")) && !codex.empty_input_box(""));
+        // No status line: a menu's second choice, an overlay, a draft's second line in its place
+        assert!(!codex.empty_input_box(&format!("{ph}\n{r}\n  2. Back to Agent Command Center\n  ? for shortcuts\n")));
+        assert!(!codex.empty_input_box(&format!("{ph}\n{r}\n  second line\n  ? for shortcuts\n")));
+        assert!(!codex.empty_input_box(&format!("{ph}\n{r}\n{status}\n  /  for commands     !  for shell commands\n  esc again to edit previous message\n")));
+        // Review r1, P1: a folder or a title that says "for shortcuts" is no hint (the hint hidden, as
+        // Codex hides it while the box holds text), and the hint is matched from its start
+        for title in ["~/work/for shortcuts", "~/work/repo \u{b7} ? for shortcuts", "~/work/repo \u{b7} \u{2190} for agents \u{b7} ? for shortcuts"] {
+            assert!(!codex.empty_input_box(&format!("{ph}\n{r}\n  GPT-6.2 high \u{b7} {title}\n")), "{title}");
+            assert!(!codex.empty_input_box(&format!("{ph}\n  second line\n{r}\n  GPT-6.2 high \u{b7} {title}\n")), "{title}");
+        }
+        assert!(!codex.empty_input_box(&format!("{ph}\n{r}\n{status}\n  press ? for shortcuts\n")));
+        assert!(codex.empty_input_box(&format!("{ph}\n{r}\n{status}\n  \u{2190} for agents \u{b7} ? for shortcuts      \u{26a0} 2 warnings \u{b7} f2 to view\n")));
+        // A menu choice that carries the mark itself
+        assert!(!codex.empty_input_box(&format!("\u{203a} 1. Trust and continue\n{r}\n{status}\n  ? for shortcuts\n")));
     }
 
     #[test]

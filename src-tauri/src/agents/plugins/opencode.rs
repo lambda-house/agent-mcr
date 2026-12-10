@@ -27,7 +27,7 @@ pub static ENVELOPE: Envelope = Envelope {
     screen: Screen::Own,
     install: Install { docs: Some("https://opencode.ai/docs/"), version: true },
     channel: Channel::Beta,
-    signals: Signals { state: State::None, prompt: Prompt::None, conversation: Conversation::Hook(crate::agents::OPENCODE_HOOK), empty_box: false, child_dialogs_outlive_turn: false, nested: Some(NESTED), title_prefix: None },
+    signals: Signals { state: State::None, prompt: Prompt::None, conversation: Conversation::Hook(crate::agents::OPENCODE_HOOK), empty_box: false, faint_placeholder: false, child_dialogs_outlive_turn: false, nested: Some(NESTED), title_prefix: None },
     intake: Intake { mcp: Mcp::Env, note: Note::Prompt },
     surface: Surface { expresses: Expresses::NONE, bare_mode: None, under_root: UnderRoot::Nothing, private_tmp: false, supervision: false },
     inference: &[crate::inference::Api::OpenaiChat],

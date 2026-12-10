@@ -1,16 +1,23 @@
-import React, { useEffect, useState, type ReactNode } from 'react';
+import React, { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Button, SettingRow } from '@lambda-house/ui';
 import { SettingsSection } from '@lambda-house/workbench';
-import { CHANNEL_LABEL, PRESET_SUMMARY, featuresApi, featureOn, useFeatures, type Channel, type FeatureId, type FeatureState } from '../utils/features';
+import { CHANNEL_LABEL, PRESET_SUMMARY, featuresApi, featureOn, useFeatures, watchFeatures, type Channel, type FeatureId, type FeatureState } from '../utils/features';
 import { ChannelBadge } from './ChannelBadge';
 
 const err = (e: unknown) => e instanceof Error ? e.message : String(e);
 const PRESETS: Channel[] = ['stable', 'beta', 'alpha'];
 
-/** The status, read once when shown */
+/** The status, read when shown and kept fresh when the window is looked at again */
 function useFeaturesStatus() {
   const status = useFeatures(s => s.status);
-  useEffect(() => { void useFeatures.getState().refresh(); }, []);
+  // The window's first read is watchFeatures' own; a later showing of the tab reads again. Once per showing:
+  // development's StrictMode runs this effect twice on the same tab, and the ref outlives that
+  const read = useRef(false);
+  useEffect(() => {
+    if (read.current) return;
+    read.current = true;
+    if (!watchFeatures()) void useFeatures.getState().refresh();
+  }, []);
   return status;
 }
 

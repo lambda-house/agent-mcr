@@ -99,6 +99,10 @@ pub struct Signals {
     pub conversation: Conversation,
     /// `empty_input_box` can ever be true; where not, no screen is read for it
     pub empty_box: bool,
+    /// Its input box draws a placeholder or a suggestion faint (SGR 2) and
+    /// the operator's text never faint: `empty_input_box` is asked of the
+    /// screen with faint cells marked (`screen_text_marked`, MCR-355)
+    pub faint_placeholder: bool,
     /// A subagent's permission dialog can stay open while the session's own
     /// next turn runs (MCR-285 review 18040)
     pub child_dialogs_outlive_turn: bool,
@@ -253,6 +257,7 @@ pub trait Facts {
     /// `at_prompt` knows this program's input box at all
     fn sees_prompt(&self) -> bool;
     fn shows_empty_input_box(&self) -> bool;
+    fn faint_placeholder(&self) -> bool;
     fn child_dialogs_outlive_turn(&self) -> bool;
     fn asks_before_terminal_write(&self) -> bool;
     fn takes_mcp(&self) -> bool;
@@ -306,6 +311,9 @@ impl<T: Adapter + ?Sized> Facts for T {
     }
     fn shows_empty_input_box(&self) -> bool {
         self.envelope().signals.empty_box
+    }
+    fn faint_placeholder(&self) -> bool {
+        self.envelope().signals.faint_placeholder
     }
     fn child_dialogs_outlive_turn(&self) -> bool {
         self.envelope().signals.child_dialogs_outlive_turn

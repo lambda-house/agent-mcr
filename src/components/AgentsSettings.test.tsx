@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act } from 'react';
+import { StrictMode, act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgentsSettings, GAP_TEXT, agentFacts } from './AgentsSettings';
@@ -63,6 +63,64 @@ describe('Settings → Agents (MCR-406)', () => {
     const opencode = links.find(l => l.getAttribute('href') === agentInfo('opencode')!.installDocs)!;
     await act(async () => opencode.click());
     expect(openExternal).toHaveBeenCalledWith(agentInfo('opencode')!.installDocs);
+  });
+
+  // Review r18: the check runs without a terminal, so a PATH set only inside one is missed; the tab says where to set it
+  it('tells Live when its check is done, so a found agent is offered there at once (review r19, 3)', async () => {
+    const heard = vi.fn();
+    window.addEventListener('agents-checked', heard);
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue(answer([found('claude')]));
+    await act(async () => root.render(<AgentsSettings/>)); await flush();
+    window.removeEventListener('agents-checked', heard);
+    expect(heard).toHaveBeenCalledTimes(1);
+  });
+
+  it('a tab closed before its check answered tells nobody (review r22, 4)', async () => {
+    const heard = vi.fn();
+    window.addEventListener('agents-checked', heard);
+    let answerLate: (c: AgentCheck) => void = () => {};
+    vi.mocked(harnessApi.agentCheck).mockReturnValue(new Promise(r => { answerLate = r; }));
+    await act(async () => root.render(<AgentsSettings/>)); await flush();
+    await act(async () => root.render(<div/>)); await flush();
+    await act(async () => answerLate(answer([found('claude')]))); await flush();
+    window.removeEventListener('agents-checked', heard);
+    expect(heard).not.toHaveBeenCalled();
+  });
+
+  it('under StrictMode only the second run speaks, even when the first answers last (review r23, 3)', async () => {
+    const heard = vi.fn();
+    window.addEventListener('agents-checked', heard);
+    let first: (c: AgentCheck) => void = () => {};
+    vi.mocked(harnessApi.agentCheck)
+      .mockReturnValueOnce(new Promise(r => { first = r; }))
+      .mockResolvedValueOnce(answer([found('claude'), found('codex')]));
+    await act(async () => root.render(<StrictMode><AgentsSettings/></StrictMode>)); await flush();
+    await act(async () => first(answer([found('claude')]))); await flush();
+    window.removeEventListener('agents-checked', heard);
+    expect(heard).toHaveBeenCalledTimes(1);
+    expect((heard.mock.calls[0][0] as CustomEvent<AgentCheck>).detail.agents.map(a => a.id)).toContain('codex');
+    expect(host.textContent!.match(/Installed/g)).toHaveLength(2);
+  });
+
+  it('says where to set a PATH the check does not see', async () => {
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue({ ...answer([found('claude'), missing('opencode')]), profile: '~/.zshrc' });
+    await act(async () => root.render(<AgentsSettings/>)); await flush();
+    expect(host.textContent).toContain('without a terminal attached');
+    expect(host.textContent).toContain('~/.zprofile or ~/.zshenv');
+  });
+
+  // Review r19, 2: the files are the shell's own, and Windows, whose check reads PATH itself, gets no such advice
+  // ... by the shell the line ran, not the account's: a fish account's line runs zsh (review r20, 1)
+  it.each([
+    ['bash', '~/.bash_profile', '~/.bash_profile, outside any test for a terminal'],
+    ['fish', '~/.zshrc', '~/.zprofile or ~/.zshenv'],
+    ['cmd', undefined, null],
+  ])('gives the PATH advice for the shell the check ran (account %s)', async (shell, profile, says) => {
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue({ ...answer([found('claude'), missing('opencode')]), shell, profile });
+    await act(async () => root.render(<AgentsSettings/>)); await flush();
+    if (says) expect(host.textContent).toContain(says);
+    else expect(host.textContent).not.toContain('without a terminal attached');
+    expect(host.textContent).not.toContain('config.fish');
   });
 
   it('says where an agent off PATH is, and links no installer for it (review r4)', async () => {

@@ -170,7 +170,10 @@ export function AgentInstall({ agent, why, code, folder, cwd, initial, installin
       {offers.length > 0 && <ul className="hs-welcome-install">
         {offers.map(o => <li key={o.id}><Copyable text={o.line} copied={copied} onCopy={copy}/>{o.note ? ` ${o.note}` : ''}{!o.ready && o.needs ? ` Needs ${NEEDS[o.needs] ?? o.needs}.` : ''}</li>)}
       </ul>}
-      <p>Run one in {windows() ? 'PowerShell' : 'Terminal'}, then click Check again.{windows() ? ' Windows gives a changed PATH only to programs started after the change, and Agent MCR and its background processes started before it: if Check again still does not find it, stop the background processes in Settings → Harnesses → Background processes, quit Agent MCR and open it again.' : ''}{docs ? <> The <a href={docs} onClick={e => { e.preventDefault(); void openExternal(docs).catch(() => {}); }}>install guide</a> has more ways.</> : null}</p>
+      {/* No command to give (OpenCode, Pi): the guide is the way (review r30, 2) */}
+      <p>{offers.length > 0 ? `Run one in ${windows() ? 'PowerShell' : 'Terminal'}, then click Check again.` : 'Install it with its install guide, then click Check again.'}{windows() ? ' Windows gives a changed PATH only to programs started after the change, and Agent MCR and its background processes started before it: if Check again still does not find it, stop the background processes in Settings → Harnesses → Background processes, quit Agent MCR and open it again.' : ''}{docs ? (offers.length > 0
+        ? <> The <a href={docs} onClick={e => { e.preventDefault(); void openExternal(docs).catch(() => {}); }}>install guide</a> has more ways.</>
+        : <> <a href={docs} onClick={e => { e.preventDefault(); void openExternal(docs).catch(() => {}); }}>Open the install guide</a>.</>) : null}</p>
     </>}
     {!ok && onStartAnyway && <p className="hs-install-anyway">Installed in a way this check does not see, such as a version manager? Start anyway starts {name} as asked. If it is missing, the session ends at once and says so.</p>}
     <div className="hs-welcome-go">

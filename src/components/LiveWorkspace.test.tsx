@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { agents } from '../utils/agents';
 import LiveWorkspace, { EARLIER_RETRY_MS } from './LiveWorkspace';
-import { HARNESS_PREFERENCES_CHANGED, SESSIONS_MOVED, harnessApi, memoryApi, type AgentCheck, type Cockpit, type Hosted } from '../utils/harness';
+import { AGENTS_CHECKED, HARNESS_PREFERENCES_CHANGED, SESSIONS_MOVED, harnessApi, memoryApi, type AgentCheck, type Cockpit, type Hosted } from '../utils/harness';
 import { resetMemoryConnection } from '../memoryConnection';
 import { pickDirectory } from '../utils/tauri';
 import { createPlugin, pluginRegistry, type LiveControllerContext } from '../plugins';
@@ -516,6 +516,50 @@ describe('Live workspace', () => {
       await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
       expect(await plus()).toEqual([{ text: 'Terminal', disabled: false }, { text: 'Looking for agents…', disabled: true }]);
     });
+    it('New agent starts on an agent before Pi, a terminal app (review r27, 2)', async () => {
+      let controller: LiveControllerContext | undefined;
+      pluginRegistry.register(createPlugin({ id: 'mcr-406-dialog-pi', name: 'Dialog', setup(api) { api.overrideComponent('live:sidebar', ctx => { controller = ctx.controller; return ctx.defaultRender(); }); } }));
+      try {
+        await withAgents();
+        vi.mocked(harnessApi.installedAgents).mockResolvedValue(['pi', 'opencode']);
+        await act(async () => root.render(<LiveWorkspace active recentDirectories={['/Users/me/new']}/>)); await flush();
+        await act(async () => controller!.sidebarState!.openNewAgentInDir('/Users/me/new')); await flush();
+        const start = [...document.querySelectorAll('button')].find(b => b.textContent?.trim().startsWith('Start ')) as HTMLButtonElement;
+        expect(start.textContent?.trim()).toBe('Start OpenCode');
+      } finally {
+        pluginRegistry.unregister('mcr-406-dialog-pi');
+      }
+    });
+    it('New agent\'s default follows the offers until the person picks (review r28)', async () => {
+      let controller: LiveControllerContext | undefined;
+      pluginRegistry.register(createPlugin({ id: 'mcr-406-dialog-follow', name: 'Dialog', setup(api) { api.overrideComponent('live:sidebar', ctx => { controller = ctx.controller; return ctx.defaultRender(); }); } }));
+      try {
+        await withAgents();
+        vi.mocked(harnessApi.installedAgents).mockResolvedValue(['pi']);
+        await act(async () => root.render(<LiveWorkspace active recentDirectories={['/Users/me/new']}/>)); await flush();
+        // OpenCode installed meanwhile; Settings' check makes Live ask again
+        vi.mocked(harnessApi.installedAgents).mockResolvedValue(['pi', 'opencode']);
+        await act(async () => { window.dispatchEvent(new Event(AGENTS_CHECKED)); }); await flush();
+        await act(async () => controller!.sidebarState!.openNewAgentInDir('/Users/me/new')); await flush();
+        const start = () => ([...document.querySelectorAll('button')].find(b => b.textContent?.trim().startsWith('Start ')) as HTMLButtonElement).textContent?.trim();
+        expect(start()).toBe('Start OpenCode');
+        // The person picks Pi: a later change of the offers keeps it
+        const pill = [...document.querySelectorAll('.hs-pill')].find(b => b.textContent?.includes('Pi')) as HTMLButtonElement;
+        await act(async () => pill.click()); await flush();
+        vi.mocked(harnessApi.installedAgents).mockResolvedValue(['pi', 'opencode', 'claude']);
+        await act(async () => { window.dispatchEvent(new Event(AGENTS_CHECKED)); }); await flush();
+        expect(start()).toBe('Start Pi');
+        // Pi goes away: the default stands in; Pi comes back: the person's pick does too (review r29)
+        vi.mocked(harnessApi.installedAgents).mockResolvedValue(['opencode', 'claude']);
+        await act(async () => { window.dispatchEvent(new Event(AGENTS_CHECKED)); }); await flush();
+        expect(start()).not.toBe('Start Pi');
+        vi.mocked(harnessApi.installedAgents).mockResolvedValue(['pi', 'opencode', 'claude']);
+        await act(async () => { window.dispatchEvent(new Event(AGENTS_CHECKED)); }); await flush();
+        expect(start()).toBe('Start Pi');
+      } finally {
+        pluginRegistry.unregister('mcr-406-dialog-follow');
+      }
+    });
     it('New agent starts on an installed agent and offers no conversation of a missing one (review r1)', async () => {
       let controller: LiveControllerContext | undefined;
       pluginRegistry.register(createPlugin({ id: 'mcr-406-dialog', name: 'Dialog', setup(api) { api.overrideComponent('live:sidebar', ctx => { controller = ctx.controller; return ctx.defaultRender(); }); } }));
@@ -542,6 +586,81 @@ describe('Live workspace', () => {
       } finally {
         pluginRegistry.unregister('mcr-406-dialog');
       }
+    });
+    // Review r18: an older service that starts none of them with this build's line says what to do in the dialog
+    it.each([
+      [['antigravity'], 'Background processes says why it was not updated'],
+      [[], 'No agent was found on your PATH. Settings → Agents shows what it found, and the install guides.'],
+    ])('says what to do when an older service starts none of the agents (installed: %j)', async (installed, says) => {
+      let controller: LiveControllerContext | undefined;
+      pluginRegistry.register(createPlugin({ id: 'mcr-406-legacy-empty', name: 'Dialog', setup(api) { api.overrideComponent('live:sidebar', ctx => { controller = ctx.controller; return ctx.defaultRender(); }); } }));
+      try {
+        const status = await harnessApi.status();
+        vi.mocked(harnessApi.status).mockResolvedValue({ ...status, agents: agents(), agentProfiles: [], legacyService: true, profiles: [] });
+        vi.mocked(harnessApi.installedAgents).mockResolvedValue(installed);
+        await act(async () => root.render(<LiveWorkspace active recentDirectories={['/Users/me/new']}/>)); await flush();
+        await act(async () => controller!.sidebarState!.openNewAgentInDir('/Users/me/new')); await flush();
+        // It points where the reason is, not at a restart button that is not there; nothing installed is said as such (review r19, 1)
+        expect(document.body.textContent).toContain(says);
+      } finally {
+        pluginRegistry.unregister('mcr-406-legacy-empty');
+      }
+    });
+    // Review r16, 2: a folder whose past sessions are all of agents not installed says so, not that none were recorded
+    it('says a folder has past sessions of agents not installed', async () => {
+      let controller: LiveControllerContext | undefined;
+      pluginRegistry.register(createPlugin({ id: 'mcr-406-missing', name: 'Dialog', setup(api) { api.overrideComponent('live:sidebar', ctx => { controller = ctx.controller; return ctx.defaultRender(); }); } }));
+      try {
+        await withAgents();
+        vi.mocked(harnessApi.installedAgents).mockResolvedValue(['claude']);
+        vi.mocked(harnessApi.resumable).mockResolvedValue([{ agent: 'codex', id: 'x-1', cwd: '/Users/me/new', modified: 4, title: 'Codex talk' }]);
+        await act(async () => root.render(<LiveWorkspace active recentDirectories={['/Users/me/new']}/>)); await flush();
+        await act(async () => controller!.sidebarState!.openNewAgentInDir('/Users/me/new')); await flush();
+        expect(document.body.textContent).toContain('This folder has past sessions, but not of an installed agent.');
+        expect(document.body.textContent).not.toContain('No past sessions recorded');
+      } finally {
+        pluginRegistry.unregister('mcr-406-missing');
+      }
+    });
+    // Review r16, 1: a role's first start names the agent this page checked, so the service refuses it if the
+    // role moved meanwhile
+    it('a first start of a role sends the agent it checked', async () => {
+      let controller: LiveControllerContext | undefined;
+      pluginRegistry.register(createPlugin({ id: 'mcr-406-role', name: 'Start', setup(api) { api.overrideComponent('live:sidebar', ctx => { controller = ctx.controller; return ctx.defaultRender(); }); } }));
+      try {
+        const status = await harnessApi.status();
+        vi.mocked(harnessApi.status).mockResolvedValue({ ...status, agents: agents(), agentProfiles: [{ id: 'dev@dev', label: 'dev', adapter: 'codex', role: 'dev', usable: true } as never] });
+        vi.mocked(harnessApi.installedAgents).mockResolvedValue(['codex']);
+        vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: true, check: { checked: 'done', shell: 'zsh', posix: true, agents: [{ id: 'codex', path: '/opt/bin/codex', function: false, version: '0.80.0' }] } });
+        vi.mocked(harnessApi.spawn).mockResolvedValue(running);
+        await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+        await act(async () => { await controller!.sidebarState!.startSession('dev@dev', '/work/repo'); }); await flush();
+        expect(harnessApi.agentReady).toHaveBeenCalledWith('codex', '/work/repo');
+        expect(harnessApi.spawn).toHaveBeenCalledWith('dev@dev', '/work/repo', 120, 32, undefined, undefined, undefined, 'codex');
+      } finally {
+        pluginRegistry.unregister('mcr-406-role');
+      }
+    });
+    // Review r19, 3: a check Settings → Agents completed updates this page's menus at once
+    it('offers an agent a check in Settings found, without waiting for the next focus', async () => {
+      await withAgents();
+      vi.mocked(harnessApi.installedAgents).mockResolvedValue(['claude']);
+      await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+      vi.mocked(harnessApi.installedAgents).mockResolvedValue(['claude', 'codex']);
+      await act(async () => { window.dispatchEvent(new Event(AGENTS_CHECKED)); }); await flush();
+      expect((await plus()).map(i => i.text)).toEqual(['Claude Code', 'Codex', 'Terminal']);
+    });
+    // Review r22, 3: an ask that a later one overtook changes nothing when it answers last
+    it('keeps the newest ask of the installed list when an older one answers last', async () => {
+      await withAgents();
+      vi.mocked(harnessApi.installedAgents).mockResolvedValue(['claude']);
+      await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+      let old: (ids: string[]) => void = () => {};
+      vi.mocked(harnessApi.installedAgents).mockReturnValueOnce(new Promise(r => { old = r; })).mockResolvedValueOnce(['claude', 'codex']);
+      await act(async () => { window.dispatchEvent(new Event('focus')); }); await flush();
+      await act(async () => { window.dispatchEvent(new Event(AGENTS_CHECKED)); }); await flush();
+      await act(async () => old(['claude'])); await flush();
+      expect((await plus()).map(i => i.text)).toEqual(['Claude Code', 'Codex', 'Terminal']);
     });
     it('offers every agent when the shell could not tell, and the start checks its own', async () => {
       await withAgents();
@@ -725,6 +844,20 @@ describe('Live workspace', () => {
     vi.mocked(harnessApi.list).mockResolvedValue([{ ...running, exit: ended.exit }]);
     await act(async () => window.dispatchEvent(new Event('focus'))); await flush();
     expect(harnessApi.forget).toHaveBeenCalledExactlyOnceWith('r1');
+  });
+
+  // Review r17: a bare Supervisor of an earlier build restarts into its role on another agent, with a new conversation
+  it('says a restart that moved agent started a new conversation for that reason', async () => {
+    const codex: Hosted = { ...running, meta: { ...running.meta, profile: 'codex' }, harness: { ...running.harness!, profile: 'codex' } };
+    vi.mocked(harnessApi.list).mockResolvedValue([codex]);
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    const fresh: Hosted = { ...running, id: 'r2' };
+    vi.mocked(harnessApi.restart).mockResolvedValue({ ...fresh, replaced: 'r1', resumed: false, movedAgent: true });
+    vi.mocked(harnessApi.list).mockResolvedValue([fresh]);
+    await act(async () => button('Actions for Fixing tests').click());
+    await act(async () => ([...host.querySelectorAll('[role="menuitem"]')].find(b => b.textContent?.includes('Restart')) as HTMLButtonElement).click()); await flush();
+    expect(host.textContent).toContain('Fixing tests now runs Claude Code, as its role says, so it started a new conversation: the earlier one belongs to Codex.');
+    expect(host.textContent).not.toContain('had no saved conversation');
   });
 
   it('gives a session restarted in a pane that is not the selected one its terminal', async () => {

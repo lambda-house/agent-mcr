@@ -38,6 +38,7 @@ use crate::agents::Facts;
 use crate::agent_install::{Install, Needs, System};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -169,11 +170,15 @@ pub struct Check {
     /// it stops no start, in a folder or not (review r9); `by_folder` is set too
     #[serde(skip)]
     pub cut: bool,
+    /// The order of the question this answers, strictly increasing in this
+    /// process (0: never kept). The cache and the page keep the answer with
+    /// the highest order, whatever order the answers arrive in (review r23)
+    pub order: u64,
 }
 
 impl Check {
     fn unchecked(checked: Checked, shell: String, posix: bool) -> Check {
-        Check { checked, shell, posix, agents: AGENTS.iter().map(|&id| Found::none(id)).collect(), profile: String::new(), installs: offers(System::here(), |_| false), by_folder: false, ended: false, cut: false }
+        Check { checked, shell, posix, agents: AGENTS.iter().map(|&id| Found::none(id)).collect(), profile: String::new(), installs: offers(System::here(), |_| false), by_folder: false, ended: false, cut: false, order: 0 }
     }
     /// Whether a session of `agent` should start: not when the check ran
     /// and found it nowhere a session's line looks. A check that did not
@@ -190,7 +195,8 @@ pub fn offers(system: System, found: impl Fn(Needs) -> bool) -> Vec<Offer> {
 
 /// The known places an agent's installers put it (sources in `agent_install`):
 /// Claude Code's native installer `~/.local/bin`, Homebrew's `bin` folders,
-/// and Codex's and Antigravity's standalone installers `~/.local/bin`. The
+/// Codex's and Antigravity's standalone installers `~/.local/bin`, and
+/// OpenCode's install script `~/.opencode/bin` (MCR-406 review r31). The
 /// file there is the agent's program (`program`). Unix only, like the
 /// two below: they build a POSIX shell profile line, which Windows never
 /// shows (its line is PowerShell's, from `windows_check_in`), and their
@@ -200,6 +206,9 @@ pub fn known_places(agent: &str, home: Option<&Path>) -> Vec<PathBuf> {
     let mut places: Vec<PathBuf> = Vec::new();
     if let Some(home) = home.filter(|h| h.is_absolute()) {
         places.push(home.join(".local/bin"));
+        if agent == "opencode" {
+            places.push(home.join(".opencode/bin"));
+        }
     }
     places.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
     places.into_iter().map(|dir| dir.join(program(agent))).collect()
@@ -445,7 +454,7 @@ pub fn check_in(argv: &[String], nonce: &str, shell: &str, home: Option<&Path>, 
 /// The check as the welcome card and the install panel ask it, with each
 /// agent's version
 pub fn check() -> Check {
-    remember(None, fresh(true, None))
+    ask_and_keep(true, None)
 }
 
 #[cfg(unix)]
@@ -504,7 +513,8 @@ pub fn windows_check_in(path: &str, pathext: &str, folder: Option<&Path>, places
 /// `%APPDATA%\npm` and its standalone installer's
 /// `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe`; Qwen Code's
 /// npm shim in `%APPDATA%\npm`; Antigravity's installers
-/// `%LOCALAPPDATA%\agy\bin\agy.exe`
+/// `%LOCALAPPDATA%\agy\bin\agy.exe`; OpenCode's and Pi's npm shims in
+/// `%APPDATA%\npm` (MCR-406 review r27)
 #[cfg(any(windows, test))]
 pub fn windows_places(agent: &str, profile: Option<&Path>, appdata: Option<&Path>, local: Option<&Path>) -> Vec<PathBuf> {
     let mut places = Vec::new();
@@ -515,6 +525,8 @@ pub fn windows_places(agent: &str, profile: Option<&Path>, appdata: Option<&Path
             places.extend(local.map(|p| p.join("Programs").join("OpenAI").join("Codex").join("bin").join("codex.exe")));
         }
         "qwen" => places.extend(appdata.map(|p| p.join("npm").join("qwen.cmd"))),
+        "opencode" => places.extend(appdata.map(|p| p.join("npm").join("opencode.cmd"))),
+        "pi" => places.extend(appdata.map(|p| p.join("npm").join("pi.cmd"))),
         "antigravity" => places.extend(local.map(|p| p.join("agy").join("bin").join("agy.exe"))),
         _ => {}
     }
@@ -562,9 +574,31 @@ fn windows_absolute(dir: &str) -> bool {
 type Kept = (Instant, Option<PathBuf>, Check);
 static LAST: Mutex<Option<Kept>> = Mutex::new(None);
 
-fn remember(folder: Option<&Path>, check: Check) -> Check {
+/// The order of the last question asked; each question takes the next (review r23)
+static ASKED: AtomicU64 = AtomicU64::new(0);
+
+/// Ask the shell now and keep the answer, numbered in the order the questions
+/// were asked and timed from then. An answer to an earlier question that
+/// finishes after a later one (a version read that stalled) is returned to
+/// its caller but never replaces the later one: the kept answer is always the
+/// newest asked (review r22). The order is strictly increasing, so two
+/// questions asked in the same instant are still told apart (review r23)
+fn ask_and_keep(versions: bool, folder: Option<&Path>) -> Check {
+    let order = ASKED.fetch_add(1, Ordering::Relaxed) + 1;
+    let asked = Instant::now();
+    remember(folder, asked, Check { order, ..fresh(versions, folder) })
+}
+
+/// Whether an answer to question `asked` replaces the kept one, to question `kept`: only a later question's does
+fn replaces(kept: Option<u64>, asked: u64) -> bool {
+    kept.is_none_or(|kept| kept < asked)
+}
+
+fn remember(folder: Option<&Path>, asked: Instant, check: Check) -> Check {
     if let Ok(mut last) = LAST.lock() {
-        *last = Some((Instant::now(), folder.map(Path::to_path_buf), check.clone()));
+        if replaces(last.as_ref().map(|(_, _, kept)| kept.order), check.order) {
+            *last = Some((asked, folder.map(Path::to_path_buf), check.clone()));
+        }
     }
     check
 }
@@ -593,7 +627,7 @@ fn kept_for(kept: Option<Kept>, agent: &str, folder: Option<&Path>, fresh: bool)
 #[cfg_attr(test, expect(dead_code, reason = "tests answer through harness::AGENTS_MISSING; surely_found is tested"))]
 pub fn found_now(agent: &str, folder: &Path) -> bool {
     let folder = Some(folder).filter(|f| f.is_absolute());
-    surely_found(&remember(folder, fresh(false, folder)), agent)
+    surely_found(&ask_and_keep(false, folder), agent)
 }
 
 fn surely_found(check: &Check, agent: &str) -> bool {
@@ -611,7 +645,7 @@ pub fn ready(agent: &str, folder: Option<&Path>, fresh_one: bool) -> (bool, Chec
     if let Some(check) = kept_for(kept, agent, folder, fresh_one) {
         return (true, check);
     }
-    let check = remember(folder, fresh(false, folder));
+    let check = ask_and_keep(false, folder);
     (check.ready(agent), check)
 }
 
@@ -625,7 +659,7 @@ pub fn installed() -> Option<Vec<&'static str>> {
     let check = if cfg!(test) {
         kept()?
     } else {
-        kept().or_else(|| Some(remember(None, fresh(false, None))).filter(|c| c.checked == Checked::Done))?
+        kept().or_else(|| Some(ask_and_keep(false, None)).filter(|c| c.checked == Checked::Done))?
     };
     offered_from(&check)
 }
@@ -681,6 +715,16 @@ pub fn missing_text(agent: &str, exit: &serde_json::Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Review r22: an earlier question that finishes last never replaces a later one's answer
+    #[test]
+    fn only_a_newer_question_replaces_the_kept_answer() {
+        assert!(replaces(None, 1));
+        assert!(replaces(Some(1), 2));
+        assert!(!replaces(Some(2), 1), "the stalled earlier check finishes last and is not kept");
+        // Review r23: questions asked in the same instant still have distinct orders; the same one never replaces itself
+        assert!(!replaces(Some(2), 2));
+    }
+
     use super::*;
 
     #[test]
@@ -800,6 +844,9 @@ mod tests {
         let none = windows_check("", "", |_| Vec::new(), |_: &Path| false);
         assert_eq!(none.installs.iter().find(|o| o.install.id == "codex-npm-windows").map(|o| o.ready), Some(false));
         assert_eq!(windows_places("codex", None, Some(Path::new("C:\\A")), Some(Path::new("C:\\L"))), [Path::new("C:\\A").join("npm").join("codex.cmd"), Path::new("C:\\L").join("Programs").join("OpenAI").join("Codex").join("bin").join("codex.exe")]);
+        // Review r27: OpenCode's and Pi's npm shims are looked for off PATH too
+        assert_eq!(windows_places("opencode", None, Some(Path::new("C:\\A")), None), [Path::new("C:\\A").join("npm").join("opencode.cmd")]);
+        assert_eq!(windows_places("pi", None, Some(Path::new("C:\\A")), None), [Path::new("C:\\A").join("npm").join("pi.cmd")]);
         // MCR-320: Antigravity is looked up as `agy`, on PATH and in its installer's folder
         let agy = Path::new("C:\\L").join("agy").join("bin").join("agy.exe");
         assert_eq!(windows_places("antigravity", None, Some(Path::new("C:\\A")), Some(Path::new("C:\\L"))), std::slice::from_ref(&agy));
@@ -898,6 +945,9 @@ mod tests {
         assert_eq!(known_places("codex", None), [PathBuf::from("/opt/homebrew/bin/codex"), PathBuf::from("/usr/local/bin/codex")]);
         // MCR-320: Antigravity's file in those folders is `agy`
         assert_eq!(known_places("antigravity", Some(home)), [home.join(".local/bin/agy"), PathBuf::from("/opt/homebrew/bin/agy"), PathBuf::from("/usr/local/bin/agy")]);
+        // Review r31: OpenCode's install script puts it in ~/.opencode/bin
+        assert!(known_places("opencode", Some(home)).contains(&home.join(".opencode/bin/opencode")));
+        assert!(!known_places("claude", Some(home)).iter().any(|p| p.starts_with(home.join(".opencode"))));
     }
 
     #[cfg(unix)]

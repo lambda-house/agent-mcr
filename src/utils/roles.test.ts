@@ -72,6 +72,12 @@ describe('roles form', () => {
   it('says in fixed sentences what a role may do', () => {
     const said = inShort('lead', lead, agent('claude'), true);
     expect(said).toContain('Shows you its plan before it starts.');
+    // Review r35: a Supervisor role in plan mode is refused: the summary says so, never "changes no file"
+    const planned = inShort('supervisor', { agent: 'claude', permissions: { mode: 'plan' } }, agent('claude'), false);
+    expect(planned.join(' ')).not.toContain('changes no file');
+    expect(planned.join(' ')).toContain('this role is refused');
+    // Review r33, 2: the Supervisor's plan_first is ignored at launch, so it promises no plan
+    expect(inShort('supervisor', { ...lead, permissions: { ...lead.permissions, plan_first: true } }, agent('claude'), true)).not.toContain('Shows you its plan before it starts.');
     expect(said).toContain('Pushes branches and merges pull requests without asking (never a force push).');
     const own: RoleDef = { agent: 'claude', permissions: { mode: 'manual' } };
     expect(inShort('notes', own, agent('claude'), false)).toEqual([

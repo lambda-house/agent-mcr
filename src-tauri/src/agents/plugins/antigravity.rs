@@ -22,7 +22,7 @@ pub static ENVELOPE: Envelope = Envelope {
     screen: Screen::Own,
     install: Install { docs: Some(crate::agent_install::AGY_DOCS), version: false },
     channel: Channel::Alpha,
-    signals: Signals { state: State::None, prompt: Prompt::Screen, conversation: Conversation::None, empty_box: false, child_dialogs_outlive_turn: false, nested: None, title_prefix: None },
+    signals: Signals { state: State::None, prompt: Prompt::Screen, conversation: Conversation::None, empty_box: false, faint_placeholder: false, child_dialogs_outlive_turn: false, nested: None, title_prefix: None },
     intake: Intake { mcp: Mcp::None, note: Note::Prompt },
     surface: Surface { expresses: Expresses::NONE, bare_mode: Some("accept-edits"), under_root: UnderRoot::Nothing, private_tmp: false, supervision: false },
     inference: &[],

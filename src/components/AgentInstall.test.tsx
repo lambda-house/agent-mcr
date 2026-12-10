@@ -102,6 +102,16 @@ describe('the panel', () => {
   });
 
   // MCR-320: the owner's requirement of 6 Dec 2026. A missing `agy` gives the person enough to act on
+  it('a missing OpenCode, with no command to give: the guide, never "Run one in Terminal" (review r30, 2)', async () => {
+    const missing = check(null, { installs, agents: [...check(null).agents, { id: 'opencode', path: null, function: false, version: null }] });
+    await act(async () => root.render(<AgentInstall agent="opencode" why="before" folder="~/work/app" initial={missing} onInstall={vi.fn()} onStart={vi.fn()}/>)); await flush();
+    const panel = host.querySelector('[aria-label="Install OpenCode"]')!;
+    expect(panel.textContent).not.toContain('Run one in');
+    expect(panel.textContent).toContain('Install it with its install guide, then click Check again.');
+    await act(async () => (panel.querySelector('a') as HTMLAnchorElement).click());
+    expect(openExternal).toHaveBeenCalledWith('https://opencode.ai/docs/');
+  });
+
   it('a missing agy: the brew command to run, the script to copy, and the link to Google\'s guide', async () => {
     const agy: InstallOffer[] = [
       { ...offer('antigravity-brew', 'antigravity', 'brew install --cask antigravity-cli', 'brew', true, true, 'Its first start asks you to sign in with your Google account in the browser.'), docs: 'https://antigravity.google/docs/getting-started/' },

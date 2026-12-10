@@ -1,6 +1,6 @@
 == claude
 profile: id=claude label="Claude Code" command="claude --permission-mode acceptEdits" can_supervise=true task_tracking=true plan_first=true
-signals: is_agent=true plain_terminal=false names_conversation=true reports_from_start=true silent_until_first_turn=false detects_prompt=false sees_prompt=false shows_empty_input_box=true child_dialogs_outlive_turn=false
+signals: is_agent=true plain_terminal=false names_conversation=true reports_from_start=true silent_until_first_turn=false detects_prompt=false sees_prompt=false shows_empty_input_box=true faint_placeholder=false child_dialogs_outlive_turn=false
 intake: takes_mcp=true takes_note=true nested_marker=None conversation_hook=None title_prefix=None file_names=("claude-hooks.json", "claude-mcp.json")/("claude-supervisor-hooks-no-memory.json", "claude-supervisor-mcp-no-memory.json")
 permissions: asks_before_terminal_write=true private_tmpdir=false expresses: model=true fallback=true efforts=["low", "medium", "high", "xhigh", "max"] modes=["plan", "manual", "acceptEdits", "auto"] tools=true plan_first=true
 history: records=Some(Claude) transcripts=Some((".claude/projects", 1)) interrupt=key "\u{1b}" working=key "\u{1b}" idle=key "\u{1b}" level=C3
@@ -141,7 +141,7 @@ history: records=Some(Claude) transcripts=Some((".claude/projects", 1)) interrup
     mode: macos=Some("auto (root ~/work)") linux=Some("auto (root ~/work)")
 == codex
 profile: id=codex label="Codex" command="codex --sandbox workspace-write --ask-for-approval on-request" can_supervise=false task_tracking=true plan_first=false
-signals: is_agent=true plain_terminal=false names_conversation=false reports_from_start=false silent_until_first_turn=true detects_prompt=true sees_prompt=true shows_empty_input_box=false child_dialogs_outlive_turn=false
+signals: is_agent=true plain_terminal=false names_conversation=false reports_from_start=false silent_until_first_turn=true detects_prompt=true sees_prompt=true shows_empty_input_box=true faint_placeholder=true child_dialogs_outlive_turn=false
 intake: takes_mcp=true takes_note=true nested_marker=None conversation_hook=None title_prefix=None file_names=("", "")/("", "")
 permissions: asks_before_terminal_write=false private_tmpdir=true expresses: model=true fallback=false efforts=["low", "medium", "high", "xhigh"] modes=["read-only", "workspace-write"] tools=false plan_first=false
 history: records=Some(Codex) transcripts=Some((".codex/sessions", 3)) interrupt=signal INT working=signal INT idle=signal INT level=C2
@@ -242,7 +242,7 @@ history: records=Some(Codex) transcripts=Some((".codex/sessions", 3)) interrupt=
     mode: macos=Some("workspace-write + unix sockets (root ~/work, no ports: not checked)") linux=Some("workspace-write (root ~/work, unix sockets are passed on macos only)")
 == qwen
 profile: id=qwen label="Qwen Code" command="qwen --approval-mode auto-edit" can_supervise=false task_tracking=true plan_first=false
-signals: is_agent=true plain_terminal=false names_conversation=true reports_from_start=true silent_until_first_turn=false detects_prompt=false sees_prompt=false shows_empty_input_box=false child_dialogs_outlive_turn=true
+signals: is_agent=true plain_terminal=false names_conversation=true reports_from_start=true silent_until_first_turn=false detects_prompt=false sees_prompt=false shows_empty_input_box=false faint_placeholder=false child_dialogs_outlive_turn=true
 intake: takes_mcp=true takes_note=true nested_marker=Some("QWEN_CODE") conversation_hook=None title_prefix=Some("Qwen - ") file_names=("qwen-hooks.json", "qwen-mcp.json")/("qwen-hooks.json", "qwen-mcp-no-memory.json")
 permissions: asks_before_terminal_write=false private_tmpdir=false expresses: model=true fallback=true efforts=[] modes=["plan", "default", "auto-edit"] tools=false plan_first=false
 history: records=Some(Qwen) transcripts=Some((".qwen/projects", 2)) interrupt=key "\u{1b}" working=key "\u{3}" idle=key "\u{1b}" level=C3
@@ -317,7 +317,7 @@ history: records=Some(Qwen) transcripts=Some((".qwen/projects", 2)) interrupt=ke
     mode: macos=Some("auto-edit (profile)") linux=Some("auto-edit (profile)")
 == shell
 profile: id=shell label="Terminal" command="" can_supervise=false task_tracking=false plan_first=false
-signals: is_agent=false plain_terminal=true names_conversation=false reports_from_start=false silent_until_first_turn=false detects_prompt=false sees_prompt=false shows_empty_input_box=false child_dialogs_outlive_turn=false
+signals: is_agent=false plain_terminal=true names_conversation=false reports_from_start=false silent_until_first_turn=false detects_prompt=false sees_prompt=false shows_empty_input_box=false faint_placeholder=false child_dialogs_outlive_turn=false
 intake: takes_mcp=false takes_note=true nested_marker=None conversation_hook=None title_prefix=None file_names=("", "")/("", "")
 permissions: asks_before_terminal_write=false private_tmpdir=false expresses: model=false fallback=false efforts=[] modes=[] tools=false plan_first=false
 history: records=None transcripts=None interrupt=signal INT working=signal INT idle=signal INT level=C0
@@ -373,7 +373,7 @@ history: records=None transcripts=None interrupt=signal INT working=signal INT i
     mode: macos=None linux=None
 == antigravity
 profile: id=antigravity label="Antigravity" command="agy --mode accept-edits" can_supervise=false task_tracking=false plan_first=false
-signals: is_agent=false plain_terminal=false names_conversation=false reports_from_start=false silent_until_first_turn=false detects_prompt=true sees_prompt=true shows_empty_input_box=false child_dialogs_outlive_turn=false
+signals: is_agent=false plain_terminal=false names_conversation=false reports_from_start=false silent_until_first_turn=false detects_prompt=true sees_prompt=true shows_empty_input_box=false faint_placeholder=false child_dialogs_outlive_turn=false
 intake: takes_mcp=false takes_note=true nested_marker=None conversation_hook=None title_prefix=None file_names=("", "")/("", "")
 permissions: asks_before_terminal_write=false private_tmpdir=false expresses: model=false fallback=false efforts=[] modes=[] tools=false plan_first=false
 history: records=None transcripts=None interrupt=key "\u{1b}" working=key "\u{1b}" idle=key "\u{1b}" level=C1
@@ -429,7 +429,7 @@ history: records=None transcripts=None interrupt=key "\u{1b}" working=key "\u{1b
     mode: macos=Some("accept-edits (adapter default)") linux=Some("accept-edits (adapter default)")
 == pi
 profile: id=pi label="Pi" command="pi" can_supervise=false task_tracking=false plan_first=false
-signals: is_agent=false plain_terminal=false names_conversation=false reports_from_start=false silent_until_first_turn=false detects_prompt=false sees_prompt=false shows_empty_input_box=false child_dialogs_outlive_turn=false
+signals: is_agent=false plain_terminal=false names_conversation=false reports_from_start=false silent_until_first_turn=false detects_prompt=false sees_prompt=false shows_empty_input_box=false faint_placeholder=false child_dialogs_outlive_turn=false
 intake: takes_mcp=false takes_note=true nested_marker=None conversation_hook=None title_prefix=None file_names=("", "")/("", "")
 permissions: asks_before_terminal_write=false private_tmpdir=false expresses: model=false fallback=false efforts=[] modes=[] tools=false plan_first=false
 history: records=None transcripts=None interrupt=key "\u{1b}" working=key "\u{1b}" idle=key "\u{1b}" level=C0
@@ -485,7 +485,7 @@ history: records=None transcripts=None interrupt=key "\u{1b}" working=key "\u{1b
     mode: macos=None linux=None
 == opencode
 profile: id=opencode label="OpenCode" command="opencode" can_supervise=false task_tracking=false plan_first=false
-signals: is_agent=false plain_terminal=false names_conversation=false reports_from_start=false silent_until_first_turn=false detects_prompt=false sees_prompt=false shows_empty_input_box=false child_dialogs_outlive_turn=false
+signals: is_agent=false plain_terminal=false names_conversation=false reports_from_start=false silent_until_first_turn=false detects_prompt=false sees_prompt=false shows_empty_input_box=false faint_placeholder=false child_dialogs_outlive_turn=false
 intake: takes_mcp=true takes_note=true nested_marker=Some("OPENCODE_SESSION_ID") conversation_hook=Some("opencode-session") title_prefix=None file_names=("opencode-plugin/index.js", "")/("opencode-plugin/index.js", "")
 permissions: asks_before_terminal_write=false private_tmpdir=false expresses: model=false fallback=false efforts=[] modes=[] tools=false plan_first=false
 history: records=None transcripts=None interrupt=signal INT working=signal INT idle=signal INT level=C0
