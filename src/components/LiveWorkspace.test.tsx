@@ -462,6 +462,19 @@ describe('Live workspace', () => {
   });
 
   // Review r11: a new Supervisor needs its agent; the install check that found it missing for sure says so
+  it('opens no new Supervisor before the install check answered (review r12)', async () => {
+    let answer: (ids: string[] | null) => void = () => {};
+    vi.mocked(harnessApi.installedAgents).mockReturnValue(new Promise(resolve => { answer = resolve; }));
+    const status = await vi.mocked(harnessApi.status)();
+    vi.mocked(harnessApi.status).mockResolvedValue({ ...status, agents: [] });
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    const open = () => host.querySelector('.hs-supervisor-open') as HTMLButtonElement;
+    expect(open().disabled).toBe(true);
+    expect(open().getAttribute('title')).toContain('(looking for agents…)');
+    await act(async () => answer(['claude'])); await flush();
+    expect(open().disabled).toBe(false);
+  });
+
   it('opens no new Supervisor whose agent the install check found missing', async () => {
     vi.mocked(harnessApi.installedAgents).mockResolvedValue(['codex']);
     await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();

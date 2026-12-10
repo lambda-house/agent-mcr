@@ -867,7 +867,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     if (!launchable(target)) { setError(notOffered(target.agent)); return; }
     setMissing(null);
     // The Supervisor starts as the Supervisor, in its own folder and seat, never as a plain session there (r2, 4)
-    if (target.root) void openSupervisor();
+    if (target.root) void openSupervisor(true);
     else if (target.supervisor) void startExecutor(target.cwd, target.supervisor, target.profile, check);
     else void start(target.profile, target.cwd, target.resume, 'app', check, target.plan, target.resume ? target.agent : undefined);
   };
@@ -911,12 +911,17 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   // One request at a time, whatever asks: the tile, or the retry of a Supervisor that ended with "not found",
   // whose button does not follow `starting` (MCR-320 review r3, 2). A ref: two clicks can come before a render
   const openingSupervisor = useRef(false);
-  const openSupervisor = async () => {
+  // `found`: the install panel's own fresh check found the agent, or the operator chose Start anyway there; the
+  // page's earlier answer is asked again (review r12, 4)
+  const openSupervisor = async (found = false) => {
     if (supervisor) { select(supervisor.id); return; }
     if (openingSupervisor.current) return;
     // Nothing before the status says what the running service starts (review r5)
     if (!status) { setError('The harness service has not answered yet. Try again in a moment.'); return; }
-    if (supervisorMissing) { setError(`${agentLabel(status.supervisorAgent!)} is not installed, so no Supervisor can start. Install it (Settings → Agents), then open the Supervisor again.`); return; }
+    if (found) lookForAgents();
+    // Nor before the install check answered: a missing agent would start and end at once (review r12, 3)
+    else if (lookingForAgents) { setError('Still looking for installed agents. Try again in a moment.'); return; }
+    else if (supervisorMissing) { setError(`${agentLabel(status.supervisorAgent!)} is not installed, so no Supervisor can start. Install it (Settings → Agents), then open the Supervisor again.`); return; }
     if (status.legacyService && !status.supervisorAgent) { setError('The running harness service starts no Supervisor with this build. Restart it from Settings → Harnesses → Background processes.'); return; }
     openingSupervisor.current = true;
     setStarting(true); setError('');
@@ -1281,8 +1286,8 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
         </div>
       ))}
       {(supervisor || supervisionOn) && <div className={`hs-supervisor${supervisor ? ' running' : ''}${supervisor && supervisor.id === selected ? ' selected' : ''}${supervisor && needsYou(supervisor) ? ' needs-you' : ''}${supervisorColour ? ' tagged' : ''}`} style={tileStyle(supervisorColour)}>
-        <button type="button" className="hs-supervisor-open" disabled={!status || starting || (!supervisor && (!status.supervisorAgent || supervisorMissing))} onClick={() => void openSupervisor()}
-          title={`Supervisor: ${agentLabel(supervisor?.meta.profile ?? status?.supervisorAgent ?? 'none')}${!supervisor && supervisorMissing ? ', not installed' : ''}. It sees and directs the other sessions. Only you can answer their permission prompts. Its agent is the supervisor role's, in Settings → Roles.`}>
+        <button type="button" className="hs-supervisor-open" disabled={!status || starting || (!supervisor && (!status.supervisorAgent || supervisorMissing || lookingForAgents))} onClick={() => void openSupervisor()}
+          title={`Supervisor: ${agentLabel(supervisor?.meta.profile ?? status?.supervisorAgent ?? 'none')}${!supervisor && supervisorMissing ? ', not installed' : !supervisor && lookingForAgents ? ' (looking for agents…)' : ''}. It sees and directs the other sessions. Only you can answer their permission prompts. Its agent is the supervisor role's, in Settings → Roles.`}>
           <Radar size={15}/>
           <span className="hs-item-text">
             <strong>{supervisor ? 'Supervisor' : 'Open supervisor'}{supervisor && <span className={`hs-dot ${hostedState(supervisor)}`} aria-label={STATE_LABEL[hostedState(supervisor)]}/>}</strong>
