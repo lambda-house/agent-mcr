@@ -53,6 +53,7 @@ mod session_analysis;
 mod session_analysis_commands;
 mod session_mcp;
 mod memory;
+mod work;
 mod slack;
 mod vault;
 mod session_commands;
@@ -1407,6 +1408,9 @@ fn main() {
             harness_commands::harness_resumable,
             harness_commands::harness_ack,
             harness_commands::harness_board,
+            harness_commands::harness_work,
+            harness_commands::harness_work_sign_in,
+            harness_commands::harness_work_item,
             harness_commands::harness_cockpit,
             harness_commands::harness_cockpit_act,
             harness_commands::harness_copy_as_task,

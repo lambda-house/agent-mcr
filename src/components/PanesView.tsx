@@ -16,6 +16,7 @@ export const PANEL_ABOUT: Record<string, string> = {
   'live-sessions': 'The hosted sessions, by folder',
   'board-reports': 'What sessions reported to you',
   'board-notes': 'Notes sessions read when they start',
+  'board-work': 'A work-graph project of memory, read only',
   'slack-waiting': 'Slack posts that wait for your approval',
   'slack-posts': 'What sessions asked to post in Slack',
   'slack-received': 'Messages from listened Slack channels',
