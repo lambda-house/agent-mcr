@@ -14,6 +14,14 @@
 - Every agent you have installed is offered whatever you choose. Its badge says how far its support is: Qwen Code and OpenCode are Beta, and Antigravity and Pi are Experimental.
 - `previews.json`'s `{"supervision": false}` still turns roles and supervision off.
 
+### One permission ladder
+
+- Every agent now has the same four steps of what it may do without asking you: read-only, ask, edit, and auto. Each agent calls them by its own names (Claude Code: plan, manual, acceptEdits, auto; Codex: read-only, workspace-write; Qwen Code: plan, default, auto-edit, auto; Antigravity: plan, accept-edits, auto; OpenCode: read-only, ask, edit). A role names one of them, and an executor's step is never above the step of the session that started it. Auto stays refused in every role until it has a decision and a security review of its own. Modes that skip your prompts altogether (Claude Code's bypassPermissions, Qwen Code's yolo, Antigravity's `--dangerously-skip-permissions`, OpenCode's `--auto`) are never offered.
+- **Changed behaviour:** a Claude Code session you start without a role now gets the same guard of the Agent MCR config folder that a role session already had: its file tools may not edit or write there (`--disallowedTools Edit(…) Write(…)`). The same guard now reaches a Qwen Code session (as `--exclude-tools`) and an OpenCode session, on macOS and Linux. A shell command that writes there still asks you, as before.
+- OpenCode sessions now ask before every shell command, every web fetch and every file outside the session's folder; edits inside it pass, as in the other agents. Before, OpenCode's own defaults applied, and it wrote outside the folder without asking. A role on OpenCode can set read-only, ask or edit.
+- Qwen Code roles can now have deny rules, such as `Bash(git push:*)`. A Qwen Code executor gets its creator's deny rules, as a Claude Code executor does, instead of being lowered to plan.
+- Antigravity takes its mode from its role: plan or accept-edits. It still starts in accept-edits without one. Antigravity takes no deny rules, so the config folder's guard does not reach it.
+
 ### Every agent is on
 
 - There is no switch per agent any more: every agent you have installed is offered. A folder's **+** menu and New agent list the installed agents, and only Terminal when none is; while Agent MCR looks, the menu says so.

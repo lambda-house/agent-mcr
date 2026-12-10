@@ -154,35 +154,151 @@ pub struct Intake {
     pub note: Note,
 }
 
-/// What an auto-mode root (auto-mode.json) does to a session of the program.
+/// What an auto-mode root (auto-mode.json) does to the sandbox of a session
+/// of the program. What it does to the mode is `Surface::promotes_under_root`
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum UnderRoot {
     /// Nothing
     Nothing,
-    /// It starts in its auto mode from these modes (MCR-152, MCR-160)
-    Auto { from: &'static [&'static str] },
     /// Its sandbox gets Unix sockets and the build caches (MCR-162, MCR-205)
     Sockets,
+}
+
+/// One permission ladder for every agent (MCR-407, D7): what a session may
+/// do without the operator's answer, lowest first. Each agent names its
+/// rungs in its own words (`Surface::rungs`); shared code compares rungs,
+/// never words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Rung {
+    /// Reads and plans; it changes no file without the operator (Claude's
+    /// plan, Codex's read-only sandbox)
+    ReadOnly,
+    /// Asks before every edit and every command
+    Ask,
+    /// Edits pass; a command and the network ask. Where a bare line starts
+    Edit,
+    /// The agent's own approver decides: refused in every profile until a
+    /// decision of its own and a security review (D18a). An auto-mode root
+    /// may still promote a session to it (`promotes_under_root`)
+    Auto,
+}
+
+/// Words that skip the operator's prompts altogether or approve whatever
+/// is not denied, in the agents' own spelling. None of them is ever a rung,
+/// and `profiles::check` refuses each by name
+pub const NEVER: &[&str] = &[
+    "bypassPermissions",
+    "--dangerously-skip-permissions",
+    "dangerously-skip-permissions",
+    "danger-full-access",
+    "--dangerously-bypass-approvals-and-sandbox",
+    "never",
+    "yolo",
+    "--yolo",
+    "-y",
+    "--auto",
+];
+
+/// Which tool lists a profile may give it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Tools {
+    /// Deny rules (`tools.deny`), best-effort (M2)
+    pub deny: bool,
+    /// A list of the only tools it has (`tools.only`)
+    pub only: bool,
+}
+
+impl Tools {
+    pub const NONE: Tools = Tools { deny: false, only: false };
+}
+
+/// How the guard of the app's config folder (`config_guard`, MCR-400)
+/// reaches a launch of the program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Guard {
+    /// Deny rules for its file tools on its command line (Claude Code's
+    /// `--disallowedTools`, Qwen Code's `--exclude-tools`); Unix only
+    DenyRules,
+    /// Its permission config (OpenCode's `permission`): writing outside the
+    /// session's folder asks, and its edits in the config folder are denied
+    Permission,
+    /// Its sandbox writes the session's folder and temporary folders only
+    /// (Codex's workspace-write); nothing is passed
+    Sandbox,
+    /// Nothing the harness can pass (Antigravity): a documented limit
+    None,
 }
 
 /// What the harness can set of what the agent may do.
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Surface {
-    /// What an agent profile may set for it (MCR-126)
+    /// What an agent profile may set for it besides its rung and tool lists
+    /// (MCR-126)
     #[serde(skip)]
     pub expresses: Expresses,
-    /// The mode its bare line starts in, as `effectiveMode` names it
-    pub bare_mode: Option<&'static str>,
-    pub under_root: UnderRoot,
+    /// The rungs a profile may name, in the agent's own words, lowest
+    /// first. Never a word of `NEVER`
+    pub rungs: &'static [(&'static str, Rung)],
+    /// The rung its bare line starts on (`profiles::bare`)
+    pub bare: Option<Rung>,
+    pub tools: Tools,
+    /// Its launch allows the harness's own servers by name: `mcr`, and
+    /// `mcr-memory` while memory is on. Never `supervisor`, whose
+    /// `terminal_write` asks at each call (MCR-76)
+    pub mcp_preapprove: bool,
+    pub guard: Guard,
+    /// Its rungs are an OS sandbox the agent runs its commands in (Codex)
+    pub sandbox: bool,
     /// A temporary folder of its own as `TMPDIR` on macOS (MCR-243): its OS
     /// sandbox may write its `TMPDIR`
     pub private_tmp: bool,
+    /// The rungs an auto-mode root promotes to its Auto rung (MCR-152,
+    /// MCR-160): only where the operator configured a root
+    pub promotes_under_root: &'static [Rung],
+    pub under_root: UnderRoot,
     /// Launched as Supervisor so that `terminal_write` is the one tool left
     /// to its own permission prompt (MCR-76)
     pub supervision: bool,
 }
+
+impl Surface {
+    /// The rung of one of its words
+    pub fn rung(&self, word: &str) -> Option<Rung> {
+        self.rungs.iter().find(|(w, _)| *w == word).map(|(_, r)| *r)
+    }
+    /// Its word for a rung
+    pub fn word(&self, rung: Rung) -> Option<&'static str> {
+        self.rungs.iter().find(|(_, r)| *r == rung).map(|(w, _)| *w)
+    }
+    /// Its words, lowest rung first
+    pub fn words(&self) -> Vec<&'static str> {
+        self.rungs.iter().map(|(w, _)| *w).collect()
+    }
+    /// The word its bare line starts in, as `effectiveMode` names it
+    pub fn bare_word(&self) -> Option<&'static str> {
+        self.bare.and_then(|r| self.word(r))
+    }
+}
+
+/// The surface of a program the harness sets nothing of (a terminal)
+pub const NO_SURFACE: Surface = Surface {
+    expresses: Expresses::NONE,
+    rungs: &[],
+    bare: None,
+    tools: Tools::NONE,
+    mcp_preapprove: false,
+    guard: Guard::None,
+    sandbox: false,
+    private_tmp: false,
+    promotes_under_root: &[],
+    under_root: UnderRoot::Nothing,
+    supervision: false,
+};
 
 /// Where its conversations are kept, for History, Usage and resume.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -385,7 +501,8 @@ pub enum Gap {
     Conversation,
     /// It gets no `mcr` MCP server
     Mcp,
-    /// The harness sets nothing of what it may do: no mode a profile can name
+    /// The harness sets nothing of what it may do: no rung a profile can
+    /// name, or none its bare line starts on (MCR-407)
     Permissions,
     /// Its conversations are read neither for History nor for Usage
     History,
@@ -412,7 +529,7 @@ pub fn conform(e: &Envelope) -> Vec<Gap> {
     if e.intake.mcp == Mcp::None {
         gaps.push(Gap::Mcp);
     }
-    if e.surface.expresses.modes.is_empty() {
+    if e.surface.rungs.is_empty() || e.surface.bare_word().is_none() {
         gaps.push(Gap::Permissions);
     }
     if e.history.store == Store::None {
@@ -429,18 +546,59 @@ mod tests {
     use super::*;
     use crate::agents::adapters;
 
-    /// Today's gaps, agent by agent. Closing one (MCR-407 permissions,
-    /// MCR-410 OpenCode, MCR-319 Antigravity) or adding an agent changes this
-    /// list in the same PR; an agent that opens a gap fails here.
+    /// Today's gaps, agent by agent. Closing one (MCR-410 OpenCode, MCR-319
+    /// Antigravity) or adding an agent changes this list in the same PR; an
+    /// agent that opens a gap fails here. No agent has the permission gap
+    /// since MCR-407
     const KNOWN: &[(&str, &[Gap])] = &[
         ("claude", &[]),
         ("codex", &[]),
         ("qwen", &[]),
         ("shell", &[]),
-        ("antigravity", &[Gap::Turns, Gap::Conversation, Gap::Mcp, Gap::Permissions, Gap::History]),
+        ("antigravity", &[Gap::Turns, Gap::Conversation, Gap::Mcp, Gap::History]),
         ("pi", &[]),
-        ("opencode", &[Gap::Turns, Gap::Prompt, Gap::Permissions, Gap::Resume]),
+        ("opencode", &[Gap::Turns, Gap::Prompt, Gap::Resume]),
     ];
+
+    /// The ladder (MCR-407): every agent names its rungs, lowest first, one
+    /// word to a rung, and starts its bare line on Edit; no word skips the
+    /// operator's prompts; a terminal names none
+    #[test]
+    fn every_agent_has_the_ladder_and_no_bypass_word() {
+        for a in adapters() {
+            let s = a.envelope().surface;
+            if a.envelope().kind == Kind::Terminal {
+                assert!(s.rungs.is_empty() && s.bare.is_none() && s.guard == Guard::None, "{}", a.id());
+                continue;
+            }
+            assert_eq!(s.bare, Some(Rung::Edit), "{}", a.id());
+            assert!(s.rungs.windows(2).all(|w| w[0].1 < w[1].1), "{}: rungs in order, one word each", a.id());
+            for (word, _) in s.rungs {
+                assert!(!NEVER.contains(word) && !word.starts_with('-') && !word.to_lowercase().contains("danger") && !word.to_lowercase().contains("bypass"), "{}: {word}", a.id());
+            }
+            assert!(s.promotes_under_root.is_empty() || s.word(Rung::Auto).is_some(), "{}", a.id());
+        }
+        assert_eq!(conform(crate::agents::adapter("opencode").envelope()).contains(&Gap::Permissions), false);
+    }
+
+    /// How the config folder's guard reaches each agent; Antigravity's is a
+    /// documented limit (D7)
+    #[test]
+    fn each_agent_declares_how_its_guard_is_passed() {
+        let guards: Vec<_> = adapters().map(|a| (a.id(), a.envelope().surface.guard)).collect();
+        assert_eq!(
+            guards,
+            [
+                ("claude", Guard::DenyRules),
+                ("codex", Guard::Sandbox),
+                ("qwen", Guard::DenyRules),
+                ("shell", Guard::None),
+                ("antigravity", Guard::None),
+                ("pi", Guard::None),
+                ("opencode", Guard::Permission),
+            ]
+        );
+    }
 
     /// MCR-418: what the harness asked by name it now asks the envelope or
     /// the adapter. Only the login shell is the shell; only Claude adds a

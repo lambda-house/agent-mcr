@@ -5,7 +5,7 @@ use super::super::sh;
 #[cfg(any(unix, test))]
 use super::super::Launch;
 use super::super::{Adapter, Interrupt};
-use super::super::envelope::{Conversation, Envelope, History, Install, Intake, Kind, Screen, Mcp, Note, Prompt, Signals, State, Store, Surface, UnderRoot};
+use super::super::envelope::{Conversation, Envelope, Guard, History, Install, Intake, Kind, Screen, Mcp, Note, Prompt, Rung, Signals, State, Store, Surface, Tools, UnderRoot};
 use super::super::Expresses;
 use crate::features::Channel;
 #[cfg(test)]
@@ -19,7 +19,9 @@ pub struct OpenCode;
 /// (`OPENCODE_HOOK`), its config in the environment. OpenCode sets
 /// `OPENCODE_SESSION_ID` for the commands its shell tool runs: an `opencode`
 /// such a command starts inherits the config, plugin and all, and its
-/// conversation is not the session's
+/// conversation is not the session's. Its rungs are words of ours, as
+/// OpenCode has no modes: each is a `permission` block in its config
+/// (`permission`, MCR-407); `--auto` is never one
 pub static ENVELOPE: Envelope = Envelope {
     id: "opencode",
     label: "OpenCode",
@@ -30,7 +32,22 @@ pub static ENVELOPE: Envelope = Envelope {
     channel: Channel::Beta,
     signals: Signals { state: State::None, prompt: Prompt::None, conversation: Conversation::Hook(crate::agents::OPENCODE_HOOK), empty_box: false, faint_placeholder: false, child_dialogs_outlive_turn: false, nested: Some(NESTED), title_prefix: None },
     intake: Intake { mcp: Mcp::Env, note: Note::Prompt },
-    surface: Surface { expresses: Expresses::NONE, bare_mode: None, under_root: UnderRoot::Nothing, private_tmp: false, supervision: false },
+    surface: Surface {
+        expresses: Expresses::NONE,
+        rungs: &[("read-only", Rung::ReadOnly), ("ask", Rung::Ask), ("edit", Rung::Edit)],
+        bare: Some(Rung::Edit),
+        // A profile's own lists are not passed: its permission keys and
+        // patterns are not Claude Code's rules
+        tools: Tools::NONE,
+        // Not by name: OpenCode asks for no MCP tool, and the block sets none
+        mcp_preapprove: false,
+        guard: Guard::Permission,
+        sandbox: false,
+        private_tmp: false,
+        promotes_under_root: &[],
+        under_root: UnderRoot::Nothing,
+        supervision: false,
+    },
     inference: &[crate::inference::Api::OpenaiChat],
     // Its CLI resumes by `--session ses_…`, but the harness takes only UUID
     // ids at the launch builders and in the service's lookup, so a resume
@@ -149,6 +166,19 @@ impl Adapter for OpenCode {
     fn file_names(&self, _supervisor: bool, _memory: bool) -> (&'static str, &'static str) {
         (PLUGIN, "")
     }
+    /// Its rung goes into its config (`permission`), nothing onto the line:
+    /// a profile sets its rung and, with an endpoint, the endpoint's model;
+    /// nothing else
+    fn profile_words(&self, p: &crate::profiles::AgentProfile) -> Result<Vec<String>, String> {
+        let i = &p.inference;
+        if (i.model.is_some() && i.endpoint.is_none()) || i.fallback_model.is_some() || i.effort.is_some() || !p.tools.deny.is_empty() || p.tools.only.is_some() {
+            return Err("opencode takes no model of its own, effort or tool list from a profile".into());
+        }
+        match p.permissions.mode.as_deref().and_then(|m| ENVELOPE.surface.rung(m)) {
+            Some(r) if r < Rung::Auto => Ok(Vec::new()),
+            _ => Err("opencode takes read-only, ask or edit".into()),
+        }
+    }
 }
 
 /// What OpenCode (2.4.5) sets for the commands its shell tool runs
@@ -223,6 +253,45 @@ fn checked(l: &super::super::Launch) -> Result<(), String> {
     }
 }
 
+/// The launch's rung as OpenCode's `permission` block (MCR-407), probed
+/// with OpenCode 2.4.5 against a local listener on 10 Dec 2026:
+///
+/// - `edit` (its write and edit tools): `deny` on the read-only rung (the
+///   tools are then gone), `ask` on the ask rung, `allow` on the edit rung;
+/// - `bash` and `shell` (2.4.5 names the tool `shell`, `bash` is its older
+///   name and an alias; both are set) and `webfetch` (Code Mode's `fetch`
+///   obeys it too): `ask` on every rung, as D7 keeps commands and the
+///   network with the operator;
+/// - `external_directory`: `ask` on every rung. Without it OpenCode wrote a
+///   file outside the session's folder unasked;
+/// - the guard (`config_guard`'s folder): `<config dir>/**` is denied for
+///   `edit`, after `*`, as the last matching pattern wins. Unix only, as the
+///   other guards; a folder with glob characters gets the question alone.
+///
+/// This block is merged over the person's own and the project's config
+/// and wins where both name a key (a project `opencode.json` allowing
+/// `shell` still asked); a pattern of theirs that ours does not name stays
+pub fn permission(l: &super::super::Launch) -> Value {
+    let rung = l.rung_word().and_then(|w| ENVELOPE.surface.rung(w)).unwrap_or(Rung::Ask);
+    let action = match rung {
+        Rung::ReadOnly => "deny",
+        Rung::Edit => "allow",
+        Rung::Ask | Rung::Auto => "ask",
+    };
+    let dir = l.settings.strip_suffix(PLUGIN).filter(|_| !l.settings.is_empty()).and_then(|d| super::super::guarded_dir(Path::new(d)));
+    let edit = match dir.filter(|d| !d.contains(['?', '[', ']', '{', '}'])) {
+        // In this order: OpenCode takes the last pattern that matches
+        Some(d) => {
+            let mut m = serde_json::Map::new();
+            m.insert("*".into(), json!(action));
+            m.insert(format!("{d}/**"), json!("deny"));
+            Value::Object(m)
+        }
+        None => json!(action),
+    };
+    json!({ "edit": edit, "bash": "ask", "shell": "ask", "webfetch": "ask", "external_directory": "ask" })
+}
+
 /// The `mcr` server (and `mcr-memory` while memory is on), started by the
 /// private server below the session, so `peer.rs` finds the session in its
 /// ancestry; the plugin's folder (`plugin`); and the launch's inference
@@ -241,7 +310,7 @@ pub fn config(l: &super::super::Launch) -> Value {
     }
     // OpenCode 2.x keeps its servers under `mcp.servers` (what its own
     // `opencode mcp add` writes; the flat 1.x form is migrated into it)
-    let mut c = json!({ "$schema": "https://opencode.ai/config.json", "mcp": { "servers": mcp } });
+    let mut c = json!({ "$schema": "https://opencode.ai/config.json", "mcp": { "servers": mcp }, "permission": permission(l) });
     // The plugin's folder (`files`); a plugin is loaded from a folder
     if let Some(dir) = std::path::Path::new(l.settings).parent().filter(|_| !l.settings.is_empty()) {
         c["plugins"] = json!([dir.display().to_string()]);

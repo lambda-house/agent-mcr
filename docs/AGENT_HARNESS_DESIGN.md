@@ -16,7 +16,7 @@
 | D5a | Amends D5 after the security review of 2026-11-15. Root stays, with three limits: an outside agent has the supervisor tools only while the operator's "outside agents" setting is on (default off, native confirmation); `terminal_write` is not pre-approved for the hosted Supervisor, so the operator is asked each time; tasks are refused for shell sessions. The runner takes requests only from this program outside any hosted session, the service's control requests likewise, and a hook is attributed by its process, not by the id it sends | 2026-11-15 |
 | D3a | Revision for 1.0 (MCR-24, 2026-11-15): the gateway of D3 and its prerequisite D11 are not built and are not part of 1.0. The app holds no third-party credentials: the Connections dialog (Jira, TEOB memory) is removed, ticket keys found in transcripts are shown as text. Memory and infrastructure tools come back as a later layer (MCR-3) | 2026-11-15 |
 | D6 | Only the human answers permission prompts. A session waiting on the human must be clearly visible, never quietly stalled | 2026-11-13 |
-| D7 | Launch profiles carry the agent's own permission mode (Claude `acceptEdits`, Codex `workspace-write` with `on-request` approvals), so prompts are limited to shell commands and network | 2026-11-13 |
+| D7 | One permission ladder for every agent, ReadOnly < Ask < Edit < Auto (rewritten for MCR-407, 2026-12-10). Each agent names its rungs in its own words; shared code compares rungs, never words. Every launch goes through a profile, a bare one through its adapter's bare profile, which starts on Edit: edits pass, and prompts are limited to shell commands, the network and, where the agent can say so, files outside the session's folder. Wherever the agent can express them, every launch carries the config folder's guard and the delivery denies, and pre-approves only the `mcr` and `mcr-memory` servers, never `supervisor` or `terminal_write`. No bypass or yolo word is ever a rung; Auto is refused in every profile until D18a. Each agent's mapping is in "D7: the permission ladder" below | 2026-11-13, rewritten 2026-12-10 |
 | D8 | `session_create` takes `worktree: true`. That's the default when another live session already uses the same repository. It creates `../<repo>-<session>` on a new branch, and the graph shows the branch. Removing a worktree is a human or supervisor action, never automatic | 2026-11-13 |
 | D9 | Sessions belong to named groups (for example a supervisor's task force). `list_peers` and messaging cover the group by default, and the whole machine only with a flag. The graph collapses by group | 2026-11-13 |
 | D10 | The harness is built in a separate repository: `lambda-house/agent-mcr` (private), with mdviewer-mj's history and mdviewer-mj as `upstream`. MDViewer itself stays a Markdown viewer | 2026-11-13 |
@@ -197,10 +197,27 @@ Nothing is written into the user's own agent config files. MCP servers and hooks
 | Prompt seen | hooks | screen | hooks | screen | none | none | — |
 | Conversation | named at launch | reported | named at launch | none | its plugin's hook | none | — |
 | MCP | file | `-c` words | file | none | environment | none | — |
-| Permission modes a profile names | plan, manual, acceptEdits (auto refused) | read-only, workspace-write | plan, default, auto-edit | none (bare `--mode accept-edits`) | none | none | — |
+| Rungs a profile names (D7) | plan, manual, acceptEdits (auto refused) | read-only, workspace-write | plan, default, auto-edit (auto refused) | plan, accept-edits (auto refused) | read-only, ask, edit | none | — |
 | History | JSONL | JSONL | JSONL | none | its database | none | — |
 | Supervisor seat | yes | no | no | no | no | no | no |
-| Gaps | — | — | — | turns, conversation, MCP, permissions, history | turns, prompt, permissions | — (a terminal owes none) | — |
+| Gaps | — | — | — | turns, conversation, MCP, history | turns, prompt, resume | — (a terminal owes none) | — |
+
+### D7: the permission ladder (MCR-407)
+
+Every agent's envelope names its rungs (`Surface::rungs`), the rung its bare line starts on (`bare`), the tool lists it takes (`tools`), whether its launch pre-approves the harness's servers by name (`mcp_preapprove`), how the config folder's guard reaches it (`guard`), whether its rungs are an OS sandbox (`sandbox`), and the rungs an auto-mode root promotes (`promotes_under_root`). `profiles::check` takes a mode only as one of the adapter's rung words, refuses its Auto word for every role until D18a, and refuses each word of `envelope::NEVER` by name. `lower_of` compares the caller's rung on its own adapter with the asked one's, and lowers to the highest rung of the asked adapter at or below it.
+
+| Agent | ReadOnly | Ask | Edit (bare) | Auto (refused) | Never a rung | Tool lists | Guard of the config folder | Pre-approves by name |
+|---|---|---|---|---|---|---|---|---|
+| Claude Code | `plan` | `manual` | `acceptEdits` | `auto`: a root promotes manual and acceptEdits to it (MCR-152) | `bypassPermissions` | deny and only | `--disallowedTools Edit(//<dir>/**) Write(//<dir>/**)` | `mcp__mcr`, `mcp__mcr-memory`; under a root also the MCR-152 servers |
+| Codex | `read-only` | — | `workspace-write` | — | `danger-full-access`, approvals `never` | none | its sandbox: workspace-write writes the session's folder and temporary folders only | nothing (unchanged) |
+| Qwen Code | `plan` | `default` | `auto-edit` | `auto` (its classifier) | `yolo`, `-y` | deny (`--exclude-tools`, Claude Code's rule syntax, 0.29.4); no only list | `--exclude-tools=Edit(//<dir>/**)`, `…Write(…)` | `mcp__mcr`, `mcp__mcr-memory` |
+| Antigravity | `plan` | — | `accept-edits` | `auto` | `--dangerously-skip-permissions` | none | **none**: `agy` takes no deny rule on its line (a documented limit, owner 10 Dec 2026) | no MCP |
+| OpenCode | `read-only` | `ask` | `edit` | — | `--auto` | none | its `permission` block: `external_directory: ask`, and `edit` denied for `<dir>/**` | nothing: OpenCode asks for no MCP tool |
+| Pi | — | — | — | — | — | — | Pi is a terminal (owner, 10 Dec 2026): it asks before nothing, and the harness sets nothing of it | — |
+
+OpenCode has no modes; each rung is a `permission` block in `OPENCODE_CONFIG_CONTENT`: `edit` is `deny` (read-only), `ask` or `allow` (edit); `bash`, `shell`, `webfetch` and `external_directory` ask on every rung. The block was probed with OpenCode 2.4.5 against a listener on 127.0.0.1 (PR of MCR-407): without `external_directory` it wrote a file outside the folder unasked; an absolute `edit` pattern is honoured, and the last matching pattern wins; the inline config wins over a project's `opencode.json`; Code Mode's `fetch` obeys `webfetch`.
+
+What still applies under any rung: the person's own config (Claude's `~/.claude/settings.json` allow rules, Codex's `config.toml`, OpenCode's own patterns for keys the block does not name), and a command-line flag wins over a config file where both set the same thing (`CEILING_NOTE`). Deny rules are best-effort; the boundaries are branch protection, read-only credentials and the operator's prompts.
 
 Qwen Code (MCR-285) is a third adapter with Claude Code's column: `qwen --session-id <uuid> --mcp-config <file>`, the same five hooks (passed in a file named by `QWEN_CODE_SYSTEM_DEFAULTS_PATH`, because it has no `--settings` flag), `qwen --resume <id>`, Ctrl-C to stop a running turn. Its wake-up is the fixed notice typed when idle. Its details are in `docs/ARCHITECTURE.md`, "Qwen Code (MCR-285)".
 
@@ -1116,7 +1133,7 @@ E1 to E3 widen nothing a profile may hold. E1 is first so that the editor of E3 
 
 ## Engineering defaults
 
-Why the D7–D9 defaults: with up to 20 agents and only the human approving (D6), prompting for every edit would flood the attention queue (D7). Parallel agents in one repository overwrite each other's files (D8).
+Why the D7–D9 defaults: with up to 20 agents and only the human approving (D6), prompting for every edit would flood the attention queue, so a bare launch starts on the Edit rung (D7). Parallel agents in one repository overwrite each other's files (D8).
 
 Also decided: terminal scrollback isn't kept on disk after a session ends; the harness UI extends the Sessions workspace instead of adding a third workspace; the MCP layer stays hand-written unless `rmcp` covers 2026-07-28.
 

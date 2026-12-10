@@ -79,6 +79,8 @@ export function onAgent(name: string, def: RoleDef, a: RoleAgent, endpoints: Inf
   }
   if (p.plan_first && !a.planFirst) { delete p.plan_first; cleared.push('plan first'); }
   if ((p.deny_sets?.length || p.deny?.length || p.only) && !a.tools) { delete p.deny_sets; delete p.deny; delete p.only; cleared.push('deny rules'); }
+  // Qwen Code takes deny rules but no only list (MCR-407)
+  if (p.only && !(a.toolsOnly ?? a.tools)) { delete p.only; cleared.push('only list'); }
   if (name !== SUPERVISOR && next.rules && !a.takesTasks) { delete next.rules; cleared.push('harness rules'); }
   if (p.push === 'delivery' && next.rules !== 'lead') { delete p.push; cleared.push('push'); }
   if (p.worktree && !a.takesTasks) { delete p.worktree; cleared.push('worktree'); }

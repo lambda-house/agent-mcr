@@ -64,7 +64,14 @@ export interface RolesView { roles: { name: string; id?: string; fault?: string;
 /** An agent a role can run on, and what it takes */
 export interface RoleAgent {
   id: string; label: string; supervises: boolean; takesTasks: boolean;
-  model: boolean; fallbackModel: boolean; efforts: string[]; modes: string[]; tools: boolean; planFirst: boolean;
+  model: boolean; fallbackModel: boolean; efforts: string[];
+  /** Its rung words, lowest first; its Auto word too, which every role is refused until D18a (MCR-407) */
+  modes: string[];
+  /** Takes deny rules */
+  tools: boolean;
+  /** Takes a list of the only tools it has; absent from an older service: as `tools` */
+  toolsOnly?: boolean;
+  planFirst: boolean;
   /** The endpoint APIs it speaks (MCR-408); absent from an older service: none */
   inference?: InferenceApi[];
 }

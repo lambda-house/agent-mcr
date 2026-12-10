@@ -72,17 +72,21 @@ fn facts(out: &mut String, a: &dyn Adapter) {
         a.file_names(false, true),
         a.file_names(true, false)
     );
+    let s = a.envelope().surface;
     let _ = writeln!(
         out,
-        "permissions: asks_before_terminal_write={} private_tmpdir={} expresses: model={} fallback={} efforts={:?} modes={:?} tools={} plan_first={}",
+        "permissions: asks_before_terminal_write={} private_tmpdir={} expresses: model={} fallback={} efforts={:?} plan_first={}",
         a.asks_before_terminal_write(),
         a.private_tmpdir(),
         e.model,
         e.fallback_model,
         e.efforts,
-        e.modes,
-        e.tools,
         e.plan_first
+    );
+    let _ = writeln!(
+        out,
+        "ladder: rungs={:?} bare={:?} tools={:?} mcp_preapprove={} guard={:?} sandbox={} promotes_under_root={:?} under_root={:?}",
+        s.rungs, s.bare, s.tools, s.mcp_preapprove, s.guard, s.sandbox, s.promotes_under_root, s.under_root
     );
     let _ = writeln!(
         out,
@@ -176,8 +180,8 @@ fn record() -> String {
             let r = endpoint(*api);
             launch(&mut out, &format!("endpoint {}", api.as_str()), &Launch { inference: Some(&r), home: Some(HOME), cwd: Some(CWD), ..base });
             // A role that names the endpoint and one of its models
-            // The bare profile where the seed has no role for the agent (Qwen Code); for an
-            // agent with no bare profile either (OpenCode, which takes no mode), Claude's
+            // The bare profile where the seed has no role for the agent (Qwen Code,
+            // OpenCode, MCR-407); for an agent with no bare profile either, Claude's
             // given to it: only its endpoint and model differ in such a launch
             let role = seed.iter().find(|p| p.adapter == id && p.role != crate::profiles::Role::Supervisor).cloned()
                 .or_else(|| crate::profiles::bare(id).map(|b| b.profile))

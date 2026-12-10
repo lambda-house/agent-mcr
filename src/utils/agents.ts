@@ -13,10 +13,14 @@ export interface AgentInfo {
   program: string | null;
   kind: 'agent' | 'terminal';
   level: 'C0' | 'C1' | 'C2' | 'C3';
-  /** The permission modes a role may name for it, in its own words */
+  /** The permission modes a role may name for it, in its own words, lowest rung first (MCR-407) */
   rungs: string[];
+  /** Each word with its rung on the one ladder (D7); absent from an older service */
+  ladder?: { word: string; rung: 'readOnly' | 'ask' | 'edit' | 'auto' }[];
   /** The mode its bare line starts in */
   bareMode: string | null;
+  /** How the config folder's guard reaches it; absent from an older service */
+  guard?: 'denyRules' | 'permission' | 'sandbox' | 'none';
   /** The endpoint APIs it can be pointed at (Settings → Inference, MCR-408) */
   inference: string[];
   history: 'jsonl' | 'database' | 'none';

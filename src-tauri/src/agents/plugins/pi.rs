@@ -5,13 +5,14 @@ use super::super::sh;
 #[cfg(any(unix, test))]
 use super::super::Launch;
 use super::super::{Adapter, Interrupt};
-use super::super::envelope::{Conversation, Envelope, History, Install, Intake, Kind, Screen, Mcp, Note, Prompt, Signals, State, Store, Surface, UnderRoot};
-use super::super::Expresses;
+use super::super::envelope::{Conversation, Envelope, History, Install, Intake, Kind, Screen, Mcp, Note, Prompt, Signals, State, Store, NO_SURFACE};
 use crate::features::Channel;
 
 pub struct Pi;
 
-/// Pi: a bare launch; the harness reads and sets nothing of it
+/// Pi: a bare launch; the harness reads and sets nothing of it. A terminal,
+/// so no rungs (MCR-407): Pi asks before nothing it does, and the harness
+/// cannot make it (D7)
 pub static ENVELOPE: Envelope = Envelope {
     id: "pi",
     label: "Pi",
@@ -22,7 +23,7 @@ pub static ENVELOPE: Envelope = Envelope {
     channel: Channel::Alpha,
     signals: Signals { state: State::None, prompt: Prompt::None, conversation: Conversation::None, empty_box: false, faint_placeholder: false, child_dialogs_outlive_turn: false, nested: None, title_prefix: None },
     intake: Intake { mcp: Mcp::None, note: Note::SystemPrompt },
-    surface: Surface { expresses: Expresses::NONE, bare_mode: None, under_root: UnderRoot::Nothing, private_tmp: false, supervision: false },
+    surface: NO_SURFACE,
     inference: &[],
     history: History { store: Store::None, resume: true },
     stop: Envelope::stop_with(Interrupt::Key("\x1b")),
