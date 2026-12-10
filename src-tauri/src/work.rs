@@ -529,14 +529,15 @@ pub fn item(memory: &Memory, req: &Value) -> Result<Value, String> {
         return Err(malformed(TOOL, "a comment without its text"));
     }
     let earlier = comments.len().saturating_sub(COMMENTS_MAX);
-    let links = list("links")?
+    // Every link is checked, then the first LINKS_MAX are shown (review round 9)
+    let mut links = list("links")?
         .iter()
-        .take(LINKS_MAX)
         .map(|l| match (l["from"].as_str(), l["kind"].as_str(), l["to"].as_str()) {
             (Some(from), Some(kind), Some(to)) => Ok(json!({"from": cut(from, 120), "kind": cut(kind, 40), "to": cut(to, 120)})),
             _ => Err(malformed(TOOL, "a link without its two ends and its kind")),
         })
         .collect::<Result<Vec<_>, String>>()?;
+    links.truncate(LINKS_MAX);
     Ok(json!({
         "state": "ok",
         "memory": DEFAULT_MEMORY,
@@ -757,17 +758,19 @@ mod tests {
         assert_eq!(rig.calls("work_show").len(), asked);
         // The sign-in changes while memory answers: neither its refusal nor its error text is given
         rig.answer("work_show", json!({"content": [{"type": "text", "text": "the other account's words"}], "isError": true}));
-        rig.slow_tool("work_show", Duration::from_millis(600));
         for change in [false, true] {
+            // The answer is held at the service through the switch (review round 9: no timing)
+            let (came, go) = rig.hold_tool("work_show");
             let memory = rig.memory.clone();
             let req = opened(&rig, "w-12");
             let reading = std::thread::spawn(move || item(&memory, &req));
-            std::thread::sleep(Duration::from_millis(150));
+            came.recv_timeout(crate::memory::tests::HEARD).expect("the row's read never came");
             // A disconnect alone, or a new sign-in
             rig.memory.disconnect();
             if change {
                 rig.sign_in();
             }
+            go.send(()).unwrap();
             let answer = reading.join().unwrap();
             assert!(!format!("{answer:?}").contains("other account"), "{answer:?}");
             if change {
@@ -776,7 +779,6 @@ mod tests {
                 rig.sign_in();
             }
         }
-        rig.slow_tool("work_show", Duration::ZERO);
     }
 
     #[test]
@@ -787,7 +789,7 @@ mod tests {
         let (came, go) = rig.hold_tool("work_list");
         let memory = rig.memory.clone();
         let rows = std::thread::spawn(move || read_now(&memory, &json!({"project": "main"})));
-        came.recv().unwrap();
+        came.recv_timeout(crate::memory::tests::HEARD).expect("the rows' read never came");
         // The row is opened under account A; B connects only once it has met the rows' read at the turn
         let memory = rig.memory.clone();
         let req = opened(&rig, "w-12");
@@ -831,6 +833,13 @@ mod tests {
             rig.answer("work_show", ok(shown));
             assert!(item(&rig.memory, &opened(&rig, "w-12")).is_err(), "{field}: {value}");
         }
+        // Every entry is checked, also past the ones shown (review round 9): LINKS_MAX good links, then a null
+        let mut links: Vec<Value> = (0..LINKS_MAX).map(|n| json!({"from": "w-12", "kind": "blocks", "to": format!("w-{n}")})).collect();
+        rig.answer("work_show", ok(json!({"item": item_ok, "comments": [], "links": links.clone()})));
+        assert_eq!(item(&rig.memory, &opened(&rig, "w-12")).unwrap()["links"].as_array().unwrap().len(), LINKS_MAX);
+        links.push(Value::Null);
+        rig.answer("work_show", ok(json!({"item": item_ok, "comments": [], "links": links})));
+        assert!(item(&rig.memory, &opened(&rig, "w-12")).is_err(), "a null past the links shown");
         // Not there at all: none
         rig.answer("work_show", ok(json!({"item": item_ok})));
         let shown = item(&rig.memory, &opened(&rig, "w-12")).unwrap();
@@ -1073,15 +1082,17 @@ mod tests {
     #[test]
     fn an_answer_read_across_a_new_sign_in_is_not_shown_or_kept() {
         let rig = connected();
-        rig.slow(Duration::from_millis(600));
+        // A's sign-in, taken before the read starts; its work_list held at the service through the switch (review round 9)
+        let a = json!({"project": "main", "signIn": identity(rig.memory.sign_in_number())});
+        let (came, go) = rig.hold_tool("work_list");
         let memory = rig.memory.clone();
-        let reading = std::thread::spawn(move || read_now(&memory, &json!({"project": "main"})));
-        std::thread::sleep(Duration::from_millis(150));
+        let reading = std::thread::spawn(move || read(&memory, &a));
+        came.recv_timeout(crate::memory::tests::HEARD).expect("A's read never came");
         rig.memory.disconnect();
         rig.sign_in();
+        go.send(()).unwrap();
         // The page drops the project it chose under the other sign-in
         assert_eq!(reading.join().unwrap().unwrap(), rows_changed("main"));
-        rig.slow(Duration::ZERO);
         // Nothing of it was kept for the new sign-in
         let asked = rig.calls("work_list").len();
         assert_eq!(read_now(&rig.memory, &json!({"project": "main"})).unwrap()["state"], "ok");

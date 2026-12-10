@@ -2537,14 +2537,14 @@ pub(crate) mod tests {
             let held = lock(world).hold_tool.take_if(|(name, _, _)| tool.as_deref() == Some(name.as_str()));
             if let Some((_, came, go)) = held {
                 let _ = came.send(());
-                let _ = go.recv();
+                let _ = go.recv_timeout(HEARD);
             }
         }
         if req.path == "/mcp" && out.status == 401 {
             let held = lock(world).hold_refusal.take();
             if let Some((came, go)) = held {
                 let _ = came.send(());
-                let _ = go.recv();
+                let _ = go.recv_timeout(HEARD);
             }
         }
         Some(out)
@@ -3711,7 +3711,7 @@ pub(crate) mod tests {
         let (began, go) = rig.vault.block_next();
         let link = memory.link.clone();
         let renewal = std::thread::spawn(move || link.bearer(None).map(drop));
-        began.recv().unwrap();
+        began.recv_timeout(HEARD).expect("began: never heard");
         let asked = Instant::now();
         assert_eq!(memory.read_for_app("work_list", json!({"memory": "mcr-agents"}), Duration::from_secs(2)), Err(Fail::KeychainQuestion));
         assert!(asked.elapsed() < Duration::from_millis(200), "{:?}", asked.elapsed());
@@ -3729,7 +3729,7 @@ pub(crate) mod tests {
         let (began, go) = rig.vault.block_next();
         let link = memory.link.clone();
         let renewal = std::thread::spawn(move || link.bearer(None).map(drop));
-        began.recv().unwrap();
+        began.recv_timeout(HEARD).expect("began: never heard");
         assert!(!memory.link.asking());
         let asked = Instant::now();
         for _ in 0..3 {
@@ -3799,7 +3799,7 @@ pub(crate) mod tests {
         let (began, go) = rig.vault.hold_get("refresh.2");
         let memory = rig.memory.clone();
         let read = std::thread::spawn(move || memory.read_for_app_under("work_list", json!({}), Duration::from_secs(20), a));
-        began.recv().unwrap();
+        began.recv_timeout(HEARD).expect("began: never heard");
         // Account B connects meanwhile: the vault now holds B's refresh token and client
         rig.memory.disconnect();
         rig.sign_in();
@@ -3824,7 +3824,7 @@ pub(crate) mod tests {
         let (refused, go) = rig.hold_refusal();
         let memory = rig.memory.clone();
         let call = std::thread::spawn(move || memory.handle(&Ok("s1".into()), &json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "clock", "arguments": {"n": 1}}})).unwrap());
-        refused.recv().unwrap();
+        refused.recv_timeout(HEARD).expect("refused: never heard");
         rig.memory.disconnect();
         rig.sign_in();
         go.send(()).unwrap();
@@ -3857,6 +3857,10 @@ pub(crate) mod tests {
         assert_eq!(renewals(), before + 1, "the worker gave up its turn");
     }
 
+    /// The longest a test waits to hear from a thread it holds (review round 9):
+    /// a failure is a test that ends, never one that hangs
+    pub(crate) const HEARD: Duration = Duration::from_secs(10);
+
     /// MCR-426 review round 8 P3: a Work read answered after another sign-in
     /// came changes nothing of that sign-in's status: A's late success does
     /// not clear a warning about B
@@ -3871,7 +3875,7 @@ pub(crate) mod tests {
         let (came, go) = rig.hold_tool("work_list");
         let memory = rig.memory.clone();
         let read = std::thread::spawn(move || memory.read_for_app_under("work_list", json!({}), Duration::from_secs(10), a));
-        came.recv().unwrap();
+        came.recv_timeout(HEARD).expect("came: never heard");
         rig.memory.disconnect();
         rig.sign_in();
         rig.memory.link.problem(&Fail::Unreachable("B's trouble".into()));
