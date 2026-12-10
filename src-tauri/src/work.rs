@@ -281,8 +281,8 @@ fn why_not_ready(blocked: &Value) -> Result<Value, String> {
 /// `signed_out`). An error is a read that failed or an answer of another shape.
 pub fn read(memory: &Memory, req: &Value) -> Result<Value, String> {
     let project = project_of(req)?;
-    // A memory that cannot be asked says so at once, kept answers or not
-    if let Err(fail) = memory.app_may_read() {
+    // A memory that is off or not connected says so at once, kept answers or not
+    if let Err(fail) = memory.app_connected() {
         return away(&fail, &project).ok_or_else(|| failed("The project could not be read", fail));
     }
     let sign_in = memory.sign_in_number();
@@ -324,6 +324,16 @@ fn kept_under(memory: &Memory, sign_in: u64, project: &str) -> Option<Result<Val
     Some(if memory.sign_in_number() == sign_in { kept } else { Err(CHANGED.into()) })
 }
 
+/// A call to memory only when it fits before `until`: a connection may take
+/// `TO_CONNECT` whatever the call's own limit, so with less left the call is
+/// not started and the control client's ten seconds are kept
+fn within(until: Instant, call: impl FnOnce() -> Result<Value, Fail>) -> Result<Value, Fail> {
+    if until.saturating_duration_since(Instant::now()) <= crate::memory::TO_CONNECT {
+        return Err(Fail::Unreachable("too little of this read's time is left to ask memory again".into()));
+    }
+    call()
+}
+
 const CHANGED: &str = "Memory's sign-in changed while the project was read: it is read again at the next look";
 
 /// The two reads, one after the other, both answered by `until`, and the
@@ -332,10 +342,9 @@ fn asked(memory: &Memory, project: &str, until: Instant) -> Result<Result<Value,
     let list_args = json!({"memory": DEFAULT_MEMORY, "project": project, "status": "all", "limit": MAX_ITEMS});
     let blocked_args = json!({"memory": DEFAULT_MEMORY, "project": project});
     let left = || until.saturating_duration_since(Instant::now());
-    let list = memory.read_for_app("work_list", list_args, left());
+    let list = within(until, || memory.read_for_app("work_list", list_args, left()));
     let blocked = match &list {
-        Ok(_) if left().is_zero() => Err(Fail::Unreachable("the time for this read ran out".into())),
-        Ok(_) => memory.read_for_app("work_blocked", blocked_args, left()),
+        Ok(_) => within(until, || memory.read_for_app("work_blocked", blocked_args, left())),
         // Not asked once the first read failed
         Err(_) => Ok(Value::Null),
     };
@@ -405,7 +414,7 @@ pub fn item(memory: &Memory, req: &Value) -> Result<Value, String> {
     let Some(_one) = memory.work.one_read(until) else {
         return Err("Memory is still answering an earlier read: open the item again".into());
     };
-    let shown = match memory.read_for_app(TOOL, json!({"memory": DEFAULT_MEMORY, "project": project, "id": id}), until.saturating_duration_since(Instant::now())) {
+    let shown = match within(until, || memory.read_for_app(TOOL, json!({"memory": DEFAULT_MEMORY, "project": project, "id": id}), until.saturating_duration_since(Instant::now()))) {
         Err(fail) => return away(&fail, &project).ok_or_else(|| failed("The item could not be read", fail)),
         Ok(result) => structured(result, TOOL)?,
     };
@@ -707,6 +716,32 @@ mod tests {
         let blocked: Vec<Value> = (0..=MAX_ITEMS).map(|n| json!({"item": {"id": format!("w-{n}"), "status": "open"}})).collect();
         rig.answer("work_blocked", ok(json!({"blocked": blocked})));
         assert!(read(&rig.memory, &json!({"project": "main"})).unwrap_err().contains("more than this version shows"));
+    }
+
+    #[test]
+    fn a_kept_answer_is_given_while_a_renewal_is_out() {
+        let rig = connected();
+        let first = read(&rig.memory, &json!({"project": "main"})).unwrap();
+        let _out = rig.renewal_out();
+        let asked = Instant::now();
+        assert_eq!(read(&rig.memory, &json!({"project": "main"})).unwrap(), first);
+        assert!(asked.elapsed() < Duration::from_millis(100), "{:?}", asked.elapsed());
+    }
+
+    #[test]
+    fn a_read_that_cannot_fit_in_the_time_left_is_not_started() {
+        let rig = connected();
+        read(&rig.memory, &json!({"project": "main"})).unwrap();
+        rig.memory.work.fresh.store(0, Ordering::Relaxed);
+        // The first read leaves less than a connection may take of the two seconds
+        rig.slow(WAIT - crate::memory::TO_CONNECT + Duration::from_millis(100));
+        let blocked = rig.calls("work_blocked").len();
+        let asked = Instant::now();
+        let error = read(&rig.memory, &json!({"project": "main"})).unwrap_err();
+        rig.slow(Duration::ZERO);
+        assert!(error.contains("too little"), "{error}");
+        assert_eq!(rig.calls("work_blocked").len(), blocked, "the second read was started");
+        assert!(asked.elapsed() < WAIT, "{:?}", asked.elapsed());
     }
 
     #[test]

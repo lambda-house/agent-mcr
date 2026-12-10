@@ -57,6 +57,8 @@ export interface WorkItem {
   state: 'ok';
   /** The row shows the rest; the close reason stays with memory */
   item: { id: string; body?: string | null };
+  /** The sign-in it was read under: shown only under the project's own */
+  signIn?: number;
   claim: WorkClaim | null;
   waitingFor: string[];
   links: { from?: string | null; kind?: string | null; to?: string | null }[];

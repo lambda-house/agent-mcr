@@ -74,14 +74,23 @@ function JiraLink({ labels }: { labels: string[] }) {
 }
 
 /** What an opened row shows: memory's `work_show`, as text */
-function Opened({ project, id }: { project: string; id: string }) {
+function Opened({ project, id, signIn }: { project: string; id: string; signIn?: number }) {
   const [shown, setShown] = useState<WorkItem | WorkAway | null>(null);
   const [error, setError] = useState('');
   useEffect(() => {
     let live = true;
-    harnessApi.workItem(project, id).then(r => { if (live) setShown(r); }).catch(e => { if (live) setError(err(e)); });
+    harnessApi.workItem(project, id).then(r => {
+      if (!live) return;
+      // Read under another sign-in than the rows around it: none of it is shown, and the rows are read again
+      if (r.state === 'ok' && r.signIn !== signIn) {
+        setError('Memory’s sign-in changed: the project is read again');
+        void refreshWork();
+        return;
+      }
+      setShown(r);
+    }).catch(e => { if (live) setError(err(e)); });
     return () => { live = false; };
-  }, [project, id]);
+  }, [project, id, signIn]);
   if (error) return <div className="hs-error" role="alert">{error}</div>;
   if (!shown) return <p className="hs-empty">Reading {id}…</p>;
   if (shown.state !== 'ok') return <p className="hs-empty">{AWAY[shown.state]}</p>;
@@ -101,7 +110,7 @@ function Opened({ project, id }: { project: string; id: string }) {
   </div>;
 }
 
-function Row({ line, group, project, open, onToggle }: { line: WorkLine; group: string; project: string; open: boolean; onToggle: () => void }) {
+function Row({ line, group, project, signIn, open, onToggle }: { line: WorkLine; group: string; project: string; signIn?: number; open: boolean; onToggle: () => void }) {
   const { row, why } = line;
   const age = group === 'closed' ? (row.closed ? `closed ${formatAge(row.closed)}` : 'closed') : (row.created ? `created ${formatAge(row.created)}` : '');
   const detail = group === 'inWork' && why?.claim
@@ -120,7 +129,7 @@ function Row({ line, group, project, open, onToggle }: { line: WorkLine; group: 
       </button>
       <JiraLink labels={row.labels}/>
     </div>
-    {open && <Opened project={project} id={row.id}/>}
+    {open && <Opened project={project} id={row.id} signIn={signIn}/>}
   </li>;
 }
 
@@ -135,7 +144,7 @@ function Project({ answer }: { answer: WorkProject }) {
       : `Project ${answer.project} of ${answer.memory} has no items. Memory has no list of its projects yet, so check the name.`}</p>}
     {shown.map(g => <div key={g.key} className="hs-board-group" role="group" aria-label={g.title}>
       <h3 className="hs-board-group-head"><strong>{g.title}</strong><small>{groups[g.key].length}</small></h3>
-      <ul>{groups[g.key].map(line => <Row key={line.row.id} line={line} group={g.key} project={answer.project} open={open.has(line.row.id)} onToggle={() => toggle(line.row.id)}/>)}</ul>
+      <ul>{groups[g.key].map(line => <Row key={line.row.id} line={line} group={g.key} project={answer.project} signIn={answer.signIn} open={open.has(line.row.id)} onToggle={() => toggle(line.row.id)}/>)}</ul>
     </div>)}
     {(answer.omitted > 0 || answer.closedEarlier > 0) && <p className="hs-board-help">
       {answer.omitted > 0 ? `${answer.omitted} more items matched than were read. ` : ''}

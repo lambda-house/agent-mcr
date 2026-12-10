@@ -113,7 +113,7 @@ const AT_START: Duration = Duration::from_millis(if cfg!(test) { 400 } else { 40
 /// that does not answer past its own time. (Windows also takes two seconds to
 /// find that nothing listens on a local port, which is how this was found.)
 #[cfg_attr(test, allow(dead_code))]
-const TO_CONNECT: Duration = AT_START;
+pub(crate) const TO_CONNECT: Duration = AT_START;
 /// A memory service that could not be reached is not asked again for this
 /// long by other sessions that start: they would each wait in turn.
 const AWAY_FOR: Duration = Duration::from_secs(20);
@@ -820,11 +820,6 @@ impl Link {
 
     /// Whether macOS is asking now whether this program may use the vault's
     /// item: a vault call has been open for `question_after` (MCR-257)
-    /// Whether a token renewal is under way now; asks nothing and waits for nothing
-    fn renewing(&self) -> bool {
-        matches!(self.refreshing.try_lock(), Err(std::sync::TryLockError::WouldBlock))
-    }
-
     fn asking(&self) -> bool {
         lock(&self.question_after).is_some_and(|after| self.open.longer_than(after))
     }
@@ -967,7 +962,20 @@ impl Link {
     /// got its turn after that never starts, so no work goes on to the vault
     /// for a call that ran out. One that started runs to its end (`token`).
     fn bearer_by(&self, spent: Option<&str>, until: Option<Instant>) -> Result<(String, String), Fail> {
-        let _one = lock(&self.refreshing);
+        // The turn is waited for only until the deadline, so a worker never outlives its call in the queue
+        let _one = match until {
+            None => lock(&self.refreshing),
+            Some(until) => loop {
+                match self.refreshing.try_lock() {
+                    Ok(one) => break one,
+                    Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) if Instant::now() >= until => {
+                        return Err(Fail::Unreachable("the call this renewal was for ran out before its turn".into()));
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            },
+        };
         if until.is_some_and(|until| Instant::now() >= until) {
             return Err(Fail::Unreachable("the call this renewal was for ran out before its turn".into()));
         }
@@ -1613,30 +1621,28 @@ impl Memory {
     /// `looked`, only an answer and macOS's question are noted for the
     /// operator: a wait this short is no judge of a service that is slow.
     pub(crate) fn read_for_app(&self, name: &str, args: Value, wait: Duration) -> Result<Value, Fail> {
-        self.app_may_read()?;
+        self.app_connected()?;
+        // While macOS asks, a call would only add a renewal waiting behind the question
+        if self.link.asking() {
+            return Err(Fail::KeychainQuestion);
+        }
         match self.backend.call_tool_within(name, args, wait) {
             told @ (Ok(_) | Err(Fail::KeychainQuestion)) => self.noted(told),
             other => other,
         }
     }
 
-    /// Whether the app may be read for now: memory on, connected, macOS not
-    /// asking for the Keychain, and no token renewal under way. A call then
-    /// would only queue one more renewal behind it, and a renewal a timed-out
-    /// call left running is not cut short (`RemoteMcp::token`): so the app has
-    /// at most one renewal out at a time. Asks nobody.
-    pub(crate) fn app_may_read(&self) -> Result<(), Fail> {
+    /// Whether memory is on and connected, for the app's reads, a kept answer
+    /// included. Asks nobody. Before a call, `read_for_app` also asks whether
+    /// macOS asks; a renewal a short call hands to a worker waits for its turn
+    /// only until that call's deadline (`Link::bearer_by`), so no worker
+    /// outlives its call in the queue.
+    pub(crate) fn app_connected(&self) -> Result<(), Fail> {
         if !self.on() {
             return Err(Fail::Off);
         }
         if !self.connected() {
             return Err(if self.link.snapshot().state == "signed_out" { Fail::SignedOut } else { Fail::NotConnected });
-        }
-        if self.link.asking() {
-            return Err(Fail::KeychainQuestion);
-        }
-        if self.link.renewing() {
-            return Err(Fail::Unreachable("memory is still renewing its sign-in: it is read at the next look".into()));
         }
         Ok(())
     }
@@ -2699,6 +2705,10 @@ pub(crate) mod tests {
         pub(crate) fn slow(&self, slow: Duration) {
             lock(&self.world).mcp_slow = slow;
         }
+        /// Holds the renewal's turn, as an ordinary token lookup does while it runs
+        pub(crate) fn renewal_out(&self) -> std::sync::MutexGuard<'_, ()> {
+            lock(&self.memory.link.refreshing)
+        }
         fn at(world: Arc<Mutex<World>>) -> Self {
             let dir = std::env::temp_dir().join(format!("mcr-memory-{}", crate::runner::random_id()));
             std::fs::create_dir_all(&dir).unwrap();
@@ -3528,8 +3538,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_read_for_the_app_asks_nothing_while_a_renewal_is_out() {
-        // macOS asks nothing yet: the renewal is only slow, as before a question shows
+    fn a_read_for_the_app_waits_for_a_renewal_out_only_within_its_time() {
+        // macOS asks nothing yet: a renewal is only slow, as before a question shows
         let rig = Rig::signed_in();
         let memory = Memory::with(&rig.dir, Box::new(rig.vault.clone()), None);
         let (began, go) = rig.vault.block_next();
@@ -3539,13 +3549,29 @@ pub(crate) mod tests {
         assert!(!memory.link.asking());
         let asked = Instant::now();
         for _ in 0..3 {
-            assert!(matches!(memory.read_for_app("work_list", json!({"memory": "mcr-agents"}), Duration::from_secs(2)), Err(Fail::Unreachable(e)) if e.contains("renewing")));
+            assert!(memory.read_for_app("work_list", json!({"memory": "mcr-agents"}), Duration::from_millis(300)).is_err());
         }
-        assert!(asked.elapsed() < Duration::from_millis(200), "{:?}", asked.elapsed());
+        assert!(asked.elapsed() < Duration::from_secs(2), "{:?}", asked.elapsed());
         assert!(rig.calls("work_list").is_empty());
-        go.send(()).unwrap();
+        drop(go);
         assert_eq!(renewal.join().unwrap(), Ok(()));
         assert!(memory.read_for_app("work_list", json!({"memory": "mcr-agents"}), Duration::from_secs(2)).is_ok());
+    }
+
+    #[test]
+    fn a_worker_waiting_for_its_turn_ends_at_its_deadline() {
+        let rig = Rig::signed_in();
+        let memory = Memory::with(&rig.dir, Box::new(rig.vault.clone()), None);
+        // The turn stays taken, as while macOS asks on a renewal
+        let held = lock(&memory.link.refreshing);
+        let (ended, end) = std::sync::mpsc::channel();
+        let link = memory.link.clone();
+        std::thread::spawn(move || {
+            let _ = ended.send(link.bearer_by(None, Some(Instant::now() + Duration::from_millis(50))));
+        });
+        let gone = end.recv_timeout(Duration::from_millis(500));
+        drop(held);
+        assert!(matches!(gone, Ok(Err(Fail::Unreachable(ref e))) if e.contains("ran out")), "the worker outlived its call: {gone:?}");
     }
 
     #[test]
