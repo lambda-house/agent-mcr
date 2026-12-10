@@ -92,7 +92,7 @@ describe('Work pane', () => {
     const toggle = rowOf('w-3').querySelector('button')!;
     expect(toggle.getAttribute('aria-expanded')).toBe('false');
     await act(async () => toggle.click()); await flush();
-    expect(harnessApi.workItem).toHaveBeenCalledWith('main', 'w-3');
+    expect(harnessApi.workItem).toHaveBeenCalledWith('main', 'w-3', '');
     const opened = rowOf('w-3').querySelector('.hs-work-opened')!;
     expect(opened.querySelector('script')).toBeNull();
     expect(opened.textContent).toContain('Run <script>alert(1)</script> now');
@@ -160,6 +160,8 @@ describe('Work pane', () => {
     await act(async () => root.render(<WorkPanel/>)); await flush();
     const reads = vi.mocked(harnessApi.work).mock.calls.length;
     await act(async () => rowOf('w-1').querySelector('button')!.click()); await flush();
+    // The row asks under its rows' sign-in
+    expect(harnessApi.workItem).toHaveBeenLastCalledWith('main', 'w-1', 'run-a:0');
     expect(host.textContent).not.toContain('other account');
     expect(host.textContent).not.toContain('theirs');
     expect(vi.mocked(harnessApi.work).mock.calls.length).toBeGreaterThan(reads);

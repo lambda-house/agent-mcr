@@ -415,55 +415,8 @@ impl Http {
 
 #[cfg(not(test))]
 fn agent() -> Agent {
-    // No redirects: a token or a bearer header is never sent on to another place.
-    // Names are looked up by `resolve`, bounded: ureq's own lookup has no limit
-    ureq::AgentBuilder::new().timeout_connect(TO_CONNECT).timeout(CALL).redirects(0).resolver(resolve).build()
-}
-
-thread_local! {
-    /// When the request this thread sends must be answered by (`RemoteMcp::post`):
-    /// a name lookup for it waits no longer (`resolve`)
-    static LOOKUP_BY: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
-}
-
-/// The deadline of the request this thread sends, for its name lookup, put back as it was when dropped
-struct LookupBy(Option<Instant>);
-
-impl LookupBy {
-    fn set(by: Instant) -> Self {
-        Self(LOOKUP_BY.with(|cell| cell.replace(Some(by))))
-    }
-}
-
-impl Drop for LookupBy {
-    fn drop(&mut self) {
-        LOOKUP_BY.with(|cell| cell.set(self.0));
-    }
-}
-
-/// The addresses of `netloc` (host:port) as the system looks them up, which
-/// ureq 2 does before its connect limit starts and with no limit of its own:
-/// a lookup that stalls is given up after `lookup_wait`, so a call that holds
-/// the session (or the app's read) is not held past its time by it. What the
-/// lookup answers is not changed. A lookup given up goes on in its own thread
-/// until the system answers it, and is not used.
-fn resolve(netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
-    let netloc = netloc.to_string();
-    resolve_within(lookup_wait(LOOKUP_BY.with(|by| by.get())), move || std::net::ToSocketAddrs::to_socket_addrs(netloc.as_str()).map(|a| a.collect()))
-}
-
-/// How long a name lookup may take: a connection's time (`TO_CONNECT`), and
-/// never past the deadline of the request it is for
-fn lookup_wait(by: Option<Instant>) -> Duration {
-    by.map_or(TO_CONNECT, |by| by.saturating_duration_since(Instant::now()).min(TO_CONNECT))
-}
-
-fn resolve_within(wait: Duration, lookup: impl FnOnce() -> std::io::Result<Vec<std::net::SocketAddr>> + Send + 'static) -> std::io::Result<Vec<std::net::SocketAddr>> {
-    let (done, answer) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = done.send(lookup());
-    });
-    answer.recv_timeout(wait).unwrap_or_else(|_| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "looking up the memory service's name takes too long")))
+    // No redirects: a token or a bearer header is never sent on to another place
+    ureq::AgentBuilder::new().timeout_connect(TO_CONNECT).timeout(CALL).redirects(0).build()
 }
 
 fn body(response: ureq::Response) -> Result<Vec<u8>, Http> {
@@ -1073,16 +1026,9 @@ impl Link {
 
     /// Whether a renewed token is one the vault did not keep: a rotated
     /// refresh token held in memory, or an access token due to be renewed
-    /// again because it was not written (`RENEW_NOW`). Never waits: while
-    /// another call writes the held token to the vault (`keep_unkept`, which a
-    /// Keychain that does not answer can stall), it counts as not kept yet
+    /// again because it was not written (`RENEW_NOW`)
     fn unwritten(&self) -> bool {
-        let held = match self.unkept.try_lock() {
-            Ok(unkept) => unkept.is_some(),
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().is_some(),
-            Err(std::sync::TryLockError::WouldBlock) => true,
-        };
-        held || self.snapshot().access_expires == RENEW_NOW
+        lock(&self.unkept).is_some() || self.snapshot().access_expires == RENEW_NOW
     }
 
     /// The rotated refresh token of this sign-in that the vault did not keep
@@ -1273,8 +1219,6 @@ impl RemoteMcp {
     /// read from a JSON body or from an event stream; `None` for a notification.
     /// `to` is the sign-in's memory service, told with `token` (`Link::bearer`).
     fn post(&self, to: &str, token: &str, session: Option<&Session>, message: &Value, wait: Duration) -> Result<(Option<Value>, Option<String>), Http> {
-        // A name lookup for this request ends by its deadline (`resolve`)
-        let _by = LookupBy::set(Instant::now() + wait);
         let mut request = self.link.agent.post(to).timeout(wait).set("Authorization", &format!("Bearer {token}")).set("Content-Type", "application/json").set("Accept", "application/json, text/event-stream");
         if let Some(session) = session {
             request = request.set("MCP-Protocol-Version", &session.version);
@@ -2276,8 +2220,6 @@ pub(crate) mod tests {
         revoke_given: Vec<Duration>,
         /// The time each request to the MCP side was given to answer
         mcp_given: Vec<Duration>,
-        /// The name lookup's deadline each request to `/mcp` was sent with (`LOOKUP_BY`)
-        lookup_by_given: Vec<Option<Instant>>,
         /// Paths of requests as they came in, before any wait
         arrived: Vec<String>,
         /// The MCP side takes requests and does not answer
@@ -2597,7 +2539,6 @@ pub(crate) mod tests {
                 }
                 if path == "/mcp" {
                     lock(&world).mcp_given.push(self.timeout);
-                    lock(&world).lookup_by_given.push(super::super::LOOKUP_BY.with(|by| by.get()));
                 }
                 let req = Req { method: self.method.to_string(), path: if path.is_empty() { "/".into() } else { path.to_string() }, headers, body };
                 // The server works on whether or not anybody still waits, as over a socket
@@ -3663,63 +3604,6 @@ pub(crate) mod tests {
         // In time, it is sent
         assert!(remote.signed(None, &call, &mut until).is_ok());
         assert_eq!(sent(), before + 1);
-    }
-
-    #[test]
-    fn a_call_that_got_through_does_not_wait_for_a_held_token_being_written() {
-        let rig = Rig::new();
-        rig.sign_in();
-        rig.answer("work_list", json!({"content": [], "structuredContent": {"items": []}, "isError": false}));
-        rig.memory.read_for_app("work_list", json!({}), Duration::from_secs(2)).unwrap();
-        rig.memory.link.change(|s| s.problem = Some(Problem { kind: UNSAVED.into(), text: "not saved".into(), at: now_ms() }));
-        rig.slow_tool("work_list", Duration::from_millis(300));
-        let (done, answer) = std::sync::mpsc::channel();
-        let memory = rig.memory.clone();
-        std::thread::spawn(move || {
-            let _ = done.send(memory.read_for_app("work_list", json!({}), Duration::from_secs(2)).is_ok());
-        });
-        // The call has its token and waits for its answer; then another call writes a held
-        // token to a vault that does not answer, and holds it meanwhile
-        std::thread::sleep(Duration::from_millis(100));
-        let writing = lock(&rig.memory.link.unkept);
-        let answered = answer.recv_timeout(Duration::from_secs(1));
-        // Not known to be kept: the problem stays
-        let problem = rig.memory.link.snapshot().problem.map(|p| p.kind);
-        drop(writing);
-        assert_eq!(answered, Ok(true), "the call waited for the vault's write");
-        assert_eq!(problem.as_deref(), Some(UNSAVED));
-    }
-
-    #[test]
-    fn a_name_lookup_that_stalls_is_given_up_by_the_requests_deadline() {
-        // A lookup that stalls is given up after its wait; one that answers is passed on as it is
-        let asked = Instant::now();
-        let stalled = resolve_within(Duration::from_millis(100), || {
-            std::thread::sleep(Duration::from_secs(3));
-            Ok(Vec::new())
-        });
-        assert_eq!(stalled.map_err(|e| e.kind()), Err(std::io::ErrorKind::TimedOut));
-        assert!(asked.elapsed() < Duration::from_millis(600), "{:?}", asked.elapsed());
-        let at: std::net::SocketAddr = "127.0.0.1:443".parse().unwrap();
-        assert_eq!(resolve_within(Duration::from_secs(1), move || Ok(vec![at])).unwrap(), vec![at]);
-        // An address needs no lookup and is answered as the system reads it
-        assert_eq!(resolve("127.0.0.1:443").unwrap(), vec![at]);
-        // The wait: a connection's time, never past the request's deadline
-        assert_eq!(lookup_wait(None), TO_CONNECT);
-        assert_eq!(lookup_wait(Some(Instant::now() + Duration::from_secs(600))), TO_CONNECT);
-        assert!(lookup_wait(Some(Instant::now() + Duration::from_millis(100))) <= Duration::from_millis(100));
-        assert_eq!(lookup_wait(Some(Instant::now() - Duration::from_millis(1))), Duration::ZERO);
-        // Each request to memory gives its lookup its own deadline, and the thread has none after it
-        let rig = Rig::new();
-        rig.sign_in();
-        rig.answer("work_list", json!({"content": [], "structuredContent": {"items": []}, "isError": false}));
-        let before = lock(&rig.world).lookup_by_given.len();
-        let sent = Instant::now();
-        rig.memory.read_for_app("work_list", json!({}), Duration::from_secs(2)).unwrap();
-        let given = lock(&rig.world).lookup_by_given[before..].to_vec();
-        assert!(!given.is_empty());
-        assert!(given.iter().all(|by| by.is_some_and(|by| by > sent + Duration::from_secs(1) && by <= sent + Duration::from_millis(2100))), "{given:?}");
-        assert_eq!(LOOKUP_BY.with(|by| by.get()), None);
     }
 
     #[test]

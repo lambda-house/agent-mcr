@@ -807,7 +807,8 @@ export const harnessApi = {
   /** The Work pane (MCR-426): one work-graph project of the service's own memory (`mcr-agents`), read only */
   work: (project: string) => invoke<WorkProject | WorkAway>('harness_work', { project }),
   /** One item of it, when its row is opened (`work_show`) */
-  workItem: (project: string, id: string) => invoke<WorkItem | WorkAway>('harness_work_item', { project, id }),
+  /** `signIn`: the one the row was read under; memory is asked under that one only */
+  workItem: (project: string, id: string, signIn: string) => invoke<WorkItem | WorkAway>('harness_work_item', { project, id, signIn }),
   /**
    * The cockpit: published tracks and actions with the service's own facts; `CockpitPanel` shows it over the Supervisor's terminal.
    * `session`: its board, that session's part and those of the sessions below it, as the session itself reads it

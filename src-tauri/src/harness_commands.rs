@@ -906,8 +906,9 @@ pub async fn harness_work(project: String) -> Result<Value, String> {
 
 /// One item of the Work pane, when the person opens its row (`work_show`).
 #[tauri::command]
-pub async fn harness_work_item(project: String, id: String) -> Result<Value, String> {
-    blocking(move || service(json!({"op": "work_item", "project": project, "id": id}))).await
+pub async fn harness_work_item(project: String, id: String, sign_in: String) -> Result<Value, String> {
+    // The sign-in the row was read under: the service asks memory under that one only
+    blocking(move || service(json!({"op": "work_item", "project": project, "id": id, "signIn": sign_in}))).await
 }
 
 /// The cockpit (MCR-95): what sessions published for the person,

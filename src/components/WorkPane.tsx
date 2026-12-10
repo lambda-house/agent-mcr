@@ -79,7 +79,7 @@ function Opened({ project, id, signIn }: { project: string; id: string; signIn?:
   const [error, setError] = useState('');
   useEffect(() => {
     let live = true;
-    harnessApi.workItem(project, id).then(r => {
+    harnessApi.workItem(project, id, signIn ?? '').then(r => {
       if (!live) return;
       // Read under another sign-in than the rows around it: none of it is shown, and the rows are read again
       if (r.state === 'ok' && r.signIn !== signIn) {

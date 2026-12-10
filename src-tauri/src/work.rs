@@ -348,6 +348,8 @@ fn identity(sign_in: u64) -> String {
     format!("{}:{sign_in}", RUN.get_or_init(crate::runner::random_id))
 }
 
+const ROWS_CHANGED: &str = "Memory's sign-in changed since these rows were read: open the row again once they are read again";
+
 const CHANGED: &str = "Memory's sign-in changed while the project was read: it is read again at the next look";
 
 /// The two reads, one after the other, both answered by `until`, and the
@@ -423,18 +425,29 @@ pub fn item(memory: &Memory, req: &Value) -> Result<Value, String> {
     if !id_ok(id) {
         return Err("An item's id has letters, digits and . _ - only, such as w-12".into());
     }
+    // A memory that is off or not connected says so, whatever the row was read under
+    if let Err(fail) = memory.app_connected() {
+        return away(&fail, &project).ok_or_else(|| failed("The item could not be read", fail));
+    }
+    // The sign-in the row was read under (`signIn` of its project): asked under
+    // that one only, and nothing memory says, answer or error, is given under another
+    let rows_under = req["signIn"].as_str().unwrap_or("");
     let sign_in = memory.sign_in_number();
+    if identity(sign_in) != rows_under {
+        return Err(ROWS_CHANGED.into());
+    }
     let until = Instant::now() + WAIT;
     let Some(_one) = memory.work.one_read(until) else {
         return Err("Memory is still answering an earlier read: open the item again".into());
     };
-    let shown = match within(until, || memory.read_for_app(TOOL, json!({"memory": DEFAULT_MEMORY, "project": project, "id": id}), until.saturating_duration_since(Instant::now()))) {
+    let answer = within(until, || memory.read_for_app(TOOL, json!({"memory": DEFAULT_MEMORY, "project": project, "id": id}), until.saturating_duration_since(Instant::now())));
+    if memory.sign_in_number() != sign_in {
+        return Err(ROWS_CHANGED.into());
+    }
+    let shown = match answer {
         Err(fail) => return away(&fail, &project).ok_or_else(|| failed("The item could not be read", fail)),
         Ok(result) => structured(result, TOOL)?,
     };
-    if memory.sign_in_number() != sign_in {
-        return Err("Memory's sign-in changed while the item was read: open it again".into());
-    }
     let raw = &shown["item"];
     item_checked(raw, TOOL)?;
     if raw["id"] != id {
@@ -628,6 +641,48 @@ mod tests {
         rig.hang(false);
     }
 
+    /// The request to open a row, under the sign-in its rows were read with
+    fn opened(rig: &Rig, id: &str) -> Value {
+        json!({"project": "main", "id": id, "signIn": identity(rig.memory.sign_in_number())})
+    }
+
+    #[test]
+    fn an_opened_row_says_nothing_of_memory_under_another_sign_in_than_its_rows() {
+        let rig = connected();
+        // The rows were read under another sign-in (or another run of the service): memory is not asked
+        let rows_under = identity(rig.memory.sign_in_number());
+        rig.memory.disconnect();
+        rig.sign_in();
+        let asked = rig.calls("work_show").len();
+        for under in [json!(rows_under), json!("another-run:0"), Value::Null] {
+            let error = item(&rig.memory, &json!({"project": "main", "id": "w-12", "signIn": under})).unwrap_err();
+            assert_eq!(error, ROWS_CHANGED);
+        }
+        assert_eq!(rig.calls("work_show").len(), asked);
+        // The sign-in changes while memory answers: neither its refusal nor its error text is given
+        rig.answer("work_show", json!({"content": [{"type": "text", "text": "the other account's words"}], "isError": true}));
+        rig.slow_tool("work_show", Duration::from_millis(600));
+        for change in [false, true] {
+            let memory = rig.memory.clone();
+            let req = opened(&rig, "w-12");
+            let reading = std::thread::spawn(move || item(&memory, &req));
+            std::thread::sleep(Duration::from_millis(150));
+            // A disconnect alone, or a new sign-in
+            rig.memory.disconnect();
+            if change {
+                rig.sign_in();
+            }
+            let answer = reading.join().unwrap();
+            assert!(!format!("{answer:?}").contains("other account"), "{answer:?}");
+            if change {
+                assert_eq!(answer.unwrap_err(), ROWS_CHANGED);
+            } else {
+                rig.sign_in();
+            }
+        }
+        rig.slow_tool("work_show", Duration::ZERO);
+    }
+
     #[test]
     fn an_opened_item_has_its_body_comments_and_links_cut_to_bounds() {
         let rig = connected();
@@ -640,7 +695,7 @@ mod tests {
             "comments": comments,
             "claim": null,
         })));
-        let shown = item(&rig.memory, &json!({"project": "main", "id": "w-12"})).unwrap();
+        let shown = item(&rig.memory, &opened(&rig, "w-12")).unwrap();
         assert_eq!(rig.calls("work_show"), vec![json!({"memory": "mcr-agents", "project": "main", "id": "w-12"})]);
         assert_eq!(shown["item"]["body"].as_str().unwrap().chars().count(), BODY_MAX + 1);
         // The body and the id only: the close reason and the rest stay with memory
@@ -651,13 +706,13 @@ mod tests {
         assert_eq!(shown["links"], json!([{"from": "w-12", "kind": "blocks", "to": "w-21"}]));
         assert_eq!((shown["waitingFor"].clone(), shown["claim"].clone()), (json!(["w-32"]), Value::Null));
         // Not kept: a second open asks again
-        item(&rig.memory, &json!({"project": "main", "id": "w-12"})).unwrap();
+        item(&rig.memory, &opened(&rig, "w-12")).unwrap();
         assert_eq!(rig.calls("work_show").len(), 2);
         // An answer for another item than the one opened
-        assert!(item(&rig.memory, &json!({"project": "main", "id": "w-13"})).unwrap_err().contains("another item"));
+        assert!(item(&rig.memory, &opened(&rig, "w-13")).unwrap_err().contains("another item"));
         // An item memory does not know
         rig.answer("work_show", json!({"content": [{"type": "text", "text": "no item w-99"}], "isError": true}));
-        assert!(item(&rig.memory, &json!({"project": "main", "id": "w-99"})).unwrap_err().contains("no item w-99"));
+        assert!(item(&rig.memory, &opened(&rig, "w-99")).unwrap_err().contains("no item w-99"));
     }
 
     #[test]
