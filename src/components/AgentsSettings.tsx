@@ -1,7 +1,7 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { SettingRow } from '@lambda-house/ui';
 import { SettingsSection } from '@lambda-house/workbench';
-import { harnessApi, type AgentCheck } from '../utils/harness';
+import { harnessApi, type AgentCheck, AGENTS_CHECKED } from '../utils/harness';
 import { useAgents, type AgentInfo } from '../utils/agents';
 import { openExternal } from '../utils/tauri';
 import { ChannelBadge } from './ChannelBadge';
@@ -35,6 +35,20 @@ export function agentFacts(a: AgentInfo): string {
 }
 
 /**
+ * Where a PATH goes that the check (a login shell without a terminal) reads, by the shell its line ran
+ * (review r19, 2), which `profile` names: a fish or other account runs zsh or sh there, as sessions do
+ * (review r20, 1). None on Windows: cmd.exe reads no profile, and the check reads PATH itself
+ */
+function pathWhere(profile: string | undefined): { shell: string; where: string } | null {
+  switch (profile) {
+    case '~/.zshrc': return { shell: 'zsh', where: '~/.zprofile or ~/.zshenv' };
+    case '~/.bash_profile': return { shell: 'bash', where: '~/.bash_profile, outside any test for a terminal' };
+    case '~/.profile': return { shell: 'sh', where: '~/.profile, outside any test for a terminal' };
+    default: return null;
+  }
+}
+
+/**
  * Settings → Agents (MCR-406): every agent and terminal program Agent MCR runs, read-only. There is
  * no switch: an installed agent is offered in every new-session menu. One that is not installed links
  * its maker's install guide, opened in the browser on a click only.
@@ -43,14 +57,14 @@ export const AgentsSettings: React.FC = () => {
   const agents = useAgents();
   const [check, setCheck] = useState<AgentCheck | null>(null);
   const [checking, setChecking] = useState(true);
-  const mounted = useRef(true);
   useEffect(() => {
-    mounted.current = true;
+    // Only this effect's own run speaks: a tab closed meanwhile, or StrictMode's first run, says nothing (review r22, 4; r23, 3)
+    let live = true;
     Promise.resolve().then(() => harnessApi.agentCheck())
-      .then(c => { if (mounted.current) setCheck(c ?? null); })
+      .then(c => { if (live) setCheck(c ?? null); if (c?.checked === 'done' && live) window.dispatchEvent(new CustomEvent(AGENTS_CHECKED, { detail: c })); })
       .catch(() => {})
-      .finally(() => { if (mounted.current) setChecking(false); });
-    return () => { mounted.current = false; };
+      .finally(() => { if (live) setChecking(false); });
+    return () => { live = false; };
   }, []);
   const done = check?.checked === 'done';
   const state = (a: AgentInfo) => {
@@ -80,6 +94,11 @@ export const AgentsSettings: React.FC = () => {
           description={agentFacts(a)}
           control={state(a)}/>)}
       </div>}
+      {/* The check asks your login shell as a session's line does, but with no terminal attached: PATH set only for
+          a terminal (`[[ -t 0 ]]`) is not seen, and the agent is hidden from the menus (review r18) */}
+      {done && check && (where => where && agents.some(a => a.program && !check.agents.some(f => f.id === a.id && (f.path || f.function || f.elsewhere))) && <p className="settings-section-description">
+        Installed, but shown as not installed? Agent MCR looks for agents with a login shell ({where.shell}, as sessions start), without a terminal attached. A PATH that a profile sets only inside a terminal is not seen: set it in {where.where} instead, then open this tab again.
+      </p>)(pathWhere(check.profile))}
     </SettingsSection>
   );
 };

@@ -345,27 +345,59 @@ pub struct Launch<'a> {
     /// (`inference::Settings::resolve`); none: the agent's own provider.
     /// Its API is one the adapter's envelope lists
     pub inference: Option<&'a Resolved>,
+    /// With `inference`: the session's own config home, one for each
+    /// endpoint and agent (`harness::endpoint_home`), which none of the
+    /// person's agent config reaches (MCR-408 round 4). Shaped as a home:
+    /// the agent's config folder is where it is below a home (`.claude`,
+    /// `.codex`, `.config`), so whatever finds a conversation, a rollout or
+    /// `config.toml` below a home finds the session's below this one.
+    /// Required with an endpoint; an ordinary launch has none
+    pub home: Option<&'a str>,
+    /// The session's folder as checked: physical, and text without loss
+    /// (`harness::launch_as`). An endpoint line goes into it right before
+    /// `env -i`, so a login shell's startup file that changes folder
+    /// changes nothing (review of f01330c). Required with an endpoint;
+    /// read only on Unix, where endpoint launches run
+    #[cfg_attr(windows, allow(dead_code))]
+    pub cwd: Option<&'a str>,
 }
 
-impl Launch<'_> {
-    /// The endpoint's model goes on the line only when the profile names
-    /// none: a profile's own model is already there, and is the same
+impl<'a> Launch<'a> {
+    /// The home of an endpoint launch, which every endpoint launch has
+    fn endpoint_home(&self) -> Result<&str, String> {
+        self.home.filter(|h| !h.is_empty()).ok_or_else(|| "An endpoint launch needs its own home".to_string())
+    }
+    /// The endpoint's model: on an endpoint launch the only model on the
+    /// line (`line_profile` leaves the profile's out)
     fn endpoint_model(&self) -> Option<&str> {
-        self.inference.filter(|_| self.agent.is_none_or(|p| p.inference.model.is_none())).map(|r| r.model.as_str())
+        self.inference.map(|r| r.model.as_str())
+    }
+    /// The profile as a line renders it. On an endpoint launch without its
+    /// model and fallback model: the endpoint's model is the one the session
+    /// uses (`Resolved::model`, the profile's when it names that endpoint),
+    /// so no vendor model of a role goes to the endpoint, as after a resume
+    /// that runs a conversation where it is (review of 0800a02)
+    fn line_profile(&self) -> Option<std::borrow::Cow<'a, crate::profiles::AgentProfile>> {
+        let p = self.agent?;
+        Some(match self.inference {
+            None => std::borrow::Cow::Borrowed(p),
+            Some(_) => {
+                let mut p = p.clone();
+                p.inference.model = None;
+                p.inference.fallback_model = None;
+                std::borrow::Cow::Owned(p)
+            }
+        })
     }
 }
 
-/// Claude Code against an Anthropic-messages endpoint (MCR-408). With only
-/// a base URL a saved claude.ai login stays the credential and its token
-/// goes to that host (the gateway guide), so the fixed `KEYLESS` word is the
-/// credential (`ANTHROPIC_AUTH_TOKEN` comes before any other) and the other
-/// credential variables are emptied (and unset in the Unix line, after the
-/// login shell's files). Every model alias names the endpoint's model, so
-/// no background request asks it for a Claude model
-const CLAUDE_CLEARED: [&str; 3] = ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS"];
-fn claude_endpoint_env(r: &Resolved) -> Vec<(&'static str, String)> {
-    let mut env = vec![("ANTHROPIC_BASE_URL", r.endpoint.base_url.clone()), ("ANTHROPIC_AUTH_TOKEN", KEYLESS.to_owned())];
-    env.extend(CLAUDE_CLEARED.map(|n| (n, String::new())));
+/// Claude Code against an Anthropic-messages endpoint (MCR-408), in its own
+/// config home (`CLAUDE_CONFIG_DIR`). The fixed `KEYLESS` word is the
+/// credential (`ANTHROPIC_AUTH_TOKEN`), so Claude Code asks for no login.
+/// Every model alias names the endpoint's model, so no background request
+/// asks it for a Claude model
+fn claude_endpoint_env(r: &Resolved, home: &str) -> Vec<(&'static str, String)> {
+    let mut env = vec![("CLAUDE_CONFIG_DIR", format!("{home}/{CLAUDE_DIR}")), ("ANTHROPIC_BASE_URL", r.endpoint.base_url.clone()), ("ANTHROPIC_AUTH_TOKEN", KEYLESS.to_owned())];
     for name in ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL"] {
         env.push((name, r.model.clone()));
     }
@@ -373,31 +405,75 @@ fn claude_endpoint_env(r: &Resolved) -> Vec<(&'static str, String)> {
     env
 }
 
-/// The variables an OpenAI-compatible client may take a key or a host
-/// from: an endpoint launch of Codex or Qwen Code clears them, so a key of
-/// the person's never rides along to the endpoint's host or into the
-/// session (review of 66d756c, P1 3)
-const OPENAI_CLEARED: [&str; 3] = ["OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL"];
+/// The agents' config folders below an endpoint home (`Launch::home`), as
+/// below a home
+pub const CLAUDE_DIR: &str = ".claude";
+pub const CODEX_DIR: &str = ".codex";
 
-/// The start of a Unix line that clears `unset` and sets `set` after the
-/// login shell read its files, each step joined by `&&`: a variable that
-/// cannot be unset or set (`readonly` in a login file) stops the launch,
-/// never starts the agent with what it held (review of 66d756c, P1 1)
-fn cleared_first(unset: &[&str], set: &[(&str, String)]) -> String {
-    let mut steps = vec![format!("unset {}", unset.join(" "))];
-    steps.extend(set.iter().map(|(n, v)| format!("export {n}={}", sh(v))));
-    steps.join(" && ") + " && "
+/// What an endpoint session keeps of its login shell's environment
+/// (MCR-408 round 4): an allowlist, never a list of what to clear. The
+/// terminal, locale and paths, the session's `TMPDIR`, and the harness's
+/// own variables; nothing else the login files or the runner set
+#[cfg(any(unix, test))]
+pub(crate) const KEPT: [&str; 23] = [
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "COLORTERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION",
+    "LANG", "LC_ALL", "LC_CTYPE", "LC_COLLATE", "LC_MESSAGES", "LC_MONETARY", "LC_NUMERIC", "LC_TIME", "TZ", "TMPDIR",
+    "AGENT_MCR_PROFILE", "AGENT_MCR_SESSION", "AGENT_MCR_HARNESS", "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION",
+];
+
+/// How a Unix line runs its agent: `exec ` for an ordinary launch, its line
+/// as it was. An endpoint launch runs it under `/usr/bin/env -i`, after the
+/// login shell's files, with what `KEPT` names that is set and the
+/// adapter's own variables (`set`, its `env` for the launch: the endpoint and
+/// the home); a variable `set` names is not kept, and an empty one is left
+/// out. So nothing of the person's environment reaches the agent but what
+/// is listed here, and the agent reads its config from its own home
+#[cfg(any(unix, test))]
+pub(crate) fn exec_words(l: &Launch, set: &[(&'static str, String)]) -> Result<String, String> {
+    if l.inference.is_none() {
+        return Ok("exec ".into());
+    }
+    // Into the folder that was checked, after the startup files: `\builtin
+    // cd` past a `cd` function or alias of theirs (bash, zsh), `\command cd`
+    // where there is no `builtin` (dash), and one that cannot be entered
+    // runs nothing (`&&`). Then a `/bin/sh` with no variables, so none of
+    // the shell's functions, starts the agent only from that folder, asked
+    // of `/bin/pwd -P`: a `cd` that went elsewhere stops it (review of 603d5fd)
+    let cwd = l.cwd.filter(|c| !c.is_empty()).ok_or_else(|| "An endpoint launch starts in its checked folder".to_string())?;
+    let q = sh(cwd);
+    let mut w = vec![
+        format!("{{ \\builtin cd -P -- {q} 2>/dev/null || \\command cd -P -- {q}; }}"),
+        "&&".into(),
+        "exec".into(),
+        "/usr/bin/env".into(),
+        "-i".into(),
+        "/bin/sh".into(),
+        "-c".into(),
+        sh(IN_FOLDER),
+        q.clone(),
+        "/usr/bin/env".into(),
+        "-i".into(),
+    ];
+    // `${N+"N=$N"}`: one word when the variable is set, none when not
+    w.extend(KEPT.iter().filter(|n| !set.iter().any(|(s, _)| s == *n)).map(|n| format!("${{{n}+\"{n}=${n}\"}}")));
+    w.extend(set.iter().filter(|(_, v)| !v.is_empty()).map(|(n, v)| sh(&format!("{n}={v}"))));
+    Ok(w.join(" ") + " ")
 }
+
+/// What starts an endpoint session's agent once its folder is entered
+/// (`exec_words`): only when the process is in the checked folder (`$0`)
+#[cfg(any(unix, test))]
+const IN_FOLDER: &str = "case \"$(/bin/pwd -P)\" in \"$0\") exec \"$@\" ;; esac; echo \"Agent MCR: not started, as the session is not in the folder that was checked\" >&2; exit 1";
 
 /// The provider Codex is given for an endpoint, defined on its command line
 /// (`model_providers`; Codex speaks only the Responses API). No `env_key`:
-/// Codex sends no key to it. A name of our own, as Codex reserves its built-in ids
+/// Codex sends no key to it. A name of our own, as Codex reserves its
+/// built-in ids. One name for every launch, so a stored child agent wakes on
+/// it after a restart: a table of that name in the person's config.toml is
+/// merged in, and is theirs to keep apart (a known limit, owner 10 Dec 2026)
 pub const CODEX_PROVIDER: &str = "agent-mcr";
 /// The `-c` words, the same on both systems: TOML literal strings, and no
-/// value can hold a quote (`inference::Endpoint::validate`). The provider is
-/// one inline table: Codex sets a `-c` value whole at its key, so a table of
-/// that name in the person's config.toml (an `env_key`, headers) is
-/// replaced, never merged into (review of 66d756c, P1 2)
+/// value can hold a quote (`inference::Endpoint::validate`)
 fn codex_endpoint_words(l: &Launch) -> Vec<String> {
     let Some(r) = l.inference else { return Vec::new() };
     let mut w = Vec::new();
@@ -407,6 +483,12 @@ fn codex_endpoint_words(l: &Launch) -> Vec<String> {
     }
     if let Some(m) = l.endpoint_model() {
         w.extend(["-m".into(), m.to_owned()]);
+    }
+    // Its folder named: a resume without it may go back to the folder the
+    // conversation remembers, whose project layers were never checked
+    // (review of 603d5fd)
+    if let Some(cwd) = l.cwd {
+        w.extend(["--cd".into(), cwd.to_owned()]);
     }
     w
 }
@@ -639,6 +721,27 @@ pub trait Adapter: Sync {
     fn supervised_env(&self) -> Vec<(&'static str, String)> {
         Vec::new()
     }
+    /// Files a fresh endpoint home starts with (`Launch::home`), as paths
+    /// under it: written when absent, never over what the agent keeps there.
+    /// Unix only, as endpoint launches are (MCR-424)
+    #[cfg_attr(windows, allow(dead_code))]
+    fn home_files(&self) -> Vec<(&'static str, &'static str)> {
+        Vec::new()
+    }
+    /// Folders below an endpoint home the agent needs before it starts, as
+    /// its config folder under a home (`.claude`, `.codex`)
+    #[cfg_attr(windows, allow(dead_code))]
+    fn home_dirs(&self) -> &'static [&'static str] {
+        &[]
+    }
+    /// What the person keeps outside its home that the agent would still
+    /// read on an endpoint, which no setting turns off (reviews of af7820e
+    /// and c0909b4): an error naming it refuses the endpoint launch. `cwd`
+    /// is the session's folder, `own` its endpoint home. Asked with no lock
+    /// held
+    fn endpoint_refusal(&self, _cwd: &Path, _own: &Path) -> Result<(), String> {
+        Ok(())
+    }
     /// The input box is on screen (the markers depend on the agent's version).
     /// False when unsure: text typed into a menu would answer it
     fn at_prompt(&self, _screen: &str) -> bool {
@@ -653,9 +756,19 @@ pub trait Adapter: Sync {
     }
     /// Positive proof that the agent's input box is on screen and empty
     /// (MCR-122): a hold for an unsent line that is not there ends. False
-    /// when unsure; an agent whose empty box shows suggestions cannot say
+    /// when unsure; an agent whose empty box shows suggestions cannot say,
+    /// unless it draws them faint and is asked with faint cells marked
+    /// (`Signals::faint_placeholder`, MCR-355)
     fn empty_input_box(&self, _screen: &str) -> bool {
         false
+    }
+    /// The line of the screen the input box's mark is on, counted from the
+    /// top, and what the box holds, on a screen with faint cells marked
+    /// (`faint_placeholder`, MCR-355): a box the agent drew after the last
+    /// input is on the line it was on at that input and differs (reviews
+    /// r6, r7). None: no box seen, or an agent that does not say
+    fn marked_box_line(&self, _screen: &str) -> Option<(usize, String)> {
+        None
     }
     /// The agent's input box is on screen with text in it (MCR-154): an
     /// unsent line, or a suggestion the agent draws there. Only for saying
@@ -768,7 +881,7 @@ pub static CLAUDE_ENVELOPE: Envelope = Envelope {
     screen: Screen::Own,
     install: Install { docs: Some(crate::agent_install::CLAUDE_DOCS), version: true },
     channel: Channel::Stable,
-    signals: Signals { state: State::HooksFromStart, prompt: Prompt::Hooks, conversation: Conversation::AtLaunch, empty_box: true, child_dialogs_outlive_turn: false, nested: None, title_prefix: None },
+    signals: Signals { state: State::HooksFromStart, prompt: Prompt::Hooks, conversation: Conversation::AtLaunch, empty_box: true, faint_placeholder: false, child_dialogs_outlive_turn: false, nested: None, title_prefix: None },
     intake: Intake { mcp: Mcp::File, note: Note::SystemPrompt },
     surface: Surface {
         expresses: Expresses { model: true, fallback_model: true, efforts: &["low", "medium", "high", "xhigh", "max"], modes: &["plan", "manual", "acceptEdits", "auto"], tools: true, plan_first: true },
@@ -796,7 +909,7 @@ pub static CODEX_ENVELOPE: Envelope = Envelope {
     screen: Screen::Own,
     install: Install { docs: Some(crate::agent_install::CODEX_DOCS), version: true },
     channel: Channel::Stable,
-    signals: Signals { state: State::AfterFirstTurn, prompt: Prompt::Screen, conversation: Conversation::Reported, empty_box: false, child_dialogs_outlive_turn: false, nested: None, title_prefix: None },
+    signals: Signals { state: State::AfterFirstTurn, prompt: Prompt::Screen, conversation: Conversation::Reported, empty_box: true, faint_placeholder: true, child_dialogs_outlive_turn: false, nested: None, title_prefix: None },
     intake: Intake { mcp: Mcp::Flags, note: Note::Developer },
     surface: Surface {
         expresses: Expresses { model: true, fallback_model: false, efforts: &["low", "medium", "high", "xhigh"], modes: &["read-only", "workspace-write"], tools: false, plan_first: false },
@@ -829,7 +942,7 @@ pub static QWEN_ENVELOPE: Envelope = Envelope {
     screen: Screen::Own,
     install: Install { docs: Some(crate::agent_install::QWEN_DOCS), version: true },
     channel: Channel::Beta,
-    signals: Signals { state: State::HooksFromStart, prompt: Prompt::Hooks, conversation: Conversation::AtLaunch, empty_box: false, child_dialogs_outlive_turn: true, nested: Some(QWEN_NESTED), title_prefix: Some("Qwen - ") },
+    signals: Signals { state: State::HooksFromStart, prompt: Prompt::Hooks, conversation: Conversation::AtLaunch, empty_box: false, faint_placeholder: false, child_dialogs_outlive_turn: true, nested: Some(QWEN_NESTED), title_prefix: Some("Qwen - ") },
     intake: Intake { mcp: Mcp::File, note: Note::SystemPrompt },
     surface: Surface {
         expresses: Expresses { model: true, fallback_model: true, efforts: &[], modes: &["plan", "default", QWEN_MODE], tools: false, plan_first: false },
@@ -838,7 +951,9 @@ pub static QWEN_ENVELOPE: Envelope = Envelope {
         private_tmp: false,
         supervision: false,
     },
-    inference: &[Api::OpenaiChat],
+    // No endpoint until Qwen Code can skip the person's home and upward
+    // `.env` and settings files (owner, 10 Dec 2026; MCR-428)
+    inference: &[],
     history: History { store: Store::Jsonl { root: ".qwen/projects", depth: 2, records: Records::Qwen }, resume: true },
     stop: envelope::Stop { idle: Interrupt::Key("\x1b"), working: Interrupt::Key("\x03") },
 };
@@ -852,7 +967,7 @@ pub static SHELL_ENVELOPE: Envelope = Envelope {
     screen: Screen::Shell,
     install: Install { docs: None, version: false },
     channel: Channel::Stable,
-    signals: Signals { state: State::None, prompt: Prompt::None, conversation: Conversation::None, empty_box: false, child_dialogs_outlive_turn: false, nested: None, title_prefix: None },
+    signals: Signals { state: State::None, prompt: Prompt::None, conversation: Conversation::None, empty_box: false, faint_placeholder: false, child_dialogs_outlive_turn: false, nested: None, title_prefix: None },
     intake: Intake { mcp: Mcp::None, note: Note::Prompt },
     surface: Surface { expresses: Expresses::NONE, bare_mode: None, under_root: UnderRoot::Nothing, private_tmp: false, supervision: false },
     inference: &[],
@@ -903,6 +1018,109 @@ fn claude_input_box_with_text(screen: &str) -> bool {
     !text.is_empty() && !menu && at >= 1 && named_rule(lines[at - 1]) && low - at <= 8 && !lines[at + 1..low].iter().any(|l| named_rule(l))
 }
 
+/// The main checkout of a linked worktree, from its `.git` file: the
+/// folder holding the common git folder its `gitdir` names (through
+/// `commondir`, as git reads it). None for a `.git` file of another kind (a
+/// submodule's). Fails closed: a file that cannot be read or does not
+/// name a folder that is there refuses, with why
+#[cfg_attr(windows, allow(dead_code))]
+fn main_checkout(file: &Path) -> Result<Option<std::path::PathBuf>, String> {
+    let refused = |why: String| format!("Codex would read the main checkout of the worktree whose {} cannot be followed ({why}), so this endpoint launch is refused", file.display());
+    let meta = std::fs::metadata(file).map_err(|e| refused(e.to_string()))?;
+    if !meta.is_file() || meta.len() > 64 * 1024 {
+        return Err(refused("not a small file".into()));
+    }
+    let text = std::fs::read_to_string(file).map_err(|e| refused(e.to_string()))?;
+    let named = text.lines().find_map(|l| l.strip_prefix("gitdir:")).map(str::trim).filter(|g| !g.is_empty()).ok_or_else(|| refused("no gitdir".into()))?;
+    let base = file.parent().unwrap_or(Path::new("/"));
+    let gitdir = dunce::canonicalize(base.join(named)).map_err(|e| refused(e.to_string()))?;
+    let common = match std::fs::read_to_string(gitdir.join("commondir")) {
+        Ok(c) => dunce::canonicalize(gitdir.join(c.trim())).map_err(|e| refused(e.to_string()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => gitdir,
+        Err(e) => return Err(refused(e.to_string())),
+    };
+    Ok(match common.file_name().and_then(|n| n.to_str()) {
+        Some(".git") => common.parent().map(Path::to_path_buf),
+        _ => None,
+    })
+}
+
+/// A `.codex` in a main checkout's counterpart of a worktree's folder:
+/// there, or with any answer but "not there" (a folder of that path that
+/// is not there, or a file in its place), reported
+#[cfg_attr(windows, allow(dead_code))]
+fn counterpart_codex(path: &Path) -> Result<(), Above> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(()),
+        Ok(_) => Err(Above::Found(path.to_path_buf())),
+        Err(e) => Err(Above::Unlisted(path.to_path_buf(), e.to_string())),
+    }
+}
+
+/// What `held_above` found
+#[derive(Debug, PartialEq)]
+pub(crate) enum Above {
+    /// A file or folder the agent would read
+    Found(std::path::PathBuf),
+    /// A folder above that could not be listed, or a name asked there that
+    /// gave no clear answer, with why
+    Unlisted(std::path::PathBuf, String),
+}
+
+impl Above {
+    /// The refusal of an endpoint launch, naming what was found
+    pub(crate) fn refusal(&self, agent: &str, what: &str) -> String {
+        match self {
+            Above::Found(path) => format!("{agent} would read {} on this endpoint: it reads {what} from every folder above the session's. Move or rename it, or start this session without an endpoint", path.display()),
+            Above::Unlisted(at, why) => format!("{agent} reads {what} from every folder above the session's, and {} could not be read ({why}), so this endpoint launch is refused", at.display()),
+        }
+    }
+}
+
+/// Whether any folder above `cwd`, up to `/` or to `upto`, holds one of
+/// `names`, as the agent opens it: each name asked as written, so a file
+/// system that ignores case finds `OPENCODE.JSON` as the agent does, and
+/// one that does not leaves it (review of c0909b4). No project root is
+/// looked for here: a stale `.git` or another kind of repository would move
+/// it. `own`, the endpoint home, is skipped, both sides compared in
+/// canonical form (review of f01330c). Fails closed: a folder that cannot
+/// be listed to its end, a name asked with any answer but "not there", or
+/// a folder that cannot be resolved, is reported
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) fn held_above(cwd: &Path, names: &[&str], own: &Path, upto: Option<&Path>) -> Result<(), Above> {
+    let cwd = dunce::canonicalize(cwd).map_err(|e| Above::Unlisted(cwd.to_path_buf(), e.to_string()))?;
+    // An endpoint home that cannot be resolved is skipped nowhere
+    let own = dunce::canonicalize(own).ok();
+    for dir in cwd.ancestors().skip(1) {
+        if own.as_deref() != Some(dir) {
+            let listed = std::fs::read_dir(dir).and_then(|entries| entries.into_iter().try_for_each(|e| e.map(drop)));
+            if let Err(e) = listed {
+                return Err(Above::Unlisted(dir.to_path_buf(), e.to_string()));
+            }
+            for name in names {
+                let path = dir.join(name);
+                match std::fs::symlink_metadata(&path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Ok(_) => return Err(Above::Found(path)),
+                    Err(e) => return Err(Above::Unlisted(path, e.to_string())),
+                }
+            }
+        }
+        if upto == Some(dir) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// The highest folder, from `cwd` up, that holds a `.git` of any kind (a
+/// folder, a file, a link, or a name that gives no clear answer): Codex's
+/// project root is never above it. None when there is none
+#[cfg_attr(windows, allow(dead_code))]
+fn outermost_git(cwd: &Path) -> Option<&Path> {
+    cwd.ancestors().filter(|d| !matches!(std::fs::symlink_metadata(d.join(".git")), Err(e) if e.kind() == std::io::ErrorKind::NotFound)).last()
+}
+
 impl Adapter for Claude {
     fn envelope(&self) -> &'static Envelope {
         &CLAUDE_ENVELOPE
@@ -942,18 +1160,19 @@ impl Adapter for Claude {
     }
     #[cfg(any(unix, test))]
     fn command_line(&self, base: &str, l: &Launch) -> Result<String, String> {
+        let exec = exec_words(l, &self.endpoint_env(l)?)?;
         let mut cmd = if l.agent.is_some() || l.auto_root.is_some() || l.plan_first {
-            format!("exec {} {}", base.split(' ').next().unwrap_or(base), self.launch_words(l, false).iter().map(|w| sh(w)).collect::<Vec<_>>().join(" "))
+            format!("{exec}{} {}", base.split(' ').next().unwrap_or(base), self.launch_words(l, false).iter().map(|w| sh(w)).collect::<Vec<_>>().join(" "))
         } else {
             // A bare line keeps its command and adds the harness rules (MCR-414)
             let rules = Self::harness_rules(l).iter().map(|w| sh(w)).collect::<Vec<_>>().join(" ");
-            format!("exec {base} {} {rules}", sh("--allowedTools"))
+            format!("{exec}{base} {} {rules}", sh("--allowedTools"))
         };
-        // An endpoint's variables are set after the login shell read its
-        // files, so none of those can put a credential back
-        if let Some(r) = l.inference {
-            let set: Vec<_> = claude_endpoint_env(r).into_iter().filter(|(n, _)| !CLAUDE_CLEARED.contains(n)).collect();
-            cmd = format!("{}{cmd}", cleared_first(&CLAUDE_CLEARED, &set));
+        // Its own home holds the user settings; the folder's local settings
+        // file is the person's, so it is not read (project settings, policy
+        // and `--settings` still are)
+        if l.inference.is_some() {
+            cmd += &format!(" --setting-sources {}", sh("user,project"));
         }
         if !l.mcp.is_empty() {
             cmd += &format!(" --mcp-config {}", sh(l.mcp));
@@ -997,7 +1216,29 @@ impl Adapter for Claude {
     }
     /// An endpoint's variables (`claude_endpoint_env`); the only ones
     fn env(&self, l: &Launch) -> Vec<(&'static str, String)> {
-        l.inference.map(claude_endpoint_env).unwrap_or_default()
+        self.endpoint_env(l).unwrap_or_default()
+    }
+    /// A fresh home asks no first-run questions: written once, never over
+    /// what Claude Code keeps there. Folder trust is not written: Claude Code
+    /// asks the operator for each folder
+    fn home_files(&self) -> Vec<(&'static str, &'static str)> {
+        vec![(".claude/.claude.json", "{\"hasCompletedOnboarding\": true}\n")]
+    }
+    fn home_dirs(&self) -> &'static [&'static str] {
+        &[CLAUDE_DIR]
+    }
+    /// Claude Code 2.1.341 reads `.mcp.json` in every folder above the
+    /// session's and starts its servers (two placed above a git root and
+    /// above a folder without git were both started in `-p`), and offers the
+    /// agents of `.claude/agents` above a folder without git (its first
+    /// request, caught on a local port, 10 Dec 2026). Either can carry
+    /// headers, `env` or a personal agent, so one in any folder above the
+    /// session's, up to `/`, refuses the endpoint launch (review of
+    /// c0909b4). Its `.claude/settings(.local).json` it reads in the
+    /// session's folder only (its debug log); `CLAUDE.md` above carries
+    /// instructions, a documented limit
+    fn endpoint_refusal(&self, cwd: &Path, own: &Path) -> Result<(), String> {
+        held_above(cwd, &[".mcp.json", ".claude/agents"], own, None).map_err(|at| at.refusal("Claude Code", "MCP servers and agents"))
     }
     /// MCR-147: Claude's suggested next prompt can be submitted as a separate
     /// turn before the supervisor has assigned its next task
@@ -1045,6 +1286,13 @@ pub fn config_guard(config_dir: &Path) -> Vec<String> {
 }
 
 impl Claude {
+    /// The endpoint's variables and the home (`claude_endpoint_env`), none without one
+    fn endpoint_env(&self, l: &Launch) -> Result<Vec<(&'static str, String)>, String> {
+        match l.inference {
+            Some(r) => Ok(claude_endpoint_env(r, l.endpoint_home()?)),
+            None => Ok(Vec::new()),
+        }
+    }
     /// The mode first, in place of the bare `--permission-mode acceptEdits`.
     /// The tool lists are variadic flags: each rule is a word of its own, and
     /// the harness's own flags (`--settings` always) follow them, so nothing
@@ -1125,8 +1373,8 @@ impl Claude {
 
     fn launch_words(&self, l: &Launch, cmd_exe: bool) -> Vec<String> {
         let mode = l.claude_mode();
-        let mut words = match l.agent {
-            Some(p) => self.profile_launch_words(p, mode, cmd_exe, &config_guard(Path::new(l.settings).parent().unwrap_or(Path::new("")))),
+        let mut words = match l.line_profile() {
+            Some(p) => self.profile_launch_words(&p, mode, cmd_exe, &config_guard(Path::new(l.settings).parent().unwrap_or(Path::new("")))),
             None => vec!["--permission-mode".into(), mode.into()],
         };
         if !l.agent.is_some_and(crate::profiles::AgentProfile::delivers) {
@@ -1159,11 +1407,11 @@ impl Adapter for Codex {
     fn envelope(&self) -> &'static Envelope {
         &CODEX_ENVELOPE
     }
-    /// Against an endpoint, the OpenAI variables emptied where no shell line
-    /// unsets them (Windows), as its Unix line does
+    /// Against an endpoint, its own home (`CODEX_HOME`): no `config.toml`,
+    /// `.env` or login of the person's
     fn env(&self, l: &Launch) -> Vec<(&'static str, String)> {
         match l.inference {
-            Some(_) => OPENAI_CLEARED.map(|n| (n, String::new())).to_vec(),
+            Some(_) => l.endpoint_home().map(|h| vec![("CODEX_HOME", format!("{h}/{CODEX_DIR}"))]).unwrap_or_default(),
             None => Vec::new(),
         }
     }
@@ -1220,10 +1468,10 @@ impl Adapter for Codex {
         if l.memory {
             tools += &format!(" -c {} -c {}", sh(&format!("mcp_servers.{memory}.command={}", json!(l.exe))), sh(&format!("mcp_servers.{memory}.args=[\"--memory-mcp\"]")));
         }
-        let mut cmd = format!("exec {head}");
         if l.inference.is_some() {
-            cmd = format!("{}{cmd}", cleared_first(&OPENAI_CLEARED, &[]));
+            l.endpoint_home()?;
         }
+        let mut cmd = format!("{}{head}", exec_words(l, &self.env(l))?);
         if l.resume.is_some() {
             cmd += " resume";
         }
@@ -1259,10 +1507,20 @@ impl Adapter for Codex {
     fn at_prompt(&self, screen: &str) -> bool {
         screen.contains("for shortcuts") && screen.lines().any(|l| l.starts_with('\u{203a}'))
     }
-    /// As for a task. Codex shows a suggestion in an empty box, so the line
-    /// after the mark proves nothing about emptiness: that is the app's witness
+    /// As for a task. Codex shows a suggestion in an empty box: on the plain
+    /// screen the line after the mark proves nothing about emptiness
     fn input_box(&self, screen: &str) -> bool {
         self.at_prompt(screen)
+    }
+    /// Asked of the screen with faint cells marked (`faint_placeholder`,
+    /// MCR-355): in the box's frame, the mark and its faint placeholder and
+    /// nothing else. Positive proof: Codex draws the placeholder only in an
+    /// empty box, and a line of the operator's is never faint (review r2)
+    fn empty_input_box(&self, screen: &str) -> bool {
+        codex_box_text(screen).is_some_and(|t| t.contains(crate::harness::FAINT_CELL) && t.chars().all(|c| c == crate::harness::FAINT_CELL || c == ' '))
+    }
+    fn marked_box_line(&self, screen: &str) -> Option<(usize, String)> {
+        codex_box_at(screen).map(|(at, text)| (at, text.to_string()))
     }
     /// A new conversation, as codex-cli 0.172 draws it (recorded 2026-11-26):
     /// its banner, nothing said yet, and the line under the input box naming
@@ -1302,6 +1560,59 @@ impl Adapter for Codex {
             true => format!("{COMMAND_CENTER_NOTE} {question}"),
             false => question,
         })
+    }
+    /// `CODEX_HOME` must be there when Codex starts
+    fn home_dirs(&self) -> &'static [&'static str] {
+        &[CODEX_DIR]
+    }
+    /// codex-cli 0.174 reads `.codex/config.toml` (MCP servers, headers,
+    /// providers) of a trusted project in every folder from its project root
+    /// down to the session's, skipping only the active `CODEX_HOME`; on an
+    /// endpoint the trust is answered into the endpoint home. Shown with
+    /// `codex mcp list` on fake trees (10 Dec 2026): in a git repository from
+    /// its root; without git the session's folder only; with a stale
+    /// `~/.git` file from the home, the person's `~/.codex` included (an
+    /// empty `.git` folder was no root). Its root is the nearest folder with
+    /// a `.git` it accepts, so it is never above the highest folder holding
+    /// any `.git`: a `.codex` in any folder from there to the session's
+    /// refuses the endpoint launch, by name (review of f01330c). With no
+    /// `.git` above, nothing above is read. The whole `.codex` folder, as
+    /// its hooks and agents live there too
+    fn endpoint_refusal(&self, cwd: &Path, own: &Path) -> Result<(), String> {
+        let Ok(cwd) = dunce::canonicalize(cwd) else {
+            return Err(format!("{} could not be resolved, so this endpoint launch is refused", cwd.display()));
+        };
+        let refusal = |at: Above| at.refusal("Codex", "project config (`.codex`)");
+        // The session's own layers: from the highest `.git` above down
+        if let Some(top) = outermost_git(&cwd) {
+            if top != cwd {
+                held_above(&cwd, &[".codex"], own, Some(top)).map_err(refusal)?;
+            }
+            // A linked worktree (a `.git` file) brings in its main checkout:
+            // Codex looks for hooks there (config/src/loader, review of
+            // 603d5fd), so its `.codex` and those above it to its own
+            // highest `.git` are asked too, at a worktree's root as well.
+            // Each layer from the worktree's root down to the session's
+            // folder is mapped to the same folder below the main checkout
+            // (loader/mod.rs:1184, :1878): those are asked too (review of
+            // 35b7e39)
+            for dir in cwd.ancestors() {
+                if std::fs::symlink_metadata(dir.join(".git")).is_ok_and(|m| !m.is_dir()) {
+                    if let Some(main) = main_checkout(&dir.join(".git"))? {
+                        let upto = outermost_git(&main);
+                        held_above(&main.join(".git"), &[".codex"], own, upto).map_err(refusal)?;
+                        let below = cwd.strip_prefix(dir).unwrap_or(Path::new(""));
+                        for part in below.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+                            counterpart_codex(&main.join(part).join(".codex")).map_err(refusal)?;
+                        }
+                    }
+                }
+                if dir == top {
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
     /// Codex takes one `developer_instructions` value: the operator's own, if set, stays
     fn takes_note(&self, home: &Path) -> bool {
@@ -1391,8 +1702,8 @@ impl Codex {
     /// profile takes the place of `--sandbox workspace-write` (MCR-162);
     /// `--ask-for-approval on-request` and everything else stay
     fn sandbox_words(&self, l: &Launch, os: &str) -> Result<Vec<String>, String> {
-        let mut words = match l.agent {
-            Some(p) => self.profile_words(p)?,
+        let mut words = match l.line_profile() {
+            Some(p) => self.profile_words(&p)?,
             None => CODEX_BARE.map(str::to_owned).to_vec(),
         };
         let at = words.windows(2).position(|w| w[0] == "--sandbox" && w[1] == "workspace-write");
@@ -1520,15 +1831,6 @@ impl Qwen {
     /// the memory tools run nothing here (as for Claude Code, MCR-49)
     fn words(&self, l: &Launch) -> Result<Vec<String>, String> {
         let mut w = self.mode_words(l)?;
-        // An endpoint (MCR-408): Qwen Code's OpenAI provider, by flags that
-        // come before its environment and settings, with `KEYLESS` as the key
-        // so no `OPENAI_API_KEY` of the person's goes to that host
-        if let Some(r) = l.inference {
-            w.extend(["--auth-type".into(), "openai".into(), "--openai-base-url".into(), r.endpoint.base_url.clone(), "--openai-api-key".into(), KEYLESS.into()]);
-            if let Some(m) = l.endpoint_model() {
-                w.extend(["-m".into(), m.to_owned()]);
-            }
-        }
         w.extend(["--mcp-config".into(), l.mcp.to_owned()]);
         w.push(format!("--allowed-tools=mcp__{AGENT_SERVER}"));
         if l.memory {
@@ -1600,6 +1902,43 @@ fn qwen_box_text(screen: &str) -> Option<String> {
         return None;
     }
     Some(prompt[1..].trim().to_string())
+}
+
+/// The text in Codex's input box, read from the visible screen with faint
+/// cells marked (`harness::screen_text_marked`, MCR-355), when the box's
+/// frame is whole. As codex-cli 0.172–0.174 draw it (recorded 2026-12-10),
+/// from the bottom: the hint line, which starts `? for shortcuts` or
+/// `← for agents · ? for shortcuts` and which Codex hides while the box
+/// holds text; right above it the status line (model `·` folder, and a
+/// title); above that one or two blank lines or `─` rules; and above those
+/// the `›` line. The `›` is bold, the placeholder or suggestion after it
+/// faint, typed or recalled text and a `[Pasted Content …]` element
+/// neither. The hint is matched from its start and the status line by its
+/// place, so a folder or a title cannot stand in for either (review r1,
+/// P1). A draft that fills the box can push the footer off the screen and
+/// draw rows of its own in its place (review r2): the frame alone proves
+/// nothing, `empty_input_box` also asks for the faint placeholder. None
+/// when unsure: a menu, an overlay, a frame cut short or drawn otherwise
+fn codex_box_text(screen: &str) -> Option<&str> {
+    codex_box_at(screen).map(|(_, text)| text)
+}
+
+/// `codex_box_text` and the line of the screen its mark is on, counted from the top
+fn codex_box_at(screen: &str) -> Option<(usize, &str)> {
+    let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
+    let hint = lines.iter().rposition(|l| !l.is_empty())?;
+    let h = lines[hint].trim_start();
+    if !(h.starts_with("? for shortcuts") || h.starts_with("\u{2190} for agents \u{b7} ? for shortcuts")) {
+        return None;
+    }
+    let status = hint.checked_sub(1)?;
+    if !lines[status].contains(" \u{b7} ") || lines[status].starts_with('\u{203a}') {
+        return None;
+    }
+    let rule = |l: &str| l.chars().count() >= 20 && l.chars().all(|c| c == '\u{2500}');
+    let gap = lines[..status].iter().rev().take_while(|l| l.trim().is_empty() || rule(l.trim())).count();
+    let at = status.checked_sub(gap + 1)?;
+    ((1..=2).contains(&gap) && lines[at].starts_with('\u{203a}')).then(|| (at, lines[at]['\u{203a}'.len_utf8()..].trim()))
 }
 
 /// Qwen Code's empty input box: the frame of `qwen_box_text`, the prompt
@@ -1738,11 +2077,7 @@ impl Adapter for Qwen {
     #[cfg(any(unix, test))]
     fn command_line(&self, base: &str, l: &Launch) -> Result<String, String> {
         let program = base.split(' ').next().unwrap_or(base);
-        let mut unset = vec![QWEN_NESTED];
-        if l.inference.is_some() {
-            unset.extend(OPENAI_CLEARED);
-        }
-        let mut cmd = format!("{}exec {program}", cleared_first(&unset, &[(QWEN_DEFAULTS, l.settings.to_owned())]));
+        let mut cmd = format!("unset {QWEN_NESTED}; export {QWEN_DEFAULTS}={}; exec {program}", sh(l.settings));
         for word in self.words(l)? {
             cmd += &format!(" {}", sh(&word));
         }
@@ -1762,11 +2097,7 @@ impl Adapter for Qwen {
     /// Where no shell line sets them (Windows): the hooks file, and the
     /// nested mark emptied, which the hook reads as not set
     fn env(&self, l: &Launch) -> Vec<(&'static str, String)> {
-        let mut env = vec![(QWEN_DEFAULTS, l.settings.to_owned()), (QWEN_NESTED, String::new())];
-        if l.inference.is_some() {
-            env.extend(OPENAI_CLEARED.map(|n| (n, String::new())));
-        }
-        env
+        vec![(QWEN_DEFAULTS, l.settings.to_owned()), (QWEN_NESTED, String::new())]
     }
     /// The box is on screen (MCR-288). Its hooks report from the start, as
     /// Claude Code's, so the harness reads no screen for tasks or notices
@@ -2056,17 +2387,26 @@ pub fn windows_args(l: &Launch) -> Result<Vec<String>, String> {
         return Err("Invalid session id to resume".into());
     }
     profile_fits(agent, l)?;
+    // An endpoint session's environment is an allowlist (`exec_words`),
+    // which the Windows runner cannot start yet (owner, 10 Dec 2026)
+    if l.inference.is_some() {
+        return Err(ENDPOINT_NOT_ON_WINDOWS.to_string());
+    }
     let task = l.task.map(str::trim).filter(|t| !t.is_empty());
     agent.windows_line(l, task)
 }
+
+/// Why an endpoint launch is refused on Windows
+#[cfg(any(windows, test))]
+pub const ENDPOINT_NOT_ON_WINDOWS: &str = "An inference endpoint is not used on Windows yet: its session would start with the whole environment of the runner (MCR-424). Start it without an endpoint.";
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// MCR-408: an endpoint's launch carries no credential. Every variable
-    /// that can hold one is emptied or set to the fixed `KEYLESS`, the one
-    /// key flag (Qwen's) is `KEYLESS`, and no other line or file names a key
+    /// that can hold one is the fixed `KEYLESS`, any key flag is
+    /// `KEYLESS`, and no other line or file names a key. Windows refuses it
     #[test]
     fn no_endpoint_launch_carries_a_credential() {
         let credential = |name: &str| ["KEY", "TOKEN", "HEADERS", "SECRET", "AUTH"].iter().any(|w| name.to_ascii_uppercase().contains(w));
@@ -2074,72 +2414,313 @@ mod tests {
             for api in a.envelope().inference {
                 let r = Resolved { endpoint: crate::inference::tests::endpoint("e", *api), model: "qwen3:8b".into() };
                 let (settings, mcp) = a.file_names(false, true);
-                let l = Launch { profile: a.id(), exe: "/x/mcr", settings, mcp, inference: Some(&r), ..Default::default() };
+                let l = Launch { profile: a.id(), exe: "/x/mcr", settings, mcp, inference: Some(&r), home: Some("/h/e"), cwd: Some("/"), ..Default::default() };
                 for (name, value) in a.env(&l) {
                     if credential(name) {
-                        assert!(value.is_empty() || value == KEYLESS, "{} {name}={value}", a.id());
+                        assert_eq!(value, KEYLESS, "{} {name}", a.id());
                     }
                     // OpenCode's provider names its key, as `KEYLESS` only
                     let keys = value.to_ascii_lowercase().matches("apikey").count();
                     assert_eq!(keys, value.matches(&format!("\"apiKey\":\"{KEYLESS}\"")).count(), "{} {name}", a.id());
                 }
-                let mut lines = vec![a.command_line(a.envelope().command, &l).unwrap()];
-                lines.push(a.windows_line(&l, None).unwrap().join(" "));
-                for line in lines {
-                    let words: Vec<&str> = line.split_whitespace().collect();
-                    for (i, w) in words.iter().enumerate() {
-                        let w = w.trim_matches('\'');
-                        if w.starts_with("--openai-api-key") {
-                            assert_eq!(words.get(i + 1).map(|v| v.trim_matches('\'')), Some(KEYLESS), "{}: {line}", a.id());
-                        }
-                        if let Some((name, value)) = w.strip_prefix("export ").unwrap_or(w).split_once('=') {
-                            if credential(name) && name.chars().all(|c| c.is_ascii_uppercase() || c == '_') {
-                                assert_eq!(value.trim_matches(['\'', ';']), KEYLESS, "{}: {line}", a.id());
-                            }
-                        }
-                        assert!(!w.contains("env_key") && !w.contains("bearer"), "{}: {line}", a.id());
+                let line = a.command_line(a.envelope().command, &l).unwrap();
+                let words: Vec<&str> = line.split_whitespace().collect();
+                for (i, w) in words.iter().enumerate() {
+                    let w = w.trim_matches('\'');
+                    if w.starts_with("--openai-api-key") {
+                        assert_eq!(words.get(i + 1).map(|v| v.trim_matches('\'')), Some(KEYLESS), "{}: {line}", a.id());
                     }
+                    if let Some((name, value)) = w.split_once('=') {
+                        if credential(name) && name.chars().all(|c| c.is_ascii_uppercase() || c == '_') {
+                            assert_eq!(value, KEYLESS, "{}: {name}", a.id());
+                        }
+                    }
+                    assert!(!w.contains("env_key") && !w.contains("bearer"), "{}: {line}", a.id());
                 }
+                assert_eq!(windows_args(&l), Err(ENDPOINT_NOT_ON_WINDOWS.to_string()), "{}", a.id());
+                // No home, no launch
+                assert!(a.command_line(a.envelope().command, &Launch { home: None, ..l }).is_err(), "{}", a.id());
             }
         }
     }
 
-    /// Review of 66d756c, P1 1 and 3: what a login shell's files leave in
-    /// the environment is gone before the agent starts, and a variable that
-    /// cannot be cleared (`readonly`) stops the launch. Run in `/bin/sh` with
-    /// harmless sentinels, the agent replaced by `env`
+    /// MCR-408 round 4: an endpoint session's environment is the allowlist
+    /// and the adapter's own variables, and nothing else of the login shell.
+    /// The start of each endpoint line run in `/bin/sh` with harmless
+    /// sentinels, the agent replaced by `env`; messages name variables only
     #[cfg(unix)]
     #[test]
-    fn an_endpoint_launch_clears_inherited_credentials_or_does_not_start() {
+    fn an_endpoint_session_gets_the_allowlist_and_its_own_home_only() {
         const SENTINEL: &str = "sentinel-not-a-credential";
-        for (id, api, inherited) in [
-            ("claude", Api::AnthropicMessages, &["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"][..]),
-            ("codex", Api::OpenaiResponses, &OPENAI_CLEARED[..]),
-            ("qwen", Api::OpenaiChat, &OPENAI_CLEARED[..]),
-        ] {
-            let r = Resolved { endpoint: crate::inference::tests::endpoint("e", api), model: "m".into() };
-            let l = Launch { profile: id, exe: "/x/mcr", settings: "/cfg/s.json", mcp: "/cfg/m.json", inference: Some(&r), ..Default::default() };
-            let line = command_line(&l).unwrap();
-            let start = &line[..line.find("exec ").unwrap()];
-            let run = |script: String| {
+        let inherited = ["ANTHROPIC_API_KEY", "ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CONFIG_DIR", "OPENAI_API_KEY", "CODEX_HOME", "CODEX_API_KEY", "QWEN_HOME", "XDG_CONFIG_HOME", "OPENCODE_CONFIG_CONTENT", "SSH_AUTH_SOCK", "GITHUB_TOKEN", "QWEN_CODE"];
+        for a in adapters() {
+            for api in a.envelope().inference {
+                let r = Resolved { endpoint: crate::inference::tests::endpoint("e", *api), model: "m".into() };
+                let (settings, mcp) = a.file_names(false, true);
+                let l = Launch { profile: a.id(), exe: "/x/mcr", settings, mcp, inference: Some(&r), home: Some("/h/e home"), cwd: Some("/"), ..Default::default() };
+                let line = command_line(&l).unwrap();
+                let set = a.env(&l);
+                let exec = exec_words(&l, &set).unwrap();
+                assert!(line.starts_with(&exec), "{}: the line runs under env -i", a.id());
                 let mut c = std::process::Command::new("/bin/sh");
-                c.arg("-c").arg(script);
+                c.arg("-c").arg(format!("{exec}/usr/bin/env")).env_clear().env("PATH", "/usr/bin:/bin").env("HOME", "/real home").env("LANG", "a b\"c'd");
                 for name in inherited {
                     c.env(name, SENTINEL);
                 }
-                c.output().unwrap()
-            };
-            let out = run(format!("{start}exec env"));
-            let env = String::from_utf8_lossy(&out.stdout);
-            assert!(out.status.success() && env.contains("PATH="), "{id}: {line}");
-            assert!(!env.contains(SENTINEL), "{id}: {env}");
-            if id == "claude" {
-                assert!(env.contains(&format!("ANTHROPIC_AUTH_TOKEN={KEYLESS}")), "{env}");
+                let out = c.output().unwrap();
+                assert!(out.status.success(), "{}", a.id());
+                let env: std::collections::BTreeMap<String, String> = String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.split_once('=')).map(|(n, v)| (n.to_string(), v.to_string())).collect();
+                let stray: Vec<&String> = env.keys().filter(|n| !KEPT.contains(&n.as_str()) && !set.iter().any(|(s, _)| s == n)).collect();
+                assert!(stray.is_empty(), "{}: not on the list: {stray:?}", a.id());
+                let left: Vec<&String> = env.iter().filter(|(_, v)| v.contains(SENTINEL)).map(|(n, _)| n).collect();
+                assert!(left.is_empty(), "{}: still set: {left:?}", a.id());
+                for (name, value) in set.iter().filter(|(_, v)| !v.is_empty()) {
+                    assert_eq!(env.get(*name), Some(value), "{}: {name}", a.id());
+                }
+                assert_eq!(env.get("LANG").map(String::as_str), Some("a b\"c'd"), "{}: a kept value is kept whole", a.id());
+                assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin:/bin"));
+                // The commands it runs keep the person's home
+                assert_eq!(env.get("HOME").map(String::as_str), Some("/real home"), "{}", a.id());
+                assert!(!env.contains_key("TZ"), "an unset kept variable stays unset");
             }
-            for name in inherited {
-                let out = run(format!("readonly {name}; {start}exec echo started"));
-                assert!(!String::from_utf8_lossy(&out.stdout).contains("started"), "{id}: readonly {name} still started: {line}");
+        }
+    }
+
+    /// What an agent reads above the session's folder is looked for in
+    /// every folder up to `/`, with no project root: a stale `~/.git` or a
+    /// `.hg` project inside a git tree moves nothing; a folder that cannot
+    /// be listed refuses; names are asked as the agent opens them; the
+    /// endpoint home is skipped (review of c0909b4)
+    #[cfg(unix)]
+    #[test]
+    fn what_an_agent_reads_above_the_session_is_found_in_every_folder_up_to_the_root() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tempfile::tempdir().unwrap();
+        let top = dunce::canonicalize(base.path()).unwrap();
+        let (home, own) = (top.join("home"), top.join("own"));
+        let (work, repo) = (home.join("work"), home.join("work/repo"));
+        let hg = repo.join("vendor/hg");
+        let cwd = hg.join("src");
+        for d in [&cwd, &own, &repo.join(".git"), &hg.join(".hg")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let names = ["x.json", ".x/agents"];
+        assert_eq!(held_above(&cwd, &names, &own, None), Ok(()));
+        // A stale `.git` in the home, a `.hg` project inside the git tree: each folder up to `/` is still asked
+        std::fs::write(home.join(".git"), "gitdir: /nowhere\n").unwrap();
+        for at in [home.join("x.json"), hg.join("x.json"), repo.join("x.json"), top.join("x.json")] {
+            std::fs::write(&at, "{}").unwrap();
+            assert_eq!(held_above(&cwd, &names, &own, None), Err(Above::Found(at.clone())));
+            std::fs::remove_file(&at).unwrap();
+        }
+        // A nested name, and a `.x` without it
+        std::fs::create_dir_all(work.join(".x")).unwrap();
+        assert_eq!(held_above(&cwd, &names, &own, None), Ok(()));
+        std::fs::create_dir(work.join(".x/agents")).unwrap();
+        assert_eq!(held_above(&cwd, &names, &own, None), Err(Above::Found(work.join(".x/agents"))));
+        std::fs::remove_dir(work.join(".x/agents")).unwrap();
+        // The session's own folder is not above it
+        std::fs::write(cwd.join("x.json"), "{}").unwrap();
+        assert_eq!(held_above(&cwd, &names, &own, None), Ok(()));
+        // Asked as written: found in another case only where the file system ignores case
+        std::fs::write(top.join("Probe"), "").unwrap();
+        let ignores_case = top.join("probe").exists();
+        std::fs::write(repo.join("X.JSON"), "{}").unwrap();
+        assert_eq!(held_above(&cwd, &names, &own, None).is_err(), ignores_case);
+        std::fs::remove_file(repo.join("X.JSON")).unwrap();
+        // A dangling link is there
+        std::os::unix::fs::symlink(top.join("nowhere"), repo.join("x.json")).unwrap();
+        assert_eq!(held_above(&cwd, &names, &own, None), Err(Above::Found(repo.join("x.json"))));
+        std::fs::remove_file(repo.join("x.json")).unwrap();
+        // The endpoint home is skipped
+        let inside = own.join("deep");
+        std::fs::create_dir(&inside).unwrap();
+        std::fs::write(own.join("x.json"), "{}").unwrap();
+        assert_eq!(held_above(&inside, &names, &own, None), Ok(()));
+        // ... however it is spelled (review of f01330c)
+        assert_eq!(held_above(&inside, &names, &own.join("deep/.."), None), Ok(()));
+        // To a folder, and no further
+        std::fs::write(top.join("x.json"), "{}").unwrap();
+        assert_eq!(held_above(&cwd, &names, &own, Some(&repo)), Ok(()));
+        assert_eq!(held_above(&cwd, &names, &own, Some(&top)), Err(Above::Found(top.join("x.json"))));
+        std::fs::remove_file(top.join("x.json")).unwrap();
+        // A folder that cannot be listed refuses (not as root, who lists it anyway)
+        std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o311)).unwrap();
+        let unlisted = std::fs::read_dir(&work).is_err();
+        let found = held_above(&cwd, &names, &own, None);
+        std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if unlisted {
+            assert!(matches!(&found, Err(Above::Unlisted(at, _)) if *at == work), "{found:?}");
+            assert!(found.unwrap_err().refusal("Claude Code", "MCP servers").contains(&work.display().to_string()));
+        }
+    }
+
+    /// Claude Code reads `.mcp.json` and `.claude/agents` above the
+    /// session's folder: either refuses an endpoint launch, by name;
+    /// `CLAUDE.md` and settings above do not (review of c0909b4)
+    #[cfg(unix)]
+    #[test]
+    fn a_claude_endpoint_launch_is_refused_while_a_folder_above_holds_mcp_servers_or_agents() {
+        let base = tempfile::tempdir().unwrap();
+        let top = dunce::canonicalize(base.path()).unwrap();
+        let (home, own) = (top.join("home"), top.join("own"));
+        let cwd = home.join("plain");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(home.join(".claude/skills/close-out")).unwrap();
+        std::fs::write(home.join("CLAUDE.md"), "be brief").unwrap();
+        std::fs::write(home.join(".claude/settings.json"), "{}").unwrap();
+        assert_eq!(Claude.endpoint_refusal(&cwd, &own), Ok(()));
+        std::fs::write(home.join(".mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+        assert!(Claude.endpoint_refusal(&cwd, &own).unwrap_err().contains(&home.join(".mcp.json").display().to_string()));
+        std::fs::remove_file(home.join(".mcp.json")).unwrap();
+        std::fs::create_dir(home.join(".claude/agents")).unwrap();
+        assert!(Claude.endpoint_refusal(&cwd, &own).unwrap_err().contains(&home.join(".claude/agents").display().to_string()));
+        // Codex has nothing of the kind
+        assert_eq!(Codex.endpoint_refusal(&cwd, &own), Ok(()));
+    }
+
+    /// Codex reads `.codex` from its project root down: a `.codex` between
+    /// the highest folder with any `.git` and the session's refuses an
+    /// endpoint launch; with no `.git` above, nothing does; a stale `~/.git`
+    /// brings in the person's `~/.codex` (review of f01330c)
+    #[cfg(unix)]
+    #[test]
+    fn a_codex_endpoint_launch_is_refused_while_its_project_layers_hold_a_codex_folder() {
+        let base = tempfile::tempdir().unwrap();
+        let top = dunce::canonicalize(base.path()).unwrap();
+        let (home, own) = (top.join("home"), top.join("own"));
+        let (repo, plain) = (home.join("work/repo"), home.join("work/plain/sub"));
+        let sub = repo.join("sub");
+        for d in [&sub, &plain, &own, &home.join(".codex"), &repo.join(".git")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(home.join(".codex/config.toml"), "").unwrap();
+        // The person's `~/.codex` is above the repository's root, and nothing is above a folder without git
+        assert_eq!(Codex.endpoint_refusal(&sub, &own), Ok(()));
+        assert_eq!(Codex.endpoint_refusal(&plain, &own), Ok(()));
+        assert_eq!(Codex.endpoint_refusal(&repo, &own), Ok(()));
+        // The root's `.codex`, from a folder below it
+        std::fs::create_dir(repo.join(".codex")).unwrap();
+        assert!(Codex.endpoint_refusal(&sub, &own).unwrap_err().contains(&repo.join(".codex").display().to_string()));
+        std::fs::remove_dir(repo.join(".codex")).unwrap();
+        // A stale `.git` in the home makes it a root: its `.codex` is read
+        std::fs::write(home.join(".git"), "gitdir: /nowhere\n").unwrap();
+        for cwd in [&sub, &plain] {
+            assert!(Codex.endpoint_refusal(cwd, &own).unwrap_err().contains(&home.join(".codex").display().to_string()));
+        }
+        std::fs::remove_file(home.join(".git")).unwrap();
+        // A linked worktree brings in its main checkout, at the worktree's root too
+        let (main, tree) = (top.join("main"), top.join("trees/w"));
+        let links = main.join(".git/worktrees/w");
+        std::fs::create_dir_all(&links).unwrap();
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(links.join("commondir"), "../..\n").unwrap();
+        std::fs::write(tree.join(".git"), format!("gitdir: {}\n", links.display())).unwrap();
+        assert_eq!(Codex.endpoint_refusal(&tree, &own), Ok(()));
+        std::fs::create_dir(main.join(".codex")).unwrap();
+        assert!(Codex.endpoint_refusal(&tree, &own).unwrap_err().contains(&main.join(".codex").display().to_string()));
+        std::fs::remove_dir(main.join(".codex")).unwrap();
+        // Each folder from the worktree's root down is mapped to the main checkout's same folder
+        let deep = tree.join("packages/api");
+        std::fs::create_dir_all(&deep).unwrap();
+        assert_eq!(Codex.endpoint_refusal(&deep, &own), Ok(()));
+        for at in [main.join("packages/api/.codex"), main.join("packages/.codex")] {
+            std::fs::create_dir_all(&at).unwrap();
+            assert!(Codex.endpoint_refusal(&deep, &own).unwrap_err().contains(&at.display().to_string()), "{at:?}");
+            std::fs::remove_dir(&at).unwrap();
+        }
+        // A file where the main checkout has no such folder is no layer
+        std::fs::write(main.join("packages/api2"), "").unwrap();
+        std::fs::create_dir_all(tree.join("packages/api2")).unwrap();
+        assert_eq!(Codex.endpoint_refusal(&tree.join("packages/api2"), &own), Ok(()));
+        // A submodule's `.git` file names no main checkout; one that cannot be followed refuses
+        std::fs::create_dir_all(main.join(".git/modules/s")).unwrap();
+        std::fs::write(tree.join(".git"), format!("gitdir: {}\n", main.join(".git/modules/s").display())).unwrap();
+        assert_eq!(Codex.endpoint_refusal(&tree, &own), Ok(()));
+        std::fs::write(tree.join(".git"), "gitdir: /nowhere\n").unwrap();
+        assert!(Codex.endpoint_refusal(&tree, &own).unwrap_err().contains("cannot be followed"));
+    }
+
+    /// An endpoint line enters the checked folder right before `env -i`,
+    /// whatever folder the login shell's startup files left, and runs
+    /// nothing when it cannot (review of f01330c)
+    #[cfg(unix)]
+    #[test]
+    fn an_endpoint_line_starts_in_its_checked_folder() {
+        let base = tempfile::tempdir().unwrap();
+        let dir = dunce::canonicalize(base.path()).unwrap().join("my 'repo'");
+        std::fs::create_dir(&dir).unwrap();
+        let text = dir.to_str().unwrap();
+        for a in adapters() {
+            for api in a.envelope().inference {
+                let r = Resolved { endpoint: crate::inference::tests::endpoint("e", *api), model: "m".into() };
+                let (settings, mcp) = a.file_names(false, true);
+                let mut l = Launch { profile: a.id(), exe: "/x/mcr", settings, mcp, inference: Some(&r), home: Some("/h/e"), cwd: Some(text), ..Default::default() };
+                let line = command_line(&l).unwrap();
+                let exec = exec_words(&l, &a.env(&l)).unwrap();
+                let q = sh(text);
+                assert!(line.starts_with(&format!("{{ \\builtin cd -P -- {q} 2>/dev/null || \\command cd -P -- {q}; }} && exec /usr/bin/env -i /bin/sh -c ")), "{}: {line}", a.id());
+                // As a startup file left it: in another folder, with a `cd` of its own
+                let shell = |before: &str, exec: &str| std::process::Command::new("/bin/sh").arg("-c").arg(format!("{before} {exec}/bin/pwd -P")).env_clear().env("PATH", "/usr/bin:/bin").output().unwrap();
+                let run = |exec: &str| shell("cd / &&", exec);
+                for before in ["cd / &&", "cd / && cd() { :; };", "cd / && cd() { command cd; };"] {
+                    let out = shell(before, &exec);
+                    assert_eq!((out.status.success(), String::from_utf8_lossy(&out.stdout).trim()), (true, text), "{}: {before}", a.id());
+                }
+                // Codex is told its folder too, so a resume does not go back to the one it remembers
+                if a.id() == "codex" {
+                    assert!(line.contains(&format!(" '--cd' {q}")) || line.contains(&format!(" --cd {q}")), "{line}");
+                }
+                // A `cd` that cannot get there starts nothing: the agent's own start asks where it is
+                let out = shell("cd / && builtin() { :; }; command() { :; };", &exec);
+                assert!(!out.status.success() && out.stdout.is_empty(), "{}: {}", a.id(), String::from_utf8_lossy(&out.stderr));
+                let gone = dir.join("gone");
+                let gone_text = gone.to_str().unwrap().to_string();
+                l.cwd = Some(&gone_text);
+                let out = run(&exec_words(&l, &a.env(&l)).unwrap());
+                assert!(!out.status.success() && out.stdout.is_empty(), "{}", a.id());
+                // Without its folder an endpoint line is not made
+                l.cwd = None;
+                assert!(command_line(&l).is_err(), "{}", a.id());
             }
+        }
+    }
+
+    /// On an endpoint launch the endpoint's model is the only model: a
+    /// role's vendor model and fallback never go to the endpoint, as when a
+    /// conversation resumes on the endpoint whose home holds it (review of
+    /// 0800a02). Without an endpoint the role's models stay
+    #[test]
+    fn an_endpoint_launch_names_only_the_endpoints_model() {
+        let parse = |adapter: &str, inference: &str, mode: &str| crate::profiles::parse(&format!("id = \"custom@x\"\nversion = 1\nrole = \"custom\"\nadapter = \"{adapter}\"\n[inference]\n{inference}[permissions]\nmode = \"{mode}\"\n"), crate::profiles::Origin::Operator).unwrap();
+        let claude = parse("claude", "model = \"opus\"\nfallback_model = \"sonnet\"\n", "manual");
+        let codex = parse("codex", "model = \"gpt-6.1-sol\"\n", "workspace-write");
+        for (p, api, vendor) in [(&claude, Api::AnthropicMessages, ["opus", "sonnet"]), (&codex, Api::OpenaiResponses, ["gpt-6.1-sol", "gpt-6.1-sol"])] {
+            let a = adapter(&p.adapter);
+            let (settings, mcp) = a.file_names(false, false);
+            let r = Resolved { endpoint: crate::inference::tests::endpoint("e", api), model: "qwen3:8b".into() };
+            let on = Launch { profile: a.id(), exe: "/x/mcr", settings, mcp, agent: Some(p), inference: Some(&r), home: Some("/h/e"), cwd: Some("/"), ..Default::default() };
+            let line = command_line(&on).unwrap();
+            let env: Vec<String> = a.env(&on).into_iter().map(|(n, v)| format!("{n}={v}")).collect();
+            for m in vendor {
+                assert!(!line.contains(&format!("'{m}'")) && !line.contains(&format!(" {m} ")) && env.iter().all(|e| !e.ends_with(&format!("={m}"))), "{}: {line}", a.id());
+            }
+            assert!(line.contains("qwen3:8b") || env.iter().any(|e| e.ends_with("=qwen3:8b")), "{}: {line}", a.id());
+            let off = Launch { inference: None, home: None, ..on };
+            assert!(command_line(&off).unwrap().contains(vendor[0]), "{}", a.id());
+        }
+    }
+
+    /// An ordinary launch keeps its line: no `env -i`, no home (the golden
+    /// record holds each line whole)
+    #[test]
+    fn a_launch_without_an_endpoint_keeps_its_line() {
+        for a in adapters().filter(|a| !a.envelope().inference.is_empty()) {
+            let (settings, mcp) = a.file_names(false, true);
+            let l = Launch { profile: a.id(), exe: "/x/mcr", settings, mcp, home: Some("/h/e"), ..Default::default() };
+            let line = command_line(&l).unwrap();
+            assert!(!line.contains("env -i") && !line.contains("/h/e") && !line.contains("--setting-sources"), "{}: {line}", a.id());
+            assert!(a.env(&l).iter().all(|(_, v)| !v.contains("/h/e")), "{}", a.id());
         }
     }
 
@@ -2502,6 +3083,78 @@ mod tests {
     }
 
     #[test]
+    fn codexs_empty_input_box_is_proved_by_its_faint_placeholder_on_the_marked_screen() {
+        // MCR-355: codex-cli 0.174 as recorded on 10 Dec, rows 4-8 of a 10x100 screen.
+        // The mark bold, the placeholder faint (SGR 2), the model and folder in colour
+        let codex = adapter("codex");
+        assert!(codex.shows_empty_input_box() && codex.faint_placeholder());
+        assert!(!Claude.faint_placeholder() && !Qwen.faint_placeholder() && !Shell.faint_placeholder());
+        let rule = "\u{2500}".repeat(100);
+        let hint = "\x1b[8;3H\x1b[1m\x1b[39;49m\u{2190}\x1b[22m for agents \u{b7} \x1b[1m?\x1b[22m for shortcuts";
+        let frame = |boxed: &str, hint: &str| {
+            let bytes = format!(
+                "\x1b[2J\x1b[1;1H\x1b[1m\u{2022}\x1b[22m Done.\x1b[4;1H\x1b[38;2;128;128;128;49m{rule}\x1b[5;1H\x1b[1m\x1b[39;49m\u{203a}\x1b[22m {boxed}\x1b[0m\x1b[6;1H\x1b[38;2;128;128;128;49m{rule}\x1b[7;1H\x1b[39;49m  \x1b[38;2;246;226;183;49mGPT-6.2-Astra high\x1b[39;49m \u{b7} \x1b[38;2;171;223;167;49m~/work/repo\x1b[0m{hint}\x1b[0m"
+            );
+            (crate::harness::screen_text(bytes.as_bytes(), 10, 100, 60), crate::harness::screen_text_marked(bytes.as_bytes(), 10, 100, 60))
+        };
+        let faint = |n: usize| crate::harness::FAINT_CELL.to_string().repeat(n);
+        // The placeholder (or another suggestion) alone: empty, read on the marked screen only
+        for suggestion in ["Ask Codex to do anything", "Explain this codebase"] {
+            let (plain, marked) = frame(&format!("\x1b[2m{suggestion}"), hint);
+            assert!(plain.contains(suggestion) && marked.contains(&format!("\u{203a} {}\n", faint(suggestion.len()))), "{marked}");
+            assert!(codex.input_box(&marked) && codex.empty_input_box(&marked), "{marked}");
+            assert!(!codex.empty_input_box(&plain));
+        }
+        // The older layout (0.172): a blank line where the rule is
+        let older = format!("\u{203a} {}\n\n  GPT-6.2-Sol high \u{b7} ~/work/repo\n  \u{2190} for agents \u{b7} ? for shortcuts\n", faint(24));
+        assert!(codex.empty_input_box(&older));
+        // Review r2: the frame alone proves nothing. Without the placeholder, a draft that fills the box
+        // and pushes the footer off the screen can draw its own rows where the frame stands
+        assert!(!codex.empty_input_box(&older.replace(&faint(24), "")));
+        assert!(!codex.empty_input_box("\u{203a}\n\n  a \u{b7} b\n  ? for shortcuts\n"));
+        // Text of the operator's beside a faint suggestion, or the mark that only a faint cell may make
+        let (_, marked) = frame("\x1b[0mfix \x1b[2mthe tests", hint);
+        assert!(marked.contains(&faint(9)) && !codex.empty_input_box(&marked), "{marked}");
+        let (_, marked) = frame("\x1b[0m\u{e000}\u{e000}", hint);
+        assert!(!marked.contains(crate::harness::FAINT_CELL) && !codex.empty_input_box(&marked), "{marked}");
+        // Text that is the operator's is never faint: typed, recalled, a pasted block
+        for text in ["\x1b[0mhello", "\x1b[0mreview slice 2", "\x1b[38;5;6;49m[Pasted Content 3000 chars]"] {
+            // Codex hides the hint while the box holds text; with it or without, no proof
+            for h in [hint, ""] {
+                let (_, marked) = frame(text, h);
+                assert!(!codex.empty_input_box(&marked), "{marked}");
+            }
+        }
+        // The frame's own guards (review r3, P2): each screen below carries the faint placeholder after
+        // the mark, so only the frame can refuse it. First the frame whole, at the very top of the screen
+        let r = "\u{2500}".repeat(40);
+        let ph = format!("\u{203a} {}", faint(24));
+        let status = "  GPT-6.2 high \u{b7} ~/work/repo";
+        assert!(codex.empty_input_box(&format!("{ph}\n{r}\n{status}\n  ? for shortcuts\n")));
+        assert!(codex.empty_input_box(&format!("{ph}\n\n{r}\n{status}\n  ? for shortcuts\n")));
+        // A line between the mark and the rule; three gap lines; none; a frame cut short; nothing
+        assert!(!codex.empty_input_box(&format!("{ph}\n  second line\n{r}\n{status}\n  ? for shortcuts\n")));
+        assert!(!codex.empty_input_box(&format!("{ph}\n\n{r}\n\n{status}\n  ? for shortcuts\n")));
+        assert!(!codex.empty_input_box(&format!("{ph}\n{status}\n  ? for shortcuts\n")));
+        assert!(!codex.empty_input_box(&format!("{ph}\n")) && !codex.empty_input_box(&format!("{ph}\n{r}\n{status}\n")));
+        assert!(!codex.empty_input_box(&format!("{r}\n{status}\n  ? for shortcuts\n")) && !codex.empty_input_box(""));
+        // No status line: a menu's second choice, an overlay, a draft's second line in its place
+        assert!(!codex.empty_input_box(&format!("{ph}\n{r}\n  2. Back to Agent Command Center\n  ? for shortcuts\n")));
+        assert!(!codex.empty_input_box(&format!("{ph}\n{r}\n  second line\n  ? for shortcuts\n")));
+        assert!(!codex.empty_input_box(&format!("{ph}\n{r}\n{status}\n  /  for commands     !  for shell commands\n  esc again to edit previous message\n")));
+        // Review r1, P1: a folder or a title that says "for shortcuts" is no hint (the hint hidden, as
+        // Codex hides it while the box holds text), and the hint is matched from its start
+        for title in ["~/work/for shortcuts", "~/work/repo \u{b7} ? for shortcuts", "~/work/repo \u{b7} \u{2190} for agents \u{b7} ? for shortcuts"] {
+            assert!(!codex.empty_input_box(&format!("{ph}\n{r}\n  GPT-6.2 high \u{b7} {title}\n")), "{title}");
+            assert!(!codex.empty_input_box(&format!("{ph}\n  second line\n{r}\n  GPT-6.2 high \u{b7} {title}\n")), "{title}");
+        }
+        assert!(!codex.empty_input_box(&format!("{ph}\n{r}\n{status}\n  press ? for shortcuts\n")));
+        assert!(codex.empty_input_box(&format!("{ph}\n{r}\n{status}\n  \u{2190} for agents \u{b7} ? for shortcuts      \u{26a0} 2 warnings \u{b7} f2 to view\n")));
+        // A menu choice that carries the mark itself
+        assert!(!codex.empty_input_box(&format!("\u{203a} 1. Trust and continue\n{r}\n{status}\n  ? for shortcuts\n")));
+    }
+
+    #[test]
     fn a_prompt_is_recognised_from_the_title_and_the_screen() {
         let codex = adapter("codex");
         assert_eq!(codex.title_asks("[ ! ] Action Required | teob-ai"), Some(true));
@@ -2619,7 +3272,7 @@ mod tests {
         assert_eq!(
             line,
             format!(
-                "unset QWEN_CODE && export QWEN_CODE_SYSTEM_DEFAULTS_PATH='/cfg dir/qwen-hooks.json' && exec qwen '--approval-mode' 'auto-edit' '--mcp-config' '/cfg dir/qwen-mcp.json' '--allowed-tools=mcp__mcr' '--allowed-tools=mcp__mcr-memory' '--append-system-prompt' {} '--session-id' '{QWEN_ID}'",
+                "unset QWEN_CODE; export QWEN_CODE_SYSTEM_DEFAULTS_PATH='/cfg dir/qwen-hooks.json'; exec qwen '--approval-mode' 'auto-edit' '--mcp-config' '/cfg dir/qwen-mcp.json' '--allowed-tools=mcp__mcr' '--allowed-tools=mcp__mcr-memory' '--append-system-prompt' {} '--session-id' '{QWEN_ID}'",
                 sh(PEER_NOTE)
             )
         );

@@ -82,6 +82,21 @@ pub struct Info {
     pub rows: u16,
     pub title: String,
     pub last_output: u64,
+    /// The output so far, in bytes, when the last input was written into
+    /// the terminal, whoever typed it: the app's view, a `write`, a signal
+    /// typed as a key (MCR-355). Output beyond it was read after the program
+    /// could read that input. Counted in bytes, not time: no clock step can
+    /// reorder them. None: no input since the session started, or a runner
+    /// of an earlier build
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_mark: Option<u64>,
+    /// Writes into the terminal under way as the row was taken: their bytes
+    /// may be partly in, after `input_mark`
+    #[serde(default)]
+    pub input_pending: u32,
+    /// All the output so far, in bytes, as the row was taken (`list`)
+    #[serde(default)]
+    pub output_bytes: u64,
     pub exit: Option<Exit>,
     /// Opaque labels from the caller (profile, group); the runner doesn't interpret them.
     #[serde(default)]
@@ -375,6 +390,17 @@ struct Session {
     output: Mutex<Output>,
 }
 
+impl Info {
+    /// A write into the terminal ended with the output count at `mark`. The
+    /// mark only moves forward: two writes that end together count their
+    /// output apart, and the one that counted earlier may publish later
+    /// (MCR-355 review r6)
+    fn input_written(&mut self, mark: u64) {
+        self.input_pending = self.input_pending.saturating_sub(1);
+        self.input_mark = Some(self.input_mark.map_or(mark, |was| was.max(mark)));
+    }
+}
+
 impl Session {
     /// Types `bytes` into the terminal: all of them, or an error. On unix a
     /// write waits for room in `poll`, never in the kernel, and gives up when
@@ -382,11 +408,49 @@ impl Session {
     /// cannot hold the writer's lock, and with it the end of the session
     /// (review 17215).
     fn type_in(&self, bytes: &[u8]) -> std::io::Result<()> {
+        self.type_in_if(bytes, None)
+    }
+
+    /// As `type_in`; with `if_mark`, only when the terminal's last input is
+    /// still the one at that mark and no other write is under way, asked
+    /// under the writer's lock before the first byte (MCR-355 review r8).
+    /// Refused with `INPUT_MOVED`, and nothing written, otherwise. A key
+    /// that comes in later waits for the writer and goes in after these bytes
+    fn type_in_if(&self, bytes: &[u8], if_mark: Option<u64>) -> std::io::Result<()> {
+        if bytes.is_empty() {
+            return self.write_in(bytes, || true);
+        }
+        // Under way from before the first byte; the mark after the last, even
+        // of a write cut short, whose first bytes may be in (MCR-355)
+        lock(&self.info).input_pending += 1;
+        let mut moved = false;
+        let wrote = self.write_in(bytes, || {
+            let info = lock(&self.info);
+            // Ours is the one write under way
+            moved = if_mark.is_some_and(|mark| info.input_mark != Some(mark) || info.input_pending != 1);
+            !moved
+        });
+        if moved {
+            let mut info = lock(&self.info);
+            info.input_pending = info.input_pending.saturating_sub(1);
+            return Err(std::io::Error::other(INPUT_MOVED));
+        }
+        let mark = lock(&self.output).total;
+        lock(&self.info).input_written(mark);
+        wrote
+    }
+
+    /// Writes `bytes` under the writer's lock, when `first` (asked under
+    /// that lock, before any byte) says so; else writes nothing and succeeds
+    fn write_in(&self, bytes: &[u8], first: impl FnOnce() -> bool) -> std::io::Result<()> {
         let ended = || std::io::Error::new(std::io::ErrorKind::BrokenPipe, "The session has ended");
         let mut writer = lock(&self.writer);
         let Some(writer) = writer.as_mut() else {
             return Err(ended());
         };
+        if !first() {
+            return Ok(());
+        }
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
@@ -679,6 +743,9 @@ impl Runner {
             rows,
             title: String::new(),
             last_output: 0,
+            input_mark: None,
+            input_pending: 0,
+            output_bytes: 0,
             exit: None,
             meta: req.meta,
             program: Program::default(),
@@ -917,7 +984,15 @@ impl Runner {
                 serde_json::to_value(self.spawn(spawn)?).map_err(|e| e.to_string())
             }
             "list" => {
-                let sessions: Vec<Info> = lock(&self.sessions).values().map(|s| lock(&s.info).clone()).collect();
+                // The row first, then the output count: output read after a mark was taken counts beyond it
+                let sessions: Vec<Info> = lock(&self.sessions)
+                    .values()
+                    .map(|s| {
+                        let mut info = lock(&s.info).clone();
+                        info.output_bytes = lock(&s.output).total;
+                        info
+                    })
+                    .collect();
                 Ok(json!({ "sessions": sessions }))
             }
             "resize" => {
@@ -938,7 +1013,8 @@ impl Runner {
             "write" => {
                 let session = self.get(id()?)?;
                 let data = req["data"].as_str().ok_or("Missing data")?;
-                session.type_in(data.as_bytes()).map_err(|e| e.to_string())?;
+                // A write placed on a proof of the screen (MCR-355): only onto the input it saw
+                session.type_in_if(data.as_bytes(), req["ifInputMark"].as_u64()).map_err(|e| e.to_string())?;
                 Ok(json!({}))
             }
             "signal" => {
@@ -1137,6 +1213,9 @@ pub fn serve(socket: &Path) -> Result<(), String> {
 }
 
 /// A control connection.
+/// How long a client waits for the service's answer (`Client::connect`)
+pub const CONTROL_WAIT: Duration = Duration::from_secs(10);
+
 pub struct Client {
     reader: BufReader<Stream>,
     writer: Stream,
@@ -1144,7 +1223,7 @@ pub struct Client {
 
 impl Client {
     pub fn connect(socket: &Path) -> Result<Self, String> {
-        Self::connect_with_timeout(socket, Duration::from_secs(10))
+        Self::connect_with_timeout(socket, CONTROL_WAIT)
     }
 
     pub fn connect_with_timeout(socket: &Path, timeout: Duration) -> Result<Self, String> {
@@ -1253,6 +1332,10 @@ pub const RUNNER: Unit = Unit { label: LAUNCH_LABEL, flag: "--runner", name: "ru
 /// What `ensure_unit` answers while the person has not allowed the background
 /// units, or has stopped them. The app shows its question on this text.
 pub const NOT_ALLOWED: &str = "Background processes are not allowed";
+
+/// A `write` with `ifInputMark` refused: other input went into the terminal
+/// since the mark was read, or is going in (MCR-355). Nothing was written
+pub const INPUT_MOVED: &str = "Other input reached the terminal since its screen was read";
 
 /// Whether this process may query launchd or install, start, replace or remove
 /// background units for the socket's folder. Only the app's own config folder
@@ -2209,6 +2292,9 @@ mod tests {
                 rows: 24,
                 title: String::new(),
                 last_output: 0,
+                input_mark: None,
+            input_pending: 0,
+            output_bytes: 0,
                 exit: None,
                 meta: BTreeMap::new(),
                 program: Program::default(),
@@ -2262,12 +2348,29 @@ mod tests {
         };
 
         let session = Arc::new(bare_session(master));
+        let marked = |s: &Session| {
+            let info = lock(&s.info);
+            (info.input_mark, info.input_pending)
+        };
+        // A write is marked with the output count after it is in (MCR-355); an empty one is no input
+        assert_eq!(lock(&session.info).input_mark, None);
+        session.type_in(b"").unwrap();
+        assert_eq!(lock(&session.info).input_mark, None);
+        lock(&session.output).total = 7;
+        session.type_in(b"a").unwrap();
+        assert_eq!(marked(&session), (Some(7), 0));
+        // On the mark it saw, a write goes in
+        session.type_in_if(b"b", Some(7)).unwrap();
+        assert_eq!(drain(&mut slave), 2);
+        lock(&session.output).total = 9;
         let typing = {
             let session = session.clone();
             std::thread::spawn(move || session.type_in(&vec![b'x'; 1 << 20]))
         };
         std::thread::sleep(Duration::from_millis(300));
         assert!(!typing.is_finished(), "the terminal's input did not fill up");
+        // Under way: the row says so, and the mark is still the last one's
+        assert_eq!(marked(&session), (Some(7), 1));
         // The end is published while the write waits in poll; then room comes
         *lock(&session.ended) = Some(Instant::now());
         assert!(drain(&mut slave) > 0, "nothing was queued before the end");
@@ -2281,6 +2384,21 @@ mod tests {
         assert_eq!(drain(&mut slave), 0, "bytes were typed after the end was published");
         // And a write that starts after the end types nothing at all
         assert!(session.type_in(b"late").is_err());
+        // A write cut short is marked after it ended (its first bytes went in), none under way
+        assert_eq!(marked(&session), (Some(9), 0));
+        // A write on a mark: refused, nothing written, when the mark moved or another write is under way
+        assert_eq!(session.type_in_if(b"p", Some(8)).unwrap_err().to_string(), INPUT_MOVED);
+        lock(&session.info).input_pending = 1;
+        assert_eq!(session.type_in_if(b"p", Some(9)).unwrap_err().to_string(), INPUT_MOVED);
+        lock(&session.info).input_pending = 0;
+        assert_eq!(marked(&session), (Some(9), 0));
+        session.type_in_if(b"", Some(8)).unwrap();
+        // Two writes that end together: the one that counted earlier and publishes later moves nothing back
+        lock(&session.info).input_pending = 2;
+        lock(&session.info).input_written(12);
+        assert_eq!(marked(&session), (Some(12), 1));
+        lock(&session.info).input_written(10);
+        assert_eq!(marked(&session), (Some(12), 0));
         assert_eq!(drain(&mut slave), 0);
     }
 

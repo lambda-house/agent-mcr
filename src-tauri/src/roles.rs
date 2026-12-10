@@ -417,6 +417,26 @@ pub fn supervisor_agents(config_dir: &Path, next: &str) -> (Option<String>, Opti
     (now, parse(next).ok().as_ref().and_then(agent))
 }
 
+/// The agent a Supervisor role on `agent` really starts: its own when that
+/// agent may hold the seat (`can_supervise`, the rule `profiles::check`
+/// applies), else the compiled Claude Supervisor that stands in for a
+/// refused role (MCR-406 review r30)
+pub fn seat_agent(agent: &str) -> &str {
+    use crate::agents::envelope::Facts;
+    if crate::agents::adapter(agent).can_supervise() { agent } else { "claude" }
+}
+
+/// What a save naming `asked` for the Supervisor does, against the agent the
+/// file names `now` (none: the file is missing, unreadable or has no
+/// supervisor role, and the compiled Claude Supervisor stands in): the agent
+/// the next Supervisor starts, whether `asked` is refused, and whether the
+/// agent that starts changes. A repair to the agent that already starts asks
+/// nothing (MCR-406 review r30, r32)
+pub fn seat_change<'a>(now: Option<&str>, asked: &'a str) -> (&'a str, bool, bool) {
+    let next = seat_agent(asked);
+    (next, next != asked, seat_agent(now.unwrap_or("claude")) != next)
+}
+
 /// The role an old built-in id became, if the file has it
 pub fn renamed(old_id: &str) -> Option<&'static str> {
     OLD_IDS.iter().find(|(id, _)| *id == old_id).map(|(_, name)| *name)
@@ -472,6 +492,26 @@ pub fn view(file: &RolesFile, endpoints: Option<&crate::inference::Settings>) ->
 
 #[cfg(test)]
 mod tests {
+    /// Review r30: the save asks about the agent that really starts; one that may not hold the seat gives way to Claude
+    #[test]
+    fn a_supervisor_role_starts_its_agent_only_where_it_may_hold_the_seat() {
+        assert_eq!(seat_agent("claude"), "claude");
+        for refused in ["codex", "qwen", "antigravity", "opencode", "pi", "shell", "unknown"] {
+            assert_eq!(seat_agent(refused), "claude", "{refused}");
+        }
+    }
+
+    /// Review r32: a file with no readable supervisor role already starts the compiled Claude one: repairing it
+    /// to Claude asks nothing; to a refused agent it is named refused and changes nothing; a real change asks
+    #[test]
+    fn a_save_asks_only_when_the_agent_that_starts_changes() {
+        assert_eq!(seat_change(None, "claude"), ("claude", false, false));
+        assert_eq!(seat_change(Some("claude"), "claude"), ("claude", false, false));
+        assert_eq!(seat_change(None, "codex"), ("claude", true, false));
+        assert_eq!(seat_change(Some("codex"), "claude"), ("claude", false, false));
+        assert_eq!(seat_change(Some("claude"), "codex"), ("claude", true, false));
+    }
+
     use super::*;
 
     #[test]

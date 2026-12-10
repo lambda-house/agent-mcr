@@ -429,14 +429,30 @@ fn endpoints() -> Option<crate::inference::Settings> {
 pub async fn roles_save(app: tauri::AppHandle, text: String) -> Result<(), String> {
     blocking(move || {
         let dir = config_dir()?;
-        if let (now, Some(next)) = crate::roles::supervisor_agents(&dir, &text) {
-            if now.as_deref() != Some(next.as_str()) {
-                let label = crate::agents::profiles().into_iter().find(|p| p.id == next).map(|p| p.label).unwrap_or(next.as_str());
+        if let (now, Some(asked)) = crate::roles::supervisor_agents(&dir, &text) {
+            // The question is about the agent that really starts: one that may not hold the seat is refused, and
+            // the compiled Claude Supervisor stands in (review r30, 1)
+            let label = |id: &str| crate::agents::profiles().into_iter().find(|p| p.id == id).map(|p| p.label.to_string()).unwrap_or_else(|| id.to_string());
+            let (next, refused, changes) = crate::roles::seat_change(now.as_deref(), &asked);
+            // Every not-saved message names the agent the next Supervisor starts on: the file's, not a Supervisor
+            // still running from before an update, which may be another (review r33, 1; r34)
+            let stays = label(crate::roles::seat_agent(now.as_deref().unwrap_or("claude")));
+            if refused {
                 let message = format!(
-                    "Use {label} for the next Supervisor session?\n\nThe Supervisor session can create, inspect, and manage agent sessions in Agent MCR. Only choose an agent you trust with those tools."
+                    "{} cannot be the Supervisor. The supervisor role will be refused, and the built-in {} Supervisor starts instead.\n\nSave anyway?",
+                    label(&asked), label(next)
+                );
+                if !confirmed(&app, "The Supervisor cannot use this agent", message, "Save anyway", false) {
+                    return Err(format!("Not saved: {} cannot be the Supervisor; the next Supervisor starts on {stays}", label(&asked)));
+                }
+            }
+            if changes {
+                let message = format!(
+                    "Use {} for the next Supervisor session?\n\nThe Supervisor session can create, inspect, and manage agent sessions in Agent MCR. Only choose an agent you trust with those tools.",
+                    label(next)
                 );
                 if !confirmed(&app, "Change the Supervisor's agent?", message, "Change Supervisor", true) {
-                    return Err(format!("Not saved: the Supervisor stays on {}", now.as_deref().unwrap_or("its agent")));
+                    return Err(format!("Not saved: the next Supervisor starts on {stays}"));
                 }
             }
         }
@@ -885,6 +901,30 @@ pub async fn harness_resumable(access: State<'_, AccessState>) -> Result<Value, 
 #[tauri::command]
 pub async fn harness_board() -> Result<Value, String> {
     blocking(|| service(json!({"op": "board"}))).await
+}
+
+/// The Work pane (MCR-426): one work-graph project of the service's own
+/// memory, read only. The page names the project, never the memory; the
+/// service checks the name and asks memory within the control client's time.
+/// `sign_in`: the one the project was chosen under; under another, memory is
+/// asked nothing and the answer is `changed`.
+#[tauri::command]
+pub async fn harness_work(project: String, sign_in: Option<String>) -> Result<Value, String> {
+    blocking(move || service(json!({"op": "work", "project": project, "signIn": sign_in}))).await
+}
+
+/// The sign-in a project the person chooses in the Work pane is bound to
+/// before the page keeps or reads it. Asks memory nothing.
+#[tauri::command]
+pub async fn harness_work_sign_in() -> Result<Value, String> {
+    blocking(|| service(json!({"op": "work_sign_in"}))).await
+}
+
+/// One item of the Work pane, when the person opens its row (`work_show`).
+#[tauri::command]
+pub async fn harness_work_item(project: String, id: String, sign_in: String) -> Result<Value, String> {
+    // The sign-in the row was read under: the service asks memory under that one only
+    blocking(move || service(json!({"op": "work_item", "project": project, "id": id, "signIn": sign_in}))).await
 }
 
 /// The cockpit (MCR-95): what sessions published for the person,

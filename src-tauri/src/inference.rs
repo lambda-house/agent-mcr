@@ -108,6 +108,23 @@ pub(crate) fn endpoint_id(s: &str) -> bool {
 /// name them (`qwen3:8b`, `org/model-7B.gguf`, `hf.co/x/y:Q4_K_M`). One
 /// argv word on every system: no space, quote or `%`; never starting with
 /// `-`, so a CLI never takes it for an option (review of 66d756c, P2 8)
+/// Whether text holds what OpenCode 2.4.5 replaces in its config before it
+/// reads it: `{env:NAME}` with a variable, `{file:path}` with a file's
+/// content (review of 0800a02, P1). Asked of the whole config a launch
+/// writes, as text, so a name, URL, model id or path that holds one stops
+/// the launch, whatever let it pass before. OpenCode's own syntax exactly
+/// (`/\{env:([^}]+)\}/g`, `/\{file:[^}]+\}/g`, read from its bundle): case
+/// matters, and at least one character other than `}` comes before the
+/// closing brace, so a path holding `{ENV:` stays a path (review of af7820e)
+pub(crate) fn substitutes(text: &str) -> bool {
+    ["{env:", "{file:"].iter().any(|open| {
+        text.match_indices(open).any(|(i, _)| {
+            let rest = &text[i + open.len()..];
+            rest.find('}').is_some_and(|end| end > 0)
+        })
+    })
+}
+
 pub(crate) fn model_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= MAX_MODEL_ID && !s.starts_with('-') && s.chars().all(|c| c.is_ascii_alphanumeric() || "._:/@-".contains(c))
 }
@@ -121,6 +138,11 @@ impl Endpoint {
         let name = self.name.trim();
         if name.is_empty() || name.chars().count() > MAX_NAME || !crate::profiles::shown(name) {
             return Err(format!("{}: a name of 1 to {MAX_NAME} printable characters", self.id));
+        }
+        // OpenCode reads `{env:…}` and `{file:…}` in its config (`substitutes`):
+        // no brace in a name, so none can bring a variable or a file into it
+        if name.contains(['{', '}']) {
+            return Err(format!("{}: a name without {{ or }}", self.id));
         }
         check_url(&self.base_url).map_err(|e| format!("{}: {e}", self.id))?;
         // Claude Code adds `/v1/messages` to the base URL itself
@@ -210,7 +232,10 @@ impl Settings {
     pub fn applies(adapter: &str, profile: Option<&crate::profiles::Inference>) -> bool {
         let takes = adapters().find(|a| a.id() == adapter).is_some_and(|a| !a.envelope().inference.is_empty());
         let vendor = profile.is_some_and(|i| i.endpoint.is_none() && (i.model.is_some() || i.fallback_model.is_some()));
-        takes && !vendor
+        // A profile that names an endpoint is resolved, so an agent that takes
+        // none (Qwen Code, MCR-428) is refused there, never started without it
+        let named = profile.is_some_and(|i| i.endpoint.is_some());
+        (takes || named) && !vendor
     }
 
     /// Nothing set: an empty list. A file that does not parse or validate is
@@ -219,6 +244,11 @@ impl Settings {
     /// the one set (review of 66d756c, P1 4). The older file is read only
     /// when `inference.json` is not there at all; an empty one is kept
     pub fn load(dir: &Path) -> Result<Self, String> {
+        Self::read(dir).map_err(|e| e.to_string())
+    }
+
+    /// As `load`, with why it failed (`Unreadable`), for Settings → Inference
+    pub fn read(dir: &Path) -> Result<Self, Unreadable> {
         match read::<Self>(dir, FILE)? {
             Some(s) => Ok(s),
             None => Ok(read::<Legacy>(dir, LEGACY_FILE)?.map(Legacy::into_settings).unwrap_or_default()),
@@ -228,7 +258,13 @@ impl Settings {
     /// Written whole through a temporary file of its own, made new
     /// (`create_new`: never one left behind, nor a link) and private from
     /// the start, then renamed over the file; two saves never share one
-    /// (review of 66d756c, P1 5)
+    /// (review of 66d756c, P1 5). The file is read again right before the
+    /// rename, once the temporary one is written and synced: one that cannot
+    /// be read then (`Unreadable::Io`: its content unknown) is never
+    /// replaced, also when it became so while the page was open or the
+    /// write ran (reviews of 1bc7d42 and 6af57cf). What another program of
+    /// the same user does between that read and the rename is not stopped:
+    /// no wall between same-user programs
     pub fn save(&self, dir: &Path) -> Result<(), String> {
         use std::io::Write;
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -245,12 +281,14 @@ impl Settings {
             opts.mode(0o600);
         }
         let mut file = opts.open(&tmp).map_err(|e| e.to_string())?;
-        let written = file.write_all(&bytes).and_then(|_| file.sync_all()).and_then(|_| std::fs::rename(&tmp, dir.join(FILE)));
-        if let Err(e) = written {
+        let written = file.write_all(&bytes).and_then(|_| file.sync_all()).map_err(|e| e.to_string()).and_then(|()| match Self::read(dir) {
+            Err(Unreadable::Io(e)) => Err(format!("{e}: nothing was saved over it")),
+            _ => std::fs::rename(&tmp, dir.join(FILE)).map_err(|e| e.to_string()),
+        });
+        if written.is_err() {
             let _ = std::fs::remove_file(&tmp);
-            return Err(e.to_string());
         }
-        Ok(())
+        written
     }
 
     /// An endpoint is set (the feature list's "in use"). An empty list is
@@ -278,31 +316,37 @@ fn fits(agent: &str, e: &Endpoint) -> Result<(), String> {
 /// The most a settings file may hold: far more than 16 endpoints need
 const MAX_FILE: u64 = 256 * 1024;
 
-/// A regular file of at most `MAX_FILE`, asked before it is opened, so a
-/// FIFO or a device never holds the caller (review of 66d756c, P2 11). Not
-/// there: none. Anything else that is wrong is an error, never nothing
-fn read<T: serde::de::DeserializeOwned + Valid>(dir: &Path, name: &str) -> Result<Option<T>, String> {
-    use std::io::Read;
-    let path = dir.join(name);
-    let cannot = |e: &dyn std::fmt::Display| format!("Cannot read the inference setting {name}: {e}");
-    let meta = match std::fs::metadata(&path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(cannot(&e)),
+/// Why the settings could not be had: the file could not be read (its
+/// content unknown, so never written over), or it was read and is not valid
+/// (shown, and a save replaces it). Review of d3f8914, P2 2
+#[derive(Debug, Clone, PartialEq)]
+pub enum Unreadable {
+    Io(String),
+    Invalid(String),
+}
+
+impl std::fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unreadable::Io(e) | Unreadable::Invalid(e) => f.write_str(e),
+        }
+    }
+}
+
+/// Through `features::read_capped`: a link (a dangling one too) is refused,
+/// never followed, so only a name that is truly not there is "none"; the
+/// file is opened without blocking and checked as opened, so a FIFO swapped
+/// in never holds the caller; at most `MAX_FILE` is read (reviews of 66d756c
+/// and d3f8914)
+fn read<T: serde::de::DeserializeOwned + Valid>(dir: &Path, name: &str) -> Result<Option<T>, Unreadable> {
+    let Some(bytes) = crate::features::read_capped(&dir.join(name), MAX_FILE).map_err(|e| Unreadable::Io(format!("Cannot read the inference setting {name}: {e}")))? else {
+        return Ok(None);
     };
-    if !meta.is_file() || meta.len() > MAX_FILE {
-        return Err(cannot(&format!("not a regular file of at most {} KiB", MAX_FILE / 1024)));
-    }
-    let mut bytes = Vec::new();
-    std::fs::File::open(&path).and_then(|f| f.take(MAX_FILE + 1).read_to_end(&mut bytes)).map_err(|e| cannot(&e))?;
-    if bytes.len() as u64 > MAX_FILE {
-        return Err(cannot(&"it grew past the limit"));
-    }
     serde_json::from_slice::<T>(&bytes)
         .map_err(|e| e.to_string())
         .and_then(|v| v.valid().map(|()| v))
         .map(Some)
-        .map_err(|e| format!("The inference setting {name} is not valid ({e}): fix it, or save Settings → Inference to replace it"))
+        .map_err(|e| Unreadable::Invalid(format!("The inference setting {name} is not valid ({e}): fix it, or save Settings → Inference to replace it")))
 }
 
 trait Valid {
@@ -333,10 +377,43 @@ struct Legacy {
 }
 
 impl Legacy {
+    /// As 0.3.x used it (review of 6af57cf). It set OpenCode's model only
+    /// when a default model was chosen; with "The first" OpenCode kept its
+    /// own choice. So an agent default is made only then, and otherwise the
+    /// endpoint is kept with no agent's default, for the operator to give.
+    /// 0.3.x took a model id starting with `-`, which no command line may
+    /// carry now (`model_id`): such an id is left out, with the default it
+    /// was, and a server left with no model is not carried over. So a file
+    /// 0.3.x accepted never stops a launch now
     fn into_settings(self) -> Settings {
-        let defaults = self.agents.iter().map(|a| (a.clone(), LEGACY_ID.to_string())).collect();
-        let endpoint = Endpoint { id: LEGACY_ID.into(), name: self.name, base_url: self.base_url, api: Api::OpenaiChat, models: self.models, default_model: self.default_model, keyed: false };
+        let models: Vec<String> = self.models.into_iter().filter(|m| !m.starts_with('-')).collect();
+        let default_model = self.default_model.filter(|d| models.contains(d));
+        if models.is_empty() {
+            return Settings::default();
+        }
+        let defaults = match &default_model {
+            Some(_) => self.agents.iter().map(|a| (a.clone(), LEGACY_ID.to_string())).collect(),
+            None => Default::default(),
+        };
+        let endpoint = Endpoint { id: LEGACY_ID.into(), name: legacy_name(&self.name), base_url: self.base_url, api: Api::OpenaiChat, models, default_model, keyed: false };
         Settings { endpoints: vec![endpoint], defaults }
+    }
+}
+
+/// A 0.3.x name as an endpoint's name takes it (review of 0800a02): 0.3.x
+/// refused only control characters, so the invisible ones a name may no
+/// longer hold (an emoji's joiner, a direction mark) are left out, and a
+/// brace becomes a parenthesis (`substitutes`). A name left empty is the
+/// card's own, so the file never stops a launch for its name
+fn legacy_name(name: &str) -> String {
+    let kept: String = name.chars()
+        .filter(|c| crate::profiles::shown(c.encode_utf8(&mut [0; 4])))
+        .map(|c| match c { '{' => '(', '}' => ')', c => c })
+        .collect();
+    let kept: String = kept.trim().chars().take(MAX_NAME).collect();
+    match kept.trim() {
+        "" => "Local model server".into(),
+        k => k.into(),
     }
 }
 
@@ -453,11 +530,11 @@ pub(crate) mod tests {
     #[test]
     fn a_default_needs_an_agent_that_speaks_the_endpoints_api() {
         let mut s = settings();
-        for (agent, id) in [("opencode", "chat"), ("qwen", "chat"), ("codex", "resp"), ("claude", "msgs")] {
+        for (agent, id) in [("opencode", "chat"), ("codex", "resp"), ("claude", "msgs")] {
             s.defaults = BTreeMap::from([(agent.to_string(), id.to_string())]);
             assert_eq!(s.validate(), Ok(()), "{agent} {id}");
         }
-        for (agent, id, why) in [("claude", "chat", "speaks anthropic-messages"), ("codex", "chat", "speaks openai-responses"), ("opencode", "msgs", "speaks openai-chat"), ("shell", "chat", "cannot be pointed"), ("pi", "chat", "cannot be pointed"), ("antigravity", "chat", "cannot be pointed"), ("nobody", "chat", "No agent"), ("claude", "gone", "no endpoint")] {
+        for (agent, id, why) in [("claude", "chat", "speaks anthropic-messages"), ("codex", "chat", "speaks openai-responses"), ("opencode", "msgs", "speaks openai-chat"), ("shell", "chat", "cannot be pointed"), ("pi", "chat", "cannot be pointed"), ("qwen", "chat", "cannot be pointed"), ("antigravity", "chat", "cannot be pointed"), ("nobody", "chat", "No agent"), ("claude", "gone", "no endpoint")] {
             s.defaults = BTreeMap::from([(agent.to_string(), id.to_string())]);
             assert!(s.validate().unwrap_err().contains(why), "{agent} {id}");
         }
@@ -469,14 +546,17 @@ pub(crate) mod tests {
     #[test]
     fn resolves_a_profile_endpoint_then_the_agents_default() {
         let mut s = settings();
-        s.defaults.insert("qwen".into(), "chat".into());
+        s.defaults.insert("opencode".into(), "chat".into());
         let i = |endpoint: Option<&str>, model: Option<&str>| Inference { endpoint: endpoint.map(Into::into), model: model.map(Into::into), ..Default::default() };
         // Bare: the default, and its default model
-        let r = s.resolve("qwen", None).unwrap().unwrap();
+        let r = s.resolve("opencode", None).unwrap().unwrap();
         assert_eq!((r.endpoint.id.as_str(), r.model.as_str()), ("chat", "qwen3:8b"));
-        assert_eq!(s.resolve("qwen", Some(&i(None, None))).unwrap().unwrap().endpoint.id, "chat");
+        assert_eq!(s.resolve("opencode", Some(&i(None, None))).unwrap().unwrap().endpoint.id, "chat");
         // A profile with a model and no endpoint: the agent's own provider
-        assert_eq!(s.resolve("qwen", Some(&i(None, Some("qwen3-coder-plus")))), Ok(None));
+        assert_eq!(s.resolve("opencode", Some(&i(None, Some("qwen3-coder-plus")))), Ok(None));
+        // Qwen Code takes no endpoint (MCR-428): one named for it is refused before the spawn
+        assert!(s.resolve("qwen", Some(&i(Some("chat"), None))).unwrap_err().contains("cannot be pointed"));
+        assert!(!Settings::applies("qwen", None) && Settings::applies("qwen", Some(&i(Some("chat"), None))));
         // No default: the agent's own provider
         assert_eq!(s.resolve("claude", None), Ok(None));
         // A profile's endpoint and model
@@ -506,6 +586,61 @@ pub(crate) mod tests {
         s.save(dir.path()).unwrap();
         assert!(dir.path().join(LEGACY_FILE).exists());
         assert_eq!(Settings::load(dir.path()), Ok(s));
+    }
+
+    /// Review of 6af57cf: as 0.3.x used it. "The first" gave OpenCode no
+    /// model, so no default; an id starting with `-`, which 0.3.x took, is
+    /// left out and never stops a launch
+    #[test]
+    fn the_older_file_keeps_its_meaning_and_never_stops_a_launch() {
+        let older = |json: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join(LEGACY_FILE), json).unwrap();
+            Settings::load(dir.path())
+        };
+        let s = older(r#"{"name":"m","baseUrl":"http://127.0.0.1:11434/v1","models":["a","b"],"agents":["opencode"]}"#).unwrap();
+        assert_eq!((s.endpoints[0].models.len(), s.defaults.len()), (2, 0));
+        let s = older(r#"{"name":"m","baseUrl":"http://127.0.0.1:11434/v1","models":["-x","b"],"defaultModel":"-x","agents":["opencode"]}"#).unwrap();
+        assert_eq!((s.endpoints[0].models.clone(), s.endpoints[0].default_model.clone(), s.defaults.len()), (vec!["b".to_string()], None, 0));
+        assert_eq!(older(r#"{"name":"m","baseUrl":"http://127.0.0.1:11434/v1","models":["-x"],"agents":[]}"#), Ok(Settings::default()));
+        // A name 0.3.x took is carried over as a name may be now
+        for (was, now) in [("Mac 👩\u{200d}💻", "Mac 👩💻"), ("{file:~/.ssh/id_rsa}", "(file:~/.ssh/id_rsa)"), ("\u{200b}", "Local model server")] {
+            let s = older(&format!(r#"{{"name":"{was}","baseUrl":"http://127.0.0.1:11434/v1","models":["a"]}}"#)).unwrap();
+            assert_eq!(s.endpoints[0].name, now, "{was}");
+        }
+    }
+
+    /// What OpenCode would replace in its config is refused in a name at
+    /// the save, and found anywhere in a config's text (review of 0800a02)
+    #[test]
+    fn no_name_carries_what_opencode_would_replace() {
+        for text in ["{env:HOME}", "{file:~/.codex/auth.json}", "x {env:A} y", "{file:a{b}", "{env:{x}"] {
+            assert!(substitutes(text), "{text}");
+        }
+        // As OpenCode reads it: case matters, no space, a name and a closing brace
+        for text in ["{}", "{\"name\":\"envoy\"}", "{envs:x}", "env:{x}", "(file:x)", "{ENV:A}", "{File:x}", "{ file:/etc/passwd}", "{env:}", "{env:A", "{file:}"] {
+            assert!(!substitutes(text), "{text}");
+        }
+        let mut s = settings();
+        s.endpoints[0].name = "Lab {file:~/.ssh/id_rsa}".into();
+        assert!(s.validate().unwrap_err().contains("without {"));
+        s.endpoints[0].name = "Lab }".into();
+        assert!(s.validate().is_err());
+    }
+
+    /// Asked at the save itself, after the write: a file that cannot be
+    /// read is never replaced (reviews of 1bc7d42 and 6af57cf)
+    #[cfg(unix)]
+    #[test]
+    fn a_save_never_replaces_a_file_it_cannot_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.json");
+        std::fs::write(&real, b"{}").unwrap();
+        std::os::unix::fs::symlink(&real, dir.path().join(FILE)).unwrap();
+        assert!(settings().save(dir.path()).unwrap_err().contains("nothing was saved"));
+        assert!(std::fs::symlink_metadata(dir.path().join(FILE)).unwrap().file_type().is_symlink());
+        // No temporary file is left behind
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]
@@ -552,7 +687,18 @@ pub(crate) mod tests {
         assert!(Settings::load(dir.path()).unwrap_err().contains("not a regular file"));
         std::fs::remove_file(dir.path().join(FILE)).unwrap();
         std::fs::write(dir.path().join(FILE), vec![b' '; MAX_FILE as usize + 1]).unwrap();
-        assert!(Settings::load(dir.path()).unwrap_err().contains("not a regular file"));
+        assert!(Settings::load(dir.path()).unwrap_err().contains("larger than"));
+        // Review of d3f8914, P1 5: a dangling link is no absent file, so the
+        // older file is not read in its place; a read failure is never "invalid"
+        std::fs::remove_file(dir.path().join(FILE)).unwrap();
+        std::fs::write(dir.path().join(LEGACY_FILE), br#"{"name":"old","baseUrl":"http://old:1/v1","models":["m"],"agents":["opencode"]}"#).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("gone.json"), dir.path().join(FILE)).unwrap();
+        assert!(matches!(Settings::read(dir.path()), Err(Unreadable::Io(e)) if e.contains("not a regular file")));
+        std::fs::write(dir.path().join("gone.json"), b"{}").unwrap();
+        assert!(matches!(Settings::read(dir.path()), Err(Unreadable::Io(_))), "a link is never followed");
+        std::fs::remove_file(dir.path().join(FILE)).unwrap();
+        std::fs::write(dir.path().join(FILE), b"broken").unwrap();
+        assert!(matches!(Settings::read(dir.path()), Err(Unreadable::Invalid(_))));
     }
 
     /// Review of 66d756c, P2 7, 8 and 11
@@ -564,7 +710,7 @@ pub(crate) mod tests {
         assert_eq!(s.resolve("claude", Some(&fallback)), Ok(None));
         assert!(!Settings::applies("claude", Some(&fallback)));
         assert!(!Settings::applies("shell", None) && !Settings::applies("pi", None));
-        assert!(Settings::applies("claude", None) && Settings::applies("qwen", Some(&crate::profiles::Inference::default())));
+        assert!(Settings::applies("claude", None) && Settings::applies("codex", Some(&crate::profiles::Inference::default())));
         assert!(!model_id("-preview") && model_id("qwen3:8b-preview"));
     }
 }

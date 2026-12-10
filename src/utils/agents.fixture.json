@@ -58,9 +58,7 @@
     "gaps": [],
     "history": "jsonl",
     "id": "qwen",
-    "inference": [
-      "openai-chat"
-    ],
+    "inference": [],
     "installDocs": "https://github.com/QwenLM/qwen-code#installation",
     "installed": null,
     "isAgent": true,

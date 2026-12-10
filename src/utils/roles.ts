@@ -112,8 +112,12 @@ export function inShort(name: string, def: RoleDef, a: RoleAgent | undefined, de
   const p = def.permissions ?? {};
   const out: string[] = [];
   out.push(name === SUPERVISOR ? "The Supervisor's rules are fixed." : def.rules ? `The harness's rules for a ${def.rules} come first.` : 'No harness rules: the definition is the whole role.');
-  out.push(p.mode && MODE_SAYS[p.mode] ? MODE_SAYS[p.mode] : p.mode ? `Starts in the mode ${p.mode}.` : `${a.label} is started as its own settings say. A role cannot set how it asks.`);
-  if (p.plan_first && a.planFirst) out.push('Shows you its plan before it starts.');
+  // A mode the Supervisor never takes (plan, auto) refuses the role: the built-in Claude Supervisor starts instead,
+  // and the summary says so rather than promise the mode (review r35)
+  if (name === SUPERVISOR && p.mode && !roleModes(name, a).includes(p.mode)) out.push(`The Supervisor never starts in the mode ${p.mode}: this role is refused, and the built-in Claude Code Supervisor starts instead, editing files in its folder without asking.`);
+  else out.push(p.mode && MODE_SAYS[p.mode] ? MODE_SAYS[p.mode] : p.mode ? `Starts in the mode ${p.mode}.` : `${a.label} is started as its own settings say. A role cannot set how it asks.`);
+  // The Supervisor never starts in plan mode (roles.rs drops it): no promise of a plan (review r33, 2)
+  if (p.plan_first && a.planFirst && name !== SUPERVISOR) out.push('Shows you its plan before it starts.');
   if (p.push === 'delivery') out.push(deliversWithoutAsking ? 'Pushes branches and merges pull requests without asking (never a force push).' : `Pushes and merges its track's work; ${a.label} asks you before each.`);
   const denied = p.deny_sets?.includes('push-and-merge') || (p.deny?.includes('Bash(git push:*)') && p.deny?.includes('Bash(gh pr merge:*)'));
   if (a.tools && p.push !== 'delivery' && !denied) out.push('No rule of it denies git push and gh pr merge: it asks you first, as for any command.');

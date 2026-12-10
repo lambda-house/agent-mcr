@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Button } from '@lambda-house/ui';
 import { PLATFORM } from '../utils/platform';
-import { harnessApi, tildePath, type AgentCheck, type HarnessStatus, type LiveListPrefs } from '../utils/harness';
+import { AGENTS_CHECKED, harnessApi, laterAnswer, tildePath, type AgentCheck, type HarnessStatus, type LiveListPrefs } from '../utils/harness';
 import { openExternal, pickDirectory } from '../utils/tauri';
 import { sessionApi } from '../utils/sessions';
 import { journal } from '../journal';
@@ -107,7 +107,7 @@ function OnThisMac({ check, checked }: { check: AgentCheck | null; checked: Agen
  * Install for me (MCR-281) runs a command of the fixed table in a terminal
  * pane on the person's click; the others are copied.
  */
-export function Welcome({ consent, sessions, status, starting, onAllowed, onFolder, onStart, installing = false, installed = 0, onInstall, onChecked }: {
+export function Welcome({ consent, sessions, status, starting, onAllowed, onFolder, onStart, installing = false, installed = 0, onInstall, onChecked, offered: live }: {
   consent: Consent;
   /** Whether the last list read shows any hosted session; null before the first read */
   sessions: boolean | null;
@@ -125,6 +125,8 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
   onInstall?: (id: string) => void;
   /** A check of the card answered: the start menus ask again which agents are installed (MCR-406 review r2) */
   onChecked?: () => void;
+  /** The installed agents Live's menus offer, when its check is sure (an array); otherwise the card's own check decides */
+  offered?: string[] | 'any' | null;
 }) {
   const progress = useStore(s => s.liveList.welcome);
   const setLiveList = useStore(s => s.setLiveList);
@@ -160,16 +162,30 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
   const mounted = useRef(true);
   const onCheckedRef = useRef(onChecked);
   onCheckedRef.current = onChecked;
-  useEffect(() => () => { mounted.current = false; }, []);
+  // Set again on each run: StrictMode's replay ran the cleanup first (review r24, 3)
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   // Check again keeps what the last check said on screen, busy, until the new answer (review 17763 P3.2)
   const [checking, setChecking] = useState(false);
-  const runCheck = useCallback((again = false) => {
-    if (again) setChecking(true); else setCheck(null);
-    Promise.resolve().then(() => harnessApi.agentCheck())
-      .then(c => { if (mounted.current) { setCheck(c ?? UNCHECKED); onCheckedRef.current?.(); } })
-      .catch(() => { if (mounted.current) setCheck(UNCHECKED); })
-      .finally(() => { if (mounted.current) setChecking(false); });
+  // Every answer, the card's own or Settings', carries the order of its question: the card keeps the latest asked,
+  // whatever order they arrive in (review r21–r23). A failure changes only the answer held when its request began.
+  // The highest order taken outlives a failure shown meanwhile, so an older answer never returns after it (review r24, 2)
+  const held = useRef<AgentCheck | null>(null);
+  const highest = useRef<AgentCheck | null>(null);
+  const take = useCallback((next: AgentCheck) => {
+    if (!laterAnswer(next, highest.current)) return;
+    if (next !== UNCHECKED) highest.current = next;
+    held.current = next; setCheck(next);
   }, []);
+  const pending = useRef(0);
+  const runCheck = useCallback((again = false) => {
+    if (again) setChecking(true); else { setCheck(null); held.current = null; }
+    const before = held.current;
+    pending.current++;
+    Promise.resolve().then(() => harnessApi.agentCheck())
+      .then(c => { if (mounted.current) { take(c ?? UNCHECKED); onCheckedRef.current?.(); } })
+      .catch(() => { if (mounted.current && held.current === before) { setCheck(UNCHECKED); held.current = UNCHECKED; } })
+      .finally(() => { if (--pending.current === 0 && mounted.current) setChecking(false); });
+  }, [take]);
   // Asked once while the card shows, and again on Check again; never later
   const asked = useRef(false);
   const showing = step === 'consent' || step === 'features' || step === 'start';
@@ -178,6 +194,12 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
   }, [showing, runCheck]);
   // An install from here ended with its agent found: check again
   useEffect(() => { if (installed > 0 && asked.current) runCheck(true); }, [installed, runCheck]);
+  // A check Settings → Agents completed is the card's answer too, so its starts match Live's menus (review r20, 2)
+  useEffect(() => {
+    const took = (e: Event) => { const c = (e as CustomEvent<AgentCheck>).detail; if (c?.checked === 'done' && asked.current) take(c); };
+    window.addEventListener(AGENTS_CHECKED, took);
+    return () => window.removeEventListener(AGENTS_CHECKED, took);
+  }, [take]);
 
   const [error, setError] = useState('');
   const [asking, setAsking] = useState(false);
@@ -248,19 +270,30 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
   // start checks in its folder, as the menus do (review r6, 4)
   const result = check?.checked === 'done' && !check.byFolder ? check : null;
   const found = result ? foundIds(result, checked) : [];
-  const startable = result ? agents.filter(p => found.includes(p.id)) : agents;
+  // Live's own list, when it has one, decides the starts, as it decides its menus: asked again on focus, after an
+  // install and after a check in Settings, so the card never offers other agents than the + menu (review r21)
+  // 'any': Live asked and could not tell (a PATH that depends on the folder), so its menus offer every agent; the
+  // card does the same until its own check says more (review r26, 2)
+  const offered = Array.isArray(live) ? live : null;
+  const liveAnswered = offered !== null || live === 'any';
+  const startable = offered ? agents.filter(p => offered.includes(p.id)) : result ? agents.filter(p => found.includes(p.id)) : agents;
   const unfinished = check?.checked === 'timeout' || check?.checked === 'no_answer';
   const notifications = allowedNow && PLATFORM === 'macos'
     ? <p className="hs-welcome-note" role="status">Next, macOS asks whether Agent MCR may send notifications. It sends one when a session needs you or reports that it finished.</p>
     : null;
 
-  if (result && !found.length) {
-    const shell = result.shell || 'not POSIX';
+  // Nothing found shows the install help. Live's list, when sure, decides it both ways, as it decides the starts: an
+  // agent it found shows the starts, and none shows the help, whatever the card's own earlier check said (review r22, 1; r23, 1)
+  const none = offered ? !offered.some(id => checked.some(a => a.id === id)) : !found.length;
+  // Live's sure empty list shows the help even when the card's own check gave no details (it timed out): the
+  // install lines then come from the table the card keeps for that case (review r24, 1)
+  if ((result || offered) && none) {
+    const shell = result?.shell || 'not POSIX';
     const terminalInstead = async () => { const dir = await pick(); if (dir && terminal) onStart(terminal.id, dir); };
     return <div className="hs-gate hs-welcome" role="region" aria-label="Welcome" aria-busy={checking}>
       {notifications}
       <strong>No {nameList(names, 'or')} found</strong>
-      {result.installs?.length
+      {result?.installs?.length
         ? <>
           <p>Agent MCR runs the coding agents you install. Install for me runs the command shown in a terminal here; or copy one into {PLATFORM === 'windows' ? 'PowerShell' : 'Terminal'}, then click Check again.</p>
           <ul className="hs-welcome-install">
@@ -276,6 +309,14 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
             })}
           </ul>
         </>
+        // The commands below are macOS's: with no answer of the check to give another system's own, Windows and
+        // Linux get each vendor's guide (review r25, 1; r26, 1)
+        : PLATFORM !== 'macos' ? <>
+          <p>Agent MCR runs the coding agents you install yourself. Install one with its guide, then click Check again:</p>
+          <ul className="hs-welcome-install">
+            {checked.map(a => <li key={a.id}>{a.label}: <GuideLink docs={a.installDocs}/></li>)}
+          </ul>
+        </>
         : <>
           <p>Agent MCR runs the coding agents you install yourself. Install one in Terminal, then click Check again:</p>
           <ul className="hs-welcome-install">
@@ -286,7 +327,7 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
           </ul>
         </>}
       <p>Using Claude Desktop? It does not add the <code>claude</code> command. Install Claude Code and sign in with the same Claude account.</p>
-      {!result.posix && <p className="hs-welcome-shell">Your login shell is {shell}. Agent MCR starts agents through zsh, so a PATH set only in {shell}'s configuration is not seen. Add the folder to ~/.zprofile as well.</p>}
+      {result && !result.posix && <p className="hs-welcome-shell">Your login shell is {shell}. Agent MCR starts agents through zsh, so a PATH set only in {shell}'s configuration is not seen. Add the folder to ~/.zprofile as well.</p>}
       <div className="hs-welcome-go">
         <Button variant="primary" size="sm" disabled={checking} onClick={() => runCheck(true)}>{checking ? 'Checking…' : 'Check again'}</Button>
         {terminal && <Button variant="secondary" size="sm" disabled={starting} onClick={() => void terminalInstead()}>Open a terminal instead…</Button>}
@@ -305,9 +346,10 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
       </>
       : <>
         <p className="hs-welcome-folder"><b title={folder}>{tildePath(folder, status?.home ?? '')}</b> <Button variant="ghost" size="xs" onClick={() => void pick()}>Change…</Button></p>
-        {!check && <p>Looking for {nameList(names)}…</p>}
+        {/* Either answer shows the starts: Live's list may come before the card's own check (review r25, 2) */}
+        {!check && !liveAnswered && <p>Looking for {nameList(names)}…</p>}
         <div className="hs-welcome-go">
-          {check && startable.map((p, i) => <Button key={p.id} variant={i === 0 ? 'primary' : 'secondary'} size="sm" disabled={starting} onClick={() => onStart(p.id, folder)}>Start {p.label}<ChannelBadge channel={status?.agentChannels?.[p.id]}/></Button>)}
+          {(check || liveAnswered) && startable.map((p, i) => <Button key={p.id} variant={i === 0 ? 'primary' : 'secondary'} size="sm" disabled={starting} onClick={() => onStart(p.id, folder)}>Start {p.label}<ChannelBadge channel={status?.agentChannels?.[p.id]}/></Button>)}
           {terminal && <Button variant="secondary" size="sm" disabled={starting} onClick={() => onStart(terminal.id, folder)}>Open a terminal</Button>}
         </div>
         {unfinished && <p>Agent MCR could not check which agents are installed. If the one you start is missing, its terminal says so.</p>}

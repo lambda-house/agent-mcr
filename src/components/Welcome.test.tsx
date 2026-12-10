@@ -1,9 +1,9 @@
 // @vitest-environment happy-dom
-import { act } from 'react';
+import { StrictMode, act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EarlierOffer, INSTALL, Welcome, earlierOfferShown, nextWelcome, welcomeStep, type Consent } from './Welcome';
-import { DEFAULT_LIVE_LIST, harnessApi, type AgentCheck, type HarnessStatus } from '../utils/harness';
+import { AGENTS_CHECKED, DEFAULT_LIVE_LIST, harnessApi, type AgentCheck, type HarnessStatus } from '../utils/harness';
 import { pickDirectory } from '../utils/tauri';
 import { sessionApi } from '../utils/sessions';
 import { journal } from '../journal';
@@ -122,6 +122,154 @@ describe('the card', () => {
     expect(card()!.querySelector('.hs-welcome-here')!.textContent).toBe('On this Mac: ✗ Claude Code not found · ✗ Codex not found · ✗ Qwen Code not found · ✓ Antigravity 1.5.25 · ✗ OpenCode not found');
     await show('allowed', false);
     expect(card()!.querySelector('strong')!.textContent).not.toContain('found');
+  });
+
+  // Review r20, 2: a check Settings → Agents completed is the card's answer too, as it is Live's menus'
+  it('takes the answer of a check Settings completed', async () => {
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue(checked(true, false));
+    await show('new');
+    expect(card()!.querySelector('.hs-welcome-here')!.textContent).toContain('✗ Codex not found');
+    await act(async () => { window.dispatchEvent(new CustomEvent(AGENTS_CHECKED, { detail: checked(true, true) })); }); await flush();
+    expect(card()!.querySelector('.hs-welcome-here')!.textContent).toContain('✓ Codex 0.172.0');
+    expect(harnessApi.agentCheck).toHaveBeenCalledTimes(1);
+  });
+
+  // Review r21: an older request of the card's own never overwrites a newer answer from Settings
+  it('keeps a newer answer over an older request that finishes after it', async () => {
+    let late: (c: AgentCheck) => void = () => {};
+    vi.mocked(harnessApi.agentCheck).mockReturnValue(new Promise(r => { late = r; }));
+    await show('new');
+    await act(async () => { window.dispatchEvent(new CustomEvent(AGENTS_CHECKED, { detail: checked(true, true, { order: 2 }) })); }); await flush();
+    await act(async () => late(checked(true, false, { order: 1 }))); await flush();
+    expect(card()!.querySelector('.hs-welcome-here')!.textContent).toContain('✓ Codex 0.172.0');
+  });
+
+  // Review r23, 2: Settings' answer to an earlier question, arriving after the card's later one, is not taken
+  it('keeps its later answer over Settings\' earlier one that arrives after it', async () => {
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue(checked(true, true, { order: 5 }));
+    await show('new');
+    await act(async () => { window.dispatchEvent(new CustomEvent(AGENTS_CHECKED, { detail: checked(true, false, { order: 4 }) })); }); await flush();
+    expect(card()!.querySelector('.hs-welcome-here')!.textContent).toContain('✓ Codex 0.172.0');
+  });
+
+  // Review r22, 5: a request that fails after Settings' answer leaves that answer
+  it('keeps a newer answer over an older request that fails after it', async () => {
+    let fail: (e: Error) => void = () => {};
+    vi.mocked(harnessApi.agentCheck).mockReturnValue(new Promise((_, reject) => { fail = reject; }));
+    await show('new');
+    await act(async () => { window.dispatchEvent(new CustomEvent(AGENTS_CHECKED, { detail: checked(true, true) })); }); await flush();
+    await act(async () => fail(new Error('gone'))); await flush();
+    expect(card()!.querySelector('.hs-welcome-here')!.textContent).toContain('✓ Codex 0.172.0');
+  });
+
+  // Review r22, 1: the card's own check found nothing, Live's newer list has Codex: the starts show, not the install help
+  it('shows the starts when Live finds an agent the card did not', async () => {
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue(checked(false, false));
+    vi.mocked(pickDirectory).mockResolvedValue('/Users/me/work/app');
+    useStore.setState({ liveList: { ...DEFAULT_LIVE_LIST, welcome: 'shown' } });
+    await act(async () => root.render(<Welcome consent="allowed" sessions={false} status={status} starting={false} onAllowed={calls.allowed} onFolder={calls.folder} onStart={calls.start} offered={['codex']}/>));
+    await flush();
+    expect(card()!.textContent).not.toContain('found');
+    await act(async () => button('Choose folder…')!.click()); await flush();
+    expect(labels()).toEqual(['Change…', 'Start Codex', 'Open a terminal']);
+  });
+
+  // Review r23, 1: the card found Codex, Live's newer list has none: the install help shows, not a terminal alone
+  it('shows the install help when Live no longer finds the agent the card found', async () => {
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue(checked(false, true));
+    useStore.setState({ liveList: { ...DEFAULT_LIVE_LIST, welcome: 'shown' } });
+    await act(async () => root.render(<Welcome consent="allowed" sessions={false} status={status} starting={false} onAllowed={calls.allowed} onFolder={calls.folder} onStart={calls.start} offered={[]}/>));
+    await flush();
+    expect(card()!.querySelector('strong')!.textContent).toContain('found');
+    expect(button('Check again')).toBeDefined();
+  });
+
+  // Review r24, 1: the card's own check timed out, Live's sure list is empty: the install help shows all the same
+  it('shows the install help on Live\'s empty list when its own check timed out', async () => {
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue({ checked: 'timeout', shell: 'zsh', posix: true, agents: [] });
+    useStore.setState({ liveList: { ...DEFAULT_LIVE_LIST, welcome: 'shown' } });
+    await act(async () => root.render(<Welcome consent="allowed" sessions={false} status={status} starting={false} onAllowed={calls.allowed} onFolder={calls.folder} onStart={calls.start} offered={[]}/>));
+    await flush();
+    expect(card()!.querySelector('strong')!.textContent).toContain('found');
+    expect(button('Check again')).toBeDefined();
+  });
+
+  // Review r25, 1: Windows with no answer of the card's own gets each vendor's guide, never macOS's commands
+  it('gives Windows the vendor guides when its own check gave nothing', async () => {
+    platform.value = 'windows';
+    vi.mocked(harnessApi.agentCheck).mockRejectedValue(new Error('gone'));
+    useStore.setState({ liveList: { ...DEFAULT_LIVE_LIST, welcome: 'shown' } });
+    await act(async () => root.render(<Welcome consent="allowed" sessions={false} status={status} starting={false} onAllowed={calls.allowed} onFolder={calls.folder} onStart={calls.start} offered={[]}/>));
+    await flush();
+    expect(card()!.textContent).not.toContain('brew');
+    expect(card()!.textContent).not.toContain('curl');
+    expect(card()!.querySelectorAll('.hs-welcome-install a').length).toBeGreaterThan(0);
+  });
+
+  // Review r26, 1: Linux too gets the vendor guides, never macOS's brew lines
+  it('gives Linux the vendor guides when its own check gave nothing', async () => {
+    platform.value = 'linux';
+    vi.mocked(harnessApi.agentCheck).mockRejectedValue(new Error('gone'));
+    useStore.setState({ liveList: { ...DEFAULT_LIVE_LIST, welcome: 'shown' } });
+    await act(async () => root.render(<Welcome consent="allowed" sessions={false} status={status} starting={false} onAllowed={calls.allowed} onFolder={calls.folder} onStart={calls.start} offered={[]}/>));
+    await flush();
+    expect(card()!.textContent).not.toContain('brew');
+    expect(card()!.querySelectorAll('.hs-welcome-install a').length).toBeGreaterThan(0);
+  });
+
+  // Review r26, 2: Live could not tell (a PATH that depends on the folder) and offers every agent: so does the card
+  it('offers every start when Live could not tell, before its own check answers', async () => {
+    vi.mocked(harnessApi.agentCheck).mockReturnValue(new Promise(() => {}));
+    vi.mocked(pickDirectory).mockResolvedValue('/Users/me/work/app');
+    useStore.setState({ liveList: { ...DEFAULT_LIVE_LIST, welcome: 'shown' } });
+    await act(async () => root.render(<Welcome consent="allowed" sessions={false} status={status} starting={false} onAllowed={calls.allowed} onFolder={calls.folder} onStart={calls.start} offered="any"/>));
+    await flush();
+    await act(async () => button('Choose folder…')!.click()); await flush();
+    expect(labels()).toEqual(['Change…', 'Start Claude Code', 'Start Codex', 'Open a terminal']);
+    expect(card()!.textContent).not.toContain('Looking for');
+  });
+
+  // Review r25, 2: Live's list came first, the card's own check is still out: the starts show from Live's
+  it('shows the starts from Live\'s list before its own check answers', async () => {
+    vi.mocked(harnessApi.agentCheck).mockReturnValue(new Promise(() => {}));
+    vi.mocked(pickDirectory).mockResolvedValue('/Users/me/work/app');
+    useStore.setState({ liveList: { ...DEFAULT_LIVE_LIST, welcome: 'shown' } });
+    await act(async () => root.render(<Welcome consent="allowed" sessions={false} status={status} starting={false} onAllowed={calls.allowed} onFolder={calls.folder} onStart={calls.start} offered={['codex']}/>));
+    await flush();
+    await act(async () => button('Choose folder…')!.click()); await flush();
+    expect(labels()).toEqual(['Change…', 'Start Codex', 'Open a terminal']);
+    expect(card()!.textContent).not.toContain('Looking for');
+  });
+
+  // Review r24, 2: a failed retry shows "could not check" but keeps the highest order: the oldest answer never returns
+  it('keeps question order across a failed retry', async () => {
+    let first: (c: AgentCheck) => void = () => {};
+    vi.mocked(harnessApi.agentCheck).mockReturnValueOnce(new Promise(r => { first = r; })).mockRejectedValueOnce(new Error('gone'));
+    const render = (installed: number) => act(async () => root.render(<Welcome consent="new" sessions={null} status={null} starting={false} onAllowed={calls.allowed} onFolder={calls.folder} onStart={calls.start} installed={installed}/>));
+    await render(0); await flush();
+    await act(async () => { window.dispatchEvent(new CustomEvent(AGENTS_CHECKED, { detail: checked(true, false, { order: 2 }) })); }); await flush();
+    await render(1); await flush();
+    await act(async () => first(checked(true, true, { order: 1 }))); await flush();
+    expect(card()!.textContent).not.toContain('✓ Codex');
+  });
+
+  // Review r24, 3: StrictMode's replay runs the cleanup first; the card still takes its own answers
+  it('takes its own answers under StrictMode', async () => {
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue(checked(true, true));
+    await act(async () => root.render(<StrictMode><Welcome consent="new" sessions={null} status={null} starting={false} onAllowed={calls.allowed} onFolder={calls.folder} onStart={calls.start}/></StrictMode>));
+    await flush();
+    expect(card()!.querySelector('.hs-welcome-here')!.textContent).toContain('✓ Codex 0.172.0');
+  });
+
+  // Review r21: Live's list, kept current on focus, after an install and after Settings' check, decides the starts
+  it('starts what Live offers', async () => {
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue(checked(true, true));
+    vi.mocked(pickDirectory).mockResolvedValue('/Users/me/work/app');
+    useStore.setState({ liveList: { ...DEFAULT_LIVE_LIST, welcome: 'shown' } });
+    await act(async () => root.render(<Welcome consent="allowed" sessions={false} status={status} starting={false} onAllowed={calls.allowed} onFolder={calls.folder} onStart={calls.start} offered={['claude']}/>));
+    await flush();
+    await act(async () => button('Choose folder…')!.click()); await flush();
+    expect(labels()).toEqual(['Change…', 'Start Claude Code', 'Open a terminal']);
   });
 
   it('tells the start menus when a check answered (MCR-406 review r2)', async () => {

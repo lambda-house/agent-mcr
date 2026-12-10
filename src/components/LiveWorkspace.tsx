@@ -19,7 +19,7 @@ import { cacheClass, indexedSession, useSessionMetrics } from './SessionMetrics'
 import { EarlierRow, HostedRow, hostedDetail, needsYou, ProgramLine } from './SessionRow';
 import UpdateBar from './UpdateBar';
 import { UpdateRun } from './UpdateRun';
-import { isUpdateInstall, sessionResolver, agentProfileLabel, agentProfileTitle, canRestart, directorySections, ENDED_ROW_GRACE_MS, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, harnessApi, SESSIONS_MOVED, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type AgentCheck, type HarnessStatus, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
+import { isUpdateInstall, sessionResolver, agentProfileLabel, agentProfileTitle, canRestart, directorySections, ENDED_ROW_GRACE_MS, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, AGENTS_CHECKED, harnessApi, LEGACY_SERVICE_HINT, SESSIONS_MOVED, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type AgentCheck, type HarnessStatus, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
 import { useStore } from '../store';
 import { adoptColour, colourSession, ownColour, shownColour, TILE_COLOUR_LABEL, TILE_COLOURS, type TileColour } from '../utils/tileColours';
 import { EMPTY_HISTORY, renamed, step, visit } from '../utils/liveHistory';
@@ -336,6 +336,8 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   useLayoutEffect(() => () => keep.protect(new Set()), []);
   const focusedItem = itemOf(leaves.find(leaf => leaf.id === focusedPane)?.pane);
   const [profile, setProfile] = useState('claude');
+  /** The agent the person chose in New agent themselves: while offered, the default no longer follows the offers (review r28, r29) */
+  const picked = useRef<string | null>(null);
   const [cwd, setCwd] = useState('');
   const [starting, setStarting] = useState(false);
   const [pastSessions, setResumable] = useState<Resumable[]>([]);
@@ -354,15 +356,30 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const supervisorMissing = !!status?.supervisorAgent && Array.isArray(foundAgents) && !foundAgents.includes(status.supervisorAgent);
   // Which agents are installed, for the start menus: kept for minutes, so a focus asks no shell
   // again; asked again when an install here ended well, which checked afresh (MCR-406 review r1)
+  // Each ask is numbered: a reply, or a failure, of an ask a later one overtook changes nothing (review r22, 3)
+  const lookups = useRef(0);
   const lookForAgents = useCallback(() => {
+    const mine = ++lookups.current;
     Promise.resolve().then(() => harnessApi.installedAgents())
-      .then(ids => { if (mounted.current) setFoundAgents(held => ids && held && ids.join() === held.join() ? held : ids ?? undefined); })
-      .catch(() => { if (mounted.current) setFoundAgents(undefined); });
+      .then(ids => { if (mounted.current && mine === lookups.current) setFoundAgents(held => ids && held && ids.join() === held.join() ? held : ids ?? undefined); })
+      .catch(() => { if (mounted.current && mine === lookups.current) setFoundAgents(undefined); });
   }, []);
+  // A check that Settings → Agents completed is this page's too: an agent found there is offered at once (review r19, 3)
+  useEffect(() => {
+    window.addEventListener(AGENTS_CHECKED, lookForAgents);
+    return () => window.removeEventListener(AGENTS_CHECKED, lookForAgents);
+  }, [lookForAgents]);
   // New agent starts on an agent it offers, never on one that is not installed (MCR-406 review r1)
   // Not while it looks: Terminal, offered alone then, would stay chosen once agents are found (review r2)
   useEffect(() => {
-    if (!lookingForAgents && startable.length && !startable.some(p => p.id === profile)) setProfile((startable.find(p => p.id !== 'shell') ?? startable[0]).id);
+    // An agent first, then a terminal app (Pi), then the shell: Pi is no agent (review r27, 2). Until the person
+    // picks one, the default follows the offers: an agent installed later replaces a Pi or Terminal default (review r28)
+    const kind = (id: string) => knownAgents().find(a => a.id === id)?.kind;
+    if (lookingForAgents || !startable.length) return;
+    const best = (startable.find(p => kind(p.id) === 'agent') ?? startable.find(p => p.id !== 'shell') ?? startable[0]).id;
+    // The person's pick wins while it is offered, and comes back when it is again (review r29)
+    const want = picked.current && startable.some(p => p.id === picked.current) ? picked.current : best;
+    if (profile !== want) setProfile(want);
   }, [startable, profile, lookingForAgents]);
   const resumable = useMemo(() => pastSessions.filter(r => status?.profiles.some(p => p.id === r.agent)), [pastSessions, status]);
   const [resume, setResume] = useState('');
@@ -787,7 +804,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     if (res) { const of = agent ?? resumable.find(r => r.id === res)?.agent; return !!of && bare(of); }
     return bare(p);
   };
-  const notOffered = (what: string) => `${agentShort(what)} is not started by the running harness service. Restart it from Settings → Harnesses → Background processes, then start again.`;
+  const notOffered = (what: string) => `${agentShort(what)} is not started by the running harness service, which is from an earlier build. ${LEGACY_SERVICE_HINT}`;
   const start = async (overrideProfile?: string, overrideCwd?: string, overrideResume?: string, from: 'app' | 'plugin' = 'app', check = true, plan?: boolean, resumeAgent?: string, expectAgent?: string) => {
     const p = overrideProfile ?? profile;
     const dir = overrideCwd ?? cwd;
@@ -811,6 +828,9 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
           return;
         }
       }
+      // A role's start names the agent this page took it for, its install check's or the retry's: the service refuses
+      // a role that resolves to another by then, so a roles.yaml changed meanwhile starts nothing unchecked (review r16)
+      if (!res && p.includes('@')) expectAgent ??= status.agentProfiles?.find(x => x.id === p)?.adapter;
       // The choice of the New agent dialog only: any other start leaves plan mode to the service (MCR-318)
       const h = res ? await harnessApi.spawn('', '', 120, 32, res) : expectAgent ? await harnessApi.spawn(p, dir, 120, 32, undefined, undefined, plan, expectAgent) : plan === undefined ? await harnessApi.spawn(p, dir, 120, 32) : await harnessApi.spawn(p, dir, 120, 32, undefined, undefined, plan);
       setResume(''); setNewAgentOpen(false); setMissing(null); await refresh(); select(h.id); loadResumable();
@@ -930,7 +950,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     // Nor before the install check answered: a missing agent would start and end at once (review r12, 3)
     else if (lookingForAgents) { setError('Still looking for installed agents. Try again in a moment.'); return; }
     else if (supervisorMissing) { setError(`${agentLabel(status.supervisorAgent!)} is not installed, so no Supervisor can start. Install it (Settings → Agents), then open the Supervisor again.`); return; }
-    if (status.legacyService && !status.supervisorAgent) { setError('The running harness service starts no Supervisor with this build. Restart it from Settings → Harnesses → Background processes.'); return; }
+    if (status.legacyService && !status.supervisorAgent) { setError(`The running harness service is from an earlier build and starts no Supervisor with this one. ${LEGACY_SERVICE_HINT}`); return; }
     openingSupervisor.current = true;
     setStarting(true); setError('');
     try { const h = await harnessApi.supervisor(120, 32); await refresh(); select(h.id); }
@@ -994,7 +1014,8 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     harnessApi.restart(h.id).then(async fresh => {
       await refresh();
       moveSessions(new Map([[h.id, fresh.id]]));
-      if (!fresh.resumed) setError(`${sessionLabel(h)} had no saved conversation to continue: it started fresh in the same folder.`);
+      if (fresh.movedAgent) setError(`${sessionLabel(h)} now runs ${agentLabel(fresh.meta.profile)}, as its role says, so it started a new conversation: the earlier one belongs to ${agentLabel(h.meta.profile)}.`);
+      else if (!fresh.resumed) setError(`${sessionLabel(h)} had no saved conversation to continue: it started fresh in the same folder.`);
     }).catch(e => { setError(err(e)); void refresh(); });
   };
   // The runner restart from Settings (MCR-271): read the list, then move what it resumed, and read the
@@ -1023,6 +1044,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
         setMissing({ agent, profile, cwd: dir, resume: '', supervisor: supervisorId, check: asked.check });
         return;
       }
+      if (profile.includes('@')) expectAgent ??= status?.agentProfiles?.find(x => x.id === profile)?.adapter;
       const x = expectAgent ? await harnessApi.spawn(profile, dir, 120, 32, undefined, supervisorId, undefined, expectAgent) : await harnessApi.spawn(profile, dir, 120, 32, undefined, supervisorId); setMissing(null); await refresh(); select(x.id); loadResumable();
     }
     catch (e) { setError(err(e)); }
@@ -1240,7 +1262,9 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                   </span>
                 </button>;
               })}
-              {projectResumables.length === 0 && !lookingForAgents && <p className="hs-modal-hint">No past sessions recorded for this folder yet.</p>}
+              {projectResumables.length === 0 && !lookingForAgents && <p className="hs-modal-hint">{resumable.some(r => r.cwd === cwd)
+                ? 'This folder has past sessions, but not of an installed agent. Install the agent to continue them.'
+                : 'No past sessions recorded for this folder yet.'}</p>}
             </div>
           </div>
         </div>
@@ -1248,8 +1272,14 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
           <div className="hs-modal-label">Harness</div>
           <div className="hs-pills" role="radiogroup" aria-label="Launch profile">
             {lookingForAgents && <p className="hs-modal-hint">Looking for agents…</p>}
+            {/* An older service that outlived the update may start none of them with this build's line (review r18) */}
+            {/* Restarting the service cannot help when nothing is installed: then it says so (review r19, 1) */}
+            {!lookingForAgents && status?.legacyService && !startable.some(p => p.id !== 'shell') && <p className="hs-modal-hint">{Array.isArray(foundAgents) && !foundAgents.some(id => id !== 'shell')
+              // A copy off PATH is not on this list either: Settings → Agents shows it and its PATH line (review r20, 3)
+              ? 'No agent was found on your PATH. Settings → Agents shows what it found, and the install guides.'
+              : `The running harness service is from an earlier build and starts none of your agents with this one. ${LEGACY_SERVICE_HINT}`}</p>}
             {startable.map(p => (
-              <button key={p.id} type="button" role="radio" aria-checked={profile === p.id} className={`hs-pill${profile === p.id ? ' active' : ''}`} onClick={() => setProfile(p.id)}
+              <button key={p.id} type="button" role="radio" aria-checked={profile === p.id} className={`hs-pill${profile === p.id ? ' active' : ''}`} onClick={() => { picked.current = p.id; setProfile(p.id); }}
                 // The line as the start will be: in plan mode while the box below is checked (MCR-318)
                 title={p.planFirst && planFirst ? p.command.replace(/(--permission-mode )\S+/, '$1plan') : p.command}>
                 <AgentMark profile={p.id} size={13}/>
@@ -1311,7 +1341,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
       {/* A newer Agent MCR, and a runner of another build (MCR-401) */}
       <UpdateBar home={status?.home} ready={!!status && !gate} onStarted={id => { void refresh().then(() => select(id)); }}/>
       {/* An install's own terminal is not a first session: the card goes on to step 2 after it (review 17904 P2-2) */}
-      <Welcome consent={gate ?? (status ? 'allowed' : null)} sessions={listed ? hosted.some(h => !h.meta.install) : null} status={status} starting={starting} onAllowed={connect} onFolder={addFolder} onStart={(p, dir) => void start(p, dir, undefined, 'app', true, quickPlan(p))} installing={installing} installed={installed} onInstall={id => void runInstall(id, null)} onChecked={lookForAgents}/>
+      <Welcome consent={gate ?? (status ? 'allowed' : null)} sessions={listed ? hosted.some(h => !h.meta.install) : null} status={status} starting={starting} onAllowed={connect} onFolder={addFolder} onStart={(p, dir) => void start(p, dir, undefined, 'app', true, quickPlan(p))} installing={installing} installed={installed} onInstall={id => void runInstall(id, null)} onChecked={lookForAgents} offered={Array.isArray(foundAgents) ? foundAgents : foundAgents === undefined ? 'any' : null}/>
       {status && <EarlierOffer refused={resumableRefused} granted={sessionAccess} error={earlierError}/>}
       {/* Memory is a service's: no card while the background is not allowed or the service cannot be asked */}
       {!gate && status && <MemoryCard/>}

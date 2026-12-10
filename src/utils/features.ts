@@ -105,18 +105,25 @@ export function featureOn(status: FeaturesStatus | null, id: FeatureId): boolean
   return id === FEATURE.supervision || id === FEATURE.planFirst;
 }
 
-let asked = false;
+let watching = false;
+/**
+ * Reads the status once for this window, and again each time the window is
+ * looked at: a change made in another window (Settings in a memory reader,
+ * or the main window seen from a reader) reaches this one. Every reader of
+ * the status calls it
+ */
+export function watchFeatures(): boolean {
+  if (watching) return false;
+  watching = true;
+  void useFeatures.getState().refresh();
+  window.addEventListener('focus', () => void useFeatures.getState().refresh());
+  return true;
+}
+
 /** Whether a feature is on, kept fresh across the window */
 export function useFeature(id: FeatureId): boolean {
   const status = useFeatures(s => s.status);
-  useEffect(() => {
-    if (!asked) {
-      asked = true;
-      void useFeatures.getState().refresh();
-      // A change made in another window (Settings in a memory reader) reaches this one when it is looked at again
-      window.addEventListener('focus', () => void useFeatures.getState().refresh());
-    }
-  }, []);
+  useEffect(() => { watchFeatures(); }, []);
   return featureOn(status, id);
 }
 

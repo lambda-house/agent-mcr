@@ -3,6 +3,7 @@ export { tildePath } from './paths';
 import { Channel, invoke } from '@tauri-apps/api/core';
 import type { Platform } from './platform';
 import type { TileColour } from './tileColours';
+import type { WorkAway, WorkChanged, WorkItem, WorkProject } from './work';
 import { agentInfo, setAgents, type AgentInfo } from './agents';
 
 /** A launch profile held by the backend; the webview can only pick one by id. Every agent is on (MCR-406). */
@@ -13,6 +14,9 @@ export interface Profile {
 }
 /** Something the start menus depend on changed (features, roles, the background processes): status is asked again */
 export const HARNESS_PREFERENCES_CHANGED = 'harness-preferences-changed';
+/** A completed install check in Settings → Agents, its answer as `detail`: Live asks again which agents are installed (MCR-406 review r19, 3), and the welcome card takes it (review r20, 2) */
+export const AGENTS_CHECKED = 'agents-checked';
+
 /** The wire API an inference endpoint speaks (`inference.rs`, MCR-408) */
 export type InferenceApi = 'openai-chat' | 'openai-responses' | 'anthropic-messages';
 /**
@@ -203,6 +207,13 @@ export interface AgentProfileChoice {
 }
 
 /** What the tooltip says of a profile that pushes and merges without the operator's prompt (MCR-251, owner's decision 17755) */
+/**
+ * What to do about a harness service of an earlier build (MCR-406 review r19). The app restarts one of its
+ * own once when it opens; Background processes says why it did not (another copy of the app, a failed
+ * restart). No button there restarts the service alone, and the runner's restart would end sessions
+ */
+export const LEGACY_SERVICE_HINT = 'Settings → Harnesses → Background processes says why it was not updated; quitting Agent MCR and opening it again tries once more.';
+
 export const DELIVERS_WITHOUT_ASKING = 'Pushes branches and merges pull requests without asking.';
 
 /** A profile's name in a start menu: its label from roles.yaml, else its id */
@@ -328,6 +339,13 @@ export interface AgentCheck {
   installs?: InstallOffer[];
   /** PATH has an entry read from the working folder: a check for no folder cannot say what a folder lacks (MCR-406) */
   byFolder?: boolean;
+  /** The order of the question this answers, strictly increasing in the app; the highest wins, whenever it arrives (review r23) */
+  order?: number;
+}
+
+/** Whether `next` is an answer to a question asked no earlier than `held`'s, so it may replace it (MCR-406 review r23) */
+export function laterAnswer(next: AgentCheck, held: AgentCheck | null): boolean {
+  return !held || (next.order ?? 0) >= (held.order ?? 0);
 }
 /** The backend's answer while the background processes are not allowed (`runner::NOT_ALLOWED`). */
 export const notAllowed = (e: unknown) => String(e instanceof Error ? e.message : e).includes('Background processes are not allowed');
@@ -791,10 +809,19 @@ export const harnessApi = {
   turnWait: (seconds: number) => invoke<number>('harness_turn_wait', { seconds }),
   supervisor: (cols: number, rows: number) => invoke<Hosted>('harness_supervisor', { cols, rows }),
   /** End the agent and continue its conversation in a new process; the session id changes */
-  restart: (id: string) => invoke<Hosted & { replaced: string; resumed: boolean }>('harness_restart', { id }),
+  /** `movedAgent`: it started fresh on another agent (a bare Supervisor of an earlier build into its role); absent from an older service */
+  restart: (id: string) => invoke<Hosted & { replaced: string; resumed: boolean; movedAgent?: boolean }>('harness_restart', { id }),
   resumable: () => invoke<{ sessions: Resumable[] }>('harness_resumable').then(r => r.sessions),
   /** What sessions reported to the person, and the live notes of the bulletin board */
   board: () => invoke<Board>('harness_board'),
+  /** The Work pane (MCR-426): one work-graph project of the service's own memory (`mcr-agents`), read only */
+  /** `signIn`: the one the project was chosen under; under another the service asks nothing and answers `changed` */
+  work: (project: string, signIn?: string) => invoke<WorkProject | WorkAway | WorkChanged>('harness_work', { project, signIn: signIn ?? null }),
+  /** The sign-in a project chosen now is bound to before it is kept or read; asks memory nothing */
+  workSignIn: () => invoke<{ state: 'ok'; memory: string; signIn: string } | WorkAway>('harness_work_sign_in'),
+  /** One item of it, when its row is opened (`work_show`) */
+  /** `signIn`: the one the row was read under; memory is asked under that one only */
+  workItem: (project: string, id: string, signIn: string) => invoke<WorkItem | WorkAway | WorkChanged>('harness_work_item', { project, id, signIn }),
   /**
    * The cockpit: published tracks and actions with the service's own facts; `CockpitPanel` shows it over the Supervisor's terminal.
    * `session`: its board, that session's part and those of the sessions below it, as the session itself reads it
