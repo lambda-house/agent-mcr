@@ -773,7 +773,8 @@ export const harnessApi = {
   banner: () => invoke<{ at: number; held: boolean; session: string | null }>('harness_banner'),
   /** `supervisor`: the session the new one works for, as its executor */
   /** `plan`: start in plan mode or not, where the agent can; left out, the service decides (MCR-318) */
-  spawn: (profile: string, cwd: string, cols: number, rows: number, resume?: string, supervisor?: string, plan?: boolean) => invoke<Hosted>('harness_spawn', { profile, cwd, cols, rows, resume, supervisor: supervisor ?? null, ...(plan === undefined ? {} : { plan }) }),
+  /** `agent`: the agent a role's retry expects; the service refuses the start if the role now resolves to another (review r15) */
+  spawn: (profile: string, cwd: string, cols: number, rows: number, resume?: string, supervisor?: string, plan?: boolean, agent?: string) => invoke<Hosted>('harness_spawn', { profile, cwd, cols, rows, resume, supervisor: supervisor ?? null, ...(plan === undefined ? {} : { plan }), ...(agent ? { agent } : {}) }),
   /** Connect a session to a supervising one (asked in a native dialog; null when the person said no), or detach it */
   bind: (id: string, supervisor: string | null) => invoke<Hosted | null>('harness_bind', { id, supervisor }),
   /** The hosted supervisor session: the running one, or a new one */

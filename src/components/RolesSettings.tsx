@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Button } from '@lambda-house/ui';
 import { SettingsSection } from '@lambda-house/workbench';
 import { harnessApi, type InferenceEndpoint, type RoleAgent, type RoleDef, type RolesFile, type RolesRead, type RolesView } from '../utils/harness';
-import { DONE_FIELDS, RULES, SUPERVISOR, clean, inShort, lineupText, newName, onAgent, parseList, renamed, validName } from '../utils/roles';
+import { DONE_FIELDS, RULES, SUPERVISOR, clean, inShort, lineupText, newName, onAgent, parseList, renamed, roleModes, validName } from '../utils/roles';
 
 export const ROLES_DESCRIPTION = 'Every role the app offers, in one file, roles.yaml, in its config folder. Each role runs on one agent and is checked before a session starts with it. There is always a Supervisor. Saving needs no approval: any program you run can change the file too, so read a role before you start it. A running session keeps the role it was started with until it is restarted.';
 
@@ -195,8 +195,8 @@ function RoleForm({ name, def, info, agents, endpoints, file, busy, cleared, onC
   const [nameError, setNameError] = useState('');
   const supervisor = name === SUPERVISOR;
   const a = agents.find(x => x.id === def.agent);
-  // The Supervisor never starts in plan mode (MCR-318; review r12): the file check refuses it
-  const modes = (a?.modes ?? []).filter(m => !(supervisor && m === 'plan'));
+  // The Supervisor is never in plan mode or auto: the file check refuses both (review r12, r13)
+  const modes = roleModes(name, a);
   const p = def.permissions ?? {};
   const set = (patch: Partial<RoleDef>) => onChange(clean({ ...def, ...patch }));
   const perm = (patch: Partial<NonNullable<RoleDef['permissions']>>) => set({ permissions: { ...p, ...patch } });
@@ -298,6 +298,7 @@ function RoleForm({ name, def, info, agents, endpoints, file, busy, cleared, onC
             {modes.map(m => <option key={m} value={m}>{m}</option>)}
           </select>
           {supervisor && p.mode === 'plan' && <small className="roles-hint">The Supervisor acts on your requests, so it never starts in plan mode; the file check refuses it. Choose another mode.</small>}
+          {supervisor && p.mode === 'auto' && <small className="roles-hint">The Supervisor never runs in auto mode; the file check refuses it. Choose another mode.</small>}
         </Field>
       : <Field label="Mode"><small className="roles-hint">{a.label} is started as its own settings say. A role cannot set how it asks.</small></Field>)}
     {/* The Supervisor never starts in plan mode: it acts on your requests (MCR-318). Not offered for it; a file that sets it is told so (review r11) */}

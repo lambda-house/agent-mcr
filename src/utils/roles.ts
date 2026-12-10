@@ -54,6 +54,11 @@ export function clean(def: RoleDef): RoleDef {
  * named. A mode it lacks becomes its first; a lead that delivers on an agent
  * with tool rules keeps the force-push denies
  */
+/** The modes a role may have on an agent: never plan (MCR-318) or auto (MCR-126 M8) for the Supervisor, which the file check refuses (review r12–r14) */
+export function roleModes(name: string, a: RoleAgent | undefined): string[] {
+  return (a?.modes ?? []).filter(m => !(name === SUPERVISOR && (m === 'plan' || m === 'auto')));
+}
+
 export function onAgent(name: string, def: RoleDef, a: RoleAgent, endpoints: InferenceEndpoint[] = []): { def: RoleDef; cleared: string[] } {
   const cleared: string[] = [];
   const next: RoleDef = { ...def, agent: a.id, permissions: { ...def.permissions } };
@@ -67,9 +72,10 @@ export function onAgent(name: string, def: RoleDef, a: RoleAgent, endpoints: Inf
   if (next.model && !a.model && !next.endpoint) { delete next.model; cleared.push('model'); }
   if (next.fallback_model && !a.fallbackModel) { delete next.fallback_model; cleared.push('fallback model'); }
   if (next.effort && !a.efforts.includes(next.effort)) { delete next.effort; cleared.push('effort'); }
-  if (!p.mode || !a.modes.includes(p.mode)) {
-    if (p.mode) cleared.push(a.modes.length ? `mode (now ${a.modes[0]})` : 'mode');
-    if (a.modes.length) p.mode = a.modes[0]; else delete p.mode;
+  const modes = roleModes(name, a);
+  if (!p.mode || !modes.includes(p.mode)) {
+    if (p.mode) cleared.push(modes.length ? `mode (now ${modes[0]})` : 'mode');
+    if (modes.length) p.mode = modes[0]; else delete p.mode;
   }
   if (p.plan_first && !a.planFirst) { delete p.plan_first; cleared.push('plan first'); }
   if ((p.deny_sets?.length || p.deny?.length || p.only) && !a.tools) { delete p.deny_sets; delete p.deny; delete p.only; cleared.push('deny rules'); }

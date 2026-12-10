@@ -1066,6 +1066,7 @@ pub async fn harness_spawn(
     supervisor: Option<String>,
     install: Option<String>,
     plan: Option<bool>,
+    agent: Option<String>,
     access: State<'_, AccessState>,
     sessions: State<'_, SessionState>,
 ) -> Result<Value, String> {
@@ -1105,6 +1106,10 @@ pub async fn harness_spawn(
     // The operator's choice in the New agent dialog (MCR-318); left out, the service decides
     if let Some(plan) = plan {
         create["plan"] = json!(plan);
+    }
+    // The agent a role's retry expects: the service refuses a role that now resolves to another (review r15)
+    if let Some(agent) = agent.filter(|a| !a.is_empty()) {
+        create["agent"] = json!(agent);
     }
     blocking(move || service(create)).await
 }
