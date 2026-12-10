@@ -43,7 +43,7 @@ mod bounded;
 mod agent_check;
 mod agent_install;
 mod agent_plugin;
-mod local_model;
+mod inference;
 mod profiles;
 mod roles;
 mod features;
@@ -1380,7 +1380,7 @@ fn main() {
             harness_commands::harness_agents_installed,
             harness_commands::features_status,
             harness_commands::features_set,
-            harness_commands::harness_local_model_server,
+            harness_commands::harness_inference,
             harness_commands::roles_read,
             harness_commands::roles_parse,
             harness_commands::roles_render,

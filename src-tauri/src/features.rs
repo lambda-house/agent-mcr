@@ -97,8 +97,8 @@ pub const FEATURES: &[Feature] = &[
     Feature {
         id: LOCAL_MODEL,
         channel: Channel::Alpha,
-        label: "Local model server",
-        summary: "An OpenAI-compatible model server (Ollama, LM Studio, llama.cpp, vLLM) for OpenCode sessions.",
+        label: "Inference endpoints",
+        summary: "Model servers of your own (Ollama, LM Studio, llama.cpp, vLLM), shared by the agents that speak their API.",
     },
     Feature {
         id: CODEX_HOOKS,
@@ -246,7 +246,7 @@ fn used(dir: &Path, settings: Option<&Value>, id: &str) -> bool {
         // On, or a file of 0.2.0 that has no switch and counts as on
         MEMORY => read_value(&dir.join("memory-state.json"), STATE_MAX_BYTES).is_some_and(|m| m["on"].as_bool().unwrap_or(m.get("on").is_none())),
         SLACK => read_value(&dir.join("slack-state.json"), STATE_MAX_BYTES).is_some_and(|s| s["enabled"].as_bool() == Some(true)),
-        LOCAL_MODEL => dir.join(crate::local_model::FILE).exists(),
+        LOCAL_MODEL => crate::inference::Settings::present(dir),
         CODEX_HOOKS => setting("codexHooks"),
         PROGRAM_STATUS => setting("programQuery"),
         OUTSIDE_AGENTS => setting("outsideSupervisors"),
@@ -508,7 +508,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         set(dir.path(), &Change { preset: Some(Channel::Stable), ..Default::default() }, None).unwrap();
         std::fs::write(dir.path().join("memory-state.json"), r#"{"on": true}"#).unwrap();
-        std::fs::write(dir.path().join(crate::local_model::FILE), "{}").unwrap();
+        std::fs::write(dir.path().join(crate::inference::FILE), "{}").unwrap();
         let settings = json!({"programQuery": true, "outsideSupervisors": false});
         assert!(on(dir.path(), Some(&settings), MEMORY));
         assert!(on(dir.path(), Some(&settings), LOCAL_MODEL));

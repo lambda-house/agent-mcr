@@ -5602,9 +5602,11 @@ impl Harness {
                     None => origin == Origin::Operator && above.is_none() && task.is_none(),
                 },
             };
-        // The local model server (Settings → Local model server), when it is
-        // given to this agent; read here, with no lock held
-        let local_model = crate::local_model::LocalModelServer::for_agent(&self.dir, &profile);
+        // The inference endpoint (Settings → Inference, MCR-408): the
+        // profile's, else the agent's default; read here, with no lock held.
+        // One that no longer fits refuses the start rather than starting the
+        // session against its own provider
+        let inference = crate::inference::Settings::load(&self.dir)?.resolve(&profile, chosen.as_ref().map(|c| &c.profile.inference))?;
         let launch = Launch {
             supervisor,
             plan_first,
@@ -5627,7 +5629,7 @@ impl Harness {
             network_off_checked,
             memory,
             tmpdir: tmpdir.as_deref(),
-            local_model: local_model.as_ref(),
+            inference: inference.as_ref(),
         };
         // What the session's plan bit begins as: the mode this start is in
         let planning = install.is_none() && launch.starts_in_plan();
@@ -8010,17 +8012,16 @@ impl Harness {
                 let s = lock(&self.store);
                 Ok(json!({ "outsideSupervisors": s.outside_supervisors, "codexHooks": s.codex_hooks, "codexHooksReporting": s.codex_hooks_seen == this_program(), "programQuery": s.program_query, "turnWaitSeconds": s.turn_wait_ms() / 1000, "storeNotice": s.notice }))
             }
-            // The local model server and the agents it is given to: read, set
-            // (`server`) or taken away (`clear`)
-            "local_model_server" => {
-                use crate::local_model::LocalModelServer;
-                if req["clear"] == true {
-                    LocalModelServer::remove(&self.dir)?;
-                } else if !req["server"].is_null() {
-                    let m: LocalModelServer = serde_json::from_value(req["server"].clone()).map_err(|e| e.to_string())?;
-                    m.save(&self.dir)?;
+            // The inference endpoints and the agents' defaults (MCR-408): read,
+            // or set (`settings`), with what each agent speaks
+            "inference" => {
+                use crate::inference::Settings;
+                if !req["settings"].is_null() {
+                    let s: Settings = serde_json::from_value(req["settings"].clone()).map_err(|e| e.to_string())?;
+                    s.save(&self.dir)?;
                 }
-                Ok(json!({ "server": LocalModelServer::load(&self.dir)? }))
+                let speaks: serde_json::Map<String, Value> = crate::agents::adapters().filter(|a| !a.envelope().inference.is_empty()).map(|a| (a.id().to_string(), json!(a.envelope().inference))).collect();
+                Ok(json!({ "settings": Settings::load(&self.dir)?, "speaks": speaks }))
             }
             // The operator checked the box and dismissed the hold in the cockpit.
             // The timestamp prevents a stale row from clearing a newer draft.

@@ -16,6 +16,7 @@ mod plugins;
 pub use envelope::{Envelope, Facts};
 use envelope::{Conversation, History, Install, Intake, Kind, Mcp, Note, Prompt, Screen, Signals, State, Store, Surface, UnderRoot};
 use crate::features::Channel;
+use crate::inference::{Api, Resolved, KEYLESS};
 // The golden record is macOS's launches (golden.rs)
 #[cfg(all(test, target_os = "macos"))]
 mod golden;
@@ -339,9 +340,55 @@ pub struct Launch<'a> {
     /// session is as without this once the operator leaves plan. Set by the
     /// harness alone; no other adapter reads it
     pub plan_first: bool,
-    /// The local model server (Settings → Local model server), when it is
-    /// given to this launch's agent; only OpenCode reads it today
-    pub local_model: Option<&'a crate::local_model::LocalModelServer>,
+    /// The inference endpoint this launch uses and its model (MCR-408),
+    /// resolved by the harness from Settings → Inference and the profile
+    /// (`inference::Settings::resolve`); none: the agent's own provider.
+    /// Its API is one the adapter's envelope lists
+    pub inference: Option<&'a Resolved>,
+}
+
+impl Launch<'_> {
+    /// The endpoint's model goes on the line only when the profile names
+    /// none: a profile's own model is already there, and is the same
+    fn endpoint_model(&self) -> Option<&str> {
+        self.inference.filter(|_| self.agent.is_none_or(|p| p.inference.model.is_none())).map(|r| r.model.as_str())
+    }
+}
+
+/// Claude Code against an Anthropic-messages endpoint (MCR-408). With only
+/// a base URL a saved claude.ai login stays the credential and its token
+/// goes to that host (the gateway guide), so the fixed `KEYLESS` word is the
+/// credential (`ANTHROPIC_AUTH_TOKEN` comes before any other) and the other
+/// credential variables are emptied (and unset in the Unix line, after the
+/// login shell's files). Every model alias names the endpoint's model, so
+/// no background request asks it for a Claude model
+const CLAUDE_CLEARED: [&str; 3] = ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS"];
+fn claude_endpoint_env(r: &Resolved) -> Vec<(&'static str, String)> {
+    let mut env = vec![("ANTHROPIC_BASE_URL", r.endpoint.base_url.clone()), ("ANTHROPIC_AUTH_TOKEN", KEYLESS.to_owned())];
+    env.extend(CLAUDE_CLEARED.map(|n| (n, String::new())));
+    for name in ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL"] {
+        env.push((name, r.model.clone()));
+    }
+    env.extend([("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1".to_owned()), ("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", "1".to_owned())]);
+    env
+}
+
+/// The provider Codex is given for an endpoint, defined on its command line
+/// (`model_providers`; Codex speaks only the Responses API). No `env_key`:
+/// Codex sends no key to it. A name of our own, as Codex reserves its built-in ids
+pub const CODEX_PROVIDER: &str = "agent-mcr";
+/// The `-c` words, the same on both systems: TOML literal strings, and no
+/// value can hold a quote (`inference::Endpoint::validate`)
+fn codex_endpoint_words(l: &Launch) -> Vec<String> {
+    let Some(r) = l.inference else { return Vec::new() };
+    let mut w = Vec::new();
+    for kv in [format!("model_provider='{CODEX_PROVIDER}'"), format!("model_providers.{CODEX_PROVIDER}.name='{}'", r.endpoint.id), format!("model_providers.{CODEX_PROVIDER}.base_url='{}'", r.endpoint.base_url), format!("model_providers.{CODEX_PROVIDER}.wire_api='responses'")] {
+        w.extend(["-c".to_string(), kv]);
+    }
+    if let Some(m) = l.endpoint_model() {
+        w.extend(["-m".into(), m.to_owned()]);
+    }
+    w
 }
 
 // The root override promotes acceptEdits and manual. Plan keeps its mode (MCR-160).
@@ -644,7 +691,9 @@ pub trait Adapter: Sync {
     /// dropping one
     fn profile_words(&self, p: &crate::profiles::AgentProfile) -> Result<Vec<String>, String> {
         let i = &p.inference;
-        if i.model.is_some() || i.fallback_model.is_some() || i.effort.is_some() || p.permissions.mode.is_some() || !p.tools.deny.is_empty() || p.tools.only.is_some() {
+        // A model of an endpoint goes with the endpoint (`Launch::inference`)
+        let model = i.model.is_some() && i.endpoint.is_none();
+        if model || i.fallback_model.is_some() || i.effort.is_some() || p.permissions.mode.is_some() || !p.tools.deny.is_empty() || p.tools.only.is_some() {
             return Err(format!("{} takes no model, effort, mode or tool list from a profile", self.id()));
         }
         Ok(Vec::new())
@@ -703,6 +752,7 @@ pub static CLAUDE_ENVELOPE: Envelope = Envelope {
         private_tmp: false,
         supervision: true,
     },
+    inference: &[Api::AnthropicMessages],
     history: History { store: Store::Jsonl { root: ".claude/projects", depth: 1, records: Records::Claude }, resume: true },
     stop: Envelope::stop_with(Interrupt::Key("\x1b")),
 };
@@ -730,6 +780,7 @@ pub static CODEX_ENVELOPE: Envelope = Envelope {
         private_tmp: true,
         supervision: false,
     },
+    inference: &[Api::OpenaiResponses],
     history: History { store: Store::Jsonl { root: ".codex/sessions", depth: 3, records: Records::Codex }, resume: true },
     stop: Envelope::stop_with(Interrupt::Signal("INT")),
 };
@@ -762,6 +813,7 @@ pub static QWEN_ENVELOPE: Envelope = Envelope {
         private_tmp: false,
         supervision: false,
     },
+    inference: &[Api::OpenaiChat],
     history: History { store: Store::Jsonl { root: ".qwen/projects", depth: 2, records: Records::Qwen }, resume: true },
     stop: envelope::Stop { idle: Interrupt::Key("\x1b"), working: Interrupt::Key("\x03") },
 };
@@ -778,6 +830,7 @@ pub static SHELL_ENVELOPE: Envelope = Envelope {
     signals: Signals { state: State::None, prompt: Prompt::None, conversation: Conversation::None, empty_box: false, child_dialogs_outlive_turn: false, nested: None, title_prefix: None },
     intake: Intake { mcp: Mcp::None, note: Note::Prompt },
     surface: Surface { expresses: Expresses::NONE, bare_mode: None, under_root: UnderRoot::Nothing, private_tmp: false, supervision: false },
+    inference: &[],
     history: History { store: Store::None, resume: false },
     stop: Envelope::stop_with(Interrupt::Signal("INT")),
 };
@@ -871,6 +924,13 @@ impl Adapter for Claude {
             let rules = Self::harness_rules(l).iter().map(|w| sh(w)).collect::<Vec<_>>().join(" ");
             format!("exec {base} {} {rules}", sh("--allowedTools"))
         };
+        // An endpoint's variables are set after the login shell read its
+        // files, so none of those can put a credential back
+        if let Some(r) = l.inference {
+            let env = claude_endpoint_env(r);
+            let set: Vec<String> = env.iter().filter(|(n, _)| !CLAUDE_CLEARED.contains(n)).map(|(n, v)| format!("export {n}={}", sh(v))).collect();
+            cmd = format!("unset {}; {}; {cmd}", CLAUDE_CLEARED.join(" "), set.join("; "));
+        }
         if !l.mcp.is_empty() {
             cmd += &format!(" --mcp-config {}", sh(l.mcp));
         }
@@ -910,6 +970,10 @@ impl Adapter for Claude {
     }
     fn file_names(&self, supervisor: bool, memory: bool) -> (&'static str, &'static str) {
         claude_file_names(supervisor, memory)
+    }
+    /// An endpoint's variables (`claude_endpoint_env`); the only ones
+    fn env(&self, l: &Launch) -> Vec<(&'static str, String)> {
+        l.inference.map(claude_endpoint_env).unwrap_or_default()
     }
     fn resumable(&self, path: &Path) -> Option<Resumable> {
         let id = path.file_stem()?.to_str()?.to_string();
@@ -1077,6 +1141,7 @@ impl Adapter for Codex {
         // The Windows sandbox is not Seatbelt and its managed network is
         // not verified: under a root it keeps plain workspace-write (MCR-162)
         args.extend(self.sandbox_words(l, "windows")?);
+        args.extend(codex_endpoint_words(l));
         let exe_lit = toml_literal(l.exe)?;
         args.extend(["-c".into(), format!("notify=[{exe_lit},'--harness-hook','codex-notify']")]);
         args.extend(["-c".into(), "tui.notifications=true".into()]);
@@ -1123,6 +1188,9 @@ impl Adapter for Codex {
             cmd += " resume";
         }
         cmd += &format!(" {flags} -c {} -c tui.notifications=true {tools}", sh(&notify));
+        for word in codex_endpoint_words(l) {
+            cmd += &format!(" {}", sh(&word));
+        }
         // Codex's own hooks (MCR-74). Codex runs them only after the person
         // trusted them in Codex; until then it asks at start, so they are
         // passed only when the person turned them on. No Stop hook: the turn
@@ -1412,6 +1480,15 @@ impl Qwen {
     /// the memory tools run nothing here (as for Claude Code, MCR-49)
     fn words(&self, l: &Launch) -> Result<Vec<String>, String> {
         let mut w = self.mode_words(l)?;
+        // An endpoint (MCR-408): Qwen Code's OpenAI provider, by flags that
+        // come before its environment and settings, with `KEYLESS` as the key
+        // so no `OPENAI_API_KEY` of the person's goes to that host
+        if let Some(r) = l.inference {
+            w.extend(["--auth-type".into(), "openai".into(), "--openai-base-url".into(), r.endpoint.base_url.clone(), "--openai-api-key".into(), KEYLESS.into()]);
+            if let Some(m) = l.endpoint_model() {
+                w.extend(["-m".into(), m.to_owned()]);
+            }
+        }
         w.extend(["--mcp-config".into(), l.mcp.to_owned()]);
         w.push(format!("--allowed-tools=mcp__{AGENT_SERVER}"));
         if l.memory {
@@ -1905,6 +1982,43 @@ pub fn windows_args(l: &Launch) -> Result<Vec<String>, String> {
 mod tests {
     use super::*;
 
+    /// MCR-408: an endpoint's launch carries no credential. Every variable
+    /// that can hold one is emptied or set to the fixed `KEYLESS`, the one
+    /// key flag (Qwen's) is `KEYLESS`, and no other line or file names a key
+    #[test]
+    fn no_endpoint_launch_carries_a_credential() {
+        let credential = |name: &str| ["KEY", "TOKEN", "HEADERS", "SECRET", "AUTH"].iter().any(|w| name.to_ascii_uppercase().contains(w));
+        for a in adapters() {
+            for api in a.envelope().inference {
+                let r = Resolved { endpoint: crate::inference::tests::endpoint("e", *api), model: "qwen3:8b".into() };
+                let (settings, mcp) = a.file_names(false, true);
+                let l = Launch { profile: a.id(), exe: "/x/mcr", settings, mcp, inference: Some(&r), ..Default::default() };
+                for (name, value) in a.env(&l) {
+                    if credential(name) {
+                        assert!(value.is_empty() || value == KEYLESS, "{} {name}={value}", a.id());
+                    }
+                    assert!(!value.to_ascii_lowercase().contains("apikey"), "{} {name}", a.id());
+                }
+                let mut lines = vec![a.command_line(a.envelope().command, &l).unwrap()];
+                lines.push(a.windows_line(&l, None).unwrap().join(" "));
+                for line in lines {
+                    let words: Vec<&str> = line.split_whitespace().collect();
+                    for (i, w) in words.iter().enumerate() {
+                        let w = w.trim_matches('\'');
+                        if w.starts_with("--openai-api-key") {
+                            assert_eq!(words.get(i + 1).map(|v| v.trim_matches('\'')), Some(KEYLESS), "{}: {line}", a.id());
+                        }
+                        if let Some((name, value)) = w.strip_prefix("export ").unwrap_or(w).split_once('=') {
+                            if credential(name) && name.chars().all(|c| c.is_ascii_uppercase() || c == '_') {
+                                assert_eq!(value.trim_matches(['\'', ';']), KEYLESS, "{}: {line}", a.id());
+                            }
+                        }
+                        assert!(!w.contains("env_key") && !w.contains("bearer"), "{}: {line}", a.id());
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn claudes_input_box_is_proved_by_its_frame_at_the_bottom_and_by_nothing_else() {

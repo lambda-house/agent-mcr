@@ -221,6 +221,9 @@ pub struct Envelope {
     pub signals: Signals,
     pub intake: Intake,
     pub surface: Surface,
+    /// The wire APIs of the inference endpoints it can be pointed at
+    /// (`inference.rs`, MCR-408); none: only its own provider
+    pub inference: &'static [crate::inference::Api],
     pub history: History,
     pub stop: Stop,
 }

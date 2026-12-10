@@ -1,0 +1,485 @@
+//! Inference endpoints (MCR-408): inference servers of the owner's own
+//! (Ollama, LM Studio, llama.cpp's `llama-server`, vLLM, a gateway), kept
+//! once in `inference.json` and used by any agent that speaks their API.
+//!
+//! - **The file.** Only the app writes it, through the service's `inference`
+//!   op. An endpoint has an `id` that roles name (`endpoint`, beside
+//!   `model`), and `defaults` gives an agent an endpoint for the launches
+//!   whose profile names neither a model nor an endpoint (a bare launch).
+//! - **Keyless.** No field holds a key; a URL with credentials in it is
+//!   refused, and `keyed` is refused until keyed endpoints come with the
+//!   vault and the service's proxy (MCR-409). Where an agent insists on a
+//!   key, its launch carries `KEYLESS`, a fixed word that is no secret.
+//! - **Which agent takes which API.** Each adapter's envelope lists the APIs
+//!   it can be pointed at (`Envelope::inference`); `resolve` refuses any
+//!   other, and each adapter renders the endpoint its own way.
+//! - **The older file.** `local-model-server.json` (0.3.x) is read when
+//!   `inference.json` is not there, as the endpoint `local`; it is left for
+//!   an older build, and the first save writes `inference.json`.
+//!
+//! The app never contacts an endpoint; the agents do.
+
+use crate::agents::adapters;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+pub(crate) const FILE: &str = "inference.json";
+/// The file of 0.3.x: one server, OpenAI chat, given to the agents it lists
+pub(crate) const LEGACY_FILE: &str = "local-model-server.json";
+/// The id the older file's server gets
+const LEGACY_ID: &str = "local";
+/// What a launch passes where an agent insists on a key: a fixed word, no
+/// secret, the same for every endpoint
+pub const KEYLESS: &str = "agent-mcr-keyless";
+const MAX_ENDPOINTS: usize = 16;
+const MAX_ID: usize = 32;
+const MAX_URL: usize = 512;
+const MAX_NAME: usize = 64;
+const MAX_MODELS: usize = 32;
+pub(crate) const MAX_MODEL_ID: usize = 128;
+
+/// The wire API an endpoint speaks
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Api {
+    /// `POST {base}/chat/completions`
+    OpenaiChat,
+    /// `POST {base}/responses`
+    OpenaiResponses,
+    /// `POST {base}/v1/messages`
+    AnthropicMessages,
+}
+
+impl Api {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Api::OpenaiChat => "openai-chat",
+            Api::OpenaiResponses => "openai-responses",
+            Api::AnthropicMessages => "anthropic-messages",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Endpoint {
+    /// What a role's `endpoint` names: lower-case letters, digits and `-`
+    pub id: String,
+    /// Shown in Settings and in an agent's model list
+    pub name: String,
+    /// `http(s)://host[:port][/path]`, e.g. `http://127.0.0.1:11434/v1`
+    pub base_url: String,
+    pub api: Api,
+    /// The model ids the server serves
+    pub models: Vec<String>,
+    /// One of `models`: what a launch uses when its profile names no model;
+    /// none: the first of `models`
+    #[serde(default)]
+    pub default_model: Option<String>,
+    /// Needs a key (MCR-409, not yet): refused while true
+    #[serde(default)]
+    pub keyed: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Settings {
+    #[serde(default)]
+    pub endpoints: Vec<Endpoint>,
+    /// Adapter id → endpoint id, for the launches whose profile names
+    /// neither a model nor an endpoint
+    #[serde(default)]
+    pub defaults: BTreeMap<String, String>,
+}
+
+/// The endpoint one launch uses, and its model
+#[derive(Clone, Debug, PartialEq)]
+pub struct Resolved {
+    pub endpoint: Endpoint,
+    pub model: String,
+}
+
+pub(crate) fn endpoint_id(s: &str) -> bool {
+    !s.is_empty() && s.len() <= MAX_ID && s.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit()) && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// A model id an endpoint serves: what Ollama, llama.cpp and Hugging Face
+/// name them (`qwen3:8b`, `org/model-7B.gguf`, `hf.co/x/y:Q4_K_M`). One
+/// argv word on every system: no space, quote or `%`
+pub(crate) fn model_id(s: &str) -> bool {
+    !s.is_empty() && s.len() <= MAX_MODEL_ID && s.chars().all(|c| c.is_ascii_alphanumeric() || "._:/@-".contains(c))
+}
+
+impl Endpoint {
+    /// Fails closed. An endpoint no role or default names is still checked
+    pub fn validate(&self) -> Result<(), String> {
+        if !endpoint_id(&self.id) {
+            return Err(format!("Endpoint id {:?}: 1 to {MAX_ID} of lower-case letters, digits and -", self.id));
+        }
+        let name = self.name.trim();
+        if name.is_empty() || name.chars().count() > MAX_NAME || !crate::profiles::shown(name) {
+            return Err(format!("{}: a name of 1 to {MAX_NAME} printable characters", self.id));
+        }
+        check_url(&self.base_url).map_err(|e| format!("{}: {e}", self.id))?;
+        // Claude Code adds `/v1/messages` to the base URL itself
+        if self.api == Api::AnthropicMessages && self.base_url.trim_end_matches('/').ends_with("/v1") {
+            return Err(format!("{}: Base URL: for anthropic-messages, the address without /v1 (the agent adds /v1/messages)", self.id));
+        }
+        if self.keyed {
+            return Err(format!("{}: endpoints that need a key are not supported yet (MCR-409); use one that needs none", self.id));
+        }
+        if self.models.is_empty() || self.models.len() > MAX_MODELS {
+            return Err(format!("{}: 1 to {MAX_MODELS} model ids", self.id));
+        }
+        for (i, id) in self.models.iter().enumerate() {
+            if !model_id(id) {
+                return Err(format!("{}: model id {id:?}: 1 to {MAX_MODEL_ID} of letters, digits and . _ : / @ -", self.id));
+            }
+            if self.models[..i].contains(id) {
+                return Err(format!("{}: model id {id:?} is listed twice", self.id));
+            }
+        }
+        if let Some(d) = &self.default_model {
+            if !self.models.contains(d) {
+                return Err(format!("{}: default model {d:?} is not one of its model ids", self.id));
+            }
+        }
+        Ok(())
+    }
+
+    /// `model` when the endpoint serves it, else its default, else its first
+    fn model(&self, model: Option<&str>) -> Result<String, String> {
+        match model {
+            Some(m) if self.models.iter().any(|x| x == m) => Ok(m.to_owned()),
+            Some(m) => Err(format!("inference.model: {m:?} is not one of the models of endpoint {:?} ({})", self.id, self.models.join(", "))),
+            None => Ok(self.default_model.clone().unwrap_or_else(|| self.models[0].clone())),
+        }
+    }
+}
+
+impl Settings {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.endpoints.len() > MAX_ENDPOINTS {
+            return Err(format!("At most {MAX_ENDPOINTS} endpoints"));
+        }
+        for (i, e) in self.endpoints.iter().enumerate() {
+            e.validate()?;
+            if self.endpoints[..i].iter().any(|o| o.id == e.id) {
+                return Err(format!("Endpoint id {:?} is used twice", e.id));
+            }
+        }
+        for (agent, id) in &self.defaults {
+            let e = self.get(id).ok_or_else(|| format!("{agent}: no endpoint {id:?}"))?;
+            fits(agent, e)?;
+        }
+        Ok(())
+    }
+
+    pub fn get(&self, id: &str) -> Option<&Endpoint> {
+        self.endpoints.iter().find(|e| e.id == id)
+    }
+
+    /// What one launch uses. A profile's `endpoint` first; then, for a
+    /// profile that names no model (and a bare launch), the agent's
+    /// default; none: the agent's own provider. A profile that names a
+    /// model without an endpoint means the agent's own provider
+    pub fn resolve(&self, adapter: &str, profile: Option<&crate::profiles::Inference>) -> Result<Option<Resolved>, String> {
+        let (named, model) = (profile.and_then(|i| i.endpoint.as_deref()), profile.and_then(|i| i.model.as_deref()));
+        let id = match (named, model) {
+            (Some(id), _) => id,
+            (None, Some(_)) => return Ok(None),
+            (None, None) => match self.defaults.get(adapter) {
+                Some(id) => id.as_str(),
+                None => return Ok(None),
+            },
+        };
+        let e = self.get(id).ok_or_else(|| format!("inference.endpoint: no endpoint {id:?} in Settings → Inference"))?;
+        fits(adapter, e)?;
+        Ok(Some(Resolved { endpoint: e.clone(), model: e.model(model)? }))
+    }
+
+    /// Nothing set: an empty list. A file that does not parse or validate is
+    /// moved aside and read as nothing, as `harness-preferences.json` was
+    pub fn load(dir: &Path) -> Result<Self, String> {
+        match read::<Self>(dir, FILE)? {
+            Some(s) => Ok(s),
+            None => Ok(read::<Legacy>(dir, LEGACY_FILE)?.map(Legacy::into_settings).unwrap_or_default()),
+        }
+    }
+
+    pub fn save(&self, dir: &Path) -> Result<(), String> {
+        use std::io::Write;
+        self.validate()?;
+        let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        let tmp = dir.join(format!("{FILE}.tmp"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp).map_err(|e| e.to_string())?;
+        file.write_all(&bytes).and_then(|_| file.sync_all()).map_err(|e| e.to_string())?;
+        std::fs::rename(tmp, dir.join(FILE)).map_err(|e| e.to_string())
+    }
+
+    /// Something is set (the feature list's "in use")
+    pub fn present(dir: &Path) -> bool {
+        dir.join(FILE).exists() || dir.join(LEGACY_FILE).exists()
+    }
+}
+
+/// The agent takes the endpoint's API, and is no terminal
+fn fits(agent: &str, e: &Endpoint) -> Result<(), String> {
+    let a = adapters().find(|a| a.id() == agent).ok_or_else(|| format!("No agent {agent:?} in this build"))?;
+    let takes = a.envelope().inference;
+    if !takes.contains(&e.api) {
+        let names: Vec<&str> = takes.iter().map(|a| a.as_str()).collect();
+        return Err(match names.as_slice() {
+            [] => format!("{} cannot be pointed at an endpoint", a.envelope().label),
+            _ => format!("{} speaks {}, and endpoint {:?} is {}", a.envelope().label, names.join(" or "), e.id, e.api.as_str()),
+        });
+    }
+    Ok(())
+}
+
+fn read<T: serde::de::DeserializeOwned + Valid>(dir: &Path, name: &str) -> Result<Option<T>, String> {
+    let path = dir.join(name);
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let parsed = serde_json::from_slice::<T>(&bytes).map_err(|e| format!("Invalid inference setting {name}: {e}")).and_then(|v| v.valid().map(|()| v));
+            match parsed {
+                Ok(v) => Ok(Some(v)),
+                Err(e) => {
+                    eprintln!("{e}; ignoring it");
+                    let _ = std::fs::rename(&path, dir.join(format!("{name}.corrupt")));
+                    Ok(None)
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("Cannot read the inference setting {name}: {e}")),
+    }
+}
+
+trait Valid {
+    fn valid(&self) -> Result<(), String>;
+}
+impl Valid for Settings {
+    fn valid(&self) -> Result<(), String> {
+        self.validate()
+    }
+}
+impl Valid for Legacy {
+    fn valid(&self) -> Result<(), String> {
+        self.clone().into_settings().validate()
+    }
+}
+
+/// `local-model-server.json` of 0.3.x, read only
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Legacy {
+    name: String,
+    base_url: String,
+    models: Vec<String>,
+    #[serde(default)]
+    default_model: Option<String>,
+    #[serde(default)]
+    agents: Vec<String>,
+}
+
+impl Legacy {
+    fn into_settings(self) -> Settings {
+        let defaults = self.agents.iter().map(|a| (a.clone(), LEGACY_ID.to_string())).collect();
+        let endpoint = Endpoint { id: LEGACY_ID.into(), name: self.name, base_url: self.base_url, api: Api::OpenaiChat, models: self.models, default_model: self.default_model, keyed: false };
+        Settings { endpoints: vec![endpoint], defaults }
+    }
+}
+
+/// `http(s)://host[:port][/path]`: no credentials, query or fragment, and a
+/// path of plain characters only. Written out rather than parsed loosely:
+/// what passes goes into the agent's configuration as it is
+fn check_url(url: &str) -> Result<(), String> {
+    let bad = |why: &str| Err(format!("Base URL: {why}"));
+    if url.len() > MAX_URL {
+        return bad(&format!("at most {MAX_URL} characters"));
+    }
+    let Some(rest) = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://")) else {
+        return bad("starts with http:// or https://");
+    };
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    if authority.contains('@') {
+        return bad("no user name or password: the server is used without a key");
+    }
+    // A bracketed IPv6 address is checked in its own branch; `host` then
+    // stands for it
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(v6) => {
+            let Some((addr, after)) = v6.split_once(']') else { return bad("an IPv6 address closes with ]") };
+            if addr.is_empty() || !addr.chars().all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.') {
+                return bad("not an IPv6 address");
+            }
+            match after {
+                "" => ("v6", None),
+                p => match p.strip_prefix(':') {
+                    Some(port) => ("v6", Some(port)),
+                    None => return bad("a port follows a colon"),
+                },
+            }
+        }
+        None => match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        },
+    };
+    if host.is_empty() || !host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') {
+        return bad("a host name or address");
+    }
+    if let Some(port) = port {
+        if !port.chars().all(|c| c.is_ascii_digit()) || !port.parse::<u32>().is_ok_and(|n| (1..=65535).contains(&n)) {
+            return bad("a port from 1 to 65535");
+        }
+    }
+    if !path.chars().all(|c| c.is_ascii_alphanumeric() || "/._~-".contains(c)) {
+        return bad("a path of letters, digits and / . _ ~ - only, with no query or fragment");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::profiles::Inference;
+
+    pub(crate) fn endpoint(id: &str, api: Api) -> Endpoint {
+        let base_url = if api == Api::AnthropicMessages { "http://100.64.148.61:8080" } else { "http://100.64.148.61:8080/v1" };
+        Endpoint { id: id.into(), name: "mermaid".into(), base_url: base_url.into(), api, models: vec!["qwen3:8b".into(), "hf.co/org/coder-7B:Q4_K_M".into()], default_model: Some("qwen3:8b".into()), keyed: false }
+    }
+
+    fn settings() -> Settings {
+        Settings { endpoints: vec![endpoint("chat", Api::OpenaiChat), endpoint("resp", Api::OpenaiResponses), endpoint("msgs", Api::AnthropicMessages)], defaults: BTreeMap::new() }
+    }
+
+    #[test]
+    fn accepts_plain_http_and_https_urls() {
+        for url in ["http://127.0.0.1:11434/v1", "https://mermaid.tail1234.ts.net/v1", "http://localhost:1234", "http://[::1]:8080/v1", "http://100.64.148.61:8000/v1/"] {
+            assert_eq!(Endpoint { base_url: url.into(), ..endpoint("a", Api::OpenaiChat) }.validate(), Ok(()), "{url}");
+        }
+    }
+
+    #[test]
+    fn refuses_credentials_queries_and_other_schemes() {
+        for url in ["http://u:p@host/v1", "http://key@host", "http://host/v1?key=x", "http://host/v1#x", "ftp://host", "host:11434", "http://", "http://host:0", "http://host:99999", "http://host:x", "http://ho st/", "http://host/v 1", "http://[::1/v1", "http://[zz]/", "", "http://host/%41"] {
+            assert!(Endpoint { base_url: url.into(), ..endpoint("a", Api::OpenaiChat) }.validate().is_err(), "{url}");
+        }
+        assert!(Endpoint { base_url: format!("http://host/{}", "a".repeat(MAX_URL)), ..endpoint("a", Api::OpenaiChat) }.validate().is_err());
+        // Anthropic messages: the address the agent adds /v1/messages to
+        for url in ["http://host/v1", "http://host/v1/"] {
+            assert!(Endpoint { base_url: url.into(), ..endpoint("a", Api::AnthropicMessages) }.validate().unwrap_err().contains("without /v1"), "{url}");
+        }
+        assert_eq!(Endpoint { base_url: "http://host/anthropic".into(), ..endpoint("a", Api::AnthropicMessages) }.validate(), Ok(()));
+    }
+
+    #[test]
+    fn refuses_bad_ids_names_and_model_lists() {
+        let ok = endpoint("a", Api::OpenaiChat);
+        for id in ["", "A", "-a", "a_b", "a b", &"a".repeat(MAX_ID + 1)] {
+            assert!(Endpoint { id: id.into(), ..ok.clone() }.validate().is_err(), "{id:?}");
+        }
+        for name in [" ", "a\nb", "a\u{202e}b"] {
+            assert!(Endpoint { name: name.into(), ..ok.clone() }.validate().is_err(), "{name:?}");
+        }
+        for models in [vec![], vec!["a b".to_string()], vec!["a\"".into()], vec!["50%".into()], vec!["a".into(), "a".into()], (0..=MAX_MODELS).map(|i| format!("m{i}")).collect()] {
+            assert!(Endpoint { models: models.clone(), default_model: None, ..ok.clone() }.validate().is_err(), "{models:?}");
+        }
+        assert!(Endpoint { default_model: Some("other".into()), ..ok.clone() }.validate().unwrap_err().contains("not one of"));
+        assert_eq!(Endpoint { default_model: None, ..ok.clone() }.validate(), Ok(()));
+    }
+
+    #[test]
+    fn refuses_a_keyed_endpoint_and_has_no_field_for_a_key() {
+        assert!(Endpoint { keyed: true, ..endpoint("a", Api::OpenaiChat) }.validate().unwrap_err().contains("MCR-409"));
+        for field in ["apiKey", "key", "token", "headers"] {
+            let json = format!(r#"{{"endpoints":[{{"id":"a","name":"x","baseUrl":"http://h/v1","api":"openai-chat","models":["m"],"{field}":"k"}}]}}"#);
+            assert!(serde_json::from_str::<Settings>(&json).is_err(), "{field}");
+        }
+        assert!(serde_json::from_str::<Settings>(r#"{"endpoints":[],"apiKey":"k"}"#).is_err());
+    }
+
+    #[test]
+    fn a_default_needs_an_agent_that_speaks_the_endpoints_api() {
+        let mut s = settings();
+        for (agent, id) in [("opencode", "chat"), ("qwen", "chat"), ("codex", "resp"), ("claude", "msgs")] {
+            s.defaults = BTreeMap::from([(agent.to_string(), id.to_string())]);
+            assert_eq!(s.validate(), Ok(()), "{agent} {id}");
+        }
+        for (agent, id, why) in [("claude", "chat", "speaks anthropic-messages"), ("codex", "chat", "speaks openai-responses"), ("opencode", "msgs", "speaks openai-chat"), ("shell", "chat", "cannot be pointed"), ("pi", "chat", "cannot be pointed"), ("antigravity", "chat", "cannot be pointed"), ("nobody", "chat", "No agent"), ("claude", "gone", "no endpoint")] {
+            s.defaults = BTreeMap::from([(agent.to_string(), id.to_string())]);
+            assert!(s.validate().unwrap_err().contains(why), "{agent} {id}");
+        }
+        s.defaults.clear();
+        s.endpoints.push(endpoint("chat", Api::OpenaiChat));
+        assert!(s.validate().unwrap_err().contains("used twice"));
+    }
+
+    #[test]
+    fn resolves_a_profile_endpoint_then_the_agents_default() {
+        let mut s = settings();
+        s.defaults.insert("qwen".into(), "chat".into());
+        let i = |endpoint: Option<&str>, model: Option<&str>| Inference { endpoint: endpoint.map(Into::into), model: model.map(Into::into), ..Default::default() };
+        // Bare: the default, and its default model
+        let r = s.resolve("qwen", None).unwrap().unwrap();
+        assert_eq!((r.endpoint.id.as_str(), r.model.as_str()), ("chat", "qwen3:8b"));
+        assert_eq!(s.resolve("qwen", Some(&i(None, None))).unwrap().unwrap().endpoint.id, "chat");
+        // A profile with a model and no endpoint: the agent's own provider
+        assert_eq!(s.resolve("qwen", Some(&i(None, Some("qwen3-coder-plus")))), Ok(None));
+        // No default: the agent's own provider
+        assert_eq!(s.resolve("claude", None), Ok(None));
+        // A profile's endpoint and model
+        let r = s.resolve("codex", Some(&i(Some("resp"), Some("hf.co/org/coder-7B:Q4_K_M")))).unwrap().unwrap();
+        assert_eq!((r.endpoint.id.as_str(), r.model.as_str()), ("resp", "hf.co/org/coder-7B:Q4_K_M"));
+        // The first model when the endpoint has no default
+        s.endpoints[1].default_model = None;
+        assert_eq!(s.resolve("codex", Some(&i(Some("resp"), None))).unwrap().unwrap().model, "qwen3:8b");
+        // Refusals
+        assert!(s.resolve("codex", Some(&i(Some("resp"), Some("gpt-6")))).unwrap_err().contains("not one of the models"));
+        assert!(s.resolve("codex", Some(&i(Some("chat"), None))).unwrap_err().contains("speaks openai-responses"));
+        assert!(s.resolve("claude", Some(&i(Some("gone"), None))).unwrap_err().contains("no endpoint"));
+    }
+
+    #[test]
+    fn reads_the_older_file_as_the_endpoint_local() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(Settings::load(dir.path()), Ok(Settings::default()));
+        assert!(!Settings::present(dir.path()));
+        std::fs::write(dir.path().join(LEGACY_FILE), br#"{"name":"mermaid","baseUrl":"http://127.0.0.1:11434/v1","models":["qwen3:8b"],"defaultModel":"qwen3:8b","agents":["opencode"]}"#).unwrap();
+        assert!(Settings::present(dir.path()));
+        let s = Settings::load(dir.path()).unwrap();
+        assert_eq!(s.endpoints.len(), 1);
+        assert_eq!((s.endpoints[0].id.as_str(), s.endpoints[0].api), ("local", Api::OpenaiChat));
+        assert_eq!(s.defaults, BTreeMap::from([("opencode".to_string(), "local".to_string())]));
+        // Saving writes the new file and leaves the older one for an older build
+        s.save(dir.path()).unwrap();
+        assert!(dir.path().join(LEGACY_FILE).exists());
+        assert_eq!(Settings::load(dir.path()), Ok(s));
+    }
+
+    #[test]
+    fn persists_and_moves_a_broken_file_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = settings();
+        s.defaults.insert("codex".into(), "resp".into());
+        s.save(dir.path()).unwrap();
+        assert_eq!(Settings::load(dir.path()), Ok(s.clone()));
+        let mut bad = s.clone();
+        bad.endpoints[0].base_url = "http://u@h".into();
+        assert!(bad.save(dir.path()).is_err());
+        assert_eq!(Settings::load(dir.path()), Ok(s));
+        std::fs::write(dir.path().join(FILE), b"broken").unwrap();
+        assert_eq!(Settings::load(dir.path()), Ok(Settings::default()));
+        assert_eq!(std::fs::read(dir.path().join(format!("{FILE}.corrupt"))).unwrap(), b"broken");
+    }
+}

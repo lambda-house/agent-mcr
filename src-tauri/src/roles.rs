@@ -139,6 +139,10 @@ pub struct RoleDef {
     pub fallback_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// An endpoint of Settings → Inference by id (MCR-408); `model` is then
+    /// one of its models
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
     #[serde(default)]
     pub permissions: RolePermissions,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -251,7 +255,7 @@ pub fn expand(name: &str, r: &RoleDef) -> Result<AgentProfile, String> {
         label: r.label.clone(),
         summary: r.summary.clone(),
         definition: r.definition.trim_end().to_string(),
-        inference: Inference { source: Default::default(), model: r.model.clone(), fallback_model: r.fallback_model.clone(), effort: r.effort.clone() },
+        inference: Inference { source: Default::default(), model: r.model.clone(), fallback_model: r.fallback_model.clone(), effort: r.effort.clone(), endpoint: r.endpoint.clone() },
         permissions: Permissions { mode: r.permissions.mode.clone(), start: r.permissions.plan_first.then(|| "plan".to_string()), push: r.permissions.push, worktree: r.permissions.worktree },
         tools: Tools { deny, only: r.permissions.only.clone() },
         context: Context { skills: r.skills.clone(), mcp: Mcp { require: r.mcp.clone() } },
@@ -264,7 +268,8 @@ pub fn expand(name: &str, r: &RoleDef) -> Result<AgentProfile, String> {
 
 /// A fault of `profiles::check` in the role file's words
 fn in_file_terms(e: &str) -> String {
-    const NAMES: [(&str, &str); 11] = [
+    const NAMES: [(&str, &str); 12] = [
+        ("inference.endpoint", "endpoint"),
         ("inference.model", "model"),
         ("inference.fallback_model", "fallback_model"),
         ("inference.effort", "effort"),
@@ -436,6 +441,7 @@ pub fn agents() -> Vec<serde_json::Value> {
                 "id": a.id(), "label": a.profile().label,
                 "supervises": a.can_supervise(), "takesTasks": level >= profiles::Level::C2,
                 "model": can.model, "fallbackModel": can.fallback_model, "efforts": can.efforts, "modes": can.modes, "tools": can.tools, "planFirst": can.plan_first,
+                "inference": a.envelope().inference,
             })
         })
         .collect()

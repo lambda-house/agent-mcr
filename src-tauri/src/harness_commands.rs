@@ -469,11 +469,11 @@ pub fn update_restart(app: tauri::AppHandle) {
     }
 }
 
-/// The local model server and the agents it is given to: read it, set it
-/// (`server`), or take it away (`clear`). Validated by the service
+/// Settings → Inference (MCR-408): read, or set and read back. The settings
+/// pass as the page sent them: the service checks them
 #[tauri::command]
-pub async fn harness_local_model_server(server: Option<crate::local_model::LocalModelServer>, clear: Option<bool>) -> Result<Value, String> {
-    blocking(move || service(json!({"op": "local_model_server", "server": server, "clear": clear == Some(true)}))).await
+pub async fn harness_inference(settings: Option<Value>) -> Result<Value, String> {
+    blocking(move || service(json!({"op": "inference", "settings": settings}))).await
 }
 
 /// The background processes and whether the person allowed them. Starts nothing.

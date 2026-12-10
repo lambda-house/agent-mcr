@@ -30,6 +30,7 @@ pub static ENVELOPE: Envelope = Envelope {
     signals: Signals { state: State::None, prompt: Prompt::None, conversation: Conversation::Hook(crate::agents::OPENCODE_HOOK), empty_box: false, child_dialogs_outlive_turn: false, nested: Some(NESTED), title_prefix: None },
     intake: Intake { mcp: Mcp::Env, note: Note::Prompt },
     surface: Surface { expresses: Expresses::NONE, bare_mode: None, under_root: UnderRoot::Nothing, private_tmp: false, supervision: false },
+    inference: &[crate::inference::Api::OpenaiChat],
     history: History { store: Store::Database, resume: true },
     stop: Envelope::stop_with(Interrupt::Signal("INT")),
 };
@@ -149,8 +150,8 @@ export default {{
 
 /// The `mcr` server (and `mcr-memory` while memory is on), started by the
 /// private server below the session, so `peer.rs` finds the session in its
-/// ancestry; the plugin's folder (`plugin`); and the local model server
-/// when it is given to OpenCode.
+/// ancestry; the plugin's folder (`plugin`); and the launch's inference
+/// endpoint (MCR-408), as the provider `mcr-local` with its model.
 ///
 /// Never the `supervisor` server: `terminal_write` is only for a Supervisor
 /// whose agent asks the operator at each call (MCR-76). An OpenCode
@@ -170,14 +171,13 @@ pub fn config(l: &super::super::Launch) -> Value {
     if let Some(dir) = std::path::Path::new(l.settings).parent().filter(|_| !l.settings.is_empty()) {
         c["plugins"] = json!([dir.display().to_string()]);
     }
-    if let Some(m) = l.local_model.filter(|m| m.agents.iter().any(|a| a == "opencode")) {
-        let models: serde_json::Map<String, Value> = m.models.iter().map(|id| (id.clone(), json!({ "name": id }))).collect();
-        c["provider"] = json!({ PROVIDER: { "npm": "@ai-sdk/openai-compatible", "name": m.name.trim(), "options": { "baseURL": m.base_url }, "models": models } });
-        // A profile names no model for OpenCode (`profile_words` refuses
-        // one), so the setting's default is the session's model
-        if let Some(d) = &m.default_model {
-            c["model"] = json!(format!("{PROVIDER}/{d}"));
-        }
+    // The provider's id stays `mcr-local` (0.3.x), so a session resumed from
+    // then finds its model under the same name
+    if let Some(r) = l.inference {
+        let e = &r.endpoint;
+        let models: serde_json::Map<String, Value> = e.models.iter().map(|id| (id.clone(), json!({ "name": id }))).collect();
+        c["provider"] = json!({ PROVIDER: { "npm": "@ai-sdk/openai-compatible", "name": e.name.trim(), "options": { "baseURL": e.base_url }, "models": models } });
+        c["model"] = json!(format!("{PROVIDER}/{}", r.model));
     }
     c
 }
@@ -185,11 +185,10 @@ pub fn config(l: &super::super::Launch) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local_model::LocalModelServer;
+    use crate::inference::{tests::endpoint, Api, Resolved};
 
-    fn local(given: bool) -> LocalModelServer {
-        let agents = if given { vec!["opencode".into()] } else { vec![] };
-        LocalModelServer { name: "mermaid".into(), base_url: "http://100.64.148.61:8080/v1".into(), models: vec!["qwen3:8b".into(), "coder".into()], default_model: Some("coder".into()), agents }
+    fn local() -> Resolved {
+        Resolved { endpoint: endpoint("mermaid", Api::OpenaiChat), model: "hf.co/org/coder-7B:Q4_K_M".into() }
     }
 
     #[test]
@@ -208,22 +207,18 @@ mod tests {
     }
 
     #[test]
-    fn config_adds_the_local_server_only_while_it_is_given_to_opencode() {
-        let on = local(true);
-        let l = Launch { profile: "opencode", exe: "/x", local_model: Some(&on), ..Default::default() };
+    fn config_adds_the_endpoint_as_a_provider_with_its_model() {
+        let on = local();
+        let l = Launch { profile: "opencode", exe: "/x", inference: Some(&on), ..Default::default() };
         let c = config(&l);
         let p = &c["provider"][PROVIDER];
         assert_eq!(p["npm"], "@ai-sdk/openai-compatible");
         assert_eq!(p["name"], "mermaid");
         assert_eq!(p["options"], json!({ "baseURL": "http://100.64.148.61:8080/v1" }));
-        assert_eq!(p["models"], json!({ "qwen3:8b": { "name": "qwen3:8b" }, "coder": { "name": "coder" } }));
-        assert_eq!(c["model"], "mcr-local/coder");
+        assert_eq!(p["models"], json!({ "qwen3:8b": { "name": "qwen3:8b" }, "hf.co/org/coder-7B:Q4_K_M": { "name": "hf.co/org/coder-7B:Q4_K_M" } }));
+        assert_eq!(c["model"], "mcr-local/hf.co/org/coder-7B:Q4_K_M");
         assert!(!c.to_string().to_lowercase().contains("apikey"));
-        let none = LocalModelServer { default_model: None, ..local(true) };
-        let c = config(&Launch { profile: "opencode", exe: "/x", local_model: Some(&none), ..Default::default() });
-        assert!(c.get("model").is_none() && c["provider"][PROVIDER].is_object());
-        let off = local(false);
-        let c = config(&Launch { profile: "opencode", exe: "/x", local_model: Some(&off), ..Default::default() });
+        let c = config(&Launch { profile: "opencode", exe: "/x", ..Default::default() });
         assert!(c.get("provider").is_none() && c.get("model").is_none());
     }
 
@@ -253,8 +248,8 @@ mod tests {
 
     #[test]
     fn the_config_goes_through_the_environment_never_the_line() {
-        let on = local(true);
-        let l = Launch { profile: "opencode", exe: "/x", local_model: Some(&on), resume: Some("ses_1"), ..Default::default() };
+        let on = local();
+        let l = Launch { profile: "opencode", exe: "/x", inference: Some(&on), resume: Some("ses_1"), ..Default::default() };
         let env = OpenCode.env(&l);
         assert_eq!(env.len(), 1);
         assert_eq!(env[0].0, CONFIG_VAR);

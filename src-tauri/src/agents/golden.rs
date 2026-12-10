@@ -106,12 +106,10 @@ fn record() -> String {
     let roles = crate::roles::parse(crate::roles::SEED).expect("seed roles");
     let (seed, faults) = crate::roles::expand_all(&roles);
     assert!(faults.is_empty(), "{faults:?}");
-    let server = crate::local_model::LocalModelServer {
-        name: "Local".into(),
-        base_url: "http://127.0.0.1:11434/v1".into(),
-        models: vec!["qwen3:8b".into()],
-        default_model: Some("qwen3:8b".into()),
-        agents: vec!["opencode".into()],
+    // An endpoint of each API an adapter speaks (MCR-408)
+    let endpoint = |api: crate::inference::Api| crate::inference::Resolved {
+        endpoint: crate::inference::Endpoint { id: "local".into(), name: "Local".into(), base_url: if api == crate::inference::Api::AnthropicMessages { "http://127.0.0.1:11434" } else { "http://127.0.0.1:11434/v1" }.into(), api, models: vec!["qwen3:8b".into(), "org/coder@q4".into()], default_model: Some("qwen3:8b".into()), keyed: false },
+        model: "qwen3:8b".into(),
     };
     let mut out = String::new();
     for a in adapters() {
@@ -146,7 +144,17 @@ fn record() -> String {
         launch(&mut out, "root, ports", &Launch { auto_root: Some("~/work"), codex_ports: true, ..base });
         launch(&mut out, "root, sockets refused", &Launch { auto_root: Some("~/work"), sockets_refused: Some("refused"), network_off_checked: true, ..base });
         launch(&mut out, "tmpdir", &Launch { tmpdir: Some("/tmp/mcr-s"), ..base });
-        launch(&mut out, "local model", &Launch { local_model: Some(&server), ..base });
+        for api in a.envelope().inference {
+            let r = endpoint(*api);
+            launch(&mut out, &format!("endpoint {}", api.as_str()), &Launch { inference: Some(&r), ..base });
+            // A role that names the endpoint and one of its models
+            if let Some(p) = seed.iter().find(|p| p.adapter == id && p.role != crate::profiles::Role::Supervisor) {
+                let mut p = p.clone();
+                p.inference = crate::profiles::Inference { endpoint: Some("local".into()), model: Some("org/coder@q4".into()), ..Default::default() };
+                let r = crate::inference::Resolved { model: "org/coder@q4".into(), ..endpoint(*api) };
+                launch(&mut out, &format!("endpoint {} in {}", api.as_str(), p.id), &Launch { agent: Some(&p), inference: Some(&r), ..base });
+            }
+        }
         if let Some(b) = crate::profiles::bare(id) {
             launch(&mut out, &b.profile.id, &Launch { agent: Some(&b.profile), ..base });
         }
