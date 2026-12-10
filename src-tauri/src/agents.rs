@@ -356,7 +356,9 @@ pub struct Launch<'a> {
     /// The session's folder as checked: physical, and text without loss
     /// (`harness::launch_as`). An endpoint line goes into it right before
     /// `env -i`, so a login shell's startup file that changes folder
-    /// changes nothing (review of f01330c). Required with an endpoint
+    /// changes nothing (review of f01330c). Required with an endpoint;
+    /// read only on Unix, where endpoint launches run
+    #[cfg_attr(windows, allow(dead_code))]
     pub cwd: Option<&'a str>,
 }
 
@@ -460,6 +462,7 @@ pub(crate) fn exec_words(l: &Launch, set: &[(&'static str, String)]) -> Result<S
 
 /// What starts an endpoint session's agent once its folder is entered
 /// (`exec_words`): only when the process is in the checked folder (`$0`)
+#[cfg(any(unix, test))]
 const IN_FOLDER: &str = "case \"$(/bin/pwd -P)\" in \"$0\") exec \"$@\" ;; esac; echo \"Agent MCR: not started, as the session is not in the folder that was checked\" >&2; exit 1";
 
 /// The provider Codex is given for an endpoint, defined on its command line
@@ -1037,6 +1040,18 @@ fn main_checkout(file: &Path) -> Result<Option<std::path::PathBuf>, String> {
     })
 }
 
+/// A `.codex` in a main checkout's counterpart of a worktree's folder:
+/// there, or with any answer but "not there" (a folder of that path that
+/// is not there, or a file in its place), reported
+#[cfg_attr(windows, allow(dead_code))]
+fn counterpart_codex(path: &Path) -> Result<(), Above> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(()),
+        Ok(_) => Err(Above::Found(path.to_path_buf())),
+        Err(e) => Err(Above::Unlisted(path.to_path_buf(), e.to_string())),
+    }
+}
+
 /// What `held_above` found
 #[derive(Debug, PartialEq)]
 pub(crate) enum Above {
@@ -1566,12 +1581,20 @@ impl Adapter for Codex {
             // A linked worktree (a `.git` file) brings in its main checkout:
             // Codex looks for hooks there (config/src/loader, review of
             // 603d5fd), so its `.codex` and those above it to its own
-            // highest `.git` are asked too, at a worktree's root as well
+            // highest `.git` are asked too, at a worktree's root as well.
+            // Each layer from the worktree's root down to the session's
+            // folder is mapped to the same folder below the main checkout
+            // (loader/mod.rs:1184, :1878): those are asked too (review of
+            // 35b7e39)
             for dir in cwd.ancestors() {
                 if std::fs::symlink_metadata(dir.join(".git")).is_ok_and(|m| !m.is_dir()) {
                     if let Some(main) = main_checkout(&dir.join(".git"))? {
                         let upto = outermost_git(&main);
                         held_above(&main.join(".git"), &[".codex"], own, upto).map_err(refusal)?;
+                        let below = cwd.strip_prefix(dir).unwrap_or(Path::new(""));
+                        for part in below.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+                            counterpart_codex(&main.join(part).join(".codex")).map_err(refusal)?;
+                        }
                     }
                 }
                 if dir == top {
@@ -2555,6 +2578,19 @@ mod tests {
         std::fs::create_dir(main.join(".codex")).unwrap();
         assert!(Codex.endpoint_refusal(&tree, &own).unwrap_err().contains(&main.join(".codex").display().to_string()));
         std::fs::remove_dir(main.join(".codex")).unwrap();
+        // Each folder from the worktree's root down is mapped to the main checkout's same folder
+        let deep = tree.join("packages/api");
+        std::fs::create_dir_all(&deep).unwrap();
+        assert_eq!(Codex.endpoint_refusal(&deep, &own), Ok(()));
+        for at in [main.join("packages/api/.codex"), main.join("packages/.codex")] {
+            std::fs::create_dir_all(&at).unwrap();
+            assert!(Codex.endpoint_refusal(&deep, &own).unwrap_err().contains(&at.display().to_string()), "{at:?}");
+            std::fs::remove_dir(&at).unwrap();
+        }
+        // A file where the main checkout has no such folder is no layer
+        std::fs::write(main.join("packages/api2"), "").unwrap();
+        std::fs::create_dir_all(tree.join("packages/api2")).unwrap();
+        assert_eq!(Codex.endpoint_refusal(&tree.join("packages/api2"), &own), Ok(()));
         // A submodule's `.git` file names no main checkout; one that cannot be followed refuses
         std::fs::create_dir_all(main.join(".git/modules/s")).unwrap();
         std::fs::write(tree.join(".git"), format!("gitdir: {}\n", main.join(".git/modules/s").display())).unwrap();

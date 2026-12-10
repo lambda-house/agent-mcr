@@ -5487,6 +5487,23 @@ impl Harness {
 
     /// What a restart of `id` starts: read while the session still runs, so
     /// a runner restart can resume it after its runner is gone.
+    /// Where a session to restart ran (review of 35b7e39): its record's
+    /// endpoint home, else the one its runner metadata carries
+    /// (`endpointHome`, empty for none), written before the spawn, so a
+    /// session whose spawn reply was lost and has no record is known too.
+    /// Neither, or the two disagreeing: refused, never restarted on the
+    /// vendor in place of an endpoint
+    fn restart_route(&self, id: &str, old: &Value) -> Result<Option<String>, String> {
+        let recorded = lock(&self.store).sessions.get(id).map(|t| t.endpoint_home.clone());
+        let carried = old["meta"]["endpointHome"].as_str().map(|n| Some(n.to_string()).filter(|n| !n.is_empty()));
+        match (recorded, carried) {
+            (Some(r), Some(c)) if r != c => Err("This session's record and its process disagree on its inference endpoint, so it is not restarted. End it and start a new one".into()),
+            (Some(r), _) => Ok(r),
+            (None, Some(c)) => Ok(c),
+            (None, None) => Err("Agent MCR has no record of where this session's agent sends its requests, so it is not restarted. End it and start a new one".into()),
+        }
+    }
+
     fn restart_plan(&self, id: &str, force: bool, refresh: bool) -> Result<Resume, String> {
         let old = self.session(id)?;
         let recorded = lock(&self.store).sessions.get(id).and_then(|t| t.agent_profile.clone());
@@ -5528,7 +5545,7 @@ impl Harness {
         let keep = keeps_conversation(bare_root, launch.as_ref().map(|l| l.profile.adapter.as_str()), &profile);
         // In the session's endpoint home, else anywhere (reviews of f45eabb and 0800a02);
         // the name is taken under the store's lock, the file system asked after it
-        let on = lock(&self.store).sessions.get(id).and_then(|t| t.endpoint_home.clone());
+        let on = self.restart_route(id, &old)?;
         let resume = old["harness"]["agentSession"].as_str().filter(|c| keep && find_resumable_of(&self.dir, &home, c, on.as_deref()).is_some()).map(str::to_owned);
         let mut req = json!({"cwd": old["cwd"], "cols": old["cols"], "rows": old["rows"]});
         if old["harness"]["named"] == true {
@@ -5769,7 +5786,10 @@ impl Harness {
         let resume = req["resume"].as_str().filter(|s| !s.is_empty());
         // Where it is decides its endpoint, below (`find_resumable_anywhere`)
         // A restart's conversation is looked for in its session's endpoint home only, when it has one
-        let replaced_on = replacing.and_then(|old| lock(&self.store).sessions.get(old).and_then(|t| t.endpoint_home.clone()));
+        let replaced_on = match replacing {
+            Some(old) => self.restart_route(old, &self.session(old).unwrap_or(Value::Null))?,
+            None => None,
+        };
         let (found, resumed_on) = match resume {
             Some(id) => {
                 // A restart where its session ran; an explicit resume wherever the conversation is
@@ -6183,6 +6203,10 @@ impl Harness {
         if let Some(id) = install {
             meta["install"] = json!(id);
         }
+        // Where its requests go, with the runner before it exists, so a
+        // restart knows it even when the spawn reply is lost and no record
+        // is written (`restart_route`, review of 35b7e39); empty for none
+        meta["endpointHome"] = json!(endpoint_home.as_ref().and_then(|h| h.file_name()).and_then(|n| n.to_str()).unwrap_or(""));
         // Folder trust goes into the person's own Claude Code config only for
         // a launch that reads it: an endpoint session's config is its own
         // home's, where nothing is written (owner, 10 Dec 2026; review of f45eabb)
@@ -12800,6 +12824,9 @@ mod tests {
         assert!(checked[0].contains(&format!("export CODEX_HOME={} && exec probe", sh(&codex_home.display().to_string()))), "{checked:?}");
         let recorded = |id: &Value| lock(&h.store).sessions.get(id.as_str().unwrap()).and_then(|t| t.endpoint_home.clone());
         assert_eq!((recorded(&claude["id"]).as_deref(), recorded(&codex["id"]).as_deref()), (Some("claude-msgs"), Some("codex-lab")));
+        // The runner is told where each one's requests go before it starts it (review of 35b7e39)
+        let carried = |id: &Value| lock(&spawned).iter().find(|r| r["id"] == *id).map(|r| r["meta"]["endpointHome"].clone());
+        assert_eq!((carried(&claude["id"]), carried(&codex["id"])), (Some(json!("claude-msgs")), Some(json!("codex-lab"))));
         // OpenCode too, below a home whose `.agents` holds skills
         let opencode = h.tool("session_create", &json!({"profile": "opencode", "cwd": repo})).unwrap();
         assert_eq!(recorded(&opencode["id"]).as_deref(), Some("opencode-chat"));
@@ -12847,11 +12874,31 @@ mod tests {
         // An ordinary session restarts on none, whatever default is set now
         let plain = h.tool("session_create", &json!({"profile": "claude", "cwd": repo})).unwrap();
         assert_eq!(recorded(&plain["id"]), None);
+        assert_eq!(carried(&plain["id"]), Some(json!("")));
         write(&settings);
         let again = h.tool("session_restart", &json!({"session": plain["id"], "force": true})).unwrap();
         assert_eq!(recorded(&again["id"]), None);
         assert!(!lock(&spawned).last().unwrap().to_string().contains("CLAUDE_CONFIG_DIR"));
         stop_test_runner(&dir, server);
+    }
+
+    /// A restart's route (review of 35b7e39): the record's endpoint home,
+    /// else the one the runner metadata carries; neither, or the two
+    /// disagreeing, refuses
+    #[test]
+    fn a_restart_takes_its_endpoint_from_the_record_or_the_runner_and_never_guesses() {
+        let fixture = tempfile::tempdir().unwrap();
+        let h = Harness::open(fixture.path());
+        let on = |home: &str| json!({"meta": {"endpointHome": home}});
+        // No record, as when the spawn reply was lost: the runner's word
+        assert_eq!(h.restart_route("s1", &on("codex-lab")), Ok(Some("codex-lab".into())));
+        assert_eq!(h.restart_route("s1", &on("")), Ok(None));
+        assert!(h.restart_route("s1", &json!({"meta": {}})).unwrap_err().contains("no record"));
+        // A record: its word, the runner's agreeing or missing (an earlier build)
+        h.update(|s| s.sessions.insert("s1".into(), Tracked { endpoint_home: Some("codex-lab".into()), ..Tracked::default() }));
+        assert_eq!(h.restart_route("s1", &json!({"meta": {}})), Ok(Some("codex-lab".into())));
+        assert_eq!(h.restart_route("s1", &on("codex-lab")), Ok(Some("codex-lab".into())));
+        assert!(h.restart_route("s1", &on("")).unwrap_err().contains("disagree"));
     }
 
     #[cfg(unix)]
