@@ -148,7 +148,8 @@
     "gaps": [
       "turns",
       "prompt",
-      "permissions"
+      "permissions",
+      "resume"
     ],
     "history": "database",
     "id": "opencode",
@@ -162,7 +163,7 @@
     "label": "OpenCode",
     "level": "C0",
     "program": "opencode",
-    "resume": true,
+    "resume": false,
     "rungs": [],
     "takesTasks": false,
     "version": null
