@@ -76,10 +76,10 @@ describe('kept choice', () => {
 describe('the sessions behind an item (MCR-427)', () => {
   const ago = () => 'just now';
   const s1 = { session: 's1', name: 'worker' };
-  it('names the holder, the last call unless it is the holder\'s claim, and the others its refs name', () => {
+  it('says the last call here with its time, and the sessions its refs name; never a holder', () => {
     expect(boundText(undefined, ago)).toBe('');
-    expect(boundText({ holder: s1, last: { ...s1, verb: 'claim', at: 1 }, named: [s1] }, ago)).toBe('session worker');
-    expect(boundText({ holder: s1, last: { ...s1, verb: 'comment', at: 1 } }, ago)).toBe('session worker · last comment by worker just now');
-    expect(boundText({ last: { session: 's2', name: '', verb: 'close', at: 1 }, named: [s1, { session: 's3', name: 'lead' }] }, ago)).toBe('last close by s2 just now · named by worker, lead');
+    expect(boundText({ last: { ...s1, verb: 'claim', at: 1 }, named: [s1] }, ago)).toBe('last call here: worker, claim, just now · named by worker');
+    expect(boundText({ last: { session: 's2', name: '', verb: 'close', at: 1 }, named: [s1, { session: 's3', name: 'lead' }] }, ago)).toBe('last call here: s2, close, just now · named by worker, lead');
+    expect(boundText({ named: [s1] }, ago)).toBe('named by worker');
   });
 });

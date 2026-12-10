@@ -7,42 +7,42 @@ history: records=Some(Claude) transcripts=Some((".claude/projects", 1)) interrup
   file macos sup=false mem=false claude-hooks-no-memory.json: 1404 bytes, fnv 2ed3fbc7a619617a
   file macos sup=false mem=false claude-mcp-no-memory.json: 119 bytes, fnv 47694bbccdd4e180
   file macos sup=false mem=false claude-plugin/.claude-plugin/plugin.json: 111 bytes, fnv 9f12a209fb7b00bf
-  file macos sup=false mem=false claude-plugin/skills/peers/SKILL.md: 8613 bytes, fnv 17df29c30ca8b907
+  file macos sup=false mem=false claude-plugin/skills/peers/SKILL.md: 8763 bytes, fnv 9eed6a2992eb3cb3
   file macos sup=false mem=false claude-plugin/skills/reporting/SKILL.md: 10398 bytes, fnv 9b41a0a0bcf54614
   file macos sup=false mem=true claude-hooks.json: 1429 bytes, fnv a47cf26d09944bf2
   file macos sup=false mem=true claude-mcp.json: 220 bytes, fnv 89536cd2e3c9cd2a
   file macos sup=false mem=true claude-plugin/.claude-plugin/plugin.json: 111 bytes, fnv 9f12a209fb7b00bf
-  file macos sup=false mem=true claude-plugin/skills/peers/SKILL.md: 8613 bytes, fnv 17df29c30ca8b907
+  file macos sup=false mem=true claude-plugin/skills/peers/SKILL.md: 8763 bytes, fnv 9eed6a2992eb3cb3
   file macos sup=false mem=true claude-plugin/skills/reporting/SKILL.md: 10398 bytes, fnv 9b41a0a0bcf54614
   file macos sup=true mem=false claude-supervisor-hooks-no-memory.json: 2521 bytes, fnv 590fceafb715821e
   file macos sup=true mem=false claude-supervisor-mcp-no-memory.json: 219 bytes, fnv 6424a669b0369f0c
   file macos sup=true mem=false claude-plugin/.claude-plugin/plugin.json: 111 bytes, fnv 9f12a209fb7b00bf
-  file macos sup=true mem=false claude-plugin/skills/peers/SKILL.md: 8613 bytes, fnv 17df29c30ca8b907
+  file macos sup=true mem=false claude-plugin/skills/peers/SKILL.md: 8763 bytes, fnv 9eed6a2992eb3cb3
   file macos sup=true mem=false claude-plugin/skills/reporting/SKILL.md: 10398 bytes, fnv 9b41a0a0bcf54614
   file macos sup=true mem=true claude-supervisor-hooks.json: 2546 bytes, fnv 448a20e533a15856
   file macos sup=true mem=true claude-supervisor-mcp.json: 320 bytes, fnv ff90f93bf5be5aca
   file macos sup=true mem=true claude-plugin/.claude-plugin/plugin.json: 111 bytes, fnv 9f12a209fb7b00bf
-  file macos sup=true mem=true claude-plugin/skills/peers/SKILL.md: 8613 bytes, fnv 17df29c30ca8b907
+  file macos sup=true mem=true claude-plugin/skills/peers/SKILL.md: 8763 bytes, fnv 9eed6a2992eb3cb3
   file macos sup=true mem=true claude-plugin/skills/reporting/SKILL.md: 10398 bytes, fnv 9b41a0a0bcf54614
   file windows sup=false mem=false claude-hooks-no-memory.json: 1416 bytes, fnv 007974182be9f58a
   file windows sup=false mem=false claude-mcp-no-memory.json: 119 bytes, fnv 47694bbccdd4e180
   file windows sup=false mem=false claude-plugin/.claude-plugin/plugin.json: 111 bytes, fnv 9f12a209fb7b00bf
-  file windows sup=false mem=false claude-plugin/skills/peers/SKILL.md: 8613 bytes, fnv 17df29c30ca8b907
+  file windows sup=false mem=false claude-plugin/skills/peers/SKILL.md: 8763 bytes, fnv 9eed6a2992eb3cb3
   file windows sup=false mem=false claude-plugin/skills/reporting/SKILL.md: 10398 bytes, fnv 9b41a0a0bcf54614
   file windows sup=false mem=true claude-hooks.json: 1441 bytes, fnv 802f6c0c912acde2
   file windows sup=false mem=true claude-mcp.json: 220 bytes, fnv 89536cd2e3c9cd2a
   file windows sup=false mem=true claude-plugin/.claude-plugin/plugin.json: 111 bytes, fnv 9f12a209fb7b00bf
-  file windows sup=false mem=true claude-plugin/skills/peers/SKILL.md: 8613 bytes, fnv 17df29c30ca8b907
+  file windows sup=false mem=true claude-plugin/skills/peers/SKILL.md: 8763 bytes, fnv 9eed6a2992eb3cb3
   file windows sup=false mem=true claude-plugin/skills/reporting/SKILL.md: 10398 bytes, fnv 9b41a0a0bcf54614
   file windows sup=true mem=false claude-supervisor-hooks-no-memory.json: 2533 bytes, fnv 022447b3394b0e6e
   file windows sup=true mem=false claude-supervisor-mcp-no-memory.json: 219 bytes, fnv 6424a669b0369f0c
   file windows sup=true mem=false claude-plugin/.claude-plugin/plugin.json: 111 bytes, fnv 9f12a209fb7b00bf
-  file windows sup=true mem=false claude-plugin/skills/peers/SKILL.md: 8613 bytes, fnv 17df29c30ca8b907
+  file windows sup=true mem=false claude-plugin/skills/peers/SKILL.md: 8763 bytes, fnv 9eed6a2992eb3cb3
   file windows sup=true mem=false claude-plugin/skills/reporting/SKILL.md: 10398 bytes, fnv 9b41a0a0bcf54614
   file windows sup=true mem=true claude-supervisor-hooks.json: 2558 bytes, fnv fc458506fd862d86
   file windows sup=true mem=true claude-supervisor-mcp.json: 320 bytes, fnv ff90f93bf5be5aca
   file windows sup=true mem=true claude-plugin/.claude-plugin/plugin.json: 111 bytes, fnv 9f12a209fb7b00bf
-  file windows sup=true mem=true claude-plugin/skills/peers/SKILL.md: 8613 bytes, fnv 17df29c30ca8b907
+  file windows sup=true mem=true claude-plugin/skills/peers/SKILL.md: 8763 bytes, fnv 9eed6a2992eb3cb3
   file windows sup=true mem=true claude-plugin/skills/reporting/SKILL.md: 10398 bytes, fnv 9b41a0a0bcf54614
   [bare]
     unix: Ok("exec claude --permission-mode acceptEdits '--allowedTools' 'mcp__mcr' 'mcp__mcr-memory' --mcp-config '/cfg/claude-mcp.json' --settings '/cfg/claude-hooks.json' --plugin-dir '/cfg/claude-plugin' --append-system-prompt '<PEER_NOTE>' --session-id 11111111-2222-3333-4444-555555555555 -- 'fix '\\''quoted'\\'' input'")

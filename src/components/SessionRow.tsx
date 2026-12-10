@@ -101,18 +101,18 @@ export function HostedRow({ hosted: h, label, tooltip = label, session, detail =
 }
 
 /**
- * What a session works on (MCR-427): the items its last task, report or wait
- * named, and the items of memory it holds a claim on. Text only: the row is a
- * button, so no link sits in it (the Work pane has the item's Jira link).
+ * What a session works on (MCR-427): its last work call through memory, as a
+ * dated event (never that it holds the item: memory says that), and the items
+ * its last task, report or wait named. Text only: the row is a button, so no
+ * link sits in it (the Work pane has the item's Jira link).
  */
 export function WorkRefs({ hosted: h }: { hosted: Hosted }) {
   const refs = h.harness?.refs ?? [];
-  const holds = h.holds ?? [];
-  const named = refs.filter(r => !holds.includes(r));
-  if (!refs.length && !holds.length) return null;
-  const text = [holds.length ? `holds ${holds.join(', ')}` : '', named.length ? `on ${named.join(', ')}` : ''].filter(Boolean).join(' · ');
+  const last = h.lastWork;
+  if (!refs.length && !last) return null;
+  const text = [last ? `last worked on ${last.ref} (${last.verb}, ${formatAge(last.at)})` : '', refs.length ? `on ${refs.join(', ')}` : ''].filter(Boolean).join(' · ');
   return <small className="hs-work-refs" title={[
-    holds.length ? `Claimed in memory by this session: ${holds.join(', ')}` : '',
+    last ? `Its last work call through memory: ${last.verb} on ${last.ref}, ${formatAge(last.at)}. Who holds it is memory's answer, in the Work pane` : '',
     refs.length ? `Named by its last task, report or wait: ${refs.join(', ')}` : '',
   ].filter(Boolean).join('\n')}>{text}</small>;
 }

@@ -62,12 +62,12 @@ export interface WorkSession { session: string; name: string }
 
 /**
  * What the service knows of an item from this app's sessions (MCR-427): the
- * session whose claim memory shows (`holder`, only while that claim is the
- * one it saw made), the last work call a session made on it, and the sessions
- * whose refs name it. Recorded under the sign-in of the answer it came with.
+ * last work call one of them made on it, with when it was sent, and the
+ * sessions whose refs, declared under this sign-in, name it. Dated events,
+ * never who holds it: memory's own row says that. Of the sign-in of the
+ * answer it came with.
  */
 export interface WorkBound {
-  holder?: WorkSession;
   last?: WorkSession & { verb: string; at: number };
   named?: WorkSession[];
 }
@@ -79,12 +79,8 @@ const sessionName = (s: WorkSession) => s.name || s.session;
 export function boundText(b: WorkBound | undefined, ago: (at: number) => string): string {
   if (!b) return '';
   const parts: string[] = [];
-  if (b.holder) parts.push(`session ${sessionName(b.holder)}`);
-  if (b.last && !(b.holder && b.last.session === b.holder.session && b.last.verb === 'claim')) {
-    parts.push(`last ${b.last.verb} by ${sessionName(b.last)} ${ago(b.last.at)}`);
-  }
-  const named = (b.named ?? []).filter(n => n.session !== b.holder?.session);
-  if (named.length) parts.push(`named by ${named.map(sessionName).join(', ')}`);
+  if (b.last) parts.push(`last call here: ${sessionName(b.last)}, ${b.last.verb}, ${ago(b.last.at)}`);
+  if (b.named?.length) parts.push(`named by ${b.named.map(sessionName).join(', ')}`);
   return parts.join(' · ');
 }
 

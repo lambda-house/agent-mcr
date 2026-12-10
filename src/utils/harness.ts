@@ -120,6 +120,8 @@ export interface Tracked {
   /** What it works on, as its last task, report or wait named it (MCR-427): `<project>/w-<N>` or `jira:<KEY>`, checked by the service; absent when none */
   refs?: string[];
 }
+/** A session's latest work call: on which item (`<project>/w-<N>`), what, when it was sent (ms), under which sign-in */
+export interface LastWork { ref: string; verb: string; at: number; signIn: string }
 /** A subagent a Claude session started, as its files show it (activity, not verified liveness). */
 export interface Subagent { id: string; description: string; agentType: string; model: string; started: number; lastActivity: number; finished?: boolean }
 /** A command the agent started in a shell and that is still running (from the process table). */
@@ -170,8 +172,12 @@ export interface Hosted {
   subagents?: Subagent[];
   /** What it registered that it waits for outside itself, oldest first */
   waits?: SessionWait[];
-  /** Work items of memory it holds a claim on, as the service saw it claim them under memory's sign-in now (MCR-427); absent when none */
-  holds?: string[];
+  /**
+   * Its latest work call through memory (MCR-427): a dated event, never who
+   * holds the item (memory's row says that). Of the sign-in it names, the one
+   * there was as the list was built; absent when none
+   */
+  lastWork?: LastWork;
 }
 
 /** How long an ended session stays in Live without an open report. */

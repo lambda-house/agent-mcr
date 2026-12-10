@@ -145,21 +145,23 @@ describe('Work pane', () => {
     expect(host.querySelector('[role="alert"]')?.textContent).toContain('could not be reached: timed out');
   });
 
-  it('names the sessions behind an item as text, and drops them with the rows at a change of sign-in (MCR-427)', async () => {
+  it('says this app\'s last call on an item and the sessions naming it, as text, beside memory\'s holder; dropped with the rows at a change of sign-in (MCR-427)', async () => {
     vi.mocked(harnessApi.work).mockResolvedValue({ ...project, bound: {
-      'w-2': { holder: { session: 's1', name: '<i>worker</i>' }, last: { session: 's1', name: '<i>worker</i>', verb: 'claim', at: 1 }, named: [{ session: 's1', name: '<i>worker</i>' }, { session: 's2', name: 'lead' }] },
+      'w-2': { last: { session: 's1', name: '<i>worker</i>', verb: 'claim', at: 1 }, named: [{ session: 's2', name: 'lead' }] },
       'w-1': { last: { session: 's3', name: '', verb: 'comment', at: 1 } },
     } });
     await act(async () => root.render(<WorkPanel/>)); await flush();
     const line = (id: string) => rowOf(id).querySelector('.hs-work-bound');
-    expect(line('w-2')?.textContent).toBe('session <i>worker</i> · named by lead');
-    expect(line('w-1')?.textContent).toBe('last comment by s3 just now');
+    expect(line('w-2')?.textContent).toBe('last call here: <i>worker</i>, claim, just now · named by lead');
+    // Who holds it is memory's, as memory gave it
+    expect(rowOf('w-2').textContent).toContain('held by Claude Code (mcr-426)');
+    expect(line('w-1')?.textContent).toBe('last call here: s3, comment, just now');
     expect(line('w-3')).toBeNull();
     // Text, and no link or control of its own
     expect(rowOf('w-2').querySelector('i')).toBeNull();
     expect(line('w-2')!.querySelector('a, button')).toBeNull();
     // Another sign-in: rows and sessions go together
-    vi.mocked(harnessApi.work).mockResolvedValue({ ...project, signIn: 'run-b:0', bound: { 'w-2': { holder: { session: 's9', name: 'other' } } } });
+    vi.mocked(harnessApi.work).mockResolvedValue({ ...project, signIn: 'run-b:0', bound: { 'w-2': { last: { session: 's9', name: 'other', verb: 'claim', at: 1 } } } });
     await act(async () => { await refreshWork(); }); await flush();
     expect(host.querySelector('.hs-work-bound')).toBeNull();
     expect(host.textContent).not.toContain('worker');
