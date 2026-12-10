@@ -81,9 +81,10 @@ function Opened({ project, id, signIn }: { project: string; id: string; signIn?:
     let live = true;
     harnessApi.workItem(project, id, signIn ?? '').then(r => {
       if (!live) return;
-      // Read under another sign-in than the rows around it: none of it is shown, and the rows are read again
-      if (r.state === 'ok' && r.signIn !== signIn) {
-        setError('Memory’s sign-in changed: the project is read again');
+      // Read, or asked, under another sign-in than the rows around it: none of it is
+      // shown, the rows (and this opened row with them) go, and they are read again
+      if (r.state === 'changed' || (r.state === 'ok' && r.signIn !== signIn)) {
+        useWork.setState({ answer: null, error: '' });
         void refreshWork();
         return;
       }

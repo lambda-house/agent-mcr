@@ -167,6 +167,21 @@ describe('Work pane', () => {
     expect(vi.mocked(harnessApi.work).mock.calls.length).toBeGreaterThan(reads);
   });
 
+  it('drops its rows and reads them again when the service says the row was opened under another sign-in', async () => {
+    vi.mocked(harnessApi.work).mockResolvedValue({ ...project, signIn: 'run-a:1' });
+    vi.mocked(harnessApi.workItem).mockResolvedValue({ state: 'changed', memory: 'mcr-agents', project: 'main' });
+    await act(async () => root.render(<WorkPanel/>)); await flush();
+    // The next read is slow: until it comes, none of the earlier rows stays on screen
+    let answer: (v: typeof project) => void = () => {};
+    vi.mocked(harnessApi.work).mockReturnValue(new Promise(r => { answer = r; }));
+    const reads = vi.mocked(harnessApi.work).mock.calls.length;
+    await act(async () => rowOf('w-1').querySelector('button')!.click()); await flush();
+    expect(host.querySelector('.hs-work-opened')).toBeNull();
+    expect(host.textContent).not.toContain('Ready one');
+    expect(vi.mocked(harnessApi.work).mock.calls.length).toBe(reads + 1);
+    await act(async () => answer({ ...project, signIn: 'run-b:2' })); await flush();
+  });
+
   it('shows no rows of an earlier read once a read fails', async () => {
     await act(async () => root.render(<WorkPanel/>)); await flush();
     expect(host.querySelectorAll('[role="group"]').length).toBe(5);

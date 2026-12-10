@@ -36,6 +36,8 @@ export interface WorkWhy {
 
 /** A memory that cannot be asked is a state, not an error */
 export type WorkAway = { state: 'off' | 'not_connected' | 'signed_out'; memory: string; project: string };
+/** A row opened under another sign-in than its rows were read with: the rows are dropped and read again */
+export type WorkChanged = { state: 'changed'; memory: string; project: string };
 
 export interface WorkProject {
   state: 'ok';

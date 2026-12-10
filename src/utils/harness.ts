@@ -3,7 +3,7 @@ export { tildePath } from './paths';
 import { Channel, invoke } from '@tauri-apps/api/core';
 import type { Platform } from './platform';
 import type { TileColour } from './tileColours';
-import type { WorkAway, WorkItem, WorkProject } from './work';
+import type { WorkAway, WorkChanged, WorkItem, WorkProject } from './work';
 import { agentInfo, setAgents, type AgentInfo } from './agents';
 
 /** A launch profile held by the backend; the webview can only pick one by id. Every agent is on (MCR-406). */
@@ -808,7 +808,7 @@ export const harnessApi = {
   work: (project: string) => invoke<WorkProject | WorkAway>('harness_work', { project }),
   /** One item of it, when its row is opened (`work_show`) */
   /** `signIn`: the one the row was read under; memory is asked under that one only */
-  workItem: (project: string, id: string, signIn: string) => invoke<WorkItem | WorkAway>('harness_work_item', { project, id, signIn }),
+  workItem: (project: string, id: string, signIn: string) => invoke<WorkItem | WorkAway | WorkChanged>('harness_work_item', { project, id, signIn }),
   /**
    * The cockpit: published tracks and actions with the service's own facts; `CockpitPanel` shows it over the Supervisor's terminal.
    * `session`: its board, that session's part and those of the sessions below it, as the session itself reads it

@@ -302,16 +302,20 @@ pub fn read(memory: &Memory, req: &Value) -> Result<Value, String> {
     if let Some(kept) = kept(sign_in) {
         return kept;
     }
-    let answer = match asked(memory, &project, until) {
+    // Asked under the sign-in it was looked up under, after the wait: a sign-in
+    // since then gets nothing of it (`read_for_app_under`)
+    let asked = asked(memory, &project, until, sign_in);
+    // Read across a disconnect or another sign-in: not shown and not kept, under
+    // either, and said so whatever the read answered
+    if memory.sign_in_number() != sign_in {
+        return Err(CHANGED.into());
+    }
+    let answer = match asked {
         // Memory that cannot be asked says so at once, every time
         Ok(Err(state)) => return Ok(state),
         Ok(Ok(answer)) => Ok(answer),
         Err(error) => Err(error),
     };
-    // Read across a disconnect or another sign-in: not shown and not kept, under either
-    if memory.sign_in_number() != sign_in {
-        return Err(CHANGED.into());
-    }
     let answer = answer.map(|mut a| {
         // Which sign-in it was read under, so the page closes what it opened under another
         a["signIn"] = json!(identity(sign_in));
@@ -348,19 +352,23 @@ fn identity(sign_in: u64) -> String {
     format!("{}:{sign_in}", RUN.get_or_init(crate::runner::random_id))
 }
 
-const ROWS_CHANGED: &str = "Memory's sign-in changed since these rows were read: open the row again once they are read again";
+/// The answer for a row whose rows were read under another sign-in: the page
+/// drops the rows and reads them again
+fn rows_changed(project: &str) -> Value {
+    json!({"state": "changed", "memory": DEFAULT_MEMORY, "project": project})
+}
 
 const CHANGED: &str = "Memory's sign-in changed while the project was read: it is read again at the next look";
 
 /// The two reads, one after the other, both answered by `until`, and the
 /// answer made of them; `Ok(Err(state))` for a memory that cannot be asked
-fn asked(memory: &Memory, project: &str, until: Instant) -> Result<Result<Value, Value>, String> {
+fn asked(memory: &Memory, project: &str, until: Instant, sign_in: u64) -> Result<Result<Value, Value>, String> {
     let list_args = json!({"memory": DEFAULT_MEMORY, "project": project, "status": "all", "limit": MAX_ITEMS});
     let blocked_args = json!({"memory": DEFAULT_MEMORY, "project": project});
     let left = || until.saturating_duration_since(Instant::now());
-    let list = within(until, || memory.read_for_app("work_list", list_args, left()));
+    let list = within(until, || memory.read_for_app_under("work_list", list_args, left(), sign_in));
     let blocked = match &list {
-        Ok(_) => within(until, || memory.read_for_app("work_blocked", blocked_args, left())),
+        Ok(_) => within(until, || memory.read_for_app_under("work_blocked", blocked_args, left(), sign_in)),
         // Not asked once the first read failed
         Err(_) => Ok(Value::Null),
     };
@@ -432,17 +440,20 @@ pub fn item(memory: &Memory, req: &Value) -> Result<Value, String> {
     // The sign-in the row was read under (`signIn` of its project): asked under
     // that one only, and nothing memory says, answer or error, is given under another
     let rows_under = req["signIn"].as_str().unwrap_or("");
-    let sign_in = memory.sign_in_number();
-    if identity(sign_in) != rows_under {
-        return Err(ROWS_CHANGED.into());
-    }
     let until = Instant::now() + WAIT;
     let Some(_one) = memory.work.one_read(until) else {
         return Err("Memory is still answering an earlier read: open the item again".into());
     };
-    let answer = within(until, || memory.read_for_app(TOOL, json!({"memory": DEFAULT_MEMORY, "project": project, "id": id}), until.saturating_duration_since(Instant::now())));
+    // Looked at after the wait for the turn, and the call is made under that
+    // sign-in only, to its credentials, a renewal's included: one that comes
+    // since gets nothing, not even the item's id (`read_for_app_under`)
+    let sign_in = memory.sign_in_number();
+    if identity(sign_in) != rows_under {
+        return Ok(rows_changed(&project));
+    }
+    let answer = within(until, || memory.read_for_app_under(TOOL, json!({"memory": DEFAULT_MEMORY, "project": project, "id": id}), until.saturating_duration_since(Instant::now()), sign_in));
     if memory.sign_in_number() != sign_in {
-        return Err(ROWS_CHANGED.into());
+        return Ok(rows_changed(&project));
     }
     let shown = match answer {
         Err(fail) => return away(&fail, &project).ok_or_else(|| failed("The item could not be read", fail)),
@@ -456,9 +467,15 @@ pub fn item(memory: &Memory, req: &Value) -> Result<Value, String> {
     // The row already shows the rest; the issue's "opening a row reads work_show
     // (body, comments, links)": the body, never the close reason
     let item = json!({"id": raw["id"], "body": text(&raw["body"], BODY_MAX)});
-    let comments = shown["comments"].as_array().cloned().unwrap_or_default();
+    // A list that is there and is no list is refused, not read as empty
+    let list = |field: &str| match &shown[field] {
+        Value::Null => Ok(Vec::new()),
+        Value::Array(all) => Ok(all.clone()),
+        _ => Err(malformed(TOOL, &format!("{field} that are no list"))),
+    };
+    let comments = list("comments")?;
     let earlier = comments.len().saturating_sub(COMMENTS_MAX);
-    let links: Vec<Value> = shown["links"].as_array().map(|l| l.iter().take(LINKS_MAX).map(|l| json!({"from": text(&l["from"], 120), "kind": text(&l["kind"], 40), "to": text(&l["to"], 120)})).collect()).unwrap_or_default();
+    let links: Vec<Value> = Some(list("links")?).map(|l| l.iter().take(LINKS_MAX).map(|l| json!({"from": text(&l["from"], 120), "kind": text(&l["kind"], 40), "to": text(&l["to"], 120)})).collect()).unwrap_or_default();
     Ok(json!({
         "state": "ok",
         "memory": DEFAULT_MEMORY,
@@ -655,8 +672,8 @@ mod tests {
         rig.sign_in();
         let asked = rig.calls("work_show").len();
         for under in [json!(rows_under), json!("another-run:0"), Value::Null] {
-            let error = item(&rig.memory, &json!({"project": "main", "id": "w-12", "signIn": under})).unwrap_err();
-            assert_eq!(error, ROWS_CHANGED);
+            let answer = item(&rig.memory, &json!({"project": "main", "id": "w-12", "signIn": under})).unwrap();
+            assert_eq!(answer, rows_changed("main"));
         }
         assert_eq!(rig.calls("work_show").len(), asked);
         // The sign-in changes while memory answers: neither its refusal nor its error text is given
@@ -675,12 +692,56 @@ mod tests {
             let answer = reading.join().unwrap();
             assert!(!format!("{answer:?}").contains("other account"), "{answer:?}");
             if change {
-                assert_eq!(answer.unwrap_err(), ROWS_CHANGED);
+                assert_eq!(answer.unwrap(), rows_changed("main"));
             } else {
                 rig.sign_in();
             }
         }
         rig.slow_tool("work_show", Duration::ZERO);
+    }
+
+    #[test]
+    fn a_row_opened_while_another_read_asks_sends_nothing_to_a_sign_in_that_came_meanwhile() {
+        let rig = connected();
+        rig.memory.work.fresh.store(0, Ordering::Relaxed);
+        // A read of the rows holds the turn; the row is opened under account A and waits for it
+        rig.slow_tool("work_list", Duration::from_millis(600));
+        let memory = rig.memory.clone();
+        let rows = std::thread::spawn(move || read(&memory, &json!({"project": "main"})));
+        std::thread::sleep(Duration::from_millis(100));
+        let memory = rig.memory.clone();
+        let req = opened(&rig, "w-12");
+        let row = std::thread::spawn(move || item(&memory, &req));
+        std::thread::sleep(Duration::from_millis(100));
+        // Account B connects while the row waits
+        rig.memory.disconnect();
+        rig.sign_in();
+        let b_from = rig.calls("work_show").len();
+        let _ = rows.join().unwrap();
+        assert_eq!(row.join().unwrap().unwrap(), rows_changed("main"));
+        rig.slow_tool("work_list", Duration::ZERO);
+        // B got no work_show, so neither A's project nor A's item id
+        assert_eq!(rig.calls("work_show").len(), b_from);
+        assert_eq!(b_from, 0);
+        // The rows read meanwhile were not shown either; read again, they are B's
+        assert_eq!(read(&rig.memory, &json!({"project": "main"})).unwrap()["state"], "ok");
+    }
+
+    #[test]
+    fn an_opened_item_with_comments_or_links_that_are_no_lists_is_refused() {
+        let rig = connected();
+        let item_ok = json!({"id": "w-12", "title": "t", "status": "open", "labels": []});
+        for (field, value) in [("comments", json!("none")), ("comments", json!({"a": 1})), ("links", json!(3)), ("links", json!("w-21"))] {
+            let mut shown = json!({"item": item_ok, "comments": [], "links": []});
+            shown[field] = value;
+            rig.answer("work_show", ok(shown));
+            let error = item(&rig.memory, &opened(&rig, "w-12")).unwrap_err();
+            assert!(error.contains(&format!("{field} that are no list")), "{error}");
+        }
+        // Not there at all: none
+        rig.answer("work_show", ok(json!({"item": item_ok})));
+        let shown = item(&rig.memory, &opened(&rig, "w-12")).unwrap();
+        assert_eq!((shown["comments"].clone(), shown["links"].clone()), (json!([]), json!([])));
     }
 
     #[test]
