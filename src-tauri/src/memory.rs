@@ -1744,7 +1744,15 @@ impl Memory {
             return Err(Fail::KeychainQuestion);
         }
         match self.backend.call_tool_under(name, args, wait, sign_in) {
-            told @ (Ok(_) | Err(Fail::KeychainQuestion)) => self.noted(told),
+            // Noted only for the sign-in that made the read, looked at in one step
+            // with a sign-in or a disconnect (`keeping`, tried, never waited for:
+            // one under way may hold it over the vault): an answer that comes after
+            // another sign-in leaves its status alone (review round 8 P3). When
+            // `keeping` is busy nothing is noted; the next read notes it
+            told @ (Ok(_) | Err(Fail::KeychainQuestion)) => match self.link.keeping.try_lock() {
+                Ok(_kept) if self.link.epoch() == sign_in => self.noted(told),
+                _ => told,
+            },
             other => other,
         }
     }
@@ -2347,6 +2355,8 @@ pub(crate) mod tests {
         sent: Vec<String>,
         /// The next refusal of a token (401) is answered only once let go, after saying it came (`Rig::hold_refusal`)
         hold_refusal: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+        /// The next call of one tool is answered as it arrives, and the answer given only once let go (`Rig::hold_tool`)
+        hold_tool: Option<(String, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     }
 
     impl World {
@@ -2522,6 +2532,14 @@ pub(crate) mod tests {
             return None;
         }
         let out = route(world, req);
+        if req.path == "/mcp" {
+            let tool = serde_json::from_slice::<Value>(&req.body).ok().and_then(|m| m["params"]["name"].as_str().map(str::to_string));
+            let held = lock(world).hold_tool.take_if(|(name, _, _)| tool.as_deref() == Some(name.as_str()));
+            if let Some((_, came, go)) = held {
+                let _ = came.send(());
+                let _ = go.recv();
+            }
+        }
         if req.path == "/mcp" && out.status == 401 {
             let held = lock(world).hold_refusal.take();
             if let Some((came, go)) = held {
@@ -2860,6 +2878,15 @@ pub(crate) mod tests {
             let (came, heard) = std::sync::mpsc::channel();
             let (go, wait) = std::sync::mpsc::channel();
             lock(&self.world).hold_refusal = Some((came, wait));
+            (heard, go)
+        }
+        /// The next call of the tool `name` is answered as it arrives (its
+        /// token looked at then), and the answer given only once `go` is sent
+        /// or dropped; `came` hears it arrive
+        pub(crate) fn hold_tool(&self, name: &str) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+            let (came, heard) = std::sync::mpsc::channel();
+            let (go, wait) = std::sync::mpsc::channel();
+            lock(&self.world).hold_tool = Some((name.to_string(), came, wait));
             (heard, go)
         }
         /// Holds the renewal's turn, as an ordinary token lookup does while it runs
@@ -3828,6 +3855,32 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(renewals(), before + 1, "the worker gave up its turn");
+    }
+
+    /// MCR-426 review round 8 P3: a Work read answered after another sign-in
+    /// came changes nothing of that sign-in's status: A's late success does
+    /// not clear a warning about B
+    #[test]
+    fn a_late_answer_under_one_sign_in_leaves_the_next_ones_status_alone() {
+        let rig = Rig::new();
+        rig.sign_in();
+        rig.answer("work_list", json!({"content": [], "structuredContent": {"items": []}, "isError": false}));
+        let a = rig.memory.sign_in_number();
+        assert!(rig.memory.read_for_app_under("work_list", json!({}), Duration::from_secs(2), a).is_ok());
+        // A's read is answered as it arrives; the answer comes back after B signed in
+        let (came, go) = rig.hold_tool("work_list");
+        let memory = rig.memory.clone();
+        let read = std::thread::spawn(move || memory.read_for_app_under("work_list", json!({}), Duration::from_secs(10), a));
+        came.recv().unwrap();
+        rig.memory.disconnect();
+        rig.sign_in();
+        rig.memory.link.problem(&Fail::Unreachable("B's trouble".into()));
+        go.send(()).unwrap();
+        assert!(read.join().unwrap().is_ok());
+        assert_eq!(rig.memory.status()["problem"]["kind"], "unreachable", "{}", rig.memory.status());
+        // B's own success clears it, as before
+        assert!(rig.memory.read_for_app_under("work_list", json!({}), Duration::from_secs(2), rig.memory.sign_in_number()).is_ok());
+        assert!(rig.memory.status()["problem"].is_null());
     }
 
     #[test]

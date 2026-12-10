@@ -8469,6 +8469,7 @@ impl Harness {
             "memory_disconnect" => Ok(self.memory.disconnect()),
             // The Work pane (MCR-426): a work-graph project of memory, read only (work.rs)
             "work" => crate::work::read(&self.memory, req),
+            "work_sign_in" => crate::work::sign_in_now(&self.memory),
             "work_item" => crate::work::item(&self.memory, req),
             // Memory is a preview the person turns on and off (MCR-246); off ends a sign-in
             "memory_switch" => match req["on"].as_bool() {
@@ -14965,7 +14966,12 @@ mod tests {
         let dir = state_dir(None);
         let mut h = Harness::open(&dir);
         h.memory = rig.memory.clone();
-        let answer = h.control(&json!({"op": "work", "project": "teob-lean"})).unwrap();
+        // Without the sign-in the project was chosen under, memory is asked nothing
+        assert_eq!(h.control(&json!({"op": "work", "project": "teob-lean"})).unwrap()["state"], "changed");
+        assert!(rig.calls("work_list").is_empty());
+        let signed = h.control(&json!({"op": "work_sign_in"})).unwrap();
+        assert_eq!(signed["state"], "ok");
+        let answer = h.control(&json!({"op": "work", "project": "teob-lean", "signIn": signed["signIn"]})).unwrap();
         assert_eq!((answer["state"].as_str(), answer["memory"].as_str(), answer["project"].as_str()), (Some("ok"), Some("mcr-agents"), Some("teob-lean")));
         assert_eq!(rig.calls("work_list")[0]["memory"], "mcr-agents");
         assert!(h.control(&json!({"op": "work_item", "project": "teob-lean", "id": "w 1"})).is_err());

@@ -72,7 +72,7 @@ pub struct Cache {
     fresh: AtomicU64,
     /// How long a failure is said again, ms (`AFTER_FAIL`; tests shorten it)
     after_fail: AtomicU64,
-    /// How many reads wait for their turn (`one_read`), for the tests to wait on
+    /// How many reads found the turn taken and wait for it (`one_read`), for the tests to wait on
     #[cfg(test)]
     pub(crate) waiting: AtomicU64,
 }
@@ -100,18 +100,28 @@ struct Kept {
 impl Cache {
     /// The right to ask memory for the app, waited for until `until`
     fn one_read(&self, until: Instant) -> Option<std::sync::MutexGuard<'_, ()>> {
+        // Counted once the turn was found taken, until the wait ends
         #[cfg(test)]
-        self.waiting.fetch_add(1, Ordering::SeqCst);
+        let mut met = false;
         let turn = loop {
             match self.reading.try_lock() {
                 Ok(held) => break Some(held),
                 Err(std::sync::TryLockError::Poisoned(e)) => break Some(e.into_inner()),
                 Err(std::sync::TryLockError::WouldBlock) if Instant::now() >= until => break None,
-                Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    #[cfg(test)]
+                    if !met {
+                        met = true;
+                        self.waiting.fetch_add(1, Ordering::SeqCst);
+                    }
+                    std::thread::sleep(Duration::from_millis(10))
+                }
             }
         };
         #[cfg(test)]
-        self.waiting.fetch_sub(1, Ordering::SeqCst);
+        if met {
+            self.waiting.fetch_sub(1, Ordering::SeqCst);
+        }
         turn
     }
     fn get(&self, sign_in: u64, project: &str) -> Option<Result<Value, String>> {
@@ -310,11 +320,12 @@ pub fn read(memory: &Memory, req: &Value) -> Result<Value, String> {
         return away(&fail, &project).ok_or_else(|| failed("The project could not be read", fail));
     }
     let sign_in = memory.sign_in_number();
-    // The sign-in the page chose the project under: under another, memory is
-    // asked nothing and nothing kept is given (review 19220 P2). None named: a
-    // project just chosen, read under the sign-in there is
-    let chosen = &req["signIn"];
-    if !(chosen.is_null() || *chosen == "") && chosen.as_str() != Some(identity(sign_in).as_str()) {
+    // The sign-in the page chose the project under, which it binds a choice to
+    // before keeping or reading it (`sign_in_now`). Under another, or none, as
+    // from a page that lost it, memory is asked nothing and nothing kept is
+    // given: a read is never taken as a fresh choice under the sign-in there
+    // is (review 19220 P2, round 8)
+    if req["signIn"].as_str() != Some(identity(sign_in).as_str()) {
         return Ok(rows_changed(&project));
     }
     let kept = |sign_in| kept_under(memory, sign_in, &project);
@@ -377,6 +388,16 @@ fn within(until: Instant, call: impl FnOnce() -> Result<Value, Fail>) -> Result<
 fn identity(sign_in: u64) -> String {
     static RUN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     format!("{}:{sign_in}", RUN.get_or_init(crate::runner::random_id))
+}
+
+/// The sign-in the page binds a project it chooses to, before it keeps or
+/// reads it (op `work_sign_in`): this run of the service and its sign-in
+/// number, or the state of a memory that cannot be asked. Asks memory nothing
+pub fn sign_in_now(memory: &Memory) -> Result<Value, String> {
+    if let Err(fail) = memory.app_connected() {
+        return away(&fail, "").ok_or_else(|| failed("Memory's sign-in could not be looked up", fail));
+    }
+    Ok(json!({"state": "ok", "memory": DEFAULT_MEMORY, "signIn": identity(memory.sign_in_number())}))
 }
 
 /// The answer for a read or a row under another sign-in than the page's: the
@@ -500,9 +521,22 @@ pub fn item(memory: &Memory, req: &Value) -> Result<Value, String> {
         Some(Value::Array(all)) => Ok(all.clone()),
         Some(_) => Err(malformed(TOOL, &format!("{field} that are no list"))),
     };
+    // Each entry too (review round 8 P3): a comment is an object with its text,
+    // and who wrote it as text if said; a link an object with its two ends and
+    // its kind as text. Anything else is refused, never shown as blank or "null"
     let comments = list("comments")?;
+    if !comments.iter().all(|c| c["text"].is_string() && (c["by"].is_null() || c["by"].is_string())) {
+        return Err(malformed(TOOL, "a comment without its text"));
+    }
     let earlier = comments.len().saturating_sub(COMMENTS_MAX);
-    let links: Vec<Value> = Some(list("links")?).map(|l| l.iter().take(LINKS_MAX).map(|l| json!({"from": text(&l["from"], 120), "kind": text(&l["kind"], 40), "to": text(&l["to"], 120)})).collect()).unwrap_or_default();
+    let links = list("links")?
+        .iter()
+        .take(LINKS_MAX)
+        .map(|l| match (l["from"].as_str(), l["kind"].as_str(), l["to"].as_str()) {
+            (Some(from), Some(kind), Some(to)) => Ok(json!({"from": cut(from, 120), "kind": cut(kind, 40), "to": cut(to, 120)})),
+            _ => Err(malformed(TOOL, "a link without its two ends and its kind")),
+        })
+        .collect::<Result<Vec<_>, String>>()?;
     Ok(json!({
         "state": "ok",
         "memory": DEFAULT_MEMORY,
@@ -573,13 +607,13 @@ mod tests {
     #[test]
     fn the_project_is_read_from_the_memory_named_with_bodies_left_out() {
         let rig = connected();
-        let answer = read(&rig.memory, &json!({"project": "main"})).unwrap();
+        let answer = read_now(&rig.memory, &json!({"project": "main"})).unwrap();
         assert_eq!(answer["state"], "ok", "{answer}");
         // The default memory is named by the service itself: it is added to agents' calls only
         assert_eq!(rig.calls("work_list"), vec![json!({"memory": "mcr-agents", "project": "main", "status": "all", "limit": 1000})]);
         assert_eq!(rig.calls("work_blocked"), vec![json!({"memory": "mcr-agents", "project": "main"})]);
         // A memory the page names is not taken: the service reads its own
-        let other = read(&rig.memory, &json!({"project": "teob-lean", "memory": "worker/w1"})).unwrap();
+        let other = read_now(&rig.memory, &json!({"project": "teob-lean", "memory": "worker/w1"})).unwrap();
         assert_eq!(other["memory"], "mcr-agents");
         assert_eq!(rig.calls("work_list")[1]["memory"], "mcr-agents");
         assert_eq!(rig.calls("work_blocked")[1]["memory"], "mcr-agents");
@@ -606,22 +640,22 @@ mod tests {
     #[test]
     fn an_answer_is_kept_thirty_seconds_for_its_sign_in_memory_and_project() {
         let rig = connected();
-        let first = read(&rig.memory, &json!({"project": "main"})).unwrap();
-        let again = read(&rig.memory, &json!({"project": " main "})).unwrap();
+        let first = read_now(&rig.memory, &json!({"project": "main"})).unwrap();
+        let again = read_now(&rig.memory, &json!({"project": " main "})).unwrap();
         assert_eq!(first, again);
         assert_eq!((rig.calls("work_list").len(), rig.calls("work_blocked").len()), (1, 1));
         // Another project is asked for
-        read(&rig.memory, &json!({"project": "teob-lean"})).unwrap();
+        read_now(&rig.memory, &json!({"project": "teob-lean"})).unwrap();
         assert_eq!(rig.calls("work_list").len(), 2);
         // A new sign-in asks again: it may reach other memories
         rig.memory.disconnect();
-        assert_eq!(read(&rig.memory, &json!({"project": "main"})).unwrap()["state"], "not_connected");
+        assert_eq!(read_now(&rig.memory, &json!({"project": "main"})).unwrap()["state"], "not_connected");
         rig.sign_in();
-        read(&rig.memory, &json!({"project": "main"})).unwrap();
+        read_now(&rig.memory, &json!({"project": "main"})).unwrap();
         assert_eq!(rig.calls("work_list").len(), 3);
         // Once it is no longer fresh, memory is asked again
         rig.memory.work.fresh.store(0, Ordering::Relaxed);
-        read(&rig.memory, &json!({"project": "main"})).unwrap();
+        read_now(&rig.memory, &json!({"project": "main"})).unwrap();
         assert_eq!(rig.calls("work_list").len(), 4);
     }
 
@@ -629,11 +663,11 @@ mod tests {
     fn a_memory_that_is_off_or_not_connected_is_a_state_and_asks_nothing() {
         let rig = Rig::new();
         project(&rig);
-        let answer = read(&rig.memory, &json!({"project": "main"})).unwrap();
+        let answer = read_now(&rig.memory, &json!({"project": "main"})).unwrap();
         assert_eq!(answer, json!({"state": "not_connected", "memory": "mcr-agents", "project": "main"}));
         assert_eq!(item(&rig.memory, &json!({"project": "main", "id": "w-1"})).unwrap()["state"], "not_connected");
         rig.memory.switch(false);
-        assert_eq!(read(&rig.memory, &json!({"project": "main"})).unwrap()["state"], "off");
+        assert_eq!(read_now(&rig.memory, &json!({"project": "main"})).unwrap()["state"], "off");
         assert!(rig.calls("work_list").is_empty() && rig.calls("work_show").is_empty());
     }
 
@@ -655,20 +689,20 @@ mod tests {
     fn a_failing_remote_is_an_error_said_again_for_ten_seconds() {
         let rig = connected();
         rig.answer("work_blocked", json!({"content": [{"type": "text", "text": "no such project"}], "isError": true}));
-        let error = read(&rig.memory, &json!({"project": "main"})).unwrap_err();
+        let error = read_now(&rig.memory, &json!({"project": "main"})).unwrap_err();
         assert!(error.contains("no such project"), "{error}");
         // A pane that polls does not ask a failing service again at once
-        assert_eq!(read(&rig.memory, &json!({"project": "main"})).unwrap_err(), error);
+        assert_eq!(read_now(&rig.memory, &json!({"project": "main"})).unwrap_err(), error);
         assert_eq!(rig.calls("work_blocked").len(), 1);
         rig.memory.work.after_fail.store(0, Ordering::Relaxed);
         // An answer of another shape
         rig.answer("work_blocked", json!({"content": [{"type": "text", "text": "17 blocked"}], "isError": false}));
-        assert!(read(&rig.memory, &json!({"project": "main"})).unwrap_err().contains("shape"));
+        assert!(read_now(&rig.memory, &json!({"project": "main"})).unwrap_err().contains("shape"));
         rig.answer("work_blocked", ok(json!({"items": []})));
-        assert!(read(&rig.memory, &json!({"project": "main"})).unwrap_err().contains("work_blocked with no list"));
+        assert!(read_now(&rig.memory, &json!({"project": "main"})).unwrap_err().contains("work_blocked with no list"));
         // Once memory answers, it is read
         project(&rig);
-        assert_eq!(read(&rig.memory, &json!({"project": "main"})).unwrap()["state"], "ok");
+        assert_eq!(read_now(&rig.memory, &json!({"project": "main"})).unwrap()["state"], "ok");
         assert_eq!(rig.calls("work_list").len(), 4);
     }
 
@@ -677,12 +711,21 @@ mod tests {
         let rig = connected();
         rig.hang(true);
         let start = Instant::now();
-        let error = read(&rig.memory, &json!({"project": "main"})).unwrap_err();
+        let error = read_now(&rig.memory, &json!({"project": "main"})).unwrap_err();
         // Both reads share one wait, inside the control client's ten seconds
         assert!(start.elapsed() < WAIT + Duration::from_millis(1500), "{:?}", start.elapsed());
         assert!(error.starts_with("The project's items could not be read") || error.starts_with("What the project's items wait for"), "{error}");
         assert_eq!(rig.memory.status()["state"], "connected");
         rig.hang(false);
+    }
+
+    /// `read` as the page asks it: under the sign-in there is now, unless the request names one
+    fn read_now(memory: &Memory, req: &Value) -> Result<Value, String> {
+        let mut req = req.clone();
+        if req.get("signIn").is_none() {
+            req["signIn"] = json!(identity(memory.sign_in_number()));
+        }
+        read(memory, &req)
     }
 
     /// Wait for `done`, for five seconds at most
@@ -740,25 +783,25 @@ mod tests {
     fn a_row_opened_while_another_read_asks_sends_nothing_to_a_sign_in_that_came_meanwhile() {
         let rig = connected();
         rig.memory.work.fresh.store(0, Ordering::Relaxed);
-        // A read of the rows holds the turn (its work_list is out); the row is opened under account A
-        rig.slow_tool("work_list", Duration::from_millis(1500));
+        // A read of the rows holds the turn: its work_list is held at the service through the switch
+        let (came, go) = rig.hold_tool("work_list");
         let memory = rig.memory.clone();
-        let rows = std::thread::spawn(move || read(&memory, &json!({"project": "main"})));
-        until(|| rig.sent("work_list") == 1);
+        let rows = std::thread::spawn(move || read_now(&memory, &json!({"project": "main"})));
+        came.recv().unwrap();
+        // The row is opened under account A; B connects only once it has met the rows' read at the turn
         let memory = rig.memory.clone();
         let req = opened(&rig, "w-12");
         let row = std::thread::spawn(move || item(&memory, &req));
-        // Account B connects only once the row waits for the turn (review 19220 P3)
         until(|| rig.memory.work.waiting.load(Ordering::SeqCst) == 1);
         rig.memory.disconnect();
         rig.sign_in();
+        go.send(()).unwrap();
         let _ = rows.join().unwrap();
         assert_eq!(row.join().unwrap().unwrap(), rows_changed("main"));
-        rig.slow_tool("work_list", Duration::ZERO);
         // Nothing of the row reached the memory service, with B's token or A's: counted before authentication
         assert_eq!(rig.sent("work_show"), 0);
         // The rows read meanwhile were not shown either; read again, they are B's
-        assert_eq!(read(&rig.memory, &json!({"project": "main"})).unwrap()["state"], "ok");
+        assert_eq!(read_now(&rig.memory, &json!({"project": "main"})).unwrap()["state"], "ok");
     }
 
     #[test]
@@ -779,6 +822,14 @@ mod tests {
             rig.answer("work_show", ok(shown));
             let error = item(&rig.memory, &opened(&rig, "w-12")).unwrap_err();
             assert!(error.contains(&format!("{field} that are no list")), "{error}");
+        }
+        // Each entry is checked too (review round 8 P3): a link is an object with its
+        // two ends and its kind as text, a comment an object with its text
+        for (field, value) in [("links", json!([null])), ("links", json!([{"from": "w-12", "kind": "blocks"}])), ("links", json!(["w-12 blocks w-21"])), ("comments", json!(["a scalar"])), ("comments", json!([{"by": "Codex"}])), ("comments", json!([{"text": "t", "by": 3}]))] {
+            let mut shown = json!({"item": item_ok, "comments": [], "links": []});
+            shown[field] = value.clone();
+            rig.answer("work_show", ok(shown));
+            assert!(item(&rig.memory, &opened(&rig, "w-12")).is_err(), "{field}: {value}");
         }
         // Not there at all: none
         rig.answer("work_show", ok(json!({"item": item_ok})));
@@ -827,7 +878,7 @@ mod tests {
         let refused = |blocked: Value| {
             rig.answer("work_list", ok(json!({"items": [open("w-1")], "matched": 1, "omitted": 0})));
             rig.answer("work_blocked", ok(json!({"blocked": [blocked]})));
-            read(&rig.memory, &json!({"project": "main"})).unwrap_err()
+            read_now(&rig.memory, &json!({"project": "main"})).unwrap_err()
         };
         // An entry whose item has no id would leave its row ready
         assert!(refused(json!({"item": {"title": "t", "status": "open"}, "waitingFor": []})).contains("without a usable id"));
@@ -843,7 +894,7 @@ mod tests {
         // An item of the list without an id
         rig.answer("work_list", ok(json!({"items": [{"title": "t", "status": "open"}], "matched": 1, "omitted": 0})));
         rig.answer("work_blocked", ok(json!({"blocked": []})));
-        assert!(read(&rig.memory, &json!({"project": "main"})).unwrap_err().contains("work_list"));
+        assert!(read_now(&rig.memory, &json!({"project": "main"})).unwrap_err().contains("work_list"));
         // A gate kind this version does not know is refused, never relabelled
         assert!(refused(json!({"item": open("w-1"), "gates": [{"id": "w-1:1", "condition": {"type": "<b>Oracle</b>"}}]})).contains("kind this version does not know"));
         // Reasons over their bound are refused, never cut
@@ -854,7 +905,7 @@ mod tests {
         // At the bound, all of it is taken
         rig.answer("work_list", ok(json!({"items": [open("w-1")], "matched": 1, "omitted": 0})));
         rig.answer("work_blocked", ok(json!({"blocked": [{"item": open("w-1"), "failed": (0..LINKS_MAX).map(|n| format!("g-{n}")).collect::<Vec<_>>()}]})));
-        assert_eq!(read(&rig.memory, &json!({"project": "main"})).unwrap()["blocked"][0]["failed"].as_array().unwrap().len(), LINKS_MAX);
+        assert_eq!(read_now(&rig.memory, &json!({"project": "main"})).unwrap()["blocked"][0]["failed"].as_array().unwrap().len(), LINKS_MAX);
     }
 
     #[test]
@@ -863,7 +914,7 @@ mod tests {
         let items: Vec<Value> = (0..MAX_ITEMS + 500).map(|n| json!({"id": format!("w-{n}"), "title": "t", "status": "open", "labels": []})).collect();
         rig.answer("work_list", ok(json!({"items": items, "matched": MAX_ITEMS + 500, "omitted": 0})));
         rig.answer("work_blocked", ok(json!({"blocked": []})));
-        let answer = read(&rig.memory, &json!({"project": "main"})).unwrap();
+        let answer = read_now(&rig.memory, &json!({"project": "main"})).unwrap();
         assert_eq!(answer["items"].as_array().unwrap().len(), MAX_ITEMS);
         assert_eq!(answer["omitted"], 500);
         // Nor more bytes than the budget: long titles and labels fill it first, the rest is omitted
@@ -872,10 +923,10 @@ mod tests {
         // A remote answer over 4 MB is not read at all (memory.rs, `MAX_ANSWER`)
         let huge: Vec<Value> = (0..MAX_ITEMS).map(|n| json!({"id": format!("w-{n}"), "title": "t".repeat(5000), "status": "open", "labels": []})).collect();
         rig.answer("work_list", ok(json!({"items": huge, "matched": MAX_ITEMS, "omitted": 0})));
-        assert!(read(&rig.memory, &json!({"project": "main"})).unwrap_err().contains("larger than 4 MB"));
+        assert!(read_now(&rig.memory, &json!({"project": "main"})).unwrap_err().contains("larger than 4 MB"));
         let items: Vec<Value> = (0..600).map(|n| json!({"id": format!("w-{n}"), "title": "t".repeat(500), "status": "open", "labels": vec!["l".repeat(120); 40]})).collect();
         rig.answer("work_list", ok(json!({"items": items, "matched": 600, "omitted": 0})));
-        let answer = read(&rig.memory, &json!({"project": "main"})).unwrap();
+        let answer = read_now(&rig.memory, &json!({"project": "main"})).unwrap();
         let rows = answer["items"].as_array().unwrap().len();
         assert!(rows > 100 && rows < 600, "{rows}");
         assert_eq!(answer["omitted"].as_u64().unwrap() as usize, 600 - rows);
@@ -883,20 +934,20 @@ mod tests {
         // Reasons past the budget are refused whole: a row without its reason would show ready
         let blocked: Vec<Value> = (0..400).map(|n| json!({"item": {"id": format!("w-{n}"), "status": "open"}, "failed": vec!["f".repeat(500); 6]})).collect();
         rig.answer("work_blocked", ok(json!({"blocked": blocked})));
-        assert!(read(&rig.memory, &json!({"project": "main"})).unwrap_err().contains("more than this version shows"));
+        assert!(read_now(&rig.memory, &json!({"project": "main"})).unwrap_err().contains("more than this version shows"));
         // More entries than items asked for are refused, never cut: entry 1001 would leave its row ready
         let blocked: Vec<Value> = (0..=MAX_ITEMS).map(|n| json!({"item": {"id": format!("w-{n}"), "status": "open"}})).collect();
         rig.answer("work_blocked", ok(json!({"blocked": blocked})));
-        assert!(read(&rig.memory, &json!({"project": "main"})).unwrap_err().contains("more than this version shows"));
+        assert!(read_now(&rig.memory, &json!({"project": "main"})).unwrap_err().contains("more than this version shows"));
     }
 
     #[test]
     fn a_kept_answer_is_given_while_a_renewal_is_out() {
         let rig = connected();
-        let first = read(&rig.memory, &json!({"project": "main"})).unwrap();
+        let first = read_now(&rig.memory, &json!({"project": "main"})).unwrap();
         let _out = rig.renewal_out();
         let asked = Instant::now();
-        assert_eq!(read(&rig.memory, &json!({"project": "main"})).unwrap(), first);
+        assert_eq!(read_now(&rig.memory, &json!({"project": "main"})).unwrap(), first);
         assert!(asked.elapsed() < Duration::from_millis(100), "{:?}", asked.elapsed());
     }
 
@@ -909,12 +960,12 @@ mod tests {
     #[test]
     fn a_second_read_is_asked_with_the_time_left_and_none_once_it_ran_out() {
         let rig = connected();
-        read(&rig.memory, &json!({"project": "main"})).unwrap();
+        read_now(&rig.memory, &json!({"project": "main"})).unwrap();
         rig.memory.work.fresh.store(0, Ordering::Relaxed);
         // The first read leaves less than a connection's time: the second, on the open connection, still answers
         rig.slow_tool("work_list", WAIT - crate::memory::TO_CONNECT + Duration::from_millis(100));
         let blocked = rig.calls("work_blocked").len();
-        let answer = read(&rig.memory, &json!({"project": "main"})).unwrap();
+        let answer = read_now(&rig.memory, &json!({"project": "main"})).unwrap();
         assert_eq!(answer["state"], "ok", "{answer}");
         assert_eq!(rig.calls("work_blocked").len(), blocked + 1);
         // Nothing of the time left: the second is not asked
@@ -932,7 +983,7 @@ mod tests {
         let reads: Vec<_> = (0..3)
             .map(|_| {
                 let memory = rig.memory.clone();
-                std::thread::spawn(move || read(&memory, &json!({"project": "main"})))
+                std::thread::spawn(move || read_now(&memory, &json!({"project": "main"})))
             })
             .collect();
         let answers: Vec<Value> = reads.into_iter().map(|r| r.join().unwrap().unwrap()).collect();
@@ -945,16 +996,16 @@ mod tests {
     #[test]
     fn an_answer_says_its_sign_in_and_a_kept_one_needs_the_same() {
         let rig = connected();
-        let first = read(&rig.memory, &json!({"project": "main"})).unwrap()["signIn"].as_str().unwrap().to_string();
+        let first = read_now(&rig.memory, &json!({"project": "main"})).unwrap()["signIn"].as_str().unwrap().to_string();
         // This run of the service is named with the number, which starts again at the next run
         let (run, number) = first.split_once(':').unwrap();
         assert!(run.len() >= 16, "{first}");
         assert_eq!(number, rig.memory.sign_in_number().to_string());
         rig.memory.disconnect();
         // Kept or not, a memory that is not connected says so
-        assert_eq!(read(&rig.memory, &json!({"project": "main"})).unwrap()["state"], "not_connected");
+        assert_eq!(read_now(&rig.memory, &json!({"project": "main"})).unwrap()["state"], "not_connected");
         rig.sign_in();
-        let second_answer = read(&rig.memory, &json!({"project": "main"})).unwrap();
+        let second_answer = read_now(&rig.memory, &json!({"project": "main"})).unwrap();
         let second_text = second_answer["signIn"].as_str().unwrap();
         assert_ne!(first, second_text);
         assert!(second_text.starts_with(&format!("{run}:")));
@@ -967,23 +1018,56 @@ mod tests {
     }
 
     /// Review 19220 P2: the page names the sign-in its project was chosen
-    /// under; under another, memory is asked nothing, kept answers included
+    /// under, which it binds to before keeping or reading the project
+    /// (`work_sign_in`); under another, memory is asked nothing, kept answers included
     #[test]
     fn a_project_chosen_under_another_sign_in_is_not_read() {
         let rig = connected();
-        let a = read(&rig.memory, &json!({"project": "a-secret-plan"})).unwrap()["signIn"].clone();
+        let a = sign_in_now(&rig.memory).unwrap()["signIn"].clone();
         assert_eq!(read(&rig.memory, &json!({"project": "a-secret-plan", "signIn": a})).unwrap()["state"], "ok");
         rig.memory.disconnect();
+        assert_eq!(sign_in_now(&rig.memory).unwrap()["state"], "not_connected");
         rig.sign_in();
         let sent = rig.sent("work_list");
         assert_eq!(read(&rig.memory, &json!({"project": "a-secret-plan", "signIn": a})).unwrap(), rows_changed("a-secret-plan"));
         // Another run of the service, or a sign-in the page made up
         assert_eq!(read(&rig.memory, &json!({"project": "a-secret-plan", "signIn": "another-run:0"})).unwrap(), rows_changed("a-secret-plan"));
         assert_eq!(rig.sent("work_list"), sent);
-        // A project chosen now, with no sign-in named yet, is read and names B's
-        let b = read(&rig.memory, &json!({"project": "main"})).unwrap()["signIn"].clone();
+        // A project chosen now is bound to B's sign-in first
+        let b = sign_in_now(&rig.memory).unwrap()["signIn"].clone();
         assert_ne!(a, b);
         assert_eq!(read(&rig.memory, &json!({"project": "main", "signIn": b})).unwrap()["state"], "ok");
+    }
+
+    /// Review round 8 P2, the exact sequence: a poll fails; A chooses another
+    /// project and its first read fails too; B connects; the next poll comes
+    /// without a sign-in, as from a page that lost it. The service refuses it
+    /// (`changed`) and asks memory nothing: a read is never taken as a fresh
+    /// choice under the sign-in there is
+    #[test]
+    fn a_poll_that_lost_its_sign_in_is_refused_after_another_sign_in_came() {
+        let rig = connected();
+        rig.memory.work.after_fail.store(0, Ordering::Relaxed);
+        let a = sign_in_now(&rig.memory).unwrap()["signIn"].clone();
+        assert_eq!(read(&rig.memory, &json!({"project": "main", "signIn": a})).unwrap()["state"], "ok");
+        // (1) A poll fails
+        rig.memory.work.fresh.store(0, Ordering::Relaxed);
+        rig.answer("work_list", json!({"content": [{"type": "text", "text": "down"}], "isError": true}));
+        assert!(read(&rig.memory, &json!({"project": "main", "signIn": a})).is_err());
+        // (2) A chooses another project; its first read fails too
+        assert!(read(&rig.memory, &json!({"project": "a-secret-plan", "signIn": a})).is_err());
+        project(&rig);
+        // (3) B connects
+        rig.memory.disconnect();
+        rig.sign_in();
+        let sent = (rig.sent("work_list"), rig.sent("work_blocked"));
+        // (4) The next poll names no sign-in, or an empty or a made-up one
+        for lost in [json!({"project": "a-secret-plan"}), json!({"project": "a-secret-plan", "signIn": null}), json!({"project": "a-secret-plan", "signIn": ""}), json!({"project": "a-secret-plan", "signIn": 7})] {
+            assert_eq!(read(&rig.memory, &lost).unwrap(), rows_changed("a-secret-plan"), "{lost}");
+        }
+        // The one it was chosen under: refused too
+        assert_eq!(read(&rig.memory, &json!({"project": "a-secret-plan", "signIn": a})).unwrap(), rows_changed("a-secret-plan"));
+        assert_eq!((rig.sent("work_list"), rig.sent("work_blocked")), sent);
     }
 
     #[test]
@@ -991,7 +1075,7 @@ mod tests {
         let rig = connected();
         rig.slow(Duration::from_millis(600));
         let memory = rig.memory.clone();
-        let reading = std::thread::spawn(move || read(&memory, &json!({"project": "main"})));
+        let reading = std::thread::spawn(move || read_now(&memory, &json!({"project": "main"})));
         std::thread::sleep(Duration::from_millis(150));
         rig.memory.disconnect();
         rig.sign_in();
@@ -1000,7 +1084,7 @@ mod tests {
         rig.slow(Duration::ZERO);
         // Nothing of it was kept for the new sign-in
         let asked = rig.calls("work_list").len();
-        assert_eq!(read(&rig.memory, &json!({"project": "main"})).unwrap()["state"], "ok");
+        assert_eq!(read_now(&rig.memory, &json!({"project": "main"})).unwrap()["state"], "ok");
         assert_eq!(rig.calls("work_list").len(), asked + 1);
     }
 
