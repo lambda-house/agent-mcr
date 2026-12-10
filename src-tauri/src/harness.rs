@@ -8062,11 +8062,14 @@ impl Harness {
                     s.save(&self.dir)?;
                 }
                 let speaks: serde_json::Map<String, Value> = crate::agents::adapters().filter(|a| !a.envelope().inference.is_empty()).map(|a| (a.id().to_string(), json!(a.envelope().inference))).collect();
-                // A file that cannot be read comes back as its error with an
-                // empty list, so the page shows it and a save replaces it
-                Ok(match Settings::load(&self.dir) {
+                // A file that was read and is not valid comes back as its
+                // error with an empty list, so the page shows it and a save
+                // replaces it. One that could not be read at all is an error:
+                // its content is unknown and is never written over
+                Ok(match Settings::read(&self.dir) {
                     Ok(settings) => json!({ "settings": settings, "speaks": speaks }),
-                    Err(error) => json!({ "settings": Settings::default(), "speaks": speaks, "error": error }),
+                    Err(crate::inference::Unreadable::Invalid(error)) => json!({ "settings": Settings::default(), "speaks": speaks, "error": error }),
+                    Err(crate::inference::Unreadable::Io(error)) => return Err(error),
                 })
             }
             // The operator checked the box and dismissed the hold in the cockpit.

@@ -219,6 +219,11 @@ impl Settings {
     /// the one set (review of 66d756c, P1 4). The older file is read only
     /// when `inference.json` is not there at all; an empty one is kept
     pub fn load(dir: &Path) -> Result<Self, String> {
+        Self::read(dir).map_err(|e| e.to_string())
+    }
+
+    /// As `load`, with why it failed (`Unreadable`), for Settings → Inference
+    pub fn read(dir: &Path) -> Result<Self, Unreadable> {
         match read::<Self>(dir, FILE)? {
             Some(s) => Ok(s),
             None => Ok(read::<Legacy>(dir, LEGACY_FILE)?.map(Legacy::into_settings).unwrap_or_default()),
@@ -278,31 +283,37 @@ fn fits(agent: &str, e: &Endpoint) -> Result<(), String> {
 /// The most a settings file may hold: far more than 16 endpoints need
 const MAX_FILE: u64 = 256 * 1024;
 
-/// A regular file of at most `MAX_FILE`, asked before it is opened, so a
-/// FIFO or a device never holds the caller (review of 66d756c, P2 11). Not
-/// there: none. Anything else that is wrong is an error, never nothing
-fn read<T: serde::de::DeserializeOwned + Valid>(dir: &Path, name: &str) -> Result<Option<T>, String> {
-    use std::io::Read;
-    let path = dir.join(name);
-    let cannot = |e: &dyn std::fmt::Display| format!("Cannot read the inference setting {name}: {e}");
-    let meta = match std::fs::metadata(&path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(cannot(&e)),
+/// Why the settings could not be had: the file could not be read (its
+/// content unknown, so never written over), or it was read and is not valid
+/// (shown, and a save replaces it). Review of d3f8914, P2 2
+#[derive(Debug, Clone, PartialEq)]
+pub enum Unreadable {
+    Io(String),
+    Invalid(String),
+}
+
+impl std::fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unreadable::Io(e) | Unreadable::Invalid(e) => f.write_str(e),
+        }
+    }
+}
+
+/// Through `features::read_capped`: a link (a dangling one too) is refused,
+/// never followed, so only a name that is truly not there is "none"; the
+/// file is opened without blocking and checked as opened, so a FIFO swapped
+/// in never holds the caller; at most `MAX_FILE` is read (reviews of 66d756c
+/// and d3f8914)
+fn read<T: serde::de::DeserializeOwned + Valid>(dir: &Path, name: &str) -> Result<Option<T>, Unreadable> {
+    let Some(bytes) = crate::features::read_capped(&dir.join(name), MAX_FILE).map_err(|e| Unreadable::Io(format!("Cannot read the inference setting {name}: {e}")))? else {
+        return Ok(None);
     };
-    if !meta.is_file() || meta.len() > MAX_FILE {
-        return Err(cannot(&format!("not a regular file of at most {} KiB", MAX_FILE / 1024)));
-    }
-    let mut bytes = Vec::new();
-    std::fs::File::open(&path).and_then(|f| f.take(MAX_FILE + 1).read_to_end(&mut bytes)).map_err(|e| cannot(&e))?;
-    if bytes.len() as u64 > MAX_FILE {
-        return Err(cannot(&"it grew past the limit"));
-    }
     serde_json::from_slice::<T>(&bytes)
         .map_err(|e| e.to_string())
         .and_then(|v| v.valid().map(|()| v))
         .map(Some)
-        .map_err(|e| format!("The inference setting {name} is not valid ({e}): fix it, or save Settings → Inference to replace it"))
+        .map_err(|e| Unreadable::Invalid(format!("The inference setting {name} is not valid ({e}): fix it, or save Settings → Inference to replace it")))
 }
 
 trait Valid {
@@ -552,7 +563,18 @@ pub(crate) mod tests {
         assert!(Settings::load(dir.path()).unwrap_err().contains("not a regular file"));
         std::fs::remove_file(dir.path().join(FILE)).unwrap();
         std::fs::write(dir.path().join(FILE), vec![b' '; MAX_FILE as usize + 1]).unwrap();
-        assert!(Settings::load(dir.path()).unwrap_err().contains("not a regular file"));
+        assert!(Settings::load(dir.path()).unwrap_err().contains("larger than"));
+        // Review of d3f8914, P1 5: a dangling link is no absent file, so the
+        // older file is not read in its place; a read failure is never "invalid"
+        std::fs::remove_file(dir.path().join(FILE)).unwrap();
+        std::fs::write(dir.path().join(LEGACY_FILE), br#"{"name":"old","baseUrl":"http://old:1/v1","models":["m"],"agents":["opencode"]}"#).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("gone.json"), dir.path().join(FILE)).unwrap();
+        assert!(matches!(Settings::read(dir.path()), Err(Unreadable::Io(e)) if e.contains("not a regular file")));
+        std::fs::write(dir.path().join("gone.json"), b"{}").unwrap();
+        assert!(matches!(Settings::read(dir.path()), Err(Unreadable::Io(_))), "a link is never followed");
+        std::fs::remove_file(dir.path().join(FILE)).unwrap();
+        std::fs::write(dir.path().join(FILE), b"broken").unwrap();
+        assert!(matches!(Settings::read(dir.path()), Err(Unreadable::Invalid(_))));
     }
 
     /// Review of 66d756c, P2 7, 8 and 11

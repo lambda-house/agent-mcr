@@ -109,6 +109,21 @@ it('shows a file that is not valid, and replaces it on save (review of 66d756c)'
   expect(host.querySelector('[role="alert"]')).toBeNull();
 });
 
+it('moves a renamed endpoint\'s defaults with it, and shows unchanged settings as saved whatever their key order (review of d3f8914)', async () => {
+  // The service sends defaults first, and keyed
+  vi.mocked(harnessApi.inference).mockResolvedValue(read({ defaults: { opencode: 'local' }, endpoints: [{ ...ollama, keyed: false }] } as InferenceSettings));
+  await act(async () => root.render(<InferenceSettingsPage/>)); await flush();
+  expect(host.textContent).not.toContain('Not saved yet');
+  expect(button('Save')!.disabled).toBe(true);
+  await type(field('Endpoint id'), 'lab');
+  expect(field<HTMLSelectElement>('Default endpoint for OpenCode').value).toBe('lab');
+  await act(async () => button('Remove')!.click());
+  await act(async () => button('Add')!.click());
+  await type(field('Endpoint model ids'), 'm');
+  await act(async () => button('Save')!.click()); await flush();
+  expect(vi.mocked(harnessApi.saveInference).mock.lastCall![0]).toMatchObject({ endpoints: [{ id: 'local' }], defaults: {} });
+});
+
 it('never saves over settings it could not read', async () => {
   vi.mocked(harnessApi.inference).mockRejectedValue('Unknown request "inference"');
   await act(async () => root.render(<InferenceSettingsPage/>)); await flush();

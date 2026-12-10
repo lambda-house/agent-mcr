@@ -260,7 +260,8 @@ function RoleForm({ name, def, info, agents, endpoints: read, file, busy, cleare
         </option>)}
       </select>
     </Field>
-    {a && (a.inference ?? []).length > 0 && <Field label="Endpoint" hint="One of your own model servers (Settings → Inference); its own provider: the agent's, or its default endpoint there.">
+ {/* Shown too where the agent takes none but the role names one, so it can be cleared (review of d3f8914) */}
+    {a && ((a.inference ?? []).length > 0 || def.endpoint) && <Field label="Endpoint" hint="One of your own model servers (Settings → Inference); its own provider: the agent's, or its default endpoint there.">
       <select aria-label="Endpoint" value={def.endpoint ?? ''} disabled={busy} onChange={e => set({ endpoint: e.target.value || undefined, model: undefined, fallback_model: undefined })}>
         <option value="">Its own provider</option>
         {/* The role's endpoint is always shown as it is, never as another choice (review of 66d756c, P2 9) */}

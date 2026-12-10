@@ -28,6 +28,12 @@ export function newEndpointId(endpoints: InferenceEndpoint[]): string {
   return id;
 }
 
+/** The settings as text with every object's keys in order, so two of the same content compare equal whatever order the service sent */
+export const canonical = (v: unknown): string => JSON.stringify(v, (_, x) => x && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) : x);
+
+/** What two settings are compared by: content, not key order, and `keyed: false` as absent */
+const same = (s: InferenceSettings) => canonical({ endpoints: s.endpoints.map(({ keyed, ...e }) => keyed ? { ...e, keyed } : e), defaults: s.defaults ?? {} });
+
 /** Drafts keep the model ids as typed; this is what is saved */
 export interface Draft { endpoint: InferenceEndpoint; ids: string }
 const toDrafts = (s: InferenceSettings): Draft[] => s.endpoints.map(endpoint => ({ endpoint, ids: endpoint.models.join('\n') }));
@@ -71,13 +77,22 @@ export default function InferenceSettingsPage() {
 
   const next = fromDrafts(drafts, defaults, speaks);
   // A file that is not valid is replaced by any save, even of an empty list
-  const changed = !!saved && (!!broken || JSON.stringify(next) !== JSON.stringify(saved));
+  const changed = !!saved && (!!broken || same(next) !== same(saved));
   // What the service would refuse anyway, said before the click
   const missing = next.endpoints.map(e => !e.id ? 'Give every endpoint an id.' : !e.name ? `Give ${e.id} a name.` : !e.baseUrl ? `Give ${e.id} a base URL.` : e.models.length === 0 ? `Add at least one model id to ${e.id}.` : '').find(Boolean) ?? '';
   // An edit makes the last refusal or note stale
   const touched = () => { if (!unread) setError(''); setNote(''); };
   const editAt = (i: number, patch: Partial<Draft>) => { setDrafts(ds => ds.map((d, j) => j === i ? { ...d, ...patch } : d)); touched(); };
-  const editEndpoint = (i: number, patch: Partial<InferenceEndpoint>) => editAt(i, { endpoint: { ...drafts[i].endpoint, ...patch } });
+  // A renamed endpoint keeps its defaults under its new id, so none is left
+  // under the old one for an endpoint added later with it (review of d3f8914)
+  const editEndpoint = (i: number, patch: Partial<InferenceEndpoint>) => {
+    const was = drafts[i].endpoint.id.trim();
+    if (patch.id !== undefined && patch.id.trim() !== was && !drafts.some((d, j) => j !== i && d.endpoint.id.trim() === was)) {
+      const now = patch.id.trim();
+      setDefaults(d => Object.fromEntries(Object.entries(d).map(([agent, e]) => [agent, e === was ? now : e])));
+    }
+    editAt(i, { endpoint: { ...drafts[i].endpoint, ...patch } });
+  };
   const add = () => {
     const first = APIS[0];
     setDrafts(ds => [...ds, { endpoint: { id: newEndpointId(ds.map(d => d.endpoint)), name: 'Local', baseUrl: first.url, api: first.api, models: [], defaultModel: null }, ids: '' }]);

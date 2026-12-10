@@ -362,7 +362,9 @@ impl Launch<'_> {
 /// credential variables are emptied (and unset in the Unix line, after the
 /// login shell's files). Every model alias names the endpoint's model, so
 /// no background request asks it for a Claude model
-const CLAUDE_CLEARED: [&str; 3] = ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS"];
+/// The client certificate and its key go too: an endpoint that asks for a
+/// client certificate would get the person's (review of d3f8914, P1 4)
+const CLAUDE_CLEARED: [&str; 6] = ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CODE_CLIENT_CERT", "CLAUDE_CODE_CLIENT_KEY", "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE"];
 fn claude_endpoint_env(r: &Resolved) -> Vec<(&'static str, String)> {
     let mut env = vec![("ANTHROPIC_BASE_URL", r.endpoint.base_url.clone()), ("ANTHROPIC_AUTH_TOKEN", KEYLESS.to_owned())];
     env.extend(CLAUDE_CLEARED.map(|n| (n, String::new())));
@@ -379,30 +381,56 @@ fn claude_endpoint_env(r: &Resolved) -> Vec<(&'static str, String)> {
 /// session (review of 66d756c, P1 3)
 const OPENAI_CLEARED: [&str; 3] = ["OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL"];
 
-/// The start of a Unix line that clears `unset` and sets `set` after the
+/// The start of a Unix line that empties `emptied` and sets `set` after the
 /// login shell read its files, each step joined by `&&`: a variable that
-/// cannot be unset or set (`readonly` in a login file) stops the launch,
-/// never starts the agent with what it held (review of 66d756c, P1 1)
-fn cleared_first(unset: &[&str], set: &[(&str, String)]) -> String {
-    let mut steps = vec![format!("unset {}", unset.join(" "))];
-    steps.extend(set.iter().map(|(n, v)| format!("export {n}={}", sh(v))));
+/// cannot be set (`readonly` in a login file) stops the launch, never starts
+/// the agent with what it held (review of 66d756c, P1 1). Emptied, not
+/// unset: an agent that reads a `.env` file of its own (Qwen Code's
+/// `~/.qwen/.env`, Codex's) fills only what is not set, so an empty one
+/// stays empty (review of d3f8914, P1 2)
+#[cfg(any(unix, test))]
+fn cleared_first(emptied: &[&str], set: &[(&str, String)]) -> String {
+    let steps: Vec<String> = emptied.iter().map(|n| format!("export {n}=")).chain(set.iter().map(|(n, v)| format!("export {n}={}", sh(v)))).collect();
     steps.join(" && ") + " && "
+}
+
+/// A suffix no config of the person's names, for the provider an endpoint
+/// launch defines: Codex merges a `-c` table into one of the same name in
+/// `config.toml`, and OpenCode its config into the person's, so a provider
+/// of a fixed name could take another one's key or headers (review of
+/// d3f8914, P1 1 and 3). New for each launch (64 bits); fixed under test, so the
+/// golden record holds
+pub(crate) fn launch_nonce() -> String {
+    #[cfg(test)]
+    return "0000000000000000".into();
+    // Unlike any name a person wrote, not a secret: std's hasher keys are
+    // random for each process, and the time and process are hashed in
+    #[cfg(not(test))]
+    {
+        use std::hash::{BuildHasher, Hasher};
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+        h.write_u32(std::process::id());
+        format!("{:016x}", h.finish())
+    }
 }
 
 /// The provider Codex is given for an endpoint, defined on its command line
 /// (`model_providers`; Codex speaks only the Responses API). No `env_key`:
-/// Codex sends no key to it. A name of our own, as Codex reserves its built-in ids
+/// Codex sends no key to it. A name of our own, as Codex reserves its
+/// built-in ids, with `launch_nonce` after it
 pub const CODEX_PROVIDER: &str = "agent-mcr";
 /// The `-c` words, the same on both systems: TOML literal strings, and no
-/// value can hold a quote (`inference::Endpoint::validate`). The provider is
-/// one inline table: Codex sets a `-c` value whole at its key, so a table of
-/// that name in the person's config.toml (an `env_key`, headers) is
-/// replaced, never merged into (review of 66d756c, P1 2)
+/// value can hold a quote (`inference::Endpoint::validate`). Codex merges a
+/// `-c` table into one of the same name in the person's config.toml, so the
+/// provider's id is new for each launch (`launch_nonce`) and no table there
+/// can lend it an `env_key` or headers (review of d3f8914, P1 1)
 fn codex_endpoint_words(l: &Launch) -> Vec<String> {
     let Some(r) = l.inference else { return Vec::new() };
     let mut w = Vec::new();
-    let table = format!("model_providers.{CODEX_PROVIDER}={{name='{}',base_url='{}',wire_api='responses'}}", r.endpoint.id, r.endpoint.base_url);
-    for kv in [format!("model_provider='{CODEX_PROVIDER}'"), table] {
+    let id = format!("{CODEX_PROVIDER}-{}", launch_nonce());
+    let table = format!("model_providers.{id}={{name='{}',base_url='{}',wire_api='responses'}}", r.endpoint.id, r.endpoint.base_url);
+    for kv in [format!("model_provider='{id}'"), table] {
         w.extend(["-c".to_string(), kv]);
     }
     if let Some(m) = l.endpoint_model() {
@@ -1728,11 +1756,13 @@ impl Adapter for Qwen {
     #[cfg(any(unix, test))]
     fn command_line(&self, base: &str, l: &Launch) -> Result<String, String> {
         let program = base.split(' ').next().unwrap_or(base);
-        let mut unset = vec![QWEN_NESTED];
-        if l.inference.is_some() {
-            unset.extend(OPENAI_CLEARED);
-        }
-        let mut cmd = format!("{}exec {program}", cleared_first(&unset, &[(QWEN_DEFAULTS, l.settings.to_owned())]));
+        // Against an endpoint every step must hold (`cleared_first`); an
+        // ordinary launch keeps its line, so a hooks variable a login file
+        // made readonly still starts it as before (review of d3f8914, P2 4)
+        let mut cmd = match l.inference {
+            Some(_) => format!("unset {QWEN_NESTED} && {}exec {program}", cleared_first(&OPENAI_CLEARED, &[(QWEN_DEFAULTS, l.settings.to_owned())])),
+            None => format!("unset {QWEN_NESTED}; export {QWEN_DEFAULTS}={}; exec {program}", sh(l.settings)),
+        };
         for word in self.words(l)? {
             cmd += &format!(" {}", sh(&word));
         }
@@ -2052,7 +2082,8 @@ mod tests {
                         }
                         if let Some((name, value)) = w.strip_prefix("export ").unwrap_or(w).split_once('=') {
                             if credential(name) && name.chars().all(|c| c.is_ascii_uppercase() || c == '_') {
-                                assert_eq!(value.trim_matches(['\'', ';']), KEYLESS, "{}: {line}", a.id());
+                                let value = value.trim_matches(['\'', ';']);
+                                assert!(value.is_empty() || value == KEYLESS, "{}: {name}", a.id());
                             }
                         }
                         assert!(!w.contains("env_key") && !w.contains("bearer"), "{}: {line}", a.id());
@@ -2090,9 +2121,11 @@ mod tests {
             let out = run(format!("{start}exec env"));
             let env = String::from_utf8_lossy(&out.stdout);
             assert!(out.status.success() && env.contains("PATH="), "{id}: {line}");
-            assert!(!env.contains(SENTINEL), "{id}: {env}");
+            // Only the names are said, never what the environment holds (review of d3f8914, P2 5)
+            let left: Vec<&str> = env.lines().filter(|l| l.contains(SENTINEL)).filter_map(|l| l.split('=').next()).collect();
+            assert!(left.is_empty(), "{id}: still set: {left:?}");
             if id == "claude" {
-                assert!(env.contains(&format!("ANTHROPIC_AUTH_TOKEN={KEYLESS}")), "{env}");
+                assert!(env.lines().any(|l| l == format!("ANTHROPIC_AUTH_TOKEN={KEYLESS}")), "claude: no placeholder token");
             }
             for name in inherited {
                 let out = run(format!("readonly {name}; {start}exec echo started"));
@@ -2577,7 +2610,7 @@ mod tests {
         assert_eq!(
             line,
             format!(
-                "unset QWEN_CODE && export QWEN_CODE_SYSTEM_DEFAULTS_PATH='/cfg dir/qwen-hooks.json' && exec qwen '--approval-mode' 'auto-edit' '--mcp-config' '/cfg dir/qwen-mcp.json' '--allowed-tools=mcp__mcr' '--allowed-tools=mcp__mcr-memory' '--append-system-prompt' {} '--session-id' '{QWEN_ID}'",
+                "unset QWEN_CODE; export QWEN_CODE_SYSTEM_DEFAULTS_PATH='/cfg dir/qwen-hooks.json'; exec qwen '--approval-mode' 'auto-edit' '--mcp-config' '/cfg dir/qwen-mcp.json' '--allowed-tools=mcp__mcr' '--allowed-tools=mcp__mcr-memory' '--append-system-prompt' {} '--session-id' '{QWEN_ID}'",
                 sh(PEER_NOTE)
             )
         );
