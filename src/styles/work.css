@@ -1,0 +1,18 @@
+/* The Work pane (MCR-426, WorkPane.tsx): Board's rows, a project field, opened rows as text */
+.hs-work-project { display: flex; gap: 5px; margin-bottom: 8px; }
+.hs-work-project input { flex: 1; min-width: 0; height: 22px; padding: 0 6px; border: 1px solid var(--line); border-radius: 4px; background: var(--surface-1); color: var(--text); font: inherit; font-size: 12px; }
+.hs-work-row { display: flex; align-items: flex-start; gap: 6px; }
+.hs-work-toggle { display: flex; align-items: flex-start; gap: 6px; flex: 1; min-width: 0; padding: 6px 4px; border: 0; background: transparent; color: inherit; text-align: left; cursor: pointer; }
+.hs-work-toggle:hover { background: var(--surface-1); }
+.hs-work-toggle > svg { flex-shrink: 0; margin-top: 2px; color: var(--text-muted); }
+.hs-work-toggle .hs-item-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+.hs-work-toggle small { color: var(--text-muted); font-size: 10px; }
+.hs-work-toggle strong { font-size: 12px; font-weight: 500; overflow-wrap: anywhere; }
+.hs-work-id { color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.hs-work-why { color: var(--text-muted); font-size: 11px; overflow-wrap: anywhere; }
+.hs-work-jira { flex-shrink: 0; align-self: center; padding: 0 4px; color: var(--accent); font-size: 11px; }
+.hs-work-opened { display: flex; flex-direction: column; gap: 6px; margin: 0 0 8px 22px; padding-left: 8px; border-left: 2px solid var(--line); }
+.hs-work-opened p { margin: 0; }
+.hs-work-meta { color: var(--text-muted); font-size: 11px; overflow-wrap: anywhere; }
+.hs-work-comments li { padding: 4px 0; }
+.hs-work-comments small { color: var(--text-muted); font-size: 10px; }

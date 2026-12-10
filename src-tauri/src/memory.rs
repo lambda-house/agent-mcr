@@ -73,7 +73,7 @@ const BAD_ADDRESS: &str = "Enter an https address, such as https://memory.exampl
 #[cfg(not(test))]
 const KEYCHAIN_SERVICE: &str = "cc.lambdahouse.agent-mcr.memory";
 /// The memory a call goes to when it names none (owner's decision of 2026-11-19).
-const DEFAULT_MEMORY: &str = "mcr-agents";
+pub(crate) const DEFAULT_MEMORY: &str = "mcr-agents";
 const SCOPE: &str = "memory";
 const PROTOCOL_VERSION: &str = "2025-06-18";
 /// How long the browser sign-in may take before the listener closes.
@@ -1440,6 +1440,8 @@ pub struct Memory {
     look_every: AtomicU64,
     /// The number of the sign-in under way; a later one, or a disconnect, ends it
     flow: AtomicU64,
+    /// What the Work pane read last, by sign-in, memory and project (MCR-426, `work.rs`)
+    pub(crate) work: crate::work::Cache,
 }
 
 /// What was found about the default memory, for one sign-in (`epoch`). In
@@ -1501,7 +1503,7 @@ impl Memory {
     fn with(dir: &Path, vault: Box<dyn Vault>, backend: Option<Box<dyn Backend>>) -> Arc<Self> {
         let link = Arc::new(Link::open(dir, vault));
         let backend = backend.unwrap_or_else(|| Box::new(RemoteMcp::new(link.clone())));
-        Arc::new(Self { link, backend, tools: Mutex::new(None), look: Mutex::new(Look::default()), look_every: AtomicU64::new(LOOK_EVERY.as_millis() as u64), flow: AtomicU64::new(0) })
+        Arc::new(Self { link, backend, tools: Mutex::new(None), look: Mutex::new(Look::default()), look_every: AtomicU64::new(LOOK_EVERY.as_millis() as u64), flow: AtomicU64::new(0), work: Default::default() })
     }
 
     /// A memory whose `RemoteMcp` a test sets its own times on
@@ -1509,7 +1511,7 @@ impl Memory {
     fn tuned(dir: &Path, vault: Box<dyn Vault>, tune: impl FnOnce(RemoteMcp) -> RemoteMcp) -> Arc<Self> {
         let link = Arc::new(Link::open(dir, vault));
         let backend: Box<dyn Backend> = Box::new(tune(RemoteMcp::new(link.clone())));
-        Arc::new(Self { link, backend, tools: Mutex::new(None), look: Mutex::new(Look::default()), look_every: AtomicU64::new(LOOK_EVERY.as_millis() as u64), flow: AtomicU64::new(0) })
+        Arc::new(Self { link, backend, tools: Mutex::new(None), look: Mutex::new(Look::default()), look_every: AtomicU64::new(LOOK_EVERY.as_millis() as u64), flow: AtomicU64::new(0), work: Default::default() })
     }
 
     /// For the app: where the connection stands. No token, no tool result.
@@ -1587,6 +1589,30 @@ impl Memory {
         if look.epoch == epoch && self.link.epoch() == epoch {
             look.missing = !found;
         }
+    }
+
+    /// A read the service makes for the app itself (MCR-426, the Work pane):
+    /// the tool `name` with `args` exactly as given, so the caller names the
+    /// memory (`DEFAULT_MEMORY` is added to agents' calls only, in `handle`),
+    /// answered within `wait`. Only while memory is on and connected. As in
+    /// `looked`, only an answer and macOS's question are noted for the
+    /// operator: a wait this short is no judge of a service that is slow.
+    pub(crate) fn read_for_app(&self, name: &str, args: Value, wait: Duration) -> Result<Value, Fail> {
+        if !self.on() {
+            return Err(Fail::Off);
+        }
+        if !self.connected() {
+            return Err(if self.link.snapshot().state == "signed_out" { Fail::SignedOut } else { Fail::NotConnected });
+        }
+        match self.backend.call_tool_within(name, args, wait) {
+            told @ (Ok(_) | Err(Fail::KeychainQuestion)) => self.noted(told),
+            other => other,
+        }
+    }
+
+    /// The number of the sign-in now: what was read under another is not shown under this one
+    pub(crate) fn sign_in_number(&self) -> u64 {
+        self.link.epoch()
     }
 
     /// The person's part a Connect registers when it is given none: the name
@@ -2157,6 +2183,8 @@ pub(crate) mod tests {
         /// The result of `memory_classes`; null: the classes `mcr-agents` and
         /// `worker`, a string: a JSON-RPC error instead
         classes: Value,
+        /// What a tool answers, by its name, in place of the echo (`work.rs`'s tests)
+        answers: BTreeMap<String, Value>,
     }
 
     impl World {
@@ -2263,6 +2291,7 @@ pub(crate) mod tests {
                         {"name": "memory_list", "description": "Facts", "inputSchema": {"type": "object", "properties": {"memory": {"type": "string"}, "limit": {"type": "integer"}}}},
                     ]}),
                     "tools/list" => json!({"tools": [{"name": "clock", "description": "The time", "inputSchema": {"type": "object"}}]}),
+                    "tools/call" if w.answers.contains_key(message["params"]["name"].as_str().unwrap_or("")) => w.answers[message["params"]["name"].as_str().unwrap_or("")].clone(),
                     "tools/call" => match message["params"]["name"].as_str().unwrap_or("") {
                         "memory_classes" => match &w.classes {
                             Value::Null => json!({"content": [{"type": "text", "text": "2 classes: mcr-agents, worker"}], "structuredContent": {"classes": [{"class": "mcr-agents", "memories": 3}, {"class": "worker", "memories": 1}], "access": "member"}, "isError": false}),
@@ -2615,8 +2644,20 @@ pub(crate) mod tests {
     }
 
     impl Rig {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self::at(serve())
+        }
+        /// What the tool `name` answers from now on: a `tools/call` result
+        pub(crate) fn answer(&self, name: &str, result: Value) {
+            lock(&self.world).answers.insert(name.to_string(), result);
+        }
+        /// The arguments of every call of the tool `name` that reached the memory service
+        pub(crate) fn calls(&self, name: &str) -> Vec<Value> {
+            lock(&self.world).mcp.iter().filter(|m| m["method"] == "tools/call" && m["params"]["name"] == name).map(|m| m["params"]["arguments"].clone()).collect()
+        }
+        /// The memory service takes requests and answers none (for four seconds), or answers again
+        pub(crate) fn hang(&self, hangs: bool) {
+            lock(&self.world).hangs = hangs;
         }
         fn at(world: Arc<Mutex<World>>) -> Self {
             let dir = std::env::temp_dir().join(format!("mcr-memory-{}", crate::runner::random_id()));
@@ -2645,7 +2686,7 @@ pub(crate) mod tests {
             text
         }
         /// Connect and sign in, with what the world is set to say.
-        fn sign_in(&self) {
+        pub(crate) fn sign_in(&self) {
             let url = self.memory.connect(None, None).unwrap()["url"].as_str().unwrap().to_string();
             assert!(self.browse(&url, |_| {}).contains("Memory is connected"));
             self.settle();

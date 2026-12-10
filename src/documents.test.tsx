@@ -33,7 +33,7 @@ describe('the main window', () => {
 
   it('opens Board’s panels and Slack’s in Live’s panes, and only Slack’s in Integrations', async () => {
     const main = await windowOf(null);
-    expect(main.typesOf('live')).toEqual(['board-notes', 'board-reports', 'empty', ...SLACK_PANELS].sort());
+    expect(main.typesOf('live')).toEqual(['board-notes', 'board-reports', 'board-work', 'empty', ...SLACK_PANELS].sort());
     // The same list sessionsLayout.ts checks a saved Integrations layout against
     expect(main.typesOf('slack')).toEqual(['empty', ...SLACK_PANELS].sort());
   });

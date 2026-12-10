@@ -1,0 +1,140 @@
+// @vitest-environment happy-dom
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { WorkPanel, useWork } from './WorkPane';
+import { harnessApi } from '../utils/harness';
+import { openExternal } from '../utils/tauri';
+import { useFeatures } from '../utils/features';
+import type { WorkItem, WorkProject } from '../utils/work';
+
+vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { work: vi.fn(), workItem: vi.fn() } }));
+vi.mock('../utils/tauri', () => ({ isTauri: () => true, openExternal: vi.fn() }));
+vi.mock('../utils/agent', () => ({ formatAge: () => 'just now' }));
+
+const project: WorkProject = {
+  state: 'ok', memory: 'mcr-agents', project: 'main', readAt: 1, matched: 6, omitted: 2, closedEarlier: 14,
+  items: [
+    { id: 'w-1', title: 'Ready one', kind: 'task', status: 'open', priority: 1, labels: ['jira:MCR-426'], created: 1 },
+    { id: 'w-2', title: 'Taken one', kind: 'bug', status: 'open', priority: 2, labels: ['jira:mcr-2'], created: 1 },
+    { id: 'w-3', title: 'Waiting one', kind: 'task', status: 'open', priority: 2, labels: ['jira:MCR-3/../x'], created: 1 },
+    { id: 'w-4', title: 'Parked one', kind: 'task', status: 'open', priority: 3, disposition: 'parked', labels: [], created: 1 },
+    { id: 'w-5', title: '<b>Closed</b> one', kind: 'task', status: 'closed', priority: 2, outcome: 'completed', labels: [], created: 1, closed: 2 },
+  ],
+  blocked: [
+    { id: 'w-2', parked: false, waitingFor: [], claim: { holder: 'Claude Code (mcr-426)', since: 1, until: Date.now() + 20 * 60_000 }, gates: [], failed: [] },
+    { id: 'w-3', parked: false, waitingFor: ['w-1'], claim: null, gates: [{ id: 'w-3:1', type: 'Approval', deadline: null }], failed: [] },
+    { id: 'w-4', parked: true, waitingFor: [], claim: null, gates: [], failed: [] },
+  ],
+};
+
+let root: Root; let host: HTMLDivElement;
+const flush = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); }); };
+const type = async (el: HTMLInputElement, value: string) => {
+  await act(async () => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, value); el.dispatchEvent(new Event('input', { bubbles: true })); });
+};
+const groups = () => [...host.querySelectorAll('[role="group"]')].map(g => [g.getAttribute('aria-label'), [...g.querySelectorAll('li')].map(li => li.querySelector('.hs-work-id')?.textContent)]);
+const rowOf = (id: string) => [...host.querySelectorAll('li')].find(li => li.querySelector('.hs-work-id')?.textContent === id)!;
+
+beforeEach(() => {
+  // Memory on, as with the Experimental preset (features.rs)
+  useFeatures.setState({ status: { preset: 'alpha', chosen: true, features: [] } });
+  vi.resetAllMocks();
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  host = document.createElement('div'); document.body.appendChild(host); root = createRoot(host);
+  localStorage.removeItem('hs-work-project');
+  vi.mocked(harnessApi.work).mockResolvedValue(project);
+  useWork.setState({ project: 'main', answer: null, error: '' });
+});
+afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
+
+describe('Work pane', () => {
+  it('shows the project by group, with who holds an item and what one waits for', async () => {
+    await act(async () => root.render(<WorkPanel/>)); await flush();
+    expect(harnessApi.work).toHaveBeenCalledWith('main');
+    expect(groups()).toEqual([
+      ['Ready', ['w-1']], ['In work', ['w-2']], ['Held', ['w-3']], ['Parked', ['w-4']], ['Closed in the last 7 days', ['w-5']],
+    ]);
+    expect(rowOf('w-2').textContent).toContain('held by Claude Code (mcr-426), claim ends in 20 min');
+    expect(rowOf('w-3').textContent).toContain('waits for w-1 · gate w-3:1 (approval)');
+    expect(rowOf('w-1').textContent).toContain('task · P1 · created just now');
+    expect(rowOf('w-5').textContent).toContain('closed just now');
+    // Memory's text is text: no element is made of it
+    expect(rowOf('w-5').querySelector('b')).toBeNull();
+    expect(rowOf('w-5').textContent).toContain('<b>Closed</b> one');
+    expect(host.textContent).toContain('2 more items matched than were read. 14 items closed earlier are not shown.');
+  });
+
+  it('links a strict jira key only, and opens it in the browser', async () => {
+    await act(async () => root.render(<WorkPanel/>)); await flush();
+    const links = [...host.querySelectorAll('a')];
+    expect(links.map(a => a.getAttribute('href'))).toEqual(['https://teob.atlassian.net/browse/MCR-426']);
+    await act(async () => links[0].click());
+    expect(openExternal).toHaveBeenCalledWith('https://teob.atlassian.net/browse/MCR-426');
+    // A label that is no key stays as text in the opened row, never a link
+    expect(rowOf('w-2').querySelector('a')).toBeNull();
+  });
+
+  it('opens a row with what work_show answers, as text', async () => {
+    const shown: WorkItem = {
+      state: 'ok', claim: { holder: 'Codex', until: Date.now() + 5 * 60_000 }, waitingFor: ['w-32'],
+      item: { id: 'w-3', title: 'Waiting one', status: 'open', labels: ['jira:MCR-3/../x'], body: 'Run <script>alert(1)</script> now', closeReason: null },
+      links: [{ from: 'w-32', kind: 'blocks', to: 'w-3' }],
+      comments: [{ at: 1, by: 'Claude Code', text: 'Tried it' }], commentsEarlier: 3,
+    };
+    vi.mocked(harnessApi.workItem).mockResolvedValue(shown);
+    await act(async () => root.render(<WorkPanel/>)); await flush();
+    const toggle = rowOf('w-3').querySelector('button')!;
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    await act(async () => toggle.click()); await flush();
+    expect(harnessApi.workItem).toHaveBeenCalledWith('main', 'w-3');
+    const opened = rowOf('w-3').querySelector('.hs-work-opened')!;
+    expect(opened.querySelector('script')).toBeNull();
+    expect(opened.textContent).toContain('Run <script>alert(1)</script> now');
+    expect(opened.textContent).toContain('Held by Codex, claim ends in 5 min');
+    expect(opened.textContent).toContain('Waits for w-32');
+    expect(opened.textContent).toContain('w-32 blocks w-3');
+    expect(opened.textContent).toContain('3 earlier comments not shown');
+    expect(opened.textContent).toContain('Tried it');
+    expect(opened.querySelector('a')).toBeNull();
+    await act(async () => toggle.click());
+    expect(rowOf('w-3').querySelector('.hs-work-opened')).toBeNull();
+  });
+
+  it('reads a typed project and keeps it; a name that is not one is refused before asking', async () => {
+    await act(async () => root.render(<WorkPanel/>)); await flush();
+    const input = host.querySelector('input[aria-label="Project name"]') as HTMLInputElement;
+    const form = host.querySelector('form[aria-label="Project"]') as HTMLFormElement;
+    await type(input, '../etc');
+    await act(async () => form.requestSubmit()); await flush();
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('letters, digits');
+    expect(harnessApi.work).toHaveBeenCalledTimes(1);
+    vi.mocked(harnessApi.work).mockResolvedValue({ ...project, project: 'teob-lean', items: [], blocked: [], omitted: 0, closedEarlier: 3 });
+    await type(input, ' teob-lean ');
+    await act(async () => form.requestSubmit()); await flush();
+    expect(harnessApi.work).toHaveBeenLastCalledWith('teob-lean');
+    expect(localStorage.getItem('hs-work-project')).toBe('teob-lean');
+    expect(host.textContent).toContain('Project teob-lean has no open items and none closed in the last 7 days.');
+    expect(host.textContent).toContain('3 items closed earlier are not shown.');
+  });
+
+  it('says when memory is not connected, and shows an error as one', async () => {
+    vi.mocked(harnessApi.work).mockResolvedValue({ state: 'not_connected', memory: 'mcr-agents', project: 'main' });
+    await act(async () => root.render(<WorkPanel/>)); await flush();
+    expect(host.textContent).toContain('Memory is not connected. Connect it in Settings, Memory');
+    expect(host.querySelector('[role="group"]')).toBeNull();
+    vi.mocked(harnessApi.work).mockRejectedValue(new Error('The project’s items could not be read: The memory service could not be reached: timed out'));
+    const input = host.querySelector('input[aria-label="Project name"]') as HTMLInputElement;
+    await type(input, 'main');
+    await act(async () => (host.querySelector('form[aria-label="Project"]') as HTMLFormElement).requestSubmit()); await flush();
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('could not be reached: timed out');
+  });
+
+  it('shows the off note in place of its body while memory is off, and asks nothing', async () => {
+    useFeatures.setState({ status: { preset: 'stable', chosen: true, features: [{ id: 'memory', channel: 'alpha', label: 'Memory', summary: '', on: false, inUse: false, own: null }] } });
+    await act(async () => root.render(<WorkPanel/>)); await flush();
+    expect(host.querySelector('section[aria-label="Work"]')).not.toBeNull();
+    expect(host.querySelector('.hs-feature-off')).not.toBeNull();
+    expect(harnessApi.work).not.toHaveBeenCalled();
+  });
+});

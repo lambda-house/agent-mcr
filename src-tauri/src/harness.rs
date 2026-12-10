@@ -8467,6 +8467,9 @@ impl Harness {
             "roles_saved" => crate::roles::mark_known(&self.dir, self.roles_known.as_ref()).map(|()| json!({})),
             "roles_changed" => Ok(crate::roles::changed(&self.dir, self.roles_known.as_ref())),
             "memory_disconnect" => Ok(self.memory.disconnect()),
+            // The Work pane (MCR-426): a work-graph project of memory, read only (work.rs)
+            "work" => crate::work::read(&self.memory, req),
+            "work_item" => crate::work::item(&self.memory, req),
             // Memory is a preview the person turns on and off (MCR-246); off ends a sign-in
             "memory_switch" => match req["on"].as_bool() {
                 Some(on) => Ok(self.memory.switch(on)),
@@ -14950,6 +14953,23 @@ mod tests {
         assert_eq!(asked_profile(Path::new("/nonexistent-config-dir"), &home, &json!({"resume": "", "profile": "pi"})).as_deref(), Some("pi"));
         assert_eq!(asked_profile(Path::new("/nonexistent-config-dir"), &home, &json!({})).as_deref(), Some(""));
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The Work pane's ops (MCR-426) read through the service's own sign-in;
+    /// the reads themselves are tested in work.rs
+    #[test]
+    fn the_work_ops_read_memory_for_the_app() {
+        let rig = crate::memory::tests::Rig::signed_in();
+        rig.answer("work_list", json!({"content": [], "structuredContent": {"items": [], "matched": 0, "omitted": 0}, "isError": false}));
+        rig.answer("work_blocked", json!({"content": [], "structuredContent": {"blocked": []}, "isError": false}));
+        let dir = state_dir(None);
+        let mut h = Harness::open(&dir);
+        h.memory = rig.memory.clone();
+        let answer = h.control(&json!({"op": "work", "project": "teob-lean"})).unwrap();
+        assert_eq!((answer["state"].as_str(), answer["memory"].as_str(), answer["project"].as_str()), (Some("ok"), Some("mcr-agents"), Some("teob-lean")));
+        assert_eq!(rig.calls("work_list")[0]["memory"], "mcr-agents");
+        assert!(h.control(&json!({"op": "work_item", "project": "teob-lean", "id": "w 1"})).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The app's look for the default memory (MCR-196) asks nothing while
