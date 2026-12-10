@@ -80,6 +80,13 @@ impl Adapter for OpenCode {
             l.endpoint_home()?;
         }
         checked(l)?;
+        // OpenCode opens a session in the folder it stored, wherever it was
+        // moved since (its UI reconnects to `location.directory`), whose
+        // config was never checked: no session is continued on an endpoint
+        // (review of 603d5fd). Agent MCR resumes no OpenCode session yet
+        if l.inference.is_some() && l.resume.is_some() {
+            return Err("OpenCode continues a session in the folder it stored, which was not checked for this endpoint. Start a new session instead".into());
+        }
         let mut cmd = format!("{}{base} --standalone", super::super::exec_words(l, &self.env(l))?);
         if let Some(id) = l.resume { cmd += &format!(" --session {}", sh(id)); }
         if let Some(t) = cli_prompt(l) { cmd += &format!(" --prompt {}", sh(&t)); }
@@ -382,8 +389,11 @@ mod tests {
         assert_eq!(named["OPENCODE_TEST_HOME"], "/h/oc");
         assert_eq!(named["OPENCODE_DISABLE_CLAUDE_CODE"], "1");
         assert!(!named.contains_key("HOME") && !named.contains_key("XDG_CACHE_HOME"));
-        let line = OpenCode.command_line("opencode", &l).unwrap();
-        assert!(line.starts_with("cd -P -- '/w' && exec /usr/bin/env -i ") && line.ends_with(" opencode --standalone --session 'ses_1'"), "{line}");
+        // On an endpoint a session is not continued: OpenCode would go to its stored folder
+        assert!(OpenCode.command_line("opencode", &l).unwrap_err().contains("folder it stored"));
+        let fresh = Launch { profile: "opencode", exe: "/x", inference: Some(&on), home: Some("/h/oc"), cwd: Some("/w"), ..Default::default() };
+        let line = OpenCode.command_line("opencode", &fresh).unwrap();
+        assert!(line.starts_with("{ \\builtin cd -P -- '/w' 2>/dev/null || \\command cd -P -- '/w'; } && exec /usr/bin/env -i /bin/sh -c ") && line.ends_with(" opencode --standalone"), "{line}");
         // Without an endpoint: the config through the environment, the line as it was
         let plain = Launch { inference: None, ..l };
         assert_eq!(OpenCode.env(&plain).iter().map(|(n, _)| *n).collect::<Vec<_>>(), [CONFIG_VAR]);

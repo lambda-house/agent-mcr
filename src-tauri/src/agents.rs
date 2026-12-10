@@ -431,15 +431,36 @@ pub(crate) fn exec_words(l: &Launch, set: &[(&'static str, String)]) -> Result<S
     if l.inference.is_none() {
         return Ok("exec ".into());
     }
-    // Into the folder that was checked, after the startup files: one that
-    // cannot be entered runs nothing (`&&`)
+    // Into the folder that was checked, after the startup files: `\builtin
+    // cd` past a `cd` function or alias of theirs (bash, zsh), `\command cd`
+    // where there is no `builtin` (dash), and one that cannot be entered
+    // runs nothing (`&&`). Then a `/bin/sh` with no variables, so none of
+    // the shell's functions, starts the agent only from that folder, asked
+    // of `/bin/pwd -P`: a `cd` that went elsewhere stops it (review of 603d5fd)
     let cwd = l.cwd.filter(|c| !c.is_empty()).ok_or_else(|| "An endpoint launch starts in its checked folder".to_string())?;
-    let mut w = vec!["cd".to_string(), "-P".into(), "--".into(), sh(cwd), "&&".into(), "exec".into(), "/usr/bin/env".into(), "-i".into()];
+    let q = sh(cwd);
+    let mut w = vec![
+        format!("{{ \\builtin cd -P -- {q} 2>/dev/null || \\command cd -P -- {q}; }}"),
+        "&&".into(),
+        "exec".into(),
+        "/usr/bin/env".into(),
+        "-i".into(),
+        "/bin/sh".into(),
+        "-c".into(),
+        sh(IN_FOLDER),
+        q.clone(),
+        "/usr/bin/env".into(),
+        "-i".into(),
+    ];
     // `${N+"N=$N"}`: one word when the variable is set, none when not
     w.extend(KEPT.iter().filter(|n| !set.iter().any(|(s, _)| s == *n)).map(|n| format!("${{{n}+\"{n}=${n}\"}}")));
     w.extend(set.iter().filter(|(_, v)| !v.is_empty()).map(|(n, v)| sh(&format!("{n}={v}"))));
     Ok(w.join(" ") + " ")
 }
+
+/// What starts an endpoint session's agent once its folder is entered
+/// (`exec_words`): only when the process is in the checked folder (`$0`)
+const IN_FOLDER: &str = "case \"$(/bin/pwd -P)\" in \"$0\") exec \"$@\" ;; esac; echo \"Agent MCR: not started, as the session is not in the folder that was checked\" >&2; exit 1";
 
 /// The provider Codex is given for an endpoint, defined on its command line
 /// (`model_providers`; Codex speaks only the Responses API). No `env_key`:
@@ -459,6 +480,12 @@ fn codex_endpoint_words(l: &Launch) -> Vec<String> {
     }
     if let Some(m) = l.endpoint_model() {
         w.extend(["-m".into(), m.to_owned()]);
+    }
+    // Its folder named: a resume without it may go back to the folder the
+    // conversation remembers, whose project layers were never checked
+    // (review of 603d5fd)
+    if let Some(cwd) = l.cwd {
+        w.extend(["--cd".into(), cwd.to_owned()]);
     }
     w
 }
@@ -983,6 +1010,33 @@ fn claude_input_box_with_text(screen: &str) -> bool {
     !text.is_empty() && !menu && at >= 1 && named_rule(lines[at - 1]) && low - at <= 8 && !lines[at + 1..low].iter().any(|l| named_rule(l))
 }
 
+/// The main checkout of a linked worktree, from its `.git` file: the
+/// folder holding the common git folder its `gitdir` names (through
+/// `commondir`, as git reads it). None for a `.git` file of another kind (a
+/// submodule's). Fails closed: a file that cannot be read or does not
+/// name a folder that is there refuses, with why
+#[cfg_attr(windows, allow(dead_code))]
+fn main_checkout(file: &Path) -> Result<Option<std::path::PathBuf>, String> {
+    let refused = |why: String| format!("Codex would read the main checkout of the worktree whose {} cannot be followed ({why}), so this endpoint launch is refused", file.display());
+    let meta = std::fs::metadata(file).map_err(|e| refused(e.to_string()))?;
+    if !meta.is_file() || meta.len() > 64 * 1024 {
+        return Err(refused("not a small file".into()));
+    }
+    let text = std::fs::read_to_string(file).map_err(|e| refused(e.to_string()))?;
+    let named = text.lines().find_map(|l| l.strip_prefix("gitdir:")).map(str::trim).filter(|g| !g.is_empty()).ok_or_else(|| refused("no gitdir".into()))?;
+    let base = file.parent().unwrap_or(Path::new("/"));
+    let gitdir = dunce::canonicalize(base.join(named)).map_err(|e| refused(e.to_string()))?;
+    let common = match std::fs::read_to_string(gitdir.join("commondir")) {
+        Ok(c) => dunce::canonicalize(gitdir.join(c.trim())).map_err(|e| refused(e.to_string()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => gitdir,
+        Err(e) => return Err(refused(e.to_string())),
+    };
+    Ok(match common.file_name().and_then(|n| n.to_str()) {
+        Some(".git") => common.parent().map(Path::to_path_buf),
+        _ => None,
+    })
+}
+
 /// What `held_above` found
 #[derive(Debug, PartialEq)]
 pub(crate) enum Above {
@@ -1503,11 +1557,29 @@ impl Adapter for Codex {
         let Ok(cwd) = dunce::canonicalize(cwd) else {
             return Err(format!("{} could not be resolved, so this endpoint launch is refused", cwd.display()));
         };
-        let Some(top) = outermost_git(&cwd) else { return Ok(()) };
-        if top == cwd {
-            return Ok(());
+        let refusal = |at: Above| at.refusal("Codex", "project config (`.codex`)");
+        // The session's own layers: from the highest `.git` above down
+        if let Some(top) = outermost_git(&cwd) {
+            if top != cwd {
+                held_above(&cwd, &[".codex"], own, Some(top)).map_err(refusal)?;
+            }
+            // A linked worktree (a `.git` file) brings in its main checkout:
+            // Codex looks for hooks there (config/src/loader, review of
+            // 603d5fd), so its `.codex` and those above it to its own
+            // highest `.git` are asked too, at a worktree's root as well
+            for dir in cwd.ancestors() {
+                if std::fs::symlink_metadata(dir.join(".git")).is_ok_and(|m| !m.is_dir()) {
+                    if let Some(main) = main_checkout(&dir.join(".git"))? {
+                        let upto = outermost_git(&main);
+                        held_above(&main.join(".git"), &[".codex"], own, upto).map_err(refusal)?;
+                    }
+                }
+                if dir == top {
+                    break;
+                }
+            }
         }
-        held_above(&cwd, &[".codex"], own, Some(top)).map_err(|at| at.refusal("Codex", "project config (`.codex`)"))
+        Ok(())
     }
     /// Codex takes one `developer_instructions` value: the operator's own, if set, stays
     fn takes_note(&self, home: &Path) -> bool {
@@ -2471,8 +2543,24 @@ mod tests {
         for cwd in [&sub, &plain] {
             assert!(Codex.endpoint_refusal(cwd, &own).unwrap_err().contains(&home.join(".codex").display().to_string()));
         }
-        // ... unless it is the endpoint home itself
-        assert_eq!(Codex.endpoint_refusal(&sub, &home), Ok(()));
+        std::fs::remove_file(home.join(".git")).unwrap();
+        // A linked worktree brings in its main checkout, at the worktree's root too
+        let (main, tree) = (top.join("main"), top.join("trees/w"));
+        let links = main.join(".git/worktrees/w");
+        std::fs::create_dir_all(&links).unwrap();
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(links.join("commondir"), "../..\n").unwrap();
+        std::fs::write(tree.join(".git"), format!("gitdir: {}\n", links.display())).unwrap();
+        assert_eq!(Codex.endpoint_refusal(&tree, &own), Ok(()));
+        std::fs::create_dir(main.join(".codex")).unwrap();
+        assert!(Codex.endpoint_refusal(&tree, &own).unwrap_err().contains(&main.join(".codex").display().to_string()));
+        std::fs::remove_dir(main.join(".codex")).unwrap();
+        // A submodule's `.git` file names no main checkout; one that cannot be followed refuses
+        std::fs::create_dir_all(main.join(".git/modules/s")).unwrap();
+        std::fs::write(tree.join(".git"), format!("gitdir: {}\n", main.join(".git/modules/s").display())).unwrap();
+        assert_eq!(Codex.endpoint_refusal(&tree, &own), Ok(()));
+        std::fs::write(tree.join(".git"), "gitdir: /nowhere\n").unwrap();
+        assert!(Codex.endpoint_refusal(&tree, &own).unwrap_err().contains("cannot be followed"));
     }
 
     /// An endpoint line enters the checked folder right before `env -i`,
@@ -2492,11 +2580,22 @@ mod tests {
                 let mut l = Launch { profile: a.id(), exe: "/x/mcr", settings, mcp, inference: Some(&r), home: Some("/h/e"), cwd: Some(text), ..Default::default() };
                 let line = command_line(&l).unwrap();
                 let exec = exec_words(&l, &a.env(&l)).unwrap();
-                assert!(line.starts_with(&format!("cd -P -- {} && exec /usr/bin/env -i ", sh(text))), "{}: {line}", a.id());
-                // As a startup file that changed folder left it
-                let run = |exec: &str| std::process::Command::new("/bin/sh").arg("-c").arg(format!("cd / && {exec}/bin/pwd -P")).env_clear().env("PATH", "/usr/bin:/bin").output().unwrap();
-                let out = run(&exec);
-                assert_eq!((out.status.success(), String::from_utf8_lossy(&out.stdout).trim()), (true, text), "{}", a.id());
+                let q = sh(text);
+                assert!(line.starts_with(&format!("{{ \\builtin cd -P -- {q} 2>/dev/null || \\command cd -P -- {q}; }} && exec /usr/bin/env -i /bin/sh -c ")), "{}: {line}", a.id());
+                // As a startup file left it: in another folder, with a `cd` of its own
+                let shell = |before: &str, exec: &str| std::process::Command::new("/bin/sh").arg("-c").arg(format!("{before} {exec}/bin/pwd -P")).env_clear().env("PATH", "/usr/bin:/bin").output().unwrap();
+                let run = |exec: &str| shell("cd / &&", exec);
+                for before in ["cd / &&", "cd / && cd() { :; };", "cd / && cd() { command cd; };"] {
+                    let out = shell(before, &exec);
+                    assert_eq!((out.status.success(), String::from_utf8_lossy(&out.stdout).trim()), (true, text), "{}: {before}", a.id());
+                }
+                // Codex is told its folder too, so a resume does not go back to the one it remembers
+                if a.id() == "codex" {
+                    assert!(line.contains(&format!(" '--cd' {q}")) || line.contains(&format!(" --cd {q}")), "{line}");
+                }
+                // A `cd` that cannot get there starts nothing: the agent's own start asks where it is
+                let out = shell("cd / && builtin() { :; }; command() { :; };", &exec);
+                assert!(!out.status.success() && out.stdout.is_empty(), "{}: {}", a.id(), String::from_utf8_lossy(&out.stderr));
                 let gone = dir.join("gone");
                 let gone_text = gone.to_str().unwrap().to_string();
                 l.cwd = Some(&gone_text);

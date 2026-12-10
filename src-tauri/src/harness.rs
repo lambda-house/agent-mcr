@@ -5966,23 +5966,38 @@ impl Harness {
         // home on that endpoint, with the profile's model when the profile
         // names that endpoint (review of f45eabb)
         let wanted = chosen.as_ref().map(|c| &c.profile.inference);
+        // Where it ran decides where it runs: a resumed conversation, and any
+        // restart, with or without a conversation to resume, on the endpoint
+        // its session recorded (`Tracked::endpoint_home`), else on none; never
+        // on today's default (review of 603d5fd)
+        let fixed = found.is_some() || replacing.is_some();
+        let ran_on = match replacing {
+            Some(_) => replaced_on.as_ref(),
+            None => resumed_on.as_ref(),
+        };
+        let on_endpoint = ran_on.and_then(|name| name.split_once('-')).map(|(_, e)| e.to_string());
         // A profile that names another endpoint than the one the
         // conversation is on is refused, never run elsewhere in silence
-        let on_endpoint = resumed_on.as_ref().and_then(|name| name.split_once('-')).map(|(_, e)| e.to_string());
-        if let (Some(_), Some(named)) = (&found, wanted.and_then(|w| w.endpoint.as_deref())) {
+        if let (true, Some(named)) = (fixed, wanted.and_then(|w| w.endpoint.as_deref())) {
             if on_endpoint.as_deref() != Some(named) {
                 let at = on_endpoint.as_deref().map_or_else(|| "with your own provider".to_string(), |e| format!("on the endpoint {e}"));
                 return Err(format!("The conversation to resume ran {at}; this profile names the endpoint {named}. Resume it without that profile"));
             }
         }
-        let inference = match (&found, &on_endpoint) {
-            (Some(_), None) => None,
-            (Some(_), Some(endpoint)) => {
+        let inference = match (fixed, &on_endpoint) {
+            (true, None) => None,
+            (true, Some(endpoint)) => {
                 let model = wanted.filter(|w| w.endpoint.as_deref() == Some(endpoint.as_str())).and_then(|w| w.model.clone());
                 let on = crate::profiles::Inference { endpoint: Some(endpoint.clone()), model, ..Default::default() };
-                crate::inference::Settings::load(&self.dir)?.resolve(&profile, Some(&on))?
+                // Gone or changed: refused, never started on the vendor in its place
+                let resolved = crate::inference::Settings::load(&self.dir).and_then(|s| s.resolve(&profile, Some(&on)));
+                match resolved {
+                    Ok(Some(r)) => Some(r),
+                    Ok(None) => return Err(format!("This session ran on the endpoint {endpoint}, which {profile} cannot use now. It is not started on your own provider in its place")),
+                    Err(e) => return Err(format!("This session ran on the endpoint {endpoint}, and it cannot start there now ({e}). It is not started on your own provider in its place")),
+                }
             }
-            (None, _) => match install.is_none() && crate::inference::Settings::applies(&profile, wanted) {
+            (false, _) => match install.is_none() && crate::inference::Settings::applies(&profile, wanted) {
                 true => crate::inference::Settings::load(&self.dir)?.resolve(&profile, wanted)?,
                 false => None,
             },
@@ -6055,6 +6070,18 @@ impl Harness {
         let tmpdir = tmp.as_ref().map(|made| crate::session_tmp::env_value(&made.path));
         if let Some(value) = &tmpdir {
             own_env.push(("TMPDIR".to_string(), value.clone()));
+        }
+        // Every path an endpoint launch writes into its line or environment
+        // is text without loss, as its folder is: the config folder (the
+        // endpoint home and the harness socket below it), the endpoint home,
+        // this program, the session's temporary folder. One that is not
+        // would name another path there (review of 603d5fd)
+        if let Some(own) = &endpoint_home {
+            let program = std::env::current_exe().map_err(|e| e.to_string())?;
+            let paths = [("Agent MCR's config folder", Some(self.dir.as_path())), ("the endpoint home", Some(own.as_path())), ("Agent MCR's program", Some(program.as_path())), ("the session's temporary folder", tmp.as_ref().map(|made| made.path.as_path()))];
+            if let Some((what, path)) = paths.iter().find_map(|(what, path)| path.filter(|p| p.to_str().is_none()).map(|p| (what, p))) {
+                return Err(format!("{what} ({}) has a name that is not text, so this session is not started on an endpoint. Start it without an endpoint", path.display()));
+            }
         }
         let (sockets_refused, codex_ports, ports_refused, network_off_checked) = match &root {
             Some(_) if codex_could => match self.codex_sockets_check(&exe, &dir, &own_env, tmpdir.as_deref(), endpoint_home.as_deref()) {
@@ -12805,6 +12832,25 @@ mod tests {
         rollout(&home.join(".codex"), own);
         h.tool("session_create", &json!({"resume": own})).unwrap();
         assert!(!line(4).contains("CODEX_HOME") && line(4).contains(own), "{}", line(4));
+        // A restart runs where its session ran: with no conversation to
+        // resume and the agent's default gone, on its recorded endpoint;
+        // that endpoint gone too, refused, never on the vendor (review of 603d5fd)
+        let write = |s: &Settings| std::fs::write(dir.join(crate::inference::FILE), serde_json::to_vec(s).unwrap()).unwrap();
+        write(&Settings { defaults: BTreeMap::new(), ..settings.clone() });
+        let again = h.tool("session_restart", &json!({"session": claude["id"], "force": true})).unwrap();
+        assert_eq!(recorded(&again["id"]).as_deref(), Some("claude-msgs"));
+        let last = lock(&spawned).last().unwrap().to_string();
+        assert!(last.contains("CLAUDE_CONFIG_DIR") && last.contains("ANTHROPIC_BASE_URL"), "{last}");
+        write(&Settings { endpoints: settings.endpoints.iter().filter(|e| e.id != "msgs").cloned().collect(), defaults: BTreeMap::new() });
+        let why = h.tool("session_restart", &json!({"session": again["id"], "force": true})).unwrap_err();
+        assert!(why.contains("endpoint msgs") && why.contains("not started on your own provider"), "{why}");
+        // An ordinary session restarts on none, whatever default is set now
+        let plain = h.tool("session_create", &json!({"profile": "claude", "cwd": repo})).unwrap();
+        assert_eq!(recorded(&plain["id"]), None);
+        write(&settings);
+        let again = h.tool("session_restart", &json!({"session": plain["id"], "force": true})).unwrap();
+        assert_eq!(recorded(&again["id"]), None);
+        assert!(!lock(&spawned).last().unwrap().to_string().contains("CLAUDE_CONFIG_DIR"));
         stop_test_runner(&dir, server);
     }
 
