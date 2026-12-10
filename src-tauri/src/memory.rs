@@ -695,6 +695,14 @@ pub struct Link {
     /// changes nothing, once the number has moved on: nobody has to wait for
     /// a call that is under way
     epoch: AtomicU64,
+    /// The number of the last copy of the state taken for the file (`change`)
+    copies: AtomicU64,
+    /// Held while the state file is written, never with `state`: the number of
+    /// the copy written last. Only writers of the file wait for the disk
+    written: Mutex<u64>,
+    /// The next write of the state file waits for a test's word (`hold_write`)
+    #[cfg(test)]
+    hold_write: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
 }
 
 /// Move a state file that cannot be read out of the way, as
@@ -747,7 +755,7 @@ impl Link {
         }
         let open = Arc::new(Open::default());
         let vault = Box::new(Watched { vault, open: open.clone() });
-        let link = Self { dir: dir.to_path_buf(), frozen, names: Mutex::new(None), agent: agent(), vault, open, question_after: Mutex::new(QUESTION_AFTER), warming: std::sync::atomic::AtomicBool::new(false), warmed: AtomicU64::new(0), state: Mutex::new(state), meta: Mutex::new(None), refreshing: Mutex::new(()), keeping: Mutex::new(()), unkept: Mutex::new(None), epoch: AtomicU64::new(0) };
+        let link = Self { dir: dir.to_path_buf(), frozen, names: Mutex::new(None), agent: agent(), vault, open, question_after: Mutex::new(QUESTION_AFTER), warming: std::sync::atomic::AtomicBool::new(false), warmed: AtomicU64::new(0), state: Mutex::new(state), meta: Mutex::new(None), refreshing: Mutex::new(()), keeping: Mutex::new(()), unkept: Mutex::new(None), epoch: AtomicU64::new(0), copies: AtomicU64::new(0), written: Mutex::new(0), #[cfg(test)] hold_write: Mutex::new(None) };
         if decided {
             // Written once, so the decision is the file's from now on
             link.change(|_| {});
@@ -809,22 +817,58 @@ impl Link {
         }
     }
 
+    /// Change the state, then write it to the file. The state's lock is let go
+    /// before the write (comment 19238 on MCR-434): what reads the state (every
+    /// agent frame, the status, the Work pane) waits for no disk. Each copy is
+    /// numbered under that lock and written under `written`, and one older than
+    /// the copy written last is not written: the file ends with the last change
     fn change(&self, with: impl FnOnce(&mut State)) {
-        let mut state = lock(&self.state);
-        with(&mut state);
-        if self.frozen {
+        let (bytes, copy) = {
+            let mut state = lock(&self.state);
+            with(&mut state);
+            if self.frozen {
+                return;
+            }
+            let Ok(bytes) = serde_json::to_vec_pretty(&*state) else { return };
+            (bytes, self.copies.fetch_add(1, Ordering::SeqCst) + 1)
+        };
+        #[cfg(test)]
+        self.held_write();
+        let mut written = lock(&self.written);
+        if *written >= copy {
             return;
         }
-        let Ok(bytes) = serde_json::to_vec_pretty(&*state) else { return };
+        // Counted as written even when the write fails, which is said: an older copy
+        // that comes after must not land over what is in memory now
+        *written = copy;
         let tmp = self.dir.join("memory-state.json.tmp");
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
         // The config folder is user-only on Windows (`ipc::private_dir`)
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let written = options.open(&tmp).and_then(|mut f| f.write_all(&bytes)).and_then(|()| std::fs::rename(&tmp, self.dir.join("memory-state.json")));
-        if let Err(e) = written {
+        let result = options.open(&tmp).and_then(|mut f| f.write_all(&bytes)).and_then(|()| std::fs::rename(&tmp, self.dir.join("memory-state.json")));
+        if let Err(e) = result {
             eprintln!("memory: the state was not written: {e}");
+        }
+    }
+
+    /// The next write of the state file waits until `go` is sent or dropped,
+    /// after `came` heard it come
+    #[cfg(test)]
+    fn hold_write(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (came, heard) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel();
+        *lock(&self.hold_write) = Some((came, wait));
+        (heard, go)
+    }
+
+    #[cfg(test)]
+    fn held_write(&self) {
+        let held = lock(&self.hold_write).take();
+        if let Some((came, go)) = held {
+            let _ = came.send(());
+            let _ = go.recv_timeout(tests::HEARD);
         }
     }
 
@@ -4421,6 +4465,66 @@ pub(crate) mod tests {
         assert!(rig.vault.0.lock().unwrap().is_empty(), "{:?}", rig.vault.0.lock().unwrap().keys());
         assert_eq!(rig.state(), "disconnected");
         assert_eq!(lock(&rig.world).count("POST /oauth/revoke"), 2);
+    }
+
+    /// Comment 19238: what reads the state, as every agent frame and Work read
+    /// does, waits for no disk; the write still lands
+    #[test]
+    fn a_state_write_that_stalls_holds_no_reader() {
+        let rig = Arc::new(Rig::signed_in());
+        let (came, go) = rig.memory.link.hold_write();
+        let writing = {
+            let rig = rig.clone();
+            std::thread::spawn(move || rig.memory.link.change(|s| s.problem = Some(Problem { kind: "unreachable".into(), text: "away".into(), at: 1 })))
+        };
+        came.recv_timeout(HEARD).expect("came: never heard");
+        let (done, answered) = std::sync::mpsc::channel();
+        let reading = {
+            let rig = rig.clone();
+            std::thread::spawn(move || {
+                let _ = done.send((rig.memory.on(), rig.memory.app_connected(), rig.memory.status()["state"].clone(), rig.ask("ping", json!({}))["result"].clone()));
+            })
+        };
+        let seen = answered.recv_timeout(HEARD);
+        go.send(()).unwrap();
+        let (on, connected, state, ping) = seen.expect("a reader waited for the disk");
+        assert!(on);
+        assert_eq!(connected, Ok(()));
+        assert_eq!(state, "connected");
+        assert_eq!(ping, json!({}));
+        writing.join().unwrap();
+        reading.join().unwrap();
+        assert_eq!(file(&rig.dir)["problem"]["kind"], "unreachable");
+    }
+
+    /// Writes of the state file in another order than their changes leave
+    /// the later state on disk
+    #[test]
+    fn a_later_state_is_not_written_over_by_an_earlier_one() {
+        let rig = Arc::new(Rig::signed_in());
+        let (came, go) = rig.memory.link.hold_write();
+        let first = {
+            let rig = rig.clone();
+            std::thread::spawn(move || rig.memory.link.change(|s| s.since = 1))
+        };
+        came.recv_timeout(HEARD).expect("came: never heard");
+        let (done, changed) = std::sync::mpsc::channel();
+        let second = {
+            let rig = rig.clone();
+            std::thread::spawn(move || {
+                rig.memory.link.change(|s| s.since = 2);
+                let _ = done.send(());
+            })
+        };
+        let later = changed.recv_timeout(HEARD);
+        let on_disk = file(&rig.dir)["since"].clone();
+        go.send(()).unwrap();
+        later.expect("a change waited for an earlier one's write");
+        assert_eq!(on_disk, 2);
+        first.join().unwrap();
+        second.join().unwrap();
+        assert_eq!(file(&rig.dir)["since"], 2);
+        assert_eq!(rig.memory.link.snapshot().since, 2);
     }
 
     /// MCR-432: a disconnect takes no tool-list lock. A kept list carries the
