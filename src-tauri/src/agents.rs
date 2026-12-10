@@ -1173,7 +1173,7 @@ impl Adapter for Claude {
     fn windows_line(&self, l: &Launch, _task: Option<&str>) -> Result<Vec<String>, String> {
         let mut args: Vec<String> = Vec::new();
         args.push("claude".into());
-        args.extend(self.launch_words(l, true));
+        args.extend(self.launch_words(l, true)?);
         if !l.mcp.is_empty() {
             args.extend(["--mcp-config".into(), l.mcp.to_owned()]);
         }
@@ -1206,7 +1206,7 @@ impl Adapter for Claude {
         let exec = exec_words(l, &self.endpoint_env(l)?)?;
         // Every line from a profile, a bare one from the bare profile
         // (MCR-407): its guard and the harness rules (MCR-414) with it
-        let mut cmd = format!("{exec}{} {}", base.split(' ').next().unwrap_or(base), self.launch_words(l, false).iter().map(|w| sh(w)).collect::<Vec<_>>().join(" "));
+        let mut cmd = format!("{exec}{} {}", base.split(' ').next().unwrap_or(base), self.launch_words(l, false)?.iter().map(|w| sh(w)).collect::<Vec<_>>().join(" "));
         // Its own home holds the user settings; the folder's local settings
         // file is the person's, so it is not read (project settings, policy
         // and `--settings` still are)
@@ -1316,22 +1316,47 @@ impl Adapter for Claude {
 /// of an agent that takes deny rules carries it, a bare one too (MCR-407).
 /// A shell command that writes there is not caught: it asks the operator,
 /// as any command does in the rungs a profile may have. Unix only: on
-/// Windows its path rules are not verified, and a path holding text a rule
-/// cannot carry gets none
-pub fn config_guard(config_dir: &Path) -> Vec<String> {
-    guarded_dir(config_dir).map(|dir| ["Edit", "Write"].map(|tool| format!("{tool}(/{dir}/**)")).to_vec()).unwrap_or_default()
+/// Windows its path rules are not verified (a documented limit). A folder
+/// a rule cannot carry refuses the launch (MCR-407 P1-3): the guard is
+/// never dropped in silence
+pub fn config_guard(config_dir: &Path) -> Result<Vec<String>, String> {
+    Ok(guarded_dir(config_dir, CLAUDE_RULE_REFUSED, "Claude Code")?.map(|dir| deny_rules(&dir)).unwrap_or_default())
 }
 
-/// The config folder as a guard names it: absolute, without a trailing
-/// `/`, on Unix only, and holding none of the characters a rule would read
-/// as more than a path (`config_guard`; OpenCode refuses glob characters
-/// besides). None: no guard can be passed for it
-pub fn guarded_dir(config_dir: &Path) -> Option<String> {
+/// The guard's two rules, in Claude Code's syntax for absolute paths
+fn deny_rules(dir: &str) -> Vec<String> {
+    ["Edit", "Write"].map(|tool| format!("{tool}(/{dir}/**)")).to_vec()
+}
+
+/// What Claude Code's rule syntax would read as more than a path: the
+/// rule's own parentheses, quotes, the escape and the glob characters. The
+/// line is shell-quoted, so `%`, spaces and the rest stand as they are
+pub const CLAUDE_RULE_REFUSED: &[char] = &['"', '\'', '\\', '*', '?', '[', ']', '{', '}', '(', ')'];
+/// Qwen Code reads the same syntax, and its flag may split a value at a comma
+pub const QWEN_RULE_REFUSED: &[char] = &['"', '\'', '\\', '*', '?', '[', ']', '{', '}', '(', ')', ','];
+/// OpenCode's patterns are globs: the glob characters, the escape and `!`
+pub const OPENCODE_GLOB_REFUSED: &[char] = &['\\', '*', '?', '[', ']', '{', '}', '(', ')', '!'];
+
+/// The config folder as a guard names it in an agent's syntax: absolute,
+/// without a trailing `/`. `Ok(None)` on Windows (no guard there, as
+/// before) and for a launch with no config folder (no settings file);
+/// `Err` when the folder holds what the agent's syntax would read as more
+/// than a path (`refused`, or a control character), which refuses the
+/// launch: a deny is never dropped in silence (MCR-407 P1-3)
+pub fn guarded_dir(config_dir: &Path, refused: &[char], agent: &str) -> Result<Option<String>, String> {
     let dir = config_dir.to_string_lossy();
-    if host_os() == "windows" || !dir.starts_with('/') || dir.contains(['"', '%', '\'', '\\', '*', '(', ')']) {
-        return None;
+    if host_os() == "windows" || dir.is_empty() {
+        return Ok(None);
     }
-    Some(dir.trim_end_matches('/').to_string())
+    let held: Vec<char> = dir.chars().filter(|c| refused.contains(c) || c.is_control()).collect();
+    if !dir.starts_with('/') || !held.is_empty() {
+        return Err(format!(
+            "Agent MCR's config folder {dir:?} cannot be written as a deny rule for {agent}{}: the session is not started without that protection. Move the config folder to a path without {}",
+            if held.is_empty() { String::new() } else { format!(", as it holds {:?}", held.iter().collect::<String>()) },
+            if held.is_empty() { "a relative part".to_string() } else { "those characters".to_string() }
+        ));
+    }
+    Ok(Some(dir.trim_end_matches('/').to_string()))
 }
 
 impl Claude {
@@ -1420,11 +1445,11 @@ impl Claude {
         w
     }
 
-    fn launch_words(&self, l: &Launch, cmd_exe: bool) -> Vec<String> {
+    fn launch_words(&self, l: &Launch, cmd_exe: bool) -> Result<Vec<String>, String> {
         let mode = l.claude_mode();
         // Always a profile: the launch's own, or the bare one (`line_profile`)
         let mut words = match l.line_profile() {
-            Some(p) => self.profile_launch_words(&p, mode, cmd_exe, &config_guard(Path::new(l.settings).parent().unwrap_or(Path::new("")))),
+            Some(p) => self.profile_launch_words(&p, mode, cmd_exe, &config_guard(Path::new(l.settings).parent().unwrap_or(Path::new("")))?),
             None => vec!["--permission-mode".into(), mode.into()],
         };
         if !l.agent.is_some_and(crate::profiles::AgentProfile::delivers) {
@@ -1434,7 +1459,7 @@ impl Claude {
         if l.claude_uses_auto() {
             words.extend(["mcp__teob-memory", "mcp__teob-harness", "mcp__atlassian"].map(String::from));
         }
-        words
+        Ok(words)
     }
 
     /// The allow rules every launch carries on its command line, whatever its
@@ -1876,7 +1901,7 @@ impl Qwen {
             return Ok(vec!["--approval-mode".into(), QWEN_MODE.into()]);
         };
         let mut w = self.profile_words(&p)?;
-        let guard = config_guard(Path::new(l.settings).parent().unwrap_or(Path::new("")));
+        let guard = guarded_dir(Path::new(l.settings).parent().unwrap_or(Path::new("")), QWEN_RULE_REFUSED, "Qwen Code")?.map(|d| deny_rules(&d)).unwrap_or_default();
         w.extend(guard.into_iter().filter(|r| !p.tools.deny.contains(r)).map(|r| format!("--exclude-tools={r}")));
         Ok(w)
     }
@@ -3334,7 +3359,8 @@ mod tests {
 
     #[test]
     fn qwen_is_started_with_its_hooks_the_harness_tools_and_its_conversation() {
-        let line = command_line(&qwen_launch()).unwrap();
+        // The Unix line as on macOS, wherever the test runs: its guard is Unix only
+        let line = with_host_os("macos", || command_line(&qwen_launch())).unwrap();
         assert_eq!(
             line,
             format!(
@@ -3491,7 +3517,7 @@ mod tests {
         // Deny rules pass, one word each with `--exclude-tools` (MCR-407), before the guard
         let denies = parse("[permissions]\nmode = \"default\"\n[tools]\ndeny = [\"Bash(git push:*)\"]\n").unwrap();
         let l = Launch { agent: Some(&denies), settings: "/cfg/qwen-hooks.json", ..qwen_launch() };
-        let unix = shell_words(&command_line(&l).unwrap());
+        let unix = shell_words(&with_host_os("macos", || command_line(&l)).unwrap());
         let at = unix.iter().position(|w| w == "qwen").unwrap();
         assert_eq!(unix[at + 1..at + 6], ["--approval-mode", "default", "--exclude-tools=Bash(git push:*)", "--exclude-tools=Edit(//cfg/**)", "--exclude-tools=Write(//cfg/**)"]);
         // On Windows the guard is not passed (`config_guard`), the profile's own rule is
@@ -3682,19 +3708,59 @@ mod tests {
 
     #[test]
     fn role_sessions_are_kept_out_of_the_config_folder() {
-        let guard = config_guard(Path::new("/Users/me/Library/Application Support/agent-mcr/"));
-        if cfg!(unix) {
+        with_host_os("macos", || {
+            let guard = config_guard(Path::new("/Users/me/Library/Application Support/agent-mcr/")).unwrap();
             assert_eq!(guard, ["Edit(//Users/me/Library/Application Support/agent-mcr/**)", "Write(//Users/me/Library/Application Support/agent-mcr/**)"]);
-            assert!(guard.iter().all(|r| !r.starts_with('-') && !r.contains(['"', '%', '\''])));
-        }
-        // A path a rule cannot carry gets none, rather than a broken rule
-        assert!(config_guard(Path::new("/Users/o'neil/cfg")).is_empty());
-        assert!(config_guard(Path::new("relative")).is_empty());
-        // A bare launch carries the guard too, as every launch goes through a
-        // profile (MCR-407); on Unix only, as the rules are
-        let bare = Launch { profile: "claude", settings: "/cfg/claude-hooks.json", ..Default::default() };
-        let words = with_host_os("macos", || shell_words(&command_line(&bare).unwrap()));
-        assert!(words.windows(3).any(|w| w == ["--disallowedTools", "Edit(//cfg/**)", "Write(//cfg/**)"]), "{words:?}");
+            // `%` is a plain character in a rule, and the line is shell-quoted (MCR-407 P1-3)
+            assert_eq!(config_guard(Path::new("/home/me/.config 100%/agent-mcr")).unwrap(), ["Edit(//home/me/.config 100%/agent-mcr/**)", "Write(//home/me/.config 100%/agent-mcr/**)"]);
+            // A path a rule cannot carry refuses, rather than a broken rule or none
+            for dir in ["/Users/o'neil/cfg", "/c[f]g", "/a*b", "/a(b)", "relative", "/a\nb"] {
+                assert!(config_guard(Path::new(dir)).unwrap_err().contains("cannot be written as a deny rule"), "{dir}");
+            }
+            // No config folder (no settings file): nothing to guard
+            assert_eq!(config_guard(Path::new("")).unwrap(), Vec::<String>::new());
+            // A bare launch carries the guard too, as every launch goes through a profile (MCR-407)
+            let bare = Launch { profile: "claude", settings: "/cfg/claude-hooks.json", ..Default::default() };
+            let words = shell_words(&command_line(&bare).unwrap());
+            assert!(words.windows(3).any(|w| w == ["--disallowedTools", "Edit(//cfg/**)", "Write(//cfg/**)"]), "{words:?}");
+        });
+        // On Windows no path rule is passed (a documented limit), and nothing is refused for it
+        assert_eq!(with_host_os("windows", || config_guard(Path::new("C:\\Users\\me\\agent-mcr"))).unwrap(), Vec::<String>::new());
+    }
+
+    /// MCR-407 P1-3: a config folder an agent's syntax cannot name refuses
+    /// that agent's launch, on both launch paths; the deny is never dropped
+    /// and OpenCode never allows edits without it. Each syntax takes what it
+    /// can: Qwen Code refuses a comma besides, OpenCode none of the quotes
+    #[test]
+    fn a_config_folder_a_deny_cannot_name_refuses_the_launch() {
+        with_host_os("macos", || {
+            for (id, dir, refused) in [
+                ("claude", "/c[f]g", true), ("claude", "/a'b", true), ("claude", "/a,b", false), ("claude", "/a%b", false),
+                ("qwen", "/c[f]g", true), ("qwen", "/a,b", true), ("qwen", "/a%b", false),
+                ("opencode", "/c[f]g", true), ("opencode", "/a!b", true), ("opencode", "/a'b", false), ("opencode", "/a%b", false),
+            ] {
+                let a = adapter(id);
+                let (settings, mcp) = a.file_names(false, true);
+                let (settings, mcp) = (format!("{dir}/{settings}"), format!("{dir}/{mcp}"));
+                let l = bare_of(id, &settings, &mcp);
+                match command_line(&l) {
+                    Err(e) => assert!(refused && e.contains("cannot be written as a deny rule"), "{id} {dir}: {e}"),
+                    Ok(line) => {
+                        assert!(!refused, "{id} {dir}: {line}");
+                        let env: String = a.env(&l).into_iter().map(|(_, v)| v).collect();
+                        assert!(line.contains(&format!("{dir}/**")) || env.contains(&format!("{dir}/**")), "{id} {dir}: the deny is there");
+                    }
+                }
+            }
+            // Where no deny can be written, OpenCode's edit rung asks
+            let l = Launch { profile: "opencode", exe: "/x/mcr", ..Default::default() };
+            assert_eq!(crate::agents::plugins::opencode_permission(&l)["edit"], "ask");
+            let l = Launch { settings: "/c[f]g/opencode-plugin/index.js", ..l };
+            assert_eq!(crate::agents::plugins::opencode_permission(&l)["edit"], "ask");
+        });
+        let l = Launch { profile: "opencode", exe: "/x/mcr", settings: "C:\\cfg\\opencode-plugin/index.js", ..Default::default() };
+        assert_eq!(with_host_os("windows", || crate::agents::plugins::opencode_permission(&l))["edit"], "ask", "Windows: no deny, so no allow");
     }
 
     /// MCR-414: every Claude launch, whatever its profile, mode or root,
@@ -3803,7 +3869,7 @@ mod tests {
                             assert_eq!(added_denies.iter().any(|r| r.contains('"')), !cmd_exe, "{}", p.id);
                         } else {
                             // MCR-400: then the rules that keep it out of the config folder
-                            let guard = config_guard(Path::new("/cfg"));
+                            let guard = config_guard(Path::new("/cfg")).unwrap();
                             assert_eq!(&words[end..end + guard.len()], &guard[..], "{}", p.id);
                             assert!(words[end + guard.len()].starts_with("--"));
                         }
@@ -4145,9 +4211,12 @@ mod tests {
                 let env = adapter("opencode").env(&l);
                 assert!(env[0].1.contains(&format!("\"permission\":{text}")), "{env:?}");
             }
-            // Without a folder a pattern can name, the question alone
+            // A folder its patterns cannot name refuses the launch, and the block
+            // never allows edits without the deny (MCR-407 P1-3)
             let l = Launch { profile: "opencode", exe: "/x/mcr", settings: "/c[f]g/opencode-plugin/index.js", ..Default::default() };
-            assert_eq!(crate::agents::plugins::opencode_permission(&l)["edit"], "allow");
+            assert!(command_line(&l).unwrap_err().contains("cannot be written as a deny rule"));
+            assert!(with_host_os("windows", || windows_args(&l)).is_ok(), "on Windows no deny is written, as before");
+            assert_eq!(crate::agents::plugins::opencode_permission(&l)["edit"], "ask");
             assert_eq!(crate::agents::plugins::opencode_permission(&l)["external_directory"], "ask");
             for refused in ["auto", "--auto", "yolo", "allow"] {
                 assert!(parse(refused).is_err(), "{refused}");
@@ -4181,6 +4250,27 @@ mod tests {
             let p = crate::profiles::parse("id = \"custom@old\"\nversion = 1\nrole = \"custom\"\nadapter = \"antigravity\"\n", crate::profiles::Origin::Operator).unwrap();
             let l = Launch { profile: "antigravity", exe: "/x/mcr", agent: Some(&p), ..Default::default() };
             assert!(command_line(&l).unwrap().starts_with("exec agy --mode accept-edits"));
+        });
+    }
+
+    /// MCR-407 P1-2: the ordinary OpenCode line sets its config after the
+    /// login shell's startup files, right before `exec`, so a config the
+    /// person's startup exports never stands in for it; the endpoint line
+    /// passes it to `env -i`. The value is the launch's own, with no key
+    #[test]
+    fn opencode_sets_its_config_after_the_shells_startup() {
+        with_host_os("macos", || {
+            let l = bare_of("opencode", "/cfg/opencode-plugin/index.js", "");
+            let line = command_line(&l).unwrap();
+            let config = adapter("opencode").env(&l).into_iter().find(|(k, _)| *k == "OPENCODE_CONFIG_CONTENT").unwrap().1;
+            assert!(line.starts_with(&format!("export OPENCODE_CONFIG_CONTENT={}; exec opencode --standalone", sh(&config))), "{line}");
+            assert!(config.contains("\"permission\"") && config.contains("\"/cfg/**\":\"deny\""), "{config}");
+            // What runs in the shell: the variable is the launch's, whatever was exported before
+            let words = shell_words(&line);
+            assert_eq!(words[0..2], ["export".to_string(), format!("OPENCODE_CONFIG_CONTENT={config};")]);
+            for secret in ["sk-", "Bearer", "apiKey\":\"sk"] {
+                assert!(!line.contains(secret), "{secret}");
+            }
         });
     }
 }

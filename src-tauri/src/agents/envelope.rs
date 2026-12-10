@@ -188,6 +188,14 @@ pub enum Rung {
 /// Words that skip the operator's prompts altogether or approve whatever
 /// is not denied, in the agents' own spelling. None of them is ever a rung,
 /// and `profiles::check` refuses each by name
+/// The service's `settings` answer names it (`ladder`, MCR-407 P1-1): it
+/// starts every launch through a profile with the ladder's guards. An app
+/// whose service does not name it starts no role on an agent whose profile
+/// may leave its mode out (`mode_optional`), which that service would start
+/// without its guard. Additive; a later change of what a launch carries
+/// raises it
+pub const LADDER: u32 = 1;
+
 pub const NEVER: &[&str] = &[
     "bypassPermissions",
     "--dangerously-skip-permissions",

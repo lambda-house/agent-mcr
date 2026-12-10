@@ -55,7 +55,9 @@ describe('roles form', () => {
 
   it('moves the Supervisor onto a mode the file check takes, never plan or auto (review r14)', () => {
     expect(roleModes('supervisor', agent('claude'))).toEqual(['manual', 'acceptEdits']);
-    expect(roleModes('lead', agent('claude'))).toEqual(['plan', 'manual', 'acceptEdits', 'auto']);
+    // Never auto for any role until D18a (MCR-407), also from an older service that still lists it
+    expect(roleModes('lead', agent('claude'))).toEqual(['plan', 'manual', 'acceptEdits']);
+    expect(roleModes('notes', agent('antigravity'))).toEqual(['plan', 'accept-edits']);
     const { def, cleared } = onAgent('supervisor', { agent: 'codex', permissions: { mode: 'workspace-write' } }, agent('claude'));
     expect(def.permissions?.mode).toBe('manual');
     expect(cleared).toEqual(['mode (now manual)']);

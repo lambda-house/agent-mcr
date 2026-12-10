@@ -8692,7 +8692,8 @@ impl Harness {
                 // The program's path is asked of the file system before the store is locked (review r10)
                 let program = this_program();
                 let s = lock(&self.store);
-                Ok(json!({ "outsideSupervisors": s.outside_supervisors, "codexHooks": s.codex_hooks, "codexHooksReporting": s.codex_hooks_seen == program, "programQuery": s.program_query, "turnWaitSeconds": s.turn_wait_ms() / 1000, "storeNotice": s.notice }))
+                // `ladder`: this service starts every launch with the ladder's guards (MCR-407 P1-1)
+                Ok(json!({ "outsideSupervisors": s.outside_supervisors, "codexHooks": s.codex_hooks, "codexHooksReporting": s.codex_hooks_seen == program, "programQuery": s.program_query, "turnWaitSeconds": s.turn_wait_ms() / 1000, "storeNotice": s.notice, "ladder": crate::agents::envelope::LADDER }))
             }
             // The inference endpoints and the agents' defaults (MCR-408): read,
             // or set (`settings`), with what each agent speaks
@@ -11486,6 +11487,8 @@ mod tests {
         let written: Value = serde_json::from_slice(&std::fs::read(dir.join(STATE_FILE)).unwrap()).unwrap();
         assert_eq!((written["schema"].as_u64(), written["outside_supervisors"].as_bool()), (Some(u64::from(STORE_SCHEMA)), Some(true)));
         assert!(h.control(&json!({"op": "settings"})).unwrap()["storeNotice"].is_null());
+        // The app's gate reads this (MCR-407 P1-1): additive, never removed
+        assert_eq!(h.control(&json!({"op": "settings"})).unwrap()["ladder"], crate::agents::envelope::LADDER);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -12329,7 +12332,7 @@ mod tests {
         let started = h.tool("session_create", &json!({"profile": "implementer@claude-opus", "cwd": cwd, "name": "impl"})).unwrap();
         let id = started["id"].as_str().unwrap().to_string();
         let first = line(0);
-        let guard = crate::agents::config_guard(&dir).iter().map(|r| format!("'{r}'")).collect::<Vec<_>>().join(" ");
+        let guard = crate::agents::config_guard(&dir).unwrap().iter().map(|r| format!("'{r}'")).collect::<Vec<_>>().join(" ");
         assert!(first.contains(&format!("exec claude '--permission-mode' 'acceptEdits' '--model' 'opus' '--fallback-model' 'sonnet' '--effort' 'high' '--disallowedTools' 'Bash(git push:*)' 'Bash(gh pr merge:*)' {guard} '--allowedTools' 'mcp__mcr' --mcp-config")), "{first}");
         assert!(guard.contains("Edit(//") && guard.contains("/**)"), "{guard}");
         assert!(first.contains("claude-plugin-implementer"), "{first}");
@@ -13975,7 +13978,7 @@ mod tests {
         let line = |i: usize| spawned.lock().unwrap()[i]["argv"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect::<Vec<_>>().join(" ");
         let by_hand = |req: Value| h.create(&req, Origin::Operator).unwrap();
         // Every launch carries the config folder's guard (MCR-407)
-        let guard = crate::agents::config_guard(&dir).iter().map(|r| format!("'{r}'")).collect::<Vec<_>>().join(" ");
+        let guard = crate::agents::config_guard(&dir).unwrap().iter().map(|r| format!("'{r}'")).collect::<Vec<_>>().join(" ");
         let bare = format!("exec claude '--permission-mode' 'acceptEdits' '--disallowedTools' {guard} '--allowedTools' 'mcp__mcr' --mcp-config");
         let planning = |id: &str| lock(&h.store).sessions[id].planning;
         let id_of = |v: &Value| v["id"].as_str().unwrap().to_string();

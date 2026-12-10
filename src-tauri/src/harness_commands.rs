@@ -1158,7 +1158,34 @@ pub async fn harness_spawn(
     if let Some(agent) = agent.filter(|a| !a.is_empty()) {
         create["agent"] = json!(agent);
     }
-    blocking(move || service(create)).await
+    blocking(move || {
+        // A role on an agent whose profile may leave its mode out, under a
+        // service from before the ladder, which would start it without its
+        // guard: refused here (MCR-407 P1-1)
+        if crate::profiles::is_profile_id(&profile) {
+            if let Ok(role) = crate::profiles::choose(&config_dir()?, &profile) {
+                ladder_gate(&service(json!({"op": "settings"}))?, &role.profile.adapter)?;
+            }
+        }
+        service(create)
+    })
+    .await
+}
+
+/// Whether the running service starts a role on `adapter` with the ladder's
+/// guards (MCR-407 P1-1). A service from before it (no `ladder` in its
+/// `settings`) would start an OpenCode or Antigravity role, which may leave
+/// its mode out, without its permission block or mode: refused, with the
+/// way out. A role on another agent it starts as before, or refuses itself
+fn ladder_gate(settings: &Value, adapter: &str) -> Result<(), String> {
+    let a = crate::agents::adapter(adapter);
+    if settings.get("ladder").is_some_and(|v| v.as_u64() >= Some(crate::agents::envelope::LADDER.into())) || !a.envelope().surface.mode_optional {
+        return Ok(());
+    }
+    Err(format!(
+        "Restart the harness service: the running one is from an earlier build and would start this {} role without the protections of this version. Settings → Harnesses → Background processes says why it was not updated; quitting Agent MCR and opening it again tries once more.",
+        a.envelope().label
+    ))
 }
 
 /// Connect a running session to a supervising one, or detach it (`supervisor` empty).
@@ -1814,6 +1841,25 @@ mod tests {
         assert!(memory_address(&json!({"on": false, "address": "https://kept.example.com/mcp"}), None).unwrap_err().contains("turned off"));
         let earlier = json!({"state": "disconnected", "endpoint": "https://memory.example.com/mcp"});
         assert_eq!(memory_address(&earlier, Some("https://new.example.com/mcp".into())).unwrap_err(), EARLIER_MEMORY);
+    }
+
+    /// MCR-407 P1-1: under a service whose `settings` do not name the
+    /// ladder, no role on an agent that may leave its mode out (OpenCode,
+    /// Antigravity) is started: that service would start it without its
+    /// guard. Other agents' roles pass; a service of this build passes all
+    #[test]
+    fn a_service_before_the_ladder_starts_no_opencode_or_antigravity_role() {
+        let before = json!({"codexHooks": false, "turnWaitSeconds": 30});
+        let now = json!({"codexHooks": false, "ladder": crate::agents::envelope::LADDER});
+        for id in ["opencode", "antigravity"] {
+            let refused = ladder_gate(&before, id).unwrap_err();
+            assert!(refused.starts_with("Restart the harness service"), "{refused}");
+            assert!(ladder_gate(&now, id).is_ok(), "{id}");
+            assert!(ladder_gate(&json!({"ladder": 0}), id).is_err(), "an earlier ladder");
+        }
+        for id in ["claude", "codex", "qwen"] {
+            assert!(ladder_gate(&before, id).is_ok(), "{id}: started as that service starts it, or refused by it");
+        }
     }
 
     /// MCR-406 review r1, P1: a service of this build offers every agent and

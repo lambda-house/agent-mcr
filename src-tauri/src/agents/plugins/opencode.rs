@@ -86,6 +86,7 @@ impl Adapter for OpenCode {
     #[cfg(any(windows, test))]
     fn windows_line(&self, l: &super::super::Launch, _task: Option<&str>) -> Result<Vec<String>, String> {
         checked(l)?;
+        guard_dir(l)?;
         let mut args: Vec<String> = ["opencode", "--standalone"].into_iter().map(str::to_owned).collect();
         if let Some(id) = l.resume {
             args.extend(["--session".into(), id.to_owned()]);
@@ -102,6 +103,8 @@ impl Adapter for OpenCode {
             l.endpoint_home()?;
         }
         checked(l)?;
+        // A config folder its patterns cannot name refuses the launch (MCR-407 P1-3)
+        guard_dir(l)?;
         // OpenCode opens a session in the folder it stored, wherever it was
         // moved since (its UI reconnects to `location.directory`), whose
         // config was never checked: no session is continued on an endpoint
@@ -109,7 +112,17 @@ impl Adapter for OpenCode {
         if l.inference.is_some() && l.resume.is_some() {
             return Err("OpenCode continues a session in the folder it stored, which was not checked for this endpoint. Start a new session instead".into());
         }
-        let mut cmd = format!("{}{base} --standalone", super::super::exec_words(l, &self.env(l))?);
+        // The config is set after the login shell's startup files, right
+        // before OpenCode runs, so a config the person's startup exports
+        // never stands in for the launch's (MCR-407 P1-2). It holds no
+        // secret: the servers' commands, the plugin, the permission block,
+        // and an endpoint's address with the fixed key word. An endpoint
+        // launch passes it to `env -i` (`exec_words`)
+        let exec = match l.inference {
+            Some(_) => super::super::exec_words(l, &self.env(l))?,
+            None => format!("export {CONFIG_VAR}={}; exec ", sh(&config(l).to_string())),
+        };
+        let mut cmd = format!("{exec}{base} --standalone");
         if let Some(id) = l.resume { cmd += &format!(" --session {}", sh(id)); }
         if let Some(t) = cli_prompt(l) { cmd += &format!(" --prompt {}", sh(&t)); }
         Ok(cmd)
@@ -268,7 +281,9 @@ fn checked(l: &super::super::Launch) -> Result<(), String> {
 ///   file outside the session's folder unasked;
 /// - the guard (`config_guard`'s folder): `<config dir>/**` is denied for
 ///   `edit`, after `*`, as the last matching pattern wins. Unix only, as the
-///   other guards; a folder with glob characters gets the question alone.
+///   other guards. `allow` never stands without it: where no deny can be
+///   written (Windows, no config folder) the edit rung asks; a folder its
+///   patterns cannot name refuses the launch (`guard_dir`, MCR-407 P1-3).
 ///
 /// This block is merged over the person's own and the project's config
 /// and wins where both name a key (a project `opencode.json` allowing
@@ -280,18 +295,30 @@ pub fn permission(l: &super::super::Launch) -> Value {
         Rung::Edit => "allow",
         Rung::Ask | Rung::Auto => "ask",
     };
-    let dir = l.settings.strip_suffix(PLUGIN).filter(|_| !l.settings.is_empty()).and_then(|d| super::super::guarded_dir(Path::new(d)));
-    let edit = match dir.filter(|d| !d.contains(['?', '[', ']', '{', '}'])) {
+    let edit = match guard_dir(l) {
         // In this order: OpenCode takes the last pattern that matches
-        Some(d) => {
+        Ok(Some(d)) => {
             let mut m = serde_json::Map::new();
             m.insert("*".into(), json!(action));
             m.insert(format!("{d}/**"), json!("deny"));
             Value::Object(m)
         }
-        None => json!(action),
+        // Never `allow` without the deny
+        _ => json!(if action == "allow" { "ask" } else { action }),
     };
     json!({ "edit": edit, "bash": "ask", "shell": "ask", "webfetch": "ask", "external_directory": "ask" })
+}
+
+/// The config folder the guard denies, in OpenCode's glob syntax: the
+/// plugin's folder's parent (`Launch::settings` is the plugin's file).
+/// `Ok(None)` on Windows or with no settings (`agents::guarded_dir`);
+/// `Err` refuses the launch
+fn guard_dir(l: &super::super::Launch) -> Result<Option<String>, String> {
+    if l.settings.is_empty() {
+        return Ok(None);
+    }
+    let dir = l.settings.strip_suffix(PLUGIN).ok_or("An OpenCode launch names its plugin in Agent MCR's config folder")?;
+    super::super::guarded_dir(Path::new(dir), super::super::OPENCODE_GLOB_REFUSED, "OpenCode")
 }
 
 /// The `mcr` server (and `mcr-memory` while memory is on), started by the
@@ -468,10 +495,12 @@ mod tests {
         let fresh = Launch { profile: "opencode", exe: "/x", inference: Some(&on), home: Some("/h/oc"), cwd: Some("/w"), ..Default::default() };
         let line = OpenCode.command_line("opencode", &fresh).unwrap();
         assert!(line.starts_with("{ \\builtin cd -P -- '/w' 2>/dev/null || \\command cd -P -- '/w'; } && exec /usr/bin/env -i /bin/sh -c ") && line.ends_with(" opencode --standalone"), "{line}");
-        // Without an endpoint: the config through the environment, the line as it was
+        // Without an endpoint: the config through the environment and, after
+        // the shell's startup, on the line right before `exec` (MCR-407 P1-2)
         let plain = Launch { inference: None, ..l };
         assert_eq!(OpenCode.env(&plain).iter().map(|(n, _)| *n).collect::<Vec<_>>(), [CONFIG_VAR]);
-        assert_eq!(OpenCode.command_line("opencode", &plain).unwrap(), "exec opencode --standalone --session 'ses_1'");
+        let config = config(&plain).to_string();
+        assert_eq!(OpenCode.command_line("opencode", &plain).unwrap(), format!("export {CONFIG_VAR}={}; exec opencode --standalone --session 'ses_1'", sh(&config)));
         assert!(OpenCode.takes_mcp());
     }
 }

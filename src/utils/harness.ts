@@ -65,7 +65,7 @@ export interface RolesView { roles: { name: string; id?: string; fault?: string;
 export interface RoleAgent {
   id: string; label: string; supervises: boolean; takesTasks: boolean;
   model: boolean; fallbackModel: boolean; efforts: string[];
-  /** Its rung words, lowest first; its Auto word too, which every role is refused until D18a (MCR-407) */
+  /** The rung words a role may name, lowest first: never its Auto word, which every role is refused until D18a (MCR-407; an older service still sends it) */
   modes: string[];
   /** Takes deny rules */
   tools: boolean;

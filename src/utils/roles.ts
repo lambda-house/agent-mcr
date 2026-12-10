@@ -60,7 +60,8 @@ export function clean(def: RoleDef): RoleDef {
  */
 /** The modes a role may have on an agent: never plan (MCR-318) or auto (MCR-126 M8) for the Supervisor, which the file check refuses (review r12–r14) */
 export function roleModes(name: string, a: RoleAgent | undefined): string[] {
-  return (a?.modes ?? []).filter(m => !(name === SUPERVISOR && (m === 'plan' || m === 'auto')));
+  // Never auto, for any role, until D18a (MCR-407); a service of this build leaves it out of `modes`, an older one still sends it
+  return (a?.modes ?? []).filter(m => m !== 'auto' && !(name === SUPERVISOR && m === 'plan'));
 }
 
 export function onAgent(name: string, def: RoleDef, a: RoleAgent, endpoints: InferenceEndpoint[] = []): { def: RoleDef; cleared: string[] } {

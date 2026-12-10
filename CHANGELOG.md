@@ -21,6 +21,9 @@
 - OpenCode sessions now ask before every shell command, every web fetch and every file outside the session's folder; edits inside it pass, as in the other agents. Before, OpenCode's own defaults applied, and it wrote outside the folder without asking. A role on OpenCode can set read-only, ask or edit.
 - Qwen Code roles can now have deny rules, such as `Bash(git push:*)`. A Qwen Code executor gets its creator's deny rules, as a Claude Code executor does, instead of being lowered to plan.
 - Antigravity takes its mode from its role: plan or accept-edits. It still starts in accept-edits without one. Antigravity takes no deny rules, so the config folder's guard does not reach it.
+- If the guard of the Agent MCR config folder cannot be written for an agent, because the folder's path holds characters that agent's rules would misread, that agent's session is not started, and the error says so. Before, the guard was left out without a word. A `%` in the path is no longer such a character for Claude Code and Qwen Code.
+- OpenCode sessions get their permission settings after your shell's startup files have run, so an `OPENCODE_CONFIG_CONTENT` your startup exports no longer replaces them.
+- While a harness service from before this version still runs, Agent MCR starts no OpenCode or Antigravity role and asks you to restart the harness service. Sessions such a service starts as it did before (a Claude Code or Qwen Code session without a role, an OpenCode session without one) start as they did, without this version's guards, until it is restarted.
 - An OpenCode or Antigravity role you wrote before this version, without a mode, still loads. It runs in that agent's default (edit, accept-edits), with the same guards, and Settings → Roles, the start menus and `whoami` show the mode as "edit (adapter default)". Every other agent's role still needs a mode.
 
 ### Every agent is on

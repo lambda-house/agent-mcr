@@ -2705,6 +2705,24 @@ mod tests {
                 assert!(custom(a.id(), other).is_err(), "{}: {other}", a.id());
             }
         }
+        // Every role that is otherwise valid on an adapter with an Auto rung
+        // is refused it, by name (P3-6): a lead on Qwen Code as on Claude Code
+        let mut eligible = Vec::new();
+        for a in adapters().filter(|a| a.envelope().surface.word(Rung::Auto).is_some()) {
+            let s = a.envelope().surface;
+            let (auto, edit) = (s.word(Rung::Auto).unwrap(), s.bare_word().unwrap());
+            for role in ["supervisor", "lead", "sre", "backlog", "implementer", "validator", "custom"] {
+                if parse(&base(a.id(), role, edit), Origin::Operator).is_err() {
+                    continue;
+                }
+                let refused = refused(&base(a.id(), role, auto));
+                assert!(refused.contains("D18a") || refused.contains(&format!("never {auto} for the {role}")), "{} {role}: {refused}", a.id());
+                eligible.push(format!("{}/{role}", a.id()));
+            }
+        }
+        for must in ["claude/supervisor", "claude/lead", "claude/validator", "claude/custom", "qwen/lead", "qwen/implementer", "antigravity/custom"] {
+            assert!(eligible.iter().any(|e| e == must), "{must} not covered: {eligible:?}");
+        }
         // The roles that may never have it say so
         for role in ["supervisor", "validator"] {
             let text = format!("id = \"{role}@x\"\nversion = 1\nrole = \"{role}\"\nadapter = \"claude\"\n[permissions]\nmode = \"auto\"\n[contract]\nindependent = {}\ndone = [\"verdict\"]\n", role == "validator");
