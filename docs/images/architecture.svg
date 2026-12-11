@@ -60,12 +60,12 @@
   <rect class="bg" x="0.5" y="0.5" width="1199" height="1667" rx="16"/>
   <text class="h1" x="40" y="50">Agent MCR: how it is built</text>
   <text class="zs" x="40" y="80">One binary in several roles. The app shows, the harness service decides, the runner runs.</text>
-  <rect class="box" x="596" y="35" width="28" height="18" rx="5"/>
-  <text class="m" x="632" y="50">built</text>
-  <rect class="box preview" x="692" y="35" width="28" height="18" rx="5"/>
-  <text class="m" x="728" y="50">preview: beta or experimental</text>
-  <rect class="box planned" x="970.4" y="35" width="28" height="18" rx="5"/>
-  <text class="m" x="1006.4" y="50">planned or in review</text>
+  <rect class="box" x="680" y="35" width="28" height="18" rx="5"/>
+  <text class="m" x="716" y="50">built</text>
+  <rect class="box preview" x="776" y="35" width="28" height="18" rx="5"/>
+  <text class="m" x="812" y="50">preview: beta or experimental</text>
+  <rect class="box planned" x="1054.4" y="35" width="28" height="18" rx="5"/>
+  <text class="m" x="1090.4" y="50">planned</text>
   <rect class="zone" x="24" y="100" width="1152" height="258" rx="14"/>
   <text class="zt" x="44" y="132">The app<tspan class="zs" dx="14">Tauri 2 window · a view: closing it stops no session</tspan></text>
   <rect class="box" x="44" y="148" width="676" height="190" rx="10"/>
@@ -187,18 +187,18 @@
   <rect class="chip" x="954" y="840" width="86.8" height="26" rx="13"/>
   <text class="ct" x="997.4" y="858" text-anchor="middle">Validator</text>
   <text class="m" x="626" y="892">ladder</text>
-  <rect class="chip planned" x="690" y="874" width="79.6" height="26" rx="13"/>
-  <text class="ct pm" x="729.8" y="892" text-anchor="middle">ReadOnly</text>
+  <rect class="chip" x="690" y="874" width="79.6" height="26" rx="13"/>
+  <text class="ct" x="729.8" y="892" text-anchor="middle">ReadOnly</text>
   <text class="m" x="777.6" y="892">&lt;</text>
-  <rect class="chip planned" x="793.6" y="874" width="43.6" height="26" rx="13"/>
-  <text class="ct pm" x="815.4" y="892" text-anchor="middle">Ask</text>
+  <rect class="chip" x="793.6" y="874" width="43.6" height="26" rx="13"/>
+  <text class="ct" x="815.4" y="892" text-anchor="middle">Ask</text>
   <text class="m" x="845.2" y="892">&lt;</text>
-  <rect class="chip planned" x="861.2" y="874" width="50.8" height="26" rx="13"/>
-  <text class="ct pm" x="886.6" y="892" text-anchor="middle">Edit</text>
+  <rect class="chip" x="861.2" y="874" width="50.8" height="26" rx="13"/>
+  <text class="ct" x="886.6" y="892" text-anchor="middle">Edit</text>
   <text class="m" x="920" y="892">&lt;</text>
   <rect class="chip planned" x="936" y="874" width="50.8" height="26" rx="13"/>
   <text class="ct pm" x="961.4" y="892" text-anchor="middle">Auto</text>
-  <text class="pm" x="1080" y="892" text-anchor="end">in review</text>
+  <text class="pm" x="998.8" y="892">refused</text>
   <text class="t" x="626" y="936">One ladder for every agent; Auto stays refused</text>
   <rect class="box preview" x="104" y="974" width="233" height="64" rx="10"/>
   <text class="bt" x="120" y="1000">Slack connector</text>
