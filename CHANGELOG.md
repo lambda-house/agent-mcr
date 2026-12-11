@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## Agent MCR 0.4.0 (2026-12-11)
 
 ### Features: Stable, Beta and Experimental
 
@@ -74,6 +74,21 @@
 - After an update, the top of the Live list says "Agent MCR is now X", with **What's new** for every version since the one you had, and **Dismiss**. After the update from 0.3.2 or earlier, it shows this version's notes once.
 - Before you update, **What's new** shows what the newer version brings, from the copy of the changelog in the Homebrew tap, which `brew update` already fetched. Agent MCR sends no request of its own. A tap without the copy (releases before this one) still links to the release page.
 - A release's page on GitHub now leads with that version's changelog.
+
+### Memory: the Work pane (Experimental)
+
+- With memory on, Live has a **Work** pane: the work items of a memory project, read only, with memory's own "held by …" for each (MCR-426).
+- Whoever assigns work can name the items it is about: an optional `refs` list on `executor_create`, `task_assign` and the app's own session create, as `<project>/w-<N>` for a memory work item or `jira:KEY-<N>` for a Jira issue (MCR-427). At most 8; a wrong one refuses the whole call and is never repeated back.
+- The Work pane shows which sessions an item was assigned to ("assigned to lead-2"), and the last work call a session made on it through memory ("last call here: lead-2, claim, 2 min ago"). A session's row shows its items as text ("on demo/w-4"). A Jira ref is row text only; name the memory item for the pane.
+- Refs bind only to a session Agent MCR has registered. A task with refs for a session it hasn't registered yet (a launch whose reply was lost, or a restart's replacement before it registers) is refused; give it without refs.
+- What the Work pane shows comes only from your current memory sign-in: after a change of account, items noted under the earlier one are no longer shown. Work calls are noted in memory only, never written to disk, and with no bodies or comment text.
+
+### Known issues
+
+- Starting an executor can wait on the folders of ended sessions while it holds the launch lock, so a network share that went away can hold up other launches (MCR-447).
+- A task assigned to a session Agent MCR has not registered yet, without refs, is tracked with no agent profile, so it can be typed before the agent is ready, or into a different Codex conversation (MCR-445; on earlier versions too).
+- On Linux, a runner listener that is full only for a moment can still lead to a second runner being started (MCR-452).
+- Bind or detach can report an error after the change was already made, if the runner is lost at that moment (MCR-453).
 
 ## Agent MCR 0.3.2 (2026-12-09)
 
