@@ -4670,6 +4670,9 @@ type ToldOutdated = (String, bool, String, u64, bool);
 /// A change of the store a test makes between a hook's first look and its update.
 #[cfg(test)]
 type AfterLook = Box<dyn FnOnce(&mut Store) + Send>;
+/// A test's pause at a named point (`Harness::pause`, MCR-427)
+#[cfg(test)]
+type Pause = Box<dyn FnOnce() + Send>;
 
 /// What a test lets happen in the moment of a write (`type_into`).
 #[cfg(test)]
@@ -4704,7 +4707,7 @@ pub struct Harness {
     /// observed, `joined` after the binding is built, `registered` once a
     /// launch registered its session and before it looks it up
     #[cfg(test)]
-    pauses: Mutex<BTreeMap<&'static str, Box<dyn FnOnce() + Send>>>,
+    pauses: Mutex<BTreeMap<&'static str, Pause>>,
     /// Run by `type_into` for tests, with the store and the data of each
     /// write: a hook that arrives in the moment of a write (MCR-292)
     #[cfg(test)]
@@ -16185,11 +16188,15 @@ mod tests {
     /// MCR-427 review r2: a runner that lists `lead` and what it spawned (an
     /// ended one with its exit), and holds its answer to the next request of
     /// the op a test names (`hold`) until the test lets it go
+    /// The op a `HeldRunner` holds the next request of: told with it, it answers once let go
+    #[cfg(unix)]
+    type HeldOp = Arc<Mutex<Option<(&'static str, std::sync::mpsc::Sender<Value>, std::sync::mpsc::Receiver<()>)>>>;
+
     #[cfg(unix)]
     struct HeldRunner {
         dir: PathBuf,
         server: Option<std::thread::JoinHandle<()>>,
-        held: Arc<Mutex<Option<(&'static str, std::sync::mpsc::Sender<Value>, std::sync::mpsc::Receiver<()>)>>>,
+        held: HeldOp,
         spawned: Arc<Mutex<Vec<Value>>>,
     }
 
@@ -16197,7 +16204,7 @@ mod tests {
     impl HeldRunner {
         fn start(dir: &Path, cwd: &str) -> Self {
             let listener = Listener::bind(dir.join("runner.sock")).unwrap();
-            let held: Arc<Mutex<Option<(&'static str, std::sync::mpsc::Sender<Value>, std::sync::mpsc::Receiver<()>)>>> = Arc::default();
+            let held: HeldOp = Arc::default();
             let spawned: Arc<Mutex<Vec<Value>>> = Arc::default();
             let (hold, seen, folder) = (held.clone(), spawned.clone(), cwd.to_string());
             let server = std::thread::spawn(move || {
