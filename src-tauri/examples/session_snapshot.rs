@@ -42,6 +42,12 @@ fn main() {
         }
         let _ = index.detail(&s.provider, &s.id);
     }
+    // A fourth argument, `provider:id`: that session's stats as the Usage pane gets them
+    // (its context with the per-name maps of MCR-47), in place of the snapshot.
+    if let Some((provider, id)) = std::env::args().nth(4).as_deref().and_then(|key| key.split_once(':')) {
+        println!("{}", serde_json::to_string(&index.stats_of(provider, id)).expect("serialize stats"));
+        return;
+    }
     println!(
         "{}",
         serde_json::to_string(&snapshot).expect("serialize snapshot")
