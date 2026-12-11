@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Smaller answers from the mcr tools
+
+- The mcr tools a session calls at its start answer with less (MCR-463). `list_peers` gives short entries; `verbose: true` gives the whole entry. `bulletin_read` shortens notes already seen to their first line; `all: true` gives them in full. `guide` takes a topic: peers, reporting, role or context.
+
 ## Agent MCR 0.4.0 (2026-12-11)
 
 ### Features: Stable, Beta and Experimental
