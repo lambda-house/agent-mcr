@@ -5803,6 +5803,28 @@ impl Harness {
     /// restart's pin, an executor's lowered profile). Otherwise `profile` in
     /// `req` is an adapter id (a bare launch) or an agent profile id, taken
     /// as it is now (MCR-126 P2). Never profile text from a request.
+    /// Whether a session that works for `up` works below a lead that
+    /// delivers (MCR-136): `up`, or a session above it short of the root
+    /// Supervisor, delivers by its pin. Asked along the whole chain, so the
+    /// push and merge denies a worker got from its lead reach the executors
+    /// it starts in turn, at any depth, whether it runs bare (no pin) or from
+    /// a role whose pin does not hold them (MCR-407 review round 6, P2-2). A
+    /// pin that cannot be read counts as delivering. `sessions`, the runner's
+    /// list, names the root Supervisor; the pins are read with the store unlocked
+    fn below_delivering_lead(&self, up: &str, sessions: &[Value]) -> bool {
+        let root = |id: &str| sessions.iter().any(|s| s["id"] == id && s["meta"]["role"] == "supervisor");
+        let line: Vec<(String, Option<crate::profiles::ProfileRef>)> = {
+            let store = lock(&self.store);
+            std::iter::once(up.to_string()).chain(store.chain(up)).map(|id| {
+                let pin = store.sessions.get(&id).and_then(|t| t.agent_profile.clone());
+                (id, pin)
+            }).collect()
+        };
+        line.into_iter()
+            .take_while(|(id, _)| !root(id))
+            .any(|(_, pin)| pin.is_some_and(|r| crate::profiles::pinned(&self.dir, &r).map_or(true, |l| l.profile.delivers())))
+    }
+
     fn create_as(&self, req: &Value, supervisor: bool, pinned: Option<crate::profiles::Launchable>, origin: Origin) -> Result<Value, String> {
         self.not_while_runner_restarts()?;
         let _lifecycle = lock(&self.worktree_lifecycle);
@@ -5928,7 +5950,7 @@ impl Harness {
                 None => None,
             };
             let up_max = up_profile.as_ref().and_then(|p| p.limits.max_executors);
-            below_delivering_lead = live["meta"]["role"] != "supervisor" && up_profile.as_ref().is_some_and(|p| p.delivers());
+            below_delivering_lead = self.below_delivering_lead(up, &sessions);
             let store = lock(&self.store);
             if store.chain(up).len() + 1 > MAX_DEPTH {
                 return Err(format!("Refused: more than {MAX_DEPTH} levels of supervisors"));
@@ -5946,9 +5968,7 @@ impl Harness {
         if above.is_none() {
             let worked_for = replacing.and_then(|id| lock(&self.store).sessions.get(id).and_then(|t| t.supervisor.clone()));
             if let Some(up) = worked_for {
-                let root = sessions.iter().any(|s| s["id"] == up.as_str() && s["meta"]["role"] == "supervisor");
-                let up_ref = lock(&self.store).sessions.get(&up).and_then(|t| t.agent_profile.clone());
-                below_delivering_lead = !root && up_ref.is_some_and(|r| crate::profiles::pinned(&self.dir, &r).map_or(true, |l| l.profile.delivers()));
+                below_delivering_lead = self.below_delivering_lead(&up, &sessions);
             }
         }
         let assigner = req["by"].as_str().unwrap_or("").to_string();
@@ -7881,10 +7901,24 @@ impl Harness {
                 // Never wider than the creator's own profile (16639 9.2, 16647 L6): an
                 // agent profile, or a bare adapter taken as its bare line, is lowered to it
                 let own_ref = lock(&self.store).sessions.get(me).and_then(|t| t.agent_profile.clone());
-                let own = match &own_ref {
+                let mut own = match &own_ref {
                     Some(r) => Some(crate::profiles::pinned(&self.dir, r).map_err(|e| format!("Refused: your own profile's ceiling cannot be read, so no executor is started ({e})"))?.profile),
                     None => None,
                 };
+                // Below a delivering lead the push and merge denies are part of
+                // the ceiling, though its pin may not hold them (a role the
+                // Supervisor started for that lead): the executor's profile
+                // records them (MCR-407 review round 6, P2-2). Its line gets them
+                // in any case, bare too (`below_delivering_lead` in `launch_as`)
+                if let Some(o) = own.as_mut().filter(|o| !o.delivers()) {
+                    if self.below_delivering_lead(me, &self.runner_sessions().unwrap_or_default()) {
+                        for rule in crate::profiles::NO_DELIVERY_DENIES {
+                            if !o.tools.deny.iter().any(|d| d == rule) {
+                                o.tools.deny.push(rule.to_string());
+                            }
+                        }
+                    }
+                }
                 // Its profile's limit on executors, besides the harness's own (16771 M1)
                 if let Some(max) = own.as_ref().and_then(|o| o.limits.max_executors) {
                     let running = lock(&self.store).executors(me).len();
@@ -10062,13 +10096,23 @@ fn bridge<R: Read + Send + 'static, W: Write + Send + 'static>(input: R, output:
             }
             let fresh = connect().and_then(|(mut stream, ladder)| {
                 if let Some(initialize) = &replay {
+                    // Bounded as the hello was, so a service that stalls here
+                    // leaves the retry's deadline in force (review round 6, P2-3)
+                    stream.set_read_timeout(Some(launch_gate::HELLO_WAIT)).map_err(|e| e.to_string())?;
+                    stream.set_write_timeout(Some(launch_gate::HELLO_WAIT)).map_err(|e| e.to_string())?;
                     stream.write_all(initialize).map_err(|e| e.to_string())?;
                     // Its answer went to the agent the first time
                     let mut answer = Vec::new();
                     BufReader::new(stream.try_clone().map_err(|e| e.to_string())?).read_until(b'\n', &mut answer).map_err(|e| e.to_string())?;
+                    if answer.last() != Some(&b'\n') {
+                        return Err("The harness service closed the connection".into());
+                    }
                     if let Some(initialized) = &announce {
                         stream.write_all(initialized).map_err(|e| e.to_string())?;
                     }
+                    // The bridge's own reads wait as long as a call takes
+                    stream.set_read_timeout(None).map_err(|e| e.to_string())?;
+                    stream.set_write_timeout(None).map_err(|e| e.to_string())?;
                 }
                 Ok((stream, ladder))
             });
@@ -13407,6 +13451,8 @@ mod tests {
         let folder = cwd.clone();
         // A session hung up for a restart has ended at the runner's next answer
         let hung_up: Arc<Mutex<std::collections::BTreeSet<String>>> = Arc::default();
+        // The sessions a part of the test is done with end, so the live ones stay below the harness's limit
+        let ended = hung_up.clone();
         let server = std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
@@ -13600,6 +13646,49 @@ mod tests {
                 assert!(!denies(&line_of(id), agent), "{profile} below {up:?}: {}", line_of(id));
             }
         }
+        // Review round 6, P2-2: a worker the Supervisor started for that lead,
+        // bare (no pin) or from a role whose pin does not hold the denies,
+        // passes them on to the executors it starts itself, bare or from a
+        // role, and they to theirs: the runner is sent the worker's line, then
+        // the executor's, each with both rules. Below a lead that does not
+        // deliver, none of them gets them
+        let last_spawn = || spawned.lock().unwrap().last().unwrap()["id"].as_str().unwrap().to_string();
+        let end_all = || ended.lock().unwrap().extend(spawned.lock().unwrap().iter().map(|r| r["id"].as_str().unwrap().to_string()));
+        for (worker, agent) in [("qwen", "qwen"), ("custom@watch-qwen", "qwen"), ("claude", "claude"), ("custom@watch-claude", "claude")] {
+            for (up, denied) in [("dlead", true), ("bare", false)] {
+                end_all();
+                let out = h.tool("session_create", &json!({"profile": worker, "cwd": cwd, "supervisor": up})).unwrap();
+                let w = out["id"].as_str().unwrap().to_string();
+                assert_eq!(last_spawn(), w);
+                assert_eq!(denies(&line_of(&w), agent), denied, "worker {worker} below {up}: {}", line_of(&w));
+                for exec in [agent.to_string(), format!("custom@watch-{agent}")] {
+                    let out = h.agent_tool(&w, "executor_create", &json!({"profile": exec})).unwrap();
+                    let e = out["id"].as_str().unwrap().to_string();
+                    assert_eq!(last_spawn(), e, "the executor's is the next command the runner is sent");
+                    assert_eq!(denies(&line_of(&e), agent), denied, "{exec} started by {worker} below {up}: {}", line_of(&e));
+                    // Below a worker from a role, the denies are part of its ceiling,
+                    // so the executor's profile records them; a bare worker has no
+                    // ceiling, and its executors are recorded as asked, as any launch
+                    // below a lead is (round 4, P2-5): their line holds the rules. A bare
+                    // request the ceiling leaves as it was stays bare, unpinned
+                    let pin = lock(&h.store).sessions[&e].agent_profile.clone();
+                    if worker.starts_with("custom@") && (denied || pin.is_some()) {
+                        let pin = pin.expect("lowered to a ceiling that holds the denies");
+                        let held = crate::profiles::NO_DELIVERY_DENIES.iter().all(|r| crate::profiles::pinned(&dir, &pin).unwrap().profile.tools.deny.iter().any(|d| d == r));
+                        assert_eq!(held, denied, "{exec} started by {worker} below {up}: its profile");
+                    }
+                }
+            }
+        }
+        // ... and an executor's executor, one level further down
+        end_all();
+        let out = h.tool("session_create", &json!({"profile": "qwen", "cwd": cwd, "supervisor": "dlead"})).unwrap();
+        let w = out["id"].as_str().unwrap().to_string();
+        let out = h.agent_tool(&w, "executor_create", &json!({"profile": "qwen"})).unwrap();
+        let e = out["id"].as_str().unwrap().to_string();
+        let out = h.agent_tool(&e, "executor_create", &json!({"profile": "qwen"})).unwrap();
+        let deeper = out["id"].as_str().unwrap().to_string();
+        assert!(denies(&line_of(&deeper), "qwen"), "{}", line_of(&deeper));
 
         let mut stream = Stream::connect(dir.join("runner.sock")).unwrap();
         writeln!(stream, "{}", json!({"op": "stop-test"})).unwrap();
@@ -15918,7 +16007,8 @@ mod tests {
     /// that connection's `hello` said (`None`: none was asked). `cut` ends
     /// every open connection, as a service that exits; `stop` (also on drop)
     /// shuts the listener down and joins it and every connection's thread
-    /// (review round 4, P3-7)
+    /// (review round 4, P3-7). `exits` says when the listener has let go of
+    /// its socket and when each connection's thread ended (review round 6, P3-5)
     struct LadderService {
         path: PathBuf,
         ladder: Arc<AtomicBool>,
@@ -15928,25 +16018,40 @@ mod tests {
         stop: Arc<AtomicBool>,
         threads: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
         listener: Option<std::thread::JoinHandle<()>>,
+        exits: Option<std::sync::mpsc::Receiver<&'static str>>,
+    }
+
+    /// Says `.1` on `.0` when it is dropped: when the thread that holds it ends, however it ends
+    struct Exit(std::sync::mpsc::Sender<&'static str>, &'static str);
+
+    impl Drop for Exit {
+        fn drop(&mut self) {
+            let _ = self.0.send(self.1);
+        }
     }
 
     impl LadderService {
         fn start(path: &Path, ladder: bool) -> Self {
             let listener = Listener::bind(path).unwrap();
             let (said, heard) = std::sync::mpsc::channel();
+            let (exit, exits) = std::sync::mpsc::channel();
             let (ladder, flip, stop) = (Arc::new(AtomicBool::new(ladder)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
             let open: Arc<Mutex<Vec<Stream>>> = Arc::default();
             let threads: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>> = Arc::default();
             let (l, f, s, o, t) = (ladder.clone(), flip.clone(), stop.clone(), open.clone(), threads.clone());
             let accepting = std::thread::spawn(move || {
+                // Dropped after `listener`, which this thread owns: said once the socket is let go of
+                let _gone = Exit(exit.clone(), "listener");
+                let listener = listener;
                 for (n, stream) in listener.incoming().enumerate() {
                     if s.load(Ordering::SeqCst) {
                         return;
                     }
                     let Ok(stream) = stream else { return };
                     o.lock().unwrap().push(stream.try_clone().unwrap());
-                    let (said, ladder, flip) = (said.clone(), l.clone(), f.clone());
+                    let (said, ladder, flip, exit) = (said.clone(), l.clone(), f.clone(), exit.clone());
                     t.lock().unwrap().push(std::thread::spawn(move || {
+                        let _gone = Exit(exit, "connection");
                         let mut reader = BufReader::new(stream.try_clone().unwrap());
                         let mut writer = stream;
                         let (mut hello, mut mcp) = (None, false);
@@ -15995,7 +16100,12 @@ mod tests {
                     }));
                 }
             });
-            Self { path: path.to_path_buf(), ladder, flip, heard, open, stop, threads, listener: Some(accepting) }
+            Self { path: path.to_path_buf(), ladder, flip, heard, open, stop, threads, listener: Some(accepting), exits: Some(exits) }
+        }
+
+        /// What `Exit` says, from now on: taken once, before the service is dropped
+        fn exits(&mut self) -> std::sync::mpsc::Receiver<&'static str> {
+            self.exits.take().unwrap()
         }
 
         /// Every line heard since the last look
@@ -16052,6 +16162,50 @@ mod tests {
 
     fn tool_call(id: u64, name: &str, arguments: Value) -> Value {
         json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}})
+    }
+
+    /// Review round 6, P3-5: dropping the ladder fixture ends its listener,
+    /// within a bound, with no client and with one connected: its thread
+    /// says so once it let go of the socket, the connection's thread ends,
+    /// the client reads the end, and the path takes no connection any more.
+    /// A `Drop` that left out `stop` would keep the listener: the signal
+    /// would not come, and a connect would still be taken
+    #[test]
+    fn dropping_the_ladder_fixture_ends_its_listener() {
+        let dir = socket_test_dir("mcr-407-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("h.sock");
+        let bound = Duration::from_secs(5);
+        for connected in [false, true] {
+            let mut service = LadderService::start(&path, true);
+            let exits = service.exits();
+            let client = connected.then(|| {
+                let mut client = Stream::connect(&path).unwrap();
+                client.set_read_timeout(Some(bound)).unwrap();
+                // Answered: the service took the connection and serves it
+                ipc::write_line(&mut client, &json!({"op": "hello"})).unwrap();
+                let mut reader = BufReader::new(client.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["ladder"], crate::agents::envelope::LADDER);
+                (client, reader)
+            });
+            drop(service);
+            let mut said = vec![exits.recv_timeout(bound).unwrap_or_else(|_| panic!("connected {connected}: the listener did not end"))];
+            if connected {
+                said.push(exits.recv_timeout(bound).unwrap_or_else(|_| panic!("the connection's thread did not end")));
+                let (_client, mut reader) = client.unwrap();
+                let mut rest = String::new();
+                assert_eq!(reader.read_line(&mut rest).unwrap(), 0, "the client reads the end: {rest}");
+            }
+            said.sort();
+            assert_eq!(said, if connected { vec!["connection", "listener"] } else { vec!["listener"] });
+            // The wake-up connection `stop` makes is taken by no thread: nothing else is said
+            assert!(exits.recv_timeout(Duration::from_millis(200)).is_err());
+            assert!(Stream::connect(&path).is_err(), "connected {connected}: the path still takes a connection");
+            let _ = std::fs::remove_file(&path);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// MCR-407, the owner's decision on review round 4: an updated client
@@ -16182,16 +16336,24 @@ mod tests {
 
     /// MCR-407 review round 4, P2-4: a Supervisor resume goes through the
     /// real dispatcher of a service of this build as it was asked, with no
-    /// `agent`, which the tool's schema does not take: it reaches `create`,
-    /// which says what it found. The same call with `agent` added is refused
-    /// by the schema before anything is looked up
+    /// `agent`, which the tool's schema does not take. Review round 6, P2-4:
+    /// with a conversation there to find, the ordinary request reaches the
+    /// runner and starts that conversation; one that is nowhere is told so.
+    /// The same call with `agent` added is refused by the schema before
+    /// anything is looked up.
+    ///
+    /// Review round 6, P1: the analysis bridge pointed at this service's
+    /// socket relays nothing to it, and no launch reaches the runner
     #[test]
     #[cfg(unix)]
     fn a_supervisor_resume_reaches_create_on_a_service_of_this_build() {
         let dir = socket_test_dir("mcr-407-");
         std::fs::create_dir_all(&dir).unwrap();
-        // A runner that hosts no session: the caller is an outside agent
+        let cwd = dunce::canonicalize(&dir).unwrap().display().to_string();
+        // A runner that hosts no session but the ones started here: the caller is an outside agent
         let runner = Listener::bind(dir.join("runner.sock")).unwrap();
+        let spawned: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let seen = spawned.clone();
         let fake_runner = std::thread::spawn(move || {
             for stream in runner.incoming() {
                 let mut stream = stream.unwrap();
@@ -16201,14 +16363,19 @@ mod tests {
                 let out = match req["op"].as_str().unwrap() {
                     "stop-test" => break,
                     "hello" => json!({"protocol": runner::PROTOCOL}),
-                    "list" => json!({"sessions": []}),
+                    "list" => json!({"sessions": seen.lock().unwrap().iter().map(|r| json!({"id": r["id"], "cwd": r["cwd"], "meta": r["meta"]})).collect::<Vec<_>>()}),
+                    "spawn" => {
+                        seen.lock().unwrap().push(req.clone());
+                        json!({})
+                    }
                     _ => json!({}),
                 };
                 writeln!(stream, "{out}").unwrap();
             }
         });
         let mut h = Harness::open(&dir);
-        h.launch_home = Some(dir.join("person"));
+        let home = dir.join("person");
+        h.launch_home = Some(home.clone());
         h.update(|s| s.outside_supervisors = true);
         let h = Arc::new(h);
         let path = dir.join("h.sock");
@@ -16225,11 +16392,35 @@ mod tests {
                 let _ = served.handle(stream, at);
             }
         });
+
+        // The analysis bridge, given this service's socket: refused, and no launch reached the runner
+        let launches = ["{\"op\":\"agent\"}", "{\"op\":\"create\",\"profile\":\"shell\",\"cwd\":\"/\"}", "{\"op\":\"supervise\"}"].join("\n") + "\n";
+        let mut out = Vec::new();
+        let why = crate::session_mcp::bridge_io(Stream::connect(&path).unwrap(), std::io::Cursor::new(launches.into_bytes()), &mut out, Duration::from_secs(10)).unwrap_err();
+        assert!(why.contains("not the Agent MCR analysis service"), "{why}");
+        assert!(out.is_empty() && spawned.lock().unwrap().is_empty());
+
+        // A Codex conversation of the person's, there to find
         let id = "3f0c1d52-8c1e-4f43-9a2c-5d9b0f7e1a24";
-        let told = tool_through(&path, Channel::Supervise, "session_create", json!({"resume": id})).unwrap_err();
-        assert!(told.contains(&format!("No Claude Code, Codex or Qwen Code session {id} to resume")), "{told}");
+        let day = home.join(".codex/sessions/2026/12/11");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(day.join(format!("rollout-2026-12-11T10-00-00-{id}.jsonl")), format!("{}\n", json!({"type": "session_meta", "payload": {"id": id, "cwd": cwd, "thread_source": "user"}}))).unwrap();
+        let told = tool_through(&path, Channel::Supervise, "session_create", json!({"resume": id})).unwrap();
+        let started = spawned.lock().unwrap().clone();
+        assert_eq!(started.len(), 1, "{told}");
+        assert_eq!(started[0]["meta"]["profile"], "codex", "{}", started[0]);
+        assert_eq!(started[0]["cwd"], json!(cwd));
+        let line = started[0]["argv"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect::<Vec<_>>().join(" ");
+        assert!(line.contains("resume") && line.contains(id), "the conversation it resumes: {line}");
+        assert!(told.contains(started[0]["id"].as_str().unwrap()), "{told}");
+
+        // A conversation that is nowhere: told so, nothing started
+        let missing = "0b5c1d2e-0000-4000-a000-000000000000";
+        let told = tool_through(&path, Channel::Supervise, "session_create", json!({"resume": missing})).unwrap_err();
+        assert!(told.contains(&format!("No Claude Code, Codex or Qwen Code session {missing} to resume")), "{told}");
         let told = tool_through(&path, Channel::Supervise, "session_create", json!({"resume": id, "agent": "codex"})).unwrap_err();
         assert!(told.contains("Missing or unsupported tool arguments"), "{told}");
+        assert_eq!(spawned.lock().unwrap().len(), 1);
 
         // The service and the runner end, and are joined
         stop.store(true, Ordering::SeqCst);
@@ -16239,6 +16430,73 @@ mod tests {
         writeln!(stream, "{}", json!({"op": "stop-test"})).unwrap();
         fake_runner.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review round 6, P2-3: a bridge whose service went away finds, where
+    /// the new one should be, a service that accepts and then says nothing.
+    /// Each reconnect's `hello` is bounded from the connection on, so the
+    /// bridge gives up at its retry deadline instead of waiting there for
+    /// ever; with the `hello` answered and the replayed `initialize` not,
+    /// likewise
+    #[test]
+    fn a_bridge_reconnect_to_a_stalled_service_ends_at_its_deadline() {
+        for stall_at in ["hello", "initialize"] {
+            let dir = crate::ipc::test_socket_dir(&format!("mcr-b-{}", runner::random_id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("h.sock");
+            let listener = Listener::bind(&path).unwrap();
+            let (mut agent, input) = Stream::pair().unwrap();
+            let (output, from_bridge) = Stream::pair().unwrap();
+            let mut from_bridge = BufReader::new(from_bridge);
+            let (ended, end) = std::sync::mpsc::channel();
+            let to = path.clone();
+            std::thread::spawn(move || { let _ = ended.send(bridge(input, output, Duration::from_secs(1), Channel::Agent, bridge_to(to, Channel::Agent))); });
+            let line = |r: &mut BufReader<Stream>| { let mut l = String::new(); r.read_line(&mut l).unwrap(); serde_json::from_str::<Value>(&l).unwrap() };
+
+            let (first, _) = listener.accept().unwrap();
+            let mut service = BufReader::new(first.try_clone().unwrap());
+            assert_eq!(line(&mut service)["op"], "hello");
+            writeln!(&first, "{}", json!({"protocol": PROTOCOL, "ladder": crate::agents::envelope::LADDER})).unwrap();
+            assert_eq!(line(&mut service)["op"], "agent");
+            writeln!(agent, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})).unwrap();
+            assert_eq!(line(&mut service)["method"], "initialize");
+            writeln!(&first, "{}", json!({"jsonrpc": "2.0", "id": 1, "result": {}})).unwrap();
+            assert_eq!(line(&mut from_bridge)["id"], 1);
+            // The service exits; the one in its place accepts and stalls
+            drop(service);
+            first.shutdown(std::net::Shutdown::Both).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stopping = stop.clone();
+            let stalling = std::thread::spawn(move || {
+                let mut held = Vec::new();
+                for stream in listener.incoming() {
+                    let Ok(stream) = stream else { return };
+                    if stopping.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    if stall_at == "initialize" {
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut hello = String::new();
+                        if reader.read_line(&mut hello).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        writeln!(&stream, "{}", json!({"protocol": PROTOCOL, "ladder": crate::agents::envelope::LADDER})).unwrap();
+                        held.push(reader);
+                    }
+                    held.push(BufReader::new(stream));
+                }
+            });
+            let started = Instant::now();
+            let told = end.recv_timeout(launch_gate::HELLO_WAIT * 4).unwrap_or_else(|_| panic!("{stall_at}: the bridge still waits on the stalled service"));
+            assert!(told.unwrap_err().contains("Harness service unavailable"), "{stall_at}");
+            assert!(started.elapsed() < launch_gate::HELLO_WAIT * 4);
+            drop(agent);
+            drop(from_bridge);
+            stop.store(true, Ordering::SeqCst);
+            drop(Stream::connect(&path));
+            stalling.join().unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

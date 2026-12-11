@@ -103,23 +103,39 @@ pub fn hello_on(stream: &mut Stream) -> Result<bool, String> {
             Ok(_) if line.len() as u64 >= MOST_HELLO => return Err("The harness service's hello is too long".into()),
             Ok(_) => line.push(byte[0]),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                return Err("The harness service did not answer its hello in time".into());
+            }
             Err(e) => return Err(e.to_string()),
         }
     }
     Ok(serde_json::from_slice::<Value>(&line).is_ok_and(|v| ladder_of(&v)))
 }
 
+/// How long the `hello` exchange and the first word may take, from the
+/// moment the connection is made (review round 6, P2-3): a service that
+/// accepts and then stalls never holds a shell command or a bridge's
+/// reconnect longer. Shorter in the tests, which stall a service on purpose
+pub const HELLO_WAIT: Duration = if cfg!(test) { Duration::from_secs(2) } else { crate::runner::CONTROL_WAIT };
+
 /// A connection of `channel`'s kind to the service at `path`: its `hello`
 /// asked on it first, then its first word (`cli`: as a shell command's).
-/// Whether that service names the ladder comes with it
+/// Whether that service names the ladder comes with it. The exchange is
+/// bounded by `HELLO_WAIT` from the connection on; the connection then
+/// has no time limit again, as a long-lived bridge's has none, and a caller
+/// that wants one sets its own (`tool_once`)
 pub fn open(path: &Path, channel: Channel, cli: bool) -> Result<(Stream, bool), String> {
     let mut stream = Stream::connect(path).map_err(|e| format!("Harness service unavailable: {e}"))?;
+    stream.set_read_timeout(Some(HELLO_WAIT)).map_err(|e| e.to_string())?;
+    stream.set_write_timeout(Some(HELLO_WAIT)).map_err(|e| e.to_string())?;
     let ladder = hello_on(&mut stream)?;
     let mut first = json!({ "op": channel.op() });
     if cli {
         first["cli"] = json!(true);
     }
     ipc::write_line(&mut stream, &first).map_err(|e| e.to_string())?;
+    stream.set_read_timeout(None).map_err(|e| e.to_string())?;
+    stream.set_write_timeout(None).map_err(|e| e.to_string())?;
     Ok((stream, ladder))
 }
 
@@ -198,5 +214,56 @@ mod tests {
         for earlier in [json!({"protocol": 1}), json!({"ladder": 0}), json!({"error": "Refused"}), json!("x")] {
             assert!(!ladder_of(&earlier), "{earlier}");
         }
+    }
+
+    /// Review round 6, P2-3: a service that accepts a connection and then
+    /// says nothing holds neither a shell command (`tool_once`) nor a
+    /// connection (`open`, as a bridge makes one) longer than `HELLO_WAIT`
+    /// from the moment the connection is made. A service that answers its
+    /// `hello` leaves the connection without a time limit, as a long-lived
+    /// bridge keeps it
+    #[test]
+    fn a_service_that_stalls_before_its_hello_holds_no_caller() {
+        let dir = ipc::test_socket_dir(&format!("mcr-407-stall-{}", crate::runner::random_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("h.sock");
+        let listener = crate::ipc::Listener::bind(&path).unwrap();
+        // It accepts every connection, answers a hello only after `answer` is set, and never anything else
+        let answer = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let answers = answer.clone();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                if answers.load(std::sync::atomic::Ordering::SeqCst) {
+                    let mut line = String::new();
+                    let _ = BufReader::new(stream.try_clone().unwrap()).read_line(&mut line);
+                    let _ = ipc::write_line(&mut stream, &json!({"protocol": 1, "ladder": LADDER}));
+                }
+                held.push(stream);
+            }
+        });
+        let within = |what: &str, f: Box<dyn FnOnce() -> Result<(), String> + Send>| {
+            let (done, told) = std::sync::mpsc::channel();
+            let started = std::time::Instant::now();
+            std::thread::spawn(move || { let _ = done.send(f()); });
+            let got = told.recv_timeout(HELLO_WAIT * 4).unwrap_or_else(|_| panic!("{what} still waits for the hello"));
+            assert!(started.elapsed() >= HELLO_WAIT / 2, "{what}");
+            got
+        };
+        let p = path.clone();
+        let why = within("the shell command", Box::new(move || tool_once(&p, Channel::Agent, &tool("session_status", json!({"session": "s"})), Duration::from_secs(600)).map(|_| ()))).unwrap_err();
+        assert!(why.contains("did not answer its hello in time"), "{why}");
+        let p = path.clone();
+        let why = within("a connection", Box::new(move || open(&p, Channel::Supervise, false).map(|_| ()))).unwrap_err();
+        assert!(why.contains("did not answer its hello in time"), "{why}");
+
+        // Answered: the connection has its time limit lifted again
+        answer.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (stream, ladder) = open(&path, Channel::Agent, false).unwrap();
+        assert!(ladder);
+        assert_eq!(stream.read_timeout().unwrap(), None);
+        assert_eq!(stream.write_timeout().unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
