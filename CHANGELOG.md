@@ -4,7 +4,7 @@
 
 ### Smaller answers from the mcr tools
 
-- The mcr tools a session calls at its start answer with less (MCR-463). `list_peers` gives short entries; `verbose: true` gives the whole entry. `bulletin_read` shortens notes already seen to their first line; `all: true` gives them in full. `guide` takes a topic: peers, reporting, role or context. A note is shortened only for the conversation that read it whole: after /clear, a compaction or a new conversation it is whole again.
+- The mcr tools a session calls at its start answer with less (MCR-463). `list_peers` gives short entries; `verbose: true` gives the whole entry. `bulletin_read` with `short: true` gives a note the session read before as its first line; without it every note is whole. `guide` takes a topic: peers, reporting, role or context.
 - `whoami`, `overview` and `session_status` carry a one-line `contextNote` instead of the whole explanation of the context figures, which is now `guide` with topic `context`. Each `list_peers` entry now also gives `formerIds`, the ids a session had before.
 
 ## Agent MCR 0.4.0 (2026-12-11)
