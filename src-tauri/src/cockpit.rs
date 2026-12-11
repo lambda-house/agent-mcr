@@ -441,7 +441,15 @@ pub fn readable(stored: &Value) -> bool {
 
 pub fn load(stored: Value) -> Cockpit {
     match serde_json::from_value::<Cockpit>(stored) {
-        Ok(cockpit) if cockpit.schema <= SCHEMA => cockpit,
+        Ok(mut cockpit) if cockpit.schema <= SCHEMA => {
+            // A need's ref that looks like a credential, kept by an earlier
+            // build, is dropped as it is read: never shown or written again
+            // (MCR-427 review r3, P2-2; `refs::lenient` for the harness's own)
+            for need in cockpit.parts.values_mut().flat_map(|p| p.needs.iter_mut()) {
+                need.refs.retain(|r| !looks_secret(r));
+            }
+            cockpit
+        }
         _ => Cockpit::default(),
     }
 }
@@ -1103,9 +1111,13 @@ fn check_need(path: &str, n: &Need, key: &str, part: &Part, who: &Who, facts: &F
     for (i, r) in n.refs.iter().enumerate() {
         if r.starts_with("https://") {
             web_link(r).map(|_| ()).or_else(|why| refuse(&format!("{path}.refs[{i}]"), why))?;
-        } else if crate::refs::claims_form(r) && !crate::refs::ok(r) {
+        } else if crate::refs::claims_form(r) {
             // A work item or a Jira issue the Work pane joins on (MCR-427): strict, or refused
-            return refuse(&format!("{path}.refs[{i}]"), "is not a ref: <project>/w-<N> (a work item of memory mcr-agents) or jira:<KEY>");
+            if !crate::refs::form_ok(r) {
+                return refuse(&format!("{path}.refs[{i}]"), "is not a ref: <project>/w-<N> (a work item of memory mcr-agents) or jira:<KEY>");
+            }
+            // Its grammar's length, as on a wait or a report; the text and credential checks stay (review r3, P3-3)
+            required(&format!("{path}.refs[{i}]"), r, crate::refs::MAX_LEN)?;
         } else {
             required(&format!("{path}.refs[{i}]"), r, MAX_REF)?;
         }

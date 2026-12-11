@@ -12,6 +12,11 @@ use serde_json::Value;
 /// At most this many refs on one call, as a need's refs (`cockpit::MAX_LIST`)
 pub const MAX_REFS: usize = 8;
 
+/// The longest ref of either form: a project of 40 characters, `/w-` and 7
+/// digits (a Jira ref is at most 23); a need's refs give a recognised ref
+/// this budget, not the cockpit's 40 (review r3, P3-3)
+pub const MAX_LEN: usize = 50;
+
 /// An item id of a work graph: `w-` and a number without a leading zero, at most 7 digits
 pub fn item_ok(id: &str) -> bool {
     id.strip_prefix("w-").is_some_and(|n| !n.is_empty() && n.len() <= 7 && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit()))
@@ -34,9 +39,16 @@ pub fn work_item(r: &str) -> Option<(&str, &str)> {
     (crate::work::project_ok(project) && item_ok(item)).then_some((project, item))
 }
 
-/// Whether `r` is a ref of either form
-pub fn ok(r: &str) -> bool {
+/// Whether `r` has the shape of either form
+pub fn form_ok(r: &str) -> bool {
     work_item(r).is_some() || r.strip_prefix("jira:").is_some_and(jira_key_ok)
+}
+
+/// Whether `r` is a ref of either form that does not look like a credential
+/// (`secret_shape::looks_secret`): a project name may take a token's shape,
+/// and refs are kept on disk and shown (review r3, P2-2)
+pub fn ok(r: &str) -> bool {
+    form_ok(r) && !crate::secret_shape::looks_secret(r)
 }
 
 /// Whether `r` claims one of the two forms, so it must pass `ok`: a need's
@@ -64,9 +76,13 @@ pub fn of_args(args: &Value) -> Result<Vec<String>, String> {
     let mut seen = std::collections::BTreeSet::new();
     let mut refs: Vec<String> = Vec::new();
     for (i, r) in list.iter().enumerate() {
-        let Some(r) = r.as_str().filter(|r| ok(r)) else {
+        let Some(r) = r.as_str().filter(|r| form_ok(r)) else {
             return Err(format!("refs[{i}] is not a ref: {FORMS}"));
         };
+        // Named by its place, never repeated: nothing of it is kept, logged or answered
+        if !ok(r) {
+            return Err(format!("refs[{i}] looks like a credential (a token or a key), so the call is refused. Refs are kept on disk and shown: never put a secret in one"));
+        }
         if seen.insert(r) {
             refs.push(r.to_string());
         }
@@ -89,16 +105,33 @@ pub struct Declared {
 impl Declared {
     /// The refs of `args` (`of_args`), kept with `under`, the sign-in the
     /// call came in under
-    pub fn of(args: &Value, under: &str) -> Result<Declared, String> {
-        Ok(Declared { refs: of_args(args)?, under: under.to_string() })
+    pub fn of(args: &Value, under: &Entered) -> Result<Declared, String> {
+        Ok(Declared { refs: of_args(args)?, under: under.0.clone() })
     }
 }
 
-/// Refs as stored: a list of good refs, else none. A bad value never costs
-/// the entry it belongs to (`read_store` drops an entry it cannot read)
+/// The sign-in (`work::identity`) as a request came in at an entrance of
+/// the service (review r3, P2-1): the only thing `Declared::of` takes. Made
+/// by `Harness::enter` alone, at the control socket and the two bridges, as
+/// each reads the frame and before any lookup
+#[derive(Debug, Clone, PartialEq)]
+pub struct Entered(String);
+
+impl Entered {
+    /// For `Harness::enter` only: a test holds every other place to it
+    pub fn at_door(sign_in: String) -> Entered {
+        Entered(sign_in)
+    }
+}
+
+/// Refs as stored: a list of refs of the two forms, else none, without any
+/// that looks like a credential (review r3, P2-2: one written by an earlier
+/// build is dropped as it is read, so it is never shown or written again). A
+/// bad value never costs the entry it belongs to (`read_store` drops an
+/// entry it cannot read)
 pub fn lenient<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
     Ok(match Value::deserialize(d)? {
-        Value::Array(list) if list.len() <= MAX_REFS && list.iter().all(|r| r.as_str().is_some_and(ok)) => list.iter().filter_map(|r| r.as_str().map(str::to_owned)).collect(),
+        Value::Array(list) if list.len() <= MAX_REFS && list.iter().all(|r| r.as_str().is_some_and(form_ok)) => list.iter().filter_map(|r| r.as_str().filter(|r| ok(r)).map(str::to_owned)).collect(),
         _ => Vec::new(),
     })
 }
@@ -114,7 +147,7 @@ pub fn schema() -> Value {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
@@ -134,6 +167,32 @@ mod tests {
         assert_eq!(work_item("jira:MCR-30"), None);
         // A project as long as memory takes, and no longer
         assert!(ok(&format!("{}/w-1", "a".repeat(40))) && !ok(&format!("{}/w-1", "a".repeat(41))));
+    }
+
+    /// The synthetic token of `a_refusal_never_repeats_an_entry_id_that_looks_like_a_credential`
+    /// (harness.rs), put together at run time: a project name by the work
+    /// graph's rule, and a credential by the detector's
+    pub(crate) fn token_shaped() -> String {
+        ["gh", "p_", "abcdefghij0123456789abcdef"].concat()
+    }
+
+    /// Review r3, P2-2: a ref may have a token's shape. It is refused by its
+    /// place, its value never repeated, and one kept by an earlier build is
+    /// dropped as it is read, the rest kept
+    #[test]
+    fn a_ref_that_looks_like_a_credential_is_refused_by_its_place_and_dropped_when_read() {
+        let token = token_shaped();
+        let r = format!("{token}/w-1");
+        assert!(crate::work::project_ok(&token) && form_ok(&r) && crate::secret_shape::looks_secret(&r) && !ok(&r));
+        let err = of_args(&json!({"refs": ["demo/w-1", r]})).unwrap_err();
+        assert!(err.starts_with("refs[1] looks like a credential") && !err.contains(&token) && !err.contains("abcdefghij"), "{err}");
+        #[derive(Deserialize)]
+        struct Kept {
+            #[serde(deserialize_with = "lenient")]
+            refs: Vec<String>,
+        }
+        let kept: Kept = serde_json::from_value(json!({"refs": ["demo/w-1", r, "jira:MCR-30"]})).unwrap();
+        assert_eq!(kept.refs, ["demo/w-1", "jira:MCR-30"]);
     }
 
     /// Review r1, P2-4: the cap is on the list as given, before an entry is read
