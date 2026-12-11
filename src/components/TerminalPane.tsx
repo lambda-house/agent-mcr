@@ -8,7 +8,7 @@ import { harnessApi, pastedImage, pointerMatcher, pointerSpans, SESSION_DRAG_TYP
 import { isPaletteKey } from '../utils/platform';
 import { excerptFromSelection } from '../utils/taskCopy';
 import { openExternal } from '../utils/tauri';
-import { webLinks, webTarget, type WebTarget } from '../utils/terminalLinks';
+import { webLinks, webTarget, type ReferenceMatcher, type WebTarget } from '../utils/terminalLinks';
 import { isCopyKey, isNewLineKey, isTaskKey, terminalTask, type TerminalTask } from '../utils/terminalTask';
 import TaskCopyDialog from './TaskCopyDialog';
 import { MAX_KEPT, TerminalKeep } from '../utils/terminalKeep';
@@ -127,7 +127,7 @@ class TerminalView {
  * with no text is saved and its path typed. Ctrl-V reaches the agent as ^V
  * (Claude Code reads the clipboard image itself).
  */
-export default function TerminalPane({ id, name, active, focusOnMount = false, onQuit, isSession, onSession, onEnded, needs, onNeed, focusAt, onFocused, newLineOnShiftEnter = false }: {
+export default function TerminalPane({ id, name, active, focusOnMount = false, onQuit, isSession, onSession, onEnded, needs, onNeed, references, focusAt, onFocused, newLineOnShiftEnter = false }: {
   id: string; active: boolean;
   /** An agent chat: Shift+Enter types a new line (LF) instead of sending the line */
   newLineOnShiftEnter?: boolean;
@@ -147,6 +147,8 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
   needs?: NeedLinks;
   /** A click on a need link, with its part and id. It opens the need's card and answers nothing */
   onNeed?: (part: string, id: string) => void;
+  /** The references of this session's folder (MCR-455): a ticket key, a request number or a commit hash the person's setting names is then a link to its address */
+  references?: ReferenceMatcher | null;
   /** Changes when this terminal is to take the keyboard, as after a click on a link to its session */
   focusAt?: number;
   /** It took the keyboard for `focusAt`: the request is served and must not be handed to a later mount */
@@ -154,8 +156,8 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
 }) {
   const quit = useRef(onQuit);
   quit.current = onQuit;
-  const sessions = useRef({ isSession, onSession, onEnded, needs, onNeed, onFocused });
-  sessions.current = { isSession, onSession, onEnded, needs, onNeed, onFocused };
+  const sessions = useRef({ isSession, onSession, onEnded, needs, onNeed, onFocused, references });
+  sessions.current = { isSession, onSession, onEnded, needs, onNeed, onFocused, references };
   // What is a link now: sessions that run, needs that are open
   const matcher = (): PointerMatcher | null => {
     const { isSession: known, needs: open } = sessions.current;
@@ -321,9 +323,14 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
       provideLinks(y, done) {
         if (!buffer().getLine(y - 1)) return done(undefined);
         const known = matcher();
-        const { first, rows } = lineAt(y - 1, text => !!known?.(text).length || webLinks(text).length > 0);
+        const referred = sessions.current.references;
+        const { first, rows } = lineAt(y - 1, text => !!known?.(text).length || webLinks(text).length > 0 || !!referred?.(text).length);
+        const pointed = known ? textSpans(rows, known) : [];
+        const addressed = textSpans(rows, webLinks);
+        // A reference inside a pointer or an address is part of it (`need:lead/MCR-1`, a ticket's own address)
+        const taken = [...pointed, ...addressed];
         const found = [
-          ...(known ? pointerSpans(rows, known) : []).map(p => ({
+          ...pointed.map(p => ({
             cells: p.cells, text: p.text,
             // What an ended pointer means, under the mouse (MCR-403)
             title: p.kind === 'ended' ? `Session ${p.id} has ended, or is not one of this Mac's. Click to look for it in Past.` : undefined,
@@ -335,7 +342,10 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
             },
           })),
           // A web address opens in the browser
-          ...textSpans(rows, webLinks).map(w => ({ cells: w.cells, text: w.url, title: undefined as string | undefined, activate: (e: MouseEvent) => { if (clicked(e)) web.current(w.url); } })),
+          ...addressed.map(w => ({ cells: w.cells, text: w.url, title: undefined as string | undefined, activate: (e: MouseEvent) => { if (clicked(e)) web.current(w.url); } })),
+          // A reference opens the address the person's setting gives it (MCR-455), shown under the mouse
+          ...(referred ? textSpans(rows, referred) : []).filter(r => !taken.some(t => t.start < r.end && r.start < t.end))
+            .map(r => ({ cells: r.cells, text: r.text, title: `Open ${r.url}` as string | undefined, activate: (e: MouseEvent) => { if (clicked(e)) web.current(r.url); } })),
         ]
           .filter(l => l.cells.some(c => first + c.row === y - 1))
           .map(l => {
