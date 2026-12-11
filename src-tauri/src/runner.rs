@@ -1603,7 +1603,19 @@ fn printed_pid(text: &str) -> Option<i32> {
 /// A unit that is not running is started only when the person allowed
 /// background processes (`consent`).
 pub fn ensure_unit(socket: &Path, unit: &Unit, protocol: u32) -> Result<Value, String> {
-    let hello = |socket: &Path| Client::connect(socket).and_then(|mut c| c.call(json!({"op": "hello"})));
+    // Whole by one deadline, however slowly the answer comes: a hello that
+    // trickles ends, and its socket with it (MCR-407 review round 9, P2-3)
+    let hello = |socket: &Path| -> Result<Value, String> {
+        let deadline = Instant::now() + crate::launch_gate::HELLO_WAIT;
+        let mut stream = Stream::connect(socket).map_err(|e| format!("Runner unavailable: {e}"))?;
+        ipc::write_line_by(&mut stream, &json!({"op": "hello"}), deadline).map_err(|e| format!("Runner: {e}"))?;
+        let line = ipc::read_line_by(&mut stream, deadline, 64 * 1024).map_err(|e| format!("Runner: {e}"))?;
+        let reply: Value = serde_json::from_slice(&line).map_err(|_| "Invalid runner reply")?;
+        match reply["error"].as_str() {
+            Some(e) => Err(e.to_string()),
+            None => Ok(reply),
+        }
+    };
     if let Ok(h) = hello(socket) {
         return check_protocol(h, unit, protocol);
     }

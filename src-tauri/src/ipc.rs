@@ -79,8 +79,11 @@ pub fn read_line_by(stream: &mut Stream, deadline: std::time::Instant, most: usi
         if left.is_zero() {
             return Err(LATE.into());
         }
-        // A connection whose other end has gone may refuse the setting (macOS)
-        stream.set_read_timeout(Some(left)).map_err(|_| "the connection closed".to_string())?;
+        // A connection whose other end has gone may refuse the setting
+        // (macOS): its read waits for nothing, and gives what that end wrote
+        // before it went, then the end (MCR-407 review round 9: a runner's
+        // hello is answered so, `runner::ensure_unit`)
+        let _ = stream.set_read_timeout(Some(left));
         match stream.read(&mut byte) {
             Ok(0) => return Err("the connection closed".into()),
             Ok(_) if byte[0] == b'\n' => return Ok(line),
@@ -104,7 +107,8 @@ pub fn read_buffered_line_by(reader: &mut std::io::BufReader<Stream>, deadline: 
         if left.is_zero() {
             return Err(LATE.into());
         }
-        reader.get_ref().set_read_timeout(Some(left)).map_err(|_| "the connection closed".to_string())?;
+        // Refused once the other end has gone, whose reads wait for nothing (`read_line_by`)
+        let _ = reader.get_ref().set_read_timeout(Some(left));
         let buffer = match reader.fill_buf() {
             Ok([]) => return Err("the connection closed".into()),
             Ok(buffer) => buffer,
@@ -127,19 +131,42 @@ pub fn read_buffered_line_by(reader: &mut std::io::BufReader<Stream>, deadline: 
     }
 }
 
-/// `call`'s answer if it comes by `deadline`, for a call that has no
-/// deadline of its own (a blocking connect, a hello whose every read waits
-/// anew): it runs on a thread of its own, left to end by itself when the
-/// time is up, and what it gives then is dropped (MCR-407 review round 8, P2-3)
-pub fn by<T: Send + 'static>(deadline: std::time::Instant, call: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
-    let (done, answer) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = done.send(call());
-    });
-    match answer.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
-        Ok(answer) => answer,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(LATE.into()),
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err("the call failed".into()),
+/// One caller's call that has no deadline of its own (a blocking connect),
+/// waited for no longer than a deadline (`by`), with at most one running:
+/// a call still running when the time is up is not started again, and the
+/// next `by` waits for that one and takes its answer. A bridge that retries
+/// keeps one of these per connector, so its retries never pile up threads
+/// or sockets (MCR-407 review rounds 8 and 9, P2-3)
+pub struct InFlight<T>(std::sync::Mutex<Option<std::sync::mpsc::Receiver<Result<T, String>>>>);
+
+impl<T> Default for InFlight<T> {
+    fn default() -> Self {
+        Self(std::sync::Mutex::new(None))
+    }
+}
+
+impl<T: Send + 'static> InFlight<T> {
+    /// `call`'s answer, or the answer of the call still running from an
+    /// earlier `by`, if it comes by `deadline`; `call` runs on a thread of
+    /// its own only when none is running
+    pub fn by(&self, deadline: std::time::Instant, call: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+        use std::sync::mpsc::RecvTimeoutError;
+        let mut running = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let answer = running.take().unwrap_or_else(|| {
+            let (done, answer) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = done.send(call());
+            });
+            answer
+        });
+        match answer.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+            Ok(answer) => answer,
+            Err(RecvTimeoutError::Timeout) => {
+                *running = Some(answer);
+                Err(LATE.into())
+            }
+            Err(RecvTimeoutError::Disconnected) => Err("the call failed".into()),
+        }
     }
 }
 

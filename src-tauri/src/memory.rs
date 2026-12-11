@@ -124,10 +124,15 @@ const CALL: Duration = Duration::from_secs(180);
 const MAX_ANSWER: u64 = 4 * 1024 * 1024;
 /// The longest `initialize` result line this server writes: the memory
 /// service's instructions are passed on only while they take at most
-/// `MAX_ANSWER` bytes written, and its own words and the frame are short. A
-/// bridge replaying `initialize` to a restarted service reads its answer up
-/// to this (MCR-407 review round 8, P2-2)
+/// `MAX_ANSWER` bytes written, the request's id at most `MOST_ID`, and its
+/// own words and the frame are short; an `initialize` refused for its id
+/// is shorter than a request may be. A bridge replaying `initialize` to a
+/// restarted service reads its answer up to this (MCR-407 review rounds 8
+/// and 9, P2-2)
 pub(crate) const MOST_INITIALIZE: usize = MAX_ANSWER as usize + 64 * 1024;
+/// The longest id of an `initialize` this server answers, written: the
+/// client chose it, and it is echoed in the answer (review round 9, P2-2)
+const MOST_ID: usize = 256;
 /// An access token is renewed this long before it runs out.
 const RENEW_BEFORE_MS: u64 = 60_000;
 /// `access_expires` of an access token that the vault did not keep: the next
@@ -2180,6 +2185,7 @@ impl Memory {
             Ok(session) => Ok(session),
         };
         match method {
+            "initialize" if id.to_string().len() > MOST_ID => error(-32600, "Invalid request: an initialize's id is longer than 256 bytes"),
             "initialize" => {
                 let asked = frame["params"]["protocolVersion"].as_str().unwrap_or("");
                 let version = if ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"].contains(&asked) { asked } else { PROTOCOL_VERSION };
@@ -2341,6 +2347,8 @@ pub(crate) mod tests {
         arrived: Vec<String>,
         /// The MCP side takes requests and does not answer
         hangs: bool,
+        /// The instructions the MCP side's `initialize` gives, in place of its usual line
+        instructions: Option<String>,
         /// What the token endpoint says to a renewal instead of renewing: (status, error)
         token_error: Option<(u16, &'static str)>,
         /// The revocation address has moved, it says
@@ -2466,7 +2474,7 @@ pub(crate) mod tests {
                 }
                 w.mcp.push(message.clone());
                 let result = match method.as_str() {
-                    "initialize" => json!({"protocolVersion": "2025-06-18", "capabilities": {"tools": {"listChanged": false}}, "serverInfo": {"name": "fake memory"}, "instructions": "Pass memory on every call."}),
+                    "initialize" => json!({"protocolVersion": "2025-06-18", "capabilities": {"tools": {"listChanged": false}}, "serverInfo": {"name": "fake memory"}, "instructions": w.instructions.clone().unwrap_or_else(|| "Pass memory on every call.".into())}),
                     "tools/list" if message["params"]["cursor"].is_null() => json!({"nextCursor": "2", "tools": [
                         {"name": "memory_list", "description": "Facts", "inputSchema": {"type": "object", "properties": {"memory": {"type": "string"}, "limit": {"type": "integer"}}}},
                     ]}),
@@ -3488,6 +3496,37 @@ pub(crate) mod tests {
             assert_eq!(rig.state(), "disconnected");
             assert_eq!(lock(&rig.world).count("POST /oauth/register"), 0);
         }
+    }
+
+    /// MCR-407 review round 9, P2-2: the whole `initialize` line this
+    /// server writes, the id the client chose included, stays within what a
+    /// bridge replaying it reads (`MOST_INITIALIZE`). Instructions as long as
+    /// the memory service can send are passed on with an id of `MOST_ID`
+    /// bytes; a longer id is refused, and that answer fits too
+    #[test]
+    fn an_initialize_line_stays_within_what_a_replay_reads() {
+        let rig = Rig::new();
+        // As long as the memory service's answer may be, less its frame
+        let theirs = "x".repeat(MAX_ANSWER as usize - 4096);
+        lock(&rig.world).instructions = Some(theirs.clone());
+        rig.sign_in();
+        let initialize = |id: Value| {
+            let answer = rig.memory.handle(&Ok("s1".into()), &json!({"jsonrpc": "2.0", "id": id, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})).unwrap();
+            let written = answer.to_string().len() + 1;
+            assert!(written <= MOST_INITIALIZE, "{written} bytes written");
+            answer
+        };
+        let longest = json!("i".repeat(MOST_ID - 2));
+        assert_eq!(longest.to_string().len(), MOST_ID);
+        let answer = initialize(longest.clone());
+        assert_eq!(answer["id"], longest);
+        assert!(answer["result"]["instructions"].as_str().unwrap().ends_with(&theirs), "passed on");
+        for id in [json!("i".repeat(MOST_ID - 1)), json!("i".repeat(256 * 1024)), json!("i".repeat(crate::session_mcp::MAX_MESSAGE as usize - 200))] {
+            let refused = initialize(id.clone());
+            assert_eq!((&refused["id"], &refused["error"]["code"]), (&id, &json!(-32600)));
+        }
+        // An id that is a number is as short as ever
+        assert_eq!(initialize(json!(1))["id"], 1);
     }
 
     #[test]

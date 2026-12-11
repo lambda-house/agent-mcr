@@ -122,15 +122,24 @@ pub fn mcp_frame(frame: &Value) -> bool {
 /// `HELLO_WAIT` from now (`negotiate`). Whether that service names the
 /// ladder comes with it
 pub fn open(path: &Path, channel: Channel, cli: bool) -> Result<(Stream, bool), String> {
-    open_by(path, channel, cli, Instant::now() + HELLO_WAIT)
+    open_by(path, channel, cli, Instant::now() + HELLO_WAIT, &ipc::InFlight::default())
 }
 
-/// `open`, whole by `deadline`
-pub fn open_by(path: &Path, channel: Channel, cli: bool, deadline: Instant) -> Result<(Stream, bool), String> {
-    // A connect can wait on a listener whose backlog is full: no longer than the deadline (review round 8, P2-3)
+/// `open`, whole by `deadline`. `connecting` is the caller's one connect in
+/// flight: a bridge keeps one for all its tries
+pub fn open_by(path: &Path, channel: Channel, cli: bool, deadline: Instant, connecting: &ipc::InFlight<Stream>) -> Result<(Stream, bool), String> {
     let path = path.to_path_buf();
-    let stream = ipc::by(deadline, move || Stream::connect(&path).map_err(|e| e.to_string())).map_err(|e| format!("Harness service unavailable: {e}"))?;
+    let stream = connect_by(connecting, deadline, move || Stream::connect(&path).map_err(|e| e.to_string()))?;
     negotiate(stream, channel, cli, deadline)
+}
+
+/// A connection by `connect`, made by `deadline`: a connect can wait on a
+/// listener whose backlog is full, and is waited for no longer (review round
+/// 8, P2-3), with at most one running (`connecting`, round 9, P2-3). Every
+/// bridge's connector makes its connection here, Antigravity's plugin's too
+/// (round 9, P2-4)
+pub fn connect_by(connecting: &ipc::InFlight<Stream>, deadline: Instant, connect: impl FnOnce() -> Result<Stream, String> + Send + 'static) -> Result<Stream, String> {
+    connecting.by(deadline, connect).map_err(|e| format!("Harness service unavailable: {e}"))
 }
 
 /// Makes `stream`, a new connection to the service, one of `channel`'s kind
