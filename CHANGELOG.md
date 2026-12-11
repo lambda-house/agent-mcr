@@ -12,6 +12,13 @@
 - Not yet: the same links in the Cockpit, on the Board and in Past's ticket mentions.
 - It is a Beta feature: Settings → Features shows it as **Links for tickets and pull requests**.
 
+### Usage: what fills the context
+
+- The Usage pane shows what a Claude session's context starts with: tool names per MCP server (with the servers that connected late), the skill listing and how often it was sent, MCP instructions and instruction files (MCR-47).
+- It also shows the average context per response, the share of responses above 200K tokens, and tools ranked by what their answers cost while they stay in context.
+- With two or more sessions running, an **All sessions** list (closed until clicked) shows each with its start, average and peak context, compactions, cold wakeups and cost, over the session's whole life.
+- The size left after a compaction is read again (MCR-317). The session history is read again once after the update.
+
 ## Agent MCR 0.4.0 (2026-12-11)
 
 ### Features: Stable, Beta and Experimental

@@ -1652,7 +1652,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                       return <TerminalPane key={h.id} id={h.id} name={sessionLabel(h)} active={active} newLineOnShiftEnter={newLineOnShiftEnter(h)} focusOnMount={selectedPane && !(cardKeeps && isSupervisor(h))} onQuit={() => quit(h)} isSession={isSession} onSession={follow} onEnded={followEnded} needs={needsOf(h.id)} onNeed={followNeed} references={referencesOf(h.cwd)} focusAt={selectedPane && linked?.id === h.id ? linked.at : undefined} onFocused={() => setLinked(l => l?.id === h.id ? null : l)}/>;
                     }}>
                       {onScreen => <>
-                        {!parked && stats && isFocused && <SessionStats session={h} active={active} onScreen={onScreen}/>}
+                        {!parked && stats && isFocused && <SessionStats session={h} active={active} onScreen={onScreen} all={{ hosted, data: metrics, label: sessionLabel, onSession: select }}/>}
                         {!parked && side === 'changes' && isFocused && <ChangesPane session={h} active={active} hint={indexedSession(h, metrics)?.cwd}/>}
                         {!parked && side === 'documents' && isFocused && <DocumentsPane folder={h.cwd} active={active}/>}
                       </>}
