@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## Agent MCR 0.4.1 (2026-12-11)
+
+0.4.0 was never published: its release was stopped before any build went out. 0.4.1 holds everything 0.4.0 was to bring, and what came after.
 
 ### Features: Stable, Beta and Experimental
 
@@ -21,12 +23,25 @@
 - OpenCode sessions now ask before every shell command, every web fetch and every file outside the session's folder; edits inside it pass, as in the other agents. Before, OpenCode's own defaults applied, and it wrote outside the folder without asking. A role on OpenCode can set read-only, ask or edit. These rules are best-effort: a project's own OpenCode agent settings can widen them, read-only included, until MCR-442; Settings → Agents and Settings → Roles say so.
 - Qwen Code roles can now have deny rules, such as `Bash(git push:*)`. A Qwen Code executor gets its creator's deny rules, as a Claude Code executor does, instead of being lowered to plan.
 - Antigravity takes its mode from its role: plan or accept-edits. It still starts in accept-edits without one. Antigravity takes no deny rules, so the config folder's guard does not reach it.
-- If the guard of the Agent MCR config folder cannot be written for an agent, because the folder's path holds characters that agent's rules would misread, or is not valid UTF-8, that agent's session is not started, and the error says so. Before, the guard was left out without a word. A `%` in the path is no longer such a character for Claude Code and Qwen Code; for Qwen Code, `|`, `!`, `+`, `@` and `,` are; for OpenCode only `*` and `?` are, so a folder such as `team[1]` works there.
+- If the guard of the Agent MCR config folder cannot be written for an agent, because the folder's path holds characters that agent's rules would misread, or is not valid UTF-8, that agent's session is not started, and the error says so. Before, the guard was left out without a word. A `%` in the path is no longer such a character for Claude Code and Qwen Code; for Qwen Code, `|` and `,` are, and `!`, `+` and `@` only before `(`, so a folder such as `/home/team@work/.config` works there; for OpenCode only `*` and `?` are, so a folder such as `team[1]` works there. OpenCode's error calls its rule best-effort.
 - A Qwen Code deny rule with a comma is refused, in a role and when an executor would inherit it: Qwen Code would split it into other rules.
 - OpenCode sessions get their permission settings after your shell's startup files have run, given to OpenCode by `/usr/bin/env`, so an `OPENCODE_CONFIG_CONTENT` your startup exports, even a read-only one, no longer replaces them.
-- An OpenCode executor of a lead that pushes and merges is denied `git push` and `gh pr merge`, as a Claude Code or Qwen Code executor is. An executor on OpenCode or Antigravity is no longer refused because its lead has an executor limit: that limit is not handed to an agent that takes no tasks.
+- A Claude Code, Qwen Code or OpenCode session that works for a lead that pushes and merges is denied `git push` and `gh pr merge`, whether a Supervisor or the app started it, bare or from a role; so are the executors such a session starts in turn, at any depth. A Claude Code or Qwen Code session keeps them when it is restarted; an OpenCode session cannot be restarted. Before, only an executor that lead started itself was denied them. OpenCode's denies are best-effort, as its other rules.
 - On Windows, Settings → Roles says that OpenCode's edit mode asks before each edit there. A role saved with the mode auto shows it as refused.
-- While a harness service from before this version still runs, Agent MCR does not ask it to start, resume or restart a Claude Code, Qwen Code, OpenCode or Antigravity session, nor a new Supervisor on one, and asks you to restart the harness service: it would start them without this version's guards. Codex sessions and terminals start as before.
+- Changing a role's agent in Settings → Roles keeps its mode on the same step: a read-only Codex role moved to Antigravity is on plan, not accept-edits. Where the new agent has no such step (Claude Code's manual on Codex or Antigravity), the mode is shown as refused until you choose one. A role that named no mode keeps naming none where the new agent's mode is optional (OpenCode, Antigravity), so it runs in that agent's default; moved to any other agent, it gets that agent's lowest step, which you can change: an Antigravity role without a mode moved to Codex is read-only, not Codex's default workspace-write.
+- **After updating, restart the harness service before you start a session.** Until then, while a harness service from before this version still runs, Agent MCR asks it to start, resume or restart no session at all, of any agent and terminals included, nor a Supervisor, and every such launch says "Restart the harness service". This holds for the app and for your agents' and the Supervisor's tools alike. The app restarts the service itself after an update when it can; Settings → Harnesses → Background processes says why when it cannot. Everything else, a runner restart among it, works as before.
+- The session-analysis bridge (`--mcp`) relays nothing until the socket it was given says it is the Agent MCR analysis service; given another socket, such as the harness service's or another MCP server's, it stops with an error and sends nothing there. If the Agent MCR app that is running is from before this version, the bridge asks you to quit and reopen it. A line that is not an MCP message, a batch or `{}` included, is answered by the bridge as an invalid request and never sent; a notification gets no answer.
+- An agent's connection to the harness service (its tools, the Supervisor's, memory, Antigravity's plugin) and a shell tool call (`--harness-tool`, `--supervisor-tool`) check that the service took the connection before anything of the agent's is sent, and send it only MCP messages. A harness service from before memory, which would have read the agent's messages as the app's requests, now gets none of them, and the connection says "Restart the harness service".
+- The same connections, and a reconnect to a restarted harness service, wait at most 10 seconds in all for the service's first answers, however slowly they come or are taken; before, a service that accepted the connection and then said nothing, or answered a byte at a time, held them indefinitely. So does the start of the service by an outside Supervisor's connection.
+- A memory connection whose first answer is long, from long instructions of the memory service, reconnects to a restarted harness service as before. Instructions longer than 4 MB are no longer passed on; the session is told they were too long. So is an error of the memory service that long. An `initialize` whose request id is longer than 256 bytes is refused as an invalid request.
+- On macOS and Linux, a connection that keeps failing to reach a stalled harness service gives up each try at its deadline, the connect included, and starts no extra threads, so it holds no growing number of threads or sockets, and it reaches a new harness service as soon as one takes the old one's place. On Windows the connect itself still has no time limit.
+- Putting a session under a supervisor no longer holds up the start of other sessions while Agent MCR checks the folders of ended sessions, such as one on a network share that went away.
+- A lead that pushes and merges is refused below a session other than the Supervisor also when it is put there while its own start is still being recorded; before, that moment let it through with its push and merge rights. A session is no longer put below one that ended while the binding waited, and a runner that stalls does not hold up the start of other sessions while a session is put under a supervisor: the binding waits for the runner's answer at most two seconds, and on Windows, where connecting has no time limit, it connects before it holds anything up (MCR-446).
+- An outside Supervisor's connection that has to start the harness service waits for that start at most until its deadline, even when `launchctl` does not return, and starts the service once at a time however often it tries; when the service's first answer took the whole deadline, it starts nothing. A slow disk where Agent MCR keeps its settings no longer holds that connection past its deadline either (MCR-448).
+- Linux: when the runner's or the harness service's connection queue is full, Agent MCR asks it again instead of starting another runner or service each time, also when a later try connects but gets no answer (MCR-449).
+- An agent's connection to a restarting harness service ends when the agent closes it during the reconnect, instead of staying open.
+- The session-analysis bridge ends, and frees its place at the analysis service, when its client stops reading its answers.
+- A role's executor below a worker that works for a lead that pushes and merges keeps `git push` and `gh pr merge` denied when it is restarted with its profile refreshed, also after that worker was moved away from the lead. An executor started right after its worker was put under such a lead has them too.
 - An OpenCode or Antigravity role you wrote before this version, without a mode, still loads. It runs in that agent's default (edit, accept-edits), with the same guards, and Settings → Roles, the start menus and `whoami` show the mode as "edit (adapter default)". Every other agent's role still needs a mode.
 
 ### Every agent is on
@@ -61,6 +76,54 @@
 - After an update, the top of the Live list says "Agent MCR is now X", with **What's new** for every version since the one you had, and **Dismiss**. After the update from 0.3.2 or earlier, it shows this version's notes once.
 - Before you update, **What's new** shows what the newer version brings, from the copy of the changelog in the Homebrew tap, which `brew update` already fetched. Agent MCR sends no request of its own. A tap without the copy (releases before this one) still links to the release page.
 - A release's page on GitHub now leads with that version's changelog.
+
+### Memory: the Work pane (Experimental)
+
+- With memory on, Live has a **Work** pane: the work items of a memory project, read only, with memory's own "held by …" for each (MCR-426).
+- An agent or the Supervisor that assigns work can name the items it is about: an optional `refs` list on `executor_create` and `task_assign`, as `<project>/w-<N>` for a memory work item or `jira:KEY-<N>` for a Jira issue (MCR-427). At most 8; a wrong one refuses the whole call and is never repeated back. The app has no field for refs yet.
+- A session cannot name items for itself in this version: `report`, `wait_register` and a need take no work refs (MCR-444).
+- The Work pane shows which sessions an item was assigned to ("assigned to lead-2"), and the last work call a session made on it through memory ("last call here: lead-2, claim, 2 min ago"). A session's row shows its items as text ("on demo/w-4"). A Jira ref is row text only; name the memory item for the pane.
+- Refs bind only to a session Agent MCR has registered. A task with refs for a session it hasn't registered yet (a launch whose reply was lost, or a restart's replacement before it registers) is refused.
+- The Work pane shows only what was noted under the current memory sign-in and the current run of the harness service: after a change of account or a restart of the service, "assigned to" and "last call here" are gone for what came before. A session row's "on demo/w-4" stays. Agent MCR keeps its note of a work call only while the harness service runs: it is never written to disk, and holds no bodies or comment text.
+
+### Links for tickets and pull requests (Beta)
+
+- A ticket key, a pull request number and a commit hash in a session's terminal are now links, once you name where they live. Settings → **Links** takes your Jira sites with their project keys, and for each folder the repository its sessions work in (GitHub or GitLab). `MCR-417`, `#88`, GitLab's `!42`, `owner/repo#88` and a commit hash such as `be6884b` then open in your browser on a click, and the address shows under the mouse first.
+- Only the project keys you name are links, so `UTF-8` never is. A reference has to stand alone: a branch name, a path or a session id that holds one stays plain text.
+- A folder's repository holds for the folder and everything below it, its worktrees too. **From a session…** fills in a running session's folder and the project page its git remotes name; when the folder has more than one remote, you pick.
+- Agent MCR sends nothing to Jira, GitHub or GitLab and keeps no key for them: a click opens your browser, nothing more.
+- Agents are told. `whoami` lists the forms that are links in a session's folder with what each opens, and the working rules ask for the short form in the terminal and the full address everywhere else, such as a report, a Jira comment or a pull request.
+- Not yet: the same links in the Cockpit, on the Board and in Past's ticket mentions.
+- It is a Beta feature: Settings → Features shows it as **Links for tickets and pull requests**.
+
+### Usage: what fills the context
+
+- The Usage pane shows what a Claude session's context starts with: tool names per MCP server (with the servers that connected late), the skill listing and how often it was sent, MCP instructions and instruction files (MCR-47).
+- It also shows the average context per response, the share of responses above 200K tokens, and tools ranked by what their answers cost while they stay in context.
+- With two or more sessions running, an **All sessions** list (closed until clicked) shows each with its start, average and peak context, compactions, cold wakeups and cost, over the session's whole life.
+- The size left after a compaction is read again (MCR-317). The session history is read again once after the update.
+
+### Smaller answers from the mcr tools
+
+- The mcr tools a session calls at its start answer with less (MCR-463). `list_peers` gives short entries; `verbose: true` gives the whole entry. `bulletin_read` with `short: true` gives a note the session read before as its first line; without it every note is whole. `guide` takes a topic: peers, reporting, role or context.
+- `whoami`, `overview` and `session_status` carry a one-line `contextNote` instead of the whole explanation of the context figures, which is now `guide` with topic `context`. Each `list_peers` entry now also gives `formerIds`, the ids a session had before.
+
+### Agents working together
+
+- A question that a peer has read and not yet answered is no longer the first message to go when the message store is full (2,000 messages). Before, any new message could then remove it: the peer's `reply` failed with "No message", and the session that asked got no answer. Such a question now stays while both sessions run: every other message goes before it, read ones before unread ones. This holds for up to 1,000 such questions; with more of them in a full store, messages go by age as before (MCR-302).
+- A message is no longer lost as read when an agent's client gives up on a waiting call (`listen`, or `ask` with `wait`) before the answer arrives, for example at the client's own time limit for one tool call. When the client says that it gave up before the answer came, or when the program that made the call (the session's `mcr` bridge, or `agent-mcr --harness-tool`) has ended before the answer is written, the message is unread again and the session is told of it as usual. This holds for sessions started after the update. Not noticed: a client that drops an answer without saying so, a client that says it gave up only after the answer was already on its way, and a client that closed its side of a bridge that is still running. `read_inbox` with `all` still shows such a message. `listen` with `reply_to` still returns a reply that was already read (MCR-300).
+- The peer guide names the default time limits for one tool call: 60 seconds in Codex, 600 in Qwen Code. Claude Code has none below the 600 seconds a wait may last.
+
+### Fixes
+
+- A session Agent MCR starts is no longer left without its record: an executor from `executor_create`, a session started or resumed in the app, the new session of a restart, and the sessions resumed after a runner restart. A list of sessions asked for just before the start could take the record away. The session then ran with no supervisor, role or state: an executor's lead could not follow, task or end it, its own reports were refused, and a restarted lead could lose its executors (MCR-322).
+
+### Known issues
+
+- Starting an executor can wait on the folders of ended sessions while it holds the launch lock, so a network share that went away can hold up other starts and putting a session under a supervisor (MCR-447).
+- A task the Supervisor assigns, without refs, to a session Agent MCR has not registered yet is tracked with no agent profile. It can be typed before the agent is ready or into a different Codex conversation, counts as delivered as soon as it is typed, and later tasks for that session are refused until it registers (MCR-465; on earlier versions too).
+- Linux: when the runner's or the harness service's connection queue is full only for a moment, Agent MCR can still start a second one. On Linux and Windows, two callers that start the runner or service at the same moment can each start one, and a caller can wait until its deadline when the start could not begin (MCR-452).
+- Putting a session under a supervisor, or taking it away, can report an error after the change was already made, if the runner is lost at that moment (MCR-453).
 
 ## Agent MCR 0.3.2 (2026-12-09)
 

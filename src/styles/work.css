@@ -11,6 +11,8 @@
 .hs-work-toggle strong { font-size: var(--fs-12); font-weight: 500; overflow-wrap: anywhere; }
 .hs-work-id { color: var(--text-muted); font-variant-numeric: tabular-nums; }
 .hs-work-why { color: var(--text-muted); font-size: var(--fs-11); overflow-wrap: anywhere; }
+/* MCR-427: this app's sessions behind an item */
+.hs-work-bound { color: var(--text-muted); font-size: var(--fs-11); overflow-wrap: anywhere; }
 .hs-work-jira { flex-shrink: 0; align-self: center; padding: 0 var(--sp-1); color: var(--accent); font-size: var(--fs-11); }
 .hs-work-jira-text { flex-shrink: 0; align-self: center; max-width: 40%; padding: 0 var(--sp-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-muted); font-size: var(--fs-11); }
 .hs-work-opened { display: flex; flex-direction: column; gap: var(--sp-1); margin: 0 0 var(--sp-2) var(--sp-5); padding-left: var(--sp-2); border-left: 2px solid var(--line); }

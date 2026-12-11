@@ -28,6 +28,7 @@ mod secret_shape;
 mod changes;
 mod task_copy;
 mod harness;
+mod launch_gate;
 mod harness_perf;
 mod upgrade;
 mod update;
@@ -44,6 +45,7 @@ mod agent_check;
 mod agent_install;
 mod agent_plugin;
 mod inference;
+mod reference_links;
 mod profiles;
 mod roles;
 mod features;
@@ -54,6 +56,8 @@ mod session_analysis_commands;
 mod session_mcp;
 mod memory;
 mod work;
+mod refs;
+mod observed;
 mod slack;
 mod vault;
 mod session_commands;
@@ -1382,6 +1386,8 @@ fn main() {
             harness_commands::features_status,
             harness_commands::features_set,
             harness_commands::harness_inference,
+            harness_commands::harness_reference_links,
+            harness_commands::harness_reference_links_suggest,
             harness_commands::roles_read,
             harness_commands::roles_parse,
             harness_commands::roles_render,

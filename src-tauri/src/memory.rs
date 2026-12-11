@@ -122,6 +122,17 @@ const AWAY_FOR: Duration = Duration::from_secs(20);
 /// A tool call may run a model on the other side.
 const CALL: Duration = Duration::from_secs(180);
 const MAX_ANSWER: u64 = 4 * 1024 * 1024;
+/// The longest `initialize` result line this server writes: the memory
+/// service's instructions are passed on only while they take at most
+/// `MAX_ANSWER` bytes written, the request's id at most `MOST_ID`, and its
+/// own words and the frame are short; an `initialize` refused for its id
+/// is shorter than a request may be. A bridge replaying `initialize` to a
+/// restarted service reads its answer up to this (MCR-407 review rounds 8
+/// and 9, P2-2)
+pub(crate) const MOST_INITIALIZE: usize = MAX_ANSWER as usize + 64 * 1024;
+/// The longest id of an `initialize` this server answers, written: the
+/// client chose it, and it is echoed in the answer (review round 9, P2-2)
+const MOST_ID: usize = 256;
 /// An access token is renewed this long before it runs out.
 const RENEW_BEFORE_MS: u64 = 60_000;
 /// `access_expires` of an access token that the vault did not keep: the next
@@ -2632,21 +2643,32 @@ impl Memory {
             Ok(session) => Ok(session),
         };
         match method {
+            "initialize" if id.to_string().len() > MOST_ID => error(-32600, "Invalid request: an initialize's id is longer than 256 bytes"),
             "initialize" => {
                 let asked = frame["params"]["protocolVersion"].as_str().unwrap_or("");
                 let version = if ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"].contains(&asked) { asked } else { PROTOCOL_VERSION };
-                let instructions = match &open {
-                    Err(why) => why.clone(),
+                // Ours, then what the memory service said (its instructions, or
+                // its error's text), and what is said instead when that is too long
+                let (ours, theirs, instead) = match &open {
+                    Err(why) => (why.clone(), None, ""),
                     Ok(_) => {
                         let ours = format!("{DATA_NOTE} A call that leaves `memory` out goes to the memory `{DEFAULT_MEMORY}`.");
                         match self.noted(of, self.backend.info(AT_START)) {
                             Ok(info) => match info["instructions"].as_str().filter(|t| !t.trim().is_empty()) {
-                                Some(theirs) => format!("{ours}\n\nFrom the memory service:\n{theirs}"),
-                                None => ours,
+                                Some(theirs) => (ours, Some(format!("\n\nFrom the memory service:\n{theirs}")), " Its own instructions are too long to pass on."),
+                                None => (ours, None, ""),
                             },
-                            Err(fail) => format!("{ours} It did not answer when this session started: {}", fail.text()),
+                            Err(fail) => (ours, Some(format!(" It did not answer when this session started: {}", fail.text())), " It did not answer when this session started, and its answer is too long to pass on."),
                         }
                     }
+                };
+                // The whole of the instructions within `MOST_INITIALIZE`, whatever the
+                // service sent, its error's text too, which a lossy decoding can
+                // lengthen (MCR-407 review rounds 9 and 10, P3-1)
+                let instructions = match theirs.map(|theirs| format!("{ours}{theirs}")) {
+                    Some(all) if json!(all).to_string().len() > MAX_ANSWER as usize => format!("{ours}{instead}"),
+                    Some(all) => all,
+                    None => ours,
                 };
                 done(json!({
                     "protocolVersion": version,
@@ -2791,6 +2813,10 @@ pub(crate) mod tests {
         arrived: Vec<String>,
         /// The MCP side takes requests and does not answer
         hangs: bool,
+        /// The instructions the MCP side's `initialize` gives, in place of its usual line
+        instructions: Option<String>,
+        /// The error message the MCP side's `initialize` answers with, if any
+        initialize_error: Option<String>,
         /// What the token endpoint says to a renewal instead of renewing: (status, error)
         token_error: Option<(u16, &'static str)>,
         /// The revocation address has moved, it says
@@ -2925,8 +2951,11 @@ pub(crate) mod tests {
                     return res(503, Value::Null);
                 }
                 w.mcp.push(message.clone());
+                if let (true, Some(e)) = (method == "initialize", &w.initialize_error) {
+                    return res(200, json!({"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32603, "message": e}}));
+                }
                 let result = match method.as_str() {
-                    "initialize" => json!({"protocolVersion": "2025-06-18", "capabilities": {"tools": {"listChanged": false}}, "serverInfo": {"name": "fake memory"}, "instructions": "Pass memory on every call."}),
+                    "initialize" => json!({"protocolVersion": "2025-06-18", "capabilities": {"tools": {"listChanged": false}}, "serverInfo": {"name": "fake memory"}, "instructions": w.instructions.clone().unwrap_or_else(|| "Pass memory on every call.".into())}),
                     "tools/list" if message["params"]["cursor"].is_null() => json!({"nextCursor": "2", "tools": [
                         {"name": "memory_list", "description": "Facts", "inputSchema": {"type": "object", "properties": {"memory": {"type": "string"}, "limit": {"type": "integer"}}}},
                     ]}),
@@ -3948,6 +3977,84 @@ pub(crate) mod tests {
             assert_eq!(rig.state(), "disconnected");
             assert_eq!(lock(&rig.world).count("POST /oauth/register"), 0);
         }
+    }
+
+    /// MCR-407 review round 9, P2-2: the whole `initialize` line this
+    /// server writes, the id the client chose included, stays within what a
+    /// bridge replaying it reads (`MOST_INITIALIZE`). Instructions as long as
+    /// the memory service can send are passed on with an id of `MOST_ID`
+    /// bytes; a longer id is refused, and that answer fits too
+    #[test]
+    fn an_initialize_line_stays_within_what_a_replay_reads() {
+        let rig = Rig::new();
+        // As long as the memory service's answer may be, less its frame
+        let theirs = "x".repeat(MAX_ANSWER as usize - 4096);
+        lock(&rig.world).instructions = Some(theirs.clone());
+        rig.sign_in();
+        let initialize = |id: Value| {
+            let answer = rig.memory.handle(&Ok("s1".into()), &json!({"jsonrpc": "2.0", "id": id, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})).unwrap();
+            let written = answer.to_string().len() + 1;
+            assert!(written <= MOST_INITIALIZE, "{written} bytes written");
+            answer
+        };
+        let longest = json!("i".repeat(MOST_ID - 2));
+        assert_eq!(longest.to_string().len(), MOST_ID);
+        let answer = initialize(longest.clone());
+        assert_eq!(answer["id"], longest);
+        assert!(answer["result"]["instructions"].as_str().unwrap().ends_with(&theirs), "passed on");
+        for id in [json!("i".repeat(MOST_ID - 1)), json!("i".repeat(256 * 1024)), json!("i".repeat(crate::session_mcp::MAX_MESSAGE as usize - 200))] {
+            let refused = initialize(id.clone());
+            assert_eq!((&refused["id"], &refused["error"]["code"]), (&id, &json!(-32600)));
+        }
+        // An id that is a number is as short as ever
+        assert_eq!(initialize(json!(1))["id"], 1);
+    }
+
+    /// The answer `memory` gives a bridge's `initialize`, written as the
+    /// service writes it, read back as a bridge replaying it reads it
+    /// (`ipc::read_buffered_line_by`, up to `MOST_INITIALIZE`)
+    fn replayed(answer: &Value) -> Result<Value, String> {
+        let dir = crate::ipc::test_socket_dir(&format!("mcr-replay-{}", crate::runner::random_id()));
+        let (mut service, bridge) = crate::ipc::test_pair(&dir);
+        let line = answer.clone();
+        let writing = std::thread::spawn(move || crate::ipc::write_line(&mut service, &line));
+        let read = crate::ipc::read_buffered_line_by(&mut std::io::BufReader::new(bridge), Instant::now() + Duration::from_secs(10), MOST_INITIALIZE);
+        writing.join().unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        read.map(|line| serde_json::from_slice(&line).unwrap())
+    }
+
+    /// Review round 10, P3-1: the budget holds for the whole of the
+    /// instructions on both branches. The memory service's own
+    /// instructions as long as it can send pass on, and the answer is read
+    /// back as a replay reads it; an error's text as long as the service
+    /// can send is not passed on when it would take the instructions past
+    /// the budget, and that answer is read back too. Each with the longest id
+    #[test]
+    fn the_initialize_budget_holds_for_an_error_too() {
+        let longest = json!("i".repeat(MOST_ID - 2));
+        let ask = |rig: &Rig| rig.memory.handle(&Ok("s1".into()), &json!({"jsonrpc": "2.0", "id": longest.clone(), "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})).unwrap();
+        let fits = |answer: &Value| {
+            let instructions = answer["result"]["instructions"].as_str().unwrap();
+            assert!(json!(instructions).to_string().len() <= MAX_ANSWER as usize, "{} bytes of instructions", instructions.len());
+            assert_eq!(&replayed(answer).expect("a replay reads it"), answer);
+            instructions.to_string()
+        };
+        // Passed on whole, as long as they can come
+        let rig = Rig::new();
+        let theirs = "x".repeat(MAX_ANSWER as usize - 4096);
+        lock(&rig.world).instructions = Some(theirs.clone());
+        rig.sign_in();
+        assert!(fits(&ask(&rig)).ends_with(&theirs));
+        // An error as long as the answer can be: ours and a word that it was too long
+        let rig = Rig::new();
+        lock(&rig.world).initialize_error = Some("e".repeat(MAX_ANSWER as usize - 256));
+        rig.sign_in();
+        let text = fits(&ask(&rig));
+        assert!(text.ends_with("It did not answer when this session started, and its answer is too long to pass on."), "{}", &text[..text.len().min(400)]);
+        // A short one is passed on as it was
+        lock(&rig.world).initialize_error = Some("busy".into());
+        assert!(fits(&ask(&rig)).ends_with("It did not answer when this session started: busy"));
     }
 
     #[test]
@@ -5067,7 +5174,8 @@ pub(crate) mod tests {
     /// needs `keeping`; `state` is locked only by the door and by readers
     #[test]
     fn the_state_changes_through_one_door() {
-        let source = include_str!("memory.rs");
+        // A Windows checkout has CRLF line ends
+        let source = include_str!("memory.rs").replace("\r\n", "\n");
         let code = &source[..source.find("#[cfg(test)]\npub(crate) mod tests").unwrap()];
         let (mut within, mut kept, mut moved, mut locked) = ("", Vec::new(), Vec::new(), std::collections::BTreeSet::new());
         for line in code.lines() {

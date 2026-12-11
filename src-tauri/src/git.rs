@@ -182,7 +182,8 @@ pub fn version(cwd: &Path, timeout: Duration) -> Result<Option<(u32, u32)>, Erro
 /// `ls-files`, `show-ref`, `merge-base`, `config`, `read-tree`,
 /// `checkout-index`, `symbolic-ref`, `check-ref-format`, `update-ref`),
 /// `worktree` (`add` without `-b` or a checkout, `remove`, `list`),
-/// `status`, and `diff`, `show` and `log`, which also get `--no-ext-diff` and
+/// `status`, `remote -v` (which reads the configuration and runs nothing), and
+/// `diff`, `show` and `log`, which also get `--no-ext-diff` and
 /// `--no-textconv`. Formats must not use the `%G` signature placeholders, which
 /// run the configured gpg program. `blame`, `grep --textconv` and
 /// `cat-file --textconv` are not guarded: they would still run a configured

@@ -262,7 +262,9 @@ fn settle_service() {
     }
 }
 
-/// Sessions, their state and resuming go through the harness service.
+/// Sessions, their state and resuming go through the harness service, every
+/// request through its ladder gate (`launch_gate`, MCR-407): a service of an
+/// earlier build is sent no launch of a line the ladder changed.
 fn service(req: Value) -> Result<Value, String> {
     settle_service();
     harness::call(&config_dir()?, with_window_generation(req))
@@ -496,6 +498,33 @@ pub fn update_restart(app: tauri::AppHandle) {
 #[tauri::command]
 pub async fn harness_inference(settings: Option<Value>) -> Result<Value, String> {
     blocking(move || service(json!({"op": "inference", "settings": settings}))).await
+}
+
+/// Settings → Links (MCR-455): read, or set and read back. The settings pass
+/// as the page sent them: the service checks them
+#[tauri::command]
+pub async fn harness_reference_links(settings: Option<Value>) -> Result<Value, String> {
+    blocking(move || service(json!({"op": "reference_links", "settings": settings}))).await
+}
+
+/// What Settings → Links may offer for a running session's folder: the
+/// folder, and the project pages its git remotes name. The page sends a
+/// session id, never a path: the folder is the runner's. Reads the remotes
+/// (`git remote -v`, no network) and writes nothing; the person picks one
+/// and saves
+#[tauri::command]
+pub async fn harness_reference_links_suggest(id: String) -> Result<Value, String> {
+    valid_id(&id)?;
+    blocking(move || {
+        let list = Client::connect(&socket()?).and_then(|mut c| c.call(json!({"op": "list"}))).map_err(|_| "The runner is not running.".to_string())?;
+        let cwd = session_folder(&list, &id)?;
+        let remotes = match crate::git::run(&cwd, &["remote", "-v"], std::time::Duration::from_secs(5), 64 * 1024) {
+            Ok(out) if out.status.success() => crate::reference_links::remotes(&String::from_utf8_lossy(&out.stdout)),
+            _ => vec![],
+        };
+        Ok(json!({ "folder": cwd.display().to_string(), "remotes": remotes }))
+    })
+    .await
 }
 
 /// The background processes and whether the person allowed them. Starts nothing.
@@ -1136,7 +1165,11 @@ pub async fn harness_spawn(
         if !access.access.lock().map(|a| a.session_workspace).unwrap_or(false) {
             return Err("Turn on the Sessions workspace to resume earlier sessions".into());
         }
-        return blocking(move || launch(json!({"op": "create", "resume": id, "cols": cols, "rows": rows}), &mut service, &FromFiles)).await;
+        return blocking(move || {
+            let home = dirs::home_dir().ok_or("Home directory unavailable")?;
+            service(harness::resume_request(&config_dir()?, &home, &id, cols, rows))
+        })
+        .await;
     }
     let dir = dunce::canonicalize(&cwd).map_err(|e| format!("{cwd}: {e}"))?;
     if !dir.is_dir() {
@@ -1158,86 +1191,7 @@ pub async fn harness_spawn(
     if let Some(agent) = agent.filter(|a| !a.is_empty()) {
         create["agent"] = json!(agent);
     }
-    blocking(move || launch(create, &mut service, &FromFiles)).await
-}
-
-/// What the ladder gate looks up apart from the service: the agent a
-/// profile id or a bare adapter id starts, a transcript's agent, and the
-/// agent of the Supervisor's role. `None`: not known, which the gate counts
-/// as a changed line
-trait LaunchAgents {
-    fn of_profile(&self, profile: &str) -> Option<String>;
-    fn of_transcript(&self, id: &str) -> Option<String>;
-    fn of_supervisor_role(&self) -> Option<String>;
-}
-
-/// The files the service reads for the same answers
-struct FromFiles;
-
-impl LaunchAgents for FromFiles {
-    fn of_profile(&self, profile: &str) -> Option<String> {
-        if crate::profiles::is_profile_id(profile) {
-            return crate::profiles::choose(&config_dir().ok()?, profile).ok().map(|l| l.profile.adapter);
-        }
-        crate::agents::known_adapter(profile).map(|a| a.id().to_string())
-    }
-    fn of_transcript(&self, id: &str) -> Option<String> {
-        let home = dirs::home_dir()?;
-        crate::harness::find_resumable_anywhere(&config_dir().ok()?, &home, id).map(|(r, _)| r.agent.to_string())
-    }
-    fn of_supervisor_role(&self) -> Option<String> {
-        crate::profiles::supervisor(&config_dir().ok()?).ok().map(|l| l.profile.adapter)
-    }
-}
-
-/// Every start, resume, restart and Supervisor the app asks of the
-/// service, through the ladder gate (MCR-407 P1-1): the one way these
-/// requests reach it. A service whose `settings` do not name the ladder
-/// (`envelope::LADDER`) is from an earlier build: it would start Claude
-/// Code, Qwen Code, OpenCode or Antigravity without the guards this
-/// version's line carries (`Surface::line_has_ladder`). Such a request is
-/// refused with the way out; one whose agent cannot be told is refused too.
-/// Codex, Pi and a shell it starts as before. `call` sends one request
-fn launch(req: Value, call: &mut dyn FnMut(Value) -> Result<Value, String>, agents: &dyn LaunchAgents) -> Result<Value, String> {
-    let settings = call(json!({"op": "settings"}))?;
-    if settings.get("ladder").and_then(Value::as_u64).is_some_and(|n| n >= u64::from(crate::agents::envelope::LADDER)) {
-        return call(req);
-    }
-    let session = |call: &mut dyn FnMut(Value) -> Result<Value, String>, live: &dyn Fn(&Value) -> bool| -> Result<Option<Value>, String> {
-        let all = call(json!({"op": "sessions"}))?;
-        Ok(all["sessions"].as_array().and_then(|s| s.iter().find(|s| live(s)).cloned()))
-    };
-    let text = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
-    // The agents the request may start; `None` in it: not known
-    let starts: Vec<Option<String>> = match req["op"].as_str() {
-        Some("create") => match text(&req["resume"]) {
-            Some(id) => vec![agents.of_transcript(&id)],
-            None => vec![text(&req["profile"]).and_then(|p| agents.of_profile(&p))],
-        },
-        Some("restart") => {
-            let id = req["id"].clone();
-            match session(call, &|s| s["id"] == id)? {
-                // A Supervisor started bare by an earlier build restarts as its role (MCR-406)
-                Some(s) if s["meta"]["role"] == "supervisor" => vec![text(&s["harness"]["profile"]), agents.of_supervisor_role()],
-                Some(s) => vec![text(&s["harness"]["profile"])],
-                None => vec![None],
-            }
-        }
-        // The running Supervisor is only shown; a new one starts on its role's agent
-        Some("supervisor") => match session(call, &|s| s["exit"].is_null() && s["meta"]["role"] == "supervisor")? {
-            Some(_) => Vec::new(),
-            None => vec![agents.of_supervisor_role()],
-        },
-        _ => vec![None],
-    };
-    let changed = starts.iter().find(|a| a.as_deref().is_none_or(|a| crate::agents::adapter(a).envelope().surface.line_has_ladder()));
-    match changed {
-        None => call(req),
-        Some(agent) => Err(format!(
-            "Restart the harness service: the running one is from an earlier build and would start this {} session without the protections of this version. Settings → Harnesses → Background processes says why it was not updated; quitting Agent MCR and opening it again tries once more.",
-            agent.as_deref().map(|a| crate::agents::adapter(a).envelope().label).unwrap_or("agent")
-        )),
-    }
+    blocking(move || service(create)).await
 }
 
 /// Connect a running session to a supervising one, or detach it (`supervisor` empty).
@@ -1273,7 +1227,7 @@ pub async fn harness_bind(app: tauri::AppHandle, id: String, supervisor: Option<
 /// Open the hosted supervisor session (the running one, or a new one).
 #[tauri::command]
 pub async fn harness_supervisor(cols: u16, rows: u16) -> Result<Value, String> {
-    blocking(move || launch(json!({"op": "supervisor", "cols": cols, "rows": rows}), &mut service, &FromFiles)).await
+    blocking(move || service(json!({"op": "supervisor", "cols": cols, "rows": rows}))).await
 }
 
 /// End a session's agent and continue its conversation in a new process.
@@ -1281,7 +1235,7 @@ pub async fn harness_supervisor(cols: u16, rows: u16) -> Result<Value, String> {
 pub async fn harness_restart(id: String) -> Result<Value, String> {
     valid_id(&id)?;
     // The person chose it in the session's menu, so a running turn may be cut off
-    blocking(move || launch(json!({"op": "restart", "id": id, "force": true}), &mut service, &FromFiles)).await
+    blocking(move || service(json!({"op": "restart", "id": id, "force": true}))).await
 }
 
 // ---- Memory server (docs/AGENT_HARNESS_DESIGN.md, D16) ----
@@ -1893,114 +1847,6 @@ mod tests {
         assert!(memory_address(&json!({"on": false, "address": "https://kept.example.com/mcp"}), None).unwrap_err().contains("turned off"));
         let earlier = json!({"state": "disconnected", "endpoint": "https://memory.example.com/mcp"});
         assert_eq!(memory_address(&earlier, Some("https://new.example.com/mcp".into())).unwrap_err(), EARLIER_MEMORY);
-    }
-
-    /// The files the gate would read, as a test sets them
-    struct Known {
-        transcripts: &'static [(&'static str, &'static str)],
-        supervisor_role: Option<&'static str>,
-    }
-
-    impl LaunchAgents for Known {
-        fn of_profile(&self, profile: &str) -> Option<String> {
-            match profile.split_once('@') {
-                // A role's id names its agent after the `@` here
-                Some((_, agent)) => crate::agents::known_adapter(agent).map(|a| a.id().to_string()),
-                None => crate::agents::known_adapter(profile).map(|a| a.id().to_string()),
-            }
-        }
-        fn of_transcript(&self, id: &str) -> Option<String> {
-            self.transcripts.iter().find(|(t, _)| *t == id).map(|(_, a)| a.to_string())
-        }
-        fn of_supervisor_role(&self) -> Option<String> {
-            self.supervisor_role.map(str::to_owned)
-        }
-    }
-
-    /// A service that answers `settings` and `sessions` as given, and
-    /// records every request it is sent
-    fn send(settings: Value, sessions: Value, agents: &Known, req: Value) -> (Result<Value, String>, Vec<String>) {
-        let mut sent = Vec::new();
-        let answer = launch(
-            req,
-            &mut |r: Value| {
-                let op = r["op"].as_str().unwrap_or("").to_string();
-                sent.push(op.clone());
-                Ok(match op.as_str() {
-                    "settings" => settings.clone(),
-                    "sessions" => sessions.clone(),
-                    _ => json!({"started": op}),
-                })
-            },
-            agents,
-        );
-        (answer, sent)
-    }
-
-    /// MCR-407 P1-1, review round 2: a service whose `settings` do not name
-    /// the ladder is sent no start, resume, restart or new Supervisor that
-    /// would run Claude Code, Qwen Code, OpenCode or Antigravity: bare or
-    /// from a role, nor one whose agent is not known. Codex, Pi and a shell
-    /// pass; a service of this build is sent every one. The requests the
-    /// service receives are what is checked
-    #[test]
-    fn a_service_before_the_ladder_is_sent_no_launch_of_a_changed_line() {
-        let before = json!({"codexHooks": false, "turnWaitSeconds": 30});
-        let earlier = json!({"ladder": 0});
-        let now = json!({"codexHooks": false, "ladder": crate::agents::envelope::LADDER});
-        let agents = Known { transcripts: &[("c-1", "claude"), ("q-1", "qwen"), ("x-1", "codex")], supervisor_role: Some("claude") };
-        let sessions = json!({"sessions": [
-            {"id": "s-claude", "exit": null, "harness": {"profile": "claude"}, "meta": {}},
-            {"id": "s-opencode", "exit": 0, "harness": {"profile": "opencode"}, "meta": {}},
-            {"id": "s-codex", "exit": null, "harness": {"profile": "codex"}, "meta": {}},
-            // A bare Codex Supervisor of an earlier build restarts as its role, on Claude Code
-            {"id": "s-root", "exit": 0, "harness": {"profile": "codex"}, "meta": {"role": "supervisor"}},
-        ]});
-        let create = |profile: &str| json!({"op": "create", "profile": profile, "cwd": "/w"});
-        let resume = |id: &str| json!({"op": "create", "resume": id});
-        let restart = |id: &str| json!({"op": "restart", "id": id, "force": true});
-        let refused = [
-            create("claude"), create("qwen"), create("opencode"), create("antigravity"),
-            create("lead@claude"), create("notes@opencode"), create("notes@antigravity"), create("implementer@qwen"),
-            // Not known: a role that does not load, an agent of no adapter
-            create("gone@nowhere"), create("nothing"),
-            resume("c-1"), resume("q-1"), resume("unknown"),
-            restart("s-claude"), restart("s-opencode"), restart("s-root"), restart("no-such-session"),
-            json!({"op": "supervisor", "cols": 80, "rows": 24}),
-        ];
-        for req in &refused {
-            for old in [&before, &earlier] {
-                let (answer, sent) = send(old.clone(), sessions.clone(), &agents, req.clone());
-                let why = answer.unwrap_err();
-                assert!(why.starts_with("Restart the harness service"), "{req}: {why}");
-                assert!(sent.iter().all(|op| op == "settings" || op == "sessions"), "{req}: sent {sent:?}");
-            }
-            let (answer, sent) = send(now.clone(), sessions.clone(), &agents, req.clone());
-            assert_eq!(answer.unwrap()["started"], req["op"], "{req}");
-            assert_eq!(sent, ["settings", req["op"].as_str().unwrap()], "{req}");
-        }
-        let passed = [create("codex"), create("pi"), create("shell"), create("validator@codex"), resume("x-1"), restart("s-codex")];
-        for req in &passed {
-            let (answer, sent) = send(before.clone(), sessions.clone(), &agents, req.clone());
-            assert_eq!(answer.unwrap()["started"], req["op"], "{req}");
-            assert_eq!(sent.last().map(String::as_str), req["op"].as_str(), "{req}");
-        }
-        // The running Supervisor is shown, not started; with none, its role's agent decides
-        let running = json!({"sessions": [{"id": "s-root", "exit": null, "harness": {"profile": "claude"}, "meta": {"role": "supervisor"}}]});
-        let open = json!({"op": "supervisor", "cols": 80, "rows": 24});
-        assert_eq!(send(before.clone(), running, &agents, open.clone()).1, ["settings", "sessions", "supervisor"]);
-        let on_codex = Known { transcripts: &[], supervisor_role: Some("codex") };
-        assert_eq!(send(before.clone(), json!({"sessions": []}), &on_codex, open.clone()).1, ["settings", "sessions", "supervisor"]);
-        let no_role = Known { transcripts: &[], supervisor_role: None };
-        assert!(send(before, json!({"sessions": []}), &no_role, open).0.is_err());
-    }
-
-    /// The agents whose line the ladder changed: those the gate holds back
-    #[test]
-    fn the_ladder_changed_the_lines_of_claude_qwen_opencode_and_antigravity() {
-        let mut changed: Vec<&str> = crate::agents::adapters().filter(|a| a.envelope().surface.line_has_ladder()).map(|a| a.id()).collect();
-        changed.sort_unstable();
-        assert_eq!(changed, ["antigravity", "claude", "opencode", "qwen"]);
     }
 
     /// MCR-406 review r1, P1: a service of this build offers every agent and

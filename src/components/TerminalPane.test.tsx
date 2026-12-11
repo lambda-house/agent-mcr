@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import TerminalPane, { keep } from './TerminalPane';
 import { harnessApi } from '../utils/harness';
 import { openExternal } from '../utils/tauri';
+import { referenceMatcher } from '../utils/terminalLinks';
 
 type Link = { range: { start: { x: number; y: number }; end: { x: number; y: number } }; text: string; activate: (e: MouseEvent, text: string) => void; hover?: (e: MouseEvent, text: string) => void; leave?: (e: MouseEvent, text: string) => void };
 type Provider = { provideLinks: (y: number, done: (links: Link[] | undefined) => void) => void };
@@ -523,5 +524,80 @@ describe('Shift+Enter in an agent chat', () => {
     const handle = await show(false);
     expect(handle(key('keydown', { shiftKey: true }))).toBe(true);
     expect(screen.inputs).toEqual([]);
+  });
+});
+
+describe('references in a terminal (MCR-455)', () => {
+  const click = (button = 0) => new MouseEvent('mouseup', { button });
+  const opened = () => vi.mocked(openExternal).mock.calls.map(c => c[0]);
+  const references = referenceMatcher({ jira: [{ site: 'https://teob.atlassian.net', projects: ['MCR'] }], repo: { kind: 'github', url: 'https://github.com/lambda-house/agent-mcr' } });
+  const shown = (y: number) => linksAt(y)?.map(l => [l.text, l.range.start.x, l.range.end.x]);
+
+  it('links a ticket key, a request number and a commit hash at their columns, and a click opens the address of the setting', async () => {
+    await act(async () => root.render(<TerminalPane id="t1" active={false} references={references}/>));
+    screen.lines = [cells('日本 MCR-417 (#88) at be6884b.'), cells('UTF-8 mcr-407-ladder 30f51279a31a plain')];
+    // Two wide characters before them; the brackets and the full stop are no part of a reference
+    expect(shown(1)).toEqual([['MCR-417', 6, 12], ['#88', 15, 17], ['be6884b', 23, 29]]);
+    expect(linksAt(2)).toBeUndefined();
+    const links = linksAt(1)!;
+    // Under the mouse it says where it goes
+    links[0].hover?.(new MouseEvent('mouseover'), links[0].text);
+    expect(host.querySelector('[title]')?.getAttribute('title')).toBe('Open https://teob.atlassian.net/browse/MCR-417');
+    links[0].leave?.(new MouseEvent('mouseout'), links[0].text);
+    expect(host.querySelector('[title]')?.getAttribute('title') ?? '').toBe('');
+    for (const l of links) l.activate(click(), l.text);
+    expect(opened()).toEqual(['https://teob.atlassian.net/browse/MCR-417', 'https://github.com/lambda-house/agent-mcr/issues/88', 'https://github.com/lambda-house/agent-mcr/commit/be6884b']);
+    // The address is the setting's: nothing is asked
+    expect(document.querySelector('[role="alertdialog"], [role="dialog"]')).toBeNull();
+  });
+
+  it('treats a reference cut by the line wrap as one link over both rows', async () => {
+    await act(async () => root.render(<TerminalPane id="t1" active={false} references={references}/>));
+    screen.lines = [cells('merged in MCR-4'), cells('17 today'), cells('next line')];
+    screen.wrapped = new Set([1]);
+    for (const y of [1, 2]) expect(linksAt(y)!.map(l => [l.text, l.range.start, l.range.end])).toEqual([['MCR-417', { x: 11, y: 1 }, { x: 2, y: 2 }]]);
+    expect(linksAt(3)).toBeUndefined();
+  });
+
+  it('leaves a reference inside an address or a session pointer to that link, and links the others on the line', async () => {
+    const followed: string[] = [];
+    await act(async () => root.render(<TerminalPane id="t1" active={false} references={references} isSession={id => id === 'a27f56d8749b'} onSession={id => followed.push(id)}/>));
+    screen.lines = [cells('mcr:a27f56d8749b https://example.com/a,MCR-417 and MCR-5')];
+    const links = linksAt(1)!;
+    expect(links.map(l => l.text)).toEqual(['mcr:a27f56d8749b', 'https://example.com/a,MCR-417', 'MCR-5']);
+    for (const l of links) l.activate(click(), l.text);
+    expect(followed).toEqual(['a27f56d8749b']);
+    expect(opened()).toEqual(['https://example.com/a,MCR-417', 'https://teob.atlassian.net/browse/MCR-5']);
+  });
+
+  it('opens nothing at the end of a drag that selected text, nor for the right button', async () => {
+    await act(async () => root.render(<TerminalPane id="t1" active={false} references={references}/>));
+    screen.lines = [cells('MCR-417')];
+    const link = linksAt(1)![0];
+    screen.selected = true;
+    link.activate(click(), link.text);
+    screen.selected = false;
+    link.activate(click(2), link.text);
+    expect(opened()).toEqual([]);
+  });
+
+  it('links nothing without the setting, and follows the setting of the moment on the same terminal', async () => {
+    await act(async () => root.render(<TerminalPane id="t1" active={false}/>));
+    screen.lines = [cells('MCR-417 #88 OPS-1')];
+    expect(linksAt(1)).toBeUndefined();
+    await act(async () => root.render(<TerminalPane id="t1" active={false} references={references}/>));
+    expect(shown(1)).toEqual([['MCR-417', 1, 7], ['#88', 9, 11]]);
+    const other = referenceMatcher({ jira: [{ site: 'https://jira.example.com', projects: ['OPS'] }], repo: null });
+    await act(async () => root.render(<TerminalPane id="t1" active={false} references={other}/>));
+    expect(shown(1)).toEqual([['OPS-1', 13, 17]]);
+    await act(async () => root.render(<TerminalPane id="t1" active={false} references={null}/>));
+    expect(linksAt(1)).toBeUndefined();
+  });
+
+  it('never underlines a reference all the time: only pointers are marked (MCR-106)', async () => {
+    await act(async () => root.render(<TerminalPane id="t1" active={false} references={references}/>));
+    screen.lines = [cells('MCR-417 #88 be6884b')];
+    act(() => screen.render(0, 0));
+    expect(screen.decorations.filter(d => !d.disposed)).toEqual([]);
   });
 });

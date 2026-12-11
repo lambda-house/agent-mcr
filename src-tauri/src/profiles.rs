@@ -447,6 +447,16 @@ pub struct ProfileRef {
     /// does that again rather than refuse for want of a ceiling
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub undelivered: bool,
+    /// On a ceiling (`ceiling`): the creator it names ran below a lead that
+    /// delivers, so the push and merge denies (`NO_DELIVERY_DENIES`) were
+    /// part of that ceiling, though the creator's pin may not hold them (a
+    /// role the Supervisor started for that lead, or a Codex profile, which
+    /// takes no deny rule). A refresh lowers to the ceiling with them again,
+    /// whatever the chain is by then (MCR-407 review round 7, P2-5). Read
+    /// as false where it is missing; a build before it drops it when it
+    /// rewrites the store (a downgrade, the operator's own step)
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub below_delivering_lead: bool,
 }
 
 /// `Tracked.agent_profile` as stored: anything this build cannot read as a
@@ -918,7 +928,7 @@ impl Launchable {
     }
     /// What the session records (`Tracked.agent_profile`)
     pub fn reference(&self) -> ProfileRef {
-        ProfileRef { id: self.profile.id.clone(), version: self.profile.version, role: self.profile.role.as_str().into(), digest: self.digest.clone(), lowered: self.lowered, words: self.profile.contract.owner_words.clone(), ceiling: self.ceiling.clone().map(Box::new), undelivered: self.undelivered }
+        ProfileRef { id: self.profile.id.clone(), version: self.profile.version, role: self.profile.role.as_str().into(), digest: self.digest.clone(), lowered: self.lowered, words: self.profile.contract.owner_words.clone(), ceiling: self.ceiling.clone().map(Box::new), undelivered: self.undelivered, below_delivering_lead: false }
     }
 }
 
@@ -1249,6 +1259,7 @@ The operator started you from an agent profile. `whoami` shows it: its id and ve
 - Deny rules in your profile are best-effort: a command that slips past one is still not allowed. The real boundaries are branch protection, read-only credentials and the operator's prompts; never look for a way around a rule.
 - The skills and MCP servers your profile names (`skills`, `mcpExpected`) are the ones your work expects. If one is missing, say so in your first status instead of working around it.
 - Never put a secret into a report, a note, a message, the cockpit, Jira or a commit.
+- When your task is a work item of memory (`<project>/w-<N>`), work it as the peers guide says under "Work items in memory": claim it for the length of the task, comment your hand-ins on it, close it with its outcome, and name it in `refs` when you give it to another session.
 - On Codex under an auto-mode root on macOS, `effectiveMode` says `workspace-write + unix sockets` when the harness's launch check passed: commands can bind and reach Unix sockets below `/tmp/agent-mcr-sockets` without a prompt. `+ ports` means the macOS firewall was on at launch, and commands may also listen on TCP; a listener can be reachable from the local network, and the grant stays if the firewall is turned off later, so bind test servers to 127.0.0.1. The check sees the config at launch and asks the proxy about a few hosts only: a domain that managed or cloud settings allow, or a rule saved during the session, can let a request through without a prompt. Do not count on that, and do not look for it. With the socket profile the build caches are writable too (MCR-205): cargo's `~/.cargo/registry`, `~/.cargo/git` and its lock files, `~/.sbt/boot`, `~/.sbt/1.0/zinc` and `staging`, `~/.ivy2/cache` and `~/Library/Caches/Coursier`; a download still goes to the operator, so build offline from a warm cache, and run sbt as `sbt --no-server -Dsbt.server.forcestart=true` (its boot socket in `$TMPDIR` is refused). Never change what is in a cache by hand: later builds outside any sandbox run it. Other writes outside your folder, `/tmp` and `$TMPDIR` go to the operator. `unix sockets refused: <reason>` means the check failed and you have plain workspace-write: `network off (checked)` means the harness saw no network there at launch, `network not checked` means Codex's managed policy decides, as for any plain session. Never route around any of this through a local service.
 "#;
 
@@ -1369,8 +1380,18 @@ pub fn refreshed(config_dir: &Path, r: &ProfileRef) -> Result<Launchable, String
     };
     match r.ceiling.as_deref() {
         Some(c) => {
-            let cap = pinned(config_dir, c).map_err(|e| format!("The ceiling this session was started under cannot be read ({e}): restart it without refresh_profile"))?;
-            let (mut l, _) = lower_of(&now, &cap.profile)?;
+            let mut cap = pinned(config_dir, c).map_err(|e| format!("The ceiling this session was started under cannot be read ({e}): restart it without refresh_profile"))?.profile;
+            // Below a delivering lead the push and merge denies were part of
+            // the ceiling: again now, whatever the chain is (review round 7, P2-5)
+            if c.below_delivering_lead {
+                with_delivery_denies(&mut cap);
+            }
+            let (mut l, _) = lower_of(&now, &cap)?;
+            // Never dropped in silence: an agent that takes them has them, or the refresh is refused
+            let takes = crate::agents::adapter(&l.profile.adapter).envelope().surface.takes_delivery_denies();
+            if c.below_delivering_lead && takes && !NO_DELIVERY_DENIES.iter().all(|r| l.profile.tools.deny.iter().any(|d| d == r)) {
+                return Err(format!("Refused: {} would lose the push and merge denies of the ceiling it was started under", l.profile.id));
+            }
             l.ceiling = Some(c.clone());
             Ok(l)
         }
@@ -1379,6 +1400,18 @@ pub fn refreshed(config_dir: &Path, r: &ProfileRef) -> Result<Launchable, String
         // Lowered without a recorded ceiling: the profile as it is now could be wider
         None if r.lowered => Err("This session's profile was lowered to a ceiling that is not recorded: restart it without refresh_profile".into()),
         None => Ok(now),
+    }
+}
+
+/// `NO_DELIVERY_DENIES` added to `p`'s deny rules where they are missing: a
+/// ceiling below a delivering lead, held in memory only, so a profile of an
+/// agent that takes no deny rule (Codex) may be one (MCR-407 review rounds
+/// 6 and 7, P2-2 and P2-5)
+pub fn with_delivery_denies(p: &mut AgentProfile) {
+    for rule in NO_DELIVERY_DENIES {
+        if !p.tools.deny.iter().any(|d| d == rule) {
+            p.tools.deny.push(rule.to_string());
+        }
     }
 }
 

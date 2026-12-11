@@ -356,6 +356,12 @@ pub struct Launch<'a> {
     /// `config.toml` below a home finds the session's below this one.
     /// Required with an endpoint; an ordinary launch has none
     pub home: Option<&'a str>,
+    /// Set only by the harness: the session works for a lead that delivers
+    /// (MCR-136), and only that lead pushes and merges. Every adapter that
+    /// can express the push and merge denies gets them on its line, whatever
+    /// its profile says, bare or custom (`line_profile`; MCR-407 review
+    /// rounds 3 and 4)
+    pub below_delivering_lead: bool,
     /// The session's folder as checked: physical, and text without loss
     /// (`harness::launch_as`). An endpoint line goes into it right before
     /// `env -i`, so a login shell's startup file that changes folder
@@ -385,20 +391,28 @@ impl<'a> Launch<'a> {
     /// session uses (`Resolved::model`, the profile's when it names that
     /// endpoint), so no vendor model of a role goes to the endpoint, as after
     /// a resume that runs a conversation where it is (review of 0800a02)
+    ///
+    /// Below a delivering lead (`below_delivering_lead`) it holds the push
+    /// and merge denies (`profiles::NO_DELIVERY_DENIES`) wherever the
+    /// adapter takes them (`Surface::takes_delivery_denies`: Claude Code,
+    /// Qwen Code, OpenCode), bare or from a role (MCR-407 review round 4, P2-5)
     fn line_profile(&self) -> Option<std::borrow::Cow<'a, crate::profiles::AgentProfile>> {
-        let p = match self.agent {
+        let mut p = match self.agent {
             Some(p) => std::borrow::Cow::Borrowed(p),
             None => std::borrow::Cow::Owned(crate::profiles::bare(self.profile)?.profile),
         };
-        Some(match self.inference {
-            None => p,
-            Some(_) => {
-                let mut p = p.into_owned();
-                p.inference.model = None;
-                p.inference.fallback_model = None;
-                std::borrow::Cow::Owned(p)
+        if self.inference.is_some() {
+            let p = p.to_mut();
+            p.inference.model = None;
+            p.inference.fallback_model = None;
+        }
+        if self.below_delivering_lead && adapter(self.profile).envelope().surface.takes_delivery_denies() {
+            let missing: Vec<String> = crate::profiles::NO_DELIVERY_DENIES.iter().filter(|r| !p.tools.deny.iter().any(|d| d == *r)).map(|r| r.to_string()).collect();
+            if !missing.is_empty() {
+                p.to_mut().tools.deny.extend(missing);
             }
-        })
+        }
+        Some(p)
     }
 
     /// The rung word the line starts in: the profile's (or the bare
@@ -1330,7 +1344,7 @@ impl Adapter for Claude {
 /// a rule cannot carry refuses the launch (MCR-407 P1-3): the guard is
 /// never dropped in silence
 pub fn config_guard(config_dir: &Path) -> Result<Vec<String>, String> {
-    Ok(guarded_dir(config_dir, CLAUDE_RULE_REFUSED, "Claude Code")?.map(|dir| deny_rules(&dir)).unwrap_or_default())
+    Ok(guarded_dir(config_dir, CLAUDE_RULE_REFUSED, "Claude Code", false)?.map(|dir| deny_rules(&dir)).unwrap_or_default())
 }
 
 /// The guard's two rules, in Claude Code's syntax for absolute paths
@@ -1344,12 +1358,48 @@ fn deny_rules(dir: &str) -> Vec<String> {
 pub const CLAUDE_RULE_REFUSED: &[char] = &['"', '\'', '\\', '*', '?', '[', ']', '{', '}', '(', ')'];
 /// Qwen Code 0.29.4 hands the path of a rule to picomatch
 /// (`matchesPathPattern`, `rule-parser.ts`), which reads as pattern syntax
-/// the glob characters, brackets, braces, parentheses, the escape, `|`
-/// (put into its expression as it stands: an alternation) and the extglob
-/// prefixes `!`, `+` and `@`; its flag splits a value at a comma
-/// (`--exclude-tools`, `config.ts`). Each is refused, as are the rule's own
-/// quotes (MCR-407 P1-5, review round 2)
-pub const QWEN_RULE_REFUSED: &[char] = &['"', '\'', '\\', '*', '?', '[', ']', '{', '}', '(', ')', ',', '|', '!', '+', '@'];
+/// the glob characters, brackets, braces, parentheses, the escape and `|`
+/// (put into its expression as it stands: an alternation); its flag splits
+/// a value at a comma (`--exclude-tools`, `config.ts`). Each is refused, as
+/// are the rule's own quotes (MCR-407 P1-5, review round 2). `!`, `+` and
+/// `@` are syntax only where `qwen_syntax_at` finds them; elsewhere the
+/// bundled parser reads them as themselves (review round 3, P2-4)
+pub const QWEN_RULE_REFUSED: &[char] = &['"', '\'', '\\', '*', '?', '[', ']', '{', '}', '(', ')', ',', '|'];
+
+/// Where `!`, `+` or `@` starts pattern syntax in picomatch as Qwen Code
+/// 0.29.4 bundles it (`parse` in its chunk `H4XSM27B`): any of them before
+/// `(` (an extglob), `!` at the pattern's start (a negation), and `+` after
+/// `]`, `)` or `}` (a quantifier). Anywhere else it reads `!` and `@` as
+/// text and `+` as `\+`, so `/home/team@work/.config` is named as it is.
+/// The parentheses, brackets and braces are refused in any case; this
+/// holds the positions apart from them (review round 3, P2-4)
+pub fn qwen_syntax_at(path: &str) -> Option<usize> {
+    let chars: Vec<char> = path.chars().collect();
+    chars.iter().enumerate().find_map(|(i, c)| {
+        let next = chars.get(i + 1).copied();
+        let before = i.checked_sub(1).map(|b| chars[b]);
+        let starts = match c {
+            '!' => i == 0 || next == Some('('),
+            '@' => next == Some('('),
+            '+' => next == Some('(') || matches!(before, Some(']' | ')' | '}')),
+            _ => false,
+        };
+        starts.then_some(i)
+    })
+}
+
+/// The config folder as Qwen Code's guard names it (`guarded_dir`), and
+/// refused where `!`, `+` or `@` would start pattern syntax there
+fn qwen_guard_dir(config_dir: &Path) -> Result<Option<String>, String> {
+    let dir = guarded_dir(config_dir, QWEN_RULE_REFUSED, "Qwen Code", false)?;
+    match dir.as_deref().and_then(|d| qwen_syntax_at(d).map(|i| (d, i))) {
+        Some((d, i)) => Err(format!(
+            "Agent MCR's config folder {d:?} cannot be written as a deny rule for Qwen Code, as its {:?} would start pattern syntax there: the session is not started without that protection. Move the config folder to a path without it",
+            d.chars().nth(i).unwrap_or(' ')
+        )),
+        None => Ok(dir),
+    }
+}
 /// OpenCode 2.4.5's matcher (`util/wildcard.ts`) escapes every regular
 /// expression character but its two wildcards, `*` and `?`, which it has no
 /// escape for; a `\\` it reads as `/` in the pattern and the path alike, so
@@ -1365,13 +1415,19 @@ pub const OPENCODE_GLOB_REFUSED: &[char] = &['*', '?'];
 /// and the guard would miss the folder, so the launch is refused before any
 /// rule is built (MCR-407 P2-7, review round 2). Elsewhere as it displays
 pub fn launch_path(path: &Path, a: &dyn Adapter) -> Result<String, String> {
-    let guarded = host_os() != "windows" && matches!(a.envelope().surface.guard, Guard::DenyRules | Guard::PermissionBestEffort);
+    let guard = a.envelope().surface.guard;
+    let guarded = host_os() != "windows" && matches!(guard, Guard::DenyRules | Guard::PermissionBestEffort);
+    let label = a.envelope().label;
     match path.to_str() {
         Some(text) => Ok(text.to_string()),
+        // OpenCode's rule is best-effort, and the error says so (review round 3, P3-7)
+        None if guarded && guard == Guard::PermissionBestEffort => Err(format!(
+            "Agent MCR's config folder {:?} is not valid UTF-8, so the best-effort deny rule meant to keep {label} out of it (MCR-442) cannot name it: the session is not started without that rule. Move the config folder to a path of UTF-8 characters",
+            path.display().to_string()
+        )),
         None if guarded => Err(format!(
-            "Agent MCR's config folder {:?} is not valid UTF-8, so the deny rule that keeps {} out of it cannot name it: the session is not started without that protection. Move the config folder to a path of UTF-8 characters",
-            path.display().to_string(),
-            a.envelope().label
+            "Agent MCR's config folder {:?} is not valid UTF-8, so the deny rule that keeps {label} out of it cannot name it: the session is not started without that protection. Move the config folder to a path of UTF-8 characters",
+            path.display().to_string()
         )),
         None => Ok(path.display().to_string()),
     }
@@ -1398,18 +1454,21 @@ pub fn qwen_rule_fault(rule: &str) -> Option<String> {
 /// before) and for a launch with no config folder (no settings file);
 /// `Err` when the folder holds what the agent's syntax would read as more
 /// than a path (`refused`, or a control character), which refuses the
-/// launch: a deny is never dropped in silence (MCR-407 P1-3)
-pub fn guarded_dir(config_dir: &Path, refused: &[char], agent: &str) -> Result<Option<String>, String> {
+/// launch: a deny is never dropped in silence (MCR-407 P1-3). `best_effort`:
+/// the agent's rule is best-effort (OpenCode, MCR-442), as its errors say
+/// (review round 3, P3-7)
+pub fn guarded_dir(config_dir: &Path, refused: &[char], agent: &str, best_effort: bool) -> Result<Option<String>, String> {
     if host_os() == "windows" || config_dir.as_os_str().is_empty() {
         return Ok(None);
     }
     // Losslessly, or not at all (MCR-407 P2-7): `launch_path` refuses such a
     // path before the launch is built; this holds for any other caller
-    let dir = config_dir.to_str().ok_or_else(|| format!("Agent MCR's config folder {:?} is not valid UTF-8, so it cannot be written as a deny rule for {agent}: the session is not started without that protection", config_dir.display().to_string()))?;
+    let (rule, without) = if best_effort { ("the best-effort deny rule (MCR-442)", "that rule") } else { ("a deny rule", "that protection") };
+    let dir = config_dir.to_str().ok_or_else(|| format!("Agent MCR's config folder {:?} is not valid UTF-8, so it cannot be written as {rule} for {agent}: the session is not started without {without}", config_dir.display().to_string()))?;
     let held: Vec<char> = dir.chars().filter(|c| refused.contains(c) || c.is_control()).collect();
     if !dir.starts_with('/') || !held.is_empty() {
         return Err(format!(
-            "Agent MCR's config folder {dir:?} cannot be written as a deny rule for {agent}{}: the session is not started without that protection. Move the config folder to a path without {}",
+            "Agent MCR's config folder {dir:?} cannot be written as {rule} for {agent}{}: the session is not started without {without}. Move the config folder to a path without {}",
             if held.is_empty() { String::new() } else { format!(", as it holds {:?}", held.iter().collect::<String>()) },
             if held.is_empty() { "a relative part".to_string() } else { "those characters".to_string() }
         ));
@@ -1960,7 +2019,7 @@ impl Qwen {
         };
         // The profile's rules, its creator's among them, are checked in `profile_words`
         let mut w = self.profile_words(&p)?;
-        let guard = guarded_dir(Path::new(l.settings).parent().unwrap_or(Path::new("")), QWEN_RULE_REFUSED, "Qwen Code")?.map(|d| deny_rules(&d)).unwrap_or_default();
+        let guard = qwen_guard_dir(Path::new(l.settings).parent().unwrap_or(Path::new("")))?.map(|d| deny_rules(&d)).unwrap_or_default();
         let guard: Vec<String> = guard.into_iter().filter(|r| !p.tools.deny.contains(r)).collect();
         // The whole list as Qwen Code will read it (review round 2, P1-6)
         if let Some(fault) = guard.iter().find_map(|r| qwen_rule_fault(r)) {
@@ -3802,14 +3861,23 @@ mod tests {
     /// that agent's launch, on both launch paths; the deny is never dropped
     /// and OpenCode never allows edits without it. Each syntax takes what it
     /// can: Qwen Code's picomatch none of its pattern characters and no
-    /// comma (review round 2, P1-5), OpenCode's matcher all but its two
-    /// wildcards (P2-8)
+    /// comma (review round 2, P1-5), but `!`, `+` and `@` where they stand
+    /// for themselves (round 3, P2-4); OpenCode's matcher all but its two
+    /// wildcards (P2-8). OpenCode's refusal calls its rule best-effort (P3-7)
     #[test]
     fn a_config_folder_a_deny_cannot_name_refuses_the_launch() {
         // Every character Qwen Code 0.29.4's picomatch reads as pattern
-        // syntax, and its flag's comma: each in a folder name of its own
-        let qwen_syntax = ['|', '(', ')', '{', '}', '[', ']', '*', '?', '!', '+', '@', '\\', ','];
-        let qwen: Vec<(String, bool)> = qwen_syntax.iter().map(|c| (format!("/team{c}personal"), true)).chain([("/a%b".into(), false), ("/a b/c.d-e_f~g#h$i^j".into(), false)]).collect();
+        // syntax wherever it stands, and its flag's comma: each in a folder
+        // name of its own
+        let qwen_syntax = ['|', '(', ')', '{', '}', '[', ']', '*', '?', '\\', ','];
+        // `!`, `+` and `@` inside a name are themselves, also at a name's start
+        let literal = ["/home/team@work/.config", "/a!b", "/a+b", "/x/@scope/y", "/x/!lead", "/x/+y", "/c++/a@b!c+d"];
+        // ... and pattern syntax before `(`
+        let extglob = ["/a@(b)", "/a!(b)", "/a+(b)"];
+        let qwen: Vec<(String, bool)> = qwen_syntax.iter().map(|c| (format!("/team{c}personal"), true))
+            .chain(extglob.iter().map(|d| (d.to_string(), true)))
+            .chain(literal.iter().map(|d| (d.to_string(), false)))
+            .chain([("/a%b".into(), false), ("/a b/c.d-e_f~g#h$i^j".into(), false)]).collect();
         with_host_os("macos", || {
             let fixed = [
                 ("claude", "/c[f]g", true), ("claude", "/a'b", true), ("claude", "/a,b", false), ("claude", "/a%b", false),
@@ -3826,13 +3894,22 @@ mod tests {
                 let (settings, mcp) = (format!("{dir}/{settings}"), format!("{dir}/{mcp}"));
                 let l = bare_of(id, &settings, &mcp);
                 match command_line(&l) {
-                    Err(e) => assert!(refused && e.contains("cannot be written as a deny rule"), "{id} {dir}: {e}"),
+                    Err(e) => {
+                        assert!(refused && e.contains("cannot be written as"), "{id} {dir}: {e}");
+                        assert_eq!(e.contains("best-effort"), id == "opencode", "{id} {dir}: {e}");
+                    }
                     Ok(line) => {
                         assert!(!refused, "{id} {dir}: {line}");
                         let env: String = a.env(&l).into_iter().map(|(_, v)| v).collect();
                         assert!(line.contains(&format!("{dir}/**")) || env.contains(&format!("{dir}/**")), "{id} {dir}: the deny is there");
                     }
                 }
+            }
+            // Qwen Code launches in a folder with a literal `@`, with both rules naming it as it is
+            let l = bare_of("qwen", "/home/team@work/.config/agent-mcr/qwen-settings.json", "/home/team@work/.config/agent-mcr/qwen-mcp.json");
+            let line = command_line(&l).unwrap();
+            for tool in ["Edit", "Write"] {
+                assert!(line.contains(&format!("'--exclude-tools={tool}(//home/team@work/.config/agent-mcr/**)'")), "{line}");
             }
             // Where no deny can be written, OpenCode's edit rung asks
             let l = Launch { profile: "opencode", exe: "/x/mcr", ..Default::default() };
@@ -3855,6 +3932,18 @@ mod tests {
     /// UTF-8 refuses every launch that carries the guard, before any rule
     /// is built, rather than name it with U+FFFD; a launch without a guard
     /// (Codex's sandbox, Antigravity, Pi) names it as before
+    /// Review round 3, P2-4: where `!`, `+` and `@` start syntax in the
+    /// picomatch Qwen Code 0.29.4 bundles, and where they are themselves
+    #[test]
+    fn qwen_reads_bang_plus_and_at_as_syntax_only_where_picomatch_does() {
+        for (path, at) in [("!a", Some(0)), ("/a!(b)", Some(2)), ("/a@(b)", Some(2)), ("/a+(b)", Some(2)), ("/[a]+", Some(4)), ("/(a)+", Some(4)), ("/{a}+", Some(4))] {
+            assert_eq!(qwen_syntax_at(path), at, "{path}");
+        }
+        for path in ["/home/team@work/.config", "/a!b", "/a+b", "/@a", "/!a", "/+a", "/a!", "/a@", "/a+", "/c++"] {
+            assert_eq!(qwen_syntax_at(path), None, "{path}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_config_folder_that_is_not_utf8_refuses_the_guarded_launch() {
@@ -3866,12 +3955,17 @@ mod tests {
                 let path = dir.join(settings);
                 let guarded = matches!(a.envelope().surface.guard, Guard::DenyRules | Guard::PermissionBestEffort);
                 match launch_path(&path, a) {
-                    Err(e) => assert!(guarded && e.contains("not valid UTF-8"), "{}: {e}", a.id()),
+                    Err(e) => {
+                        assert!(guarded && e.contains("not valid UTF-8"), "{}: {e}", a.id());
+                        // OpenCode's rule is called what it is (review round 3, P3-7)
+                        let best_effort = a.envelope().surface.guard == Guard::PermissionBestEffort;
+                        assert_eq!((e.contains("best-effort") && e.contains("MCR-442"), e.contains("the deny rule that keeps")), (best_effort, !best_effort), "{}: {e}", a.id());
+                    }
                     Ok(text) => assert!(!guarded && text.contains('\u{fffd}'), "{}: {text}", a.id()),
                 }
                 assert_eq!(launch_path(&Path::new("/home/me/.config/agent-mcr").join(settings), a).unwrap(), format!("/home/me/.config/agent-mcr/{settings}"));
             }
-            assert!(guarded_dir(dir, CLAUDE_RULE_REFUSED, "Claude Code").unwrap_err().contains("not valid UTF-8"));
+            assert!(guarded_dir(dir, CLAUDE_RULE_REFUSED, "Claude Code", false).unwrap_err().contains("not valid UTF-8"));
         });
         // Windows carries no guard: the path is named as it displays
         assert!(with_host_os("windows", || launch_path(&dir.join("settings.json"), adapter("claude"))).is_ok());
@@ -4329,7 +4423,7 @@ mod tests {
             // never allows edits without the deny (MCR-407 P1-3): a wildcard,
             // which OpenCode cannot escape; a bracket it can (P2-8)
             let l = Launch { profile: "opencode", exe: "/x/mcr", settings: "/c*g/opencode-plugin/index.js", ..Default::default() };
-            assert!(command_line(&l).unwrap_err().contains("cannot be written as a deny rule"));
+            assert!(command_line(&l).unwrap_err().contains("cannot be written as the best-effort deny rule (MCR-442) for OpenCode"));
             assert!(with_host_os("windows", || windows_args(&l)).is_ok(), "on Windows no deny is written, as before");
             assert_eq!(crate::agents::plugins::opencode_permission(&l)["edit"], "ask");
             assert_eq!(crate::agents::plugins::opencode_permission(&l)["external_directory"], "ask");

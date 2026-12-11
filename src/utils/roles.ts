@@ -65,7 +65,25 @@ export function roleModes(name: string, a: RoleAgent | undefined): string[] {
   return (a?.modes ?? []).filter(m => m !== 'auto' && !(name === SUPERVISOR && m === 'plan'));
 }
 
-export function onAgent(name: string, def: RoleDef, a: RoleAgent, endpoints: InferenceEndpoint[] = []): { def: RoleDef; cleared: string[] } {
+/** The ladder's steps as a sentence names them */
+const STEP_SAYS: Record<string, string> = { readOnly: 'read-only step', ask: 'step that asks before every edit', edit: 'step that edits without asking' };
+
+/**
+ * The role's explicit mode on agent `a`, moved from agent `from`: the word
+ * `a` has for the same step of the ladder (MCR-407 review round 3, P2-5).
+ * `undefined` when `a` has no such step this role may take: the operator
+ * chooses, as nothing wider is ever chosen for them
+ */
+export function sameStep(name: string, mode: string, from: RoleAgent | undefined, a: RoleAgent): string | undefined {
+  const offered = roleModes(name, a);
+  const step = from?.rungs?.[mode];
+  const there = a.rungs;
+  if (step && there) return offered.find(m => there[m] === step);
+  // Without the steps (an older service, a word the old agent did not have), only the same word, where it is offered
+  return offered.includes(mode) ? mode : undefined;
+}
+
+export function onAgent(name: string, def: RoleDef, a: RoleAgent, endpoints: InferenceEndpoint[] = [], from?: RoleAgent): { def: RoleDef; cleared: string[] } {
   const cleared: string[] = [];
   const next: RoleDef = { ...def, agent: a.id, permissions: { ...def.permissions } };
   const p = next.permissions!;
@@ -79,13 +97,23 @@ export function onAgent(name: string, def: RoleDef, a: RoleAgent, endpoints: Inf
   if (next.fallback_model && !a.fallbackModel) { delete next.fallback_model; cleared.push('fallback model'); }
   if (next.effort && !a.efforts.includes(next.effort)) { delete next.effort; cleared.push('effort'); }
   const modes = roleModes(name, a);
-  if (a.modeOptional && p.mode && !modes.includes(p.mode)) {
-    // Left out, the mode is its bare rung (MCR-407)
-    cleared.push(`mode (now ${a.bareMode ?? 'its default'})`);
+  if (p.mode && modes.length) {
+    // A mode the role named keeps its step, in the new agent's word; never a wider one (review round 3, P2-5)
+    const same = sameStep(name, p.mode, from, a);
+    const step = from?.rungs?.[p.mode];
+    if (same && same !== p.mode) {
+      cleared.push(`mode (now ${same}, the same step)`);
+      p.mode = same;
+    } else if (!same) {
+      // Kept as it is, which the form shows as refused, until the operator chooses
+      cleared.push(`mode (${a.label} has no ${step ? STEP_SAYS[step] : `mode ${p.mode}`}: choose a mode)`);
+    }
+  } else if (p.mode) {
+    cleared.push('mode');
     delete p.mode;
-  } else if (!a.modeOptional && (!p.mode || !modes.includes(p.mode))) {
-    if (p.mode) cleared.push(modes.length ? `mode (now ${modes[0]})` : 'mode');
-    if (modes.length) p.mode = modes[0]; else delete p.mode;
+  } else if (!a.modeOptional && modes.length) {
+    // A role that named no mode keeps the agent's default where it may (OpenCode, Antigravity), else the lowest step
+    p.mode = modes[0];
   }
   if (p.plan_first && !a.planFirst) { delete p.plan_first; cleared.push('plan first'); }
   if ((p.deny_sets?.length || p.deny?.length || p.only) && !a.tools) { delete p.deny_sets; delete p.deny; delete p.only; cleared.push('deny rules'); }

@@ -66,6 +66,7 @@ pub const CODEX_HOOKS: &str = "codex-hooks";
 pub const PROGRAM_STATUS: &str = "program-status";
 pub const OUTSIDE_AGENTS: &str = "outside-agents";
 pub const DELIVERING_LEAD: &str = "delivering-lead";
+pub const REFERENCE_LINKS: &str = "reference-links";
 
 /// Every feature that is not offered to everyone. A stable feature has no
 /// entry: it is always on. Keep docs/FEATURES.md in step.
@@ -123,6 +124,12 @@ pub const FEATURES: &[Feature] = &[
         channel: Channel::Alpha,
         label: "Delivering leads",
         summary: "Roles that push to origin and merge pull requests without asking you each time.",
+    },
+    Feature {
+        id: REFERENCE_LINKS,
+        channel: Channel::Beta,
+        label: "Links for tickets and pull requests",
+        summary: "A ticket key, a pull or merge request number and a commit hash in a terminal open in your browser, once Settings → Links names your Jira site and each folder's repository.",
     },
 ];
 
@@ -247,6 +254,7 @@ fn used(dir: &Path, settings: Option<&Value>, id: &str) -> bool {
         MEMORY => read_value(&dir.join("memory-state.json"), STATE_MAX_BYTES).is_some_and(|m| m["on"].as_bool().unwrap_or(m.get("on").is_none())),
         SLACK => read_value(&dir.join("slack-state.json"), STATE_MAX_BYTES).is_some_and(|s| s["enabled"].as_bool() == Some(true)),
         LOCAL_MODEL => crate::inference::Settings::present(dir),
+        REFERENCE_LINKS => crate::reference_links::Settings::present(dir),
         CODEX_HOOKS => setting("codexHooks"),
         PROGRAM_STATUS => setting("programQuery"),
         OUTSIDE_AGENTS => setting("outsideSupervisors"),

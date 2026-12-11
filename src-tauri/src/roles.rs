@@ -462,7 +462,7 @@ pub fn agents() -> Vec<serde_json::Value> {
             serde_json::json!({
                 "id": a.id(), "label": a.profile().label,
                 "supervises": a.can_supervise(), "takesTasks": level >= profiles::Level::C2,
-                "model": can.model, "fallbackModel": can.fallback_model, "efforts": can.efforts, "modes": a.envelope().surface.rungs.iter().filter(|(_, r)| *r < crate::agents::envelope::Rung::Auto).map(|(w, _)| *w).collect::<Vec<_>>(), "bareMode": a.envelope().surface.bare_word(), "modeOptional": a.envelope().surface.mode_optional, "editAsks": edit_asks(a), "guard": a.envelope().surface.guard, "tools": a.envelope().surface.tools.deny, "toolsOnly": a.envelope().surface.tools.only, "planFirst": can.plan_first,
+                "model": can.model, "fallbackModel": can.fallback_model, "efforts": can.efforts, "modes": a.envelope().surface.rungs.iter().filter(|(_, r)| *r < crate::agents::envelope::Rung::Auto).map(|(w, _)| *w).collect::<Vec<_>>(), "rungs": a.envelope().surface.rungs.iter().filter(|(_, r)| *r < crate::agents::envelope::Rung::Auto).map(|(w, r)| (w.to_string(), serde_json::json!(r))).collect::<serde_json::Map<_, _>>(), "bareMode": a.envelope().surface.bare_word(), "modeOptional": a.envelope().surface.mode_optional, "editAsks": edit_asks(a), "guard": a.envelope().surface.guard, "tools": a.envelope().surface.tools.deny, "toolsOnly": a.envelope().surface.tools.only, "planFirst": can.plan_first,
                 "inference": a.envelope().inference,
             })
         })
@@ -514,6 +514,22 @@ mod tests {
         assert_eq!(crate::agents::with_host_os("windows", || crate::agents::opencode_permission(&crate::agents::Launch { profile: "opencode", exe: "/x", settings: "C:/cfg/opencode-plugin/index.js", ..Default::default() }))["edit"], "ask");
         for (os, id) in [("macos", "opencode"), ("linux", "opencode"), ("windows", "claude"), ("windows", "antigravity"), ("windows", "qwen")] {
             assert_eq!(asks(os, id), serde_json::json!([]), "{os} {id}");
+        }
+    }
+
+    /// Review round 3, P2-5: the Roles screen is told each mode's step, so
+    /// a role moved to another agent keeps its step; never Auto
+    #[test]
+    fn the_roles_screen_is_told_the_step_of_each_mode() {
+        let rungs = |id: &str| agents().into_iter().find(|a| a["id"] == id).unwrap()["rungs"].clone();
+        assert_eq!(rungs("codex"), serde_json::json!({"read-only": "readOnly", "workspace-write": "edit"}));
+        assert_eq!(rungs("antigravity"), serde_json::json!({"plan": "readOnly", "accept-edits": "edit"}));
+        assert_eq!(rungs("claude"), serde_json::json!({"plan": "readOnly", "manual": "ask", "acceptEdits": "edit"}));
+        for a in agents() {
+            let words: Vec<&str> = a["rungs"].as_object().unwrap().keys().map(String::as_str).collect();
+            let mut modes: Vec<&str> = a["modes"].as_array().unwrap().iter().map(|m| m.as_str().unwrap()).collect();
+            modes.sort_unstable();
+            assert_eq!(words, modes, "{}", a["id"]);
         }
     }
 

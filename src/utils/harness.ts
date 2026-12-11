@@ -68,6 +68,8 @@ export interface RoleAgent {
   model: boolean; fallbackModel: boolean; efforts: string[];
   /** The rung words a role may name, lowest first: never its Auto word, which every role is refused until D18a (MCR-407; an older service still sends it) */
   modes: string[];
+  /** The step of the ladder each of `modes` is (MCR-407): a role moved to another agent keeps its step; absent from an older service */
+  rungs?: Record<string, 'readOnly' | 'ask' | 'edit'>;
   /** Takes deny rules */
   tools: boolean;
   /** Takes a list of the only tools it has; absent from an older service: as `tools` */
@@ -133,6 +135,8 @@ export interface Tracked {
   draft?: boolean;
   /** The session it works for (id): that one gives it tasks and reads its results */
   supervisor?: string | null;
+  /** What it works on, as whoever assigned its work named it, at its creation or with a task (MCR-427): `<project>/w-<N>` or `jira:<KEY>`, checked by the service; absent when none */
+  refs?: string[];
 }
 /** A subagent a Claude session started, as its files show it (activity, not verified liveness). */
 export interface Subagent { id: string; description: string; agentType: string; model: string; started: number; lastActivity: number; finished?: boolean }
