@@ -86,7 +86,11 @@ export type ReferenceMatcher = (text: string) => ReferenceLink[];
 
 const KEY = /^[A-Z][A-Z0-9_]{1,11}$/;
 const NUMBER = '[1-9][0-9]{0,6}';
-const SEGMENT = '[A-Za-z0-9_][A-Za-z0-9_.-]*';
+// A path part has at most 100 characters and a path at most 20 parts, as
+// `MAX_SEGMENT` and `MAX_PARTS` in Rust: an unbounded part made the pattern
+// try every split of a long line, which took seconds on one hover
+const SEGMENT = '[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}';
+const MAX_PARTS = 20;
 const WHOLE_NUMBER = new RegExp(`^${NUMBER}$`);
 const WHOLE_SEGMENT = new RegExp(`^${SEGMENT}$`);
 const COMMIT = /^(?:[0-9a-f]{40}|[0-9a-f]{7,10})$/;
@@ -110,8 +114,10 @@ export function referenceFor(token: string, rules: ReferenceRules): string | nul
     let base = trimmedSlash(repo.url);
     if (path) {
       const parts = path.split('/');
-      const fits = repo.kind === 'github' ? parts.length === 2 : parts.length >= 2;
-      if (!fits || !parts.every(p => WHOLE_SEGMENT.test(p))) return null;
+      const fits = repo.kind === 'github' ? parts.length === 2 : parts.length >= 2 && parts.length <= MAX_PARTS;
+      // A first part with a `.` is a host (`gitlab.com/group/app!3`), which
+      // would open its path on the setting's host
+      if (!fits || parts[0].includes('.') || !parts.every(p => WHOLE_SEGMENT.test(p))) return null;
       base = `${repo.url.split('/').slice(0, 3).join('/')}/${path}`;
     }
     if (mark === '#') return repo.kind === 'github' ? `${base}/issues/${n}` : `${base}/-/issues/${n}`;
@@ -137,7 +143,7 @@ export function referenceMatcher(rules: ReferenceRules): ReferenceMatcher | null
   const keys = rules.jira.flatMap(j => j.projects).filter(k => KEY.test(k));
   const forms = [
     ...(keys.length ? [`(?:${keys.join('|')})-${NUMBER}`] : []),
-    ...(rules.repo ? [`(?:${SEGMENT}(?:/${SEGMENT})+)?[#!]${NUMBER}`, '[0-9a-f]{40}|[0-9a-f]{7,10}'] : []),
+    ...(rules.repo ? [`(?:${SEGMENT}(?:/${SEGMENT}){1,${MAX_PARTS - 1}})?[#!]${NUMBER}`, '[0-9a-f]{40}|[0-9a-f]{7,10}'] : []),
   ];
   if (!forms.length) return null;
   const pattern = new RegExp(`${BEFORE}(?:${forms.join('|')})${AFTER}`, 'gu');
@@ -151,13 +157,29 @@ export function referenceMatcher(rules: ReferenceRules): ReferenceMatcher | null
   };
 }
 
-const folderParts = (path: string) => path.replace(/\\/g, '/').replace(/\/+$/, '');
+/**
+ * A path's parts as Rust's `Path::components` counts them, so the page picks
+ * the folder `Settings::rules` picks: no empty or inner `.` part, a root, and
+ * on a Windows path (`C:` or `\\`) `\` as a separator and the drive's letter
+ * in upper case
+ */
+function components(path: string): string[] {
+  let rest = /^(?:[A-Za-z]:|\\\\)/.test(path) ? path.replace(/\\/g, '/') : path;
+  const parts: string[] = [];
+  const drive = /^([A-Za-z]):/.exec(rest);
+  if (drive) { parts.push(`${drive[1].toUpperCase()}:`); rest = rest.slice(2); }
+  if (rest.startsWith('/')) parts.push('/');
+  for (const part of rest.split('/')) if (part && part !== '.') parts.push(part);
+  return parts;
+}
 
 /** The rules of a session's folder: every Jira site, and the repository of the longest folder that is the session's or above it. */
 export function rulesFor(cwd: string, settings: ReferenceSettings): ReferenceRules {
-  const at = folderParts(cwd);
-  const repo = settings.repos
-    .filter(r => { const f = folderParts(r.folder); return at === f || at.startsWith(`${f}/`); })
-    .sort((a, b) => folderParts(b.folder).length - folderParts(a.folder).length)[0];
+  const at = components(cwd);
+  let repo: FolderRepo | null = null, depth = 0;
+  for (const r of settings.repos) {
+    const f = components(r.folder);
+    if (f.length > depth && f.length <= at.length && f.every((part, i) => part === at[i])) { repo = r; depth = f.length; }
+  }
   return { jira: settings.jira, repo: repo ? { kind: repo.kind, url: repo.url } : null };
 }

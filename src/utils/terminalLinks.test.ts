@@ -106,6 +106,18 @@ describe('references in terminal text (MCR-455)', () => {
     }
   });
 
+  it('reads a long line of path-like text in linear time (review of 608c032)', () => {
+    // An unbounded path part made the pattern try every split of such a
+    // line: 32,000 characters took 570 ms in V8 and 15 s in JavaScriptCore
+    const match = referenceMatcher(cases.rules.gitlab)!;
+    for (const unit of ['_.a', 'a/', 'a-', 'a.b/']) {
+      const line = unit.repeat(Math.ceil(64_000 / unit.length));
+      const start = performance.now();
+      expect(match(line)).toEqual([]);
+      expect([unit, performance.now() - start < 1_000]).toEqual([unit, true]);
+    }
+  });
+
   it('looks for nothing when nothing is set, and for tickets alone without a repository', () => {
     expect(referenceMatcher({ jira: [], repo: null })).toBeNull();
     expect(referenceMatcher({ jira: [{ site: 'https://j.example', projects: [] }], repo: null })).toBeNull();
@@ -147,6 +159,16 @@ describe('the rules of a folder', () => {
     expect(repo('/work/agent-mcr/packages/journal')).toBe('https://gitlab.com/group/shared');
     expect(repo('/work/agent-mcr/packages')).toBe('https://gitlab.com/group/shared');
     expect(repo('C:\\work\\app\\src')).toBe('https://github.com/o/app');
+  });
+
+  it('counts parts as Rust’s Path::components does', () => {
+    expect(repo('/work//agent-mcr/./src')).toBe('https://github.com/lambda-house/agent-mcr');
+    expect(repo('/work/agent-mcr/./packages')).toBe('https://gitlab.com/group/shared');
+    expect(repo('c:\\work\\app')).toBe('https://github.com/o/app');
+    expect(repo('C:/work/app/src')).toBe('https://github.com/o/app');
+    const root: ReferenceSettings = { jira: [], repos: [{ folder: '/', kind: 'github', url: 'https://github.com/o/r' }] };
+    expect(rulesFor('', root).repo).toBeNull();
+    expect(rulesFor('/anywhere', root).repo?.url).toBe('https://github.com/o/r');
   });
 
   it('compares whole parts, and keeps the Jira sites everywhere', () => {

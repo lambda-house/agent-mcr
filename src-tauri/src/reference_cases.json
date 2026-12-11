@@ -51,6 +51,13 @@
     { "rules": "gitlab", "token": "other/app!42", "url": "https://gitlab.example.com/other/app/-/merge_requests/42" },
     { "rules": "gitlab", "token": "g/s/t/app#3", "url": "https://gitlab.example.com/g/s/t/app/-/issues/3" },
     { "rules": "gitlab", "token": "app!42", "url": null },
+    { "rules": "gitlab", "token": "gitlab.com/group/app!3", "url": null },
+    { "rules": "github", "token": "github.com/x#1", "url": null },
+    { "rules": "gitlab", "token": "group/my.app!3", "url": "https://gitlab.example.com/group/my.app/-/merge_requests/3" },
+    { "rules": "gitlab", "token": "g/g/g/g/g/g/g/g/g/g/g/g/g/g/g/g/g/g/g/app!3", "url": "https://gitlab.example.com/g/g/g/g/g/g/g/g/g/g/g/g/g/g/g/g/g/g/g/app/-/merge_requests/3" },
+    { "rules": "gitlab", "token": "g/g/g/g/g/g/g/g/g/g/g/g/g/g/g/g/g/g/g/g/app!3", "url": null },
+    { "rules": "github", "token": "o/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#5", "url": "https://github.com/o/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/issues/5" },
+    { "rules": "github", "token": "o/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab#5", "url": null },
     { "rules": "jira", "token": "#88", "url": null },
     { "rules": "jira", "token": "a/b#88", "url": null },
 
@@ -93,6 +100,8 @@
     { "rules": "github", "text": "MCR-417.5 MCR-417:x MCR-4170000000 XMCR-417 MCR-417_a", "links": [] },
     { "rules": "github", "text": "v1.2.3 1234567 20261211 defaced a/b/c#7 !42", "links": [] },
     { "rules": "github", "text": "a=be6884b b@be6884b $be6884b", "links": [] },
+    { "rules": "gitlab", "text": "see gitlab.com/group/app!3 and gitlab.com/group/app#3 here", "links": [] },
+    { "rules": "github", "text": "o/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#5 is too long a part", "links": [] },
     { "rules": "jira", "text": "MCR-417 #88 be6884b a/b#1", "links": ["MCR-417"] },
     { "rules": "none", "text": "MCR-417 #88 be6884b", "links": [] }
   ]

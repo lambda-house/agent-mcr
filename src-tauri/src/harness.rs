@@ -93,7 +93,7 @@ A peer in your folder may be changing the same files. Take its role into account
 ## Say what you are doing
 - `set_status` when you start a piece of work and when it changes. Peers and the operator read it in the session list. Change `role` only when your part really changes.
 - When you name another session for the operator (one they must look at or act in), write it as `mcr:<id>` with its name after it, not as a bare id: the app shows that pointer as a link that opens the session.
-- Name a ticket, a pull or merge request, an issue and a commit in the short forms `whoami` lists under `references` (`MCR-417`, `#88`, a short commit hash), each standing alone: the app shows those to the operator as links, so a long address is not needed where the app shows your text. Where it does not (a Jira comment, a pull request, Slack), write the full address, built as `references` shows. No `references` in `whoami`: nothing is set, so write addresses.
+- Name a ticket, a pull or merge request, an issue and a commit in the short forms `whoami` lists under `references` (`MCR-417`, `#88`, a short commit hash), each standing alone: the app shows those to the operator as links in your terminal, so a long address is not needed there. Where your text goes elsewhere (a report, a cockpit, a Jira comment, a pull request, Slack), write the full address, built as `references` shows. No `references` in `whoami`: nothing is set, so write addresses.
 
 ## Reach a peer
 - By name or id, with these tools only. They work for every agent kind and are recorded; other messaging between sessions is not.

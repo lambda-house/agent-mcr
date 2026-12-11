@@ -33,6 +33,11 @@ const MAX_URL: usize = 512;
 const MAX_FOLDER: usize = 1024;
 /// A ticket, request or issue number: up to this many digits, no leading zero
 const MAX_DIGITS: usize = 7;
+/// A path part of a reference (`owner/repo#N`) and the parts of its path, at
+/// most: the page's pattern holds the same bounds, without which it tried
+/// every split of a long line (review of 608c032)
+const MAX_SEGMENT: usize = 100;
+const MAX_PARTS: usize = 20;
 
 /// Whose address shapes a repository has
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -200,9 +205,11 @@ impl Rules<'_> {
                 let parts: Vec<&str> = path.split('/').collect();
                 let fits = match kind {
                     Kind::Github => parts.len() == 2,
-                    Kind::Gitlab => parts.len() >= 2,
+                    Kind::Gitlab => (2..=MAX_PARTS).contains(&parts.len()),
                 };
-                if !fits || !parts.iter().all(|p| segment(p)) {
+                // A first part with a `.` is a host (`gitlab.com/group/app!3`),
+                // whose path would open on the setting's host
+                if !fits || parts[0].contains('.') || !parts.iter().all(|p| p.len() <= MAX_SEGMENT && segment(p)) {
                     return None;
                 }
                 format!("{}/{path}", origin(url))
@@ -266,7 +273,7 @@ impl Rules<'_> {
         (!forms.is_empty()).then(|| {
             json!({
                 "forms": forms,
-                "note": "Agent MCR shows these forms as links to the operator where it shows your text (your terminal). Where it does not (a Jira comment, a pull request, Slack), write the address, built as in `opens`.",
+                "note": "Agent MCR shows these forms as links to the operator in your terminal. Where your text goes elsewhere (a report, a cockpit, a Jira comment, a pull request, Slack), write the address, built as in `opens`.",
             })
         })
     }
