@@ -1599,17 +1599,27 @@ fn printed_pid(text: &str) -> Option<i32> {
     text.lines().find_map(|l| l.strip_prefix("\tpid = ").and_then(|p| p.trim().parse().ok()))
 }
 
+/// How long a unit just started has to answer its hello
+const START_WAIT: Duration = Duration::from_secs(5);
+
 /// Connect to a unit's socket, starting the unit if needed. Returns its `hello`.
 /// A unit that is not running is started only when the person allowed
 /// background processes (`consent`).
 pub fn ensure_unit(socket: &Path, unit: &Unit, protocol: u32) -> Result<Value, String> {
-    // Whole by one deadline, however slowly the answer comes: a hello that
-    // trickles ends, and its socket with it (MCR-407 review round 9, P2-3)
+    ensure_unit_by(socket, unit, protocol, Instant::now() + crate::launch_gate::HELLO_WAIT + START_WAIT)
+}
+
+/// `ensure_unit`, whole by `by`: every connect and hello ends by it, and
+/// by `HELLO_WAIT` from its start, however slowly the answer comes, and its
+/// socket with it (MCR-407 review rounds 9 and 10, P2). Only a start
+/// (`launchctl`) has no deadline of its own
+pub fn ensure_unit_by(socket: &Path, unit: &Unit, protocol: u32, by: Instant) -> Result<Value, String> {
     let hello = |socket: &Path| -> Result<Value, String> {
-        let deadline = Instant::now() + crate::launch_gate::HELLO_WAIT;
-        let mut stream = Stream::connect(socket).map_err(|e| format!("Runner unavailable: {e}"))?;
+        let deadline = (Instant::now() + crate::launch_gate::HELLO_WAIT).min(by);
+        let mut stream = ipc::connect_by(socket, deadline).map_err(|e| format!("Runner unavailable: {e}"))?;
         ipc::write_line_by(&mut stream, &json!({"op": "hello"}), deadline).map_err(|e| format!("Runner: {e}"))?;
-        let line = ipc::read_line_by(&mut stream, deadline, 64 * 1024).map_err(|e| format!("Runner: {e}"))?;
+        // A buffer at a time: the connection goes with this line (review round 10, P3-7)
+        let line = ipc::read_buffered_line_by(&mut BufReader::new(stream), deadline, 64 * 1024).map_err(|e| format!("Runner: {e}"))?;
         let reply: Value = serde_json::from_slice(&line).map_err(|_| "Invalid runner reply")?;
         match reply["error"].as_str() {
             Some(e) => Err(e.to_string()),
@@ -1624,7 +1634,7 @@ pub fn ensure_unit(socket: &Path, unit: &Unit, protocol: u32) -> Result<Value, S
         return Err(NOT_ALLOWED.into());
     }
     start(socket, unit)?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = (Instant::now() + START_WAIT).min(by);
     loop {
         match hello(socket) {
             Ok(h) => return check_protocol(h, unit, protocol),

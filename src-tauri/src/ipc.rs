@@ -66,24 +66,61 @@ pub fn test_pair(dir: &Path) -> (Stream, Stream) {
 /// What an exchange bounded by a deadline says when the time is up
 pub const LATE: &str = "no answer in time";
 
+/// A connection whose reads can be made to wait no longer than a time
+/// (`read_line_by`, `read_buffered_line_by`). A trait so a test can stand in
+/// a connection that refuses the setting
+pub trait TimedRead: std::io::Read {
+    /// Each read from now waits at most `left`
+    fn wait_at_most(&self, left: std::time::Duration) -> std::io::Result<()>;
+}
+
+impl TimedRead for Stream {
+    fn wait_at_most(&self, left: std::time::Duration) -> std::io::Result<()> {
+        self.set_read_timeout(Some(left))
+    }
+}
+
+/// Whether `error`, the answer to a read timeout's setting, is the one
+/// macOS gives once the other end of the connection has gone (`EINVAL`: it
+/// refuses socket options on a connection shut both ways). Its reads then
+/// wait for nothing: they give what that end wrote before it went, then
+/// the end (MCR-407 review round 9: a runner's hello is answered so,
+/// `runner::ensure_unit`). Any other refusal, and this one elsewhere, is
+/// an error: a read could otherwise wait for good (review round 10, P3-2)
+fn the_other_end_went(error: &std::io::Error) -> bool {
+    #[cfg(target_os = "macos")]
+    return error.raw_os_error() == Some(libc::EINVAL);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+/// `stream`'s reads made to wait at most `left`, or why they cannot be
+fn wait_at_most(stream: &impl TimedRead, left: std::time::Duration) -> Result<(), String> {
+    match stream.wait_at_most(left) {
+        Err(e) if !the_other_end_went(&e) => Err(e.to_string()),
+        _ => Ok(()),
+    }
+}
+
 /// One line from `stream`, read byte by byte so nothing after it is taken,
 /// at most `most` bytes, and whole by `deadline`. Each read waits only for
 /// what is left until then, so an answer that keeps coming a little at a
 /// time ends at the deadline as one that never comes (MCR-407 review round
-/// 7, P2-3). The line without its `\n`; `LATE` when the time is up
-pub fn read_line_by(stream: &mut Stream, deadline: std::time::Instant, most: usize) -> Result<Vec<u8>, String> {
-    use std::io::{ErrorKind, Read};
+/// 7, P2-3). The line without its `\n`; `LATE` when the time is up. A
+/// one-shot exchange that drops the connection after the line reads it a
+/// buffer at a time instead (`read_buffered_line_by`, round 10, P3-7)
+pub fn read_line_by(stream: &mut impl TimedRead, deadline: std::time::Instant, most: usize) -> Result<Vec<u8>, String> {
+    use std::io::ErrorKind;
     let (mut line, mut byte) = (Vec::new(), [0u8; 1]);
     loop {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
             return Err(LATE.into());
         }
-        // A connection whose other end has gone may refuse the setting
-        // (macOS): its read waits for nothing, and gives what that end wrote
-        // before it went, then the end (MCR-407 review round 9: a runner's
-        // hello is answered so, `runner::ensure_unit`)
-        let _ = stream.set_read_timeout(Some(left));
+        wait_at_most(stream, left)?;
         match stream.read(&mut byte) {
             Ok(0) => return Err("the connection closed".into()),
             Ok(_) if byte[0] == b'\n' => return Ok(line),
@@ -97,9 +134,10 @@ pub fn read_line_by(stream: &mut Stream, deadline: std::time::Instant, most: usi
 }
 
 /// `read_line_by` a buffer at a time, for a long answer (a replayed
-/// `initialize`'s, up to `memory::MOST_INITIALIZE`): what comes after the
-/// line stays in `reader` for whoever reads on (MCR-407 review round 8, P2-2)
-pub fn read_buffered_line_by(reader: &mut std::io::BufReader<Stream>, deadline: std::time::Instant, most: usize) -> Result<Vec<u8>, String> {
+/// `initialize`'s, up to `memory::MOST_INITIALIZE`) or a one-shot exchange
+/// (a runner's hello): what comes after the line stays in `reader` for
+/// whoever reads on (MCR-407 review round 8, P2-2)
+pub fn read_buffered_line_by<S: TimedRead>(reader: &mut std::io::BufReader<S>, deadline: std::time::Instant, most: usize) -> Result<Vec<u8>, String> {
     use std::io::{BufRead, ErrorKind};
     let mut line = Vec::new();
     loop {
@@ -107,8 +145,7 @@ pub fn read_buffered_line_by(reader: &mut std::io::BufReader<Stream>, deadline: 
         if left.is_zero() {
             return Err(LATE.into());
         }
-        // Refused once the other end has gone, whose reads wait for nothing (`read_line_by`)
-        let _ = reader.get_ref().set_read_timeout(Some(left));
+        wait_at_most(reader.get_ref(), left)?;
         let buffer = match reader.fill_buf() {
             Ok([]) => return Err("the connection closed".into()),
             Ok(buffer) => buffer,
@@ -131,43 +168,145 @@ pub fn read_buffered_line_by(reader: &mut std::io::BufReader<Stream>, deadline: 
     }
 }
 
-/// One caller's call that has no deadline of its own (a blocking connect),
-/// waited for no longer than a deadline (`by`), with at most one running:
-/// a call still running when the time is up is not started again, and the
-/// next `by` waits for that one and takes its answer. A bridge that retries
-/// keeps one of these per connector, so its retries never pile up threads
-/// or sockets (MCR-407 review rounds 8 and 9, P2-3)
-pub struct InFlight<T>(std::sync::Mutex<Option<std::sync::mpsc::Receiver<Result<T, String>>>>);
-
-impl<T> Default for InFlight<T> {
-    fn default() -> Self {
-        Self(std::sync::Mutex::new(None))
-    }
-}
-
-impl<T: Send + 'static> InFlight<T> {
-    /// `call`'s answer, or the answer of the call still running from an
-    /// earlier `by`, if it comes by `deadline`; `call` runs on a thread of
-    /// its own only when none is running
-    pub fn by(&self, deadline: std::time::Instant, call: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
-        use std::sync::mpsc::RecvTimeoutError;
-        let mut running = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let answer = running.take().unwrap_or_else(|| {
-            let (done, answer) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let _ = done.send(call());
-            });
-            answer
-        });
-        match answer.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
-            Ok(answer) => answer,
-            Err(RecvTimeoutError::Timeout) => {
-                *running = Some(answer);
-                Err(LATE.into())
+/// A connection to the socket at `path`, made by `deadline`. A blocking
+/// connect has no time limit of its own: on Linux it waits on a listener
+/// whose queue is full for as long as that listener stays (MCR-407 review
+/// rounds 8 to 10, P2). This one does not block: one that has to wait is
+/// asked again, each time by the path, until the deadline, so a service
+/// that takes the path's place is reached by the next ask. macOS refuses
+/// at once a connection to a full queue. The connection blocks again once
+/// it is made
+#[cfg(unix)]
+pub fn connect_by(path: &Path, deadline: std::time::Instant) -> Result<Stream, String> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let late = || -> Result<std::time::Duration, String> {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() { Err(LATE.into()) } else { Ok(left) }
+    };
+    let last = || std::io::Error::last_os_error();
+    let (addr, len) = unix_address(path)?;
+    // SAFETY: plain system calls on a descriptor this function owns
+    let socket = unsafe {
+        // Closed on exec from the start where the system can (as std's)
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
+        if fd < 0 {
+            return Err(last().to_string());
+        }
+        OwnedFd::from_raw_fd(fd)
+    };
+    let fd = socket.as_raw_fd();
+    let flags = |nonblocking: bool| -> Result<(), String> {
+        // SAFETY: `fd` is open for as long as `socket` is
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            let flags = if nonblocking { flags | libc::O_NONBLOCK } else { flags & !libc::O_NONBLOCK };
+            if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags) < 0 || libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) < 0 {
+                return Err(last().to_string());
             }
-            Err(RecvTimeoutError::Disconnected) => Err("the call failed".into()),
+        }
+        Ok(())
+    };
+    flags(true)?;
+    // As std's sockets on macOS: a write to a gone peer is an error, not a signal
+    #[cfg(target_vendor = "apple")]
+    {
+        let on: libc::c_int = 1;
+        // SAFETY: `fd` is open; the option is an int
+        if unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_NOSIGPIPE, (&on as *const libc::c_int).cast(), std::mem::size_of::<libc::c_int>() as libc::socklen_t) } < 0 {
+            return Err(last().to_string());
         }
     }
+    loop {
+        // SAFETY: `addr` is a `sockaddr_un` of `len` bytes
+        if unsafe { libc::connect(fd, (&addr as *const libc::sockaddr_un).cast(), len) } == 0 {
+            break;
+        }
+        let error = last();
+        match error.raw_os_error() {
+            Some(libc::EISCONN) => break,
+            Some(libc::EINTR) => {}
+            // Under way: wait until it is made or the deadline, then ask how it went
+            Some(libc::EINPROGRESS | libc::EALREADY) => {
+                let mut ready = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+                let wait = late()?.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+                // SAFETY: one `pollfd`
+                if unsafe { libc::poll(&mut ready, 1, wait) } > 0 {
+                    let (mut failed, mut size): (libc::c_int, libc::socklen_t) = (0, std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+                    // SAFETY: `failed` is an int of `size` bytes
+                    if unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_ERROR, (&mut failed as *mut libc::c_int).cast(), &mut size) } < 0 {
+                        return Err(last().to_string());
+                    }
+                    if failed != 0 {
+                        return Err(std::io::Error::from_raw_os_error(failed).to_string());
+                    }
+                }
+            }
+            // The listener's queue is full (Linux): asked again by the path, until the deadline
+            Some(libc::EAGAIN) => std::thread::sleep(late()?.min(std::time::Duration::from_millis(10))),
+            _ => return Err(error.to_string()),
+        }
+    }
+    flags(false)?;
+    Ok(Stream::from(socket))
+}
+
+/// `path` as a socket address, and its length
+#[cfg(unix)]
+fn unix_address(path: &Path) -> Result<(libc::sockaddr_un, libc::socklen_t), String> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: an all-zero `sockaddr_un` is a valid value
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.is_empty() || bytes.contains(&0) || bytes.len() >= addr.sun_path.len() {
+        return Err(format!("{}: not a socket path this system takes", path.display()));
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (to, from) in addr.sun_path.iter_mut().zip(bytes) {
+        *to = *from as libc::c_char;
+    }
+    Ok((addr, (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t))
+}
+
+/// A listener at `path` that never accepts, its queue full: a connect to
+/// it waits on Linux, for as long as it stays, and is refused at once on
+/// macOS. Dropped, it goes (the path stays)
+#[cfg(all(test, unix))]
+pub struct FullListener {
+    _listener: std::os::fd::OwnedFd,
+    _queued: Vec<Stream>,
+}
+
+/// A `FullListener` bound at `path`
+#[cfg(all(test, unix))]
+pub fn test_full_listener(path: &Path) -> FullListener {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let (addr, len) = unix_address(path).unwrap();
+    // SAFETY: a socket this function owns, bound to `addr`, with a queue of one (macOS takes none for its most)
+    let listener = unsafe {
+        let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        let listener = OwnedFd::from_raw_fd(fd);
+        assert_eq!(libc::bind(fd, (&addr as *const libc::sockaddr_un).cast(), len), 0, "{}", std::io::Error::last_os_error());
+        assert_eq!(libc::listen(fd, 1), 0, "{}", std::io::Error::last_os_error());
+        listener
+    };
+    let mut queued = Vec::new();
+    while let Ok(stream) = connect_by(path, std::time::Instant::now() + std::time::Duration::from_millis(50)) {
+        queued.push(stream);
+        assert!(queued.len() < 64, "the queue does not fill");
+    }
+    FullListener { _listener: listener, _queued: queued }
+}
+
+/// A connection to the socket at `path`. Windows: a plain connect, which
+/// has no deadline (accepted limit, `docs/ARCHITECTURE.md`, the harness
+/// service's bridges)
+#[cfg(windows)]
+pub fn connect_by(path: &Path, _deadline: std::time::Instant) -> Result<Stream, String> {
+    Stream::connect(path).map_err(|e| e.to_string())
 }
 
 /// `bytes` written to `stream` whole by `deadline`. The writes do not
@@ -867,5 +1006,147 @@ mod write_line_tests {
         }
         let error = write_line(&mut Broken, &json!({"ok": true})).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+    }
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+    use std::io::{BufReader, Read, Write};
+    use std::time::{Duration, Instant};
+
+    /// `f`'s answer, or none when it has not come within `bound`, so a
+    /// regression fails its test instead of hanging it
+    fn in_time<T: Send + 'static>(bound: Duration, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        let (done, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || { let _ = done.send(f()); });
+        answer.recv_timeout(bound).ok()
+    }
+
+    fn folder(name: &str) -> std::path::PathBuf {
+        let dir = test_socket_dir(&format!("mcr-{name}-{}-{}", std::process::id(), crate::runner::random_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// MCR-407 review round 9 and round 10, P3-2: what the other end wrote
+    /// before it went is read whole, by both readers, though macOS refuses a
+    /// time limit on such a connection; then the end
+    #[test]
+    fn lines_written_before_the_other_end_went_are_read() {
+        let dir = folder("gone");
+        let (mut ours, mut theirs) = test_pair(&dir);
+        theirs.write_all(b"one\ntwo\n").unwrap();
+        drop(theirs);
+        // The premise, where it holds: the setting is refused as `the_other_end_went` says
+        #[cfg(target_os = "macos")]
+        {
+            let refused = in_time(Duration::from_secs(5), {
+                let ours = ours.try_clone().unwrap();
+                move || ours.set_read_timeout(Some(Duration::from_secs(1)))
+            });
+            assert!(refused.expect("the setting answers").is_err_and(|e| the_other_end_went(&e)));
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut probe = ours.try_clone().unwrap();
+        let read = in_time(Duration::from_secs(10), move || {
+            let first = read_line_by(&mut probe, deadline, 64);
+            let mut reader = BufReader::new(probe);
+            (first, read_buffered_line_by(&mut reader, deadline, 64), read_buffered_line_by(&mut reader, deadline, 64))
+        })
+        .expect("the reads end");
+        assert_eq!(read, (Ok(b"one".to_vec()), Ok(b"two".to_vec()), Err("the connection closed".to_string())));
+        assert_eq!(ours.read(&mut [0u8; 1]).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A connection that refuses its time limit for `refusal`, while its
+    /// other end is there: a read on it would wait for good
+    struct Refusing {
+        refusal: i32,
+        reads: usize,
+        data: std::io::Cursor<Vec<u8>>,
+    }
+
+    impl Read for Refusing {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads += 1;
+            self.data.read(buf)
+        }
+    }
+
+    impl TimedRead for Refusing {
+        fn wait_at_most(&self, _: Duration) -> std::io::Result<()> {
+            Err(std::io::Error::from_raw_os_error(self.refusal))
+        }
+    }
+
+    /// Review round 10, P3-2: a time limit refused on an open connection for
+    /// any reason but the one macOS gives once the other end went is an
+    /// error, from both readers, and nothing is read; that one is read on
+    /// (macOS only)
+    #[test]
+    fn a_time_limit_refused_on_an_open_connection_is_an_error() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let refusing = |refusal| Refusing { refusal, reads: 0, data: std::io::Cursor::new(b"line\n".to_vec()) };
+        for refusal in [libc::EPERM, libc::EACCES, libc::EBADF] {
+            let mut stream = refusing(refusal);
+            let why = read_line_by(&mut stream, deadline, 64).unwrap_err();
+            assert_eq!(why, std::io::Error::from_raw_os_error(refusal).to_string());
+            assert_eq!(stream.reads, 0, "{why}");
+            let mut reader = BufReader::new(refusing(refusal));
+            assert_eq!(read_buffered_line_by(&mut reader, deadline, 64).unwrap_err(), why);
+            assert_eq!(reader.get_ref().reads, 0, "{why}");
+        }
+        let gone = (read_line_by(&mut refusing(libc::EINVAL), deadline, 64), read_buffered_line_by(&mut BufReader::new(refusing(libc::EINVAL)), deadline, 64));
+        if cfg!(target_os = "macos") {
+            assert_eq!(gone, (Ok(b"line".to_vec()), Ok(b"line".to_vec())));
+        } else {
+            assert!(gone.0.is_err() && gone.1.is_err(), "{gone:?}");
+        }
+    }
+
+    /// Review round 10, P2-2: a connect to a listener whose queue is full
+    /// ends by its deadline (Linux: it would wait for as long as that
+    /// listener stays; macOS refuses it at once), and once a listener that
+    /// accepts takes the path's place, the next connect reaches it. On
+    /// Linux a connect under way reaches it too, before its deadline
+    #[test]
+    #[cfg(unix)]
+    fn a_connect_to_a_full_queue_ends_by_its_deadline() {
+        let dir = folder("full");
+        let path = dir.join("h.sock");
+        let full = test_full_listener(&path);
+        let (p, started) = (path.clone(), Instant::now());
+        let told = in_time(Duration::from_secs(5), move || connect_by(&p, Instant::now() + Duration::from_millis(300))).expect("the connect still waits on the full listener");
+        assert!(told.is_err(), "connected to a full queue");
+        assert!(started.elapsed() < Duration::from_secs(2), "past the deadline: {:?}", started.elapsed());
+
+        // Under way while the path changes hands (Linux; macOS refused it at once)
+        let p = path.clone();
+        let waiting = std::thread::spawn(move || connect_by(&p, Instant::now() + Duration::from_secs(5)));
+        std::thread::sleep(Duration::from_millis(300));
+        std::fs::remove_file(&path).unwrap();
+        let accepting = Listener::bind(&path).unwrap();
+        let under_way = waiting.join().unwrap();
+        if cfg!(target_os = "linux") {
+            assert!(under_way.is_ok(), "{under_way:?}");
+            accepting.accept().unwrap();
+        }
+        let reached = connect_by(&path, Instant::now() + Duration::from_secs(2)).expect("the new listener is reached");
+        // A blocking connection, closed on exec, as `Stream::connect` gives
+        use std::os::fd::AsRawFd;
+        // SAFETY: reads the flags of an open descriptor
+        let (status, descriptor) = unsafe { (libc::fcntl(reached.as_raw_fd(), libc::F_GETFL), libc::fcntl(reached.as_raw_fd(), libc::F_GETFD)) };
+        assert_eq!(status & libc::O_NONBLOCK, 0);
+        assert_ne!(descriptor & libc::FD_CLOEXEC, 0);
+        let (mut theirs, _) = accepting.accept().unwrap();
+        theirs.write_all(b"x\n").unwrap();
+        let mut read = BufReader::new(reached);
+        assert_eq!(read_buffered_line_by(&mut read, Instant::now() + Duration::from_secs(2), 8).unwrap(), b"x");
+        drop(full);
+        let why = connect_by(&dir.join("none.sock"), Instant::now() + Duration::from_secs(1)).unwrap_err();
+        assert_eq!(why, std::io::Error::from_raw_os_error(libc::ENOENT).to_string());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
