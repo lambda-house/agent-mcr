@@ -132,6 +132,8 @@ impl Protocol {
                 info
             }
             "ping" => json!({}),
+            // Which server this is, for a bridge that must not relay to another (MCR-407 review round 7, P2-2)
+            IDENTIFY => json!({"serverInfo": (server.info)()["serverInfo"]}),
             _ if !self.ready => {
                 return error(
                     -32002,
@@ -366,70 +368,78 @@ pub fn bridge_stream(socket: crate::ipc::Stream) -> Result<(), String> {
     bridge_io(socket, std::io::stdin(), std::io::stdout(), PROBE_WAIT)
 }
 
-/// The id of the bridge's own `ping` to its destination (`analysis_handshake`)
+/// The method every server of this transport answers with its name, in
+/// any state of its protocol and without changing it (`Protocol::dispatch_for`)
+pub const IDENTIFY: &str = "agent-mcr/identify";
+/// The name the analysis server gives (`analysis_info`)
+const ANALYSIS_NAME: &str = "agent-mcr-analysis";
+/// The id of the bridge's own question to its destination (`analysis_handshake`)
 const PROBE_ID: &str = "agent-mcr-analysis-probe";
-/// How long the bridge waits for its destination's answer to that `ping`
+/// How long the bridge's whole question and answer may take
 const PROBE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
-/// The longest answer to that `ping` read
+/// The longest answer to that question read
 const MOST_PROBE_ANSWER: usize = 64 * 1024;
 
 /// Whether the service at the end of `socket` is the analysis service, asked
-/// before anything of the client's goes there (MCR-407 review round 6, P1).
-/// The bridge's destination can be any socket (`--mcp <path>`): the harness
-/// service's listener would take a relayed line as the first word of a
-/// connection, `op: agent` or a control request, and reach its launch
-/// dispatcher with no ladder gate (`launch_gate`). So the bridge sends an
-/// MCP `ping` of its own first. The analysis service answers it in any state
-/// of its protocol, without changing that state, and an analysis service of
-/// any earlier build does too (`Protocol::dispatch_for`). No harness service
-/// answers it: the first line of a connection there is an `op`, and a line
-/// without one gets `error` or a control reply. The answer is read byte by
-/// byte, so nothing after it is taken from the connection, within `wait`;
-/// only an answer that is exactly the `ping`'s result under its id lets the
-/// client's lines through. The timeouts are then lifted again: a long tool
-/// call is the analysis service's to answer
+/// before anything of the client's goes there (MCR-407 review rounds 6 and
+/// 7, P1 and P2-2). The bridge's destination can be any socket (`--mcp
+/// <path>`): the harness service's listener would take a relayed line as the
+/// first word of a connection and reach its launch dispatcher with no ladder
+/// gate, and another MCP server would get the client's tool arguments. So
+/// the bridge asks `IDENTIFY` first, which every server of this transport
+/// answers with its name in any state (a standard `ping` would say only
+/// that the peer speaks MCP). No harness service answers it as a
+/// connection's first line, which there is an `op`. The answer is read byte
+/// by byte, so nothing after it is taken, and the whole question and answer
+/// by one deadline (`ipc::read_line_by`), however slowly it comes. Only the
+/// analysis server's name under the question's id lets the client's lines
+/// through; an analysis service of a build before the question answers it
+/// as an unknown method, and the person is told to reopen the app. The
+/// connection has no time limit afterwards: a long tool call is the
+/// analysis service's to answer
 fn analysis_handshake(socket: &mut crate::ipc::Stream, wait: std::time::Duration) -> Result<(), String> {
-    let not_analysis = "Refused: that socket is not the Agent MCR analysis service, and nothing was sent to it. Leave out the path, or give the analysis socket (analysis/mcp.sock in the Agent MCR config folder).";
-    socket.set_read_timeout(Some(wait)).map_err(|e| e.to_string())?;
-    socket.set_write_timeout(Some(wait)).map_err(|e| e.to_string())?;
-    crate::ipc::write_line(socket, &json!({"jsonrpc": "2.0", "id": PROBE_ID, "method": "ping"}))
-        .and_then(|_| socket.flush())
+    let deadline = std::time::Instant::now() + wait;
+    let not_analysis = "Refused: that socket is not the Agent MCR analysis service, or the Agent MCR app running is from an earlier version (quit and reopen it), and nothing was sent to it. Leave out the path, or give the analysis socket (analysis/mcp.sock in the Agent MCR config folder).";
+    crate::ipc::write_line_by(socket, &json!({"jsonrpc": "2.0", "id": PROBE_ID, "method": IDENTIFY}), deadline)
         .map_err(|e| format!("Agent MCR analysis unavailable: {e}"))?;
-    let mut line = Vec::new();
-    let mut byte = [0u8; 1];
-    loop {
-        match socket.read(&mut byte) {
-            Ok(0) => return Err(not_analysis.into()),
-            Ok(_) if byte[0] == b'\n' => break,
-            Ok(_) if line.len() >= MOST_PROBE_ANSWER => return Err(not_analysis.into()),
-            Ok(_) => line.push(byte[0]),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
-                return Err(format!("Agent MCR analysis unavailable: no answer within {} seconds", wait.as_secs_f32()));
-            }
-            Err(e) => return Err(format!("Agent MCR analysis unavailable: {e}")),
-        }
-    }
+    let line = crate::ipc::read_line_by(socket, deadline, MOST_PROBE_ANSWER).map_err(|e| match e.as_str() {
+        crate::ipc::LATE => format!("Agent MCR analysis unavailable: {e} ({} seconds)", wait.as_secs_f32()),
+        _ => not_analysis.to_string(),
+    })?;
     let answer: Value = serde_json::from_slice(&line).map_err(|_| not_analysis.to_string())?;
-    if answer != json!({"jsonrpc": "2.0", "id": PROBE_ID, "result": {}}) {
+    if answer["jsonrpc"] != "2.0" || answer["id"] != PROBE_ID || answer.get("error").is_some() || answer["result"]["serverInfo"]["name"] != ANALYSIS_NAME {
         return Err(not_analysis.into());
     }
-    socket.set_read_timeout(None).map_err(|e| e.to_string())?;
-    socket.set_write_timeout(None).map_err(|e| e.to_string())?;
-    Ok(())
+    crate::ipc::no_time_limit(socket)
+}
+
+/// Whether `frame` may go to the analysis service: a JSON-RPC 2.0 object
+/// with no `op`, so no control request ever leaves this transport (the
+/// harness's bridges ask `launch_gate::mcp_frame`, the same rule)
+fn mcp_frame(frame: &Value) -> bool {
+    frame.is_object() && frame["jsonrpc"] == "2.0" && frame.get("op").is_none()
 }
 
 /// The bridge itself: `input`'s lines to the analysis service on `socket`,
 /// its answers to `output`, once `analysis_handshake` found the analysis
-/// service there; nothing is relayed otherwise
-pub(crate) fn bridge_io(
+/// service there; nothing is relayed otherwise. A line that is no MCP frame
+/// is answered here as the service answers one, and never sent. Answers go
+/// out whole lines at a time, so one of the bridge's own never cuts into
+/// the service's
+pub(crate) fn bridge_io<W: Write + Send + 'static>(
     mut socket: crate::ipc::Stream,
     input: impl Read + Send + 'static,
-    mut output: impl Write,
+    output: W,
     wait: std::time::Duration,
 ) -> Result<(), String> {
     analysis_handshake(&mut socket, wait)?;
+    let output = Arc::new(Mutex::new(output));
+    let emit = |output: &Mutex<W>, line: &[u8]| {
+        let mut out = output.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = out.write_all(line).and_then(|_| out.flush());
+    };
     let mut to_service = socket.try_clone().map_err(|e| e.to_string())?;
+    let out = output.clone();
     std::thread::spawn(move || {
         let mut input = BufReader::new(input);
         loop {
@@ -445,14 +455,37 @@ pub(crate) fn bridge_io(
             {
                 break;
             }
-            if to_service.write_all(&line).is_err() || to_service.flush().is_err() {
-                break;
+            match serde_json::from_slice::<Value>(&line) {
+                Ok(frame) if mcp_frame(&frame) => {
+                    if to_service.write_all(&line).is_err() || to_service.flush().is_err() {
+                        break;
+                    }
+                }
+                parsed => {
+                    let reply = match parsed {
+                        Err(_) => Some(json!({"jsonrpc":"2.0","id":Value::Null,"error":{"code":-32700,"message":"Parse error"}})),
+                        Ok(frame) if frame["id"].is_string() || frame["id"].is_number() => Some(json!({"jsonrpc":"2.0","id":frame["id"],"error":{"code":-32600,"message":"Invalid JSON-RPC request"}})),
+                        Ok(_) => None,
+                    };
+                    if let Some(reply) = reply {
+                        let mut text = reply.to_string().into_bytes();
+                        text.push(b'\n');
+                        emit(&out, &text);
+                    }
+                }
             }
         }
         let _ = to_service.shutdown(std::net::Shutdown::Write);
     });
-    std::io::copy(&mut socket, &mut output).map_err(|e| e.to_string())?;
-    Ok(())
+    let mut from_service = BufReader::new(socket);
+    loop {
+        let mut line = Vec::new();
+        match from_service.read_until(b'\n', &mut line) {
+            Ok(0) => return Ok(()),
+            Ok(_) => emit(&output, &line),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -679,62 +712,147 @@ mod socket_tests {
         std::io::Cursor::new(lines.iter().map(|l| format!("{l}\n")).collect::<String>().into_bytes())
     }
 
+    /// What the bridge writes to its agent, kept for the test
+    #[derive(Clone, Default)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Sink {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Sink {
+        fn lines(&self) -> Vec<Value> {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+        }
+    }
+
+    /// The bridge's own question, as its destination hears it
+    fn identify() -> Value {
+        json!({"jsonrpc": "2.0", "id": PROBE_ID, "method": IDENTIFY})
+    }
+
+    /// A destination that hears every line and answers each with `answer`,
+    /// on its one connection; joined, it gives back every line it heard
+    fn recording(path: &Path, answer: fn(&Value) -> Option<Value>) -> std::thread::JoinHandle<Vec<Value>> {
+        let listener = Listener::bind(path).unwrap();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut heard = Vec::new();
+            for line in BufReader::new(stream).lines() {
+                let Ok(line) = line else { break };
+                let v: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+                heard.push(v.clone());
+                if let Some(reply) = answer(&v) {
+                    if crate::ipc::write_line(&mut writer, &reply).is_err() {
+                        break;
+                    }
+                }
+            }
+            heard
+        })
+    }
+
     /// MCR-407 review round 6, P1: the bridge's explicit destination turns
-    /// out to be a harness service (here one that answers every line as a
+    /// out to be a harness service (one that answers every line as a
     /// harness of any build does: an `op` it does not know is an error).
     /// The bridge is refused, and the only line that service ever heard is
-    /// the bridge's own `ping`: no `op`, no launch, nothing of the agent's.
-    /// A service that accepts and never answers is refused within the wait
+    /// the bridge's own question: no `op`, no launch, nothing of the agent's.
+    /// Round 7, P2-2: so is a server that answers MCP and `ping` as the
+    /// analysis service does, but is another one with other tools (here the
+    /// harness's own MCP dispatcher with another server's name and tools)
     #[test]
     fn the_bridge_relays_nothing_to_a_socket_that_is_not_the_analysis_service() {
         let dir = short_temp_dir("h");
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("h.sock");
-        let listener = Listener::bind(&path).unwrap();
-        let (heard_tx, heard) = std::sync::mpsc::channel::<Value>();
-        let harness = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            let mut writer = stream.try_clone().unwrap();
-            for line in BufReader::new(stream).lines() {
-                let Ok(line) = line else { break };
-                let v: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
-                heard_tx.send(v.clone()).unwrap();
-                let reply = match v["op"].as_str() {
-                    Some("hello") => json!({"protocol": 1}),
-                    _ => json!({"error": format!("Unknown request {:?}", v["op"].as_str().unwrap_or(""))}),
-                };
-                if crate::ipc::write_line(&mut writer, &reply).is_err() {
-                    break;
-                }
-            }
-            listener
-        });
-        let mut out = Vec::new();
-        let socket = Stream::connect(&path).unwrap();
-        let why = bridge_io(socket, harness_launch_lines(), &mut out, std::time::Duration::from_secs(5)).unwrap_err();
+        let harness = recording(&dir.join("h.sock"), |v| Some(match v["op"].as_str() {
+            Some("hello") => json!({"protocol": 1}),
+            _ => json!({"error": format!("Unknown request {:?}", v["op"].as_str().unwrap_or(""))}),
+        }));
+        let out = Sink::default();
+        let why = bridge_io(Stream::connect(dir.join("h.sock")).unwrap(), harness_launch_lines(), out.clone(), std::time::Duration::from_secs(5)).unwrap_err();
         assert!(why.contains("not the Agent MCR analysis service"), "{why}");
-        assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
-        // The service sees the bridge's connection end, with nothing but the probe on it
-        let listener = harness.join().unwrap();
-        assert_eq!(heard.try_iter().collect::<Vec<_>>(), [json!({"jsonrpc": "2.0", "id": PROBE_ID, "method": "ping"})]);
+        assert!(out.lines().is_empty());
+        assert_eq!(harness.join().unwrap(), [identify()]);
 
-        // A service that accepts and stalls: refused within the wait, nothing relayed
-        let socket = Stream::connect(&path).unwrap();
-        let (stalled, _) = listener.accept().unwrap();
-        let started = std::time::Instant::now();
-        let why = bridge_io(socket, harness_launch_lines(), &mut out, std::time::Duration::from_millis(300)).unwrap_err();
-        assert!(why.contains("no answer"), "{why}");
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
-        // The bridge has let go of its end: all it ever wrote is there to read, and then the end
-        let mut got = String::new();
-        BufReader::new(&stalled).read_to_string(&mut got).unwrap();
-        let lines: Vec<Value> = got.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-        assert_eq!(lines, [json!({"jsonrpc": "2.0", "id": PROBE_ID, "method": "ping"})], "nothing after the probe");
+        fn other_info() -> Value {
+            json!({"protocolVersion": "", "capabilities": {"tools": {}}, "serverInfo": {"name": "agent-mcr-memory", "version": "1"}})
+        }
+        fn other_tools() -> Value {
+            json!({"tools": [{"name": "memory_search", "inputSchema": {"type": "object", "properties": {"q": {"type": "string"}}, "required": []}}]})
+        }
+        const OTHER: Server = Server { info: other_info, tools: other_tools };
+        let other = recording(&dir.join("o.sock"), |v| Protocol::default().dispatch_for(&OTHER, v.clone(), |_, _| Err("no".into())));
+        // It answers ping as the analysis service does
+        let mut probe = Stream::connect(dir.join("o.sock")).unwrap();
+        crate::ipc::write_line(&mut probe, &json!({"jsonrpc": "2.0", "id": PROBE_ID, "method": "ping"})).unwrap();
+        let mut answer = String::new();
+        BufReader::new(probe.try_clone().unwrap()).read_line(&mut answer).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&answer).unwrap(), json!({"jsonrpc": "2.0", "id": PROBE_ID, "result": {}}));
+        drop(probe);
+        assert_eq!(other.join().unwrap().len(), 1);
+        let other = recording(&dir.join("o2.sock"), |v| Protocol::default().dispatch_for(&OTHER, v.clone(), |_, _| Err("no".into())));
+        let out = Sink::default();
+        let why = bridge_io(Stream::connect(dir.join("o2.sock")).unwrap(), harness_launch_lines(), out.clone(), std::time::Duration::from_secs(5)).unwrap_err();
+        assert!(why.contains("not the Agent MCR analysis service"), "{why}");
+        assert!(out.lines().is_empty());
+        assert_eq!(other.join().unwrap(), [identify()], "nothing of the agent's reached the other server");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The analysis service answers the bridge's `ping`, and the agent's
-    /// lines then go through as before, its answers back
+    /// Review rounds 6 and 7, P2-3: a destination that accepts and says
+    /// nothing, or answers a byte now and then without end, is refused by
+    /// the deadline of the whole question; nothing after the question is sent
+    #[test]
+    fn the_bridges_question_has_one_deadline() {
+        let dir = short_temp_dir("st");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.sock");
+        let listener = Listener::bind(&path).unwrap();
+        let wait = std::time::Duration::from_millis(600);
+        for trickle in [false, true] {
+            let socket = Stream::connect(&path).unwrap();
+            let (mut stalled, _) = listener.accept().unwrap();
+            let trickling = trickle.then(|| {
+                let mut writer = stalled.try_clone().unwrap();
+                std::thread::spawn(move || {
+                    let _ = writer.write_all(b"{");
+                    for _ in 0..40 {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        if writer.write_all(b" ").is_err() {
+                            break;
+                        }
+                    }
+                })
+            });
+            let started = std::time::Instant::now();
+            let why = bridge_io(socket, harness_launch_lines(), Sink::default(), wait).unwrap_err();
+            assert!(why.contains("no answer in time"), "trickle {trickle}: {why}");
+            assert!(started.elapsed() < wait + std::time::Duration::from_millis(500), "trickle {trickle}: past the deadline");
+            // The bridge has let go of its end: all it ever wrote is there to read, and then the end
+            let mut got = String::new();
+            stalled.read_to_string(&mut got).unwrap();
+            let lines: Vec<Value> = got.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+            assert_eq!(lines, [identify()], "nothing after the question");
+            if let Some(t) = trickling {
+                t.join().unwrap();
+            }
+        }
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The analysis service answers the bridge's question, and the agent's
+    /// lines then go through as before, its answers back. A line that is no
+    /// MCP frame (a control request, an `op` in a JSON-RPC frame, no JSON)
+    /// is answered by the bridge and never sent: the service itself would
+    /// have answered the second with its tool list
     #[test]
     fn the_bridge_relays_to_the_analysis_service() {
         let dir = short_temp_dir("a");
@@ -743,17 +861,24 @@ mod socket_tests {
         let s = service.clone();
         std::thread::spawn(move || s.serve_stream(server, Arc::new(Mutex::new(Index::default())), 1));
         let lines = [
-            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"a"},"capabilities":{}}}),
-            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
-            json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"a"},"capabilities":{}}}).to_string(),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}).to_string(),
+            json!({"op": "create", "id": 7, "profile": "shell"}).to_string(),
+            json!({"jsonrpc":"2.0","id":8,"op":"agent","method":"tools/list"}).to_string(),
+            "not json".to_string(),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}).to_string(),
         ];
         let input = std::io::Cursor::new(lines.iter().map(|l| format!("{l}\n")).collect::<String>().into_bytes());
-        let mut out = Vec::new();
-        bridge_io(client, input, &mut out, std::time::Duration::from_secs(5)).unwrap();
-        let answers: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-        assert_eq!(answers.len(), 2, "{answers:?}");
-        assert_eq!(answers[0]["result"]["serverInfo"]["name"], "agent-mcr-analysis");
-        assert_eq!(answers[1]["result"]["tools"].as_array().unwrap().len(), 7);
+        let out = Sink::default();
+        bridge_io(client, input, out.clone(), std::time::Duration::from_secs(5)).unwrap();
+        let answers = out.lines();
+        let by_id = |id: Value| answers.iter().find(|a| a["id"] == id).cloned().unwrap_or_else(|| panic!("{id}: {answers:?}"));
+        assert_eq!(answers.len(), 5, "{answers:?}");
+        assert_eq!(by_id(json!(1))["result"]["serverInfo"]["name"], ANALYSIS_NAME);
+        assert_eq!(by_id(json!(2))["result"]["tools"].as_array().unwrap().len(), 7);
+        assert_eq!(by_id(json!(7))["error"]["code"], -32600);
+        assert_eq!(by_id(json!(8))["error"]["code"], -32600, "never sent: the service would have listed its tools");
+        assert_eq!(by_id(Value::Null)["error"]["code"], -32700);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

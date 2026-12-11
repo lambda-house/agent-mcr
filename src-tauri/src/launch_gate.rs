@@ -18,7 +18,7 @@
 //!
 //! The decision belongs to the connection that carries the request: its
 //! `hello` is asked on that very connection before anything else
-//! (`hello_on`), and a reconnect asks again, so a service that answered
+//! (`negotiate`), and a reconnect asks again, so a service that answered
 //! for one connection never admits a launch written to another (round 4,
 //! P1-1). Every service since MCR-330 answers `hello` from any caller and
 //! then takes the connection's first word as before; an earlier one that
@@ -27,9 +27,9 @@
 use crate::agents::envelope::LADDER;
 use crate::ipc::{self, Stream};
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The kind of connection a request goes over to the service
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -86,56 +86,76 @@ pub fn admit(channel: Channel, req: &Value, ladder: bool) -> Result<(), String> 
 }
 
 /// The longest `hello` answer read
-const MOST_HELLO: u64 = 64 * 1024;
+const MOST_HELLO: usize = 64 * 1024;
 
 /// Asks `hello` on `stream`, the connection the requests will go over, and
 /// reads its one-line answer byte by byte, so nothing after it is taken
-/// from the connection. Whether it names the ladder; an answer that is not
-/// one (an error, a refusal of an earlier build) names none
-pub fn hello_on(stream: &mut Stream) -> Result<bool, String> {
-    ipc::write_line(stream, &json!({"op": "hello"})).map_err(|e| e.to_string())?;
-    let mut line = Vec::new();
-    let mut byte = [0u8; 1];
-    loop {
-        match stream.read(&mut byte) {
-            Ok(0) => return Err("The harness service closed the connection".into()),
-            Ok(_) if byte[0] == b'\n' => break,
-            Ok(_) if line.len() as u64 >= MOST_HELLO => return Err("The harness service's hello is too long".into()),
-            Ok(_) => line.push(byte[0]),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
-                return Err("The harness service did not answer its hello in time".into());
-            }
-            Err(e) => return Err(e.to_string()),
-        }
-    }
+/// from the connection, whole by `deadline`. Whether it names the ladder;
+/// an answer that is not one (an error, a refusal of an earlier build)
+/// names none
+fn hello_by(stream: &mut Stream, deadline: Instant) -> Result<bool, String> {
+    ipc::write_line_by(stream, &json!({"op": "hello"}), deadline).map_err(|e| format!("The harness service did not take its hello ({e})"))?;
+    let line = ipc::read_line_by(stream, deadline, MOST_HELLO).map_err(|e| format!("The harness service did not answer its hello ({e})"))?;
     Ok(serde_json::from_slice::<Value>(&line).is_ok_and(|v| ladder_of(&v)))
 }
 
-/// How long the `hello` exchange and the first word may take, from the
-/// moment the connection is made (review round 6, P2-3): a service that
-/// accepts and then stalls never holds a shell command or a bridge's
-/// reconnect longer. Shorter in the tests, which stall a service on purpose
+/// How long the whole exchange that opens a connection may take, from the
+/// moment it is made: the `hello`, the first word, the check that the
+/// service took it, and a bridge's replayed `initialize` (review rounds 6
+/// and 7, P2-3), one deadline for all of it, however slowly an answer comes.
+/// Shorter in the tests, which stall a service on purpose
 pub const HELLO_WAIT: Duration = if cfg!(test) { Duration::from_secs(2) } else { crate::runner::CONTROL_WAIT };
 
-/// A connection of `channel`'s kind to the service at `path`: its `hello`
-/// asked on it first, then its first word (`cli`: as a shell command's).
-/// Whether that service names the ladder comes with it. The exchange is
-/// bounded by `HELLO_WAIT` from the connection on; the connection then
-/// has no time limit again, as a long-lived bridge's has none, and a caller
-/// that wants one sets its own (`tool_once`)
+/// The id of the bridge's own `ping` after the first word (`negotiate`)
+const CHECK_ID: &str = "agent-mcr-channel-check";
+
+/// Whether `frame` may go over an MCP connection to the service: a JSON-RPC
+/// 2.0 object with no `op`. A control request never does: on a connection
+/// whose service did not take the MCP channel it would reach its control
+/// dispatcher (review round 7, P1). The service and every bridge read the
+/// line with the same parser, so they see the same keys
+pub fn mcp_frame(frame: &Value) -> bool {
+    frame.is_object() && frame["jsonrpc"] == "2.0" && frame.get("op").is_none()
+}
+
+/// A connection of `channel`'s kind to the service at `path`, opened by
+/// `HELLO_WAIT` from now (`negotiate`). Whether that service names the
+/// ladder comes with it
 pub fn open(path: &Path, channel: Channel, cli: bool) -> Result<(Stream, bool), String> {
-    let mut stream = Stream::connect(path).map_err(|e| format!("Harness service unavailable: {e}"))?;
-    stream.set_read_timeout(Some(HELLO_WAIT)).map_err(|e| e.to_string())?;
-    stream.set_write_timeout(Some(HELLO_WAIT)).map_err(|e| e.to_string())?;
-    let ladder = hello_on(&mut stream)?;
+    open_by(path, channel, cli, Instant::now() + HELLO_WAIT)
+}
+
+/// `open`, whole by `deadline`
+pub fn open_by(path: &Path, channel: Channel, cli: bool, deadline: Instant) -> Result<(Stream, bool), String> {
+    let stream = Stream::connect(path).map_err(|e| format!("Harness service unavailable: {e}"))?;
+    negotiate(stream, channel, cli, deadline)
+}
+
+/// Makes `stream`, a new connection to the service, one of `channel`'s kind
+/// (an MCP channel: agent, supervise, memory), whole by `deadline`: its
+/// `hello` asked on it first, then its first word (`cli`: as a shell
+/// command's), then a `ping` of the bridge's own that only a service that
+/// took that channel answers as MCP. One that did not take it, an earlier
+/// build that knows no `memory` or the runner, answers the first word as a
+/// control request and stays connected: nothing of the agent's is then
+/// written there (review round 7, P1). The connection has no time limit
+/// afterwards, as a long-lived bridge's has none; a caller that wants one
+/// sets its own (`tool_once`). Whether the service names the ladder comes
+/// with it
+pub fn negotiate(mut stream: Stream, channel: Channel, cli: bool, deadline: Instant) -> Result<(Stream, bool), String> {
+    let ladder = hello_by(&mut stream, deadline)?;
     let mut first = json!({ "op": channel.op() });
     if cli {
         first["cli"] = json!(true);
     }
-    ipc::write_line(&mut stream, &first).map_err(|e| e.to_string())?;
-    stream.set_read_timeout(None).map_err(|e| e.to_string())?;
-    stream.set_write_timeout(None).map_err(|e| e.to_string())?;
+    let not_taken = |why: &str| format!("The harness service did not take the {} connection ({why}). Restart the harness service: the running one may be from an earlier build", channel.op());
+    ipc::write_line_by(&mut stream, &first, deadline).map_err(|e| not_taken(&e))?;
+    ipc::write_line_by(&mut stream, &json!({"jsonrpc": "2.0", "id": CHECK_ID, "method": "ping"}), deadline).map_err(|e| not_taken(&e))?;
+    let answer = ipc::read_line_by(&mut stream, deadline, MOST_HELLO).map_err(|e| not_taken(&e))?;
+    if serde_json::from_slice::<Value>(&answer).ok() != Some(json!({"jsonrpc": "2.0", "id": CHECK_ID, "result": {}})) {
+        return Err(not_taken("it answered as for a control request"));
+    }
+    ipc::no_time_limit(&stream)?;
     Ok((stream, ladder))
 }
 
@@ -216,54 +236,122 @@ mod tests {
         }
     }
 
-    /// Review round 6, P2-3: a service that accepts a connection and then
-    /// says nothing holds neither a shell command (`tool_once`) nor a
-    /// connection (`open`, as a bridge makes one) longer than `HELLO_WAIT`
-    /// from the moment the connection is made. A service that answers its
-    /// `hello` leaves the connection without a time limit, as a long-lived
-    /// bridge keeps it
+    /// Review rounds 6 and 7, P2-3: a service that accepts a connection and
+    /// then says nothing, or answers a little at a time without end, holds
+    /// neither a shell command (`tool_once`) nor a connection (`open`, as a
+    /// bridge makes one) longer than `HELLO_WAIT` from the moment the
+    /// connection is made. A service that answers its `hello` and takes the
+    /// channel leaves the connection without a time limit, as a long-lived
+    /// bridge keeps it. The service takes exactly its four connections and
+    /// is joined, with them, before its folder goes (P3-8)
     #[test]
     fn a_service_that_stalls_before_its_hello_holds_no_caller() {
         let dir = ipc::test_socket_dir(&format!("mcr-407-stall-{}", crate::runner::random_id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("h.sock");
         let listener = crate::ipc::Listener::bind(&path).unwrap();
-        // It accepts every connection, answers a hello only after `answer` is set, and never anything else
-        let answer = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let answers = answer.clone();
-        std::thread::spawn(move || {
+        let service = std::thread::spawn(move || {
             let mut held = Vec::new();
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { return };
-                if answers.load(std::sync::atomic::Ordering::SeqCst) {
-                    let mut line = String::new();
-                    let _ = BufReader::new(stream.try_clone().unwrap()).read_line(&mut line);
-                    let _ = ipc::write_line(&mut stream, &json!({"protocol": 1, "ladder": LADDER}));
+            for (n, stream) in listener.incoming().take(4).enumerate() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                match n {
+                    // Silent: the shell command's, then a connection's
+                    0 | 1 => {}
+                    // A byte now and then, never a whole answer, until the caller leaves
+                    2 => {
+                        reader.read_line(&mut line).unwrap();
+                        let _ = stream.write_all(b"{");
+                        for _ in 0..50 {
+                            std::thread::sleep(Duration::from_millis(150));
+                            if stream.write_all(b" ").is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    // Answered: the hello, then the channel and its check
+                    _ => {
+                        reader.read_line(&mut line).unwrap();
+                        ipc::write_line(&mut stream, &json!({"protocol": 1, "ladder": LADDER})).unwrap();
+                        line.clear();
+                        reader.read_line(&mut line).unwrap();
+                        assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), json!({"op": "agent"}));
+                        line.clear();
+                        reader.read_line(&mut line).unwrap();
+                        let ping: Value = serde_json::from_str(&line).unwrap();
+                        ipc::write_line(&mut stream, &json!({"jsonrpc": "2.0", "id": ping["id"], "result": {}})).unwrap();
+                    }
                 }
                 held.push(stream);
             }
+            held
         });
         let within = |what: &str, f: Box<dyn FnOnce() -> Result<(), String> + Send>| {
             let (done, told) = std::sync::mpsc::channel();
-            let started = std::time::Instant::now();
+            let started = Instant::now();
             std::thread::spawn(move || { let _ = done.send(f()); });
-            let got = told.recv_timeout(HELLO_WAIT * 4).unwrap_or_else(|_| panic!("{what} still waits for the hello"));
+            let got = told.recv_timeout(HELLO_WAIT * 3).unwrap_or_else(|_| panic!("{what} still waits for the hello"));
             assert!(started.elapsed() >= HELLO_WAIT / 2, "{what}");
+            assert!(started.elapsed() < HELLO_WAIT + Duration::from_secs(1), "{what}: past the deadline");
             got
         };
         let p = path.clone();
         let why = within("the shell command", Box::new(move || tool_once(&p, Channel::Agent, &tool("session_status", json!({"session": "s"})), Duration::from_secs(600)).map(|_| ()))).unwrap_err();
-        assert!(why.contains("did not answer its hello in time"), "{why}");
+        assert!(why.contains("did not answer its hello (no answer in time)"), "{why}");
         let p = path.clone();
         let why = within("a connection", Box::new(move || open(&p, Channel::Supervise, false).map(|_| ()))).unwrap_err();
-        assert!(why.contains("did not answer its hello in time"), "{why}");
+        assert!(why.contains("did not answer its hello (no answer in time)"), "{why}");
+        let p = path.clone();
+        let why = within("a connection answered a byte at a time", Box::new(move || open(&p, Channel::Agent, false).map(|_| ()))).unwrap_err();
+        assert!(why.contains("did not answer its hello (no answer in time)"), "{why}");
 
-        // Answered: the connection has its time limit lifted again
-        answer.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Answered and taken: the connection has its time limit lifted again
         let (stream, ladder) = open(&path, Channel::Agent, false).unwrap();
         assert!(ladder);
         assert_eq!(stream.read_timeout().unwrap(), None);
         assert_eq!(stream.write_timeout().unwrap(), None);
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(service.join().unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Review round 7, P1: a service that answers `hello` but does not take
+    /// the channel (an earlier build that knows no `memory`) answers the
+    /// first word and the check as control requests and stays connected:
+    /// the connection is refused, so nothing of an agent's is written there.
+    /// No control request passes as an MCP frame
+    #[test]
+    fn a_service_that_declines_the_channel_is_refused() {
+        let dir = ipc::test_socket_dir(&format!("mcr-407-decline-{}", crate::runner::random_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("h.sock");
+        let listener = crate::ipc::Listener::bind(&path).unwrap();
+        let (said, heard) = std::sync::mpsc::channel::<Value>();
+        let service = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            for line in BufReader::new(stream.try_clone().unwrap()).lines() {
+                let Ok(line) = line else { break };
+                let v: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+                let _ = said.send(v.clone());
+                let reply = match v["op"].as_str().unwrap_or("") {
+                    "hello" => json!({"protocol": 1, "ladder": LADDER}),
+                    op => json!({"error": format!("Unknown request {op:?}")}),
+                };
+                if ipc::write_line(&mut stream, &reply).is_err() {
+                    break;
+                }
+            }
+        });
+        let why = open(&path, Channel::Memory, false).unwrap_err();
+        assert!(why.contains("did not take the memory connection"), "{why}");
+        service.join().unwrap();
+        let heard: Vec<Value> = heard.try_iter().collect();
+        assert_eq!(heard, [json!({"op": "hello"}), json!({"op": "memory"}), json!({"jsonrpc": "2.0", "id": CHECK_ID, "method": "ping"})]);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        for frame in [json!({"op": "create", "profile": "shell"}), json!({"jsonrpc": "2.0", "id": 1, "op": "create"}), json!({"jsonrpc": "1.0", "id": 1, "method": "ping"}), json!([{"jsonrpc": "2.0", "id": 1, "method": "ping"}]), Value::Null] {
+            assert!(!mcp_frame(&frame), "{frame}");
+        }
+        assert!(mcp_frame(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "x", "arguments": {"op": "create"}}})));
     }
 }
