@@ -7,7 +7,7 @@ import { documentWindowPath } from './utils/documentWindow';
 // Agent MCR's agent documents (@lambda-house/agents): the backend's agent
 // workspace (src-tauri/src/agent.rs): the agents' own folders under ~/.claude,
 // ~/.codex and ~/.gemini, and the folders sessions work in, by session folder.
-// A session's Documents pane lists those of its folder (SessionDocuments.tsx).
+// A session's Memory pane lists those of its folder (SessionDocuments.tsx).
 
 /** What a scan begun before a Stop answers: off, nothing listed. */
 const STOPPED = { enabled: false, entries: [], folders: [], watching: false };

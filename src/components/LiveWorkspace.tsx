@@ -1,6 +1,6 @@
 import { basename as base, isAbsolutePath } from '../utils/paths';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, ArrowRight, BarChart3, BellRing, Check, ChevronDown, ChevronRight, Copy, CornerDownRight, Eye, EyeOff, FileText, Folder, FolderOpen, FolderPlus, GitCompare, History, Link2, ListTree, MoreHorizontal, Network, Palette, Play, Plus, Radar, RotateCw, Search, SquareDashed, Terminal, Unlink, X } from 'lucide-react';
+import { ArrowLeft, ArrowRight, BarChart3, BellRing, Brain, Check, ChevronDown, ChevronRight, Copy, CornerDownRight, Eye, EyeOff, Folder, FolderOpen, FolderPlus, GitCompare, History, Link2, ListTree, MoreHorizontal, Network, Palette, Play, Plus, Radar, RotateCw, Search, SquareDashed, Terminal, Unlink, X } from 'lucide-react';
 import { Button, Dialog, Menu, keepSame } from '@lambda-house/ui';
 import { LayoutView, Pane, PaneMenu, PaneTitle, ShellTools, closeLeaf, findLeaf, leaves as leavesOf, splitLeaf, usePaneTypes, type Layout, type LayoutNode, type PaneContext, type PaneRef, type PaneType } from '@lambda-house/workbench';
 import TerminalPane, { keep } from './TerminalPane';
@@ -1609,7 +1609,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                     <ProgramLine hosted={h} compact/>
                     <div className="hs-pane-tools">
                       <Button variant="ghost" size="xs" icon={<GitCompare size={13}/>} aria-pressed={side === 'changes'} title="This session's git work tree: branch, commits, uncommitted work and diffs (read only)" onClick={toggleChanges}>Changes</Button>
-                      <Button variant="ghost" size="xs" icon={<FileText size={13}/>} aria-pressed={side === 'documents'} title="CLAUDE.md, AGENTS.md, rules, memory, plans and skills of this session's folder" onClick={toggleDocuments}>Documents</Button>
+                      <Button variant="ghost" size="xs" icon={<Brain size={13}/>} aria-pressed={side === 'documents'} title="The memory notes of this session's folder, then its CLAUDE.md, AGENTS.md, rules, plans and skills" onClick={toggleDocuments}>Memory</Button>
                       <Button variant="ghost" size="xs" icon={<BarChart3 size={13}/>} aria-pressed={stats} title="Tokens, context size, tools and skills of this session" onClick={toggleStats}>Usage</Button>
                       {paneTools?.({ leafId: node.id, multiPane, controller })}
                       <PaneMenu/>

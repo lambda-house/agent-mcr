@@ -1705,16 +1705,16 @@ describe('the pane beside the terminal (MCR-176)', () => {
     expect(localStorage.getItem('hs-side')).toBe('');
   });
 
-  it('opens Documents beside Changes, not under it, for the folder of the session the pane shows', async () => {
+  it('opens Memory (the documents pane) beside Changes, not under it, for the folder of the session the pane shows', async () => {
     vi.mocked(harnessApi.list).mockResolvedValue([ended, running]);
     await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>));
     await act(async () => rows().find(r => r.textContent?.includes('Fixing tests'))!.querySelector('button')!.click());
     const tools = [...host.querySelectorAll('.hs-pane-title .hs-pane-tools button')].map(b => b.textContent);
-    expect(tools.indexOf('Documents')).toBe(tools.indexOf('Changes') + 1);
-    await act(async () => toggle('Documents').click());
+    expect(tools.indexOf('Memory')).toBe(tools.indexOf('Changes') + 1);
+    await act(async () => toggle('Memory').click());
     expect(host.querySelector('[data-documents]')?.getAttribute('data-documents')).toBe(running.cwd);
     expect(host.querySelector('[data-changes]')).toBeNull();
-    expect(toggle('Documents').getAttribute('aria-pressed')).toBe('true');
+    expect(toggle('Memory').getAttribute('aria-pressed')).toBe('true');
     expect(localStorage.getItem('hs-side')).toBe('documents');
     // Changes takes its place: one side pane at a time
     await act(async () => toggle('Changes').click());
@@ -1722,13 +1722,13 @@ describe('the pane beside the terminal (MCR-176)', () => {
     expect(host.querySelector('[data-changes]')).not.toBeNull();
   });
 
-  it('opens Documents for a viewer who had the Documents tab of the older Changes pane open', async () => {
+  it('opens Memory for a viewer who had the Documents tab of the older Changes pane open', async () => {
     localStorage.setItem('hs-side', 'changes');
     localStorage.setItem('hs-changes-tab', 'documents');
     vi.mocked(harnessApi.list).mockResolvedValue([running]);
     await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>));
     await act(async () => rows().find(r => r.textContent?.includes('Fixing tests'))!.querySelector('button')!.click());
-    expect(toggle('Documents').getAttribute('aria-pressed')).toBe('true');
+    expect(toggle('Memory').getAttribute('aria-pressed')).toBe('true');
     expect(toggle('Changes').getAttribute('aria-pressed')).toBe('false');
   });
 

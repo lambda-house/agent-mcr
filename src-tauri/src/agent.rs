@@ -99,6 +99,14 @@ pub struct AgentEntry {
     pub unread: bool,
     /// Never read (no read-state copy).
     pub is_new: bool,
+    /// A memory note's type as its frontmatter says it (`MEMORY_TYPES`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_type: Option<String>,
+    /// The session folders that read this memory though it is about another
+    /// folder: work trees and subfolders of the repository it is about
+    /// (`share_memory`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shared_with: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -279,14 +287,41 @@ struct Header {
     globs: Vec<String>,
     /// Cursor's `alwaysApply: true`.
     always_apply: bool,
+    /// A memory note's `type`, at the top level (earlier notes) or under `metadata`.
+    memory_type: Option<String>,
 }
 
+/// The types Claude Code gives a memory note. Another value is not shown as one.
+const MEMORY_TYPES: [&str; 4] = ["user", "feedback", "project", "reference"];
+
+fn memory_type(value: &str) -> Option<String> {
+    let value = unquote(value);
+    MEMORY_TYPES.contains(&value.as_str()).then_some(value)
+}
+
+/// A YAML scalar without its quotes: double quotes escape `"` and `\` with a
+/// backslash, single quotes write a `'` twice.
 fn unquote(value: &str) -> String {
     let value = value.trim();
-    let quoted = value.len() >= 2
-        && ((value.starts_with('"') && value.ends_with('"'))
-            || (value.starts_with('\'') && value.ends_with('\'')));
-    if quoted { value[1..value.len() - 1].to_string() } else { value.to_string() }
+    let within = |quote: char| value.strip_prefix(quote).and_then(|v| v.strip_suffix(quote));
+    if let Some(inner) = within('"') {
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars().peekable();
+        while let Some(c) = chars.next() {
+            match chars.peek() {
+                Some(&next @ ('"' | '\\')) if c == '\\' => {
+                    out.push(next);
+                    chars.next();
+                }
+                _ => out.push(c),
+            }
+        }
+        out
+    } else if let Some(inner) = within('\'') {
+        inner.replace("''", "'")
+    } else {
+        value.to_string()
+    }
 }
 
 fn parse_header(text: &str) -> Header {
@@ -318,6 +353,10 @@ fn parse_header(text: &str) -> Header {
                         header.always_apply = v.trim() == "true";
                         continue;
                     }
+                    "type" => {
+                        header.memory_type = memory_type(v).or(header.memory_type.take());
+                        continue;
+                    }
                     _ => {}
                 }
                 let target = match k.trim() {
@@ -332,6 +371,10 @@ fn parse_header(text: &str) -> Header {
                 }
             } else if let Some(item) = line.trim().strip_prefix("- ").filter(|_| matches!(key, Some("globs" | "paths"))) {
                 header.globs.push(unquote(item));
+            } else if indented && key == Some("metadata") {
+                if let Some(("type", v)) = line.trim().split_once(':').map(|(k, v)| (k.trim(), v)) {
+                    header.memory_type = memory_type(v).or(header.memory_type.take());
+                }
             } else if indented && key == Some("description") {
                 let more = line.trim();
                 header.description = Some(match header.description.take() {
@@ -400,6 +443,8 @@ fn make_entry(path: &Path, kind: Kind, group: String, scope: &'static str) -> Ag
         modified: modified_ms(path),
         unread: false,
         is_new: false,
+        memory_type: header.memory_type.filter(|_| kind == Kind::Memory),
+        shared_with: Vec::new(),
     }
 }
 
@@ -730,10 +775,93 @@ fn scan_user(out: &mut Vec<AgentEntry>) {
     }
 }
 
+/// The start of a small text file; None for anything but a regular file.
+fn small_text(path: &Path) -> Option<String> {
+    use std::io::Read;
+    if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    let mut buf = Vec::new();
+    fs::File::open(path).ok()?.take(4096).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// `path` with its `.` and `..` parts worked out by name, nothing asked of the file system.
+fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// The main work tree of the git repository `dir` lies in, told from `.git`
+/// alone: no git process runs and no folder is listed. A work tree's `.git`
+/// is a file that names its git dir, whose `commondir` names the
+/// repository's; a submodule's git dir has none, and it is a repository of
+/// its own. None outside a repository, and for anything outside `home` or
+/// in a folder macOS guards: those are never asked.
+fn repo_root(dir: &Path, home: &Path) -> Option<PathBuf> {
+    let asked = |p: &Path| p.starts_with(home) && !guarded(p, Some(home));
+    for ancestor in dir.ancestors().take_while(|a| asked(a)) {
+        let git = ancestor.join(".git");
+        let Ok(meta) = fs::symlink_metadata(&git) else { continue };
+        if meta.is_dir() {
+            return Some(ancestor.to_path_buf());
+        }
+        let text = small_text(&git)?;
+        let git_dir = lexical(&ancestor.join(text.lines().next()?.strip_prefix("gitdir:")?.trim()));
+        if !asked(&git_dir) {
+            return None;
+        }
+        let Some(common) = small_text(&git_dir.join("commondir")) else {
+            return Some(ancestor.to_path_buf());
+        };
+        let common = lexical(&git_dir.join(common.trim()));
+        let root = common.parent().filter(|root| common.file_name().is_some_and(|n| n == ".git") && asked(root))?;
+        return root.join(".git").is_dir().then(|| root.to_path_buf());
+    }
+    None
+}
+
+/// Claude Code keeps one memory per git repository: a session in a work tree
+/// or in a subfolder reads the memory of the main work tree, which is about
+/// another folder than its own. Each such session folder is named on the
+/// notes it reads (`shared_with`), so its pane lists them. Qwen Code's
+/// memories are left as they are: how it names a work tree's is not known.
+fn share_memory(entries: &mut [AgentEntry], session_dirs: &[PathBuf], home: &Path) {
+    // The session folders are resolved paths (`session_folders`), so the home folder they are held against is too
+    let real_home = canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    let mut readers: HashMap<PathBuf, Vec<String>> = HashMap::new();
+    for dir in session_dirs {
+        if let Some(root) = repo_root(dir, &real_home).filter(|root| root != dir) {
+            readers.entry(root).or_default().push(dir.to_string_lossy().into_owned());
+        }
+    }
+    if readers.is_empty() {
+        return;
+    }
+    let claude = home.join(Tool::Claude.dir_name()).join("projects");
+    for entry in entries.iter_mut().filter(|e| e.kind == Kind::Memory && Path::new(&e.path).starts_with(&claude)) {
+        if let Some(shared) = entry.folder.as_deref().and_then(|folder| readers.get(Path::new(folder))) {
+            entry.shared_with = shared.clone();
+        }
+    }
+}
+
 /// All agent files: the agents' own folders, then the session folders.
 pub fn scan(opened_dirs: &[PathBuf]) -> Vec<AgentEntry> {
     let mut out = Vec::new();
     scan_user(&mut out);
+    if let Some(home) = dirs::home_dir() {
+        share_memory(&mut out, opened_dirs, &home);
+    }
     let mut visited = HashSet::new();
     let mut budget = MAX_PROJECT_DIRS;
     for dir in opened_dirs {
@@ -1138,6 +1266,102 @@ mod tests {
         let plain = parse_header("Intro\n\n# Plan: ship it\n");
         assert_eq!(plain.name, None);
         assert_eq!(plain.heading.as_deref(), Some("Plan: ship it"));
+    }
+
+    /// MCR-462: a memory note says its type under `metadata` (earlier notes at
+    /// the top level), and its description is a YAML scalar: the quotes and
+    /// their escapes are not part of the text
+    #[test]
+    fn a_memory_note_has_a_type_and_an_unescaped_description() {
+        let note = parse_header("---\nname: one-list\ndescription: \"Jira \\\"To Do\\\" often means built, C:\\\\x, caf\\u00e9\"\nmetadata:\n  node_type: memory\n  type: reference\n  originSessionId: da0f70ec\n---\n\nBody\n");
+        assert_eq!(note.memory_type.as_deref(), Some("reference"));
+        assert_eq!(note.description.as_deref(), Some("Jira \"To Do\" often means built, C:\\x, caf\\u00e9"));
+        assert_eq!(parse_header("---\nname: Old note\ntype: feedback\n---\n").memory_type.as_deref(), Some("feedback"));
+        // Not a type of Claude Code's, a `type` under another key, and one in the text: none
+        assert_eq!(parse_header("---\nmetadata:\n  type: x\n---\n").memory_type, None);
+        assert_eq!(parse_header("---\nhooks:\n  type: project\n---\n").memory_type, None);
+        assert_eq!(parse_header("type: user\n").memory_type, None);
+        assert_eq!(unquote("'it''s'"), "it's");
+        assert_eq!(unquote("\""), "\"");
+        assert_eq!(unquote("\u{e9}"), "\u{e9}");
+
+        // Only a memory carries it: a skill's `type` is its own business
+        let dir = std::env::temp_dir().join(format!("mdviewer-memory-type-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("note.md");
+        fs::write(&file, "---\nname: note\nmetadata:\n  type: project\n---\n").unwrap();
+        assert_eq!(make_entry(&file, Kind::Memory, String::new(), "user").memory_type.as_deref(), Some("project"));
+        assert_eq!(make_entry(&file, Kind::Skill, String::new(), "user").memory_type, None);
+        let json = serde_json::to_value(make_entry(&file, Kind::Memory, String::new(), "user")).unwrap();
+        assert_eq!(json["memoryType"], "project");
+        assert!(json.get("sharedWith").is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-462: Claude Code keeps one memory per repository, so a session in
+    /// a work tree or a subfolder reads the main work tree's. Told from
+    /// `.git` alone, and never for a path outside the home folder
+    #[test]
+    fn a_work_tree_and_a_subfolder_read_the_memory_of_the_main_work_tree() {
+        let home = std::env::temp_dir().join(format!("mdviewer-shared-memory-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+        let home = canonicalize(&home).unwrap();
+        let repo = home.join("work").join("app");
+        let tree = repo.join(".claude").join("wt").join("fix");
+        fs::create_dir_all(repo.join(".git").join("worktrees").join("fix")).unwrap();
+        fs::create_dir_all(repo.join("src").join("deep")).unwrap();
+        fs::create_dir_all(&tree).unwrap();
+        fs::write(repo.join(".git/worktrees/fix/commondir"), "../..\n").unwrap();
+        fs::write(tree.join(".git"), format!("gitdir: {}\n", repo.join(".git/worktrees/fix").display())).unwrap();
+        assert_eq!(repo_root(&repo, &home), Some(repo.clone()));
+        assert_eq!(repo_root(&repo.join("src/deep"), &home), Some(repo.clone()));
+        assert_eq!(repo_root(&tree, &home), Some(repo.clone()));
+        assert_eq!(repo_root(&home.join("work"), &home), None);
+
+        // A submodule (a git dir without `commondir`) is a repository of its own
+        let module = repo.join("vendor").join("lib");
+        fs::create_dir_all(&module).unwrap();
+        fs::create_dir_all(repo.join(".git/modules/lib")).unwrap();
+        fs::write(module.join(".git"), "gitdir: ../../.git/modules/lib\n").unwrap();
+        assert_eq!(repo_root(&module, &home), Some(module.clone()));
+
+        // A `.git` file that names a place outside the home folder, a guarded one, or no repository: nothing
+        let stray = home.join("work").join("stray");
+        fs::create_dir_all(&stray).unwrap();
+        let mut refused = vec!["/elsewhere/.git/worktrees/x".to_string(), format!("{}/../outside/.git/worktrees/x", home.display())];
+        // The guarded folders are macOS's (`guarded`): Windows lists them freely
+        if !cfg!(windows) {
+            refused.push(format!("{}/Documents/book/.git/worktrees/x", home.display()));
+        }
+        for target in refused {
+            fs::write(stray.join(".git"), format!("gitdir: {target}\n")).unwrap();
+            assert_eq!(repo_root(&stray, &home), None, "{target}");
+        }
+        fs::create_dir_all(home.join("work/fake/x")).unwrap();
+        fs::write(home.join("work/fake/x/commondir"), "../..\n").unwrap();
+        fs::write(stray.join(".git"), format!("gitdir: {}\n", home.join("work/fake/x").display())).unwrap();
+        assert_eq!(repo_root(&stray, &home), None);
+        fs::write(stray.join(".git"), "not a git file\n").unwrap();
+        assert_eq!(repo_root(&stray, &home), None);
+
+        // The notes of the repository name the work tree and the subfolder; another project's and Qwen Code's name none
+        let note = |agent: &str, project: &str, about: &Path| {
+            let file = home.join(agent).join("projects").join(project).join("memory").join("note.md");
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, "---\nname: note\n---\n").unwrap();
+            let mut entry = make_entry(&file, Kind::Memory, String::new(), "user");
+            entry.folder = Some(about.to_string_lossy().into_owned());
+            entry
+        };
+        let mut entries = vec![note(".claude", "app", &repo), note(".claude", "other", &home.join("work/other")), note(".qwen", "app", &repo)];
+        share_memory(&mut entries, &[repo.clone(), tree.clone(), repo.join("src"), stray.clone()], &home);
+        let named = vec![tree.to_string_lossy().into_owned(), repo.join("src").to_string_lossy().into_owned()];
+        assert_eq!(entries[0].shared_with, named);
+        assert!(entries[1].shared_with.is_empty() && entries[2].shared_with.is_empty());
+        assert_eq!(serde_json::to_value(&entries[0]).unwrap()["sharedWith"], serde_json::json!(named));
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[cfg(unix)]

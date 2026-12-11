@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { AgentEntry } from '@lambda-house/agents';
-import { byKind, documentsOf, inFolder, placeOf, sessionDocuments } from './sessionDocs';
+import { byKind, documentsOf, inFolder, isMemoryIndex, memoryOf, memoryTypeLabel, noteLinks, noteSession, placeOf, sessionDocuments, type SessionDoc } from './sessionDocs';
 
 const entry = (path: string, extra: Partial<AgentEntry> = {}): AgentEntry => ({
   path, kind: 'instructions', title: path.split(/[\\/]/).pop()!, description: null, group: 'Claude Code', scope: 'project',
@@ -124,3 +124,92 @@ describe('a session’s agent documents', () => {
     expect(documentsOf([qwenOwn], '/home/me').home).toBe(true);
   });
 });
+
+// MCR-462: Claude Code's memory notes
+describe('a session’s memory', () => {
+  const dir = '/home/me/.claude/projects/-work-repo/memory';
+  const note = (name: string, extra: Partial<SessionDoc> = {}): SessionDoc => ({
+    path: `${dir}/${name}.md`, kind: 'memory', title: name, description: null, group: '~/work/repo', scope: 'user',
+    modified: 1, unread: false, isNew: false, folder: '/work/repo', ...extra,
+  });
+  const index = note('MEMORY', { modified: 9 });
+  const notes = [
+    note('old-feedback', { memoryType: 'feedback', modified: 2 }),
+    index,
+    note('a-reference', { memoryType: 'reference', modified: 5 }),
+    note('new-feedback', { memoryType: 'feedback', modified: 7 }),
+    note('who', { memoryType: 'user', modified: 3 }),
+    note('plain', { modified: 4 }),
+    note('odd', { memoryType: 'diary', modified: 6 }),
+  ];
+
+  it('of the repository’s main work tree is listed in a work tree and a subfolder the backend names, and nowhere else', () => {
+    const tree = '/work/repo/.claude/wt/fix';
+    const shared = notes.map(n => ({ ...n, sharedWith: [tree, '/work/repo/src'] }));
+    const claudeMd = { ...note('x'), path: `${tree}/CLAUDE.md`, kind: 'instructions' as const, scope: 'project' as const, folder: tree };
+    // Not a memory: naming a folder shares nothing
+    const plan = { ...note('plan'), path: '/work/repo/docs/PLAN.md', kind: 'plan' as const, scope: 'project' as const, sharedWith: [tree] };
+    for (const at of [tree, `${tree}/`, '/work/repo/src']) expect(documentsOf([...shared, claudeMd, plan], at, '/home/me').folder).toEqual(at === '/work/repo/src' ? shared : [...shared, claudeMd]);
+    // Without the backend's word a folder above stays out, as before; so does a work tree it did not name
+    expect(documentsOf([...notes, claudeMd], tree, '/home/me').folder).toEqual([claudeMd]);
+    expect(documentsOf(shared, '/work/repo/.claude/wt/other', '/home/me').folder).toEqual([]);
+    expect(documentsOf(shared, '/work/repository', '/home/me').folder).toEqual([]);
+    expect(memoryOf(shared, tree).map(s => s.reads)).toEqual(['shared']);
+  });
+
+  it('has its index apart and its notes by type, newest first, the ones that say no type last', () => {
+    const [store, ...rest] = memoryOf(notes, '/work/repo');
+    expect(rest).toEqual([]);
+    expect(store).toMatchObject({ dir, agent: 'Claude Code', about: '~/work/repo', reads: 'own', index, count: 6 });
+    expect(store.groups.map(g => [g.label, g.entries.map(e => e.title)])).toEqual([
+      ['Feedback', ['new-feedback', 'old-feedback']], ['Reference', ['a-reference']], ['User', ['who']], ['Other notes', ['odd', 'plain']],
+    ]);
+    expect(isMemoryIndex(index)).toBe(true);
+    expect(isMemoryIndex(notes[0])).toBe(false);
+    expect(isMemoryIndex({ ...index, kind: 'instructions' })).toBe(false);
+    expect([memoryTypeLabel(notes[0]), memoryTypeLabel(notes[5]), memoryTypeLabel(notes[6])]).toEqual(['Feedback', '', '']);
+  });
+
+  it('is one list for each memory folder: the folder’s own, then those of folders below it, each agent’s apart', () => {
+    const below = note('n', { path: '/home/me/.claude/projects/-work-repo-sub/memory/deep/n.md', group: '~/work/repo/sub', folder: '/work/repo/sub', memoryType: 'project' });
+    const qwen = note('q', { path: 'C:\\Users\\me\\.qwen\\projects\\c--work-repo\\memory\\q.md', folder: '/work/repo' });
+    const stores = memoryOf([below, qwen, ...notes, entryOf('/work/repo/CLAUDE.md')], '/work/repo');
+    expect(stores.map(s => [s.agent, s.about, s.reads, s.count])).toEqual([['Qwen Code', '~/work/repo', 'own', 1], ['Claude Code', '~/work/repo', 'own', 6], ['Claude Code', '~/work/repo/sub', 'below', 1]]);
+    expect(stores[2].dir).toBe('/home/me/.claude/projects/-work-repo-sub/memory');
+    expect(memoryOf([], '/work/repo')).toEqual([]);
+  });
+
+  it('names other notes as [[name]]: links to the note of that name or file, text where there is none or in code', () => {
+    const titled = note('fresh-validator', { title: 'Fresh validator per round' });
+    const spaced = note('two words');
+    const deep = note('x', { path: `${dir}/sub/deep.md`, title: 'deep' });
+    const elsewhere = note('a-reference', { path: '/home/me/.claude/projects/-work-other/memory/elsewhere.md', title: 'elsewhere' });
+    const all = [...notes, titled, spaced, deep, elsewhere];
+    const from = notes[0];
+    expect(noteLinks('See [[a-reference]] and [[ who ]].', from, all)).toBe('See [a-reference](<a-reference.md>) and [who](<who.md>).');
+    // By the note's name first, then by its file's; a name with a space; a note in a folder below, and back from it
+    expect(noteLinks('[[Fresh validator per round]] [[fresh-validator]] [[two words]] [[deep]]', from, all))
+      .toBe('[Fresh validator per round](<fresh-validator.md>) [fresh-validator](<fresh-validator.md>) [two words](<two words.md>) [deep](<sub/deep.md>)');
+    expect(noteLinks('Up: [[who]]', deep, all)).toBe('Up: [who](<../who.md>)');
+    // A note not written yet, another project's, the index's own lines and plain brackets stay as written
+    for (const text of ['[[not-written-yet]]', '[[elsewhere]]', '- [Title](who.md) — hook', '[[]] [[a|b]] [a-reference]', 'no links at all']) expect(noteLinks(text, from, all)).toBe(text);
+    // Code is not prose
+    const code = 'Run `echo [[who]]` then [[who]]\n\n```sh\n[[ -f who ]] && echo [[who]]\n```\n\n    [[who]]\n\n~~~\n[[who]]\n```\n[[who]]\n~~~\n[[who]]';
+    expect(noteLinks(code, from, all)).toBe('Run `echo [[who]]` then [who](<who.md>)\n\n```sh\n[[ -f who ]] && echo [[who]]\n```\n\n    [[who]]\n\n~~~\n[[who]]\n```\n[[who]]\n~~~\n[who](<who.md>)');
+    // Only a memory's own folder: the same name in a file that is no memory is not a note
+    expect(noteLinks('[[CLAUDE]]', from, [...all, entryOf('/work/repo/CLAUDE.md')])).toBe('[[CLAUDE]]');
+  });
+
+  it('says which session wrote a note, from its frontmatter alone', () => {
+    const text = '---\nname: n\ndescription: "d"\nmetadata:\n  node_type: memory\n  type: feedback\n  originSessionId: 5eaddc54-1ac0-4bd1-a600-6dc361236314\n  modified: 2026-12-06T20:48:57.264Z\n---\n\nBody\n';
+    expect(noteSession(text)).toBe('5eaddc54-1ac0-4bd1-a600-6dc361236314');
+    expect(noteSession(text.replace(/\n/g, '\r\n'))).toBe('5eaddc54-1ac0-4bd1-a600-6dc361236314');
+    expect(noteSession('---\nname: n\n---\n\n  originSessionId: in-the-text\n')).toBe('');
+    expect(noteSession('  originSessionId: no-frontmatter\n')).toBe('');
+    expect(noteSession('---\nmetadata:\n  originSessionId: <script>\n---\n')).toBe('');
+  });
+});
+
+function entryOf(path: string): SessionDoc {
+  return { path, kind: 'instructions', title: path.split('/').pop()!, description: null, group: 'Claude Code', scope: 'project', modified: 1, unread: false, isNew: false, folder: '/work/repo' };
+}

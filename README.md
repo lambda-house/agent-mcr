@@ -8,7 +8,7 @@
 - **Live.** Claude Code, Codex, Qwen Code and shell terminals running inside the app. They keep running when the app quits. Each shows what it is doing (working, idle, waiting for you), and the ones waiting for you are listed on top and raise a macOS notification. An earlier Claude Code, Codex or Qwen Code session can be resumed here.
 - **Supervisor.** A Supervisor session in the app, or an outside agent you allowed, creates and resumes sessions, gives them tasks and follows the results through an MCP server (below). It cannot answer permission prompts: those are yours.
 - **Between sessions.** Every hosted agent gets the `mcr` tools: see its peers and their roles, message them, report to you that it needs you or that a piece of work is done, and leave notes for later sessions on a bulletin board.
-- **Documents.** The agents' own Markdown (instructions, rules, memory, plans, skills) by the folder their sessions work in, with what changed since you last read it.
+- **Memory.** Beside a session: the memory notes Claude Code keeps for its folder (the index, then the notes by type, also in a git work tree), then the agents' other Markdown (instructions, rules, plans, skills), with what changed since you last read it.
 - **Planned.** A dependency graph, a git worktree per session, and memory shared between agents.
 
 ## How it is built

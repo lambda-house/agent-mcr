@@ -270,6 +270,12 @@
 .hs-docs-view { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
 .hs-docs-place { margin-left: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
 .hs-docs-content.document-content { flex: 1 1 auto; min-height: 0; padding: 10px 4px 16px; }
+/* Memory (MCR-462): one memory folder after another, and what a note says of itself above its text */
+.hs-docs-store + .hs-docs-store { margin-top: 8px; padding-top: 6px; border-top: 1px dashed var(--line); }
+.hs-docs-about { flex: 0 0 auto; padding: 6px 4px 8px; border-bottom: 1px solid var(--line); line-height: 1.4; }
+.hs-docs-about p { margin: 0 0 4px; }
+.hs-docs-about p:last-child { margin-bottom: 0; }
+.hs-docs-type { display: inline-block; margin-right: 6px; padding: 0 5px; border-radius: 3px; background: var(--accent-bg); color: var(--accent); font-size: 10px; font-weight: 600; }
 
 /* Shell commands an agent has running: rows under it, like subagents */
 .hs-list ul.hs-shells li { align-items: center; color: var(--accent); }

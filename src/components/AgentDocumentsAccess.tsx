@@ -9,10 +9,10 @@ import { documentWindowPath } from '../utils/documentWindow';
 // Reading the agents' documents (the agent workspace grant, src-tauri's
 // `enable_agent_workspace`) in Settings, beside session access: the one place
 // where it is turned off, and where it can be turned on too (behind the same
-// native dialog as a session's Documents pane). The
+// native dialog as a session's Memory pane). The
 // grant's off switch is one step away wherever it can be turned on.
 
-/** Where the off switch is, for the text of the Documents pane. */
+/** Where the off switch is, for the text of the Memory pane. */
 export const AGENT_DOCUMENTS_SETTING = 'Settings → Session access';
 /** The Settings tab it is drawn in: the journal's, which holds session and agent access. */
 export const AGENT_DOCUMENTS_TAB = 'session-access';
@@ -29,7 +29,7 @@ export default function AgentDocumentsAccess() {
   }, [available]);
   const act = (step: Promise<void>) => { setError(''); step.catch(e => setError(errorText(e))); };
   return (
-    <SettingsSection title="Agent documents" description="The instructions, rules, memory, plans, skills and commands coding agents keep, shown in the Documents pane beside a session's terminal. Settings, keys and transcripts are never read.">
+    <SettingsSection title="Agent documents" description="The instructions, rules, memory, plans, skills and commands coding agents keep, shown in the Memory pane beside a session's terminal. Settings, keys and transcripts are never read.">
       <div className="settings-card">
         <SettingRow
           label={enabled ? 'Reading is on' : 'Reading is off'}
