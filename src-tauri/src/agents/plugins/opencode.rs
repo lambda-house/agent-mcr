@@ -5,7 +5,7 @@ use super::super::sh;
 #[cfg(any(unix, test))]
 use super::super::Launch;
 use super::super::{Adapter, Interrupt};
-use super::super::envelope::{Conversation, Envelope, History, Install, Intake, Kind, Screen, Mcp, Note, Prompt, Signals, State, Store, Surface, UnderRoot};
+use super::super::envelope::{Conversation, Envelope, Guard, History, Install, Intake, Kind, Screen, Mcp, Note, Prompt, Rung, Signals, State, Store, Surface, Tools, UnderRoot};
 use super::super::Expresses;
 use crate::features::Channel;
 #[cfg(test)]
@@ -19,7 +19,9 @@ pub struct OpenCode;
 /// (`OPENCODE_HOOK`), its config in the environment. OpenCode sets
 /// `OPENCODE_SESSION_ID` for the commands its shell tool runs: an `opencode`
 /// such a command starts inherits the config, plugin and all, and its
-/// conversation is not the session's
+/// conversation is not the session's. Its rungs are words of ours, as
+/// OpenCode has no modes: each is a `permission` block in its config
+/// (`permission`, MCR-407); `--auto` is never one
 pub static ENVELOPE: Envelope = Envelope {
     id: "opencode",
     label: "OpenCode",
@@ -30,7 +32,26 @@ pub static ENVELOPE: Envelope = Envelope {
     channel: Channel::Beta,
     signals: Signals { state: State::None, prompt: Prompt::None, conversation: Conversation::Hook(crate::agents::OPENCODE_HOOK), empty_box: false, faint_placeholder: false, child_dialogs_outlive_turn: false, nested: Some(NESTED), title_prefix: None },
     intake: Intake { mcp: Mcp::Env, note: Note::Prompt },
-    surface: Surface { expresses: Expresses::NONE, bare_mode: None, under_root: UnderRoot::Nothing, private_tmp: false, supervision: false },
+    surface: Surface {
+        expresses: Expresses::NONE,
+        rungs: &[("read-only", Rung::ReadOnly), ("ask", Rung::Ask), ("edit", Rung::Edit)],
+        bare: Some(Rung::Edit),
+        // A profile's own lists are not passed: its permission keys and
+        // patterns are not Claude Code's rules
+        tools: Tools::NONE,
+        // Not by name: OpenCode asks for no MCP tool, and the block sets none
+        mcp_preapprove: false,
+        // Best-effort, not guaranteed: a project's agent rules can widen it
+        // and an in-folder write is not reliably denied (MCR-442)
+        guard: Guard::PermissionBestEffort,
+        sandbox: false,
+        private_tmp: false,
+        // A role from before MCR-407 has no mode: it runs on edit
+        mode_optional: true,
+        promotes_under_root: &[],
+        under_root: UnderRoot::Nothing,
+        supervision: false,
+    },
     inference: &[crate::inference::Api::OpenaiChat],
     // Its CLI resumes by `--session ses_…`, but the harness takes only UUID
     // ids at the launch builders and in the service's lookup, so a resume
@@ -67,6 +88,7 @@ impl Adapter for OpenCode {
     #[cfg(any(windows, test))]
     fn windows_line(&self, l: &super::super::Launch, _task: Option<&str>) -> Result<Vec<String>, String> {
         checked(l)?;
+        guard_dir(l)?;
         let mut args: Vec<String> = ["opencode", "--standalone"].into_iter().map(str::to_owned).collect();
         if let Some(id) = l.resume {
             args.extend(["--session".into(), id.to_owned()]);
@@ -83,6 +105,8 @@ impl Adapter for OpenCode {
             l.endpoint_home()?;
         }
         checked(l)?;
+        // A config folder its patterns cannot name refuses the launch (MCR-407 P1-3)
+        guard_dir(l)?;
         // OpenCode opens a session in the folder it stored, wherever it was
         // moved since (its UI reconnects to `location.directory`), whose
         // config was never checked: no session is continued on an endpoint
@@ -90,7 +114,20 @@ impl Adapter for OpenCode {
         if l.inference.is_some() && l.resume.is_some() {
             return Err("OpenCode continues a session in the folder it stored, which was not checked for this endpoint. Start a new session instead".into());
         }
-        let mut cmd = format!("{}{base} --standalone", super::super::exec_words(l, &self.env(l))?);
+        // The config is given to OpenCode by an absolute `env`, after the
+        // login shell's startup files: an assignment no variable of the
+        // shell's can block (a startup file may export its own and make it
+        // readonly, and a failed `export` would still run OpenCode with
+        // theirs), so a config the person's startup sets never stands in
+        // for the launch's (MCR-407 P1-2, review round 2). It holds no
+        // secret: the servers' commands, the plugin, the permission block,
+        // and an endpoint's address with the fixed key word. An endpoint
+        // launch passes it to `env -i` (`exec_words`)
+        let exec = match l.inference {
+            Some(_) => super::super::exec_words(l, &self.env(l))?,
+            None => format!("exec /usr/bin/env {CONFIG_VAR}={} ", sh(&config(l).to_string())),
+        };
+        let mut cmd = format!("{exec}{base} --standalone");
         if let Some(id) = l.resume { cmd += &format!(" --session {}", sh(id)); }
         if let Some(t) = cli_prompt(l) { cmd += &format!(" --prompt {}", sh(&t)); }
         Ok(cmd)
@@ -148,6 +185,22 @@ impl Adapter for OpenCode {
     /// The plugin's file, as `Launch::settings`: `config` names its folder
     fn file_names(&self, _supervisor: bool, _memory: bool) -> (&'static str, &'static str) {
         (PLUGIN, "")
+    }
+    /// Its rung goes into its config (`permission`), nothing onto the line:
+    /// a profile sets its rung and, with an endpoint, the endpoint's model;
+    /// nothing else
+    fn profile_words(&self, p: &crate::profiles::AgentProfile) -> Result<Vec<String>, String> {
+        let i = &p.inference;
+        // Of deny rules only the harness's push and merge denies, which
+        // `permission` writes as shell patterns (MCR-407 P2-9)
+        let own_denies = p.tools.deny.iter().any(|r| shell_pattern(r).is_none());
+        if (i.model.is_some() && i.endpoint.is_none()) || i.fallback_model.is_some() || i.effort.is_some() || own_denies || p.tools.only.is_some() {
+            return Err("opencode takes no model of its own, effort or tool list from a profile".into());
+        }
+        match ENVELOPE.surface.rung_of_mode(p.permissions.mode.as_deref()) {
+            Some(r) if r < Rung::Auto => Ok(Vec::new()),
+            _ => Err("opencode takes read-only, ask or edit".into()),
+        }
     }
 }
 
@@ -223,6 +276,96 @@ fn checked(l: &super::super::Launch) -> Result<(), String> {
     }
 }
 
+/// The launch's rung as OpenCode's `permission` block (MCR-407), probed
+/// with OpenCode 2.4.5 against a local listener on 10 Dec 2026:
+///
+/// - `edit` (its write and edit tools): `deny` on the read-only rung (the
+///   tools are then gone), `ask` on the ask rung, `allow` on the edit rung;
+/// - `bash` and `shell` (2.4.5 names the tool `shell`, `bash` is its older
+///   name and an alias; both are set) and `webfetch` (Code Mode's `fetch`
+///   obeys it too): `ask` on every rung, as D7 keeps commands and the
+///   network with the operator;
+/// - `external_directory`: `ask` on every rung. Without it OpenCode wrote a
+///   file outside the session's folder unasked;
+/// - the guard (`config_guard`'s folder): `<config dir>/**` is denied for
+///   `edit`, after `*`, as the last matching pattern wins. Unix only, as the
+///   other guards. `allow` never stands without it: where no deny can be
+///   written (Windows, no config folder) the edit rung asks; a folder its
+///   patterns cannot name refuses the launch (`guard_dir`, MCR-407 P1-3).
+///
+/// - below a delivering lead (MCR-136), the push and merge denies the
+///   lead's executors get (`profiles::NO_DELIVERY_DENIES`, lowered into the
+///   profile by `lower_of`) deny those commands in `bash` and `shell`,
+///   after `*` (`shell_pattern`; the probe denied `git push --force*` so).
+///   Best-effort, as every deny rule: the boundary is branch protection.
+///
+/// This block is merged over the person's own and the project's config
+/// and wins where both name a key (a project `opencode.json` allowing
+/// `shell` still asked); a pattern of theirs that ours does not name stays.
+///
+/// Best-effort, not guaranteed (`Guard::PermissionBestEffort`; owner, 11
+/// Dec 2026, MCR-442): OpenCode 2.4.5 appends each agent's own permission
+/// rules after this block, so a project's rules for its Build agent can
+/// widen any rung, read-only included; and it evaluates a write inside the
+/// session's folder by its relative path, which the absolute deny of the
+/// config folder does not match. Neither is fixed here
+pub fn permission(l: &super::super::Launch) -> Value {
+    let rung = l.rung_word().and_then(|w| ENVELOPE.surface.rung(w)).unwrap_or(Rung::Ask);
+    let action = match rung {
+        Rung::ReadOnly => "deny",
+        Rung::Edit => "allow",
+        Rung::Ask | Rung::Auto => "ask",
+    };
+    let edit = match guard_dir(l) {
+        // In this order: OpenCode takes the last pattern that matches
+        Ok(Some(d)) => {
+            let mut m = serde_json::Map::new();
+            m.insert("*".into(), json!(action));
+            m.insert(format!("{d}/**"), json!("deny"));
+            Value::Object(m)
+        }
+        // Never `allow` without the deny
+        _ => json!(if action == "allow" { "ask" } else { action }),
+    };
+    // In this order too: the commands denied after `*` (serde_json orders
+    // the keys, and `*` sorts before every pattern here)
+    let denied: Vec<String> = l.line_profile().map(|p| p.tools.deny.iter().filter_map(|r| shell_pattern(r)).collect()).unwrap_or_default();
+    let shell = if denied.is_empty() {
+        json!("ask")
+    } else {
+        let mut m = serde_json::Map::new();
+        m.insert("*".into(), json!("ask"));
+        for d in denied {
+            m.insert(d, json!("deny"));
+        }
+        Value::Object(m)
+    };
+    json!({ "edit": edit, "bash": shell.clone(), "shell": shell, "webfetch": "ask", "external_directory": "ask" })
+}
+
+/// A push or merge deny of the harness's (`profiles::NO_DELIVERY_DENIES`,
+/// Claude Code's `Bash(<command>:*)`) as an OpenCode shell pattern: the
+/// command, then anything (`git push*`). None for any other rule: a
+/// profile's own rules are not OpenCode's patterns
+fn shell_pattern(rule: &str) -> Option<String> {
+    if !crate::profiles::NO_DELIVERY_DENIES.contains(&rule) {
+        return None;
+    }
+    rule.strip_prefix("Bash(")?.strip_suffix(":*)").map(|command| format!("{command}*"))
+}
+
+/// The config folder the guard denies, in OpenCode's glob syntax: the
+/// plugin's folder's parent (`Launch::settings` is the plugin's file).
+/// `Ok(None)` on Windows or with no settings (`agents::guarded_dir`);
+/// `Err` refuses the launch
+fn guard_dir(l: &super::super::Launch) -> Result<Option<String>, String> {
+    if l.settings.is_empty() {
+        return Ok(None);
+    }
+    let dir = l.settings.strip_suffix(PLUGIN).ok_or("An OpenCode launch names its plugin in Agent MCR's config folder")?;
+    super::super::guarded_dir(Path::new(dir), super::super::OPENCODE_GLOB_REFUSED, "OpenCode")
+}
+
 /// The `mcr` server (and `mcr-memory` while memory is on), started by the
 /// private server below the session, so `peer.rs` finds the session in its
 /// ancestry; the plugin's folder (`plugin`); and the launch's inference
@@ -241,7 +384,7 @@ pub fn config(l: &super::super::Launch) -> Value {
     }
     // OpenCode 2.x keeps its servers under `mcp.servers` (what its own
     // `opencode mcp add` writes; the flat 1.x form is migrated into it)
-    let mut c = json!({ "$schema": "https://opencode.ai/config.json", "mcp": { "servers": mcp } });
+    let mut c = json!({ "$schema": "https://opencode.ai/config.json", "mcp": { "servers": mcp }, "permission": permission(l) });
     // The plugin's folder (`files`); a plugin is loaded from a folder
     if let Some(dir) = std::path::Path::new(l.settings).parent().filter(|_| !l.settings.is_empty()) {
         c["plugins"] = json!([dir.display().to_string()]);
@@ -397,10 +540,12 @@ mod tests {
         let fresh = Launch { profile: "opencode", exe: "/x", inference: Some(&on), home: Some("/h/oc"), cwd: Some("/w"), ..Default::default() };
         let line = OpenCode.command_line("opencode", &fresh).unwrap();
         assert!(line.starts_with("{ \\builtin cd -P -- '/w' 2>/dev/null || \\command cd -P -- '/w'; } && exec /usr/bin/env -i /bin/sh -c ") && line.ends_with(" opencode --standalone"), "{line}");
-        // Without an endpoint: the config through the environment, the line as it was
+        // Without an endpoint: the config through the environment and, after
+        // the shell's startup, as an argument of `/usr/bin/env` (MCR-407 P1-2)
         let plain = Launch { inference: None, ..l };
         assert_eq!(OpenCode.env(&plain).iter().map(|(n, _)| *n).collect::<Vec<_>>(), [CONFIG_VAR]);
-        assert_eq!(OpenCode.command_line("opencode", &plain).unwrap(), "exec opencode --standalone --session 'ses_1'");
+        let config = config(&plain).to_string();
+        assert_eq!(OpenCode.command_line("opencode", &plain).unwrap(), format!("exec /usr/bin/env {CONFIG_VAR}={} opencode --standalone --session 'ses_1'", sh(&config)));
         assert!(OpenCode.takes_mcp());
     }
 }

@@ -298,13 +298,15 @@ function RoleForm({ name, def, info, agents, endpoints: read, file, busy, cleare
     <h4>Permissions</h4>
     {a && (a.modes.length
       ? <Field label="Mode">
-          <select aria-label="Mode" value={p.mode ?? ''} disabled={busy} onChange={e => perm({ mode: e.target.value })}>
-            {!p.mode && <option value="">Choose</option>}
-            {p.mode && !modes.includes(p.mode) && <option value={p.mode}>{p.mode}</option>}
+          <select aria-label="Mode" value={p.mode ?? ''} disabled={busy} onChange={e => perm({ mode: e.target.value || undefined })}>
+            {a.modeOptional && a.bareMode ? <option value="">{a.bareMode} (adapter default)</option> : !p.mode && <option value="">Choose</option>}
+            {/* A saved mode the form does not offer stays shown, to be corrected: never as a choice (MCR-407 P3-11) */}
+            {p.mode && !modes.includes(p.mode) && <option value={p.mode} disabled>{p.mode} (refused)</option>}
             {modes.map(m => <option key={m} value={m}>{m}</option>)}
           </select>
           {supervisor && p.mode === 'plan' && <small className="roles-hint">The Supervisor acts on your requests, so it never starts in plan mode; the file check refuses it. Choose another mode.</small>}
           {supervisor && p.mode === 'auto' && <small className="roles-hint">The Supervisor never runs in auto mode; the file check refuses it. Choose another mode.</small>}
+          {!supervisor && p.mode && !modes.includes(p.mode) && <small className="roles-hint">{p.mode === 'auto' ? 'No role runs in auto mode until its security review (D18a); the file check refuses it.' : `${a.label} has no mode ${p.mode}; the file check refuses it.`} Choose another mode.</small>}
         </Field>
       : <Field label="Mode"><small className="roles-hint">{a.label} is started as its own settings say. A role cannot set how it asks.</small></Field>)}
     {/* The Supervisor never starts in plan mode: it acts on your requests (MCR-318). Not offered for it; a file that sets it is told so (review r11) */}

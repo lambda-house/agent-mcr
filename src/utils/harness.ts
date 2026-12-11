@@ -1,3 +1,4 @@
+import type { AgentGuard } from './agents';
 import { basename } from './paths';
 export { tildePath } from './paths';
 import { Channel, invoke } from '@tauri-apps/api/core';
@@ -64,7 +65,22 @@ export interface RolesView { roles: { name: string; id?: string; fault?: string;
 /** An agent a role can run on, and what it takes */
 export interface RoleAgent {
   id: string; label: string; supervises: boolean; takesTasks: boolean;
-  model: boolean; fallbackModel: boolean; efforts: string[]; modes: string[]; tools: boolean; planFirst: boolean;
+  model: boolean; fallbackModel: boolean; efforts: string[];
+  /** The rung words a role may name, lowest first: never its Auto word, which every role is refused until D18a (MCR-407; an older service still sends it) */
+  modes: string[];
+  /** Takes deny rules */
+  tools: boolean;
+  /** Takes a list of the only tools it has; absent from an older service: as `tools` */
+  toolsOnly?: boolean;
+  /** The mode its bare line starts in; absent from an older service */
+  bareMode?: string | null;
+  /** A role may leave its mode out and runs on `bareMode` (OpenCode, Antigravity; MCR-407) */
+  modeOptional?: boolean;
+  /** The modes that on this system still ask before each edit (OpenCode's edit on Windows, MCR-407); absent from an older service: none */
+  editAsks?: string[];
+  /** How the config folder's guard reaches it; `permissionBestEffort` promises nothing (MCR-442); absent from an older service */
+  guard?: AgentGuard;
+  planFirst: boolean;
   /** The endpoint APIs it speaks (MCR-408); absent from an older service: none */
   inference?: InferenceApi[];
 }

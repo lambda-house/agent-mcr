@@ -36,8 +36,10 @@ pub fn matching_root(
     supervisor: bool,
 ) -> Result<RootMatch, String> {
     let mut matched = RootMatch::default();
-    // Only an agent whose envelope says what a root does to it (MCR-405)
-    if crate::agents::adapter(adapter).envelope().surface.under_root == crate::agents::envelope::UnderRoot::Nothing || supervisor {
+    // Only an agent whose envelope says what a root does to it (MCR-405):
+    // a rung it promotes (MCR-407) or its sandbox
+    let surface = crate::agents::adapter(adapter).envelope().surface;
+    if (surface.under_root == crate::agents::envelope::UnderRoot::Nothing && surface.promotes_under_root.is_empty()) || supervisor {
         return Ok(matched);
     }
     let path = config_dir.join(CONFIG);
