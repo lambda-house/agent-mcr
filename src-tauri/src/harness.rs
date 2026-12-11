@@ -19,6 +19,7 @@ use crate::peer;
 use crate::memory::{self, Memory};
 use crate::slack::{self, Slack};
 use crate::harness_perf::Perf;
+use crate::launch_gate::{self, Channel};
 use crate::agents::{adapter, is_uuid, known_adapter, modified_ms, sh, Interrupt, adapters, profiles};
 use crate::runner::{self, lock, now_ms, Client, Unit};
 use crate::session_mcp::{read_frame, Protocol, Server};
@@ -4829,10 +4830,16 @@ pub fn stop_background(dir: &Path, stay_stopped: bool, uninstall: bool) -> Resul
     Ok(())
 }
 
-/// One request to the service.
+/// One request to the service, through the ladder gate (`launch_gate`).
 pub fn call(dir: &Path, req: Value) -> Result<Value, String> {
     ensure(dir)?;
-    Client::connect(&socket(dir))?.call(req)
+    call_through(&launch_gate::Gate::on_disk(&socket(dir), Some(dir), Channel::Control), req)
+}
+
+/// One control request, sent only if `gate` admits it
+fn call_through(gate: &launch_gate::Gate, mut req: Value) -> Result<Value, String> {
+    gate.admit(&mut req)?;
+    Client::connect(&gate.path)?.call(req)
 }
 
 /// A macOS banner under the app's own name; a click on it opens `session` (MCR-180).
@@ -5880,6 +5887,8 @@ impl Harness {
         }
         // The session it will work for (MCR-41): checked before anything is started
         let above = req["supervisor"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+        // Whether it works for a lead that delivers (MCR-136), which no other session does
+        let mut below_delivering_lead = false;
         if let Some(up) = &above {
             let live = sessions.iter().find(|s| s["exit"].is_null() && s["id"] == up.as_str()).ok_or_else(|| format!("No running session {up} to work for"))?;
             if !adapter(live["harness"]["profile"].as_str().unwrap_or("")).is_agent() {
@@ -5893,10 +5902,12 @@ impl Harness {
             // as from executor_create (MCR-406 review r9: the Supervisor is pinned to its role).
             // The pin is read with the store unlocked
             let up_ref = lock(&self.store).sessions.get(up).and_then(|t| t.agent_profile.clone());
-            let up_max = match up_ref {
-                Some(r) => crate::profiles::pinned(&self.dir, &r).map_err(|e| format!("Refused: the profile of the session it would work for cannot be read ({e})"))?.profile.limits.max_executors,
+            let up_profile = match up_ref {
+                Some(r) => Some(crate::profiles::pinned(&self.dir, &r).map_err(|e| format!("Refused: the profile of the session it would work for cannot be read ({e})"))?.profile),
                 None => None,
             };
+            let up_max = up_profile.as_ref().and_then(|p| p.limits.max_executors);
+            below_delivering_lead = live["meta"]["role"] != "supervisor" && up_profile.as_ref().is_some_and(|p| p.delivers());
             let store = lock(&self.store);
             if store.chain(up).len() + 1 > MAX_DEPTH {
                 return Err(format!("Refused: more than {MAX_DEPTH} levels of supervisors"));
@@ -6162,6 +6173,7 @@ impl Harness {
             inference: inference.as_ref(),
             home: endpoint_home_text.as_deref(),
             cwd: Some(&dir_text),
+            below_delivering_lead,
         };
         // What the session's plan bit begins as: the mode this start is in
         let planning = install.is_none() && launch.starts_in_plan();
@@ -8658,6 +8670,9 @@ impl Harness {
                 // Which program file it runs: the app restarts another build (MCR-251 S3)
                 "build": crate::upgrade::build(),
                 "exe": std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(),
+                // Every launch carries the ladder's guards (MCR-407): what the
+                // gate of every client of this build asks (`launch_gate`)
+                "ladder": crate::agents::envelope::LADDER,
             })),
             // The service's own counters (MCR-330): numbers and line numbers only
             "stats" => Ok(json!({ "stats": self.perf.stats() })),
@@ -9901,7 +9916,10 @@ struct BridgeState {
 /// An agent's stdio ⇄ the service, kept across a service restart: the bridge
 /// reconnects, replays the MCP handshake and fails the calls that were in
 /// flight, so the agent keeps its tools instead of losing the server.
-fn bridge<R: Read + Send + 'static, W: Write + Send + 'static>(input: R, output: W, retry: Duration, connect: impl Fn() -> Result<Stream, String>) -> Result<(), String> {
+///
+/// Every request passes `gate` first (MCR-407 review round 3, P1): one it
+/// refuses is answered here as the tool's error and never reaches the service.
+fn bridge<R: Read + Send + 'static, W: Write + Send + 'static>(input: R, output: W, retry: Duration, gate: launch_gate::Gate, connect: impl Fn() -> Result<Stream, String>) -> Result<(), String> {
     let state = Arc::new((Mutex::new(BridgeState::default()), Condvar::new()));
     let output = Arc::new(Mutex::new(output));
     let emit = |output: &Mutex<W>, line: &[u8]| {
@@ -9909,6 +9927,8 @@ fn bridge<R: Read + Send + 'static, W: Write + Send + 'static>(input: R, output:
         let _ = out.write_all(line).and_then(|_| out.flush());
     };
     let failed = |id: &str, message: &str| format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":-32000,\"message\":{}}}}}\n", json!(message)).into_bytes();
+    // A tool call the gate refused: the tool's error, as the service gives one
+    let refused = |id: &str, why: &str| format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{}}}\n", json!({"content": [{"type": "text", "text": why}], "isError": true})).into_bytes();
     let mut socket = connect()?;
     lock(&state.0).stream = Some(socket.try_clone().map_err(|e| e.to_string())?);
 
@@ -9921,8 +9941,18 @@ fn bridge<R: Read + Send + 'static, W: Write + Send + 'static>(input: R, output:
             if (&mut input).take(max + 1).read_until(b'\n', &mut line).is_err() || line.is_empty() || line.len() as u64 > max || line.last() != Some(&b'\n') {
                 break;
             }
-            let frame: Value = serde_json::from_slice(&line).unwrap_or(Value::Null);
+            let mut frame: Value = serde_json::from_slice(&line).unwrap_or(Value::Null);
             let id = (!frame["id"].is_null() && frame["method"].is_string()).then(|| frame["id"].to_string());
+            match gate.admit(&mut frame) {
+                Ok(false) => {}
+                Ok(true) => line = [serde_json::to_vec(&frame).unwrap_or_default(), b"\n".to_vec()].concat(),
+                Err(why) => {
+                    if let Some(id) = &id {
+                        emit(&out, &refused(id, &why));
+                    }
+                    continue;
+                }
+            }
             let mut s = lock(&shared.0);
             match frame["method"].as_str() {
                 Some("initialize") => s.initialize = Some(line.clone()),
@@ -10024,15 +10054,17 @@ fn bridge_to(path: PathBuf, op: &'static str) -> impl Fn() -> Result<Stream, Str
 
 /// `--supervise`: an outside agent's stdio ⇄ the service's supervisor MCP.
 pub fn supervise_bridge(dir: &Path) -> Result<(), String> {
+    let gate = launch_gate::Gate::on_disk(&socket(dir), Some(dir), Channel::Supervise);
     let (dir, connect) = (dir.to_path_buf(), bridge_to(socket(dir), "supervise"));
-    bridge(std::io::stdin(), std::io::stdout(), BRIDGE_RETRY, move || ensure(&dir).and_then(|_| connect()))
+    bridge(std::io::stdin(), std::io::stdout(), BRIDGE_RETRY, gate, move || ensure(&dir).and_then(|_| connect()))
 }
 
 /// `--harness-mcp`: a hosted agent's stdio ⇄ the harness tools. The service
 /// works out which session is calling from this process's ancestry.
 pub fn agent_bridge(dir: &Path) -> Result<(), String> {
     let path = std::env::var("AGENT_MCR_HARNESS").map(PathBuf::from).unwrap_or_else(|_| socket(dir));
-    bridge(std::io::stdin(), std::io::stdout(), BRIDGE_RETRY, bridge_to(path, "agent"))
+    let gate = launch_gate::Gate::on_disk(&path, Some(dir), Channel::Agent);
+    bridge(std::io::stdin(), std::io::stdout(), BRIDGE_RETRY, gate, bridge_to(path, "agent"))
 }
 
 /// What an `agy` that this harness does not host gets from the plugin's
@@ -10174,7 +10206,7 @@ pub fn plugin_bridge(dir: Option<&Path>) -> Result<(), String> {
     match plugin_hosted(std::env::var_os("AGENT_MCR_HARNESS").map(PathBuf::from), dir, HOSTED_WAIT) {
         // The bridge's connection tries for as long as the question did: a
         // service restarted between the two is waited for (review r1, 5)
-        Some(path) => bridge(std::io::stdin(), std::io::stdout(), BRIDGE_RETRY, move || {
+        Some(path) => bridge(std::io::stdin(), std::io::stdout(), BRIDGE_RETRY, launch_gate::Gate::on_disk(&path, dir, Channel::Agent), move || {
             let mut stream = connect_for_hook(&path, HOSTED_WAIT).ok_or("Harness service unavailable")?;
             ipc::write_line(&mut stream, &json!({ "op": "agent" })).map_err(|e| e.to_string())?;
             Ok(stream)
@@ -10190,7 +10222,7 @@ pub fn plugin_bridge(dir: Option<&Path>) -> Result<(), String> {
 /// which holds the sign-in. The bridge carries no credential and starts nothing.
 pub fn memory_bridge(dir: &Path) -> Result<(), String> {
     let path = std::env::var("AGENT_MCR_HARNESS").map(PathBuf::from).unwrap_or_else(|_| socket(dir));
-    bridge(std::io::stdin(), std::io::stdout(), BRIDGE_RETRY, bridge_to(path, "memory"))
+    bridge(std::io::stdin(), std::io::stdout(), BRIDGE_RETRY, launch_gate::Gate::on_disk(&path, Some(dir), Channel::Memory), bridge_to(path, "memory"))
 }
 
 /// `--harness-tool <name> [json]`: one harness tool call from a shell, for a
@@ -10208,26 +10240,19 @@ pub fn tool_cli(dir: &Path, name: &str, arguments: Option<String>, supervisor: b
         return Err("The arguments must be a JSON object".into());
     }
     let path = std::env::var("AGENT_MCR_HARNESS").map(PathBuf::from).unwrap_or_else(|_| socket(dir));
-    let stream = Stream::connect(path).map_err(|e| format!("Harness service unavailable: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(MAX_WAIT + 30)));
-    let mut writer = stream.try_clone().map_err(|e| e.to_string())?;
-    let mut reader = BufReader::new(stream);
-    let mut send = |v: Value| ipc::write_line(&mut writer, &v).map_err(|e| e.to_string());
-    let mut receive = || -> Result<Value, String> {
-        let mut line = String::new();
-        reader.read_line(&mut line).map_err(|e| e.to_string())?;
-        serde_json::from_str(&line).map_err(|_| "The harness service closed the connection".to_string())
-    };
-    send(json!({"op": if supervisor { "supervise" } else { "agent" }, "cli": true}))?;
-    send(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "clientInfo": {"name": "agent-mcr-cli"}, "capabilities": {}}}))?;
-    receive()?;
-    send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))?;
-    send(if name == "tools_list" {
+    let gate = launch_gate::Gate::on_disk(&path, Some(dir), if supervisor { Channel::Supervise } else { Channel::Agent });
+    tool_through(&gate, name, arguments)
+}
+
+/// One tool call over `gate`'s connection kind, sent only if it admits it
+fn tool_through(gate: &launch_gate::Gate, name: &str, arguments: Value) -> Result<String, String> {
+    let mut call = if name == "tools_list" {
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
     } else {
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": name, "arguments": arguments}})
-    })?;
-    let reply = receive()?;
+    };
+    gate.admit(&mut call)?;
+    let reply = launch_gate::tool_once(&gate.path, gate.channel.op(), &call, Duration::from_secs(MAX_WAIT + 30))?;
     if let Some(message) = reply["error"]["message"].as_str() {
         return Err(message.to_string());
     }
@@ -11491,6 +11516,8 @@ mod tests {
         assert!(h.control(&json!({"op": "settings"})).unwrap()["storeNotice"].is_null());
         // The app's gate reads this (MCR-407 P1-1): additive, never removed
         assert_eq!(h.control(&json!({"op": "settings"})).unwrap()["ladder"], crate::agents::envelope::LADDER);
+        // What the gate of every client asks: a `hello` any caller may send (review round 3, P1)
+        assert_eq!(h.control(&json!({"op": "hello"})).unwrap()["ladder"], crate::agents::envelope::LADDER);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -13363,6 +13390,7 @@ mod tests {
                         let mut sessions = vec![
                             json!({"id": "root", "cwd": folder, "meta": {"profile": "claude", "role": "supervisor"}}),
                             json!({"id": "bare", "cwd": folder, "meta": {"profile": "claude"}}),
+                            json!({"id": "dlead", "cwd": folder, "meta": {"profile": "claude"}}),
                             // Ended already, so a restart starts it again without a hangup
                             json!({"id": "old", "cwd": folder, "exit": 0, "meta": {"profile": "claude"}}),
                         ];
@@ -13468,6 +13496,34 @@ mod tests {
         });
         let out = h.tool("session_restart", &json!({"session": "old"})).unwrap();
         assert!(launched(out["id"].as_str().unwrap()).delivers());
+
+        // MCR-407 review round 3, P2-3: an OpenCode session the Supervisor
+        // starts for a delivering lead, bare or from a custom role, is denied
+        // push and merge in the permission block the runner is sent; for a
+        // lead that does not deliver they stay with the operator's prompt
+        h.update(|s| {
+            s.sessions.insert("dlead".into(), Tracked { profile: "claude".into(), state: "idle".into(), cwd: cwd.clone(), agent_profile: Some(lead.reference()), ..Tracked::default() });
+        });
+        let mut roles = crate::roles::parse(&std::fs::read_to_string(dir.join(crate::roles::FILE)).unwrap_or_else(|_| crate::roles::SEED.to_string())).unwrap();
+        roles.roles.insert("watch".into(), serde_yaml::from_str("agent: opencode\n").unwrap());
+        std::fs::write(dir.join(crate::roles::FILE), crate::roles::render(&roles).unwrap()).unwrap();
+        let shell_of = |id: &str| {
+            let spawn = spawned.lock().unwrap().iter().find(|r| r["id"] == id).cloned().unwrap();
+            let line = spawn["argv"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect::<Vec<_>>().join(" ");
+            let config = line.split("OPENCODE_CONFIG_CONTENT='").nth(1).and_then(|rest| rest.split("' opencode").next()).unwrap_or_else(|| panic!("{line}"));
+            let config: Value = serde_json::from_str(config).unwrap();
+            assert_eq!(config["permission"]["bash"], config["permission"]["shell"]);
+            config["permission"]["shell"].clone()
+        };
+        let denied = json!({"*": "ask", "git push*": "deny", "gh pr merge*": "deny"});
+        for profile in ["opencode", "custom@watch"] {
+            let out = h.tool("session_create", &json!({"profile": profile, "cwd": cwd, "supervisor": "dlead"})).unwrap();
+            assert_eq!(shell_of(out["id"].as_str().unwrap()), denied, "{profile}");
+            let out = h.tool("session_create", &json!({"profile": profile, "cwd": cwd, "supervisor": "bare"})).unwrap();
+            assert_eq!(shell_of(out["id"].as_str().unwrap()), json!("ask"), "{profile}");
+            let out = h.tool("session_create", &json!({"profile": profile, "cwd": cwd})).unwrap();
+            assert_eq!(shell_of(out["id"].as_str().unwrap()), json!("ask"), "{profile}");
+        }
 
         let mut stream = Stream::connect(dir.join("runner.sock")).unwrap();
         writeln!(stream, "{}", json!({"op": "stop-test"})).unwrap();
@@ -15753,7 +15809,8 @@ mod tests {
         let (mut agent, input) = Stream::pair().unwrap();
         let (output, from_bridge) = Stream::pair().unwrap();
         let mut from_bridge = BufReader::new(from_bridge);
-        std::thread::spawn(move || bridge(input, output, Duration::from_secs(10), bridge_to(path, "memory")));
+        let gate = launch_gate::Gate::on_disk(&path, None, Channel::Memory);
+        std::thread::spawn(move || bridge(input, output, Duration::from_secs(10), gate, bridge_to(path, "memory")));
         let line = |r: &mut BufReader<Stream>| { let mut l = String::new(); r.read_line(&mut l).unwrap(); serde_json::from_str::<Value>(&l).unwrap() };
         let (first, _) = listener.accept().unwrap();
         let mut service = BufReader::new(first.try_clone().unwrap());
@@ -15772,6 +15829,136 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A service of an earlier build, for the ladder gate's tests: its
+    /// `hello` names no ladder. It answers each control request on its
+    /// connection, and each MCP request of an `agent` or `supervise`
+    /// connection: `whoami` as a session of `own`, `session_status` from
+    /// `sessions`, any other tool as started. Every line it is sent goes to
+    /// the receiver with its connection's first word, before it answers
+    fn earlier_service(path: &Path, own: &'static str, sessions: Value) -> std::sync::mpsc::Receiver<(String, Value)> {
+        let listener = Listener::bind(path).unwrap();
+        let (heard, lines) = std::sync::mpsc::channel::<(String, Value)>();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                let (heard, sessions) = (heard.clone(), sessions.clone());
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut writer = stream;
+                    let mut read = || {
+                        let mut line = String::new();
+                        (reader.read_line(&mut line).unwrap_or(0) > 0).then(|| serde_json::from_str::<Value>(&line).unwrap())
+                    };
+                    let Some(first) = read() else { return };
+                    let op = first["op"].as_str().unwrap_or("").to_string();
+                    heard.send((op.clone(), first.clone())).unwrap();
+                    if op != "agent" && op != "supervise" {
+                        let reply = match op.as_str() {
+                            "hello" => json!({"protocol": PROTOCOL, "pid": 1}),
+                            "sessions" => sessions.clone(),
+                            _ => json!({"started": op}),
+                        };
+                        let _ = ipc::write_line(&mut writer, &reply);
+                        return;
+                    }
+                    while let Some(frame) = read() {
+                        heard.send((op.clone(), frame.clone())).unwrap();
+                        if frame["id"].is_null() {
+                            continue;
+                        }
+                        let name = frame["params"]["name"].as_str().unwrap_or("");
+                        let found = sessions["sessions"].as_array().unwrap().iter().find(|s| s["id"] == frame["params"]["arguments"]["session"]);
+                        let result = match (frame["method"].as_str(), name, found) {
+                            (Some("tools/call"), "whoami", _) => json!({"structuredContent": {"profile": own}, "isError": false}),
+                            (Some("tools/call"), "session_status", Some(s)) => json!({"structuredContent": {"profile": s["harness"]["profile"], "roleKind": if s["meta"]["role"] == "supervisor" { "supervisor" } else { "custom" }}, "isError": false}),
+                            (Some("tools/call"), "session_status", None) => json!({"content": [{"type": "text", "text": "No such session"}], "isError": true}),
+                            (Some("tools/call"), name, _) => json!({"structuredContent": {"started": name}, "isError": false}),
+                            _ => json!({}),
+                        };
+                        let _ = ipc::write_line(&mut writer, &json!({"jsonrpc": "2.0", "id": frame["id"], "result": result}));
+                    }
+                });
+            }
+        });
+        lines
+    }
+
+    /// MCR-407 review round 3, P1, P2-2 and P3-6: an updated client sends a
+    /// service of an earlier build no launch of a line the ladder changed,
+    /// on any path: the app allows a bare Codex start, and that Codex
+    /// session's bridge then holds back its bare Qwen executor (answered as
+    /// the tool's error), while an executor of its own kind passes. The
+    /// Supervisor's tool client holds back a restart of a session whose
+    /// stored agent this build does not know. What the service receives is
+    /// checked whole: a resume names the agent of its conversation
+    #[test]
+    fn an_updated_client_sends_an_earlier_service_no_launch_of_a_changed_line() {
+        let dir = socket_test_dir("mcr-407-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("h.sock");
+        let sessions = json!({"sessions": [
+            {"id": "s-codex", "exit": null, "harness": {"profile": "codex"}, "meta": {}},
+            {"id": "s-odd", "exit": null, "harness": {"profile": "mystery"}, "meta": {}},
+        ]});
+        let heard = earlier_service(&path, "codex", sessions);
+        let files: Arc<dyn launch_gate::Files> = Arc::new(crate::launch_gate::tests::Known { transcripts: &[("x-1", "codex"), ("c-1", "claude")], supervisor_role: Some("claude") });
+        let gate = |channel| launch_gate::Gate { path: path.clone(), channel, files: files.clone() };
+        // What reached the service: the first word of each connection, and what was sent on it
+        let received = || heard.try_iter().collect::<Vec<_>>();
+        let launches = |got: &[(String, Value)]| got.iter().filter(|(_, v)| v["op"] == "create" || v["op"] == "restart" || ["executor_create", "session_create", "session_restart"].contains(&v["params"]["name"].as_str().unwrap_or(""))).cloned().collect::<Vec<_>>();
+
+        // The operator starts a bare Codex session in the app
+        let codex = json!({"op": "create", "profile": "codex", "cwd": "/w"});
+        assert_eq!(call_through(&gate(Channel::Control), codex.clone()).unwrap()["started"], "create");
+        assert_eq!(received(), [("hello".to_string(), json!({"op": "hello"})), ("create".to_string(), codex)]);
+        // Neither a Claude resume nor a restart of an agent this build does not know is sent
+        for req in [json!({"op": "create", "resume": "c-1"}), json!({"op": "restart", "id": "s-odd", "force": true}), json!({"op": "create", "profile": "qwen", "cwd": "/w"})] {
+            assert!(call_through(&gate(Channel::Control), req.clone()).unwrap_err().starts_with("Restart the harness service"), "{req}");
+            assert_eq!(launches(&received()), [], "{req}");
+        }
+        // A Codex resume is sent with the agent the gate found for it
+        call_through(&gate(Channel::Control), json!({"op": "create", "resume": "x-1"})).unwrap();
+        assert_eq!(launches(&received()), [("create".to_string(), json!({"op": "create", "resume": "x-1", "agent": "codex"}))]);
+
+        // That Codex session's bridge
+        let (mut agent, input) = Stream::pair().unwrap();
+        let (output, from_bridge) = Stream::pair().unwrap();
+        let mut from_bridge = BufReader::new(from_bridge);
+        let (bridged, to) = (gate(Channel::Agent), path.clone());
+        std::thread::spawn(move || bridge(input, output, Duration::from_secs(10), bridged, bridge_to(to, "agent")));
+        let mut ask = |frame: Value| {
+            writeln!(agent, "{frame}").unwrap();
+            let mut line = String::new();
+            from_bridge.read_line(&mut line).unwrap();
+            serde_json::from_str::<Value>(&line).unwrap()
+        };
+        ask(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}));
+        let qwen = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "executor_create", "arguments": {"profile": "qwen", "task": "routine work"}}});
+        let refused = ask(qwen);
+        assert_eq!((refused["id"].clone(), refused["result"]["isError"].clone()), (json!(2), json!(true)));
+        assert!(refused["result"]["content"][0]["text"].as_str().unwrap().starts_with("Restart the harness service: the running one is from an earlier build and would start this Qwen Code session"), "{refused}");
+        let got = received();
+        assert_eq!(launches(&got), [], "the Qwen executor never reaches the service");
+        assert!(got.iter().any(|(op, v)| op == "agent" && v["method"] == "initialize"));
+        // An executor of its own kind passes, as it was sent; the service told the gate the kind
+        let own = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "executor_create", "arguments": {"task": "routine work"}}});
+        assert_eq!(ask(own.clone())["result"]["structuredContent"]["started"], "executor_create");
+        let got = received();
+        assert!(got.iter().any(|(op, v)| op == "agent" && v["params"]["name"] == "whoami"));
+        assert_eq!(launches(&got), [("agent".to_string(), own)]);
+
+        // The Supervisor's tool client
+        let supervise = gate(Channel::Supervise);
+        assert!(tool_through(&supervise, "session_restart", json!({"session": "s-odd"})).unwrap_err().starts_with("Restart the harness service"));
+        assert!(tool_through(&supervise, "session_create", json!({"profile": "opencode", "cwd": "/w"})).unwrap_err().starts_with("Restart the harness service"));
+        assert_eq!(launches(&received()), []);
+        tool_through(&supervise, "session_create", json!({"resume": "x-1"})).unwrap();
+        tool_through(&supervise, "session_restart", json!({"session": "s-codex"})).unwrap();
+        let sent: Vec<Value> = launches(&received()).into_iter().map(|(_, v)| v["params"]["arguments"].clone()).collect();
+        assert_eq!(sent, [json!({"resume": "x-1", "agent": "codex"}), json!({"session": "s-codex"})]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn bridge_survives_a_service_restart() {
         let dir = crate::ipc::test_socket_dir(&format!("mcr-b-{}", runner::random_id()));
@@ -15781,7 +15968,8 @@ mod tests {
         let (mut agent, input) = Stream::pair().unwrap();
         let (output, from_bridge) = Stream::pair().unwrap();
         let mut from_bridge = BufReader::new(from_bridge);
-        std::thread::spawn(move || bridge(input, output, Duration::from_secs(10), bridge_to(path, "agent")));
+        let gate = launch_gate::Gate::on_disk(&path, None, Channel::Agent);
+        std::thread::spawn(move || bridge(input, output, Duration::from_secs(10), gate, bridge_to(path, "agent")));
         let line = |r: &mut BufReader<Stream>| { let mut l = String::new(); r.read_line(&mut l).unwrap(); serde_json::from_str::<Value>(&l).unwrap() };
 
         // First service: handshake, then it dies with a call in flight

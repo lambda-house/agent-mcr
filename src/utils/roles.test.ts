@@ -10,15 +10,19 @@ const agent = (id: string, over: Partial<RoleAgent> = {}): RoleAgent => ({
   modes: id === 'claude' ? ['plan', 'manual', 'acceptEdits', 'auto'] : id === 'codex' ? ['read-only', 'workspace-write'] : id === 'opencode' ? ['read-only', 'ask', 'edit'] : id === 'antigravity' ? ['plan', 'accept-edits', 'auto'] : [],
   bareMode: ({ claude: 'acceptEdits', codex: 'workspace-write', opencode: 'edit', antigravity: 'accept-edits' } as Record<string, string>)[id] ?? null,
   modeOptional: id === 'opencode' || id === 'antigravity',
+  rungs: ({
+    claude: { plan: 'readOnly', manual: 'ask', acceptEdits: 'edit' }, codex: { 'read-only': 'readOnly', 'workspace-write': 'edit' },
+    opencode: { 'read-only': 'readOnly', ask: 'ask', edit: 'edit' }, antigravity: { plan: 'readOnly', 'accept-edits': 'edit' },
+  } as Record<string, RoleAgent['rungs']>)[id] ?? {},
   tools: id === 'claude', planFirst: id === 'claude', ...over,
 });
 const lead: RoleDef = { label: 'Lead', rules: 'lead', agent: 'claude', model: 'opus', effort: 'max', permissions: { mode: 'acceptEdits', plan_first: true, push: 'delivery', deny_sets: ['force-push'] } };
 
 describe('roles form', () => {
   it('takes out what another agent cannot take, and names it', () => {
-    const { def, cleared } = onAgent('lead', lead, agent('codex'));
-    expect(def).toEqual({ label: 'Lead', rules: 'lead', agent: 'codex', model: 'opus', permissions: { mode: 'read-only', push: 'delivery' } });
-    expect(cleared).toEqual(['effort', 'mode (now read-only)', 'plan first', 'deny rules']);
+    const { def, cleared } = onAgent('lead', lead, agent('codex'), [], agent('claude'));
+    expect(def).toEqual({ label: 'Lead', rules: 'lead', agent: 'codex', model: 'opus', permissions: { mode: 'workspace-write', push: 'delivery' } });
+    expect(cleared).toEqual(['effort', 'mode (now workspace-write, the same step)', 'plan first', 'deny rules']);
     // An agent that takes no tasks loses the harness rules, and with them delivery
     const pi = onAgent('lead', lead, agent('pi'));
     expect(pi.def).toEqual({ label: 'Lead', agent: 'pi' });
@@ -30,12 +34,14 @@ describe('roles form', () => {
     expect(opencode.cleared).toContain('executors');
   });
 
-  it('leaves the mode out on OpenCode and Antigravity, where it is the bare rung, and says so (MCR-407)', () => {
-    const onOpencode = onAgent('notes', { agent: 'claude', permissions: { mode: 'acceptEdits' } }, agent('opencode'));
-    expect(onOpencode.def.permissions?.mode).toBeUndefined();
-    expect(onOpencode.cleared).toContain('mode (now edit)');
-    // A rung of its own stays
-    expect(onAgent('notes', { agent: 'claude', permissions: { mode: 'plan' } }, agent('antigravity')).def.permissions?.mode).toBe('plan');
+  it('keeps a mode the role named on its step, and leaves one it never named to OpenCode\'s and Antigravity\'s default (MCR-407)', () => {
+    const onOpencode = onAgent('notes', { agent: 'claude', permissions: { mode: 'acceptEdits' } }, agent('opencode'), [], agent('claude'));
+    expect(onOpencode.def.permissions?.mode).toBe('edit');
+    expect(onOpencode.cleared).toEqual(['mode (now edit, the same step)']);
+    // A word both have stays
+    expect(onAgent('notes', { agent: 'claude', permissions: { mode: 'plan' } }, agent('antigravity'), [], agent('claude')).def.permissions?.mode).toBe('plan');
+    // A role that never named one keeps the default
+    expect(onAgent('notes', { agent: 'opencode' }, agent('antigravity'), [], agent('opencode'))).toEqual({ def: { agent: 'antigravity' }, cleared: [] });
     expect(inShort('notes', { agent: 'opencode' }, agent('opencode'), false)).toContain('Starts in the mode edit, its default.');
     expect(inShort('notes', { agent: 'antigravity' }, agent('antigravity'), false)).toContain('Starts in the mode accept-edits, its default.');
     // Every other agent gets a mode, as before
@@ -92,9 +98,31 @@ describe('roles form', () => {
     // Never auto for any role until D18a (MCR-407), also from an older service that still lists it
     expect(roleModes('lead', agent('claude'))).toEqual(['plan', 'manual', 'acceptEdits']);
     expect(roleModes('notes', agent('antigravity'))).toEqual(['plan', 'accept-edits']);
-    const { def, cleared } = onAgent('supervisor', { agent: 'codex', permissions: { mode: 'workspace-write' } }, agent('claude'));
-    expect(def.permissions?.mode).toBe('manual');
-    expect(cleared).toEqual(['mode (now manual)']);
+    const { def, cleared } = onAgent('supervisor', { agent: 'codex', permissions: { mode: 'workspace-write' } }, agent('claude'), [], agent('codex'));
+    expect(def.permissions?.mode).toBe('acceptEdits');
+    expect(cleared).toEqual(['mode (now acceptEdits, the same step)']);
+    // Its read-only step is a plan, which it never takes: the operator chooses
+    const plan = onAgent('supervisor', { agent: 'opencode', permissions: { mode: 'read-only' } }, agent('claude'), [], agent('opencode'));
+    expect(plan.def.permissions?.mode).toBe('read-only');
+    expect(plan.cleared).toEqual(['mode (Claude Code has no read-only step: choose a mode)']);
+  });
+
+  it('never widens an explicit mode when the agent changes: the same step, or the operator\'s choice (review round 3, P2-5)', () => {
+    // The review's case: a custom Codex role on read-only moved to Antigravity is on plan, not accept-edits
+    const agy = onAgent('notes', { agent: 'codex', permissions: { mode: 'read-only' } }, agent('antigravity'), [], agent('codex'));
+    expect(agy).toEqual({ def: { agent: 'antigravity', permissions: { mode: 'plan' } }, cleared: ['mode (now plan, the same step)'] });
+    expect(inShort('notes', agy.def, agent('antigravity'), false)).toContain(MODE_SAYS.plan);
+    // Ask has no word on Codex or Antigravity: the word stays, refused, until the operator chooses
+    for (const to of ['codex', 'antigravity']) {
+      const moved = onAgent('notes', { agent: 'claude', permissions: { mode: 'manual' } }, agent(to), [], agent('claude'));
+      expect(moved.def.permissions?.mode).toBe('manual');
+      expect(moved.cleared).toEqual([`mode (${agent(to).label} has no step that asks before every edit: choose a mode)`]);
+      expect(inShort('notes', moved.def, agent(to), false).join(' ')).toContain(`${agent(to).label} has no mode manual: this role is refused. Choose another mode.`);
+    }
+    // From an older service, without the steps: the same word where the agent has it, else the operator chooses
+    const older = (id: string) => agent(id, { rungs: undefined });
+    expect(onAgent('notes', { agent: 'claude', permissions: { mode: 'plan' } }, older('antigravity'), [], older('claude')).def.permissions?.mode).toBe('plan');
+    expect(onAgent('notes', { agent: 'codex', permissions: { mode: 'read-only' } }, older('antigravity'), [], older('codex')).def.permissions?.mode).toBe('read-only');
   });
 
   it('keeps the force-push denies of a delivering lead on an agent with tool rules', () => {

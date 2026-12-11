@@ -188,13 +188,14 @@ pub enum Rung {
 /// Words that skip the operator's prompts altogether or approve whatever
 /// is not denied, in the agents' own spelling. None of them is ever a rung,
 /// and `profiles::check` refuses each by name
-/// The service's `settings` answer names it (`ladder`, MCR-407 P1-1): it
-/// starts every launch through a profile with the ladder's guards. An app
-/// whose service does not name it sends that service no start, resume,
-/// restart or Supervisor that would run an agent whose line the ladder
-/// changed (`Surface::line_has_ladder`), which that service would start
-/// without its guard (`harness_commands::launch`). Additive; a later change
-/// of what a launch carries raises it
+/// The service's `hello` and `settings` answers name it (`ladder`, MCR-407
+/// P1-1): it starts every launch through a profile with the ladder's
+/// guards. No client of this build (the app, an agent's or the
+/// Supervisor's bridge, the tool client) sends a service that does not name
+/// it a start, resume, restart, executor or Supervisor that would run an
+/// agent whose line the ladder changed (`Surface::line_has_ladder`), which
+/// that service would start without its guard (`launch_gate`). Additive; a
+/// later change of what a launch carries raises it
 pub const LADDER: u32 = 1;
 
 pub const NEVER: &[&str] = &[
