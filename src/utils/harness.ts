@@ -136,20 +136,6 @@ export interface Tracked {
   /** What it works on, as its last task, report or wait named it (MCR-427): `<project>/w-<N>` or `jira:<KEY>`, checked by the service; absent when none */
   refs?: string[];
 }
-/**
- * The rows as the app shows them (MCR-427): a last work call only of the
- * memory sign-in the app knows, the one read with the list; none when it
- * knows none (memory off, not connected, the read failed or was late). The
- * service builds the list under one sign-in; this is the app's end of it.
- */
-export function underSignIn(sessions: Hosted[], signIn: string | undefined): Hosted[] {
-  return sessions.map(h => {
-    if (!h.lastWork || (signIn && h.lastWork.signIn === signIn)) return h;
-    const { lastWork: _, ...shown } = h;
-    return shown;
-  });
-}
-
 /** A session's latest work call: on which item (`<project>/w-<N>`), what, when it was sent (ms), under which sign-in */
 export interface LastWork { ref: string; verb: string; at: number; signIn: string }
 /** A subagent a Claude session started, as its files show it (activity, not verified liveness). */
@@ -825,14 +811,9 @@ export const harnessApi = {
   install: (id: string, cwd: string, cols: number, rows: number) => invoke<Hosted>('harness_spawn', { profile: 'shell', cwd, cols, rows, resume: null, supervisor: null, install: id }),
   /** macOS's notification question, asked right after consent; returns at once */
   askNotifications: () => invoke<void>('harness_notifications_ask'),
-  /** No sign-in is known with these rows: none shows a last work call (MCR-427) */
-  list: () => invoke<{ sessions: Hosted[] }>('harness_list').then(r => underSignIn(r.sessions, undefined)),
-  /**
-   * `banner`: the app's banner hold after the rows were read, and in `rowsAfter` the stamp it had before (MCR-180).
-   * `workSignIn`: memory's sign-in, read after the rows (MCR-427); a row shows its last work call only under it
-   */
-  listSince: (stamp: string) => invoke<{ stamp: string; sessions: Hosted[] | null; workSignIn?: string; banner?: { at: number; held: boolean; session: string | null; rowsAfter: number } }>('harness_list_since', { stamp: stamp || null })
-    .then(answer => ({ ...answer, sessions: answer.sessions && underSignIn(answer.sessions, answer.workSignIn) })),
+  list: () => invoke<{ sessions: Hosted[] }>('harness_list').then(r => r.sessions),
+  /** `banner`: the app's banner hold after the rows were read, and in `rowsAfter` the stamp it had before (MCR-180) */
+  listSince: (stamp: string) => invoke<{ stamp: string; sessions: Hosted[] | null; banner?: { at: number; held: boolean; session: string | null; rowsAfter: number } }>('harness_list_since', { stamp: stamp || null }),
   /** The app's banner hold as it is now (MCR-180, utils/bannerHold.ts) */
   banner: () => invoke<{ at: number; held: boolean; session: string | null }>('harness_banner'),
   /** `supervisor`: the session the new one works for, as its executor */
