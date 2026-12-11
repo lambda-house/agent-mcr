@@ -68,6 +68,11 @@ const MAX_TASKS: usize = 500;
 const MAX_TEXT: usize = 200_000;
 const MAX_WAIT: u64 = 600;
 const MAX_MESSAGES: usize = 2000;
+/// How many questions that can still be answered `trim` keeps ahead of every
+/// other message (MCR-302). With more of them in a full store it goes by age
+/// alone, as before: two sessions that only ask each other then lose their own
+/// oldest questions, and no other message makes room for them
+const OPEN_QUESTIONS_KEPT: usize = MAX_MESSAGES / 2;
 const MAX_MESSAGE_TEXT: usize = 20_000;
 /// Messages one session may send per ten minutes: stops two agents answering each other forever
 const MAX_SENT: usize = 40;
@@ -2679,8 +2684,9 @@ impl Store {
     /// answered, whose asker and asked peer have both not ended. A session
     /// being restarted counts as there: its messages go over to its new id.
     /// `trim` lets such a question go last, so that the peer's `reply` still
-    /// finds it. One whose asker or peer ended is kept no longer than any
-    /// other message: `reply` has nobody to reach.
+    /// finds it, while there are at most `OPEN_QUESTIONS_KEPT` of them. One
+    /// whose asker or peer ended is kept no longer than any other message:
+    /// `reply` has nobody to reach.
     fn open_question(&self, m: &Message) -> bool {
         let there = |id: &str| self.restarting.contains(id) || self.sessions.get(id).is_some_and(|t| t.state != ENDED);
         m.expects_reply && !m.answered && there(&m.from) && there(&m.to)
@@ -3202,12 +3208,16 @@ impl Store {
         }
         self.notes.retain(|_, n| n.expires > now);
         // The oldest read message goes first, then the oldest unread one. A
-        // question that can still be answered goes after both (MCR-302):
-        // only a store that holds nothing else lets one go, so the number
-        // kept stays at `MAX_MESSAGES`
-        while self.messages.len() > MAX_MESSAGES {
-            let Some(oldest) = self.messages.values().min_by_key(|m| (self.open_question(m), m.read == 0, m.created)).map(|m| m.id.clone()) else { break };
-            self.messages.remove(&oldest);
+        // question that can still be answered goes after both (MCR-302),
+        // while there are at most `OPEN_QUESTIONS_KEPT` of them: past that
+        // number, counted once, they go by age as any message, so that a
+        // store full of them does not remove every other message as it comes
+        if self.messages.len() > MAX_MESSAGES {
+            let kept = self.messages.values().filter(|m| self.open_question(m)).count() <= OPEN_QUESTIONS_KEPT;
+            while self.messages.len() > MAX_MESSAGES {
+                let Some(oldest) = self.messages.values().min_by_key(|m| (kept && self.open_question(m), m.read == 0, m.created)).map(|m| m.id.clone()) else { break };
+                self.messages.remove(&oldest);
+            }
         }
         while self.asked.len() > MAX_MESSAGES {
             let Some(oldest) = self.asked.iter().min_by_key(|(_, q)| q.created).map(|(id, _)| id.clone()) else { break };
@@ -8513,6 +8523,8 @@ impl Harness {
                 if !taken.is_empty() {
                     match (&written, request) {
                         (Ok(()), Some(request)) => {
+                            // An id a client used again names its last call
+                            answered.retain(|(earlier, _)| *earlier != request);
                             answered.push_back((request, taken));
                             if answered.len() > ANSWERS_KEPT {
                                 answered.pop_front();
@@ -16103,7 +16115,11 @@ mod tests {
     /// the asker or the peer is being restarted. Answered, or with its asker
     /// or its peer ended, the question goes as any read message does. A
     /// store of nothing but open questions lets the oldest go, and stays
-    /// at its size.
+    /// at its size. Open questions are kept so only up to
+    /// `OPEN_QUESTIONS_KEPT` of them: one more, and the oldest read one goes
+    /// first again; and a store full of them keeps a plain message that
+    /// comes, where each new one would otherwise go in the `trim` of its own
+    /// post while its sender is told that it was stored.
     #[test]
     fn trim_keeps_a_question_that_can_still_be_answered() {
         // Whether the question and the oldest unread message are still there after the post
@@ -16136,6 +16152,26 @@ mod tests {
         s.trim();
         assert_eq!(s.messages.len(), MAX_MESSAGES);
         assert!(!s.messages.contains_key("q0") && s.messages.contains_key("q1"));
+
+        // `open` questions that B read and the rest unread messages, all older than the post
+        let full = |open: usize| {
+            let mut s = store_with("a", "working");
+            s.sessions.insert("b".into(), Tracked { profile: "claude".into(), state: "idle".into(), ..Tracked::default() });
+            for i in 0..open as u64 {
+                let id = format!("q{i}");
+                s.messages.insert(id.clone(), Message { id, from: "a".into(), to: "b".into(), expects_reply: true, read: 1, notified: true, created: i + 1, ..Message::default() });
+            }
+            fill_messages(&mut s, MAX_MESSAGES - open, MAX_MESSAGES as u64);
+            assert_eq!(s.messages.len(), MAX_MESSAGES);
+            let plain = s.post(Message { from: "c".into(), to: "d".into(), text: "plain".into(), ..Message::default() }).id;
+            s.trim();
+            assert_eq!(s.messages.len(), MAX_MESSAGES);
+            (s.messages.contains_key(&plain), s.messages.contains_key("q0"), s.messages.contains_key("fill0"))
+        };
+        // The plain message, the oldest open question, the oldest unread message
+        assert_eq!(full(MAX_MESSAGES), (true, false, false));
+        assert_eq!(full(OPEN_QUESTIONS_KEPT), (true, true, false));
+        assert_eq!(full(OPEN_QUESTIONS_KEPT + 1), (true, false, true));
     }
 
     /// MCR-302 through the tools, as the issue has it: B read A's question,
@@ -16301,6 +16337,43 @@ mod tests {
         assert_eq!(replies.len(), 7);
         // Call 7 was not cancelled: its mark stays
         assert_eq!(lock(&h.store).unread("a"), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// MCR-300: a client that uses a request id again means its last call
+    /// by it. The bridge's line can only be about that one, since it stands
+    /// behind it in the connection: what the earlier call with the id marked
+    /// read stays read, and the last call's message is unread again.
+    #[test]
+    fn a_reused_request_id_names_its_last_call() {
+        let dir = state_dir(None);
+        let h = Harness::open(&dir);
+        let (first, second) = h.update(|s| {
+            for id in ["a", "b"] {
+                s.sessions.insert(id.into(), Tracked { profile: "claude".into(), state: "working".into(), ..Tracked::default() });
+            }
+            let mut ask = |question: &str, answer: &str| {
+                let asked = s.post(Message { from: "a".into(), to: "b".into(), text: question.into(), expects_reply: true, ..Message::default() }).id;
+                s.post(Message { from: "b".into(), to: "a".into(), text: answer.into(), in_reply_to: Some(asked.clone()), ..Message::default() });
+                asked
+            };
+            (ask("ready?", "yes"), ask("green?", "no"))
+        });
+        let input = [
+            mcp_open(),
+            mcp_call(2, "listen", json!({"reply_to": first, "timeout_seconds": 0})),
+            mcp_call(2, "listen", json!({"reply_to": second, "timeout_seconds": 0})),
+            mcp_unanswered(json!(2)),
+            mcp_call(3, "listen", json!({"timeout_seconds": 0})),
+        ]
+        .concat();
+        let mut out = Vec::new();
+        h.agent(std::io::Cursor::new(input), &mut out, true, || Caller::Session { id: "a".into(), supervisor: false }).unwrap();
+        let replies: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).collect();
+        let last = replies.last().unwrap();
+        assert_eq!((replies.len(), &last["id"]), (4, &json!(3)));
+        let texts: Vec<&str> = last["result"]["structuredContent"]["messages"].as_array().unwrap().iter().map(|m| m["text"].as_str().unwrap()).collect();
+        assert_eq!(texts, ["no"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
