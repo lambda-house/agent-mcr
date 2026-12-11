@@ -112,7 +112,7 @@ A peer in your folder may be changing the same files. Take its role into account
 ## Work items in memory
 When memory is on, your task may be an item of a work-graph project in memory `mcr-agents` (the memory tools, `work_*`), named `<project>/w-<N>`, for example `demo/w-12`.
 - Take work from `work_ready` (with `project`), or the item your task names.
-- `work_claim` it before you start, for the length of the task (`minutes`, at most 1440), and claim it again before the claim runs out. Who holds an item is memory's answer; the harness notes each work call you make, and the Work pane and your session row show your last one with its time. When you stop without finishing, give it back with `work_claim` and `release: true`.
+- `work_claim` it before you start, for the length of the task (`minutes`, at most 1440), and claim it again before the claim runs out. Who holds an item is memory's answer; the harness notes each work call you make, and the Work pane shows the last call on each item with its time. When you stop without finishing, give it back with `work_claim` and `release: true`.
 - Put each hand-in on the item with `work_comment`: what you did, where it is (branch, commit), what you did not verify. Leave `command_id` and `corrects` out unless `work_state` says the item is controller-managed: on any other item memory refuses them, saying the call "needs a registered authenticated principal" (MEM-777; this rule goes when that is fixed).
 - Close it with `work_close`, its `outcome` (completed, cancelled, superseded, filed-in-error) and a `reason`.
 - Name the item in `refs` on `task_assign`, `executor_create`, `report` and `wait_register`: `demo/w-12`, or `jira:MCR-30` for a Jira issue; any other form is refused there. A need's `refs` also take a ticket key or an https link, and an entry of either form above must be strict.
@@ -1776,12 +1776,12 @@ fn lenient_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, 
 }
 
 /// What a session works on now (MCR-427), as a task, report or wait named
-/// it, with the sign-in it was named under (`Harness::sign_in`); none named
-/// leaves what it had
-fn declare_refs(t: &mut Tracked, refs: Vec<String>, under: &str) {
-    if !refs.is_empty() {
-        t.refs = refs;
-        t.refs_under = Some(under.to_string());
+/// it, with the sign-in the call came in under (`refs::Declared`, taken at
+/// the door); none named leaves what it had
+fn declare_refs(t: &mut Tracked, declared: &crate::refs::Declared) {
+    if !declared.refs.is_empty() {
+        t.refs = declared.refs.clone();
+        t.refs_under = Some(declared.under.clone());
     }
 }
 
@@ -2942,12 +2942,12 @@ impl Store {
     /// The tools give it with what it is about: `report_about`.
     #[cfg(test)]
     fn report(&mut self, session: &str, kind: &str, text: &str) -> Result<Report, String> {
-        self.report_about(session, kind, text, Vec::new(), "")
+        self.report_about(session, kind, text, &crate::refs::Declared::default())
     }
 
     /// A report that names what it is about (MCR-427): the refs are also what
     /// the session works on now
-    fn report_about(&mut self, session: &str, kind: &str, text: &str, refs: Vec<String>, under: &str) -> Result<Report, String> {
+    fn report_about(&mut self, session: &str, kind: &str, text: &str, declared: &crate::refs::Declared) -> Result<Report, String> {
         let now = now_ms();
         let status = kind == "status";
         // Counted apart, so that a status never takes the room of a needs_human
@@ -2973,9 +2973,9 @@ impl Store {
             executors,
             approved: None,
             tool_use: None,
-            refs: refs.clone(),
+            refs: declared.refs.clone(),
         };
-        declare_refs(tracked, refs, under);
+        declare_refs(tracked, declared);
         if !status {
             if tracked.attention.as_ref().is_some_and(|a| a.kind == "permission") {
                 // Not over the prompt, and not lost behind it either (MCR-124, M7):
@@ -4699,11 +4699,12 @@ pub struct Harness {
     /// a test of a binding that moves in that moment (review 17361, 4)
     #[cfg(test)]
     after_look: Mutex<Option<AfterLook>>,
-    /// Run once by `sessions` and by the Work pane's join between what they
-    /// took of the observations and the answer they give (MCR-427), for a
-    /// test of a change of sign-in in that moment
+    /// Run once, by name, where a test changes what is around a call in that
+    /// moment (MCR-427): `join` before the Work read's join takes what was
+    /// observed, `joined` after the binding is built, `registered` once a
+    /// launch registered its session and before it looks it up
     #[cfg(test)]
-    mid_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pauses: Mutex<BTreeMap<&'static str, Box<dyn FnOnce() + Send>>>,
     /// Run by `type_into` for tests, with the store and the data of each
     /// write: a hook that arrives in the moment of a write (MCR-292)
     #[cfg(test)]
@@ -5041,7 +5042,7 @@ impl Harness {
         // The run's part of the sign-in (MCR-427): made here, so that no
         // bridge thread waits for it at its first work call
         crate::work::identity(0);
-        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] mid_read: Mutex::new(None), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), observed: Default::default(), roles_known: crate::roles::known_vault(), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), proof_marks: Mutex::new(BTreeMap::new()), #[cfg(test)] shown_stale: Mutex::new(BTreeSet::new()), #[cfg(test)] shown_mark: Mutex::new(BTreeMap::new()), #[cfg(test)] moved_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] timed_out_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
+        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] pauses: Mutex::new(BTreeMap::new()), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), observed: Default::default(), roles_known: crate::roles::known_vault(), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), proof_marks: Mutex::new(BTreeMap::new()), #[cfg(test)] shown_stale: Mutex::new(BTreeSet::new()), #[cfg(test)] shown_mark: Mutex::new(BTreeMap::new()), #[cfg(test)] moved_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] timed_out_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
         // What the first update is compared with (MCR-330): the store as read
         // and set up above, serialised as it would be written, so an update
         // that changes nothing after a start is no change. Before anything
@@ -5398,14 +5399,8 @@ impl Harness {
             }
             None => BTreeMap::new(),
         };
-        // Each session's last work call (MCR-427), of the one sign-in there
-        // is as the snapshot is taken, which it names: an atomic number read
-        // under the observations' lock, no lock of memory's state
-        let snap = self.observed.snapshot(|| self.memory.sign_in_number());
-        #[cfg(test)]
-        self.mid_read();
         let store = lock(&self.store);
-        let mut rows: Vec<Value> = infos
+        Ok(infos
             .iter()
             .map(|info| {
                 let id = info["id"].as_str().unwrap_or("");
@@ -5442,9 +5437,6 @@ impl Harness {
                 out["unread"] = json!(store.unread(id));
                 out["waits"] = json!(store.open_waits(id).iter().map(|w| w.shown()).collect::<Vec<_>>());
                 out["peers"] = json!(store.talked_with(id, &ids));
-                if let Some(last) = crate::observed::last_of(&snap, id, &tracked.former_ids) {
-                    out["lastWork"] = last;
-                }
                 if let (true, true, Some(pid)) = (info["exit"].is_null(), adapter(&tracked.profile).is_agent(), info["pid"].as_i64()) {
                     out["shells"] = json!(self.with_activity(shells(&processes, pid as i32, now_ms()), now_ms()));
                 }
@@ -5453,17 +5445,7 @@ impl Harness {
                 }
                 out
             })
-            .collect();
-        // The sign-in changed while the list was built: none of its work calls
-        // goes out, so a list never shows another sign-in's
-        if crate::work::identity(self.memory.sign_in_number()) != snap.sign_in {
-            for row in &mut rows {
-                if let Some(row) = row.as_object_mut() {
-                    row.remove("lastWork");
-                }
-            }
-        }
-        Ok(rows)
+            .collect())
     }
 
     #[track_caller]
@@ -5502,7 +5484,7 @@ impl Harness {
             let listed = self.runner(json!({"op": "list"}))?;
             match supervisor_listed(&listed, asked) {
                 Some(id) => Err(id),
-                None => Ok(self.launch_as(&json!({"profile": role.profile.id, "cwd": folder.display().to_string(), "name": "Supervisor", "cols": req["cols"], "rows": req["rows"]}), true, Some(role), None, Origin::Operator)?),
+                None => Ok(self.launch_as(&json!({"profile": role.profile.id, "cwd": folder.display().to_string(), "name": "Supervisor", "cols": req["cols"], "rows": req["rows"]}), true, Some(role), None, Origin::Operator, &crate::refs::Declared::default())?),
             }
         };
         match started {
@@ -5514,7 +5496,10 @@ impl Harness {
 
     /// `origin`: the app's `create` op is the operator's launch, the
     /// Supervisor's `session_create` an agent's. Never a field of `req`.
-    fn create(&self, req: &Value, origin: Origin) -> Result<Value, String> {
+    /// `under`: the sign-in the request came in under (MCR-427), kept with the refs it names
+    fn create(&self, req: &Value, origin: Origin, under: &str) -> Result<Value, String> {
+        // What it will work on (MCR-427): checked before anything is started
+        let declared = crate::refs::Declared::of(req, under)?;
         // Who assigns and who created is known from the caller's process, never from
         // what the app or a supervisor sends: only `executor_create` sets it
         let mut req = without_assigner(req);
@@ -5524,7 +5509,7 @@ impl Harness {
                 fields.remove("plan");
             }
         }
-        self.create_as(&req, false, None, origin)
+        self.create_as(&req, false, None, origin, &declared)
     }
 
     /// End a session's agent and continue its conversation in a new process,
@@ -5648,7 +5633,7 @@ impl Harness {
     fn restart_launch(&self, plan: Resume) -> Result<Value, String> {
         let Resume { id, req, supervisor, launch, resumed, moved_agent } = plan;
         let id = id.as_str();
-        let started = self.launch_as(&req, supervisor, launch, Some(id), Origin::Agent);
+        let started = self.launch_as(&req, supervisor, launch, Some(id), Origin::Agent, &crate::refs::Declared::default());
         let new = match started {
             Ok(new) => new,
             Err(e) => {
@@ -5677,8 +5662,12 @@ impl Harness {
                 t.status = status;
                 t.status_since = status_since;
                 t.role = role;
-                t.refs = refs;
-                t.refs_under = refs_under;
+                // ... unless the replacement named its own already: it was
+                // registered before this, and may have reported (review r2, P3-1)
+                if t.refs.is_empty() {
+                    t.refs = refs;
+                    t.refs_under = refs_under;
+                }
                 t.supervisor = above;
                 // A pointer to the old id leads to the new one (MCR-403)
                 t.former_ids = with_former(&former, std::iter::once(id.to_string()));
@@ -5704,7 +5693,6 @@ impl Harness {
         });
         // Slack routes, threads and open posts follow the session to its new id
         self.slack.moved(id, &new_id);
-        // So do the work items it claimed through memory (MCR-427)
         let _ = self.runner(json!({"op": "forget", "id": id}));
         let mut out = self.session(&new_id)?;
         out["replaced"] = json!(id);
@@ -5862,13 +5850,16 @@ impl Harness {
     /// restart's pin, an executor's lowered profile). Otherwise `profile` in
     /// `req` is an adapter id (a bare launch) or an agent profile id, taken
     /// as it is now (MCR-126 P2). Never profile text from a request.
-    fn create_as(&self, req: &Value, supervisor: bool, pinned: Option<crate::profiles::Launchable>, origin: Origin) -> Result<Value, String> {
+    ///
+    /// `declared`: the refs the request named (MCR-427), checked and kept with
+    /// the sign-in it came in under by its caller, never read from `req` here
+    fn create_as(&self, req: &Value, supervisor: bool, pinned: Option<crate::profiles::Launchable>, origin: Origin, declared: &crate::refs::Declared) -> Result<Value, String> {
         self.not_while_runner_restarts()?;
         let _lifecycle = lock(&self.worktree_lifecycle);
-        self.launch_as(req, supervisor, pinned, None, origin)
+        self.launch_as(req, supervisor, pinned, None, origin, declared)
     }
 
-    fn launch_as(&self, req: &Value, supervisor: bool, pinned: Option<crate::profiles::Launchable>, replacing: Option<&str>, origin: Origin) -> Result<Value, String> {
+    fn launch_as(&self, req: &Value, supervisor: bool, pinned: Option<crate::profiles::Launchable>, replacing: Option<&str>, origin: Origin, declared: &crate::refs::Declared) -> Result<Value, String> {
         let home = self.launch_home()?;
         let resume = req["resume"].as_str().filter(|s| !s.is_empty());
         // Where it is decides its endpoint, below (`find_resumable_anywhere`)
@@ -5965,8 +5956,6 @@ impl Harness {
         if task.is_some_and(|t| t.len() > MAX_TEXT) {
             return Err("The task is too long".into());
         }
-        // What it will work on (MCR-427): checked before anything is started
-        let refs = crate::refs::of_args(req)?;
         // The session it will work for (MCR-41): checked before anything is started
         let above = req["supervisor"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
         if let Some(up) = &above {
@@ -6398,8 +6387,9 @@ impl Harness {
                     agent_profile: chosen.as_ref().map(|c| c.reference()),
                     effective_mode,
                     planning,
-                    refs_under: (!refs.is_empty()).then(|| self.sign_in()),
-                    refs: refs.clone(),
+                    // What it will work on (MCR-427), with the sign-in its request came in under
+                    refs_under: (!declared.refs.is_empty()).then(|| declared.under.clone()),
+                    refs: declared.refs.clone(),
                     ..Tracked::default()
                 },
             );
@@ -6417,7 +6407,7 @@ impl Harness {
                         result: None,
                         by: assigner.clone(),
                         told: false,
-                        refs,
+                        refs: declared.refs.clone(),
                     },
                 );
             }
@@ -6425,6 +6415,8 @@ impl Harness {
         if let Some(up) = &above {
             self.introduce(&id, up);
         }
+        #[cfg(test)]
+        self.pause("registered");
         let mut created = self.session(&id)?;
         created["task"] = json!(first_task);
         Ok(created)
@@ -7513,7 +7505,16 @@ impl Harness {
         }
     }
 
+    /// An agent's tool call as the bridge makes it, the sign-in taken now
+    #[cfg(test)]
     fn agent_tool(&self, me: &str, name: &str, args: &Value) -> Result<Value, String> {
+        self.agent_tool_at(me, name, args, &self.sign_in())
+    }
+
+    /// An agent's tool call; `under`: the sign-in (`work::identity`) when it
+    /// came in, taken before any lookup it waits for, which the refs it names
+    /// are kept with (MCR-427, review r2 P2-2)
+    fn agent_tool_at(&self, me: &str, name: &str, args: &Value, under: &str) -> Result<Value, String> {
         let text = |key: &str| args[key].as_str().ok_or_else(|| format!("{key} is required"));
         let mut out = match name {
             "cockpit_publish" | "cockpit_patch" | "cockpit_read" => self.cockpit_tool(Some(me), name, args)?,
@@ -7578,9 +7579,8 @@ impl Harness {
                 if said.is_empty() && kind != "closed" {
                     return Err("text is required: what you need from the operator, what is done, or where things stand".into());
                 }
-                // What it is about (MCR-427), checked before anything is recorded
-                let refs = crate::refs::of_args(args)?;
-                let under = self.sign_in();
+                // What it is about (MCR-427), checked before anything is recorded, with the sign-in at the door
+                let declared = crate::refs::Declared::of(args, under)?;
                 let need = args.get("need").filter(|v| !v.is_null());
                 if need.is_some() && kind == "status" {
                     return Err("need goes with kind needs_human (an object: what you ask), done or closed (the id of your need)".into());
@@ -7627,7 +7627,7 @@ impl Harness {
                     match (kind, need, need_id.as_deref()) {
                         ("needs_human", Some(n), Some(id)) => {
                             next.declare(&who, &facts, n, &said, now)?;
-                            let report = s.report_about(me, kind, &said, refs.clone(), &under)?;
+                            let report = s.report_about(me, kind, &said, &declared)?;
                             next.cite(&who, id, &report.id);
                             s.cockpit = next;
                             Ok(report)
@@ -7640,12 +7640,12 @@ impl Harness {
                             let reports = next.need_reports(&who, id);
                             next.close(&who, &facts, id, cockpit::Closed { outcome: "done".into(), at: now, ..cockpit::Closed::default() })?;
                             // A refused report changes nothing: the need stays open and its mark stands
-                            let report = s.report_about(me, kind, &said, refs.clone(), &under)?;
+                            let report = s.report_about(me, kind, &said, &declared)?;
                             s.answered_reports(me, &reports);
                             s.cockpit = next;
                             Ok(report)
                         }
-                        _ => s.report_about(me, kind, &said, refs.clone(), &under),
+                        _ => s.report_about(me, kind, &said, &declared),
                     }
                 })?;
                 // Its supervisor reads it too (MCR-41); the operator's mark is unchanged
@@ -7838,8 +7838,7 @@ impl Harness {
                 }
                 let hours = args["expect_hours"].as_f64().filter(|h| *h >= MIN_WAIT_HOURS - 1e-9 && *h <= 336.0).ok_or("expect_hours is required: when you expect it to be over, in hours, from 0.084 (five minutes; a shorter wait needs no record) to 336")?;
                 let reference: String = args["ref"].as_str().unwrap_or("").trim().chars().filter(|c| !c.is_control()).take(200).collect();
-                let refs = crate::refs::of_args(args)?;
-                let under = self.sign_in();
+                let declared = crate::refs::Declared::of(args, under)?;
                 let wait = self.update(|s| {
                     if s.waits.values().filter(|w| w.session == me && w.created >= now_ms().saturating_sub(600_000)).count() >= MAX_WAITS_REGISTERED {
                         return Err(format!("Refused: this session registered {MAX_WAITS_REGISTERED} waits in ten minutes. One wait per thing you wait for."));
@@ -7848,11 +7847,11 @@ impl Harness {
                         return Err(format!("Refused: this session has {MAX_OPEN_WAITS} open waits. Clear the ones that are over (wait_list, wait_clear)."));
                     }
                     let now = now_ms();
-                    let wait = Wait { id: format!("w{}", &runner::random_id()[..10]), session: me.into(), kind: kind.into(), on, reference, created: now, expect_by: now + (hours * 3_600_000.0) as u64, refs: refs.clone(), ..Wait::default() };
+                    let wait = Wait { id: format!("w{}", &runner::random_id()[..10]), session: me.into(), kind: kind.into(), on, reference, created: now, expect_by: now + (hours * 3_600_000.0) as u64, refs: declared.refs.clone(), ..Wait::default() };
                     s.waits.insert(wait.id.clone(), wait.clone());
                     // Its own word on what it works on (MCR-427)
                     if let Some(t) = s.sessions.get_mut(me) {
-                        declare_refs(t, refs, &under);
+                        declare_refs(t, &declared);
                     }
                     Ok(wait)
                 })?;
@@ -7981,7 +7980,7 @@ impl Harness {
                 if let Some(task) = args["task"].as_str() {
                     plain_prompt(task)?;
                 }
-                let refs = crate::refs::of_args(args)?;
+                let declared = crate::refs::Declared::of(args, under)?;
                 // In its own folder or below: starting an agent anywhere else is the operator's action in the app
                 let home = mine["cwd"].as_str().unwrap_or("");
                 let cwd = match args["cwd"].as_str().filter(|c| !c.is_empty()) {
@@ -8001,8 +8000,8 @@ impl Harness {
                 };
                 let created = self.create_as(&json!({
                     "profile": profile, "cwd": cwd, "worktree": args["worktree"], "name": args["name"], "role": args["role"].as_str().filter(|r| !r.is_empty()).unwrap_or("executor"),
-                    "task": args["task"], "supervisor": me, "by": me, "refs": refs,
-                }), false, launch, Origin::Agent)?;
+                    "task": args["task"], "supervisor": me, "by": me,
+                }), false, launch, Origin::Agent, &declared)?;
                 let mut out = Self::brief(&created);
                 out["task"] = created["task"].clone();
                 if !lowered.is_empty() {
@@ -8012,9 +8011,9 @@ impl Harness {
                 out
             }
             "task_assign" => {
+                let declared = crate::refs::Declared::of(args, under)?;
                 let session = self.mine(me, text("session")?)?;
-                let refs = crate::refs::of_args(args)?;
-                self.assign_checked(&session, text("text")?, me, refs)?
+                self.assign_checked(&session, text("text")?, me, declared)?
             }
             "task_status" | "task_wait" => {
                 let task = lock(&self.store).tasks.get(text("task")?).cloned().ok_or("No such task")?;
@@ -8114,9 +8113,11 @@ impl Harness {
                 Ok(Some(frame)) => frame,
                 Ok(None) | Err(_) => break Ok(()),
             };
+            // The sign-in as the request comes in, before the caller is looked up (MCR-427)
+            let under = self.sign_in();
             let me = identify(&mut bridge, &mut counted);
             let call = |name: &str, args: Value| match &me {
-                Ok(me) => self.agent_tool(me, name, &args),
+                Ok(me) => self.agent_tool_at(me, name, &args, &under),
                 Err(e) => Err(e.clone()),
             };
             if let Some(reply) = protocol.dispatch_for(&AGENT, frame, call) {
@@ -8143,8 +8144,8 @@ impl Harness {
             };
             let me = bridge.caller(&who);
             // A work call to record if it succeeds (MCR-427): looked at, never
-            // changed, with the sign-in and the time it is sent under
-            let seen = crate::observed::Seen::of(&me, &frame, self.memory.sign_in_number(), now_ms());
+            // changed, with the sign-in, the time and the order it is sent in
+            let seen = crate::observed::Seen::of(&me, &frame, self.memory.sign_in_number(), now_ms(), self.observed.next_seq());
             if let Some(reply) = self.memory.handle(&me, &frame) {
                 let written = ipc::write_line(&mut writer, &reply);
                 // Once the agent has its answer; never fails, waits or changes it
@@ -8163,23 +8164,30 @@ impl Harness {
     }
 
     #[cfg(test)]
-    fn mid_read(&self) {
-        let run = lock(&self.mid_read).take();
+    fn pause(&self, at: &'static str) {
+        let run = lock(&self.pauses).remove(at);
         if let Some(run) = run {
             run();
         }
     }
 
-    /// The Work pane's answer with what this install's sessions did on its
-    /// items (MCR-427, `observed::join`): the last call on each and the
-    /// sessions whose refs name it, all of the sign-in the answer was read
-    /// under: the snapshot names the sign-in there is as it is taken, and
-    /// gives nothing to an answer of another; refs count only when declared
-    /// under the answer's. Computed at each read, never kept itself
+    /// The one door observations leave the service by (MCR-427): the Work
+    /// pane's answer with what this install's sessions did on its items
+    /// (`observed::join`), the last call on each and the sessions whose refs
+    /// name it. The gate is absolute (review r2, P2-1): an `ok` answer whose
+    /// sign-in is not the one the observations were taken under, or is no
+    /// longer the sign-in there is once the binding is built, is `changed`,
+    /// with no rows, as `work::read` answers for a switch during its own read,
+    /// and the pane drops the project. Refs count only when declared under the
+    /// answer's sign-in. Computed at each read, never kept itself
     fn bound(&self, mut answer: Value) -> Value {
+        if answer["state"] != "ok" {
+            return answer;
+        }
+        let changed = crate::work::rows_changed(answer["project"].as_str().unwrap_or(""));
+        let Some(sign_in) = answer["signIn"].as_str().map(str::to_owned) else { return changed };
         #[cfg(test)]
-        self.mid_read();
-        let Some(sign_in) = answer["signIn"].as_str().map(str::to_owned) else { return answer };
+        self.pause("join");
         let snap = self.observed.snapshot(|| self.memory.sign_in_number());
         let (named, names, current_of) = {
             let store = lock(&self.store);
@@ -8194,14 +8202,22 @@ impl Harness {
             let current_of: BTreeMap<String, String> = store.sessions.iter().flat_map(|(id, t)| t.former_ids.iter().map(move |f| (f.clone(), id.clone()))).collect();
             (named, names, current_of)
         };
-        crate::observed::join(&mut answer, &snap, &named, &names, &current_of);
+        if !crate::observed::join(&mut answer, &snap, &named, &names, &current_of) {
+            return changed;
+        }
+        #[cfg(test)]
+        self.pause("joined");
+        // Again once the binding is built: a change while it was built gives no rows
+        if self.sign_in() != sign_in {
+            return changed;
+        }
         answer
     }
 
     /// A task from a supervisor: for an agent, in words, and never while the
     /// session waits on the operator (D6). `by` is the hosted session that
     /// assigns it, known from its process, or empty.
-    fn assign_checked(&self, session: &str, text: &str, by: &str, refs: Vec<String>) -> Result<Value, String> {
+    fn assign_checked(&self, session: &str, text: &str, by: &str, declared: crate::refs::Declared) -> Result<Value, String> {
         let s = self.session(session)?;
         if s["harness"]["attention"]["kind"] == "permission" {
             return Err(format!("Refused: the session is waiting for the operator ({}). Only the human answers permission prompts.", s["harness"]["attention"]["text"].as_str().unwrap_or("a prompt")));
@@ -8211,11 +8227,10 @@ impl Harness {
             return Err("Refused: tasks are for agent sessions. In a shell the text would run as a command; use terminal_write, which asks the operator.".into());
         }
         plain_prompt(text)?;
-        self.assign(session, text, by, refs).map(|t| json!(t))
+        self.assign(session, text, by, declared).map(|t| json!(t))
     }
 
-    fn assign(&self, session: &str, text: &str, by: &str, refs: Vec<String>) -> Result<Task, String> {
-        let under = self.sign_in();
+    fn assign(&self, session: &str, text: &str, by: &str, declared: crate::refs::Declared) -> Result<Task, String> {
         let text = text.trim();
         if text.is_empty() || text.len() > MAX_TEXT {
             return Err("The task text is empty or too long".into());
@@ -8225,12 +8240,12 @@ impl Harness {
         }
         let now = now_ms();
         let id = format!("t{}", &runner::random_id()[..10]);
-        let task = Task { id: id.clone(), session: session.into(), text: text.into(), state: "queued".into(), created: now, started: 0, finished: 0, result: None, by: by.into(), told: false, refs: refs.clone() };
+        let task = Task { id: id.clone(), session: session.into(), text: text.into(), state: "queued".into(), created: now, started: 0, finished: 0, result: None, by: by.into(), told: false, refs: declared.refs.clone() };
         self.update(|s| {
             // A session started before this service knew it: track it from now on
             let tracked = s.sessions.entry(session.to_string()).or_insert_with(|| Tracked { state: "unknown".into(), since: now, ..Tracked::default() });
             // A task that names what it is about is what the session works on now (MCR-427)
-            declare_refs(tracked, refs, &under);
+            declare_refs(tracked, &declared);
             s.tasks.insert(id.clone(), task);
         });
         self.pump(session);
@@ -8824,7 +8839,7 @@ impl Harness {
                 Ok(json!({ "stats": stats }))
             }
             "sessions" => Ok(json!({ "sessions": self.sessions()? })),
-            "create" => self.create(req, Origin::Operator),
+            "create" => self.create(req, Origin::Operator, &self.sign_in()),
             // The operator connects a session to a supervising one, or detaches it
             "bind" => self.bind(id()?, req["supervisor"].as_str().filter(|s| !s.is_empty())),
             "supervisor" => self.supervisor(req),
@@ -9229,6 +9244,11 @@ impl Harness {
     /// A supervisor tool call (root, D5). The one thing it can't do is answer
     /// for the human: input is refused while a session waits on a prompt (D6).
     fn tool(&self, name: &str, args: &Value) -> Result<Value, String> {
+        self.tool_at(name, args, &self.sign_in())
+    }
+
+    /// A supervisor tool call; `under` as in `agent_tool_at`
+    fn tool_at(&self, name: &str, args: &Value, under: &str) -> Result<Value, String> {
         let text = |key: &str| args[key].as_str().ok_or_else(|| format!("{key} is required"));
         let timeout = || Duration::from_secs(args["timeout_seconds"].as_u64().unwrap_or(50).min(MAX_WAIT));
         let refuse_if_waiting = |id: &str| -> Result<(), String> {
@@ -9272,7 +9292,7 @@ impl Harness {
                 Err("Refused: the harness can't tell when this agent finishes a turn, so it takes no task. Start it without one and work in its terminal.".into())
             }
             "session_create" if args["task"].as_str().is_some_and(|t| plain_prompt(t).is_err()) => plain_prompt(args["task"].as_str().unwrap_or("")).map(|_| json!({})),
-            "session_create" => self.create(args, Origin::Agent).map(|s| {
+            "session_create" => self.create(args, Origin::Agent, under).map(|s| {
                 let mut out = Self::brief(&s);
                 // The first prompt is a task like any other: follow it with task_wait
                 out["task"] = s["task"].clone();
@@ -9285,9 +9305,9 @@ impl Harness {
             }
             "task_assign" => {
                 let session = text("session")?;
+                let declared = crate::refs::Declared::of(args, under)?;
                 refuse_if_waiting(session)?;
-                let refs = crate::refs::of_args(args)?;
-                self.assign_checked(session, text("text")?, "", refs)
+                self.assign_checked(session, text("text")?, "", declared)
             }
             "task_status" | "task_wait" => {
                 let id = text("task")?.to_string();
@@ -9455,6 +9475,8 @@ impl Harness {
                 Ok(Some(frame)) => frame,
                 Ok(None) | Err(_) => return Ok(()),
             };
+            // The sign-in as the request comes in (MCR-427)
+            let under = self.sign_in();
             let call = |name: &str, args: Value| {
                 if let Some(why) = refusal() {
                     return Err(why.into());
@@ -9470,7 +9492,7 @@ impl Harness {
                     };
                     return self.cockpit_tool(me, name, &args);
                 }
-                let out = self.tool(name, &args)?;
+                let out = self.tool_at(name, &args, &under)?;
                 Ok(if name == "session_resumable" && !summaries_for(&who) { without_summaries(out) } else { out })
             };
             // A caller that would be refused `terminal_write` is not listed it either
@@ -12084,7 +12106,7 @@ mod tests {
         let harness = Harness::open(&dir);
         // No switch stands before a launch (MCR-406): what refuses one here is the missing runner, never an on/off
         for profile in ["pi", "opencode", "antigravity", "claude"] {
-            let refused = harness.create(&json!({"profile": profile, "cwd": "/tmp"}), Origin::Operator).unwrap_err();
+            let refused = harness.create(&json!({"profile": profile, "cwd": "/tmp"}), Origin::Operator, "").unwrap_err();
             assert!(!refused.contains("disabled") && !refused.contains("Settings"), "{profile}: {refused}");
         }
         let listed = harness.tool("profiles_list", &json!({})).unwrap();
@@ -14144,7 +14166,7 @@ mod tests {
         // No transcript of this machine is looked at
         h.launch_home = Some(PathBuf::from(&cwd));
         let line = |i: usize| spawned.lock().unwrap()[i]["argv"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect::<Vec<_>>().join(" ");
-        let by_hand = |req: Value| h.create(&req, Origin::Operator).unwrap();
+        let by_hand = |req: Value| h.create(&req, Origin::Operator, "").unwrap();
         // Every launch carries the config folder's guard (MCR-407)
         let guard = crate::agents::config_guard(&dir).unwrap().iter().map(|r| format!("'{r}'")).collect::<Vec<_>>().join(" ");
         let bare = format!("exec claude '--permission-mode' 'acceptEdits' '--disallowedTools' {guard} '--allowedTools' 'mcp__mcr' --mcp-config");
@@ -15838,9 +15860,11 @@ mod tests {
 
     /// MCR-427: `refs` on task_assign, executor_create, report, a need and
     /// wait_register are checked whole before anything is done, stored, and
-    /// shown: on the session (what it works on), in the session list with its
-    /// last work call, and in the Work pane's answer. A session's restart
-    /// keeps both: its refs and what the passthrough recorded of it.
+    /// shown: on the session as the text it declared, and joined in the Work
+    /// pane's answer, the one door of what the passthrough recorded (the
+    /// session list carries none of it). A session's restart keeps both: its
+    /// refs and what the passthrough recorded of it. A need's refs are text
+    /// only, in the operator's need row, never joined (review r2, P3-3).
     #[test]
     #[cfg(unix)]
     fn refs_and_recorded_work_calls_bind_a_session_to_its_items_and_follow_its_restart() {
@@ -15945,9 +15969,14 @@ mod tests {
         let mut out = Vec::new();
         h.memory_mcp(std::io::Cursor::new(format!("{claim}\n")), &mut out, || Caller::Session { id: worker.clone(), supervisor: false }).unwrap();
         let listed = |id: &str| h.control(&json!({"op": "sessions"})).unwrap()["sessions"].as_array().unwrap().iter().find(|s| s["id"] == id).cloned().unwrap();
+        // The session list: the refs it declared, as text, and nothing the passthrough saw
         let row = listed(&worker);
-        assert_eq!((row["lastWork"]["ref"].clone(), row["lastWork"]["verb"].clone(), row["harness"]["refs"].clone()), (json!("demo/w-5"), json!("claim"), json!(["demo/w-4"])), "{row}");
-        assert!(listed("lead").get("lastWork").is_none());
+        assert_eq!(row["harness"]["refs"], json!(["demo/w-4"]), "{row}");
+        assert!(row.get("lastWork").is_none() && listed("lead").get("lastWork").is_none(), "{row}");
+        // The need's refs, as the text the operator's need row shows
+        let actions = h.control(&json!({"op": "cockpit"})).unwrap()["actions"].clone();
+        let asked = actions.as_array().unwrap().iter().find(|a| a["id"] == "q").cloned().unwrap();
+        assert_eq!(asked["refs"], json!(["MCR-427", "demo/w-5", "jira:MCR-31"]), "{asked}");
 
         // The pane: the worker made the last call on w-5; w-4 is named by its refs (a need's refs are text only)
         let now = now_ms();
@@ -15961,6 +15990,7 @@ mod tests {
         let read = || h.control(&json!({"op": "work", "project": "demo", "signIn": signed})).unwrap()["bound"].clone();
         let bound = read();
         assert_eq!(bound["w-5"]["last"]["session"], worker.as_str(), "{bound}");
+        // ... and the need that names w-5 joins nothing there: never a holder, never named
         assert!(bound["w-5"].get("holder").is_none() && bound["w-5"].get("named").is_none(), "{bound}");
         assert_eq!(bound["w-4"]["named"], json!([{"session": worker, "name": "worker"}]));
 
@@ -15969,7 +15999,7 @@ mod tests {
         assert_ne!(new, worker);
         assert_eq!(tracked(&new).refs, ["demo/w-4"]);
         let row = listed(&new);
-        assert_eq!(row["lastWork"]["ref"], "demo/w-5", "{row}");
+        assert!(row.get("lastWork").is_none() && row["harness"]["refs"] == json!(["demo/w-4"]), "{row}");
         let bound = read();
         assert_eq!(bound["w-5"]["last"]["session"], new.as_str(), "{bound}");
         assert_eq!(bound["w-4"]["named"][0]["session"], new.as_str(), "{bound}");
@@ -16057,12 +16087,26 @@ mod tests {
         }
     }
 
-    /// MCR-427 round 2, P2-1: a session list built across a change of
-    /// sign-in shows the work of neither sign-in; one built under a sign-in
-    /// shows its sessions' last calls, naming that sign-in
+    /// A test pause (`Harness::pause`) at `at`: told when it is reached,
+    /// it waits there until the returned sender is used or dropped
+    fn hold_at(h: &Harness, at: &'static str) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (came, heard) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        lock(&h.pauses).insert(at, Box::new(move || {
+            came.send(()).unwrap();
+            let _ = wait.recv();
+        }));
+        (heard, go)
+    }
+
+    /// MCR-427 review r2 (A): what the passthrough observed leaves the
+    /// service through the Work read only. The session list, which every
+    /// list view, the palette, the Board, Slack and the cockpit read, carries
+    /// no work call of any sign-in: only the refs the session declared, as
+    /// its own text
     #[test]
     #[cfg(unix)]
-    fn a_session_list_built_across_a_change_of_sign_in_shows_no_work_of_either() {
+    fn the_session_list_carries_no_work_call_only_the_declared_refs() {
         let dir = socket_test_dir("mcr-427-");
         std::fs::create_dir_all(&dir).unwrap();
         let cwd = dunce::canonicalize(&dir).unwrap().display().to_string();
@@ -16073,41 +16117,33 @@ mod tests {
         h.update(|s| {
             s.sessions.insert("a".into(), Tracked { profile: "claude".into(), state: "working".into(), name: "lead-2".into(), cwd: cwd.clone(), ..Tracked::default() });
         });
+        h.agent_tool("a", "report", &json!({"kind": "status", "text": "on it", "refs": ["demo/w-2"]})).unwrap();
         WorkRig::call(&h, "a", "work_claim", json!({"project": "demo", "id": "w-1"})).unwrap();
+        // The Work read has it
+        assert_eq!(WorkRig::read(&h, &w.signed())["bound"]["w-1"]["last"]["session"], "a");
         let row = |list: &Value| list["sessions"].as_array().unwrap().iter().find(|s| s["id"] == "a").cloned().unwrap();
-        let first = row(&h.control(&json!({"op": "sessions"})).unwrap());
-        assert_eq!((first["lastWork"]["ref"].clone(), first["lastWork"]["verb"].clone(), first["lastWork"]["signIn"].clone()), (json!("demo/w-1"), json!("claim"), json!(w.signed())), "{first}");
-        assert!(first.get("holds").is_none(), "{first}");
-        // The list takes what it shows, then the sign-in changes before it answers
-        let (came, heard) = std::sync::mpsc::channel();
-        let (go, wait) = std::sync::mpsc::channel::<()>();
-        *lock(&h.mid_read) = Some(Box::new(move || {
-            came.send(()).unwrap();
-            wait.recv().unwrap();
-        }));
-        let crossed = std::thread::scope(|scope| {
-            let list = scope.spawn(|| h.control(&json!({"op": "sessions"})).unwrap());
-            heard.recv_timeout(crate::memory::tests::HEARD).unwrap();
-            w.switch();
-            go.send(()).unwrap();
-            list.join().unwrap()
-        });
-        let crossed = row(&crossed);
-        assert!(crossed.get("lastWork").is_none() && crossed.get("holds").is_none(), "{crossed}");
-        // ... and under the new sign-in there is nothing of the earlier one
-        let after = row(&h.control(&json!({"op": "sessions"})).unwrap());
-        assert!(after.get("lastWork").is_none() && after.get("holds").is_none(), "{after}");
+        let listed = row(&h.control(&json!({"op": "sessions"})).unwrap());
+        assert!(listed.get("lastWork").is_none() && listed.get("holds").is_none(), "{listed}");
+        assert_eq!(listed["harness"]["refs"], json!(["demo/w-2"]), "{listed}");
+        // Nor what the tools say of the session
+        let status = h.tool("session_status", &json!({"session": "a"})).unwrap();
+        for said in [listed, status] {
+            assert!(!said.to_string().contains("w-1"), "nothing observed goes with a row: {said}");
+        }
         let mut stream = Stream::connect(dir.join("runner.sock")).unwrap();
         writeln!(stream, "{}", json!({"op": "stop-test"})).unwrap();
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// MCR-427 round 2, P2-1, P2-5: the Work pane's join names the session of
-    /// a last call, never a holder (memory's own row says who holds it), and
-    /// a join across a change of sign-in names nobody
+    /// MCR-427 round 2, P2-1, P2-5, and review r2 P2-1: the Work pane's join
+    /// names the session of a last call, never a holder (memory's own row
+    /// says who holds it). A read whose sign-in is not the one the join takes
+    /// the observations under, or no longer the sign-in once the binding is
+    /// built, answers `changed` with no rows at all: no items, no titles, no
+    /// claim, and the pane drops the project
     #[test]
-    fn a_work_read_joined_across_a_change_of_sign_in_names_no_session() {
+    fn a_work_read_joined_across_a_change_of_sign_in_gives_no_rows() {
         let w = WorkRig::new();
         let dir = state_dir(None);
         let mut h = Harness::open(&dir);
@@ -16122,24 +16158,238 @@ mod tests {
         assert_eq!((last["session"].clone(), last["name"].clone(), last["verb"].clone()), (json!("a"), json!("lead-2"), json!("claim")), "{answer}");
         assert!(last["at"].as_u64().is_some_and(|at| at <= now_ms()));
         assert!(answer["bound"]["w-1"].get("holder").is_none(), "{answer}");
-        // The read is answered under the sign-in it names, then the sign-in changes before the join
-        let (came, heard) = std::sync::mpsc::channel();
-        let (go, wait) = std::sync::mpsc::channel::<()>();
-        *lock(&h.mid_read) = Some(Box::new(move || {
-            came.send(()).unwrap();
-            wait.recv().unwrap();
-        }));
-        let crossed = std::thread::scope(|scope| {
-            let read = scope.spawn(|| WorkRig::read(&h, &signed));
-            heard.recv_timeout(crate::memory::tests::HEARD).unwrap();
-            w.switch();
-            // A call under the new sign-in, on the same id: none of it is the earlier answer's
-            WorkRig::call(&h, "a", "work_comment", json!({"project": "demo", "id": "w-1", "text": "x"})).unwrap();
-            go.send(()).unwrap();
-            read.join().unwrap()
-        });
-        assert!(crossed["bound"]["w-1"].is_null(), "{crossed}");
+        // The read is answered under the sign-in it names, then the sign-in
+        // changes: before the join takes the observations, and after the
+        // binding is built
+        for at in ["join", "joined"] {
+            let signed = w.signed();
+            WorkRig::call(&h, "a", "work_claim", json!({"project": "demo", "id": "w-1"})).unwrap();
+            assert_eq!(WorkRig::read(&h, &signed)["state"], "ok");
+            let (heard, go) = hold_at(&h, at);
+            let crossed = std::thread::scope(|scope| {
+                let read = scope.spawn(|| WorkRig::read(&h, &signed));
+                heard.recv_timeout(crate::memory::tests::HEARD).unwrap();
+                w.switch();
+                // A call under the new sign-in, on the same id: none of it is the earlier answer's
+                WorkRig::call(&h, "a", "work_comment", json!({"project": "demo", "id": "w-1", "text": "x"})).unwrap();
+                go.send(()).unwrap();
+                read.join().unwrap()
+            });
+            // No rows at all: exactly what work.rs answers for a switch during its own read
+            assert_eq!(crossed, crate::work::rows_changed("demo"), "{at}: {crossed}");
+            assert!(!crossed.to_string().contains("Title of") && !crossed.to_string().contains("Agent MCR (mac)"), "{at}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-427 review r2: a runner that lists `lead` and what it spawned (an
+    /// ended one with its exit), and holds its answer to the next request of
+    /// the op a test names (`hold`) until the test lets it go
+    #[cfg(unix)]
+    struct HeldRunner {
+        dir: PathBuf,
+        server: Option<std::thread::JoinHandle<()>>,
+        held: Arc<Mutex<Option<(&'static str, std::sync::mpsc::Sender<Value>, std::sync::mpsc::Receiver<()>)>>>,
+        spawned: Arc<Mutex<Vec<Value>>>,
+    }
+
+    #[cfg(unix)]
+    impl HeldRunner {
+        fn start(dir: &Path, cwd: &str) -> Self {
+            let listener = Listener::bind(dir.join("runner.sock")).unwrap();
+            let held: Arc<Mutex<Option<(&'static str, std::sync::mpsc::Sender<Value>, std::sync::mpsc::Receiver<()>)>>> = Arc::default();
+            let spawned: Arc<Mutex<Vec<Value>>> = Arc::default();
+            let (hold, seen, folder) = (held.clone(), spawned.clone(), cwd.to_string());
+            let server = std::thread::spawn(move || {
+                let hung_up: Arc<Mutex<BTreeSet<String>>> = Arc::default();
+                for stream in listener.incoming() {
+                    let mut stream = stream.unwrap();
+                    let mut line = String::new();
+                    BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+                    let req: Value = serde_json::from_str(&line).unwrap();
+                    let op = req["op"].as_str().unwrap().to_string();
+                    if op == "stop-test" {
+                        break;
+                    }
+                    let mine = hold.lock().unwrap().take_if(|(at, ..)| *at == op);
+                    if let Some((_, came, go)) = mine {
+                        came.send(req.clone()).unwrap();
+                        let _ = go.recv();
+                    }
+                    let out = match op.as_str() {
+                        "hello" => json!({"protocol": runner::PROTOCOL}),
+                        "spawn" => {
+                            seen.lock().unwrap().push(req.clone());
+                            json!({})
+                        }
+                        "signal" => {
+                            hung_up.lock().unwrap().insert(req["id"].as_str().unwrap().to_string());
+                            json!({})
+                        }
+                        "snapshot" => json!({"ok": true, "len": 0}),
+                        "list" => {
+                            let gone = hung_up.lock().unwrap().clone();
+                            let mut sessions = vec![json!({"id": "lead", "cwd": folder, "meta": {"profile": "claude"}})];
+                            sessions.extend(seen.lock().unwrap().iter().map(|r| {
+                                let mut s = json!({"id": r["id"], "cwd": r["cwd"], "meta": r["meta"]});
+                                if gone.contains(r["id"].as_str().unwrap()) {
+                                    s["exit"] = json!(0);
+                                }
+                                s
+                            }));
+                            json!({ "sessions": sessions })
+                        }
+                        _ => json!({}),
+                    };
+                    writeln!(stream, "{out}").unwrap();
+                }
+            });
+            HeldRunner { dir: dir.to_path_buf(), server: Some(server), held, spawned }
+        }
+        /// The next `op` request is held: told with it, answered once the sender is used or dropped
+        fn hold(&self, op: &'static str) -> (std::sync::mpsc::Receiver<Value>, std::sync::mpsc::Sender<()>) {
+            let (came, heard) = std::sync::mpsc::channel();
+            let (go, wait) = std::sync::mpsc::channel();
+            *self.held.lock().unwrap() = Some((op, came, wait));
+            (heard, go)
+        }
+        fn last_spawned(&self) -> String {
+            self.spawned.lock().unwrap().last().unwrap()["id"].as_str().unwrap().to_string()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for HeldRunner {
+        fn drop(&mut self) {
+            if let Ok(mut stream) = Stream::connect(self.dir.join("runner.sock")) {
+                let _ = writeln!(stream, "{}", json!({"op": "stop-test"}));
+            }
+            if let Some(server) = self.server.take() {
+                let _ = server.join();
+            }
+        }
+    }
+
+    /// MCR-427 review r2, P2-2: refs are kept with the sign-in their call came
+    /// in under, taken before any spawn or lookup the call waits for. A switch
+    /// of the account while `executor_create`'s spawn reply is pending, or
+    /// while `task_assign`'s session lookup is, never labels the refs with
+    /// the later sign-in, so the later account's items name nobody
+    #[test]
+    #[cfg(unix)]
+    fn refs_keep_the_sign_in_their_call_came_in_under_across_a_spawn_or_a_lookup() {
+        let dir = socket_test_dir("mcr-427-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dunce::canonicalize(&dir).unwrap().display().to_string();
+        let runner = HeldRunner::start(&dir, &cwd);
+        let w = WorkRig::new();
+        let mut h = Harness::open(&dir);
+        h.memory = w.rig.memory.clone();
+        h.update(|s| {
+            s.sessions.insert("lead".into(), Tracked { profile: "claude".into(), state: "idle".into(), cwd: cwd.clone(), name: "lead".into(), ..Tracked::default() });
+        });
+        let tracked = |id: &str| lock(&h.store).sessions[id].clone();
+        // executor_create: the account changes while the runner has not answered the spawn
+        let first = w.signed();
+        let (came, go) = runner.hold("spawn");
+        let created = std::thread::scope(|scope| {
+            let create = scope.spawn(|| h.agent_tool("lead", "executor_create", &json!({"profile": "claude", "name": "worker", "task": "Fix w-1", "refs": ["demo/w-1"]})).unwrap());
+            came.recv_timeout(crate::memory::tests::HEARD).unwrap();
+            w.switch();
+            go.send(()).unwrap();
+            create.join().unwrap()
+        });
+        let worker = created["id"].as_str().unwrap().to_string();
+        assert_eq!((tracked(&worker).refs, tracked(&worker).refs_under), (vec!["demo/w-1".to_string()], Some(first.clone())));
+        // The later account has its own demo/w-1: nobody names it
+        let second = w.signed();
+        assert_ne!(first, second);
+        let answer = WorkRig::read(&h, &second);
+        assert!(answer["state"] == "ok" && answer["bound"]["w-1"].is_null(), "{answer}");
+        // task_assign: the account changes while the session is looked up
+        let (came, go) = runner.hold("list");
+        std::thread::scope(|scope| {
+            let assign = scope.spawn(|| h.agent_tool("lead", "task_assign", &json!({"session": worker, "text": "Next", "refs": ["demo/w-2"]})).unwrap());
+            came.recv_timeout(crate::memory::tests::HEARD).unwrap();
+            w.switch();
+            go.send(()).unwrap();
+            assign.join().unwrap();
+        });
+        assert_eq!((tracked(&worker).refs, tracked(&worker).refs_under), (vec!["demo/w-2".to_string()], Some(second.clone())));
+        let answer = WorkRig::read(&h, &w.signed());
+        assert!(answer["state"] == "ok" && answer["bound"]["w-2"].is_null(), "{answer}");
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-427 review r2, P3-1: a restarted session's replacement is
+    /// registered before the restart hands the old session's records over;
+    /// refs it declared in that moment are its own and stay
+    #[test]
+    #[cfg(unix)]
+    fn a_restart_keeps_the_refs_its_replacement_declared_before_the_handover() {
+        let dir = socket_test_dir("mcr-427-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dunce::canonicalize(&dir).unwrap().display().to_string();
+        let runner = HeldRunner::start(&dir, &cwd);
+        let w = WorkRig::new();
+        let mut h = Harness::open(&dir);
+        h.memory = w.rig.memory.clone();
+        h.update(|s| {
+            s.sessions.insert("lead".into(), Tracked { profile: "claude".into(), state: "idle".into(), cwd: cwd.clone(), name: "lead".into(), ..Tracked::default() });
+        });
+        let created = h.agent_tool("lead", "executor_create", &json!({"profile": "claude", "name": "worker", "refs": ["demo/w-1"]})).unwrap();
+        let worker = created["id"].as_str().unwrap().to_string();
+        let (heard, go) = hold_at(&h, "registered");
+        let restarted = std::thread::scope(|scope| {
+            let restart = scope.spawn(|| h.tool("session_restart", &json!({"session": worker, "force": true})).unwrap());
+            heard.recv_timeout(crate::memory::tests::HEARD).unwrap();
+            // The replacement runs and reports what it is on, before the handover
+            let new = runner.last_spawned();
+            h.agent_tool(&new, "report", &json!({"kind": "status", "text": "on the next one", "refs": ["demo/w-2"]})).unwrap();
+            go.send(()).unwrap();
+            restart.join().unwrap()
+        });
+        let new = restarted["id"].as_str().unwrap().to_string();
+        assert_ne!(new, worker);
+        let t = lock(&h.store).sessions[&new].clone();
+        assert_eq!((t.refs, t.refs_under), (vec!["demo/w-2".to_string()], Some(w.signed())));
+        // Without a word of its own, the replacement takes the old session's
+        let (heard, go) = hold_at(&h, "registered");
+        let again = std::thread::scope(|scope| {
+            let restart = scope.spawn(|| h.tool("session_restart", &json!({"session": new, "force": true})).unwrap());
+            heard.recv_timeout(crate::memory::tests::HEARD).unwrap();
+            go.send(()).unwrap();
+            restart.join().unwrap()
+        });
+        let t = lock(&h.store).sessions[again["id"].as_str().unwrap()].clone();
+        assert_eq!(t.refs, ["demo/w-2"]);
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-427 review r2, P3-5: the run of the sign-in (`work::identity`) is
+    /// made when the service opens, not by the first work call on a bridge
+    /// thread. The run is one per process, and other tests make it, so this
+    /// runs itself again as a fresh process and looks there
+    #[test]
+    fn the_run_of_the_sign_in_is_made_when_the_service_opens() {
+        const FRESH: &str = "MCR_427_FRESH_PROCESS";
+        const NAME: &str = "harness::tests::the_run_of_the_sign_in_is_made_when_the_service_opens";
+        if std::env::var_os(FRESH).is_some() {
+            assert!(!crate::work::run_made(), "a fresh process has no run yet");
+            let dir = state_dir(None);
+            let h = Harness::open(&dir);
+            assert!(crate::work::run_made(), "the service made the run as it opened");
+            drop(h);
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap()).args([NAME, "--exact", "--test-threads=1"]).env(FRESH, "1").output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
     }
 
     /// MCR-427 round 2, P2-3: a record paused before its lock while another
@@ -16345,7 +16595,7 @@ mod tests {
         let now_signed = crate::work::identity(rig.memory.sign_in_number());
         assert_ne!(now_signed, signed);
         let now = h.observed.snapshot(|| rig.memory.sign_in_number());
-        assert!(now.items.is_empty() && now.sessions.is_empty(), "nothing of the call across the change, nor of the earlier sign-in");
+        assert!(now.items.is_empty(), "nothing of the call across the change, nor of the earlier sign-in");
         assert_eq!(h.control(&json!({"op": "stats"})).unwrap()["stats"]["observed"]["dropped"], 1);
         // Under the new sign-in the pane names nobody
         let answer = read(&now_signed);
@@ -16637,12 +16887,12 @@ mod tests {
         assert!(refused(json!({"profile": "shell", "cwd": "/tmp", "task": "ls"})).contains("a task for a shell"));
         assert!(refused(json!({"profile": "pi", "cwd": "/tmp", "task": "go"})).contains("can't tell when this agent finishes"));
         // The app's start, and any other path through the launch, refuses it too (review r13, 1)
-        let e = harness.launch_as(&json!({"profile": "pi", "cwd": "/tmp", "task": "go"}), false, None, None, Origin::Operator).unwrap_err();
+        let e = harness.launch_as(&json!({"profile": "pi", "cwd": "/tmp", "task": "go"}), false, None, None, Origin::Operator, &crate::refs::Declared::default()).unwrap_err();
         assert!(e.contains("pi takes no task: the harness can't tell when it finishes a turn"), "{e}");
         // A role's retry that expects another agent than the role now resolves to is refused (review r15)
-        let e = harness.launch_as(&json!({"profile": "lead@lead", "cwd": "/tmp", "agent": "codex"}), false, None, None, Origin::Operator).unwrap_err();
+        let e = harness.launch_as(&json!({"profile": "lead@lead", "cwd": "/tmp", "agent": "codex"}), false, None, None, Origin::Operator, &crate::refs::Declared::default()).unwrap_err();
         assert!(e.contains("lead@lead now starts Claude Code, not Codex"), "{e}");
-        let e = harness.launch_as(&json!({"profile": "lead@lead", "cwd": "/tmp", "agent": "claude"}), false, None, None, Origin::Operator).unwrap_err();
+        let e = harness.launch_as(&json!({"profile": "lead@lead", "cwd": "/tmp", "agent": "claude"}), false, None, None, Origin::Operator, &crate::refs::Declared::default()).unwrap_err();
         assert!(!e.contains("now starts"), "the expected agent passes: {e}");
         assert!(lock(&harness.store).sessions.is_empty());
         // A resume names no profile: it is not taken for a shell (MCR-76), and an id without a transcript is `create`'s to refuse

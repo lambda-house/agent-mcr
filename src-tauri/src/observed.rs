@@ -8,8 +8,10 @@
 //! late, the pane's rows are kept 30 s. So nothing here says who holds an
 //! item (memory's own row says that, as memory gives it); what is kept is
 //! "session X called claim on demo/w-5 at T", which stays true. Per item the
-//! latest call, per session its latest call; "latest" is by when the call
-//! was sent, so a reply that comes in late never replaces a later call.
+//! latest call; "latest" is by the order the calls were sent in (`seq`, one
+//! counter of the service, taken before memory is asked), so a reply that
+//! comes in late never replaces a later call, whatever the wall clock says.
+//! The wall time is for display only (review r2, P2-3).
 //!
 //! **One sign-in** (`work::identity`: this run of the service and memory's
 //! sign-in number). A record takes the lock, then reads the sign-in number
@@ -18,6 +20,9 @@
 //! store first. A read takes the lock and the number under it, and gets the
 //! events only of the sign-in there is then, named in the `Snapshot`.
 //! Nothing samples the number before the lock and uses it after.
+//!
+//! **One door** (review r2): what is kept leaves the service only through
+//! the Work read (`join`, `Harness::bound`), never with the session list.
 //!
 //! - **Where.** `Harness::memory_mcp`, around `Memory::handle`, which is
 //!   unchanged: `Seen::of` looks at the request before it is handled,
@@ -28,9 +33,9 @@
 //!   Only calls to the agents' memory (`DEFAULT_MEMORY`, the one the Work
 //!   pane reads), only ids of the strict forms of `refs.rs`; of memory's
 //!   answer only whether it succeeded and a created item's id.
-//! - **Bounded, in memory only.** At most `MAX_ITEMS` items and as many
-//!   sessions, the oldest call goes; a restart of the service is a new run,
-//!   under which none of it would show.
+//! - **Bounded, in memory only.** At most `MAX_ITEMS` items, the earliest
+//!   sent goes; a restart of the service is a new run, under which none of it
+//!   would show.
 
 use crate::memory::DEFAULT_MEMORY;
 use serde_json::{json, Value};
@@ -38,7 +43,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, TryLockError};
 
-/// At most this many items, and as many sessions, are kept
+/// At most this many items are kept
 pub const MAX_ITEMS: usize = 1000;
 /// The project when the call names none, as memory's own default
 const DEFAULT_PROJECT: &str = "main";
@@ -54,16 +59,18 @@ pub struct Seen {
     item: Option<String>,
     /// The sign-in number before the call
     sign_in: u64,
-    /// When the passthrough sent it (ms)
+    /// When the passthrough sent it (ms), for display
     at: u64,
+    /// The order it was sent in, of all the calls the service passed on
+    seq: u64,
 }
 
 impl Seen {
-    /// The call in `frame` from `me`, sent at `at`, when it is one to record:
+    /// The call in `frame` from `me`, sent at `at` as the `seq`th, when it is one to record:
     /// a `tools/call` with an id of a work tool above, by a hosted session,
     /// to the agents' memory, naming a project and an item of the strict
     /// forms. Anything else is not looked at again
-    pub fn of(me: &Result<String, String>, frame: &Value, sign_in: u64, at: u64) -> Option<Seen> {
+    pub fn of(me: &Result<String, String>, frame: &Value, sign_in: u64, at: u64, seq: u64) -> Option<Seen> {
         let session = me.as_ref().ok()?;
         if frame["method"] != "tools/call" || !(frame["id"].is_string() || frame["id"].is_number()) {
             return None;
@@ -93,24 +100,18 @@ impl Seen {
             "create" => None,
             _ => Some(args.get("id")?.as_str().filter(|id| crate::refs::item_ok(id))?.to_string()),
         };
-        Some(Seen { session: session.clone(), verb, project: project.to_string(), item, sign_in, at })
+        Some(Seen { session: session.clone(), verb, project: project.to_string(), item, sign_in, at, seq })
     }
 }
 
-/// A recorded call on an item: who, what, when it was sent
+/// A recorded call on an item: who, what, when it was sent (`at`, shown)
+/// and in which order (`seq`, compared)
 #[derive(Debug, Clone, PartialEq)]
 pub struct Call {
     pub session: String,
     pub verb: &'static str,
     pub at: u64,
-}
-
-/// A session's latest recorded call: on which item (`<project>/<item>`, as a ref)
-#[derive(Debug, Clone, PartialEq)]
-pub struct Last {
-    pub work: String,
-    pub verb: &'static str,
-    pub at: u64,
+    pub seq: u64,
 }
 
 #[derive(Default)]
@@ -119,8 +120,6 @@ struct Inner {
     sign_in: String,
     /// The latest call per project and item
     items: BTreeMap<(String, String), Call>,
-    /// The latest call per session
-    sessions: BTreeMap<String, Last>,
 }
 
 /// What a read got, all of one sign-in: the one there was when it was taken
@@ -128,7 +127,6 @@ struct Inner {
 pub struct Snapshot {
     pub sign_in: String,
     pub items: BTreeMap<(String, String), Call>,
-    pub sessions: BTreeMap<String, Last>,
 }
 
 /// What the passthrough observed, of one sign-in
@@ -138,22 +136,31 @@ pub struct Observed {
     /// Records that could not be made: the lock was busy, the sign-in changed
     /// since the call was sent, or a created item's id could not be read
     dropped: AtomicU64,
+    /// The last order number a sent call took (`next_seq`)
+    seq: AtomicU64,
     /// Run once at the start of `record`, before its lock, for a test of a
     /// change of sign-in in that moment
     #[cfg(test)]
     pub(crate) before_lock: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
-/// Keeps the oldest-sent of `map` out once it holds more than `MAX_ITEMS`
-fn bound<K: Clone + Ord, V>(map: &mut BTreeMap<K, V>, at: impl Fn(&V) -> u64) {
+/// Keeps the earliest sent of `map` out once it holds more than `MAX_ITEMS`
+fn bound(map: &mut BTreeMap<(String, String), Call>) {
     if map.len() > MAX_ITEMS {
-        if let Some(oldest) = map.iter().min_by_key(|(_, v)| at(v)).map(|(k, _)| k.clone()) {
+        if let Some(oldest) = map.iter().min_by_key(|(_, c)| c.seq).map(|(k, _)| k.clone()) {
             map.remove(&oldest);
         }
     }
 }
 
 impl Observed {
+    /// The order number of a call being sent now: taken by the passthrough
+    /// before memory is asked, one counter for every session and every id a
+    /// session had, so it orders sends whatever the clock does
+    pub fn next_seq(&self) -> u64 {
+        self.seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
     /// Record `seen` if `reply` says it succeeded and the sign-in, read with
     /// `sign_in_now` under the lock this writes with, is still the one it was
     /// sent under. Never fails, never waits: a busy lock drops the record and
@@ -199,17 +206,11 @@ impl Observed {
         if inner.sign_in != identity {
             *inner = Inner { sign_in: identity, ..Inner::default() };
         }
-        let call = Call { session: seen.session.clone(), verb: seen.verb, at: seen.at };
         let key = (seen.project, item);
-        let work = format!("{}/{}", key.0, key.1);
-        // The later sent is the latest, whenever its reply came; of two sent in the same ms the first recorded stays
-        if inner.items.get(&key).is_none_or(|kept| seen.at > kept.at) {
-            inner.items.insert(key, call);
-            bound(&mut inner.items, |c| c.at);
-        }
-        if inner.sessions.get(&seen.session).is_none_or(|kept| seen.at > kept.at) {
-            inner.sessions.insert(seen.session, Last { work, verb: seen.verb, at: seen.at });
-            bound(&mut inner.sessions, |l| l.at);
+        // The later sent is the latest, whenever its reply came and whatever the clock said
+        if inner.items.get(&key).is_none_or(|kept| seen.seq > kept.seq) {
+            inner.items.insert(key, Call { session: seen.session, verb: seen.verb, at: seen.at, seq: seen.seq });
+            bound(&mut inner.items);
         }
     }
 
@@ -231,13 +232,13 @@ impl Observed {
         if inner.sign_in != sign_in {
             return Snapshot { sign_in, ..Snapshot::default() };
         }
-        Snapshot { sign_in, items: inner.items.clone(), sessions: inner.sessions.clone() }
+        Snapshot { sign_in, items: inner.items.clone() }
     }
 
     /// The counts, for the service's stats
     pub fn stats(&self) -> Value {
         let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        json!({"items": inner.items.len(), "sessions": inner.sessions.len(), "dropped": self.dropped()})
+        json!({"items": inner.items.len(), "dropped": self.dropped()})
     }
 }
 
@@ -253,43 +254,38 @@ fn now_named<'a>(session: &'a str, current_of: &'a BTreeMap<String, String>) -> 
 ///   session (as it is now, through `current_of`), what and when it was sent;
 /// - `named`: the sessions whose refs, declared under this sign-in, name it.
 ///
-/// Only when `snap` is of the sign-in the answer names: else `bound` is
-/// empty, whatever `named` holds. Never a holder: memory's row says that.
-pub fn join(answer: &mut Value, snap: &Snapshot, named: &BTreeMap<String, Vec<String>>, names: &BTreeMap<String, String>, current_of: &BTreeMap<String, String>) {
+/// Only when `snap` is of the sign-in the answer names: else it is left as
+/// it is and this says false, and the caller gives no rows at all
+/// (`Harness::bound`). Never a holder: memory's row says that. An answer
+/// other than `ok` is left as it is.
+#[must_use]
+pub fn join(answer: &mut Value, snap: &Snapshot, named: &BTreeMap<String, Vec<String>>, names: &BTreeMap<String, String>, current_of: &BTreeMap<String, String>) -> bool {
     if answer["state"] != "ok" {
-        return;
+        return true;
+    }
+    if answer["signIn"].as_str() != Some(snap.sign_in.as_str()) {
+        return false;
     }
     let mut bound = serde_json::Map::new();
-    if answer["signIn"].as_str() == Some(snap.sign_in.as_str()) {
-        let project = answer["project"].as_str().unwrap_or("").to_string();
-        let who = |session: &str| json!({"session": session, "name": names.get(session).cloned().unwrap_or_default()});
-        for id in answer["items"].as_array().into_iter().flatten().filter_map(|i| i["id"].as_str()) {
-            let mut entry = serde_json::Map::new();
-            if let Some(call) = snap.items.get(&(project.clone(), id.to_string())) {
-                let mut last = who(now_named(&call.session, current_of));
-                last["verb"] = json!(call.verb);
-                last["at"] = json!(call.at);
-                entry.insert("last".into(), last);
-            }
-            if let Some(sessions) = named.get(&format!("{project}/{id}")) {
-                entry.insert("named".into(), json!(sessions.iter().map(|s| who(s)).collect::<Vec<_>>()));
-            }
-            if !entry.is_empty() {
-                bound.insert(id.to_string(), Value::Object(entry));
-            }
+    let project = answer["project"].as_str().unwrap_or("").to_string();
+    let who = |session: &str| json!({"session": session, "name": names.get(session).cloned().unwrap_or_default()});
+    for id in answer["items"].as_array().into_iter().flatten().filter_map(|i| i["id"].as_str()) {
+        let mut entry = serde_json::Map::new();
+        if let Some(call) = snap.items.get(&(project.clone(), id.to_string())) {
+            let mut last = who(now_named(&call.session, current_of));
+            last["verb"] = json!(call.verb);
+            last["at"] = json!(call.at);
+            entry.insert("last".into(), last);
+        }
+        if let Some(sessions) = named.get(&format!("{project}/{id}")) {
+            entry.insert("named".into(), json!(sessions.iter().map(|s| who(s)).collect::<Vec<_>>()));
+        }
+        if !entry.is_empty() {
+            bound.insert(id.to_string(), Value::Object(entry));
         }
     }
     answer["bound"] = Value::Object(bound);
-}
-
-/// A session's latest call for the session list: of it and of its former
-/// ids, as `{ref, verb, at, signIn}`
-pub fn last_of(snap: &Snapshot, session: &str, former: &[String]) -> Option<Value> {
-    std::iter::once(session)
-        .chain(former.iter().map(String::as_str))
-        .filter_map(|id| snap.sessions.get(id))
-        .max_by_key(|l| l.at)
-        .map(|l| json!({"ref": l.work, "verb": l.verb, "at": l.at, "signIn": snap.sign_in}))
+    true
 }
 
 #[cfg(test)]
@@ -306,21 +302,31 @@ mod tests {
         json!({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "done"}], "isError": false}})
     }
 
-    fn seen(session: &str, name: &str, args: Value, sign_in: u64, at: u64) -> Seen {
-        Seen::of(&Ok(session.to_string()), &call(name, args), sign_in, at).unwrap()
+    /// A call sent as the `seq`th, at the wall time `at`
+    fn sent(session: &str, name: &str, args: Value, sign_in: u64, at: u64, seq: u64) -> Seen {
+        Seen::of(&Ok(session.to_string()), &call(name, args), sign_in, at, seq).unwrap()
+    }
+
+    /// A call sent as the `seq`th, its wall time in step with it
+    fn seen(session: &str, name: &str, args: Value, sign_in: u64, seq: u64) -> Seen {
+        sent(session, name, args, sign_in, seq * 10, seq)
+    }
+
+    fn item(o: &Observed, sign_in: u64, project: &str, id: &str) -> Option<Call> {
+        o.snapshot(|| sign_in).items.get(&(project.to_string(), id.to_string())).cloned()
     }
 
     #[test]
     fn only_a_work_write_of_a_session_to_the_agents_memory_with_strict_names_is_looked_at() {
         let me = Ok("s1".to_string());
-        let one = Seen::of(&me, &call("work_claim", json!({"project": "demo", "id": "w-3", "minutes": 90})), 7, 11).unwrap();
-        assert_eq!(one, Seen { session: "s1".into(), verb: "claim", project: "demo".into(), item: Some("w-3".into()), sign_in: 7, at: 11 });
+        let one = Seen::of(&me, &call("work_claim", json!({"project": "demo", "id": "w-3", "minutes": 90})), 7, 11, 4).unwrap();
+        assert_eq!(one, Seen { session: "s1".into(), verb: "claim", project: "demo".into(), item: Some("w-3".into()), sign_in: 7, at: 11, seq: 4 });
         // Memory's default project; memory named as the default or not at all
-        assert_eq!(Seen::of(&me, &call("work_claim", json!({"id": "w-3", "memory": "mcr-agents"})), 7, 1).unwrap().project, "main");
-        assert_eq!(Seen::of(&me, &call("work_claim", json!({"id": "w-3", "release": true})), 7, 1).unwrap().verb, "release");
-        assert_eq!(Seen::of(&me, &call("work_create", json!({"title": "x"})), 7, 1).unwrap().item, None);
+        assert_eq!(Seen::of(&me, &call("work_claim", json!({"id": "w-3", "memory": "mcr-agents"})), 7, 1, 1).unwrap().project, "main");
+        assert_eq!(Seen::of(&me, &call("work_claim", json!({"id": "w-3", "release": true})), 7, 1, 1).unwrap().verb, "release");
+        assert_eq!(Seen::of(&me, &call("work_create", json!({"title": "x"})), 7, 1, 1).unwrap().item, None);
         for (name, verb) in [("work_close", "close"), ("work_comment", "comment"), ("work_update", "update")] {
-            assert_eq!(Seen::of(&me, &call(name, json!({"id": "w-1", "memory": null, "project": null})), 7, 1).unwrap().verb, verb);
+            assert_eq!(Seen::of(&me, &call(name, json!({"id": "w-1", "memory": null, "project": null})), 7, 1, 1).unwrap().verb, verb);
         }
         for frame in [
             call("work_show", json!({"id": "w-1"})),
@@ -337,15 +343,15 @@ mod tests {
             json!({"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "work_claim", "arguments": {"id": "w-1"}}}),
             json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
         ] {
-            assert_eq!(Seen::of(&me, &frame, 7, 1), None, "{frame}");
+            assert_eq!(Seen::of(&me, &frame, 7, 1, 1), None, "{frame}");
         }
-        assert_eq!(Seen::of(&Err("no session".into()), &call("work_claim", json!({"id": "w-1"})), 7, 1), None);
+        assert_eq!(Seen::of(&Err("no session".into()), &call("work_claim", json!({"id": "w-1"})), 7, 1, 1), None);
     }
 
     #[test]
     fn a_success_is_recorded_and_a_refusal_or_a_change_of_sign_in_is_not() {
         let o = Observed::default();
-        let claim = seen("s1", "work_claim", json!({"project": "demo", "id": "w-3"}), 4, 1_000);
+        let claim = sent("s1", "work_claim", json!({"project": "demo", "id": "w-3"}), 4, 1_000, 1);
         // Refused by memory, by the passthrough, or as a JSON-RPC error: nothing, and nothing dropped
         for refused in [json!({"id": 1, "result": {"content": [], "isError": true}}), json!({"id": 1, "error": {"code": -32000, "message": "no"}})] {
             o.record(claim.clone(), &refused, || 4);
@@ -357,29 +363,52 @@ mod tests {
         o.record(claim, &ok(), || 4);
         let snap = o.snapshot(|| 4);
         assert_eq!(snap.sign_in, crate::work::identity(4));
-        assert_eq!(snap.items[&("demo".to_string(), "w-3".to_string())], Call { session: "s1".into(), verb: "claim", at: 1_000 });
-        assert_eq!(snap.sessions["s1"], Last { work: "demo/w-3".into(), verb: "claim", at: 1_000 });
+        assert_eq!(snap.items[&("demo".to_string(), "w-3".to_string())], Call { session: "s1".into(), verb: "claim", at: 1_000, seq: 1 });
         // Read under another sign-in: nothing, and the snapshot names the sign-in it is of
         let other = o.snapshot(|| 5);
-        assert_eq!((other.sign_in, other.items.len(), other.sessions.len()), (crate::work::identity(5), 0, 0));
+        assert_eq!((other.sign_in, other.items.len()), (crate::work::identity(5), 0));
     }
 
     /// Review r1, P2-6: the later sent is the latest call, whenever its reply came
     #[test]
     fn the_later_sent_call_is_the_latest_whatever_order_the_replies_come_in() {
         let o = Observed::default();
-        o.record(seen("b", "work_claim", json!({"id": "w-1", "release": true}), 1, 20), &ok(), || 1);
+        o.record(seen("b", "work_claim", json!({"id": "w-1", "release": true}), 1, 2), &ok(), || 1);
         // The claim was sent before the release; its reply comes after
-        o.record(seen("a", "work_claim", json!({"id": "w-1"}), 1, 10), &ok(), || 1);
-        let snap = o.snapshot(|| 1);
-        assert_eq!(snap.items[&("main".to_string(), "w-1".to_string())], Call { session: "b".into(), verb: "release", at: 20 });
-        // The session's own latest is still its claim: a dated event, true as said
-        assert_eq!(snap.sessions["a"].verb, "claim");
-        // Sent in the same ms: the first recorded stays
-        o.record(seen("c", "work_comment", json!({"id": "w-1"}), 1, 20), &ok(), || 1);
-        assert_eq!(o.snapshot(|| 1).items[&("main".to_string(), "w-1".to_string())].session, "b");
-        o.record(seen("c", "work_comment", json!({"id": "w-1"}), 1, 21), &ok(), || 1);
-        assert_eq!(o.snapshot(|| 1).items[&("main".to_string(), "w-1".to_string())].session, "c");
+        o.record(seen("a", "work_claim", json!({"id": "w-1"}), 1, 1), &ok(), || 1);
+        assert_eq!(item(&o, 1, "main", "w-1").unwrap(), Call { session: "b".into(), verb: "release", at: 20, seq: 2 });
+        o.record(seen("c", "work_comment", json!({"id": "w-1"}), 1, 3), &ok(), || 1);
+        assert_eq!(item(&o, 1, "main", "w-1").unwrap().session, "c");
+    }
+
+    /// Review r2, P2-3: the order is the order of sending, never the wall
+    /// clock. Two calls on an item sent in one millisecond, or with the clock
+    /// stepped back between them, keep the one sent later, in either reply
+    /// order; the time sent stays what is shown
+    #[test]
+    fn sends_are_ordered_by_their_sequence_whatever_the_clock_says() {
+        // (claim's wall time, release's wall time): the same ms, and a clock stepped back
+        for (claim_at, release_at) in [(500, 500), (900, 400)] {
+            for claim_first in [true, false] {
+                let o = Observed::default();
+                let claim = sent("a", "work_claim", json!({"id": "w-1"}), 1, claim_at, 1);
+                let release = sent("b", "work_claim", json!({"id": "w-1", "release": true}), 1, release_at, 2);
+                let replies = if claim_first { [claim, release] } else { [release, claim] };
+                for one in replies {
+                    o.record(one, &ok(), || 1);
+                }
+                assert_eq!(item(&o, 1, "main", "w-1").unwrap(), Call { session: "b".into(), verb: "release", at: release_at, seq: 2 }, "claim at {claim_at}, release at {release_at}, claim replied first: {claim_first}");
+            }
+        }
+    }
+
+    /// The sequence is one counter: each send takes the next, whichever
+    /// session or id sends it
+    #[test]
+    fn each_send_takes_the_next_number() {
+        let o = Observed::default();
+        let taken: Vec<u64> = (0..4).map(|_| o.next_seq()).collect();
+        assert_eq!(taken, [1, 2, 3, 4]);
     }
 
     /// Review r1, P2-3: the sign-in is read under the lock the record writes
@@ -389,14 +418,14 @@ mod tests {
     fn a_record_reads_the_sign_in_under_its_own_lock() {
         let o = Arc::new(Observed::default());
         let now = Arc::new(AtomicU64::new(1));
-        let late = seen("a", "work_claim", json!({"id": "w-1"}), 1, 10);
+        let late = seen("a", "work_claim", json!({"id": "w-1"}), 1, 1);
         {
             let (o2, now2) = (o.clone(), now.clone());
             *o.before_lock.lock().unwrap() = Some(Box::new(move || {
                 // Another sign-in, and its record, while this one waits for the lock
                 now2.store(2, Ordering::SeqCst);
                 let n = now2.clone();
-                o2.record(seen("b", "work_comment", json!({"id": "w-2"}), 2, 30), &ok(), move || n.load(Ordering::SeqCst));
+                o2.record(seen("b", "work_comment", json!({"id": "w-2"}), 2, 3), &ok(), move || n.load(Ordering::SeqCst));
             }));
         }
         let n = now.clone();
@@ -419,22 +448,22 @@ mod tests {
         assert!(o.snapshot(|| 1).items.is_empty());
         assert_eq!(o.dropped(), 5);
         o.record(create, &answered(json!("w-70")), || 1);
-        assert_eq!(o.snapshot(|| 1).items[&("demo".to_string(), "w-70".to_string())].verb, "create");
+        assert_eq!(item(&o, 1, "demo", "w-70").unwrap().verb, "create");
     }
 
     #[test]
-    fn another_sign_in_drops_all_that_was_kept_and_the_bound_drops_the_oldest() {
+    fn another_sign_in_drops_all_that_was_kept_and_the_bound_drops_the_earliest_sent() {
         let o = Observed::default();
         for n in 1..=MAX_ITEMS + 1 {
             o.record(seen(&format!("s{n}"), "work_comment", json!({"id": format!("w-{n}")}), 1, n as u64), &ok(), || 1);
         }
         let snap = o.snapshot(|| 1);
-        assert_eq!((snap.items.len(), snap.sessions.len()), (MAX_ITEMS, MAX_ITEMS));
-        assert!(!snap.items.contains_key(&("main".to_string(), "w-1".to_string())) && !snap.sessions.contains_key("s1"));
+        assert_eq!(snap.items.len(), MAX_ITEMS);
+        assert!(!snap.items.contains_key(&("main".to_string(), "w-1".to_string())));
         o.record(seen("s", "work_comment", json!({"id": "w-5"}), 2, 9), &ok(), || 2);
         assert!(o.snapshot(|| 1).items.is_empty());
         assert_eq!(o.snapshot(|| 2).items.len(), 1);
-        assert_eq!(o.stats(), json!({"items": 1, "sessions": 1, "dropped": 0}));
+        assert_eq!(o.stats(), json!({"items": 1, "dropped": 0}));
     }
 
     #[test]
@@ -453,9 +482,9 @@ mod tests {
     #[test]
     fn the_pane_gets_the_last_call_and_the_named_sessions_of_its_own_sign_in_only() {
         let o = Observed::default();
-        o.record(seen("old", "work_claim", json!({"project": "demo", "id": "w-1"}), 1, 5), &ok(), || 1);
-        o.record(seen("d", "work_comment", json!({"project": "demo", "id": "w-4"}), 1, 7), &ok(), || 1);
-        o.record(seen("x", "work_comment", json!({"project": "other", "id": "w-2"}), 1, 8), &ok(), || 1);
+        o.record(seen("old", "work_claim", json!({"project": "demo", "id": "w-1"}), 1, 1), &ok(), || 1);
+        o.record(seen("d", "work_comment", json!({"project": "demo", "id": "w-4"}), 1, 2), &ok(), || 1);
+        o.record(seen("x", "work_comment", json!({"project": "other", "id": "w-2"}), 1, 3), &ok(), || 1);
         let snap = o.snapshot(|| 1);
         let names = BTreeMap::from([("a".to_string(), "lead".to_string()), ("e".to_string(), "validator".to_string())]);
         let named = BTreeMap::from([("demo/w-5".to_string(), vec!["e".to_string()]), ("other/w-1".to_string(), vec!["x".to_string()])]);
@@ -466,33 +495,22 @@ mod tests {
             "blocked": [{"id": "w-1", "claim": {"holder": "Agent MCR (mac)", "since": 1, "until": 99}}],
         });
         let mut mine = answer(snap.sign_in.clone());
-        join(&mut mine, &snap, &named, &names, &current_of);
+        assert!(join(&mut mine, &snap, &named, &names, &current_of));
         let bound = &mine["bound"];
         // The restarted session is named as it is now; never a holder
-        assert_eq!(bound["w-1"], json!({"last": {"session": "a", "name": "lead", "verb": "claim", "at": 5}}));
+        assert_eq!(bound["w-1"], json!({"last": {"session": "a", "name": "lead", "verb": "claim", "at": 10}}));
         assert_eq!(bound["w-4"]["last"]["verb"], "comment");
         assert_eq!(bound["w-5"], json!({"named": [{"session": "e", "name": "validator"}]}));
         // Another project's call and ref are not this one's
         assert!(bound["w-2"].is_null());
         assert_eq!(bound.as_object().unwrap().len(), 3);
-        // An answer of another sign-in than the snapshot's gets nothing, named included
+        // An answer of another sign-in than the snapshot's is refused whole: the caller gives no rows
         let mut theirs = answer(crate::work::identity(2));
-        join(&mut theirs, &snap, &named, &names, &current_of);
-        assert_eq!(theirs["bound"], json!({}));
+        assert!(!join(&mut theirs, &snap, &named, &names, &current_of));
+        assert!(theirs.get("bound").is_none());
         // A state other than ok is left as it is
         let mut away = json!({"state": "changed", "project": "demo", "signIn": snap.sign_in});
-        join(&mut away, &snap, &named, &names, &current_of);
+        assert!(join(&mut away, &snap, &named, &names, &current_of));
         assert!(away["bound"].is_null());
-    }
-
-    #[test]
-    fn a_sessions_last_call_is_its_latest_under_any_id_it_had() {
-        let o = Observed::default();
-        o.record(seen("old", "work_close", json!({"id": "w-1"}), 1, 9), &ok(), || 1);
-        o.record(seen("new", "work_comment", json!({"id": "w-2"}), 1, 4), &ok(), || 1);
-        let snap = o.snapshot(|| 1);
-        assert_eq!(last_of(&snap, "new", &["old".to_string()]), Some(json!({"ref": "main/w-1", "verb": "close", "at": 9, "signIn": snap.sign_in})));
-        assert_eq!(last_of(&snap, "new", &[]).unwrap()["ref"], "main/w-2");
-        assert_eq!(last_of(&snap, "nobody", &[]), None);
     }
 }

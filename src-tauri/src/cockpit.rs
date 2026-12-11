@@ -2016,6 +2016,10 @@ fn compat_action(key: &str, n: &Need, facts: &Facts) -> Value {
     if let Some(o) = n.options.iter().find(|o| o.risk == "spend") {
         out["amount"] = json!(o.amount);
     }
+    // What it is about, as the text the session gave (MCR-427, review r2 P3-3): shown, never joined or linked
+    if !n.refs.is_empty() {
+        out["refs"] = json!(n.refs);
+    }
     for (field, value) in [("why", &n.why), ("detail", &n.detail), ("urgency", &n.urgency), ("track", &n.track), ("item", &n.item)] {
         if !value.is_empty() {
             out[field] = json!(value);

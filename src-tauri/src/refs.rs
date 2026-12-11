@@ -74,6 +74,26 @@ pub fn of_args(args: &Value) -> Result<Vec<String>, String> {
     Ok(refs)
 }
 
+/// Refs a call declared, with the sign-in (`work::identity`) there was when
+/// the call came in (review r2, P2-2): taken at the door, before any lookup
+/// or spawn the call waits for, and carried with the refs to wherever they
+/// are kept, so that a change of sign-in while the call is handled never
+/// labels them with the later one
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Declared {
+    pub refs: Vec<String>,
+    /// The sign-in at the door; read only when `refs` is not empty
+    pub under: String,
+}
+
+impl Declared {
+    /// The refs of `args` (`of_args`), kept with `under`, the sign-in the
+    /// call came in under
+    pub fn of(args: &Value, under: &str) -> Result<Declared, String> {
+        Ok(Declared { refs: of_args(args)?, under: under.to_string() })
+    }
+}
+
 /// Refs as stored: a list of good refs, else none. A bad value never costs
 /// the entry it belongs to (`read_store` drops an entry it cannot read)
 pub fn lenient<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
