@@ -1820,6 +1820,19 @@ const NOT_MINE: &str = "Refused: that session is not one of your executors. list
 /// taken at the door); a task that names none leaves what it had. Called
 /// only in the update that queues the task and checks the assigner's right
 /// to (`Harness::assign`)
+/// Whether the service registered this session (MCR-427, review r6): the
+/// one row with a profile is the one a launch's registration writes, whose
+/// profile is a known one (`launch_as`). The only other row, the one
+/// `assign` makes to track a session it did not start, has none, and
+/// nothing gives a row a profile later. Refs bind to registered sessions only
+fn registered(t: &Tracked) -> bool {
+    !t.profile.is_empty()
+}
+
+/// The refusal of refs for a session that is not registered: what is true
+/// now, and no promise that it will pass later (review r4, P3-2)
+const NOT_REGISTERED: &str = "Refused: refs can be given only for a session the service has registered, and it has not registered this one (a session it did not start, or whose start it did not record). Assign the task without refs.";
+
 fn declare_refs(t: &mut Tracked, declared: &crate::refs::Declared) {
     if !declared.refs.is_empty() {
         t.refs = declared.refs.clone();
@@ -1830,10 +1843,9 @@ fn declare_refs(t: &mut Tracked, declared: &crate::refs::Declared) {
 /// The one rule for a declaration when a row is written over or handed on
 /// (MCR-427, review r4 P3-1): the row keeps one it has, and `refs` (with the
 /// sign-in they were declared under) fill it only when it has none. A
-/// launch's registration takes the declaration of the row it replaces (a
-/// provisional row an earlier task made), then its creator's; a restart's
-/// handover then that of the session it replaces. Only an assignment
-/// (`declare_refs`) replaces a declaration
+/// launch's registration takes its creator's; a restart's handover then
+/// that of the session it replaces, so a replacement an assignment gave
+/// refs keeps them. Only an assignment (`declare_refs`) replaces a declaration
 fn keep_declaration(t: &mut Tracked, refs: &[String], under: &Option<String>) {
     if t.refs.is_empty() && !refs.is_empty() {
         t.refs = refs.to_vec();
@@ -6470,8 +6482,6 @@ impl Harness {
                 (true, false) if agent.reports_from_start() => "starting",
                 _ => "unknown",
             };
-            // The declaration of the row this replaces, if any (MCR-427, review r4 P3-1)
-            let (kept_refs, kept_under) = s.sessions.get(&id).map(|t| (t.refs.clone(), t.refs_under.clone())).unwrap_or_default();
             let mut row = Tracked {
                 name,
                 former_ids,
@@ -6494,9 +6504,10 @@ impl Harness {
                 planning,
                 ..Tracked::default()
             };
-            // What it will work on (MCR-427): what the replaced row had, else
-            // what its creator named, with the sign-in its request came in under
-            keep_declaration(&mut row, &kept_refs, &kept_under);
+            // What it will work on (MCR-427): what its creator named, with the
+            // sign-in its request came in under. A row this replaces (one
+            // `assign` made to track it) has none: refs bind to registered
+            // sessions only (review r6)
             keep_declaration(&mut row, &declared.refs, &Some(declared.under.clone()));
             s.sessions.insert(id.clone(), row);
             if let (Some(text), Some(task_id)) = (task, first_task.clone()) {
@@ -8401,15 +8412,9 @@ impl Harness {
         if text.is_empty() || text.len() > MAX_TEXT {
             return Err("The task text is empty or too long".into());
         }
-        let found = self.session(session)?;
-        if !found["exit"].is_null() {
+        if !self.session(session)?["exit"].is_null() {
             return Err("The session has ended".into());
         }
-        // The profile the runner gives it, which `assign_checked` checked:
-        // a row made below to track it keeps it, so its tasks wait for its
-        // agent's prompt and turn, and its next task passes the same check
-        // (MCR-427 review r5, P2)
-        let profile = found["harness"]["profile"].as_str().unwrap_or("").to_string();
         let now = now_ms();
         let id = format!("t{}", &runner::random_id()[..10]);
         let task = Task { id: id.clone(), session: session.into(), text: text.into(), state: "queued".into(), created: now, started: 0, finished: 0, result: None, by: by.into(), told: false, refs: declared.refs.clone() };
@@ -8421,11 +8426,18 @@ impl Harness {
             if !by.is_empty() && !s.under(by, session) {
                 return Err(NOT_MINE.to_string());
             }
-            // A session started before this service knew it: track it from
-            // now on, with what its task names (registration keeps that)
-            let tracked = s.sessions.entry(session.to_string()).or_insert_with(|| Tracked { profile, state: "unknown".into(), since: now, ..Tracked::default() });
-            // A task that names what it is about is what the session works on now (MCR-427)
-            declare_refs(tracked, &declared);
+            // A task that names what it is about is what the session works
+            // on now (MCR-427), for a session this service registered only:
+            // a session it did not register, or tracks only through the row
+            // below, takes no refs (review r6)
+            if !declared.refs.is_empty() {
+                let Some(tracked) = s.sessions.get_mut(session).filter(|t| registered(t)) else {
+                    return Err(NOT_REGISTERED.to_string());
+                };
+                declare_refs(tracked, &declared);
+            }
+            // A session started before this service knew it: track it from now on
+            s.sessions.entry(session.to_string()).or_insert_with(|| Tracked { state: "unknown".into(), since: now, ..Tracked::default() });
             s.tasks.insert(id.clone(), task);
             Ok(())
         })?;
@@ -16442,7 +16454,7 @@ mod tests {
         assert_eq!(row["harness"]["refs"], json!(["demo/w-4"]), "{row}");
         assert!(row.get("lastWork").is_none() && listed("lead").get("lastWork").is_none(), "{row}");
 
-        // The pane: the worker made the last call on w-5; w-4 is named by the refs its task gave
+        // The pane: the worker made the last call on w-5; w-4 is assigned to it by the refs its task gave
         let now = now_ms();
         let iso = |ms: u64| chrono::DateTime::from_timestamp_millis(ms as i64).unwrap().to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
         let item = |id: &str| json!({"id": id, "title": id, "kind": "task", "priority": 2, "status": "open", "labels": [], "createdAt": iso(now - 60_000)});
@@ -17096,14 +17108,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// MCR-427 review r4, P3-1: a restart's replacement runs before its
-    /// launch registers it. The root supervisor gives it a task with refs
-    /// then, and the task's update makes a provisional row that carries them.
-    /// The registration that replaces that row keeps them, and the handover
-    /// from the former session does not write over them
+    /// MCR-427 review r6: refs bind to a session the service registered
+    /// only. A restart's replacement runs before its launch registers it
+    /// (the `spawned` pause): a task with refs for it is refused then, and
+    /// nothing is queued, tracked or bound; once it is registered, the same
+    /// task is taken and its refs replace those the handover gave it
     #[cfg(unix)]
     #[test]
-    fn a_registration_keeps_the_refs_a_task_gave_the_row_it_replaces() {
+    fn refs_for_a_replacement_are_taken_once_it_is_registered_and_not_before() {
         let dir = socket_test_dir("mcr-427-");
         std::fs::create_dir_all(&dir).unwrap();
         let cwd = dunce::canonicalize(&dir).unwrap().display().to_string();
@@ -17116,71 +17128,87 @@ mod tests {
         });
         let created = h.agent_tool("lead", "executor_create", &json!({"profile": "claude", "name": "worker", "refs": ["demo/w-1"]})).unwrap();
         let worker = created["id"].as_str().unwrap().to_string();
+        let assign = |id: &str| h.tool("task_assign", &json!({"session": id, "text": "Next", "refs": ["demo/w-2"]}));
         let (heard, go) = hold_at(&h, "spawned");
         let restarted = std::thread::scope(|scope| {
-            // Dropped with this closure, so a failed check below lets the restart go on
             let go = go;
             let restart = scope.spawn(|| h.tool("session_restart", &json!({"session": worker, "force": true})).unwrap());
             heard.recv_timeout(crate::memory::tests::HEARD).unwrap();
-            // The runner hosts the replacement; the service has no row of it yet
+            // The runner hosts the replacement; the service has not registered it
             let new = runner.last_spawned();
-            assert!(!lock(&h.store).sessions.contains_key(&new));
-            let task = h.tool("task_assign", &json!({"session": new, "text": "Next", "refs": ["demo/w-2"]})).unwrap();
-            assert_eq!(task["refs"], json!(["demo/w-2"]));
-            assert_eq!(lock(&h.store).sessions[&new].refs, ["demo/w-2"]);
+            let refused = assign(&new).unwrap_err();
+            assert_eq!(refused, NOT_REGISTERED);
+            let store = lock(&h.store);
+            assert!(!store.sessions.contains_key(&new) && !store.tasks.values().any(|t| t.session == new));
+            drop(store);
             go.send(()).unwrap();
             restart.join().unwrap()
         });
         let new = restarted["id"].as_str().unwrap().to_string();
         assert_ne!(new, worker);
-        let store = lock(&h.store);
-        let t = store.sessions[&new].clone();
+        assert_eq!(lock(&h.store).sessions[&new].refs, ["demo/w-1"], "the handover's");
+        let task = assign(&new).unwrap();
+        assert_eq!(task["refs"], json!(["demo/w-2"]));
+        let t = lock(&h.store).sessions[&new].clone();
         assert_eq!((t.refs, t.refs_under), (vec!["demo/w-2".to_string()], Some(w.signed())));
-        assert!(store.tasks.values().any(|t| t.session == new && t.text == "Next" && t.refs == ["demo/w-2"]));
-        drop(store);
         drop(h);
         drop(runner);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// MCR-427 review r4, P3-2: a session the runner hosts and the service
-    /// has no row of (a launch whose answer was lost). The root supervisor's
-    /// task with refs is taken: the row its update makes, to track the
-    /// session from now on, carries them and the runner's profile, and the
-    /// Work pane names it. No refusal promises a registration that may never
-    /// come, and the next task's refs replace them (review r5, P2)
+    /// MCR-427 review r6: a session the runner hosts and the service has
+    /// not registered (a launch whose answer was lost). A root task with
+    /// refs is refused before anything is queued, tracked or bound, and its
+    /// refusal promises nothing. A task without refs goes main's way: the
+    /// row `assign` makes to track the session is main's, with no profile
+    /// and no refs (what it then does with the task is main's, MCR-445). A
+    /// task with refs for that row is refused too: by the predicate in the
+    /// update, when the row appears while the task's lookup is out
     #[cfg(unix)]
     #[test]
-    fn a_task_with_refs_tracks_a_session_the_service_did_not_know_with_them() {
+    fn refs_for_a_session_the_service_did_not_register_are_refused() {
         let dir = socket_test_dir("mcr-427-");
         std::fs::create_dir_all(&dir).unwrap();
         let runner = HeldRunner::start(&dir, "/tmp");
         let w = WorkRig::new();
         let mut h = Harness::open(&dir);
         h.memory = w.rig.memory.clone();
-        assert!(!lock(&h.store).sessions.contains_key("lead"));
-        let task = h.tool("task_assign", &json!({"session": "lead", "text": "do it", "refs": ["demo/w-2"]})).unwrap();
-        assert_eq!(task["refs"], json!(["demo/w-2"]));
+        let with_refs = || h.tool("task_assign", &json!({"session": "lead", "text": "do it", "refs": ["demo/w-2"]}));
+        // No row: refused, and nothing is left
+        assert_eq!(with_refs().unwrap_err(), NOT_REGISTERED);
+        assert!(!lock(&h.store).sessions.contains_key("lead") && lock(&h.store).tasks.is_empty());
+        assert!(WorkRig::read(&h, &w.signed())["bound"]["w-2"].is_null());
+        // The row appears while the task with refs is looked up in `assign`
+        // (the third list: `refuse_if_waiting` and `assign_checked` ask the
+        // first two), as main's path makes it
+        let (came, go) = runner.hold_after("list", 2);
+        let refused = std::thread::scope(|scope| {
+            let go = go;
+            let assign = scope.spawn(|| with_refs());
+            came.recv_timeout(crate::memory::tests::HEARD).unwrap();
+            h.update(|s| s.sessions.insert("lead".into(), Tracked { state: "unknown".into(), since: 1, ..Tracked::default() }));
+            go.send(()).unwrap();
+            assign.join().unwrap()
+        });
+        assert_eq!(refused.unwrap_err(), NOT_REGISTERED);
+        // Nothing bound or queued (main's lookups note the runner's folder on the row)
         let t = lock(&h.store).sessions["lead"].clone();
-        assert_eq!((t.refs, t.refs_under), (vec!["demo/w-2".to_string()], Some(w.signed())));
+        assert!(t.refs.is_empty() && t.refs_under.is_none() && t.profile.is_empty() && t.state == "unknown", "{t:?}");
+        assert!(lock(&h.store).tasks.is_empty());
+        let row = |h: &Harness| { let t = lock(&h.store).sessions["lead"].clone(); (t.profile, t.refs, t.refs_under, t.supervisor, t.state) };
+        h.update(|s| s.sessions.remove("lead"));
+        // Without refs: main's way, the tracking row with no profile and no refs
+        let task = h.tool("task_assign", &json!({"session": "lead", "text": "do it"})).unwrap();
+        assert_eq!(task["refs"], Value::Null);
+        let t = lock(&h.store).sessions["lead"].clone();
+        assert!(t.profile.is_empty() && t.refs.is_empty() && t.refs_under.is_none() && t.supervisor.is_none(), "{t:?}");
         assert_eq!(lock(&h.store).tasks.len(), 1);
-        assert_eq!(WorkRig::read(&h, &w.signed())["bound"]["w-2"]["named"][0]["session"], "lead");
-        // Review r5, P2: the row has the profile the runner gave and the
-        // assignment checked, so the task is an agent's: typed, it is
-        // working until the agent's turn ends, not delivered by the typing
-        // alone as in a shell
-        let first = task["id"].as_str().unwrap().to_string();
-        let state = |id: &str| { let t = lock(&h.store).tasks[id].clone(); (t.state, t.finished) };
-        assert_eq!(state(&first), ("working".to_string(), 0));
-        assert_eq!(lock(&h.store).sessions["lead"].profile, "claude");
-        // The next assignment, of another item, is taken, and what it names
-        // is what the session works on now
-        h.tool("task_assign", &json!({"session": "lead", "text": "then this", "refs": ["demo/w-1"]})).unwrap();
-        assert_eq!(lock(&h.store).sessions["lead"].refs, ["demo/w-1"]);
-        assert_eq!(lock(&h.store).tasks.len(), 2);
-        assert_eq!(state(&first), ("working".to_string(), 0));
-        let answer = WorkRig::read(&h, &w.signed());
-        assert!(answer["bound"]["w-1"]["named"][0]["session"] == "lead" && answer["bound"]["w-2"]["named"].as_array().is_none_or(|n| n.is_empty()), "{answer}");
+        // Refs for that row are refused (today by main's check of the
+        // agent, as its row has no profile), and nothing is bound to it
+        let before = row(&h);
+        assert!(with_refs().is_err());
+        assert_eq!(row(&h), before);
+        assert_eq!(lock(&h.store).tasks.len(), 1);
         drop(h);
         drop(runner);
         let _ = std::fs::remove_dir_all(&dir);
