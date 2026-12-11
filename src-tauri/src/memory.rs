@@ -1290,11 +1290,12 @@ impl Link {
                 }
             };
             if !mine {
-                // One read at a time (MCR-257): its answer is ours if it was read under our
-                // sign-in; else it is looked at again once that read ended
+                // One read at a time (MCR-257): a description it read under our sign-in is
+                // ours. Anything else is looked at again once that read ended, and read
+                // again if need be, as on main once the lock was let go
                 self.gate("meta");
                 let answer = reading.wait();
-                if reading.epoch == epoch {
+                if reading.epoch == epoch && matches!(answer, Ok(Some(_))) {
                     return answer;
                 }
                 continue;
@@ -5154,6 +5155,35 @@ pub(crate) mod tests {
         assert_eq!(second.join().unwrap(), Ok(issuer));
         // The first read's two: which names the vault holds, and the description
         assert_eq!(rig.vault.7.load(Ordering::SeqCst) - before, 2);
+    }
+
+    /// R2, as on main: a reader that waited for a read which gave no
+    /// description (the vault refused it) reads itself once that read ended,
+    /// as it did on main after the lock was let go; never at the same time
+    #[test]
+    fn a_reader_that_waited_for_a_failed_read_of_the_description_reads_itself() {
+        let rig = restarted(&Rig::signed_in());
+        let (began, go) = rig.vault.hold_get("meta.2");
+        let read = || {
+            let rig = rig.clone();
+            std::thread::spawn(move || rig.memory.link.meta().map(|m| m.is_some()))
+        };
+        let first = read();
+        began.recv_timeout(HEARD).expect("the read never began");
+        let (joined, join) = rig.memory.link.hold("meta");
+        let second = read();
+        joined.recv_timeout(HEARD).expect("the second reader did not wait for the read under way");
+        // The first read is refused; the second reader's own read is held in its turn
+        rig.vault.refuse(Some(Unavailable("the Keychain is locked")));
+        let (again, go_again) = rig.vault.hold_get("meta.2");
+        join.send(()).unwrap();
+        go.send(()).unwrap();
+        assert!(matches!(first.join().unwrap(), Err(Fail::Vault(_))));
+        let read_again = again.recv_timeout(HEARD);
+        rig.vault.refuse(None);
+        go_again.send(()).unwrap();
+        read_again.expect("the second reader took the first one's failure");
+        assert_eq!(second.join().unwrap(), Ok(true));
     }
 
     /// Review 19316 P2-3 (MCR-432): a disconnect takes no session lock and
