@@ -1,5 +1,6 @@
-//! Refs (MCR-427): what a task, a report, a wait or a need is about, in one
-//! of two forms. `<project>/w-<N>` names an item of a work-graph project of
+//! Refs (MCR-427): the work items a session's work is about, named by the
+//! one who assigns it (`executor_create`, `task_assign`, the operator's
+//! create), in one of two forms. `<project>/w-<N>` names an item of a work-graph project of
 //! the agents' memory (`memory::DEFAULT_MEMORY`, the one the Work pane
 //! reads); `jira:<KEY>` names a Jira issue. Both are checked strictly, by
 //! the same rules as the Work pane (`work::project_ok`, `JIRA_KEY` in
@@ -11,11 +12,6 @@ use serde_json::Value;
 
 /// At most this many refs on one call, as a need's refs (`cockpit::MAX_LIST`)
 pub const MAX_REFS: usize = 8;
-
-/// The longest ref of either form: a project of 40 characters, `/w-` and 7
-/// digits (a Jira ref is at most 23); a need's refs give a recognised ref
-/// this budget, not the cockpit's 40 (review r3, P3-3)
-pub const MAX_LEN: usize = 50;
 
 /// An item id of a work graph: `w-` and a number without a leading zero, at most 7 digits
 pub fn item_ok(id: &str) -> bool {
@@ -49,12 +45,6 @@ pub fn form_ok(r: &str) -> bool {
 /// and refs are kept on disk and shown (review r3, P2-2)
 pub fn ok(r: &str) -> bool {
     form_ok(r) && !crate::secret_shape::looks_secret(r)
-}
-
-/// Whether `r` claims one of the two forms, so it must pass `ok`: a need's
-/// refs also take other ticket keys and links (`cockpit.rs`)
-pub fn claims_form(r: &str) -> bool {
-    r.starts_with("jira:") || r.contains("/w-")
 }
 
 const FORMS: &str = "a ref is <project>/w-<N> (a work item of memory mcr-agents, e.g. demo/w-12) or jira:<KEY> (e.g. jira:MCR-30)";
@@ -142,7 +132,7 @@ pub fn schema() -> Value {
         "type": "array",
         "maxItems": MAX_REFS,
         "items": {"type": "string"},
-        "description": "Optional: what this is about, at most 8. A work item of memory mcr-agents as <project>/w-<N> (demo/w-12), or a Jira issue as jira:<KEY> (jira:MCR-30)",
+        "description": "Optional: the work items this work is about, at most 8, so the Work pane shows which sessions an item was given to. A work item of memory mcr-agents as <project>/w-<N> (demo/w-12), or a Jira issue as jira:<KEY> (jira:MCR-30)",
     })
 }
 

@@ -31,8 +31,10 @@
 //!   that cannot be made is dropped and counted, never waited for.
 //! - **What.** Session, project, item, verb, when: no text, body or comment.
 //!   Only calls to the agents' memory (`DEFAULT_MEMORY`, the one the Work
-//!   pane reads), only ids of the strict forms of `refs.rs`; of memory's
-//!   answer only whether it succeeded and a created item's id.
+//!   pane reads), only ids of the strict forms of `refs.rs`, and only an
+//!   item whose ref passes `refs::ok`, as a declared ref must (a project
+//!   with a credential's shape is not kept); of memory's answer only
+//!   whether it succeeded and a created item's id.
 //! - **Bounded, in memory only.** At most `MAX_ITEMS` items, the earliest
 //!   sent goes; a restart of the service is a new run, under which none of it
 //!   would show.
@@ -181,6 +183,11 @@ impl Observed {
                 }
             },
         };
+        // Kept only as a declared ref would be (review r4, P3-3): a project
+        // with a credential's shape is not kept, and not counted either
+        if !crate::refs::ok(&format!("{}/{item}", seen.project)) {
+            return;
+        }
         #[cfg(test)]
         {
             let run = self.before_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
@@ -463,6 +470,22 @@ mod tests {
         o.record(seen("s", "work_comment", json!({"id": "w-5"}), 2, 9), &ok(), || 2);
         assert!(o.snapshot(|| 1).items.is_empty());
         assert_eq!(o.snapshot(|| 2).items.len(), 1);
+        assert_eq!(o.stats(), json!({"items": 1, "dropped": 0}));
+    }
+
+    /// Review r4, P3-3: a call on a project with a credential's shape is
+    /// not kept: the check of a declared ref (`refs::ok`), made once the
+    /// item is known, a created one's too. Nothing is counted
+    #[test]
+    fn a_project_shaped_like_a_credential_is_not_kept() {
+        let o = Observed::default();
+        let token = crate::refs::tests::token_shaped();
+        o.record(seen("a", "work_claim", json!({"project": token, "id": "w-1"}), 1, 1), &ok(), || 1);
+        let created = json!({"id": 1, "result": {"content": [], "structuredContent": {"item": {"id": "w-2"}}, "isError": false}});
+        o.record(seen("a", "work_create", json!({"project": token, "title": "t"}), 1, 2), &created, || 1);
+        assert!(o.snapshot(|| 1).items.is_empty());
+        assert_eq!(o.stats(), json!({"items": 0, "dropped": 0}));
+        o.record(seen("a", "work_claim", json!({"project": "demo", "id": "w-1"}), 1, 3), &ok(), || 1);
         assert_eq!(o.stats(), json!({"items": 1, "dropped": 0}));
     }
 

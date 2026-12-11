@@ -123,8 +123,6 @@ function ActionRow({ action: a, cockpit, hosted, label, onSession, target }: { a
       {!a.derived && a.live?.report && <p className="ck-fact">{at ? at.name : 'The session'} reported: {a.live.report.text}</p>}
       {!a.derived && a.live?.waits?.map(w => <p key={w.id} className="ck-fact">{at ? at.name : 'The session'} waits for you, past its time. It registered: {w.on}</p>)}
       {a.why && <p>{a.why}</p>}
-      {/* What a need is about, as the session wrote it (MCR-427): text, never a link or a join */}
-      {!!a.refs?.length && <p className="ck-fact ck-refs" title="What the session said this is about">About {a.refs.join(', ')}</p>}
       {/* The whole line, never cut: what is read here is what a click places */}
       {a.say && (
         <div className="ck-click">
