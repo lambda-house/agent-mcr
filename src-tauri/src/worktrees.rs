@@ -185,6 +185,28 @@ impl Drop for Pending {
     }
 }
 
+/// What `create` says of a `repo` that is a folder inside a checkout, or a
+/// bare repository: the app says it in the operator's words (MCR-233).
+pub const NOT_A_ROOT: &str = "worktree.repo must be the root of a Git checkout";
+
+/// The operator's request from the New agent dialog (MCR-233), in the shape
+/// `create` takes from an agent. `repo` is the folder the app checked, never
+/// a path the page names. The branch and the base are the page's text: they
+/// get the checks an agent's get, here before anything is asked of the
+/// service and in `create` again, with Git's own. No base: what the folder
+/// has checked out.
+pub fn operator_request(repo: &Path, branch: &str, base: Option<&str>) -> Result<serde_json::Value, String> {
+    let branch = branch.trim();
+    if branch.is_empty() {
+        return Err("Name the branch to work on".into());
+    }
+    plain_branch(branch)?;
+    let base = base.map(str::trim).filter(|base| !base.is_empty()).unwrap_or("HEAD");
+    plain_revision(base)?;
+    let repo = repo.to_str().ok_or("The folder's path is not valid UTF-8")?;
+    Ok(serde_json::json!({"repo": repo, "branch": branch, "base": base}))
+}
+
 pub fn create(
     request: Request,
     track: Option<&Path>,
@@ -217,7 +239,7 @@ pub fn create(
     allowed(&repo)?;
     let deadline = Instant::now() + Duration::from_secs(8);
     if git_path(&repo, "--show-toplevel", deadline)? != repo {
-        return Err("worktree.repo must be the root of a Git checkout".into());
+        return Err(NOT_A_ROOT.into());
     }
     let common = git_path(&repo, "--git-common-dir", deadline)?;
     allowed(&common)?;
@@ -452,10 +474,28 @@ fn may_create_branch(version: Option<(u32, u32)>) -> Result<(), String> {
     }
 }
 
-fn branch_folder(repo: &Path, branch: &str, deadline: Instant) -> Result<String, String> {
+/// What no branch name is, asked before Git's own `check-ref-format`.
+fn plain_branch(branch: &str) -> Result<(), String> {
     if branch.is_empty() || branch.starts_with('-') || branch == "HEAD" || branch.len() > 200 {
         return Err("Invalid worktree branch name".into());
     }
+    Ok(())
+}
+
+/// What no revision is, asked before Git resolves it.
+fn plain_revision(revision: &str) -> Result<(), String> {
+    if revision.is_empty()
+        || revision.starts_with('-')
+        || revision.len() > 1024
+        || revision.chars().any(char::is_control)
+    {
+        return Err("Invalid worktree revision".into());
+    }
+    Ok(())
+}
+
+fn branch_folder(repo: &Path, branch: &str, deadline: Instant) -> Result<String, String> {
+    plain_branch(branch)?;
     let full = format!("refs/heads/{branch}");
     if !run(repo, &["check-ref-format", &full], deadline)?
         .status
@@ -717,13 +757,7 @@ fn contains(repo: &Path, reference: &str, head: &str, deadline: Instant) -> Resu
 }
 
 fn commit(repo: &Path, revision: &str, deadline: Instant) -> Result<String, String> {
-    if revision.is_empty()
-        || revision.starts_with('-')
-        || revision.len() > 1024
-        || revision.chars().any(char::is_control)
-    {
-        return Err("Invalid worktree revision".into());
-    }
+    plain_revision(revision)?;
     let out = checked(
         repo,
         &[
@@ -1717,5 +1751,98 @@ pub mod tests {
             .unwrap()
             .contains("Invalid worktree branch"));
         assert!(!repo.parent().unwrap().join("wt").exists());
+    }
+
+    /// MCR-233: the operator's request from the New agent dialog names the
+    /// folder the app checked and treats the page's branch and base as text.
+    #[test]
+    fn the_operators_request_takes_the_checked_folder_and_checks_the_pages_text() {
+        let (_root, repo) = fixture();
+        assert_eq!(
+            operator_request(&repo, "  feature/new ", None).unwrap(),
+            json!({"repo": repo, "branch": "feature/new", "base": "HEAD"})
+        );
+        assert_eq!(operator_request(&repo, "lane", Some("  ")).unwrap()["base"], "HEAD");
+        assert_eq!(
+            operator_request(&repo, "lane", Some(" origin/main ")).unwrap()["base"],
+            "origin/main"
+        );
+        assert_eq!(
+            operator_request(&repo, "  ", Some("main")).unwrap_err(),
+            "Name the branch to work on"
+        );
+        for branch in ["--force", "-b", "HEAD", &"x".repeat(201)] {
+            assert_eq!(
+                operator_request(&repo, branch, None).unwrap_err(),
+                "Invalid worktree branch name",
+                "{branch}"
+            );
+        }
+        for base in ["--all", "-", "ma\nin", &"x".repeat(1025)] {
+            assert_eq!(
+                operator_request(&repo, "lane", Some(base)).unwrap_err(),
+                "Invalid worktree revision",
+                "{base:?}"
+            );
+        }
+    }
+
+    /// MCR-233: that request goes through `create` as an agent's does. A new
+    /// branch starts at what the folder has checked out, and a request Git
+    /// refuses leaves no branch and no checkout.
+    #[test]
+    fn the_operators_request_starts_at_the_folders_head_and_a_refused_one_makes_nothing() {
+        let (_root, repo) = fixture();
+        let track = repo.parent().unwrap();
+        plain(&repo, &["checkout", "-q", "-b", "current"]);
+        fs::write(repo.join("tracked"), "current").unwrap();
+        plain(&repo, &["commit", "-qam", "on current"]);
+        let head = git(&repo, &["rev-parse", "HEAD"]);
+        let ask = |folder: &Path, branch: &str, base: Option<&str>| {
+            let request = operator_request(folder, branch, base).unwrap();
+            create(serde_json::from_value(request).unwrap(), None, None, track, "test")
+        };
+        let pending = ask(&repo, "feature/new", None).unwrap();
+        let path = pending.worktree().path.clone();
+        assert_eq!(path, track.join("wt").join("feature%2Fnew"));
+        assert_eq!(git(&path, &["branch", "--show-current"]), "feature/new");
+        assert_eq!(git(&path, &["rev-parse", "HEAD"]), head);
+        assert_eq!(fs::read(path.join("tracked")).unwrap(), b"current");
+        // Clean and at its base, the folder's branch: removed, and Git keeps the branch
+        pending.keep().cleanup(deadline()).unwrap();
+        assert!(!path.exists());
+        assert_eq!(branch_at(&repo, "feature/new"), Some(head.clone()));
+        // An existing branch is checked out, whatever the base says
+        git(&repo, &["branch", "existing", "main"]);
+        let existing = ask(&repo, "existing", None).unwrap();
+        assert_eq!(
+            git(&existing.worktree().path, &["rev-parse", "HEAD"]),
+            git(&repo, &["rev-parse", "main"])
+        );
+        drop(existing);
+        let made = || fs::read_dir(track.join("wt")).unwrap().count();
+        assert_eq!(made(), 0, "a launch that never started rolls its checkout back");
+        for (branch, base, why) in [
+            ("a..b", None, "Invalid worktree branch name"),
+            ("lane", Some("no-such-base"), "Git:"),
+            ("current", None, "cannot also be its base"),
+            ("main", Some("--upload-pack=x"), "Invalid worktree revision"),
+        ] {
+            let refused = operator_request(&repo, branch, base)
+                .and_then(|request| {
+                    create(serde_json::from_value(request).unwrap(), None, None, track, "test").map(drop)
+                })
+                .unwrap_err();
+            assert!(refused.contains(why), "{branch}: {refused}");
+        }
+        assert_eq!(made(), 0);
+        assert_eq!((branch_at(&repo, "lane"), branch_at(&repo, "a..b")), (None, None));
+        // A folder inside the checkout is not taken for the checkout
+        let inside = repo.join("inside");
+        fs::create_dir(&inside).unwrap();
+        assert_eq!(ask(&inside, "lane", None).err().unwrap(), NOT_A_ROOT);
+        // Nor a folder that is no checkout at all
+        assert!(ask(track, "lane", None).err().unwrap().starts_with("Git:"));
+        assert_eq!((made(), branch_at(&repo, "lane")), (0, None));
     }
 }

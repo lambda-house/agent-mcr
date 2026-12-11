@@ -2302,6 +2302,18 @@ impl Store {
         parts || self.sessions.len() != before
     }
 
+    /// What keeps the operator from forgetting an ended session: its restart
+    /// under way, or a report nobody has seen.
+    fn may_forget(&self, id: &str) -> Result<(), String> {
+        if self.restarting.contains(id) {
+            return Err("The session is restarting".into());
+        }
+        if self.sessions.get(id).is_some_and(|t| t.pending_report.is_some() || t.attention.as_ref().is_some_and(|a| a.report.is_some())) {
+            return Err("Mark the session's report as seen before forgetting it".into());
+        }
+        Ok(())
+    }
+
     /// Keep what a resume needs of a session that is about to be forgotten
     /// (MCR-403), and let go of the oldest past `MAX_ENDED` and `ENDED_DAYS`
     fn remember_ended(&mut self, id: &str, now: u64) {
@@ -5231,18 +5243,19 @@ impl Harness {
     }
 
     /// Forget an ended session at the operator's request, after any open report is seen.
+    /// One with a managed worktree has it checked first (MCR-233): the answer's
+    /// `worktree` says what became of the checkout.
     fn forget_ended(&self, id: &str) -> Result<Value, String> {
         // Task-result notices still have the executor relation when they are posted.
         self.tell_assigners();
         let socket = runner_socket(&self.dir);
         runner::ensure(&socket)?;
+        let managed = lock(&self.store).sessions.get(id).is_some_and(|t| t.worktree.is_some());
+        // As every start and end that makes or checks a worktree: one at a time
+        let _lifecycle = managed.then(|| lock(&self.worktree_lifecycle));
+        let worktree = if managed { self.closed_worktree(id)? } else { None };
         self.update(|s| {
-            if s.restarting.contains(id) {
-                return Err("The session is restarting".into());
-            }
-            if s.sessions.get(id).is_some_and(|t| t.pending_report.is_some() || t.attention.as_ref().is_some_and(|a| a.report.is_some())) {
-                return Err("Mark the session's report as seen before forgetting it".into());
-            }
+            s.may_forget(id)?;
             // Keep the report check and removal together. The runner checks for exit.
             match Client::connect(&socket)?.call(json!({"op": "forget", "id": id})) {
                 Err(e) if e != format!("No session {id}") => return Err(e),
@@ -5251,8 +5264,38 @@ impl Harness {
             s.remember_ended(id, now_ms());
             s.sessions.remove(id);
             s.cockpit.keep(|tracked| tracked != id);
-            Ok(json!({}))
+            Ok(match &worktree {
+                Some(worktree) => json!({ "worktree": worktree }),
+                None => json!({}),
+            })
         })
+    }
+
+    /// The operator's end of a session with a managed worktree (MCR-233):
+    /// Close session in Live sends the hangup and, once the runner has the
+    /// exit, forgets the session. The session's record is all that says the
+    /// checkout is the harness's, so before it goes the worktree gets the
+    /// checks of `session_end` and `executor_end` (`finish_worktree`): a
+    /// clean checkout whose commits are merged or pushed is removed, any
+    /// other is kept, with the reason on the Board and in the answer. A
+    /// forget that would be refused checks nothing, and neither does one of a
+    /// session the runner still runs, which the runner refuses. Call with
+    /// `worktree_lifecycle` held.
+    fn closed_worktree(&self, id: &str) -> Result<Option<Value>, String> {
+        lock(&self.store).may_forget(id)?;
+        // A runner that cannot be asked leaves the session and its checkout as they are
+        let sessions = self.runner_list_for_worktree(Duration::from_secs(1))?;
+        if !sessions.iter().any(|s| s["id"] == id && !s["exit"].is_null()) {
+            return Ok(None);
+        }
+        let Some((worktree, summary)) = self.finish_worktree(id) else {
+            return Ok(None);
+        };
+        self.update(|s| {
+            let (name, cwd) = s.sessions.get(id).map(|t| (label(t), t.cwd.clone())).unwrap_or_default();
+            s.reports.push(Report { id: format!("r{}", &runner::random_id()[..10]), session: id.to_string(), name, cwd, kind: "done".into(), text: format!("Closed by the operator. Its conversation is kept. {summary}"), created: now_ms(), ..Report::default() });
+        });
+        Ok(Some(worktree))
     }
 
     /// The runner's terminals with what this service knows about each.
@@ -15452,6 +15495,114 @@ mod tests {
         // An ended session without a managed worktree is refused as before
         exit(other);
         assert_eq!(h.tool("session_end", &json!({"session": other})).unwrap_err(), "The session has ended");
+        stop_test_runner(&dir, server);
+    }
+
+    /// MCR-233: the operator starts a session on a branch from the New agent
+    /// dialog. The harness makes the worktree by the path an agent's request
+    /// takes, and the operator's close of the session (the hangup, then the
+    /// forget) checks the checkout as `session_end` does.
+    #[test]
+    #[cfg(unix)]
+    fn the_operator_starts_on_a_branch_and_the_close_checks_the_worktree() {
+        let base = crate::ipc::test_socket_dir("mcr233");
+        std::fs::create_dir_all(&base).unwrap();
+        let fixture = tempfile::tempdir_in(base).unwrap();
+        let dir = dunce::canonicalize(fixture.path()).unwrap();
+        let track = dir.join("track");
+        let checkout = track.join("repo");
+        let head = crate::worktrees::tests::init(&checkout);
+        let git = crate::worktrees::tests::git;
+        let (spawned, server) = codex_root_runner(&dir, Arc::new(Mutex::new(Vec::new())));
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+        // The app's request, as `harness_spawn` makes it for the folder it checked
+        let ask = |profile: &str, folder: &Path, branch: &str, from: Option<&str>| {
+            let mut create = json!({"op": "create", "profile": profile, "cwd": folder, "cols": 120, "rows": 32});
+            crate::harness_commands::on_branch(&mut create, folder, branch, from)?;
+            h.control(&create)
+        };
+        let start = |branch: &str, from: Option<&str>| ask("claude", &checkout, branch, from);
+        // Close session in Live: the hangup goes to the runner, and once the list shows the exit, the forget to the service
+        let forget = |id: &str| h.control(&json!({"op": "forget_ended", "id": id}));
+        let hang_up = |id: &str| {
+            Client::connect(&runner_socket(&dir)).unwrap().call(json!({"op": "signal", "id": id, "signal": "HUP"})).unwrap();
+            h.runner_event(&json!({"event": "exited", "id": id}));
+        };
+        let reported = |id: &str, what: &str| lock(&h.store).board_reports().iter().any(|r| r.session == id && r.text.starts_with("Closed by the operator. Its conversation is kept.") && r.text.contains(what));
+
+        // No base: the branch starts at what the folder has checked out, in `wt` beside the checkout
+        let first = start(" feature/one ", None).unwrap();
+        let first_id = first["id"].as_str().unwrap();
+        let tree = track.join("wt/feature%2Fone");
+        assert_eq!(first["cwd"], json!(tree));
+        assert_eq!(lock(&spawned).last().unwrap()["cwd"], json!(tree), "the agent starts in the checkout");
+        assert_eq!((git(&tree, &["branch", "--show-current"]).as_str(), git(&tree, &["rev-parse", "HEAD"])), ("feature/one", head.clone()));
+        {
+            let store = lock(&h.store);
+            let t = &store.sessions[first_id];
+            assert_eq!(t.worktree.as_ref().unwrap().path, tree);
+            assert_eq!((t.supervisor.as_deref(), t.created_by.as_deref()), (None, None), "the operator's own session");
+        }
+        // A checkout with work in it is kept, with the reason; the session is forgotten all the same
+        std::fs::write(tree.join("untracked"), "my work").unwrap();
+        hang_up(first_id);
+        let kept = forget(first_id).unwrap();
+        assert_eq!((&kept["worktree"]["status"], &kept["worktree"]["path"], &kept["worktree"]["bytesFreed"]), (&json!("kept"), &json!(tree), &json!(0)), "{kept}");
+        assert!(kept["worktree"]["reason"].as_str().unwrap().contains("untracked"));
+        assert_eq!(std::fs::read(tree.join("untracked")).unwrap(), b"my work");
+        assert!(!lock(&h.store).sessions.contains_key(first_id));
+        assert!(reported(first_id, "Kept worktree") && reported(first_id, "untracked"));
+
+        // A clean checkout at its base goes with the close, and Git keeps the branch
+        let second = start("two", Some("main")).unwrap();
+        let second_id = second["id"].as_str().unwrap();
+        assert_eq!(second["cwd"], json!(track.join("wt/two")));
+        hang_up(second_id);
+        let removed = forget(second_id).unwrap();
+        assert_eq!(removed["worktree"]["status"], "removed", "{removed}");
+        assert!(removed["worktree"]["bytesFreed"].as_u64().unwrap() > 0);
+        assert!(!track.join("wt/two").exists());
+        assert_eq!(git(&checkout, &["rev-parse", "refs/heads/two"]), head);
+        assert!(!lock(&h.store).sessions.contains_key(second_id));
+        assert!(reported(second_id, "Removed worktree"));
+
+        // A forget that is refused checks nothing: the report is seen first
+        let third = start("three", None).unwrap();
+        let third_id = third["id"].as_str().unwrap();
+        let report = h.update(|s| {
+            s.set_state(third_id, "idle");
+            s.report(third_id, "done", "Ready to read").unwrap()
+        });
+        hang_up(third_id);
+        assert!(forget(third_id).unwrap_err().contains("report as seen"));
+        assert!(track.join("wt/three").is_dir() && lock(&h.store).sessions[third_id].worktree.is_some());
+        assert!(!reported(third_id, "worktree"));
+        h.control(&json!({"op": "ack", "id": third_id, "since": report.created})).unwrap();
+        assert_eq!(forget(third_id).unwrap()["worktree"]["status"], "removed");
+        assert!(!track.join("wt/three").exists());
+
+        // A session the runner still runs is not checked: the runner answers that forget
+        let fourth = start("four", None).unwrap();
+        let fourth_id = fourth["id"].as_str().unwrap();
+        assert!(forget(fourth_id).unwrap()["worktree"].is_null());
+        assert!(track.join("wt/four").is_dir() && !reported(fourth_id, "worktree"));
+
+        // What is refused starts nothing and leaves nothing: no session, no checkout, no branch
+        let (sessions, spawns) = (lock(&h.store).sessions.len(), lock(&spawned).len());
+        for (branch, from, why) in [("lane", Some("no-such-base"), "Git:"), ("a..b", None, "Invalid worktree branch name"), ("-x", None, "Invalid worktree branch name"), ("main", None, "cannot also be its base"), ("lane", Some("--upload-pack=x"), "Invalid worktree revision")] {
+            let refused = start(branch, from).unwrap_err();
+            assert!(refused.contains(why), "{branch}: {refused}");
+        }
+        // A folder inside the checkout is not taken for it, and a terminal gets no worktree
+        std::fs::create_dir(checkout.join("inside")).unwrap();
+        assert_eq!(ask("claude", &checkout.join("inside"), "lane", None).unwrap_err(), crate::worktrees::NOT_A_ROOT);
+        assert!(ask("shell", &checkout, "lane", None).unwrap_err().contains("new agent sessions"));
+        assert_eq!((lock(&h.store).sessions.len(), lock(&spawned).len()), (sessions, spawns));
+        let mut made: Vec<_> = std::fs::read_dir(track.join("wt")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        made.sort();
+        assert_eq!(made, ["feature%2Fone", "four"]);
+        assert!(git(&checkout, &["branch", "--list", "lane", "a..b"]).is_empty());
         stop_test_runner(&dir, server);
     }
 

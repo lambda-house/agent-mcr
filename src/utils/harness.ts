@@ -102,6 +102,28 @@ export interface RolesRead { text?: string; saved: boolean; error?: string; unre
  */
 export const SESSIONS_MOVED = 'harness-sessions-moved';
 export interface HostedExit { code: number; signal: string | null; at: number }
+/**
+ * A new session on a branch, in a worktree the harness makes (MCR-233). Both are what the person typed: the
+ * backend checks them, and takes the repository from the folder it checked, never from the page
+ */
+export interface OnBranch { branch: string; base?: string }
+/** What the New agent dialog asks for a branch and a base as typed: nothing while no branch is named, no base when none is given */
+export function branchRequest(branch: string, base: string): OnBranch | undefined {
+  const name = branch.trim();
+  if (!name) return undefined;
+  const from = base.trim();
+  return from ? { branch: name, base: from } : { branch: name };
+}
+/** What became of a session's managed worktree when the session was closed (`Harness::finish_worktree`) */
+export interface WorktreeEnd { status: 'removed' | 'kept'; path: string; bytesFreed: number; reason?: string }
+/** What `harness_forget` answers: `worktree` only for a session that had a managed one, checked before it was forgotten */
+export type Forgotten = { worktree?: WorktreeEnd } | null | void;
+/** The line Live shows when a closed session's worktree stayed; nothing when it was removed, which Reports records */
+export function keptWorktreeNote(forgotten: Forgotten): string {
+  const end = forgotten ? forgotten.worktree : undefined;
+  if (end?.status !== 'kept') return '';
+  return `The session is closed and its worktree ${end.path} is kept: ${end.reason || 'it could not be checked'}. Git keeps its branch. Reports has the same note.`;
+}
 /** Why a session needs the person: a prompt only they may answer, or a notification. */
 /** `assessment` and `report` come from the agent's own `report` tool: it needs the person, or finished a piece of work. */
 export interface Attention { kind: 'permission' | 'assessment' | 'notification'; text: string; since: number; report?: 'needs_human' | 'done';
@@ -811,7 +833,8 @@ export const harnessApi = {
   /** `supervisor`: the session the new one works for, as its executor */
   /** `plan`: start in plan mode or not, where the agent can; left out, the service decides (MCR-318) */
   /** `agent`: the agent a role's retry expects; the service refuses the start if the role now resolves to another (review r15) */
-  spawn: (profile: string, cwd: string, cols: number, rows: number, resume?: string, supervisor?: string, plan?: boolean, agent?: string) => invoke<Hosted>('harness_spawn', { profile, cwd, cols, rows, resume, supervisor: supervisor ?? null, ...(plan === undefined ? {} : { plan }), ...(agent ? { agent } : {}) }),
+  /** `onBranch`: the session works on a branch, in a worktree the harness makes from the Git checkout `cwd` is (MCR-233) */
+  spawn: (profile: string, cwd: string, cols: number, rows: number, resume?: string, supervisor?: string, plan?: boolean, agent?: string, onBranch?: OnBranch) => invoke<Hosted>('harness_spawn', { profile, cwd, cols, rows, resume, supervisor: supervisor ?? null, ...(plan === undefined ? {} : { plan }), ...(agent ? { agent } : {}), ...(onBranch ? { branch: onBranch.branch, ...(onBranch.base ? { base: onBranch.base } : {}) } : {}) }),
   /** Connect a session to a supervising one (asked in a native dialog; null when the person said no), or detach it */
   bind: (id: string, supervisor: string | null) => invoke<Hosted | null>('harness_bind', { id, supervisor }),
   /** The hosted supervisor session: the running one, or a new one */
@@ -861,7 +884,8 @@ export const harnessApi = {
   /** The person looked at a session's notification */
   ack: (id: string, since?: number) => invoke<void>('harness_ack', { id, since }),
   signal: (id: string, signal: 'INT' | 'TERM' | 'HUP' | 'KILL') => invoke<void>('harness_signal', { id, signal }),
-  forget: (id: string) => invoke<void>('harness_forget', { id }),
+  /** Forgets an ended session. One with a managed worktree has it checked first: `worktree` says what became of the checkout (MCR-233) */
+  forget: (id: string) => invoke<Forgotten>('harness_forget', { id }),
   resize: (id: string, cols: number, rows: number) => invoke<void>('terminal_resize', { id, cols, rows }),
   /**
    * A view of a session's output. `start` comes first, with the offset of the

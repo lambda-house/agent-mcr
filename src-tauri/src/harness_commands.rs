@@ -1116,9 +1116,16 @@ pub async fn harness_spawn(
     install: Option<String>,
     plan: Option<bool>,
     agent: Option<String>,
+    branch: Option<String>,
+    base: Option<String>,
     access: State<'_, AccessState>,
     sessions: State<'_, SessionState>,
 ) -> Result<Value, String> {
+    // A session on a branch, in a worktree the harness makes (MCR-233): a new session only
+    let branch = branch.filter(|b| !b.trim().is_empty());
+    if branch.is_some() && (install.as_deref().is_some_and(|i| !i.is_empty()) || resume.as_deref().is_some_and(|r| !r.is_empty())) {
+        return Err("A branch of its own is for a new session, not for a resumed one or an install".into());
+    }
     // An agent's install (MCR-281): only an id of the fixed table, in a plain
     // terminal; the service checks it again and the table gives what runs
     let install = install.filter(|i| !i.is_empty());
@@ -1164,7 +1171,31 @@ pub async fn harness_spawn(
     if let Some(agent) = agent.filter(|a| !a.is_empty()) {
         create["agent"] = json!(agent);
     }
+    if let Some(branch) = branch {
+        on_branch(&mut create, &dir, &branch, base.as_deref())?;
+        return blocking(move || service(create).map_err(|e| branch_refusal(e, &dir))).await;
+    }
     blocking(move || service(create)).await
+}
+
+/// Makes `create` the request of a session on a branch (MCR-233). The
+/// repository is `dir`, the folder this command checked, never a path of the
+/// page's; the page's branch and base are text (`worktrees::operator_request`).
+/// No `cwd`: the checkout goes into `wt` beside the main checkout, as for an
+/// agent's request without a track folder.
+pub(crate) fn on_branch(create: &mut Value, dir: &std::path::Path, branch: &str, base: Option<&str>) -> Result<(), String> {
+    create["worktree"] = crate::worktrees::operator_request(dir, branch, base)?;
+    create["cwd"] = Value::Null;
+    Ok(())
+}
+
+/// The service's refusal of a start on a branch, in the operator's words
+/// where it speaks of a tool's argument.
+fn branch_refusal(refusal: String, dir: &std::path::Path) -> String {
+    if refusal == crate::worktrees::NOT_A_ROOT {
+        return format!("{} is not the top folder of a Git checkout. To start on a branch, choose the checkout's top folder", dir.display());
+    }
+    refusal
 }
 
 /// Connect a running session to a supervising one, or detach it (`supervisor` empty).
@@ -1522,10 +1553,13 @@ pub async fn harness_signal(id: String, signal: String) -> Result<(), String> {
     blocking(move || call(json!({"op": "signal", "id": id, "signal": signal})).map(drop)).await
 }
 
+/// Forget an ended session. One with a managed worktree has it checked
+/// first (MCR-233): the answer's `worktree` says whether the checkout was
+/// removed or kept, and why.
 #[tauri::command]
-pub async fn harness_forget(id: String) -> Result<(), String> {
+pub async fn harness_forget(id: String) -> Result<Value, String> {
     valid_id(&id)?;
-    blocking(move || service(json!({"op": "forget_ended", "id": id})).map(drop)).await
+    blocking(move || service(json!({"op": "forget_ended", "id": id}))).await
 }
 
 #[tauri::command]
@@ -1806,6 +1840,30 @@ pub fn terminal_save_image(request: Request<'_>) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MCR-233: a start on a branch names the folder the command checked as
+    /// the repository, and gives the service no folder to start in. The
+    /// page's branch and base are text
+    #[test]
+    fn a_start_on_a_branch_names_the_checked_folder_as_its_repository() {
+        let dir = std::path::Path::new("/work/repo");
+        let request = || json!({"op": "create", "profile": "claude", "cwd": "/work/repo", "cols": 120, "rows": 32, "plan": true});
+        let mut create = request();
+        on_branch(&mut create, dir, " feature/new ", None).unwrap();
+        assert_eq!(create, json!({"op": "create", "profile": "claude", "cwd": null, "cols": 120, "rows": 32, "plan": true, "worktree": {"repo": "/work/repo", "branch": "feature/new", "base": "HEAD"}}));
+        let mut create = request();
+        on_branch(&mut create, dir, "lane", Some("origin/main")).unwrap();
+        assert_eq!(create["worktree"], json!({"repo": "/work/repo", "branch": "lane", "base": "origin/main"}));
+        // Text that is no branch or no revision is refused here, and the request stays as it was
+        for (branch, base) in [("--force", None), ("HEAD", None), ("lane", Some("--upload-pack=touch /tmp/x")), ("lane", Some("a\nb"))] {
+            let mut create = request();
+            assert!(on_branch(&mut create, dir, branch, base).unwrap_err().starts_with("Invalid worktree"), "{branch} {base:?}");
+            assert_eq!(create, request());
+        }
+        // The service's word for a tool's argument is said in the operator's
+        assert_eq!(branch_refusal(crate::worktrees::NOT_A_ROOT.into(), dir), "/work/repo is not the top folder of a Git checkout. To start on a branch, choose the checkout's top folder");
+        assert_eq!(branch_refusal("Invalid worktree branch name".into(), dir), "Invalid worktree branch name");
+    }
 
     /// MCR-246: the Connect dialog names exactly the address the service is
     /// then given, checked as the service checks it; a service of an earlier

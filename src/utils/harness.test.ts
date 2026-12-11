@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { normalizeLiveList } from '../store';
-import { agentProfileLabel, agentProfileTitle, canRestart, endedLinks, sessionResolver, canUnlockStore, DEFAULT_LIVE_LIST, folderVisibility, temporaryFolder, type DirSection, gist, heldNote, hostedLabel, hostedState, pastedImage, needLinks, pointerMatcher, pointerSpans, programHint, runningFor, secretStoreName, sessionLinks, sessionReference, sessionSummary, stateMark, shellQuote, showHostedRow, type Hosted, relationRows, executorsBelow, supervisorChoices, reportGroups, type Report, directorySections, pathBelow, subfolderTag, type Resumable, unframe, frameStart, frameReplay } from './harness';
+import { agentProfileLabel, agentProfileTitle, canRestart, endedLinks, sessionResolver, canUnlockStore, DEFAULT_LIVE_LIST, folderVisibility, temporaryFolder, type DirSection, gist, heldNote, hostedLabel, hostedState, pastedImage, needLinks, pointerMatcher, pointerSpans, programHint, runningFor, secretStoreName, sessionLinks, sessionReference, sessionSummary, stateMark, shellQuote, showHostedRow, type Hosted, relationRows, executorsBelow, branchRequest, keptWorktreeNote, supervisorChoices, reportGroups, type Report, directorySections, pathBelow, subfolderTag, type Resumable, unframe, frameStart, frameReplay } from './harness';
 
 const hosted = (over: Partial<Hosted> = {}): Hosted => ({ id: 'a', pid: 1, argv: ['/bin/zsh', '-l', '-i', '-c', 'exec codex'], cwd: '/w', started: 0, cols: 80, rows: 24, title: '', lastOutput: 0, exit: null, meta: {}, ...over });
 
@@ -636,5 +636,25 @@ describe('former ids and ended sessions (MCR-403)', () => {
     expect(pointerMatcher(known)(text).map(p => [p.kind, p.id])).toEqual([['ended', '7c1ab01cba99'], ['session', 'a27f56d8749b']]);
     // Without sessions named, nothing is ended either
     expect(pointerMatcher(undefined)(text)).toEqual([]);
+  });
+});
+
+describe('a session on a branch (MCR-233)', () => {
+  it('asks for the branch as typed, without a base when none is given, and for nothing while no branch is named', () => {
+    expect(branchRequest('  feature/new ', '')).toEqual({ branch: 'feature/new' });
+    expect(branchRequest('lane', '  origin/main  ')).toEqual({ branch: 'lane', base: 'origin/main' });
+    expect(branchRequest('lane', '   ')).toEqual({ branch: 'lane' });
+    expect(branchRequest('   ', 'main')).toBeUndefined();
+    // Nothing is checked or rewritten here: the backend decides what is a branch
+    expect(branchRequest('--force', '-x')).toEqual({ branch: '--force', base: '-x' });
+  });
+
+  it('says that a closed session\'s worktree stayed, with the reason, and nothing when it was removed', () => {
+    expect(keptWorktreeNote({ worktree: { status: 'kept', path: '/w/wt/lane', bytesFreed: 0, reason: 'branch lane has an unpushed or unmerged HEAD (checked local refs/remotes/origin/lane and base refs/heads/main)' } }))
+      .toBe('The session is closed and its worktree /w/wt/lane is kept: branch lane has an unpushed or unmerged HEAD (checked local refs/remotes/origin/lane and base refs/heads/main). Git keeps its branch. Reports has the same note.');
+    expect(keptWorktreeNote({ worktree: { status: 'kept', path: '/w/wt/lane', bytesFreed: 0 } })).toContain('is kept: it could not be checked.');
+    expect(keptWorktreeNote({ worktree: { status: 'removed', path: '/w/wt/lane', bytesFreed: 2048 } })).toBe('');
+    // A session without a managed worktree, and an answer of an earlier service
+    for (const none of [{}, null, undefined]) expect(keptWorktreeNote(none)).toBe('');
   });
 });

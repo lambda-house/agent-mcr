@@ -72,6 +72,14 @@
 - Before you update, **What's new** shows what the newer version brings, from the copy of the changelog in the Homebrew tap, which `brew update` already fetched. Agent MCR sends no request of its own. A tap without the copy (releases before this one) still links to the release page.
 - A release's page on GitHub now leads with that version's changelog.
 
+### A session on its own branch (Beta)
+
+- **New agent** can start a session on a branch. Tick **Work on a branch, in a worktree of its own**, name the branch, and give the base of a new branch, or leave the base empty to start from what the folder has checked out. Agent MCR makes the Git worktree in a `wt` folder beside the repository and starts the session there. A branch that exists is checked out as it is. Before, only a supervising agent could ask for a worktree.
+- The folder you choose must be the top folder of a Git checkout, and a new branch needs Git 2.52 or later. When the worktree cannot be made, the dialog says why, stays open, and no session starts.
+- **Changed behaviour:** closing a session that works in a worktree Agent MCR made now checks that worktree, whether you or an agent started the session. So does quitting it from its terminal. A clean checkout whose commits are merged into its base or pushed is removed, with its `target`, `node_modules` and `dist`. Any other checkout is kept, and the Live list and Reports say why. Git keeps the branch either way. Before, a session you closed yourself left its worktree behind, and nothing in Agent MCR removed it later.
+- It is offered with roles and supervision (Beta), for Claude Code, Codex and Qwen Code. A terminal, OpenCode and Antigravity get no worktree.
+- Not in this version: a setting for where worktrees go and how they are named.
+
 ## Agent MCR 0.3.2 (2026-12-09)
 
 ### Sessions
