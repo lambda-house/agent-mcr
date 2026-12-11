@@ -24,6 +24,10 @@
 - The mcr tools a session calls at its start answer with less (MCR-463). `list_peers` gives short entries; `verbose: true` gives the whole entry. `bulletin_read` with `short: true` gives a note the session read before as its first line; without it every note is whole. `guide` takes a topic: peers, reporting, role or context.
 - `whoami`, `overview` and `session_status` carry a one-line `contextNote` instead of the whole explanation of the context figures, which is now `guide` with topic `context`. Each `list_peers` entry now also gives `formerIds`, the ids a session had before.
 
+### Fixes
+
+- An executor that `executor_create` started is no longer left without its record. A list of sessions asked for just before its start could take the record away: the session then ran with no supervisor, role or state, its lead could not follow, task or end it, and its own reports were refused (MCR-322).
+
 ## Agent MCR 0.4.0 (2026-12-11)
 
 ### Features: Stable, Beta and Experimental
