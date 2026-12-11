@@ -500,6 +500,33 @@ pub async fn harness_inference(settings: Option<Value>) -> Result<Value, String>
     blocking(move || service(json!({"op": "inference", "settings": settings}))).await
 }
 
+/// Settings → Links (MCR-455): read, or set and read back. The settings pass
+/// as the page sent them: the service checks them
+#[tauri::command]
+pub async fn harness_reference_links(settings: Option<Value>) -> Result<Value, String> {
+    blocking(move || service(json!({"op": "reference_links", "settings": settings}))).await
+}
+
+/// What Settings → Links may offer for a running session's folder: the
+/// folder, and the project pages its git remotes name. The page sends a
+/// session id, never a path: the folder is the runner's. Reads the remotes
+/// (`git remote -v`, no network) and writes nothing; the person picks one
+/// and saves
+#[tauri::command]
+pub async fn harness_reference_links_suggest(id: String) -> Result<Value, String> {
+    valid_id(&id)?;
+    blocking(move || {
+        let list = Client::connect(&socket()?).and_then(|mut c| c.call(json!({"op": "list"}))).map_err(|_| "The runner is not running.".to_string())?;
+        let cwd = session_folder(&list, &id)?;
+        let remotes = match crate::git::run(&cwd, &["remote", "-v"], std::time::Duration::from_secs(5), 64 * 1024) {
+            Ok(out) if out.status.success() => crate::reference_links::remotes(&String::from_utf8_lossy(&out.stdout)),
+            _ => vec![],
+        };
+        Ok(json!({ "folder": cwd.display().to_string(), "remotes": remotes }))
+    })
+    .await
+}
+
 /// The background processes and whether the person allowed them. Starts nothing.
 #[tauri::command]
 pub async fn harness_background() -> Result<Value, String> {

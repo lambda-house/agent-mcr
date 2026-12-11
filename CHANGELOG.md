@@ -13,7 +13,9 @@
 - It is offered with roles and supervision (Beta), for Claude Code, Codex and Qwen Code. A terminal, OpenCode and Antigravity get no worktree.
 - Not in this version: a setting for where worktrees go and how they are named.
 
-## Agent MCR 0.4.0 (2026-12-11)
+## Agent MCR 0.4.1 (2026-12-11)
+
+0.4.0 was never published: its release was stopped before any build went out. 0.4.1 holds everything 0.4.0 was to bring, and what came after.
 
 ### Features: Stable, Beta and Experimental
 
@@ -96,6 +98,38 @@
 - The Work pane shows which sessions an item was assigned to ("assigned to lead-2"), and the last work call a session made on it through memory ("last call here: lead-2, claim, 2 min ago"). A session's row shows its items as text ("on demo/w-4"). A Jira ref is row text only; name the memory item for the pane.
 - Refs bind only to a session Agent MCR has registered. A task with refs for a session it hasn't registered yet (a launch whose reply was lost, or a restart's replacement before it registers) is refused.
 - The Work pane shows only what was noted under the current memory sign-in and the current run of the harness service: after a change of account or a restart of the service, "assigned to" and "last call here" are gone for what came before. A session row's "on demo/w-4" stays. Agent MCR keeps its note of a work call only while the harness service runs: it is never written to disk, and holds no bodies or comment text.
+
+### Links for tickets and pull requests (Beta)
+
+- A ticket key, a pull request number and a commit hash in a session's terminal are now links, once you name where they live. Settings → **Links** takes your Jira sites with their project keys, and for each folder the repository its sessions work in (GitHub or GitLab). `MCR-417`, `#88`, GitLab's `!42`, `owner/repo#88` and a commit hash such as `be6884b` then open in your browser on a click, and the address shows under the mouse first.
+- Only the project keys you name are links, so `UTF-8` never is. A reference has to stand alone: a branch name, a path or a session id that holds one stays plain text.
+- A folder's repository holds for the folder and everything below it, its worktrees too. **From a session…** fills in a running session's folder and the project page its git remotes name; when the folder has more than one remote, you pick.
+- Agent MCR sends nothing to Jira, GitHub or GitLab and keeps no key for them: a click opens your browser, nothing more.
+- Agents are told. `whoami` lists the forms that are links in a session's folder with what each opens, and the working rules ask for the short form in the terminal and the full address everywhere else, such as a report, a Jira comment or a pull request.
+- Not yet: the same links in the Cockpit, on the Board and in Past's ticket mentions.
+- It is a Beta feature: Settings → Features shows it as **Links for tickets and pull requests**.
+
+### Usage: what fills the context
+
+- The Usage pane shows what a Claude session's context starts with: tool names per MCP server (with the servers that connected late), the skill listing and how often it was sent, MCP instructions and instruction files (MCR-47).
+- It also shows the average context per response, the share of responses above 200K tokens, and tools ranked by what their answers cost while they stay in context.
+- With two or more sessions running, an **All sessions** list (closed until clicked) shows each with its start, average and peak context, compactions, cold wakeups and cost, over the session's whole life.
+- The size left after a compaction is read again (MCR-317). The session history is read again once after the update.
+
+### Smaller answers from the mcr tools
+
+- The mcr tools a session calls at its start answer with less (MCR-463). `list_peers` gives short entries; `verbose: true` gives the whole entry. `bulletin_read` with `short: true` gives a note the session read before as its first line; without it every note is whole. `guide` takes a topic: peers, reporting, role or context.
+- `whoami`, `overview` and `session_status` carry a one-line `contextNote` instead of the whole explanation of the context figures, which is now `guide` with topic `context`. Each `list_peers` entry now also gives `formerIds`, the ids a session had before.
+
+### Agents working together
+
+- A question that a peer has read and not yet answered is no longer the first message to go when the message store is full (2,000 messages). Before, any new message could then remove it: the peer's `reply` failed with "No message", and the session that asked got no answer. Such a question now stays while both sessions run: every other message goes before it, read ones before unread ones. This holds for up to 1,000 such questions; with more of them in a full store, messages go by age as before (MCR-302).
+- A message is no longer lost as read when an agent's client gives up on a waiting call (`listen`, or `ask` with `wait`) before the answer arrives, for example at the client's own time limit for one tool call. When the client says that it gave up before the answer came, or when the program that made the call (the session's `mcr` bridge, or `agent-mcr --harness-tool`) has ended before the answer is written, the message is unread again and the session is told of it as usual. This holds for sessions started after the update. Not noticed: a client that drops an answer without saying so, a client that says it gave up only after the answer was already on its way, and a client that closed its side of a bridge that is still running. `read_inbox` with `all` still shows such a message. `listen` with `reply_to` still returns a reply that was already read (MCR-300).
+- The peer guide names the default time limits for one tool call: 60 seconds in Codex, 600 in Qwen Code. Claude Code has none below the 600 seconds a wait may last.
+
+### Fixes
+
+- A session Agent MCR starts is no longer left without its record: an executor from `executor_create`, a session started or resumed in the app, the new session of a restart, and the sessions resumed after a runner restart. A list of sessions asked for just before the start could take the record away. The session then ran with no supervisor, role or state: an executor's lead could not follow, task or end it, its own reports were refused, and a restarted lead could lose its executors (MCR-322).
 
 ### Known issues
 

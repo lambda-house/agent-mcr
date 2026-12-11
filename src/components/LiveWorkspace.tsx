@@ -24,6 +24,7 @@ import { useStore } from '../store';
 import { adoptColour, colourSession, ownColour, shownColour, TILE_COLOUR_LABEL, TILE_COLOURS, type TileColour } from '../utils/tileColours';
 import { EMPTY_HISTORY, renamed, step, visit } from '../utils/liveHistory';
 import { liveNav } from '../utils/liveNav';
+import { useReferenceMatchers } from '../utils/referenceLinks';
 import { PLATFORM } from '../utils/platform';
 import { CUSTOM_PANE, SESSION_PANE, addSlot, clearItems, findLeafByItem, isSlot, itemOf, newPaneId, paneOf, presetLayout, moveSessionsInLayout, removeSessionFromLayout, setLeafItem, slotsOf, type LayoutPreset, type PaneItem } from '../utils/paneLayout';
 import { EMPTY_PANE, LIST_MIN_WIDTH, LIVE_LIST, useSessionsLayout } from '../sessionsLayout';
@@ -926,6 +927,8 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   // After a read that failed nothing is a need link (review 17589): the last good read may name a need that closed since
   const needKeys = supervisor && !cockpitRead.error ? (cockpitRead.cockpit?.actions ?? []).filter(a => a.need && a.by).map(a => `${a.by}/${a.id}`).sort().join(' ') : '';
   const isNeed = useCallback((part: string, id: string) => needKeys.split(' ').includes(`${part}/${id}`), [needKeys]);
+  // The references of each session's folder (MCR-455): what the person's setting makes a link in its terminal
+  const referencesOf = useReferenceMatchers();
   // A need link's own part in a terminal: the root Supervisor publishes under the role's key
   const needsOf = useMemo(() => {
     const made = new Map<string, NeedLinks>();
@@ -1701,10 +1704,10 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                       // Only the selected, focused pane takes the keyboard on mount, or a link's focus;
                       // never from the card a need link opened over the Supervisor's terminal
                       const selectedPane = selected === h.id && focusedItem?.kind === 'session' && focusedItem.id === h.id;
-                      return <TerminalPane key={h.id} id={h.id} name={sessionLabel(h)} active={active} newLineOnShiftEnter={newLineOnShiftEnter(h)} focusOnMount={selectedPane && !(cardKeeps && isSupervisor(h))} onQuit={() => quit(h)} isSession={isSession} onSession={follow} onEnded={followEnded} needs={needsOf(h.id)} onNeed={followNeed} focusAt={selectedPane && linked?.id === h.id ? linked.at : undefined} onFocused={() => setLinked(l => l?.id === h.id ? null : l)}/>;
+                      return <TerminalPane key={h.id} id={h.id} name={sessionLabel(h)} active={active} newLineOnShiftEnter={newLineOnShiftEnter(h)} focusOnMount={selectedPane && !(cardKeeps && isSupervisor(h))} onQuit={() => quit(h)} isSession={isSession} onSession={follow} onEnded={followEnded} needs={needsOf(h.id)} onNeed={followNeed} references={referencesOf(h.cwd)} focusAt={selectedPane && linked?.id === h.id ? linked.at : undefined} onFocused={() => setLinked(l => l?.id === h.id ? null : l)}/>;
                     }}>
                       {onScreen => <>
-                        {!parked && stats && isFocused && <SessionStats session={h} active={active} onScreen={onScreen}/>}
+                        {!parked && stats && isFocused && <SessionStats session={h} active={active} onScreen={onScreen} all={{ hosted, data: metrics, label: sessionLabel, onSession: select }}/>}
                         {!parked && side === 'changes' && isFocused && <ChangesPane session={h} active={active} hint={indexedSession(h, metrics)?.cwd}/>}
                         {!parked && side === 'documents' && isFocused && <DocumentsPane folder={h.cwd} active={active}/>}
                       </>}
