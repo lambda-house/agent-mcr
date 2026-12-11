@@ -61,6 +61,7 @@ Every agent is on (MCR-406): an installed one is offered, and Settings → Agent
 |---|---|---|---|
 | Roles and supervision (`supervision`) | Roles in a folder's + menu, Settings → Roles, Open supervisor, New executor, Connect to supervisor, and managed worktrees | D18 (roles.yaml) is unsigned; R2 and R3 are not built; executors were labelled Preview (D15) | `harness_status` (agent profiles), `SettingsTabs` (Roles tab), `LiveWorkspace` (Supervisor tile, New executor, Connect to supervisor), Settings → Harnesses (Supervisor harness). A running Supervisor keeps its tile and Cockpit, and Detach stays. |
 | Plan first by default (`plan-first`) | A Claude Code session you start by hand starts in plan mode | Its live checks are owed (ARCHITECTURE → Plan first) | `LiveWorkspace`: the New agent dialog's default, and the + menu and welcome starts. Leads keep `plan_first` from `roles.yaml`. |
+| Links for tickets and pull requests (`reference-links`) | Settings → Links: your Jira sites and each folder's repository. `MCR-417`, `#88`, `!42` and a commit hash in a terminal then open in the browser; `whoami` tells agents the forms (MCR-455) | New; its live check is owed (MCR-417). The cockpit, Board and Journal parts are not built (MCR-457, MCR-458) | Settings → Links. Kept while something is set there. A terminal links what the setting names, whatever the switch says |
 
 ## Experimental
 

@@ -18,6 +18,7 @@ export const FEATURE = {
   programStatus: 'program-status',
   outsideAgents: 'outside-agents',
   deliveringLead: 'delivering-lead',
+  referenceLinks: 'reference-links',
 } as const;
 export type FeatureId = typeof FEATURE[keyof typeof FEATURE];
 
@@ -47,7 +48,7 @@ export const FEATURES_CHANGED = 'features-changed';
 export const CHANNEL_LABEL: Record<Channel, string> = { stable: 'Stable', beta: 'Beta', alpha: 'Experimental' };
 export const PRESET_SUMMARY: Record<Channel, string> = {
   stable: 'What is ready for everyone: agent sessions, Live, Past, Changes, Documents, Usage and the tools sessions use to talk to each other.',
-  beta: 'Also roles and supervision (Supervisor, Cockpit, executors) and plan first by default. Working, still being checked.',
+  beta: 'Also roles and supervision (Supervisor, Cockpit, executors), plan first by default, and links for tickets and pull requests. Working, still being checked.',
   alpha: 'Also memory, Slack, the local model server, Codex hooks, program status queries, outside supervisors and delivering leads. Early: expect rough edges.',
 };
 

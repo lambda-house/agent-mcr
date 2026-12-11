@@ -256,8 +256,12 @@ impl Indexed {
                 self.session.turn_id = id.into();
                 let used = usage(&data["tokens"]);
                 // The input side of a response is the context it was sent
-                self.session.context.response(used.input);
-                self.usage(id.into(), used, model);
+                let input = used.input;
+                self.session.context.response(input);
+                // A row read again while it streams counts once
+                if self.usage(id.into(), used, model) {
+                    self.session.context.counted(input);
+                }
                 for part in parts {
                     let [_, kind, call, part] = [&part[0], &part[1], &part[2], &part[3]];
                     let part: Value = serde_json::from_str(part).unwrap_or(Value::Null);
@@ -278,7 +282,7 @@ impl Indexed {
                     self.usage(id.into(), usage(&data["tokens"]), model);
                 }
                 let ctx = &mut self.session.context;
-                ctx.compactions += 1;
+                ctx.compacted();
                 ctx.after_compaction = true;
                 self.session.event(when, "memory", data["summary"].as_str().unwrap_or("").into(), None);
             }
