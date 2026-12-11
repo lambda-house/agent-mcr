@@ -4914,6 +4914,25 @@ fn runner_socket(dir: &Path) -> PathBuf {
     dir.join("runner.sock")
 }
 
+/// The start of the report Close session writes for a session that held a
+/// managed worktree (MCR-233)
+const CLOSED_BY_OPERATOR: &str = "Closed by the operator. Its conversation is kept.";
+
+/// How long `end_worktree` gives `Managed::cleanup`
+const CLEANUP_WAIT: Duration = Duration::from_secs(6);
+
+/// Whether a cleanup that ended at `now`, with its time running out at `by`,
+/// checked the checkout: removed, or kept for a finding about its content
+/// that came within its time. A refusal for what could not be read (a
+/// missing or unreadable folder, a Git that did not start) or one that came
+/// with the time spent is no finding (MCR-233 review, P3)
+fn cleanup_checked(result: &Result<u64, crate::worktrees::Fault>, by: Instant, now: Instant) -> bool {
+    match result {
+        Ok(_) => true,
+        Err(fault) => !fault.unread && now < by,
+    }
+}
+
 /// One request to the runner on `runner`, a connection to it already made,
 /// with the whole answer by `deadline` (`ipc`'s deadline helpers); the time
 /// running out is a refusal
@@ -4921,10 +4940,14 @@ fn runner_ask_on(runner: &mut BufReader<Stream>, req: &Value, deadline: Instant)
     ipc::write_line_by(runner.get_mut(), req, deadline).map_err(|e| format!("Runner: {e}"))?;
     let line = ipc::read_buffered_line_by(runner, deadline, 64 * 1024 * 1024).map_err(|e| format!("Runner: {e}"))?;
     let reply: Value = serde_json::from_slice(&line).map_err(|_| "Invalid runner reply")?;
-    match reply["error"].as_str() {
-        Some(e) => Err(e.to_string()),
-        None => Ok(reply),
+    if let Some(e) = reply["error"].as_str() {
+        return Err(e.to_string());
     }
+    // A whole answer read or decoded after the deadline is late as well, as in `runner_list_on`
+    if Instant::now() >= deadline {
+        return Err(format!("Runner: {}", ipc::LATE));
+    }
+    Ok(reply)
 }
 
 pub fn socket(dir: &Path) -> PathBuf {
@@ -5411,7 +5434,8 @@ impl Harness {
     /// there is none. Removed when `Managed::cleanup` finds it clean and
     /// merged or pushed, kept with the reason otherwise. The last value says
     /// whether the checkout was checked: false when the runner did not
-    /// confirm the exit, when a running session still uses the folder, and
+    /// confirm the exit, when a running session still uses the folder, when
+    /// something the cleanup asked could not be read (`Fault::unread`), and
     /// when the cleanup's time ran out before it had an answer (MCR-233
     /// review, P3). A caller that drops the session's record asks it first
     fn end_worktree(&self, id: &str, tree: &crate::worktrees::Managed, listed: Result<Vec<Value>, String>) -> (Value, String, bool) {
@@ -5425,11 +5449,10 @@ impl Harness {
         let (result, checked) = match unused {
             Err(reason) => (Err(reason), false),
             Ok(()) => {
-                let by = Instant::now() + Duration::from_secs(6);
+                let by = Instant::now() + CLEANUP_WAIT;
                 let result = tree.cleanup(by);
-                // A refusal that came with the time spent is the time's, not a finding
-                let checked = result.is_ok() || Instant::now() < by;
-                (result, checked)
+                let checked = cleanup_checked(&result, by, Instant::now());
+                (result.map_err(String::from), checked)
             }
         };
         let path = &tree.path;
@@ -5532,9 +5555,14 @@ impl Harness {
         if !checked {
             return Err(unchecked(worktree["reason"].as_str().unwrap_or("it could not be read")));
         }
+        // Once per session: a close whose forget failed after this is asked
+        // again, and its report is already on the Board (MCR-233 review, P3)
         self.update(|s| {
+            if s.reports.iter().any(|r| r.session == id && r.kind == "done" && r.text.starts_with(CLOSED_BY_OPERATOR)) {
+                return;
+            }
             let (name, cwd) = s.sessions.get(id).map(|t| (label(t), t.cwd.clone())).unwrap_or_default();
-            s.reports.push(Report { id: format!("r{}", &runner::random_id()[..10]), session: id.to_string(), name, cwd, kind: "done".into(), text: format!("Closed by the operator. Its conversation is kept. {summary}"), created: now_ms(), ..Report::default() });
+            s.reports.push(Report { id: format!("r{}", &runner::random_id()[..10]), session: id.to_string(), name, cwd, kind: "done".into(), text: format!("{CLOSED_BY_OPERATOR} {summary}"), created: now_ms(), ..Report::default() });
         });
         Ok(Some(worktree))
     }
@@ -16305,6 +16333,23 @@ mod tests {
         stop_test_runner(&dir, server);
     }
 
+    /// MCR-233 review, P3: a cleanup checked the checkout when it removed it,
+    /// or kept it for a finding that came within its time; a refusal with the
+    /// time spent, or for what could not be read, is no finding. The deadline
+    /// is given, so no test waits out the six seconds.
+    #[test]
+    fn a_cleanup_checked_the_checkout_only_with_a_finding_in_time() {
+        use crate::worktrees::Fault;
+        let by = Instant::now();
+        let (before, after) = (by - Duration::from_millis(1), by);
+        let found = || Err(Fault { why: "the worktree has uncommitted or untracked changes".into(), unread: false });
+        let unread = || Err(Fault { why: "Git: could not start".into(), unread: true });
+        assert!(cleanup_checked(&Ok(4096), by, before) && cleanup_checked(&Ok(4096), by, after), "a removal is a check, late or not");
+        assert!(cleanup_checked(&found(), by, before));
+        assert!(!cleanup_checked(&found(), by, after), "a refusal with the time spent is the time's");
+        assert!(!cleanup_checked(&unread(), by, before) && !cleanup_checked(&unread(), by, after));
+    }
+
     /// MCR-233: the operator starts a session on a branch from the New agent
     /// dialog. The harness makes the worktree by the path an agent's request
     /// takes. Only Close session in Live (the hangup, then the forget with
@@ -16361,8 +16406,12 @@ mod tests {
         // A forget that is no Close session removes nothing and forgets nothing: it names the checkout the session holds
         assert_eq!(forget(first_id).unwrap(), json!({"checkout": tree}));
         assert!(holds(first_id) && tree.is_dir() && !reported(first_id, "worktree"));
+        // A close whose forget then failed has written its report; the close asked again writes none
+        assert_eq!(h.close_worktree(first_id, &runner_socket(&dir)).unwrap().unwrap()["status"], "kept");
+        assert!(holds(first_id) && reported(first_id, "Kept worktree"));
         // The close: a checkout with work in it is kept, with the reason; the session is forgotten all the same
         let kept = close(first_id).unwrap();
+        assert_eq!(lock(&h.store).board_reports().iter().filter(|r| r.session == first_id && r.text.starts_with(CLOSED_BY_OPERATOR)).count(), 1, "one report for one close");
         assert_eq!((&kept["worktree"]["status"], &kept["worktree"]["path"], &kept["worktree"]["bytesFreed"]), (&json!("kept"), &json!(tree), &json!(0)), "{kept}");
         assert!(kept["worktree"]["reason"].as_str().unwrap().contains("untracked"));
         assert_eq!(std::fs::read(tree.join("untracked")).unwrap(), b"my work");
@@ -16425,6 +16474,22 @@ mod tests {
         assert!(track.join("wt/five").is_dir() && holds(fifth_id));
         assert_eq!(close(fourth_id).unwrap()["worktree"]["status"], "removed");
         assert!(!track.join("wt/four").exists() && !lock(&h.store).sessions.contains_key(fourth_id));
+        // A checkout whose folder cannot be read was not checked either: the record stays, and the close asked again checks it
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let sixth = start("six", None).unwrap();
+            let sixth_id = sixth["id"].as_str().unwrap();
+            hang_up(sixth_id);
+            let six = track.join("wt/six");
+            std::fs::set_permissions(&six, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let unread = close(sixth_id);
+            std::fs::set_permissions(&six, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let unread = unread.unwrap_err();
+            assert!(unread.starts_with("Not closed: the worktree ") && unread.contains("was not checked, because"), "{unread}");
+            assert!(six.is_dir() && holds(sixth_id) && !reported(sixth_id, "worktree"));
+            assert_eq!(close(sixth_id).unwrap()["worktree"]["status"], "removed");
+            assert!(!six.exists() && !lock(&h.store).sessions.contains_key(sixth_id));
+        }
 
         // What is refused before a branch is made starts nothing and leaves nothing: no session, no checkout, no branch
         // The session the runner no longer lists is left out of the count: a later read of the runner's

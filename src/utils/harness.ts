@@ -114,7 +114,7 @@ export function branchRequest(branch: string, base: string): OnBranch | undefine
   const from = base.trim();
   return from ? { branch: name, base: from } : { branch: name };
 }
-/** What became of a session's managed worktree when the session was closed (`Harness::finish_worktree`) */
+/** What became of a session's managed worktree when Close session closed it (`Harness::close_worktree`, through `end_worktree`) */
 export interface WorktreeEnd { status: 'removed' | 'kept'; path: string; bytesFreed: number; reason?: string }
 /**
  * What `harness_forget` answers (MCR-233). `worktree`: the session was closed with Close session and had a managed
@@ -1466,7 +1466,8 @@ export interface ShownSection extends DirSection { hiddenEarlier: number }
 
 /**
  * Which folders the Live list shows and which go into "Hidden folders", with
- * the reason. A folder with a running session or an open report always shows.
+ * the reason. A folder with a running session, an open report or an ended session that holds a managed worktree
+ * (MCR-233: its row is where Close session is, which Settings points to) always shows.
  * Hiding changes what is shown only: no session ends and no transcript is touched.
  */
 export function folderVisibility(sections: DirSection[], prefs: LiveListPrefs): { shown: ShownSection[]; hidden: { section: ShownSection; reason: HiddenReason }[] } {
@@ -1477,7 +1478,7 @@ export function folderVisibility(sections: DirSection[], prefs: LiveListPrefs): 
     const earlier = d.earlier.filter(r => !hiddenSessions.has(r.id));
     const section: ShownSection = { ...d, earlier, hiddenEarlier: d.earlier.length - earlier.length };
     const reason = ((): HiddenReason | null => {
-      if (d.sessions.some(h => !h.exit || h.harness?.attention?.report)) return null;
+      if (d.sessions.some(h => !h.exit || h.harness?.attention?.report || h.harness?.worktree)) return null;
       if (prefs.hiddenFolders.includes(d.path)) return 'hidden';
       // Added by the person, or shown again by them: the automatic rule is theirs to overrule
       if (prefs.hideNoise && !d.pinned && !prefs.shownFolders.includes(d.path)) {

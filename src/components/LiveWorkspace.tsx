@@ -403,7 +403,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   /** Why the last start on a branch was refused: kept in the dialog, which stays open, while the list's own error line goes with the next poll */
   const [branchError, setBranchError] = useState('');
   useEffect(() => { if (newAgentOpen) { setOnBranch(false); setBranch(''); setBranchBase(''); setBranchError(''); } }, [newAgentOpen]);
-  /** A closed session's worktree that stayed, and why (MCR-233); until another session is chosen */
+  /** What became of a session's managed worktree at its forget (MCR-233): kept by Close session and why, held by a session that ended on its own, or why a close was refused. Until another session is chosen */
   const [worktreeNote, setWorktreeNote] = useState('');
   const [projectFilter, setProjectFilter] = useState('');
   const [pinned, setPinned] = useState<string[]>(() => { try { return JSON.parse(localStorage.getItem(PINNED_KEY) || '[]') as string[]; } catch { return []; } });
@@ -446,6 +446,8 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const closing = useRef(new Map<string, boolean>());
   // Of those, the ones the person closed with Close session: only their forget checks a managed worktree (MCR-233)
   const closedHere = useRef(new Set<string>());
+  // Of those, the ones whose `session:closed` waits for the forget: a Close session of a session holding a worktree may be refused, and the session stays
+  const closedOnForget = useRef(new Set<string>());
   // The service's list has been read since this view mounted: before that an empty list says nothing
   const listRead = useRef(false);
   const [listed, setListed] = useState(false);
@@ -982,7 +984,10 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
       setOpened(o => o.filter(x => x !== id));
       setLayout(l => removeSessionFromLayout(l, id));
       setSelected(s => s === id ? '' : s);
-      if (!paneClosed) pluginRegistry.emitEvent('session:closed', { id });
+      if (!paneClosed) {
+        if (closedHere.current.has(id) && h.harness?.worktree) closedOnForget.current.add(id);
+        else pluginRegistry.emitEvent('session:closed', { id });
+      }
     }
     if (hasReport) closing.current.set(id, true);
     else {
@@ -992,11 +997,12 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
       const byClose = closedHere.current.delete(id);
       const holds = !!h.harness?.worktree;
       void (byClose ? harnessApi.forget(id, true) : harnessApi.forget(id)).then(done => {
+        if (closedOnForget.current.delete(id)) pluginRegistry.emitEvent('session:closed', { id });
         const note = keptWorktreeNote(done) || heldCheckoutNote(done);
         if (note && mounted.current) setWorktreeNote(note);
         return refresh();
       // A close that was refused for its worktree stays on screen through the reads of the list: the session is still listed, to close again
-      }).catch(e => { if (byClose && holds) { if (mounted.current) setWorktreeNote(err(e)); } else setError(err(e)); });
+      }).catch(e => { closedOnForget.current.delete(id); if (byClose && holds) { if (mounted.current) setWorktreeNote(err(e)); } else setError(err(e)); });
     }
   }, [refresh]);
   const close = (h: Hosted) => {
@@ -1004,8 +1010,14 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     closedHere.current.add(h.id);
     // A session that ended and stayed listed for its worktree has nothing to hang up: its close is the forget
     if (h.exit) { finishClosing(h); return; }
-    // The process can exit between the list read and HUP. The poll still applies the close.
-    act(() => harnessApi.signal(h.id, 'HUP'));
+    // The process can exit between the list read and HUP: the list then shows it ended, and the poll applies the close. A HUP
+    // that failed for a session still running (or a list that cannot be read) is no Close session: its later exit checks no worktree
+    harnessApi.signal(h.id, 'HUP').then(refresh).catch(async e => {
+      setError(err(e));
+      const row = await harnessApi.list().then(rows => rows.find(r => r.id === h.id), () => undefined);
+      if (!row?.exit) closedHere.current.delete(h.id);
+      await refresh();
+    });
   };
   useEffect(() => {
     hosted.forEach(finishClosing);

@@ -454,6 +454,14 @@ describe('folders the Live list leaves out (MCR-107)', () => {
     expect(view([section('/tmp/x', { sessions: [over] })], prefs)).toEqual({ shown: [], hidden: [['/tmp/x', 'hidden']] });
   });
 
+  it('always shows a folder with an ended session that holds a managed worktree, the row Close session is on (MCR-233)', () => {
+    const harness = { name: '', profile: 'claude', state: 'exited' as const, since: 1, precise: true, agentSession: null, lastMessage: null, attention: null, worktree: { path: '/tmp/x/wt/lane' } };
+    const holding = { ...over, harness };
+    // Hidden by the person, temporary, and its own folder gone: the row stays all the same
+    expect(view([section('/tmp/x', { sessions: [{ ...holding, cwdGone: true }] })], { ...DEFAULT_LIVE_LIST, hiddenFolders: ['/tmp/x'] })).toEqual({ shown: ['/tmp/x'], hidden: [] });
+    expect(view([section('/tmp/x', { sessions: [{ ...holding, harness: { ...harness, worktree: undefined } }] })])).toEqual({ shown: [], hidden: [['/tmp/x', 'temporary']] });
+  });
+
   it('says why a folder is out: hidden by the person first, then gone, then temporary', () => {
     const r = (cwd: string, more = {}) => ({ agent: 'claude' as const, id: cwd, cwd, modified: 1, ...more });
     const all = [
