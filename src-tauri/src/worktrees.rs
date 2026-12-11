@@ -94,11 +94,21 @@ pub fn lenient<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Managed>
 pub struct Pending {
     managed: Option<Managed>,
     head: String,
+    /// The note for a branch `create` made for this checkout, which stays
+    /// when the checkout is undone (`kept_branch_note`)
+    created: Option<String>,
 }
 
 impl Pending {
     pub fn worktree(&self) -> &Managed {
         self.managed.as_ref().expect("pending worktree")
+    }
+
+    /// What a launch that fails after `create` adds to its refusal when
+    /// `create` made the branch: a drop undoes the checkout, never the
+    /// branch (MCR-233 review, P3). None for a branch that existed
+    pub fn created_branch(&self) -> Option<&str> {
+        self.created.as_deref()
     }
 
     pub fn keep(mut self) -> Managed {
@@ -185,8 +195,10 @@ impl Drop for Pending {
     }
 }
 
-/// What `create` says of a `repo` that is a folder inside a checkout, or a
-/// bare repository: the app says it in the operator's words (MCR-233).
+/// What `create` says of a `repo` that is a folder inside a checkout: the
+/// app says it in the operator's words (MCR-233). A bare repository is
+/// refused before it, with Git's own text (`rev-parse --show-toplevel`
+/// fails there).
 pub const NOT_A_ROOT: &str = "worktree.repo must be the root of a Git checkout";
 
 /// The operator's request from the New agent dialog (MCR-233), in the shape
@@ -412,6 +424,7 @@ pub fn create(
                 disposable,
             }),
             head: start.clone(),
+            created: kept.clone(),
         };
         let checkout = (|| -> Result<(), String> {
             pending.worktree().check_checkout(deadline)?;
@@ -1803,6 +1816,8 @@ pub mod tests {
             create(serde_json::from_value(request).unwrap(), None, None, track, "test")
         };
         let pending = ask(&repo, "feature/new", None).unwrap();
+        // A launch that fails from here has this to say: the branch was made and stays
+        assert!(pending.created_branch().is_some_and(|note| note.contains(&format!("The branch feature/new was created at {head} and is kept"))));
         let path = pending.worktree().path.clone();
         assert_eq!(path, track.join("wt").join("feature%2Fnew"));
         assert_eq!(git(&path, &["branch", "--show-current"]), "feature/new");
@@ -1815,6 +1830,7 @@ pub mod tests {
         // An existing branch is checked out, whatever the base says
         git(&repo, &["branch", "existing", "main"]);
         let existing = ask(&repo, "existing", None).unwrap();
+        assert_eq!(existing.created_branch(), None, "a branch that was there is no branch the harness made");
         assert_eq!(
             git(&existing.worktree().path, &["rev-parse", "HEAD"]),
             git(&repo, &["rev-parse", "main"])
@@ -1822,6 +1838,9 @@ pub mod tests {
         drop(existing);
         let made = || fs::read_dir(track.join("wt")).unwrap().count();
         assert_eq!(made(), 0, "a launch that never started rolls its checkout back");
+        // ... and the branch made for it stays: the drop undoes the checkout only
+        drop(ask(&repo, "left", None).unwrap());
+        assert_eq!((made(), branch_at(&repo, "left")), (0, Some(head.clone())));
         for (branch, base, why) in [
             ("a..b", None, "Invalid worktree branch name"),
             ("lane", Some("no-such-base"), "Git:"),
@@ -1841,8 +1860,11 @@ pub mod tests {
         let inside = repo.join("inside");
         fs::create_dir(&inside).unwrap();
         assert_eq!(ask(&inside, "lane", None).err().unwrap(), NOT_A_ROOT);
-        // Nor a folder that is no checkout at all
+        // Nor a folder that is no checkout at all, or a bare repository: Git's own refusal
         assert!(ask(track, "lane", None).err().unwrap().starts_with("Git:"));
+        let bare = track.join("bare.git");
+        plain(track, &["init", "--bare", "-q", "bare.git"]);
+        assert!(ask(&bare, "lane", None).err().unwrap().starts_with("Git:"));
         assert_eq!((made(), branch_at(&repo, "lane")), (0, None));
     }
 }

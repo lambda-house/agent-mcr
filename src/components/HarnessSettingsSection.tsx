@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { SettingRow } from '@lambda-house/ui';
-import { HARNESS_PREFERENCES_CHANGED, harnessApi, type HarnessStatus } from '../utils/harness';
+import { HARNESS_PREFERENCES_CHANGED, harnessApi, heldCheckout, heldCheckoutsNote, type HarnessStatus } from '../utils/harness';
 import { BackgroundPanel } from './Background';
 import { useStore } from '../store';
 import { FEATURE, useFeature } from '../utils/features';
@@ -40,6 +40,8 @@ export default function HarnessSettingsSection() {
   const [backgroundOpen, setBackgroundOpen] = useState(false);
   const [ended, setEnded] = useState<string[]>([]);
   const [forgetting, setForgetting] = useState(false);
+  // Ended sessions the last forget left because each holds a managed worktree (MCR-233): only Close session in Live checks one
+  const [held, setHeld] = useState<string[]>([]);
   const [error, setError] = useState('');
   // The first answer came: after that the card stays, also once Stop background processes clears the status (MCR-406 review r1)
   const [loaded, setLoaded] = useState(false);
@@ -60,11 +62,16 @@ export default function HarnessSettingsSection() {
   const forgetEnded = async () => {
     setForgetting(true); setError('');
     try {
+      const kept = new Set(held);
       for (const id of ended) {
-        try { await harnessApi.forget(id); setEnded(ids => ids.filter(x => x !== id)); }
+        // Never a close: a session that holds a checkout is not forgotten here, and its answer says so
+        try { if (heldCheckout(await harnessApi.forget(id))) kept.add(id); else setEnded(ids => ids.filter(x => x !== id)); }
         catch (e) { setError(String(e)); }
       }
-      setEnded(await endedWithoutReports());
+      // Those stay ended in the service's list: they are counted apart, not offered to forget again
+      const listed = await endedWithoutReports();
+      setHeld(listed.filter(id => kept.has(id)));
+      setEnded(listed.filter(id => !kept.has(id)));
     } catch (e) { setError(String(e)); }
     finally { setForgetting(false); }
   };
@@ -106,8 +113,8 @@ export default function HarnessSettingsSection() {
           <span className="settings-toggle-slider"/>
         </label>
       }/>
-      {status && ended.length > 0 && <SettingRow label="Ended sessions" description="Release terminal output from ended sessions. Saved conversations stay in Earlier and Past. Mark open reports as seen before forgetting their sessions." control={
-        <button type="button" disabled={forgetting} onClick={() => void forgetEnded()}>Forget ended sessions · {ended.length}</button>
+      {status && (ended.length > 0 || held.length > 0) && <SettingRow label="Ended sessions" description={['Release terminal output from ended sessions. Saved conversations stay in Earlier and Past. Mark open reports as seen before forgetting their sessions.', heldCheckoutsNote(held.length)].filter(Boolean).join(' ')} control={
+        <button type="button" disabled={forgetting || !ended.length} onClick={() => void forgetEnded()}>Forget ended sessions · {ended.length}</button>
       }/>}
       <SettingRow label="Background processes" description="Runner and harness service keep sessions alive when the app closes." control={
         <button type="button" aria-expanded={backgroundOpen} onClick={() => setBackgroundOpen(open => !open)}>{backgroundOpen ? 'Hide' : 'Manage…'}</button>

@@ -19,7 +19,7 @@ import { cacheClass, indexedSession, useSessionMetrics } from './SessionMetrics'
 import { EarlierRow, HostedRow, hostedDetail, needsYou, ProgramLine } from './SessionRow';
 import UpdateBar from './UpdateBar';
 import { UpdateRun } from './UpdateRun';
-import { isUpdateInstall, sessionResolver, branchRequest, keptWorktreeNote, agentProfileLabel, agentProfileTitle, canRestart, directorySections, ENDED_ROW_GRACE_MS, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, AGENTS_CHECKED, harnessApi, LEGACY_SERVICE_HINT, SESSIONS_MOVED, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type AgentCheck, type HarnessStatus, type OnBranch, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
+import { isUpdateInstall, sessionResolver, branchRequest, keptWorktreeNote, heldCheckoutNote, agentProfileLabel, agentProfileTitle, canRestart, directorySections, ENDED_ROW_GRACE_MS, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, AGENTS_CHECKED, harnessApi, LEGACY_SERVICE_HINT, SESSIONS_MOVED, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type AgentCheck, type HarnessStatus, type OnBranch, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
 import { useStore } from '../store';
 import { adoptColour, colourSession, ownColour, shownColour, TILE_COLOUR_LABEL, TILE_COLOURS, type TileColour } from '../utils/tileColours';
 import { EMPTY_HISTORY, renamed, step, visit } from '../utils/liveHistory';
@@ -444,6 +444,8 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const toggleDocuments = () => toggleSide('documents');
   // Sessions to forget after exit and any report acknowledgement. The value says whether the pane was cleared.
   const closing = useRef(new Map<string, boolean>());
+  // Of those, the ones the person closed with Close session: only their forget checks a managed worktree (MCR-233)
+  const closedHere = useRef(new Set<string>());
   // The service's list has been read since this view mounted: before that an empty list says nothing
   const listRead = useRef(false);
   const [listed, setListed] = useState(false);
@@ -970,11 +972,6 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     finally { openingSupervisor.current = false; setStarting(false); }
   };
   const act = (fn: () => Promise<void>) => { fn().then(refresh).catch(e => setError(err(e))); };
-  const close = (h: Hosted) => {
-    if (!closing.current.has(h.id)) closing.current.set(h.id, false);
-    // The process can exit between the list read and HUP. The poll still applies the close.
-    act(() => harnessApi.signal(h.id, 'HUP'));
-  };
   const finishClosing = useCallback((h: Hosted) => {
     const { id, exit } = h;
     const paneClosed = closing.current.get(id);
@@ -990,14 +987,31 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     if (hasReport) closing.current.set(id, true);
     else {
       closing.current.delete(id);
-      // A managed worktree is checked before its session is forgotten (MCR-233): one that stayed is said here, with the reason
-      void harnessApi.forget(id).then(done => { const kept = keptWorktreeNote(done); if (kept && mounted.current) setWorktreeNote(kept); return refresh(); }).catch(e => setError(err(e)));
+      // Only Close session checks a managed worktree before its session is forgotten (MCR-233): one that stayed is said here, with
+      // the reason. A session that ended on its own keeps its worktree and its place in the list, and that is said too
+      const byClose = closedHere.current.delete(id);
+      const holds = !!h.harness?.worktree;
+      void (byClose ? harnessApi.forget(id, true) : harnessApi.forget(id)).then(done => {
+        const note = keptWorktreeNote(done) || heldCheckoutNote(done);
+        if (note && mounted.current) setWorktreeNote(note);
+        return refresh();
+      // A close that was refused for its worktree stays on screen through the reads of the list: the session is still listed, to close again
+      }).catch(e => { if (byClose && holds) { if (mounted.current) setWorktreeNote(err(e)); } else setError(err(e)); });
     }
   }, [refresh]);
+  const close = (h: Hosted) => {
+    if (!closing.current.has(h.id)) closing.current.set(h.id, false);
+    closedHere.current.add(h.id);
+    // A session that ended and stayed listed for its worktree has nothing to hang up: its close is the forget
+    if (h.exit) { finishClosing(h); return; }
+    // The process can exit between the list read and HUP. The poll still applies the close.
+    act(() => harnessApi.signal(h.id, 'HUP'));
+  };
   useEffect(() => {
     hosted.forEach(finishClosing);
     const listed = new Set(hosted.map(h => h.id));
     for (const id of closing.current.keys()) if (!listed.has(id)) closing.current.delete(id);
+    for (const id of closedHere.current) if (!listed.has(id)) closedHere.current.delete(id);
   }, [hosted, finishClosing]);
   const quit = (h: Hosted) => {
     if (!closing.current.has(h.id)) closing.current.set(h.id, false);
@@ -1072,7 +1086,8 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     { label: 'Colour…', icon: <Palette size={13}/>, run: () => setColouring(h.id) },
     { label: 'Copy reference', icon: <Copy size={13}/>, run: () => copyReference(h) },
     ...(canRestart(h, !!status?.legacyService) ? [{ label: 'Restart (reload settings)', icon: <RotateCw size={13}/>, run: () => restart(h) }] : []),
-    ...(!h.exit ? [{ label: 'Close session', icon: <X size={13}/>, run: () => close(h) }] : []),
+    // An ended session is listed without a report only while it holds a managed worktree (MCR-233): its close checks the checkout
+    ...(!h.exit || (h.harness?.worktree && !h.harness.attention?.report) ? [{ label: 'Close session', icon: <X size={13}/>, run: () => close(h) }] : []),
     ...(h.exit && h.harness?.attention?.report ? [{ label: 'Mark report as seen', icon: <Check size={13}/>, run: () => act(() => harnessApi.ack(h.id, h.harness!.attention!.since)) }] : []),
   ];
   const names = new Map(hosted.map(h => [h.id, sessionLabel(h)]));

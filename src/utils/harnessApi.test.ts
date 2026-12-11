@@ -35,3 +35,13 @@ it('returns what the forget says of a closed session\'s worktree', async () => {
   expect(await harnessApi.forget('s1')).toEqual({ worktree: { status: 'kept', path: '/w/wt/lane', bytesFreed: 0, reason: 'the worktree has uncommitted or untracked changes' } });
   expect(invoke).toHaveBeenLastCalledWith('harness_forget', { id: 's1' });
 });
+
+it('sends close only for Close session: any other forget carries the id alone', async () => {
+  invoke.mockResolvedValue({ checkout: '/w/wt/lane' });
+  expect(await harnessApi.forget('s1')).toEqual({ checkout: '/w/wt/lane' });
+  expect(invoke).toHaveBeenLastCalledWith('harness_forget', { id: 's1' });
+  await harnessApi.forget('s1', false);
+  expect(invoke).toHaveBeenLastCalledWith('harness_forget', { id: 's1' });
+  await harnessApi.forget('s1', true);
+  expect(invoke).toHaveBeenLastCalledWith('harness_forget', { id: 's1', close: true });
+});

@@ -1553,13 +1553,14 @@ pub async fn harness_signal(id: String, signal: String) -> Result<(), String> {
     blocking(move || call(json!({"op": "signal", "id": id, "signal": signal})).map(drop)).await
 }
 
-/// Forget an ended session. One with a managed worktree has it checked
-/// first (MCR-233): the answer's `worktree` says whether the checkout was
-/// removed or kept, and why.
+/// Forget an ended session. `close` is Live's Close session (MCR-233): only
+/// then is a managed worktree checked, and the answer's `worktree` says
+/// whether the checkout was removed or kept, and why. Without it a session
+/// that holds one is not forgotten: the answer names its `checkout`.
 #[tauri::command]
-pub async fn harness_forget(id: String) -> Result<Value, String> {
+pub async fn harness_forget(id: String, close: Option<bool>) -> Result<Value, String> {
     valid_id(&id)?;
-    blocking(move || service(json!({"op": "forget_ended", "id": id}))).await
+    blocking(move || service(json!({"op": "forget_ended", "id": id, "close": close == Some(true)}))).await
 }
 
 #[tauri::command]

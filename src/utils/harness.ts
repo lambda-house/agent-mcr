@@ -116,13 +116,31 @@ export function branchRequest(branch: string, base: string): OnBranch | undefine
 }
 /** What became of a session's managed worktree when the session was closed (`Harness::finish_worktree`) */
 export interface WorktreeEnd { status: 'removed' | 'kept'; path: string; bytesFreed: number; reason?: string }
-/** What `harness_forget` answers: `worktree` only for a session that had a managed one, checked before it was forgotten */
-export type Forgotten = { worktree?: WorktreeEnd } | null | void;
+/**
+ * What `harness_forget` answers (MCR-233). `worktree`: the session was closed with Close session and had a managed
+ * worktree, checked before it was forgotten. `checkout`: the session was NOT forgotten, because it holds that managed
+ * worktree and the forget was no Close session; it stays in the list as ended
+ */
+export type Forgotten = { worktree?: WorktreeEnd; checkout?: string } | null | void;
 /** The line Live shows when a closed session's worktree stayed; nothing when it was removed, which Reports records */
 export function keptWorktreeNote(forgotten: Forgotten): string {
   const end = forgotten ? forgotten.worktree : undefined;
   if (end?.status !== 'kept') return '';
   return `The session is closed and its worktree ${end.path} is kept: ${end.reason || 'it could not be checked'}. Git keeps its branch. Reports has the same note.`;
+}
+/** The managed worktree an ended session was left in the list for, when a forget that was no Close session met it; else nothing */
+export function heldCheckout(forgotten: Forgotten): string {
+  return (forgotten ? forgotten.checkout : undefined) || '';
+}
+/** The line Live shows when a session that ended on its own stays listed for its worktree */
+export function heldCheckoutNote(forgotten: Forgotten): string {
+  const path = heldCheckout(forgotten);
+  return path ? `The session ended and stays in the list, because it holds the worktree ${path}. Close session (its row's menu) checks the worktree and removes it when nothing in it would be lost.` : '';
+}
+/** What Settings → Harnesses says of the ended sessions its forget left: they hold a checkout, which only Close session in Live checks */
+export function heldCheckoutsNote(count: number): string {
+  if (count <= 0) return '';
+  return count > 1 ? `${count} ended sessions were not forgotten, because each holds a checkout: close them in Live.` : '1 ended session was not forgotten, because it holds a checkout: close it in Live.';
 }
 /** Why a session needs the person: a prompt only they may answer, or a notification. */
 /** `assessment` and `report` come from the agent's own `report` tool: it needs the person, or finished a piece of work. */
@@ -157,6 +175,8 @@ export interface Tracked {
   draft?: boolean;
   /** The session it works for (id): that one gives it tasks and reads its results */
   supervisor?: string | null;
+  /** The worktree the harness made for it and still holds (MCR-204, MCR-233); absent when it has none */
+  worktree?: { path: string };
   /** What it works on, as whoever assigned its work named it, at its creation or with a task (MCR-427): `<project>/w-<N>` or `jira:<KEY>`, checked by the service; absent when none */
   refs?: string[];
 }
@@ -215,8 +235,9 @@ export interface Hosted {
 /** How long an ended session stays in Live without an open report. */
 export const ENDED_ROW_GRACE_MS = 0;
 
+/** An ended session that holds a managed worktree stays too (MCR-233): only Close session on its row checks the checkout and forgets it */
 export function showHostedRow(h: Hosted, now: number, graceMs = ENDED_ROW_GRACE_MS): boolean {
-  return !h.exit || !!h.harness?.attention?.report || (graceMs > 0 && now - h.exit.at < graceMs);
+  return !h.exit || !!h.harness?.attention?.report || !!h.harness?.worktree || (graceMs > 0 && now - h.exit.at < graceMs);
 }
 
 /** Something outside a session that it waits for (its `wait_register` tool). */
@@ -886,8 +907,12 @@ export const harnessApi = {
   /** The person looked at a session's notification */
   ack: (id: string, since?: number) => invoke<void>('harness_ack', { id, since }),
   signal: (id: string, signal: 'INT' | 'TERM' | 'HUP' | 'KILL') => invoke<void>('harness_signal', { id, signal }),
-  /** Forgets an ended session. One with a managed worktree has it checked first: `worktree` says what became of the checkout (MCR-233) */
-  forget: (id: string) => invoke<Forgotten>('harness_forget', { id }),
+  /**
+   * Forgets an ended session. `close` is Live's Close session and nothing else (MCR-233): only then is a managed
+   * worktree checked, and removed or kept (`worktree` in the answer). Without it a session that holds one is not
+   * forgotten: the answer names its `checkout`
+   */
+  forget: (id: string, close?: boolean) => invoke<Forgotten>('harness_forget', close ? { id, close: true } : { id }),
   resize: (id: string, cols: number, rows: number) => invoke<void>('terminal_resize', { id, cols, rows }),
   /**
    * A view of a session's output. `start` comes first, with the offset of the

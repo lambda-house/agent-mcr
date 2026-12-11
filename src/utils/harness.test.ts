@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { normalizeLiveList } from '../store';
-import { agentProfileLabel, agentProfileTitle, canRestart, endedLinks, sessionResolver, canUnlockStore, DEFAULT_LIVE_LIST, folderVisibility, temporaryFolder, type DirSection, gist, heldNote, hostedLabel, hostedState, pastedImage, needLinks, pointerMatcher, pointerSpans, programHint, runningFor, secretStoreName, sessionLinks, sessionReference, sessionSummary, stateMark, shellQuote, showHostedRow, type Hosted, relationRows, executorsBelow, branchRequest, keptWorktreeNote, supervisorChoices, reportGroups, type Report, directorySections, pathBelow, subfolderTag, type Resumable, unframe, frameStart, frameReplay } from './harness';
+import { agentProfileLabel, agentProfileTitle, canRestart, endedLinks, sessionResolver, canUnlockStore, DEFAULT_LIVE_LIST, folderVisibility, temporaryFolder, type DirSection, gist, heldNote, hostedLabel, hostedState, pastedImage, needLinks, pointerMatcher, pointerSpans, programHint, runningFor, secretStoreName, sessionLinks, sessionReference, sessionSummary, stateMark, shellQuote, showHostedRow, type Hosted, relationRows, executorsBelow, branchRequest, keptWorktreeNote, heldCheckout, heldCheckoutNote, heldCheckoutsNote, supervisorChoices, reportGroups, type Report, directorySections, pathBelow, subfolderTag, type Resumable, unframe, frameStart, frameReplay } from './harness';
 
 const hosted = (over: Partial<Hosted> = {}): Hosted => ({ id: 'a', pid: 1, argv: ['/bin/zsh', '-l', '-i', '-c', 'exec codex'], cwd: '/w', started: 0, cols: 80, rows: 24, title: '', lastOutput: 0, exit: null, meta: {}, ...over });
 
@@ -17,6 +17,10 @@ it('shows running rows and applies the ended-row grace from the exit time', () =
   expect(showHostedRow(ended, 1000)).toBe(false);
   expect(showHostedRow(ended, 30_999, 30_000)).toBe(true);
   expect(showHostedRow(ended, 31_000, 30_000)).toBe(false);
+  // MCR-233: an ended session that holds a managed worktree stays listed, for Close session to check the checkout
+  const holding = { name: '', profile: 'claude', state: 'exited' as const, since: 1, precise: true, agentSession: null, lastMessage: null, attention: null, worktree: { path: '/w/wt/lane' } };
+  expect(showHostedRow({ ...ended, harness: holding }, 1000)).toBe(true);
+  expect(showHostedRow({ ...ended, harness: { ...holding, worktree: undefined } }, 1000)).toBe(false);
 });
 
 function transfer(items: { kind: string; type: string }[]): DataTransfer {
@@ -656,5 +660,21 @@ describe('a session on a branch (MCR-233)', () => {
     expect(keptWorktreeNote({ worktree: { status: 'removed', path: '/w/wt/lane', bytesFreed: 2048 } })).toBe('');
     // A session without a managed worktree, and an answer of an earlier service
     for (const none of [{}, null, undefined]) expect(keptWorktreeNote(none)).toBe('');
+    // A forget that was no close and met a checkout forgot nothing: no worktree was kept or removed
+    expect(keptWorktreeNote({ checkout: '/w/wt/lane' })).toBe('');
+  });
+
+  it('says that a session a forget left holds a checkout, and how many Settings left', () => {
+    expect(heldCheckout({ checkout: '/w/wt/lane' })).toBe('/w/wt/lane');
+    expect(heldCheckoutNote({ checkout: '/w/wt/lane' }))
+      .toBe('The session ended and stays in the list, because it holds the worktree /w/wt/lane. Close session (its row\'s menu) checks the worktree and removes it when nothing in it would be lost.');
+    // A forgotten session, a closed one, and an answer of an earlier service hold nothing
+    for (const none of [{}, null, undefined, { worktree: { status: 'removed' as const, path: '/w/wt/lane', bytesFreed: 1 } }]) {
+      expect(heldCheckout(none)).toBe('');
+      expect(heldCheckoutNote(none)).toBe('');
+    }
+    expect(heldCheckoutsNote(0)).toBe('');
+    expect(heldCheckoutsNote(1)).toBe('1 ended session was not forgotten, because it holds a checkout: close it in Live.');
+    expect(heldCheckoutsNote(3)).toBe('3 ended sessions were not forgotten, because each holds a checkout: close them in Live.');
   });
 });

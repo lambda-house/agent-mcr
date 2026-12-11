@@ -791,7 +791,8 @@ describe('Live workspace', () => {
     expect(harnessApi.forget).not.toHaveBeenCalled();
     vi.mocked(harnessApi.list).mockResolvedValue([shell, { ...fresh, exit: { code: 0, signal: 'HUP', at: 4 } }]);
     await act(async () => window.dispatchEvent(new Event('focus'))); await flush();
-    expect(harnessApi.forget).toHaveBeenCalledExactlyOnceWith('r2');
+    // The close, and only it, asks for the worktree check (MCR-233)
+    expect(harnessApi.forget).toHaveBeenCalledExactlyOnceWith('r2', true);
     expect(host.querySelector('[data-terminal="r2"]')).toBeNull();
     expect(rows().map(r => r.querySelector('strong')?.textContent?.trim())).toEqual(['Shell']);
   });
@@ -829,7 +830,7 @@ describe('Live workspace', () => {
     });
     await action('Mark report as seen');
     expect(harnessApi.ack).toHaveBeenLastCalledWith('r1', 6);
-    expect(harnessApi.forget).toHaveBeenCalledExactlyOnceWith('r1');
+    expect(harnessApi.forget).toHaveBeenCalledExactlyOnceWith('r1', true);
     expect(host.querySelector('[data-terminal="r1"]')).toBeNull();
     expect(rows()).toHaveLength(0);
   });
@@ -844,7 +845,7 @@ describe('Live workspace', () => {
     expect(harnessApi.forget).not.toHaveBeenCalled();
     vi.mocked(harnessApi.list).mockResolvedValue([{ ...running, exit: ended.exit }]);
     await act(async () => window.dispatchEvent(new Event('focus'))); await flush();
-    expect(harnessApi.forget).toHaveBeenCalledExactlyOnceWith('r1');
+    expect(harnessApi.forget).toHaveBeenCalledExactlyOnceWith('r1', true);
   });
 
   // Review r17: a bare Supervisor of an earlier build restarts into its role on another agent, with a new conversation
@@ -1291,7 +1292,7 @@ describe('Live workspace', () => {
     const note = () => host.querySelector('.hs-error[role="status"]')?.textContent;
     vi.mocked(harnessApi.forget).mockResolvedValue({ worktree: { status: 'kept', path: '/work/wt/lane', bytesFreed: 0, reason: 'the worktree has uncommitted or untracked changes' } });
     await close(running, [other]);
-    expect(harnessApi.forget).toHaveBeenCalledExactlyOnceWith('r1');
+    expect(harnessApi.forget).toHaveBeenCalledExactlyOnceWith('r1', true);
     // It stays through the reads of the list that followed
     expect(note()).toBe('The session is closed and its worktree /work/wt/lane is kept: the worktree has uncommitted or untracked changes. Git keeps its branch. Reports has the same note.');
     // The next session chosen takes it away
@@ -1299,8 +1300,64 @@ describe('Live workspace', () => {
     expect(note()).toBeUndefined();
     vi.mocked(harnessApi.forget).mockResolvedValue({ worktree: { status: 'removed', path: '/work/wt/third', bytesFreed: 4096 } });
     await close(other, []);
-    expect(harnessApi.forget).toHaveBeenLastCalledWith('r3');
+    expect(harnessApi.forget).toHaveBeenLastCalledWith('r3', true);
     expect(note()).toBeUndefined();
+  });
+
+  // MCR-233 review, P2: only Close session removes a checkout. A session that ended on its own keeps its worktree and its row
+  it('leaves a session that quit from its terminal listed while it holds a worktree, and closes it from its ended row', async () => {
+    const holds = (h: Hosted): Hosted => ({ ...h, harness: { name: '', profile: 'claude', state: h.exit ? 'exited' : 'idle', since: 1, precise: true, agentSession: null, lastMessage: null, attention: null, worktree: { path: '/work/wt/lane' } } });
+    const gone = holds({ ...running, exit: { code: 0, signal: null, at: 4 } });
+    vi.mocked(harnessApi.list).mockResolvedValue([holds(running)]);
+    vi.mocked(harnessApi.forget).mockResolvedValue({ checkout: '/work/wt/lane' });
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    await act(async () => (host.querySelector('.hs-item') as HTMLButtonElement).click()); await flush();
+    const note = () => host.querySelector('.hs-error[role="status"]')?.textContent;
+    const item = (text: string) => [...host.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(b => b.textContent?.includes(text));
+    // The agent exits after keys typed in its terminal: the forget that follows is no close
+    vi.mocked(harnessApi.list).mockResolvedValue([gone]);
+    await act(async () => button('quit r1').click()); await flush();
+    expect(harnessApi.forget).toHaveBeenCalledExactlyOnceWith('r1');
+    expect(harnessApi.signal).not.toHaveBeenCalled();
+    expect(host.querySelector('[data-terminal="r1"]')).toBeNull();
+    // It was not forgotten: the row stays as ended, and the line says why
+    expect(rows().map(r => r.querySelector('strong')?.textContent?.trim())).toEqual(['Fixing tests']);
+    expect(note()).toBe('The session ended and stays in the list, because it holds the worktree /work/wt/lane. Close session (its row\'s menu) checks the worktree and removes it when nothing in it would be lost.');
+    // Reads of the list ask nothing again
+    await act(async () => window.dispatchEvent(new Event('focus'))); await flush();
+    expect(harnessApi.forget).toHaveBeenCalledTimes(1);
+
+    // Close session on the ended row: nothing to hang up, the forget is the close. One that could not be checked stays, to close again
+    vi.mocked(harnessApi.forget).mockRejectedValueOnce('Not closed: the worktree /work/wt/lane was not checked, because the runner no longer lists the session. The session stays in the list: close it again');
+    await act(async () => button('Actions for Fixing tests').click());
+    await act(async () => item('Close session')!.click()); await flush();
+    expect(harnessApi.signal).not.toHaveBeenCalled();
+    expect(harnessApi.forget).toHaveBeenLastCalledWith('r1', true);
+    await act(async () => window.dispatchEvent(new Event('focus'))); await flush();
+    expect(note()).toBe('Not closed: the worktree /work/wt/lane was not checked, because the runner no longer lists the session. The session stays in the list: close it again');
+    expect(rows()).toHaveLength(1);
+    expect(harnessApi.forget).toHaveBeenCalledTimes(2);
+
+    vi.mocked(harnessApi.forget).mockImplementationOnce(async () => {
+      vi.mocked(harnessApi.list).mockResolvedValue([]);
+      return { worktree: { status: 'removed', path: '/work/wt/lane', bytesFreed: 4096 } };
+    });
+    await act(async () => button('Actions for Fixing tests').click());
+    await act(async () => item('Close session')!.click()); await flush();
+    expect(harnessApi.forget).toHaveBeenLastCalledWith('r1', true);
+    expect(harnessApi.forget).toHaveBeenCalledTimes(3);
+    expect(harnessApi.signal).not.toHaveBeenCalled();
+    expect(rows()).toHaveLength(0);
+  });
+
+  it('offers no Close session on an ended row that holds no worktree', async () => {
+    const reported = withReport({ ...running, exit: ended.exit }, 'done', 'Read the report');
+    vi.mocked(harnessApi.list).mockResolvedValue([reported]);
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    await act(async () => button('Actions for Fixing tests').click());
+    const labels = [...host.querySelectorAll('[role="menuitem"]')].map(b => b.textContent?.trim());
+    expect(labels).toContain('Mark report as seen');
+    expect(labels).not.toContain('Close session');
   });
 
   it.each(['claude', 'codex', 'antigravity', 'pi', 'opencode', 'shell'])('adds a project folder and starts %s inside it', async profile => {
