@@ -117,6 +117,7 @@
 ### Fixes
 
 - A session Agent MCR starts is no longer left without its record: an executor from `executor_create`, a session started or resumed in the app, the new session of a restart, and the sessions resumed after a runner restart. A list of sessions asked for just before the start could take the record away. The session then ran with no supervisor, role or state: an executor's lead could not follow, task or end it, its own reports were refused, and a restarted lead could lose its executors (MCR-322).
+- An answer from the runner without its session list no longer makes the harness forget every session's record at once (supervisor, profile, tasks, role): the harness asks again at its next look instead (MCR-476).
 
 ### Known issues
 
