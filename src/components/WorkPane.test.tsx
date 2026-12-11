@@ -152,7 +152,7 @@ describe('Work pane', () => {
     } });
     await act(async () => root.render(<WorkPanel/>)); await flush();
     const line = (id: string) => rowOf(id).querySelector('.hs-work-bound');
-    expect(line('w-2')?.textContent).toBe('last call here: <i>worker</i>, claim, just now · named by lead');
+    expect(line('w-2')?.textContent).toBe('last call here: <i>worker</i>, claim, just now · assigned to lead');
     // Who holds it is memory's, as memory gave it
     expect(rowOf('w-2').textContent).toContain('held by Claude Code (mcr-426)');
     expect(line('w-1')?.textContent).toBe('last call here: s3, comment, just now');

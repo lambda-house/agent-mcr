@@ -78,8 +78,8 @@ describe('the sessions behind an item (MCR-427)', () => {
   const s1 = { session: 's1', name: 'worker' };
   it('says the last call here with its time, and the sessions its refs name; never a holder', () => {
     expect(boundText(undefined, ago)).toBe('');
-    expect(boundText({ last: { ...s1, verb: 'claim', at: 1 }, named: [s1] }, ago)).toBe('last call here: worker, claim, just now · named by worker');
-    expect(boundText({ last: { session: 's2', name: '', verb: 'close', at: 1 }, named: [s1, { session: 's3', name: 'lead' }] }, ago)).toBe('last call here: s2, close, just now · named by worker, lead');
-    expect(boundText({ named: [s1] }, ago)).toBe('named by worker');
+    expect(boundText({ last: { ...s1, verb: 'claim', at: 1 }, named: [s1] }, ago)).toBe('last call here: worker, claim, just now · assigned to worker');
+    expect(boundText({ last: { session: 's2', name: '', verb: 'close', at: 1 }, named: [s1, { session: 's3', name: 'lead' }] }, ago)).toBe('last call here: s2, close, just now · assigned to worker, lead');
+    expect(boundText({ named: [s1] }, ago)).toBe('assigned to worker');
   });
 });

@@ -80,7 +80,7 @@ export function boundText(b: WorkBound | undefined, ago: (at: number) => string)
   if (!b) return '';
   const parts: string[] = [];
   if (b.last) parts.push(`last call here: ${sessionName(b.last)}, ${b.last.verb}, ${ago(b.last.at)}`);
-  if (b.named?.length) parts.push(`named by ${b.named.map(sessionName).join(', ')}`);
+  if (b.named?.length) parts.push(`assigned to ${b.named.map(sessionName).join(', ')}`);
   return parts.join(' · ');
 }
 
