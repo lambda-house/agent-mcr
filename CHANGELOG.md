@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Links for tickets and pull requests (Beta)
+
+- A ticket key, a pull request number and a commit hash in a session's terminal are now links, once you name where they live. Settings → **Links** takes your Jira sites with their project keys, and for each folder the repository its sessions work in (GitHub or GitLab). `MCR-417`, `#88`, GitLab's `!42`, `owner/repo#88` and a commit hash such as `be6884b` then open in your browser on a click, and the address shows under the mouse first.
+- Only the project keys you name are links, so `UTF-8` never is. A reference has to stand alone: a branch name, a path or a session id that holds one stays plain text.
+- A folder's repository holds for the folder and everything below it, its worktrees too. **From a session…** fills in a running session's folder and the project page its git remotes name; when the folder has more than one remote, you pick.
+- Agent MCR sends nothing to Jira, GitHub or GitLab and keeps no key for them: a click opens your browser, nothing more.
+- Agents are told. `whoami` lists the forms that are links in a session's folder with what each opens, and the working rules ask for the short form in the terminal and the full address everywhere else, such as a report, a Jira comment or a pull request.
+- Not yet: the same links in the Cockpit, on the Board and in Past's ticket mentions.
+- It is a Beta feature: Settings → Features shows it as **Links for tickets and pull requests**.
+
+### Usage: what fills the context
+
+- The Usage pane shows what a Claude session's context starts with: tool names per MCP server (with the servers that connected late), the skill listing and how often it was sent, MCP instructions and instruction files (MCR-47).
+- It also shows the average context per response, the share of responses above 200K tokens, and tools ranked by what their answers cost while they stay in context.
+- With two or more sessions running, an **All sessions** list (closed until clicked) shows each with its start, average and peak context, compactions, cold wakeups and cost, over the session's whole life.
+- The size left after a compaction is read again (MCR-317). The session history is read again once after the update.
+
 ### Smaller answers from the mcr tools
 
 - The mcr tools a session calls at its start answer with less (MCR-463). `list_peers` gives short entries; `verbose: true` gives the whole entry. `bulletin_read` with `short: true` gives a note the session read before as its first line; without it every note is whole. `guide` takes a topic: peers, reporting, role or context.

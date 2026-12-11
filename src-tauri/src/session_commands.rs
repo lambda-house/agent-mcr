@@ -317,7 +317,7 @@ pub async fn session_stats(
         i.open_cache(&cache)?;
         // Newest transcripts are read first, so a live session is current after one pass
         i.scan(&home, None);
-        i.summary_of(&provider, &id).ok_or_else(|| "Not indexed yet".into())
+        i.stats_of(&provider, &id).ok_or_else(|| "Not indexed yet".into())
     })
     .await
     .map_err(|e| e.to_string())?
