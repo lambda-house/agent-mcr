@@ -16640,6 +16640,8 @@ mod tests {
             assert_eq!(WorkRig::read(&h, &signed)["state"], "ok");
             let (heard, go) = hold_at(&h, at);
             let crossed = std::thread::scope(|scope| {
+                // Moved in: a failure here drops it, so the paused thread ends and the test fails instead of hanging
+                let go = go;
                 let read = scope.spawn(|| WorkRig::read(&h, &signed));
                 heard.recv_timeout(crate::memory::tests::HEARD).unwrap();
                 w.switch();
@@ -16784,6 +16786,8 @@ mod tests {
         let first = w.signed();
         let (came, go) = runner.hold("spawn");
         let created = std::thread::scope(|scope| {
+            // Moved in: a failure here drops it, so the paused thread ends and the test fails instead of hanging
+            let go = go;
             let create = scope.spawn(|| h.agent_tool("lead", "executor_create", &json!({"profile": "claude", "name": "worker", "task": "Fix w-1", "refs": ["demo/w-1"]})).unwrap());
             came.recv_timeout(crate::memory::tests::HEARD).unwrap();
             w.switch();
@@ -16800,6 +16804,8 @@ mod tests {
         // task_assign: the account changes while the session is looked up
         let (came, go) = runner.hold("list");
         std::thread::scope(|scope| {
+            // Moved in: a failure here drops it, so the paused thread ends and the test fails instead of hanging
+            let go = go;
             let assign = scope.spawn(|| h.agent_tool("lead", "task_assign", &json!({"session": worker, "text": "Next", "refs": ["demo/w-2"]})).unwrap());
             came.recv_timeout(crate::memory::tests::HEARD).unwrap();
             w.switch();
@@ -16834,6 +16840,8 @@ mod tests {
         let worker = created["id"].as_str().unwrap().to_string();
         let (heard, go) = hold_at(&h, "registered");
         let restarted = std::thread::scope(|scope| {
+            // Moved in: a failure here drops it, so the paused thread ends and the test fails instead of hanging
+            let go = go;
             let restart = scope.spawn(|| h.tool("session_restart", &json!({"session": worker, "force": true})).unwrap());
             heard.recv_timeout(crate::memory::tests::HEARD).unwrap();
             // The root Supervisor gives the replacement a task, before the handover
@@ -16849,6 +16857,8 @@ mod tests {
         // Without a word of its own, the replacement takes the old session's
         let (heard, go) = hold_at(&h, "registered");
         let again = std::thread::scope(|scope| {
+            // Moved in: a failure here drops it, so the paused thread ends and the test fails instead of hanging
+            let go = go;
             let restart = scope.spawn(|| h.tool("session_restart", &json!({"session": new, "force": true})).unwrap());
             heard.recv_timeout(crate::memory::tests::HEARD).unwrap();
             go.send(()).unwrap();
@@ -17058,6 +17068,8 @@ mod tests {
         // `mine`'s list is answered and its check passes; the lookup after it is held
         let (came, go) = runner.hold_after("list", 1);
         let refused = std::thread::scope(|scope| {
+            // Moved in: a failure here drops it, so the paused thread ends and the test fails instead of hanging
+            let go = go;
             let assign = scope.spawn(|| h.agent_tool("lead", "task_assign", &json!({"session": worker, "text": "Next", "refs": ["demo/w-2"]})));
             came.recv_timeout(crate::memory::tests::HEARD).unwrap();
             // The operator detaches it, as the app's `bind` writes it
@@ -17344,6 +17356,8 @@ mod tests {
         let dropped = || h.control(&json!({"op": "stats"})).unwrap()["stats"]["observed"]["dropped"].as_u64().unwrap();
         let before = dropped();
         std::thread::scope(|scope| {
+            // Moved in: a failure here drops it, so the paused thread ends and the test fails instead of hanging
+            let go = go;
             let paused = scope.spawn(|| WorkRig::call(&h, "a", "work_claim", json!({"project": "demo", "id": "w-1"})).unwrap());
             heard.recv_timeout(crate::memory::tests::HEARD).unwrap();
             w.switch();
@@ -17374,6 +17388,8 @@ mod tests {
         });
         let (came, go) = w.rig.hold_tool("work_claim");
         std::thread::scope(|scope| {
+            // Moved in: a failure here drops it, so the paused thread ends and the test fails instead of hanging
+            let go = go;
             let late = scope.spawn(|| WorkRig::call(&h, "a", "work_claim", json!({"project": "demo", "id": "w-1"})).unwrap());
             came.recv_timeout(crate::memory::tests::HEARD).unwrap();
             WorkRig::call(&h, "b", "work_claim", json!({"project": "demo", "id": "w-1", "release": true})).unwrap();
@@ -17513,6 +17529,8 @@ mod tests {
         // A call across a change of sign-in reaches the agent, and is not recorded
         let (came, go) = rig.hold_tool("work_claim");
         std::thread::scope(|scope| {
+            // Moved in: a failure here drops it, so the paused thread ends and the test fails instead of hanging
+            let go = go;
             let late = scope.spawn(|| bridge("b", &[call(3, "work_claim", json!({"project": "demo", "id": "w-2"}))]));
             came.recv_timeout(crate::memory::tests::HEARD).unwrap();
             rig.memory.disconnect();
