@@ -6011,6 +6011,8 @@ impl Harness {
         // The adapter names the files its line reads: its own, never another agent's
         let (settings, mcp) = agent.file_names(supervisor, memory);
         let (settings, mcp) = (self.dir.join(settings), self.dir.join(mcp));
+        // Its guard names the config folder: never under another name (MCR-407 P2-7)
+        let settings_text = crate::agents::launch_path(&settings, agent)?;
         // A session with a role gets the plugin with its role skill too (agent-mcr:role);
         // the bare root Supervisor gets the supervisor's (16647 M5)
         // A role the operator defined gets a folder of its own: its guide holds the definition (MCR-400)
@@ -6231,7 +6233,7 @@ impl Harness {
             note: agent.takes_note(&agent_home),
             profile: &profile,
             exe: &exe,
-            settings: &settings.display().to_string(),
+            settings: &settings_text,
             mcp: &mcp.display().to_string(),
             agent_session: agent_session.as_deref(),
             resume,
@@ -8854,7 +8856,8 @@ impl Harness {
                 // The program's path is asked of the file system before the store is locked (review r10)
                 let program = this_program();
                 let s = lock(&self.store);
-                Ok(json!({ "outsideSupervisors": s.outside_supervisors, "codexHooks": s.codex_hooks, "codexHooksReporting": s.codex_hooks_seen == program, "programQuery": s.program_query, "turnWaitSeconds": s.turn_wait_ms() / 1000, "storeNotice": s.notice }))
+                // `ladder`: this service starts every launch with the ladder's guards (MCR-407 P1-1)
+                Ok(json!({ "outsideSupervisors": s.outside_supervisors, "codexHooks": s.codex_hooks, "codexHooksReporting": s.codex_hooks_seen == program, "programQuery": s.program_query, "turnWaitSeconds": s.turn_wait_ms() / 1000, "storeNotice": s.notice, "ladder": crate::agents::envelope::LADDER }))
             }
             // The inference endpoints and the agents' defaults (MCR-408): read,
             // or set (`settings`), with what each agent speaks
@@ -11652,6 +11655,8 @@ mod tests {
         let written: Value = serde_json::from_slice(&std::fs::read(dir.join(STATE_FILE)).unwrap()).unwrap();
         assert_eq!((written["schema"].as_u64(), written["outside_supervisors"].as_bool()), (Some(u64::from(STORE_SCHEMA)), Some(true)));
         assert!(h.control(&json!({"op": "settings"})).unwrap()["storeNotice"].is_null());
+        // The app's gate reads this (MCR-407 P1-1): additive, never removed
+        assert_eq!(h.control(&json!({"op": "settings"})).unwrap()["ladder"], crate::agents::envelope::LADDER);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -12191,8 +12196,8 @@ mod tests {
     fn launches_carry_hooks_session_ids_and_quoted_tasks() {
         let id = new_uuid();
         assert!(is_uuid(&id), "{id}");
-        let claude = command_line(&Launch { agent_session: Some(&id), task: Some("fix it's bug"), ..launch("claude") }).unwrap();
-        assert_eq!(claude, format!("exec claude --permission-mode acceptEdits '--allowedTools' 'mcp__mcr' --settings '/cfg dir/claude-hooks.json' --session-id {id} -- 'fix it'\\''s bug'"));
+        let claude = crate::agents::with_host_os("macos", || command_line(&Launch { agent_session: Some(&id), task: Some("fix it's bug"), ..launch("claude") })).unwrap();
+        assert_eq!(claude, format!("exec claude '--permission-mode' 'acceptEdits' '--disallowedTools' 'Edit(//cfg dir/**)' 'Write(//cfg dir/**)' '--allowedTools' 'mcp__mcr' --settings '/cfg dir/claude-hooks.json' --session-id {id} -- 'fix it'\\''s bug'"));
         let resumed = command_line(&Launch { resume: Some(&id), ..launch("claude") }).unwrap();
         assert!(resumed.ends_with(&format!("--resume {id}")));
         let codex = command_line(&Launch { resume: Some(&id), ..launch("codex") }).unwrap();
@@ -12495,7 +12500,7 @@ mod tests {
         let started = h.tool("session_create", &json!({"profile": "implementer@claude-opus", "cwd": cwd, "name": "impl"})).unwrap();
         let id = started["id"].as_str().unwrap().to_string();
         let first = line(0);
-        let guard = crate::agents::config_guard(&dir).iter().map(|r| format!("'{r}'")).collect::<Vec<_>>().join(" ");
+        let guard = crate::agents::config_guard(&dir).unwrap().iter().map(|r| format!("'{r}'")).collect::<Vec<_>>().join(" ");
         assert!(first.contains(&format!("exec claude '--permission-mode' 'acceptEdits' '--model' 'opus' '--fallback-model' 'sonnet' '--effort' 'high' '--disallowedTools' 'Bash(git push:*)' 'Bash(gh pr merge:*)' {guard} '--allowedTools' 'mcp__mcr' --mcp-config")), "{first}");
         assert!(guard.contains("Edit(//") && guard.contains("/**)"), "{guard}");
         assert!(first.contains("claude-plugin-implementer"), "{first}");
@@ -12504,9 +12509,9 @@ mod tests {
         assert_eq!((started["agentProfile"]["id"].as_str(), started["roleKind"].as_str(), started["profileLabel"].as_str()), (Some("implementer@implementer"), Some("implementer"), Some("implementer@implementer v1")));
         let recorded = lock(&h.store).sessions[&id].agent_profile.clone().unwrap();
         assert_eq!(crate::profiles::pinned(&dir, &recorded).unwrap().profile.id, "implementer@implementer");
-        // A bare launch is today's line, with no record
+        // A bare launch is its bare profile's line, guard included (MCR-407), with no record
         h.tool("session_create", &json!({"profile": "claude", "cwd": cwd})).unwrap();
-        assert!(line(1).contains("exec claude --permission-mode acceptEdits '--allowedTools' 'mcp__mcr' --mcp-config"));
+        assert!(line(1).contains(&format!("exec claude '--permission-mode' 'acceptEdits' '--disallowedTools' {guard} '--allowedTools' 'mcp__mcr' --mcp-config")), "{}", line(1));
         assert!(lock(&h.store).sessions.values().filter(|t| t.agent_profile.is_some()).count() == 1);
 
         // Refused before anything starts
@@ -14140,29 +14145,32 @@ mod tests {
         h.launch_home = Some(PathBuf::from(&cwd));
         let line = |i: usize| spawned.lock().unwrap()[i]["argv"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect::<Vec<_>>().join(" ");
         let by_hand = |req: Value| h.create(&req, Origin::Operator).unwrap();
+        // Every launch carries the config folder's guard (MCR-407)
+        let guard = crate::agents::config_guard(&dir).unwrap().iter().map(|r| format!("'{r}'")).collect::<Vec<_>>().join(" ");
+        let bare = format!("exec claude '--permission-mode' 'acceptEdits' '--disallowedTools' {guard} '--allowedTools' 'mcp__mcr' --mcp-config");
         let planning = |id: &str| lock(&h.store).sessions[id].planning;
         let id_of = |v: &Value| v["id"].as_str().unwrap().to_string();
 
         // The operator's bare Claude session: it explores
         let loose = by_hand(json!({"profile": "claude", "cwd": cwd}));
-        assert!(line(0).contains("exec claude '--permission-mode' 'plan' '--allowedTools' 'mcp__mcr' --mcp-config"), "{}", line(0));
+        assert!(line(0).contains(&format!("exec claude '--permission-mode' 'plan' '--disallowedTools' {guard} '--allowedTools' 'mcp__mcr' --mcp-config")), "{}", line(0));
         // As the app gets it
         assert_eq!((loose["harness"]["effectiveMode"].as_str(), loose["harness"]["planning"].as_bool()), (Some("plan (at start, adapter default)"), Some(true)));
         assert!(planning(&id_of(&loose)));
-        // They turned it off in the New agent dialog: today's line
+        // They turned it off in the New agent dialog: the bare profile's line
         let plain = by_hand(json!({"profile": "claude", "cwd": cwd, "plan": false}));
-        assert!(line(1).contains("exec claude --permission-mode acceptEdits '--allowedTools' 'mcp__mcr' --mcp-config"), "{}", line(1));
+        assert!(line(1).contains(&bare), "{}", line(1));
         assert!(plain["harness"]["planning"].is_null() && !planning(&id_of(&plain)));
         // With a task it has something to do
         by_hand(json!({"profile": "claude", "cwd": cwd, "task": "Fix the test"}));
-        assert!(line(2).contains("exec claude --permission-mode acceptEdits '--allowedTools' 'mcp__mcr' --mcp-config"), "{}", line(2));
+        assert!(line(2).contains(&bare), "{}", line(2));
         // Another agent has no plan mode to start in, whatever is asked
         let codex = by_hand(json!({"profile": "codex", "cwd": cwd, "plan": true}));
         assert!(line(3).contains("exec codex --sandbox workspace-write --ask-for-approval on-request") && !line(3).contains("permission-mode"), "{}", line(3));
         assert!(!planning(&id_of(&codex)));
         // An agent's bare session does not explore, and an agent does not choose
         let made = h.tool("session_create", &json!({"profile": "claude", "cwd": cwd, "plan": true})).unwrap();
-        assert!(line(4).contains("exec claude --permission-mode acceptEdits '--allowedTools' 'mcp__mcr' --mcp-config"), "{}", line(4));
+        assert!(line(4).contains(&bare), "{}", line(4));
         assert!(!planning(&id_of(&made)));
 
         // The lead by its profile, whoever starts it; its mode stays what it works in afterwards
@@ -14622,8 +14630,8 @@ mod tests {
 
     #[test]
     fn launches_carry_the_harness_tools() {
-        let claude = command_line(&Launch { mcp: "/cfg dir/claude-mcp.json", ..launch("claude") }).unwrap();
-        assert_eq!(claude, "exec claude --permission-mode acceptEdits '--allowedTools' 'mcp__mcr' --mcp-config '/cfg dir/claude-mcp.json' --settings '/cfg dir/claude-hooks.json'");
+        let claude = crate::agents::with_host_os("macos", || command_line(&Launch { mcp: "/cfg dir/claude-mcp.json", ..launch("claude") })).unwrap();
+        assert_eq!(claude, "exec claude '--permission-mode' 'acceptEdits' '--disallowedTools' 'Edit(//cfg dir/**)' 'Write(//cfg dir/**)' '--allowedTools' 'mcp__mcr' --mcp-config '/cfg dir/claude-mcp.json' --settings '/cfg dir/claude-hooks.json'");
         let codex = command_line(&Launch { memory: true, ..launch("codex") }).unwrap();
         assert!(codex.contains(" -c 'mcp_servers.mcr.command=\"/Apps/Agent MCR.app/agent-mcr\"' -c 'mcp_servers.mcr.args=[\"--harness-mcp\"]'"), "{codex}");
         assert_eq!(claude_settings("/x", false, true)["permissions"]["allow"], json!(["mcp__mcr", "mcp__mcr-memory"]));

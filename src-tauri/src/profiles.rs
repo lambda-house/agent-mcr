@@ -22,6 +22,7 @@
 //! `lower_of` is what bounds it.
 
 use crate::agents::Facts;
+use crate::agents::envelope::{Rung, NEVER};
 use crate::agents::{adapters, Adapter};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -649,6 +650,7 @@ pub fn check(p: &AgentProfile, origin: Origin) -> Result<(), String> {
         return Err(format!("adapter: {} is a terminal, and a terminal takes no role", a.envelope().label));
     }
     let can = a.expresses();
+    let surface = a.envelope().surface;
     let lvl = level(a);
 
     // Role against the adapter's level (16639 section 3; 16647 M5)
@@ -705,29 +707,39 @@ pub fn check(p: &AgentProfile, origin: Origin) -> Result<(), String> {
         }
     }
 
-    // Permissions: the allow-list ceiling (M1, M8, decision 3)
+    // Permissions: one ladder (MCR-407, D7). The mode is one of the
+    // adapter's rung words; its Auto rung and every word that skips the
+    // operator's prompts are refused (M1, M8, decision 3)
     let mode = p.permissions.mode.as_deref();
-    match mode {
-        Some(_) if can.modes.is_empty() => {
+    let below_auto: Vec<&str> = surface.rungs.iter().filter(|(_, r)| *r < Rung::Auto).map(|(w, _)| *w).collect();
+    let rung = match mode {
+        Some(m) if NEVER.contains(&m) => {
+            return Err(format!("permissions.mode: {m} skips your prompts and is never allowed"));
+        }
+        Some(_) if surface.rungs.is_empty() => {
             return Err(format!("permissions.mode: {} is started as its adapter says; a profile cannot set its mode", p.adapter));
         }
-        None if !can.modes.is_empty() => {
-            return Err(format!("permissions.mode: {} needs one of {}", p.adapter, choices(can.modes)));
+        // An agent whose profile could not set a mode before MCR-407 may
+        // still leave it out: it runs on its bare rung (`mode_optional`)
+        None if !surface.rungs.is_empty() && !surface.mode_optional => {
+            return Err(format!("permissions.mode: {} needs one of {}", p.adapter, choices(&below_auto)));
         }
-        Some(m) if !can.modes.contains(&m) => {
-            return Err(format!("permissions.mode: {} takes {}; bypass and danger modes are never allowed", p.adapter, choices(can.modes)));
-        }
-        _ => {}
+        None => None,
+        Some(m) => match surface.rung(m) {
+            None => return Err(format!("permissions.mode: {} takes {}; bypass and danger modes are never allowed", p.adapter, choices(&below_auto))),
+            Some(r) => Some(r),
+        },
+    };
+    // The Supervisor acts on the operator's requests: never on the read-only
+    // rung (plan), which only plans (review r12)
+    if rung == Some(Rung::ReadOnly) && p.role == Role::Supervisor {
+        return Err(format!("permissions.mode: never {} for the supervisor: it acts on your requests", mode.unwrap_or_default()));
     }
-    // The Supervisor acts on the operator's requests: never in plan mode, which only plans (review r12)
-    if mode == Some("plan") && p.role == Role::Supervisor {
-        return Err("permissions.mode: never plan for the supervisor: it acts on your requests".into());
-    }
-    if mode == Some("auto") {
+    if rung == Some(Rung::Auto) {
         return Err(match p.role {
-            Role::Supervisor | Role::Validator => format!("permissions.mode: never auto for the {} (MCR-126 M8)", p.role.as_str()),
-            // Allowed for other roles only through the operator's native dialog, which comes with the app's profile editor
-            _ => "permissions.mode: auto needs the operator's approval in the app, which is not built yet (MCR-126 P2)".into(),
+            Role::Supervisor | Role::Validator => format!("permissions.mode: never {} for the {} (MCR-126 M8)", mode.unwrap_or_default(), p.role.as_str()),
+            // Its own decision and a security review first (D18a)
+            _ => format!("permissions.mode: {} lets the agent approve its own actions, which no role may until D18a and a security review", mode.unwrap_or_default()),
         });
     }
     match p.permissions.start.as_deref() {
@@ -748,7 +760,7 @@ pub fn check(p: &AgentProfile, origin: Origin) -> Result<(), String> {
             return Err(format!("permissions.push: delivery is for the lead role only, not the {} (MCR-136)", p.role.as_str()));
         }
         // No force push where the adapter can be told so (best-effort, M2)
-        if can.tools {
+        if surface.tools.deny {
             if let Some(missing) = FORCE_PUSH_DENIES.iter().find(|r| !p.tools.deny.iter().any(|d| d == *r)) {
                 return Err(format!("tools.deny: a delivering lead denies force pushes, a mirror push and deleting main; {missing:?} is missing (MCR-136)"));
             }
@@ -759,10 +771,22 @@ pub fn check(p: &AgentProfile, origin: Origin) -> Result<(), String> {
     }
 
     // Tools: deny and only lists, best-effort (M2), never an allow list
-    if (!p.tools.deny.is_empty() || p.tools.only.is_some()) && !can.tools {
+    // Where only the harness's push and merge denies reach the agent
+    // (OpenCode's shell patterns, MCR-407 P2-9), a profile holds those alone
+    let delivery_only = surface.takes_delivery_denies() && p.tools.deny.iter().all(|r| NO_DELIVERY_DENIES.contains(&r.as_str()));
+    if !p.tools.deny.is_empty() && !surface.tools.deny && !delivery_only {
         return Err(format!("tools: {} has no tool lists", p.adapter));
     }
+    if p.tools.only.is_some() && !surface.tools.only {
+        return Err(format!("tools.only: {} takes no list of the only tools it has", p.adapter));
+    }
     list("tools.deny", &p.tools.deny, MAX_LIST, tool_rule)?;
+    // A rule the agent would read in another shape (Qwen Code's comma) is
+    // refused, never split; `lower_of` checks its result here too, so a
+    // creator's rule an executor cannot take as written refuses (MCR-407 P1-6)
+    if let Some(fault) = p.tools.deny.iter().find_map(|r| a.deny_rule_fault(r)) {
+        return Err(fault);
+    }
     if let Some(only) = &p.tools.only {
         list("tools.only", only, MAX_LIST, tool_rule)?;
     }
@@ -832,7 +856,7 @@ pub fn summary(e: &Entry, usable: Result<(), String>) -> Value {
         "id": p.id, "version": p.version, "role": p.role, "adapter": p.adapter, "summary": p.summary,
         "label": p.label, "origin": e.origin, "digest": e.digest,
         "level": level(a).as_str(), "supervisorSafe": supervisor_safe(a),
-        "model": p.inference.model, "effort": p.inference.effort, "mode": p.permissions.mode, "start": p.permissions.start, "push": p.permissions.push,
+        "model": p.inference.model, "effort": p.inference.effort, "mode": shown_mode(p), "start": p.permissions.start, "push": p.permissions.push,
         "ownerWords": p.owner_words(), "usable": usable.is_ok(),
     });
     if let Err(why) = usable {
@@ -1013,13 +1037,15 @@ pub fn prune_pins(config_dir: &Path, keep: &std::collections::BTreeSet<String>, 
     }
 }
 
-/// A bare launch of an adapter with modes, as a profile: what a session with
+/// A bare launch of an adapter with rungs, as a profile: what a session with
 /// a profile is asking for when it names only `claude` or `codex` for its
-/// executor, so the ceiling applies to that as well. Its mode is the bare
-/// line's (`acceptEdits`, `workspace-write`)
+/// executor, so the ceiling applies to that as well, and what every launch
+/// without a profile is rendered from (MCR-407), so its guards apply there
+/// too. Its mode is the bare line's rung (`acceptEdits`, `workspace-write`,
+/// `auto-edit`, `accept-edits`, `edit`)
 pub fn bare(adapter_id: &str) -> Option<Launchable> {
     let a = adapters().find(|a| a.id() == adapter_id)?;
-    let mode = a.expresses().modes.iter().find(|m| mode_rank(m) == 2)?.to_string();
+    let mode = a.envelope().surface.bare_word()?.to_string();
     let p = AgentProfile {
         id: format!("custom@bare-{adapter_id}"),
         version: 1,
@@ -1040,20 +1066,11 @@ pub fn bare(adapter_id: &str) -> Option<Launchable> {
     Some(Launchable { profile, digest: digest(text.as_bytes()), text, lowered: false, ceiling: None, undelivered: false })
 }
 
-/// The order of the ceiling (16639 9.2): plan and read-only lowest, then
-/// manual, then acceptEdits and workspace-write; auto above them all. Qwen
-/// Code's `default` asks for edits and commands as `manual` does, and its
-/// `auto-edit` passes edits as `acceptEdits` does (MCR-285). A mode missing
-/// here ranks above everything, so `bare` finds no profile for its adapter
-/// and its executor would start without its creator's ceiling: every mode
-/// an adapter lists is ranked here, and a test holds that
-fn mode_rank(mode: &str) -> u8 {
-    match mode {
-        "plan" | "read-only" => 0,
-        "manual" | "default" => 1,
-        "acceptEdits" | "workspace-write" | "auto-edit" => 2,
-        _ => 3,
-    }
+/// The rung of a profile's mode on its own adapter (MCR-407): the order of
+/// the ceiling (16639 9.2) is the ladder's, ReadOnly < Ask < Edit < Auto. A
+/// word its adapter does not list ranks as Auto, above everything
+fn rung_of(adapter_id: &str, mode: &str) -> Rung {
+    crate::agents::adapter(adapter_id).envelope().surface.rung(mode).unwrap_or(Rung::Auto)
 }
 
 /// The profile a session asks for its executor, lowered to its own (16647
@@ -1064,12 +1081,18 @@ fn mode_rank(mode: &str) -> u8 {
 pub fn lower_of(asked: &Launchable, caller: &AgentProfile) -> Result<(Launchable, Vec<String>), String> {
     let mut p = asked.profile.clone();
     let mut notes = Vec::new();
-    let can = crate::agents::adapter(&p.adapter).expresses();
+    let surface = crate::agents::adapter(&p.adapter).envelope().surface;
+    // A profile without its mode runs on its bare rung: lowered as that
+    if p.permissions.mode.is_none() && surface.mode_optional {
+        p.permissions.mode = surface.rung_of_mode(None).and_then(|r| surface.word(r)).map(String::from);
+    }
     if let Some(mode) = p.permissions.mode.clone() {
-        // A caller without a mode runs its adapter's bare line, whose mode is of the middle rank
-        let bound = caller.permissions.mode.as_deref().map(mode_rank).unwrap_or(2);
-        if mode_rank(&mode) > bound {
-            let lower = can.modes.iter().filter(|m| mode_rank(m) <= bound).max_by_key(|m| mode_rank(m)).ok_or_else(|| format!("{} has no mode as low as your own", p.adapter))?;
+        // The caller's rung on its own adapter; without a mode it runs its
+        // adapter's bare line, which starts on Edit
+        let theirs = crate::agents::adapter(&caller.adapter).envelope().surface;
+        let bound = caller.permissions.mode.as_deref().map(|m| rung_of(&caller.adapter, m)).or(theirs.bare).unwrap_or(Rung::Edit);
+        if rung_of(&p.adapter, &mode) > bound {
+            let lower = surface.rungs.iter().filter(|(_, r)| *r <= bound).max_by_key(|(_, r)| *r).map(|(w, _)| *w).ok_or_else(|| format!("{} has no mode as low as your own", p.adapter))?;
             notes.push(format!("permissions.mode {mode} is lowered to {lower}, your own ceiling"));
             p.permissions.mode = Some(lower.to_string());
         }
@@ -1078,9 +1101,9 @@ pub fn lower_of(asked: &Launchable, caller: &AgentProfile) -> Result<(Launchable
     // only list) cannot reach an adapter without tool lists through the deny
     // rules: its sandbox takes the read-only rank instead (16771 M1)
     let edits_denied = ["Edit", "Write"].iter().any(|t| caller.tools.deny.iter().any(|d| d == t) || caller.tools.only.as_ref().is_some_and(|o| !o.iter().any(|x| x == t)));
-    if edits_denied && !can.tools {
-        if let Some(mode) = p.permissions.mode.clone().filter(|m| mode_rank(m) > 0) {
-            let lower = can.modes.iter().find(|m| mode_rank(m) == 0).ok_or_else(|| format!("{} has no read-only mode, and you may not edit", p.adapter))?;
+    if edits_denied && !surface.tools.deny {
+        if let Some(mode) = p.permissions.mode.clone().filter(|m| rung_of(&p.adapter, m) > Rung::ReadOnly) {
+            let lower = surface.word(Rung::ReadOnly).ok_or_else(|| format!("{} has no read-only mode, and you may not edit", p.adapter))?;
             notes.push(format!("permissions.mode {mode} is lowered to {lower}: you may not edit, and {} cannot take your deny rules", p.adapter));
             p.permissions.mode = Some(lower.to_string());
         }
@@ -1107,9 +1130,19 @@ pub fn lower_of(asked: &Launchable, caller: &AgentProfile) -> Result<(Launchable
             }
         }
     }
-    let extra: Vec<String> = caller_deny.iter().filter(|r| !p.tools.deny.contains(r)).cloned().collect();
+    let mut extra: Vec<String> = caller_deny.iter().filter(|r| !p.tools.deny.contains(r)).cloned().collect();
+    // Without tool lists, the push and merge denies still reach an agent
+    // that takes them as its own patterns (OpenCode, MCR-407 P2-9)
+    if !surface.tools.deny && surface.takes_delivery_denies() {
+        let (passed, rest): (Vec<String>, Vec<String>) = extra.into_iter().partition(|r| NO_DELIVERY_DENIES.contains(&r.as_str()));
+        if !passed.is_empty() {
+            notes.push(format!("tools.deny gets your push and merge denies, which {} takes as its own patterns: {}", p.adapter, passed.join(", ")));
+            p.tools.deny.extend(passed);
+        }
+        extra = rest;
+    }
     if !extra.is_empty() {
-        if can.tools {
+        if surface.tools.deny {
             notes.push(format!("tools.deny gets your rules too: {}", extra.join(", ")));
             p.tools.deny.extend(extra);
         } else {
@@ -1117,7 +1150,7 @@ pub fn lower_of(asked: &Launchable, caller: &AgentProfile) -> Result<(Launchable
         }
     }
     if let Some(mine) = &caller.tools.only {
-        if !can.tools {
+        if !surface.tools.only {
             return Err(format!("Your profile limits your tools to a list, which {} cannot take: start the executor from a profile of an adapter with tool lists", p.adapter));
         }
         let narrowed: Vec<String> = match &p.tools.only {
@@ -1144,7 +1177,11 @@ pub fn lower_of(asked: &Launchable, caller: &AgentProfile) -> Result<(Launchable
         notes.push("limits.tokens_soft is lowered to yours".into());
         p.limits.tokens_soft = tokens;
     }
-    let executors = min(p.limits.max_executors.map(u64::from), caller.limits.max_executors.map(u64::from)).map(|n| n as u32);
+    // An agent that takes no tasks has no executors to limit, and `check`
+    // refuses a limit on one: the creator's is not handed down to it (found
+    // with MCR-407 P2-9: no lead with a limit could start an OpenCode executor)
+    let takes_tasks = level(crate::agents::adapter(&p.adapter)) >= Level::C2;
+    let executors = min(p.limits.max_executors.map(u64::from), caller.limits.max_executors.map(u64::from).filter(|_| takes_tasks)).map(|n| n as u32);
     if executors != p.limits.max_executors {
         notes.push("limits.max_executors is lowered to yours".into());
         p.limits.max_executors = executors;
@@ -1171,7 +1208,7 @@ fn undeliver(p: &mut AgentProfile, notes: &mut Vec<String>) {
     }
     p.permissions.push = Push::None;
     notes.push("permissions.push delivery is lowered to none: an executor never delivers, its lead does".into());
-    if crate::agents::adapter(&p.adapter).expresses().tools {
+    if crate::agents::adapter(&p.adapter).envelope().surface.takes_delivery_denies() {
         let missing: Vec<String> = NO_DELIVERY_DENIES.iter().filter(|r| !p.tools.deny.iter().any(|d| d == *r)).map(|r| r.to_string()).collect();
         if !missing.is_empty() {
             notes.push(format!("tools.deny gets {} back: below a lead, only the lead pushes and merges", missing.join(", ")));
@@ -1307,9 +1344,20 @@ pub fn picker(config_dir: &Path) -> Vec<Value> {
         .map(|e| {
             let p = &e.profile;
             let unasked = crate::agents::adapter(&p.adapter).delivers_unasked(p);
-            json!({ "id": p.id, "label": p.label, "version": p.version, "role": p.role, "adapter": p.adapter, "summary": p.summary, "model": p.inference.model, "effort": p.inference.effort, "mode": p.permissions.mode, "start": p.permissions.start, "deliversWithoutAsking": unasked })
+            json!({ "id": p.id, "label": p.label, "version": p.version, "role": p.role, "adapter": p.adapter, "summary": p.summary, "model": p.inference.model, "effort": p.inference.effort, "mode": shown_mode(p), "start": p.permissions.start, "deliversWithoutAsking": unasked })
         })
         .collect()
+}
+
+/// A profile's mode as it is shown (the profile list, the start menus,
+/// `whoami`): its own, or the bare rung it runs on where it may leave its
+/// mode out, said to be the default (MCR-407 B)
+fn shown_mode(p: &AgentProfile) -> Option<String> {
+    let surface = crate::agents::adapter(&p.adapter).envelope().surface;
+    match &p.permissions.mode {
+        Some(m) => Some(m.clone()),
+        None => surface.rung_of_mode(None).and_then(|r| surface.word(r)).map(|w| format!("{w} (adapter default)")),
+    }
 }
 
 /// The profile a session takes at a restart with `refresh_profile`: as it is
@@ -1365,7 +1413,7 @@ pub fn details(l: &Launchable) -> Value {
     json!({
         "id": p.id, "version": p.version, "role": p.role, "adapter": p.adapter, "label": p.label, "summary": p.summary, "lowered": l.lowered,
         "model": p.inference.model, "fallbackModel": p.inference.fallback_model, "effort": p.inference.effort,
-        "mode": p.permissions.mode, "start": p.permissions.start, "push": p.permissions.push, "worktree": p.permissions.worktree,
+        "mode": shown_mode(p), "start": p.permissions.start, "push": p.permissions.push, "worktree": p.permissions.worktree,
         "toolsDeny": p.tools.deny, "toolsOnly": p.tools.only,
         "skills": p.context.skills, "mcpExpected": p.context.mcp.require,
         "done": p.contract.done, "reportStatusEveryMin": p.contract.report_status_every_min, "independent": p.contract.independent,
@@ -1589,7 +1637,7 @@ mod tests {
         let val = refused(&base("claude", "validator", "auto"));
         assert!(val.contains("never auto for the validator"), "{val}");
         for role in ["implementer", "backlog", "sre"] {
-            assert!(refused(&base("claude", role, "auto")).contains("approval in the app"), "{role}");
+            assert!(refused(&base("claude", role, "auto")).contains("until D18a"), "{role}");
         }
     }
 
@@ -1600,8 +1648,9 @@ mod tests {
         assert!(refused(&base("opencode", "lead", "x")).contains("lead needs C2"));
         assert!(refused(&base("opencode", "implementer", "x")).contains("needs C2"));
         assert!(refused(&base("antigravity", "validator", "x")).contains("needs C2"));
-        // An agent below C2 can only be custom, and a profile cannot set its mode
-        assert!(refused(&base("opencode", "custom", "x")).contains("cannot set its mode"));
+        // An agent below C2 can only be custom, and its mode is one of its rungs (MCR-407)
+        assert!(refused(&base("opencode", "custom", "x")).contains("opencode takes read-only, ask or edit"));
+        assert!(parse(&base("opencode", "custom", "ask"), Origin::Operator).is_ok());
         // A terminal takes no role at all (MCR-406)
         for role in ["custom", "implementer", "supervisor"] {
             assert!(refused(&base("pi", role, "x")).contains("Pi is a terminal"), "{role}");
@@ -2297,13 +2346,14 @@ mod tests {
 
     #[test]
     fn custom_profiles_fit_agents_below_c2() {
-        // L1 (review 16715): an adapter without modes takes a profile without permissions
+        // L1 (review 16715): an agent whose profile could not set a mode before
+        // MCR-407 still takes a profile without permissions (its bare rung)
         let pi = "id = \"custom@oc\"\nversion = 1\nrole = \"custom\"\nadapter = \"opencode\"\nsummary = \"OpenCode with no modes\"\n";
         assert!(parse(pi, Origin::Operator).is_ok());
         let agy = pi.replace("custom@oc", "custom@agy").replace("adapter = \"opencode\"", "adapter = \"antigravity\"");
         assert!(parse(&agy, Origin::Operator).is_ok());
         // ... and nothing it cannot pass
-        assert!(refused(&format!("{pi}[permissions]\nmode = \"manual\"\n")).contains("cannot set its mode"));
+        assert!(refused(&format!("{pi}[permissions]\nmode = \"manual\"\n")).contains("opencode takes read-only, ask or edit"));
         assert!(refused(&format!("{pi}[inference]\nmodel = \"m\"\n")).contains("takes no model"));
         assert!(refused(&format!("{pi}[limits]\nmax_executors = 1\n")).contains("max_executors"));
         // An adapter with modes still needs one
@@ -2415,14 +2465,16 @@ mod tests {
         assert_eq!((claude.profile.id.as_str(), claude.profile.permissions.mode.as_deref()), ("custom@bare-claude", Some("acceptEdits")));
         assert_eq!(bare("codex").unwrap().profile.permissions.mode.as_deref(), Some("workspace-write"));
         assert_eq!(bare("qwen").unwrap().profile.permissions.mode.as_deref(), Some("auto-edit"));
-        assert!(bare("shell").is_none() && bare("nothing").is_none());
-        // An agent that can be an executor has a bare profile, or it would
-        // start without its creator's ceiling; and every mode a profile may
-        // name has its place in the order, below the modes nobody answers in
+        assert_eq!(bare("antigravity").unwrap().profile.permissions.mode.as_deref(), Some("accept-edits"));
+        assert_eq!(bare("opencode").unwrap().profile.permissions.mode.as_deref(), Some("edit"));
+        assert!(bare("shell").is_none() && bare("pi").is_none() && bare("nothing").is_none());
+        // Every agent has a bare profile, so every launch goes through one
+        // (MCR-407) and an executor never starts without its creator's
+        // ceiling; every mode a profile may name has its rung, below Auto
         for a in adapters() {
-            assert_eq!(bare(a.id()).is_some(), a.is_agent(), "{}", a.id());
-            for mode in a.expresses().modes.iter().filter(|m| **m != "auto") {
-                assert!(mode_rank(mode) < 3, "{}: {mode} has no rank", a.id());
+            assert_eq!(bare(a.id()).is_some(), a.envelope().kind == crate::agents::envelope::Kind::Agent, "{}", a.id());
+            for (mode, _) in a.envelope().surface.rungs.iter().filter(|(_, r)| *r < Rung::Auto) {
+                assert!(rung_of(a.id(), mode) < Rung::Auto, "{}: {mode} has no rung", a.id());
             }
         }
         // Every role has its own part, and the common rules carry the owner words
@@ -2454,9 +2506,12 @@ mod tests {
         let (low, notes) = lower_of(&bare("qwen").unwrap(), &manual).unwrap();
         assert_eq!(low.profile.permissions.mode.as_deref(), Some("default"));
         assert!(notes.iter().any(|n| n.contains("lowered to default")), "{notes:?}");
-        // Below one that may not edit it would be plan, which is not verified (M3): refused
-        let refusal = lower_of(&bare("qwen").unwrap(), &get("validator@claude-opus").profile).unwrap_err();
-        assert!(refusal.contains("plan mode"), "{refusal}");
+        // Below one that may not edit it takes that one's deny rules, as a
+        // Claude Code executor does (MCR-407): Qwen Code reads them
+        let validator = get("validator@claude-opus").profile;
+        let (low, notes) = lower_of(&bare("qwen").unwrap(), &validator).unwrap();
+        assert_eq!(low.profile.permissions.mode.as_deref(), Some("auto-edit"), "{notes:?}");
+        assert!(validator.tools.deny.iter().all(|r| low.profile.tools.deny.contains(r)), "{:?}", low.profile.tools.deny);
     }
 
     #[test]
@@ -2642,5 +2697,204 @@ mod tests {
         assert!(std::fs::read_dir(dir.join("elsewhere")).unwrap().next().is_none());
         assert!(write_tree(&dir.join("plugin"), &[("../x", String::new())]).is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A custom profile of `adapter` with `mode`, as an operator writes it
+    fn custom(adapter: &str, mode: &str) -> Result<AgentProfile, String> {
+        parse(&format!("id = \"custom@ladder\"\nversion = 1\nrole = \"custom\"\nadapter = \"{adapter}\"\n[permissions]\nmode = \"{mode}\"\n"), Origin::Operator)
+    }
+
+    /// MCR-407: for every adapter, `check` refuses its Auto rung (until
+    /// D18a), for every role, and every word that skips the prompts; it takes
+    /// every other rung word of its own and no other agent's
+    #[test]
+    fn check_refuses_auto_and_every_bypass_word_for_every_adapter() {
+        for a in adapters() {
+            let s = a.envelope().surface;
+            for word in crate::agents::envelope::NEVER.iter().chain(&["dangerouslySkipPermissions", "full-auto"]) {
+                assert!(custom(a.id(), word).is_err(), "{}: {word}", a.id());
+            }
+            if let Some(auto) = s.word(Rung::Auto) {
+                let refused = custom(a.id(), auto).unwrap_err();
+                assert!(refused.contains("D18a"), "{}: {refused}", a.id());
+            }
+            for (word, rung) in s.rungs.iter().filter(|(_, r)| *r < Rung::Auto) {
+                assert!(custom(a.id(), word).is_ok(), "{}: {word} ({rung:?})", a.id());
+            }
+            if s.rungs.is_empty() {
+                continue;
+            }
+            // Another agent's word for the same rung is not this one's
+            for other in ["acceptEdits", "workspace-write", "auto-edit", "accept-edits", "edit"].iter().filter(|w| s.rung(w).is_none()) {
+                assert!(custom(a.id(), other).is_err(), "{}: {other}", a.id());
+            }
+        }
+        // Every role that is otherwise valid on an adapter with an Auto rung
+        // is refused it, by name (P3-6): a lead on Qwen Code as on Claude Code
+        let mut eligible = Vec::new();
+        for a in adapters().filter(|a| a.envelope().surface.word(Rung::Auto).is_some()) {
+            let s = a.envelope().surface;
+            let (auto, edit) = (s.word(Rung::Auto).unwrap(), s.bare_word().unwrap());
+            for role in ["supervisor", "lead", "sre", "backlog", "implementer", "validator", "custom"] {
+                if parse(&base(a.id(), role, edit), Origin::Operator).is_err() {
+                    continue;
+                }
+                let refused = refused(&base(a.id(), role, auto));
+                assert!(refused.contains("D18a") || refused.contains(&format!("never {auto} for the {role}")), "{} {role}: {refused}", a.id());
+                eligible.push(format!("{}/{role}", a.id()));
+            }
+        }
+        for must in ["claude/supervisor", "claude/lead", "claude/validator", "claude/custom", "qwen/lead", "qwen/implementer", "antigravity/custom"] {
+            assert!(eligible.iter().any(|e| e == must), "{must} not covered: {eligible:?}");
+        }
+        // The roles that may never have it say so
+        for role in ["supervisor", "validator"] {
+            let text = format!("id = \"{role}@x\"\nversion = 1\nrole = \"{role}\"\nadapter = \"claude\"\n[permissions]\nmode = \"auto\"\n[contract]\nindependent = {}\ndone = [\"verdict\"]\n", role == "validator");
+            assert!(parse(&text, Origin::Operator).unwrap_err().contains(&format!("never auto for the {role}")), "{role}");
+        }
+    }
+
+    /// `lower_of` compares rungs, each on its own adapter: a creator on
+    /// Claude's manual (Ask) brings OpenCode down to `ask` and Codex to
+    /// read-only; one that may not edit brings OpenCode, which takes no deny
+    /// rules, to read-only, and gives Qwen Code its deny rules instead
+    #[test]
+    fn lowering_compares_rungs_across_adapters() {
+        let mut manual = bare("claude").unwrap().profile;
+        manual.permissions.mode = Some("manual".into());
+        let (low, notes) = lower_of(&bare("opencode").unwrap(), &manual).unwrap();
+        assert_eq!(low.profile.permissions.mode.as_deref(), Some("ask"), "{notes:?}");
+        let (low, _) = lower_of(&bare("codex").unwrap(), &manual).unwrap();
+        assert_eq!(low.profile.permissions.mode.as_deref(), Some("read-only"));
+        let (low, _) = lower_of(&bare("qwen").unwrap(), &manual).unwrap();
+        assert_eq!(low.profile.permissions.mode.as_deref(), Some("default"));
+        // A creator on OpenCode's read-only, a word Claude does not have
+        let ro = custom("opencode", "read-only").unwrap();
+        let (low, _) = lower_of(&bare("codex").unwrap(), &ro).unwrap();
+        assert_eq!(low.profile.permissions.mode.as_deref(), Some("read-only"));
+        // A creator that may not edit
+        let mut no_edit = bare("claude").unwrap().profile;
+        no_edit.tools.deny = vec!["Edit".into(), "Write".into()];
+        let (low, _) = lower_of(&bare("opencode").unwrap(), &no_edit).unwrap();
+        assert_eq!(low.profile.permissions.mode.as_deref(), Some("read-only"));
+        let (low, notes) = lower_of(&bare("qwen").unwrap(), &no_edit).unwrap();
+        assert_eq!(low.profile.permissions.mode.as_deref(), Some("auto-edit"), "{notes:?}");
+        assert_eq!(low.profile.tools.deny, ["Edit", "Write"]);
+        // An equal or lower rung stays as asked
+        let (same, notes) = lower_of(&bare("opencode").unwrap(), &bare("claude").unwrap().profile).unwrap();
+        assert!(notes.is_empty() && same.profile.permissions.mode.as_deref() == Some("edit"));
+    }
+
+    /// A Qwen Code lead that delivers carries the force-push denies, as a
+    /// Claude Code one does (owner, 10 Dec 2026, MCR-407); below a lead its
+    /// executors get the push and merge denies
+    #[test]
+    fn a_qwen_lead_carries_the_delivery_denies() {
+        let lead = |deny: &[&str]| parse(&delivering("qwen", "lead", "auto-edit", deny), Origin::Operator);
+        assert!(lead(&[]).unwrap_err().contains("force pushes"));
+        let p = lead(&FORCE_PUSH_DENIES).unwrap();
+        assert!(!crate::agents::adapter("qwen").delivers_unasked(&p), "a Qwen lead asks before a push or a merge");
+        let (exec, _) = lower_of(&bare("qwen").unwrap(), &p).unwrap();
+        assert!(NO_DELIVERY_DENIES.iter().all(|r| exec.profile.tools.deny.iter().any(|d| d == r)), "{:?}", exec.profile.tools.deny);
+    }
+
+    /// MCR-407 P1-6 (review round 2): Qwen Code splits `--exclude-tools` at
+    /// each comma, so a deny rule with one is refused wherever it would
+    /// reach Qwen: in a role, inherited from an executor's creator, and at
+    /// the launch of a profile that got past both (an older pin). Never split
+    #[test]
+    fn a_qwen_deny_rule_with_a_comma_is_refused_never_split() {
+        let comma = "Edit(//work/data,old/**)";
+        let role = |deny: &[&str]| parse(&format!("{}[tools]\ndeny = {}\n", base("qwen", "implementer", "auto-edit"), serde_json::to_string(deny).unwrap()), Origin::Operator);
+        assert!(role(&[comma]).unwrap_err().contains("splits"), "a role");
+        assert!(role(&[" Bash(rm:*)"]).is_err(), "Qwen Code trims each part");
+        assert!(role(&["Edit(//work/data/**)"]).is_ok());
+        // Claude Code takes the rule as one word: a creator on it may hold it
+        let mut creator = bare("claude").unwrap().profile;
+        creator.tools.deny = vec![comma.into()];
+        assert!(check(&creator, Origin::Operator).is_ok());
+        let refused = lower_of(&bare("qwen").unwrap(), &creator).unwrap_err();
+        assert!(refused.contains("lowered profile is refused") && refused.contains("splits"), "inherited: {refused}");
+        // The launch itself refuses it too
+        let mut pinned = bare("qwen").unwrap().profile;
+        pinned.tools.deny = vec![comma.into()];
+        let l = crate::agents::Launch { profile: "qwen", exe: "/x/mcr", settings: "/cfg/qwen-hooks.json", mcp: "/cfg/qwen-mcp.json", agent: Some(&pinned), ..Default::default() };
+        let refused = crate::agents::with_host_os("macos", || crate::agents::command_line(&l)).unwrap_err();
+        assert!(refused.contains("splits"), "{refused}");
+    }
+
+    /// MCR-407 P2-9 (review round 2): below a delivering lead, an OpenCode
+    /// executor gets the push and merge denies the lead's executors get, as
+    /// shell patterns after `*` in its permission block; its own deny
+    /// rules, and any other of the lead's, are not passed
+    #[test]
+    fn an_opencode_executor_below_a_delivering_lead_is_denied_push_and_merge() {
+        let dir = Path::new("/nonexistent-config-dir");
+        let lead = choose(dir, "lead@claude-opus").unwrap().profile;
+        assert_eq!(lead.permissions.push, Push::Delivery);
+        for asked in [bare("opencode").unwrap(), parse(&base("opencode", "custom", "edit"), Origin::Operator).map(|p| Launchable { text: String::new(), digest: String::new(), profile: p, lowered: false, ceiling: None, undelivered: false }).unwrap()] {
+            let (low, notes) = lower_of(&asked, &lead).unwrap();
+            assert_eq!(low.profile.tools.deny, NO_DELIVERY_DENIES.map(String::from).to_vec(), "{notes:?}");
+            assert!(notes.iter().any(|n| n.contains("push and merge denies")), "{notes:?}");
+            assert_eq!(parse(&low.text, Origin::Operator).unwrap(), low.profile, "the lowered profile loads again");
+            let l = crate::agents::Launch { profile: "opencode", exe: "/x/mcr", settings: "/cfg/opencode-plugin/index.js", agent: Some(&low.profile), ..Default::default() };
+            let block = crate::agents::with_host_os("macos", || crate::agents::opencode_permission(&l));
+            let shell = serde_json::json!({ "*": "ask", "git push*": "deny", "gh pr merge*": "deny" });
+            assert_eq!(block["shell"], shell);
+            assert_eq!(block["bash"], shell);
+            let text = block["shell"].to_string();
+            assert!(text.find("\"*\"").unwrap() < text.find("\"git push*\"").unwrap() && text.find("\"*\"").unwrap() < text.find("\"gh pr merge*\"").unwrap(), "the denies come after `*`: {text}");
+            // The line carries it
+            assert!(crate::agents::with_host_os("macos", || crate::agents::command_line(&l)).unwrap().contains("git push*"));
+        }
+        // A delivering OpenCode lead itself is not denied: only its executors
+        let l = crate::agents::Launch { profile: "opencode", exe: "/x/mcr", settings: "/cfg/opencode-plugin/index.js", ..Default::default() };
+        assert_eq!(crate::agents::with_host_os("macos", || crate::agents::opencode_permission(&l))["shell"], "ask");
+        // An OpenCode role takes no deny rule of its own, nor more than those two
+        let own = |deny: &[&str]| parse(&format!("{}[tools]\ndeny = {}\n", base("opencode", "custom", "edit"), serde_json::to_string(deny).unwrap()), Origin::Operator);
+        assert!(own(&["Bash(rm:*)"]).unwrap_err().contains("no tool lists"));
+        assert!(own(&["Bash(git push:*)", "Edit"]).is_err());
+        // A creator that does not deliver but denies push passes that deny too; its other rules are named as not passed
+        let mut implementer = bare("claude").unwrap().profile;
+        implementer.tools.deny = vec!["Bash(git push:*)".into(), "Bash(rm:*)".into()];
+        let (low, notes) = lower_of(&bare("opencode").unwrap(), &implementer).unwrap();
+        assert_eq!(low.profile.tools.deny, ["Bash(git push:*)"]);
+        assert!(notes.iter().any(|n| n.contains("cannot be passed to opencode")), "{notes:?}");
+    }
+
+    /// MCR-407 B (lead, 10 Dec 2026): a role written before E3 for an agent
+    /// whose profile could not set a mode (OpenCode, Antigravity) still
+    /// loads, runs on the bare rung, never Auto, and says so where its mode
+    /// is shown; every other agent still needs a mode
+    #[test]
+    fn a_role_without_a_mode_runs_on_the_bare_rung_only_where_it_could_not_set_one() {
+        for a in adapters().filter(|a| a.envelope().kind == crate::agents::envelope::Kind::Agent) {
+            let s = a.envelope().surface;
+            let text = format!("id = \"custom@old\"\nversion = 1\nrole = \"custom\"\nadapter = \"{}\"\n", a.id());
+            if !s.mode_optional {
+                assert!(refused(&text).contains("needs one of"), "{}", a.id());
+                continue;
+            }
+            let p = parse(&text, Origin::Operator).unwrap();
+            assert_eq!(p.permissions.mode, None, "the file is read as it is");
+            let word = s.bare_word().unwrap();
+            assert!(s.rung(word).unwrap() < Rung::Auto);
+            assert_eq!(s.rung_of_mode(None), s.bare, "{}", a.id());
+            assert_eq!(shown_mode(&p).as_deref(), Some(format!("{word} (adapter default)").as_str()));
+            // Lowered as its bare rung: below a creator on manual it asks, or,
+            // with no Ask rung (Antigravity), it would plan, which is refused (M3)
+            let mut manual = bare("claude").unwrap().profile;
+            manual.permissions.mode = Some("manual".into());
+            match lower_of(&Launchable { profile: p.clone(), ..bare(a.id()).unwrap() }, &manual) {
+                Ok((low, _)) => assert!(s.rung(low.profile.permissions.mode.as_deref().unwrap()).unwrap() <= Rung::Ask, "{}", a.id()),
+                Err(e) => assert!(s.word(Rung::Ask).is_none() && e.contains("plan mode"), "{}: {e}", a.id()),
+            }
+        }
+        let ids: Vec<&str> = adapters().filter(|a| a.envelope().surface.mode_optional).map(|a| a.id()).collect();
+        assert_eq!(ids, ["antigravity", "opencode"]);
+        for id in ["claude", "codex", "qwen"] {
+            let text = format!("id = \"custom@old\"\nversion = 1\nrole = \"custom\"\nadapter = \"{id}\"\n");
+            assert!(refused(&text).contains("permissions.mode"), "{id}");
+        }
     }
 }

@@ -4,6 +4,7 @@
     "canSupervise": true,
     "channel": "stable",
     "gaps": [],
+    "guard": "denyRules",
     "history": "jsonl",
     "id": "claude",
     "inference": [
@@ -14,6 +15,24 @@
     "isAgent": true,
     "kind": "agent",
     "label": "Claude Code",
+    "ladder": [
+      {
+        "rung": "readOnly",
+        "word": "plan"
+      },
+      {
+        "rung": "ask",
+        "word": "manual"
+      },
+      {
+        "rung": "edit",
+        "word": "acceptEdits"
+      },
+      {
+        "rung": "auto",
+        "word": "auto"
+      }
+    ],
     "level": "C3",
     "program": "claude",
     "resume": true,
@@ -31,6 +50,7 @@
     "canSupervise": false,
     "channel": "stable",
     "gaps": [],
+    "guard": "sandbox",
     "history": "jsonl",
     "id": "codex",
     "inference": [
@@ -41,6 +61,16 @@
     "isAgent": true,
     "kind": "agent",
     "label": "Codex",
+    "ladder": [
+      {
+        "rung": "readOnly",
+        "word": "read-only"
+      },
+      {
+        "rung": "edit",
+        "word": "workspace-write"
+      }
+    ],
     "level": "C2",
     "program": "codex",
     "resume": true,
@@ -56,6 +86,7 @@
     "canSupervise": false,
     "channel": "beta",
     "gaps": [],
+    "guard": "denyRules",
     "history": "jsonl",
     "id": "qwen",
     "inference": [],
@@ -64,13 +95,32 @@
     "isAgent": true,
     "kind": "agent",
     "label": "Qwen Code",
+    "ladder": [
+      {
+        "rung": "readOnly",
+        "word": "plan"
+      },
+      {
+        "rung": "ask",
+        "word": "default"
+      },
+      {
+        "rung": "edit",
+        "word": "auto-edit"
+      },
+      {
+        "rung": "auto",
+        "word": "auto"
+      }
+    ],
     "level": "C3",
     "program": "qwen",
     "resume": true,
     "rungs": [
       "plan",
       "default",
-      "auto-edit"
+      "auto-edit",
+      "auto"
     ],
     "takesTasks": true,
     "version": null
@@ -80,6 +130,7 @@
     "canSupervise": false,
     "channel": "stable",
     "gaps": [],
+    "guard": "none",
     "history": "none",
     "id": "shell",
     "inference": [],
@@ -88,6 +139,7 @@
     "isAgent": false,
     "kind": "terminal",
     "label": "Terminal",
+    "ladder": [],
     "level": "C0",
     "program": null,
     "resume": false,
@@ -103,9 +155,9 @@
       "turns",
       "conversation",
       "mcp",
-      "permissions",
       "history"
     ],
+    "guard": "none",
     "history": "none",
     "id": "antigravity",
     "inference": [],
@@ -114,10 +166,28 @@
     "isAgent": false,
     "kind": "agent",
     "label": "Antigravity",
+    "ladder": [
+      {
+        "rung": "readOnly",
+        "word": "plan"
+      },
+      {
+        "rung": "edit",
+        "word": "accept-edits"
+      },
+      {
+        "rung": "auto",
+        "word": "auto"
+      }
+    ],
     "level": "C1",
     "program": "agy",
     "resume": true,
-    "rungs": [],
+    "rungs": [
+      "plan",
+      "accept-edits",
+      "auto"
+    ],
     "takesTasks": false,
     "version": null
   },
@@ -126,6 +196,7 @@
     "canSupervise": false,
     "channel": "alpha",
     "gaps": [],
+    "guard": "none",
     "history": "none",
     "id": "pi",
     "inference": [],
@@ -134,6 +205,7 @@
     "isAgent": false,
     "kind": "terminal",
     "label": "Pi",
+    "ladder": [],
     "level": "C0",
     "program": "pi",
     "resume": true,
@@ -142,15 +214,15 @@
     "version": null
   },
   {
-    "bareMode": null,
+    "bareMode": "edit",
     "canSupervise": false,
     "channel": "beta",
     "gaps": [
       "turns",
       "prompt",
-      "permissions",
       "resume"
     ],
+    "guard": "permissionBestEffort",
     "history": "database",
     "id": "opencode",
     "inference": [
@@ -161,10 +233,28 @@
     "isAgent": false,
     "kind": "agent",
     "label": "OpenCode",
+    "ladder": [
+      {
+        "rung": "readOnly",
+        "word": "read-only"
+      },
+      {
+        "rung": "ask",
+        "word": "ask"
+      },
+      {
+        "rung": "edit",
+        "word": "edit"
+      }
+    ],
     "level": "C0",
     "program": "opencode",
     "resume": false,
-    "rungs": [],
+    "rungs": [
+      "read-only",
+      "ask",
+      "edit"
+    ],
     "takesTasks": false,
     "version": null
   }

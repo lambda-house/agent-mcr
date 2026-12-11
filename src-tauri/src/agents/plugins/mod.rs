@@ -12,6 +12,10 @@ use super::Launch;
 #[cfg(any(unix, test))]
 use super::{sh, PEER_NOTE};
 
+/// OpenCode's permission block of a launch (MCR-407)
+#[cfg(test)]
+pub use opencode::permission as opencode_permission;
+
 pub const PLUGINS: &[&dyn Adapter] = &[&antigravity::Antigravity, &pi::Pi, &opencode::OpenCode];
 
 /// CLI access preserves the service's process-ancestry authorization, without changing user MCP config.

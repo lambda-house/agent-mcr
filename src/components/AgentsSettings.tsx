@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { SettingRow } from '@lambda-house/ui';
 import { SettingsSection } from '@lambda-house/workbench';
 import { harnessApi, type AgentCheck, AGENTS_CHECKED } from '../utils/harness';
-import { useAgents, type AgentInfo } from '../utils/agents';
+import { BEST_EFFORT_GUARD, useAgents, type AgentInfo } from '../utils/agents';
 import { openExternal } from '../utils/tauri';
 import { ChannelBadge } from './ChannelBadge';
 import AgentMark from './AgentMark';
@@ -23,14 +23,16 @@ const HISTORY: Record<AgentInfo['history'], string> = { jsonl: 'its transcripts'
 /** One agent's facts in a line: kind and level, modes, history, gaps */
 export function agentFacts(a: AgentInfo): string {
   if (a.kind === 'terminal') return a.program ? `Terminal: Agent MCR hosts it, and gives it no tasks, roles or supervisor seat. Runs ${a.program}.` : 'Terminal: your login shell.';
+  // The modes a role may name: never the Auto rung, which every role is refused until D18a (MCR-407)
+  const settable = a.ladder ? a.ladder.filter(r => r.rung !== 'auto').map(r => r.word) : a.rungs;
   const parts = [
     `Agent, level ${a.level}${a.takesTasks ? ', takes tasks' : ''}${a.canSupervise ? ', can be the Supervisor' : ''}`,
     // The launch mode stands apart from the modes a role can set: Antigravity starts in accept-edits, and no role sets one (review r6, 5)
-    a.rungs.length ? `modes ${a.rungs.join(', ')}${a.bareMode ? ` (starts in ${a.bareMode})` : ''}` : `${a.bareMode ? `starts in ${a.bareMode}, ` : ''}no modes a role can set`,
+    settable.length ? `modes ${settable.join(', ')}${a.bareMode ? ` (starts in ${a.bareMode})` : ''}` : `${a.bareMode ? `starts in ${a.bareMode}, ` : ''}no modes a role can set`,
     `history: ${HISTORY[a.history]}${a.resume ? ', resumable' : ''}`,
   ];
   if (a.inference.length) parts.push(`inference: ${a.inference.join(', ')}`);
-  const line = `${parts.join('; ')}.`;
+  const line = `${parts.join('; ')}.${a.guard === 'permissionBestEffort' ? ` ${BEST_EFFORT_GUARD}` : ''}`;
   return a.gaps.length ? `${line} Not yet: ${a.gaps.map(g => GAP_TEXT[g] ?? g).join('; ')}.` : line;
 }
 
