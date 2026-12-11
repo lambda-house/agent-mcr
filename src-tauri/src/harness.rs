@@ -5936,6 +5936,9 @@ impl Harness {
         self.launch_as(req, supervisor, pinned, None, below, origin, declared)
     }
 
+    // Each argument is settled by a caller and never read from `req` (the
+    // profile, the restart, the delivery chain, the origin, the refs)
+    #[allow(clippy::too_many_arguments)]
     fn launch_as(&self, req: &Value, supervisor: bool, pinned: Option<crate::profiles::Launchable>, replacing: Option<&str>, below: Option<bool>, origin: Origin, declared: &crate::refs::Declared) -> Result<Value, String> {
         let home = self.launch_home()?;
         let resume = req["resume"].as_str().filter(|s| !s.is_empty());
