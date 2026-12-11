@@ -93,6 +93,7 @@ A peer in your folder may be changing the same files. Take its role into account
 ## Say what you are doing
 - `set_status` when you start a piece of work and when it changes. Peers and the operator read it in the session list. Change `role` only when your part really changes.
 - When you name another session for the operator (one they must look at or act in), write it as `mcr:<id>` with its name after it, not as a bare id: the app shows that pointer as a link that opens the session.
+- Name a ticket, a pull or merge request, an issue and a commit in the short forms `whoami` lists under `references` (`MCR-417`, `#88`, a short commit hash), each standing alone: the app shows those to the operator as links, so a long address is not needed where the app shows your text. Where it does not (a Jira comment, a pull request, Slack), write the full address, built as `references` shows. No `references` in `whoami`: nothing is set, so write addresses.
 
 ## Reach a peer
 - By name or id, with these tools only. They work for every agent kind and are recorded; other messaging between sessions is not.
@@ -7922,6 +7923,13 @@ impl Harness {
                     },
                     None => out["ownerWords"] = json!(crate::profiles::OWNER_WORDS),
                 }
+                // The short forms the app shows as links in this session's
+                // folder (MCR-455), from the person's setting, read with the
+                // store unlocked. Nothing set, or a file that cannot be read:
+                // no member, and nothing is said about it
+                if let Some(forms) = out["cwd"].as_str().map(PathBuf::from).and_then(|cwd| crate::reference_links::Settings::load(&self.dir).ok().and_then(|s| s.rules(&cwd).describe())) {
+                    out["references"] = forms;
+                }
                 out
             }
             "list_peers" => {
@@ -9228,6 +9236,22 @@ impl Harness {
                 Ok(match Settings::read(&self.dir) {
                     Ok(settings) => json!({ "settings": settings, "speaks": speaks }),
                     Err(crate::inference::Unreadable::Invalid(error)) => json!({ "settings": Settings::default(), "speaks": speaks, "error": error }),
+                    Err(crate::inference::Unreadable::Io(error)) => return Err(error),
+                })
+            }
+            // Settings → Links (MCR-455): read, or set and read back. A file
+            // that is not valid comes back as its error with nothing set, so
+            // the page shows it and a save replaces it; one that could not be
+            // read is an error and is never written over
+            "reference_links" => {
+                use crate::reference_links::Settings;
+                if !req["settings"].is_null() {
+                    let s: Settings = serde_json::from_value(req["settings"].clone()).map_err(|e| e.to_string())?;
+                    s.save(&self.dir)?;
+                }
+                Ok(match Settings::read(&self.dir) {
+                    Ok(settings) => json!({ "settings": settings }),
+                    Err(crate::inference::Unreadable::Invalid(error)) => json!({ "settings": Settings::default(), "error": error }),
                     Err(crate::inference::Unreadable::Io(error)) => return Err(error),
                 })
             }
@@ -12069,6 +12093,103 @@ mod tests {
         assert!(h.control(&json!({"op": "inference"})).is_err());
         assert!(h.control(&save).unwrap_err().contains("nothing was saved"));
         assert!(std::fs::symlink_metadata(&file).unwrap().file_type().is_symlink());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-455: the app's `reference_links` op sets the person's links, and
+    /// `whoami` tells a session the short forms that are links in its own
+    /// folder, with what each opens. Nothing set, or a file that is not
+    /// valid: `whoami` says nothing of it.
+    #[test]
+    #[cfg(unix)]
+    fn whoami_names_the_reference_forms_of_the_callers_folder() {
+        let dir = socket_test_dir("mcr-ref-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = Listener::bind(dir.join("runner.sock")).unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut line = String::new();
+                if BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).is_err() {
+                    continue;
+                }
+                let req: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+                let answer = match req["op"].as_str() {
+                    Some("hello") => json!({"protocol": runner::PROTOCOL}),
+                    Some("list") => json!({"sessions": [
+                        {"id": "lead", "cwd": "/w/repo/.claude/tracks/t/wt/x", "meta": {"profile": "claude"}},
+                        {"id": "other", "cwd": "/w/repo-old", "meta": {"profile": "codex"}},
+                    ]}),
+                    _ => json!({}),
+                };
+                let _ = writeln!(stream, "{answer}");
+            }
+        });
+        let h = Harness::open(&dir);
+        h.update(|s| {
+            for id in ["lead", "other"] {
+                s.sessions.insert(id.into(), Tracked { profile: "claude".into(), state: "idle".into(), ..Tracked::default() });
+            }
+        });
+        let whoami = |id: &str| h.agent_tool(id, "whoami", &json!({})).unwrap();
+        let opens = |me: &Value| me["references"]["forms"].as_array().unwrap().iter().map(|f| f["opens"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let read = json!({"op": "reference_links"});
+        assert_eq!(h.control(&read).unwrap(), json!({"settings": {"jira": [], "repos": []}}));
+        assert!(whoami("lead").get("references").is_none(), "nothing is set");
+
+        let settings = json!({
+            "jira": [{"site": "https://teob.atlassian.net", "projects": ["MCR", "MEM"]}],
+            "repos": [{"folder": "/w/repo", "kind": "github", "url": "https://github.com/lambda-house/agent-mcr"}],
+        });
+        assert_eq!(h.control(&json!({"op": "reference_links", "settings": settings})).unwrap(), json!({"settings": settings}));
+        assert_eq!(h.control(&read).unwrap()["settings"], settings);
+        // A worktree below the folder has the folder's repository; the tickets hold everywhere
+        let me = whoami("lead");
+        assert_eq!(
+            opens(&me),
+            [
+                "https://teob.atlassian.net/browse/MCR-123",
+                "https://github.com/lambda-house/agent-mcr/issues/123",
+                "https://github.com/lambda-house/agent-mcr/issues/123",
+                "https://github.com/lambda-house/agent-mcr/commit/1a2b3c4",
+            ]
+        );
+        assert_eq!(me["references"]["forms"][1]["form"], "#<number>");
+        assert!(me["references"]["note"].as_str().unwrap().contains("write the address"));
+        // A folder whose name only starts the same is another folder
+        assert_eq!(opens(&whoami("other")), ["https://teob.atlassian.net/browse/MCR-123"]);
+
+        // A setting that is not right is refused whole, and what was set stays
+        for (bad, why) in [
+            (json!({"jira": [{"site": "https://user:pw@teob.atlassian.net", "projects": ["MCR"]}]}), "no user name or password"),
+            (json!({"jira": [{"site": "https://teob.atlassian.net/?token=x", "projects": ["MCR"]}]}), "no query"),
+            (json!({"repos": [{"folder": "repo", "kind": "github", "url": "https://github.com/a/b"}]}), "absolute"),
+            (json!({"repos": [{"folder": "/w", "kind": "github", "url": "https://github.com/a/b.git"}]}), "without .git"),
+            (json!({"jira": [], "repos": [], "token": "x"}), "unknown field"),
+        ] {
+            let e = h.control(&json!({"op": "reference_links", "settings": bad})).unwrap_err();
+            assert!(e.contains(why), "{e:?} does not say {why:?}");
+        }
+        assert_eq!(h.control(&read).unwrap()["settings"], settings);
+
+        // A file that is not valid: the page gets its error and nothing set, a session is told nothing, a save replaces it
+        let file = dir.join(crate::reference_links::FILE);
+        std::fs::write(&file, "broken").unwrap();
+        let broken = h.control(&read).unwrap();
+        assert!(broken["error"].as_str().unwrap().contains("not valid"));
+        assert_eq!(broken["settings"], json!({"jira": [], "repos": []}));
+        assert!(whoami("lead").get("references").is_none());
+        // One that cannot be read (a link here) is an error, never written over, and a session is told nothing
+        let real = dir.join("elsewhere.json");
+        std::fs::write(&real, settings.to_string()).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&real, &file).unwrap();
+        assert!(h.control(&read).is_err());
+        assert!(h.control(&json!({"op": "reference_links", "settings": {"jira": [], "repos": []}})).unwrap_err().contains("nothing was saved"));
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), settings.to_string());
+        assert!(whoami("lead").get("references").is_none());
+        // The guide says how to use what whoami lists
+        assert!(h.agent_tool("lead", "guide", &json!({})).unwrap()["guide"].as_str().unwrap().contains("`whoami` lists under `references`"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -15633,6 +15754,8 @@ mod tests {
         assert!(reporting.contains("`kind: \"status\"`") && reporting.contains("wait_register") && reporting.contains("set_status"));
         // A session named for the operator is written as the pointer the app links (MCR-82)
         assert!(body.contains("write it as `mcr:<id>` with its name after it, not as a bare id"));
+        // A ticket, a request and a commit are written in the forms the app links (MCR-455)
+        assert!(body.contains("in the short forms `whoami` lists under `references`") && body.contains("write the full address"));
         // Every tool the note and the guides name exists
         let tools = agent_tools();
         let names: Vec<&str> = tools["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();

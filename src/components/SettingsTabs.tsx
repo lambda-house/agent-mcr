@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Bot, FlaskConical, Info, Server, Terminal, Users } from 'lucide-react';
+import { Bot, FlaskConical, Info, Link2, Server, Terminal, Users } from 'lucide-react';
 import { Button, SettingRow } from '@lambda-house/ui';
 import { SettingsSection, pluginsTab, type SettingsTab } from '@lambda-house/workbench';
 import { getAppVersion } from '../utils/tauri';
@@ -14,6 +14,7 @@ import { pluginRegistry } from '../plugins';
 import HarnessSettingsSection from './HarnessSettingsSection';
 import InferenceSettingsPage from './InferenceSettings';
 import RolesSettings from './RolesSettings';
+import ReferenceLinksSettings from './ReferenceLinksSettings';
 import AgentsSettings from './AgentsSettings';
 import FeaturesSettings, { FeatureGate } from './FeaturesSettings';
 import { FEATURE } from '../utils/features';
@@ -85,6 +86,7 @@ export function appSettingsTabs(): SettingsTab[] {
     { id: 'harnesses', label: 'Harnesses', icon: <Terminal size={15} />, group: 'Workspace & Agent', order: 70, render: () => <HarnessSettingsSection /> },
     { id: 'roles', label: 'Roles', icon: <Users size={15} />, group: 'Workspace & Agent', order: 71, render: () => <FeatureGate id={FEATURE.supervision}><RolesSettings /></FeatureGate> },
     { id: 'inference', label: 'Inference', icon: <Server size={15} />, group: 'Workspace & Agent', order: 72, render: () => <FeatureGate id={FEATURE.localModel}><InferenceSettingsPage /></FeatureGate> },
+    { id: 'links', label: 'Links', icon: <Link2 size={15} />, group: 'Workspace & Agent', order: 73, render: () => <FeatureGate id={FEATURE.referenceLinks}><ReferenceLinksSettings /></FeatureGate> },
     { id: 'features', label: 'Features', icon: <FlaskConical size={15} />, group: 'Application', order: 80, render: () => <FeaturesSettings /> },
     pluginsTab(pluginRegistry.workbench, <>Plugins are auto-discovered from <code>src/plugins/*/index.ts(x)</code>.</>),
   ];

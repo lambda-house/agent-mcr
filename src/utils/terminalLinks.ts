@@ -59,3 +59,105 @@ export function webTarget(url: string, shown?: string): WebTarget | null {
   else if (parsed.hostname.split('.').some(label => label.startsWith('xn--'))) why = 'The host of this address is written in letters outside ASCII, where one letter can pass for another. Below is the host as your browser reads it.';
   return { href: parsed.href, host: parsed.host, why };
 }
+
+/*
+ * Reference links (MCR-455): the short forms agents write for a ticket, a
+ * pull or merge request, an issue and a commit (`MCR-417`, `#88`, `!42`,
+ * `be6884b`) are links to the addresses the person's setting names
+ * (Settings → Links, `reference_links.rs`). The address is built here from
+ * the setting and from digits, a configured key, hex and path parts only: its
+ * host is always the setting's, never the text's. `resolve` is the same
+ * function as `Rules::resolve` in Rust, and both run the table in
+ * `src-tauri/src/reference_cases.json`.
+ */
+
+export type RepoKind = 'github' | 'gitlab';
+/** A Jira site and the projects whose keys are links to it */
+export interface JiraSite { site: string; projects: string[] }
+/** The repository the sessions of a folder work in: the folder and everything below it */
+export interface FolderRepo { folder: string; kind: RepoKind; url: string }
+/** reference-links.json, as the service checked it */
+export interface ReferenceSettings { jira: JiraSite[]; repos: FolderRepo[] }
+/** What holds in one folder: every Jira site, and the folder's repository */
+export interface ReferenceRules { jira: JiraSite[]; repo: { kind: RepoKind; url: string } | null }
+/** A reference in a line of terminal text, and the address it opens */
+export interface ReferenceLink { start: number; end: number; url: string }
+export type ReferenceMatcher = (text: string) => ReferenceLink[];
+
+const KEY = /^[A-Z][A-Z0-9_]{1,11}$/;
+const NUMBER = '[1-9][0-9]{0,6}';
+const SEGMENT = '[A-Za-z0-9_][A-Za-z0-9_.-]*';
+const WHOLE_NUMBER = new RegExp(`^${NUMBER}$`);
+const WHOLE_SEGMENT = new RegExp(`^${SEGMENT}$`);
+const COMMIT = /^(?:[0-9a-f]{40}|[0-9a-f]{7,10})$/;
+// A reference stands alone. Before it: no letter, digit or sign that makes it
+// part of a word, a path, an address, a pointer (`mcr:`) or an assignment,
+// and no `.` after a word (`file.MCR-1`). After it: none of a word, `-` or
+// `/`, and no `.` or `:` that goes on (`be6884b.rs`, `MCR-1:x`); a `.` or
+// `:` that ends the sentence is fine
+const BEFORE = '(?<![\\p{L}\\p{N}_/\\\\:#!&@=%$~+-])(?<![\\p{L}\\p{N}]\\.)';
+const AFTER = '(?![\\p{L}\\p{N}_/-]|[.:][\\p{L}\\p{N}_])';
+
+const trimmedSlash = (url: string) => url.replace(/\/+$/, '');
+
+/** The address a whole token opens under `rules`, or null (as `Rules::resolve` in reference_links.rs). */
+export function referenceFor(token: string, rules: ReferenceRules): string | null {
+  const at = token.search(/[#!]/);
+  if (at >= 0) {
+    const path = token.slice(0, at), mark = token[at], n = token.slice(at + 1);
+    const repo = rules.repo;
+    if (!repo || !WHOLE_NUMBER.test(n)) return null;
+    let base = trimmedSlash(repo.url);
+    if (path) {
+      const parts = path.split('/');
+      const fits = repo.kind === 'github' ? parts.length === 2 : parts.length >= 2;
+      if (!fits || !parts.every(p => WHOLE_SEGMENT.test(p))) return null;
+      base = `${repo.url.split('/').slice(0, 3).join('/')}/${path}`;
+    }
+    if (mark === '#') return repo.kind === 'github' ? `${base}/issues/${n}` : `${base}/-/issues/${n}`;
+    return repo.kind === 'gitlab' ? `${base}/-/merge_requests/${n}` : null;
+  }
+  const dash = token.indexOf('-');
+  if (dash >= 0) {
+    const key = token.slice(0, dash), n = token.slice(dash + 1);
+    const site = rules.jira.find(j => j.projects.includes(key));
+    return site && WHOLE_NUMBER.test(n) ? `${trimmedSlash(site.site)}/browse/${key}-${n}` : null;
+  }
+  if (!rules.repo || !COMMIT.test(token) || !/[0-9]/.test(token) || !/[a-f]/.test(token)) return null;
+  return `${trimmedSlash(rules.repo.url)}/${rules.repo.kind === 'github' ? 'commit/' : '-/commit/'}${token}`;
+}
+
+/**
+ * Finds the references in a line of terminal text under `rules`; null when
+ * the rules name nothing, so a terminal with no setting looks for nothing.
+ * The pattern only says where a reference may stand; `referenceFor` says
+ * whether it is one and what it opens.
+ */
+export function referenceMatcher(rules: ReferenceRules): ReferenceMatcher | null {
+  const keys = rules.jira.flatMap(j => j.projects).filter(k => KEY.test(k));
+  const forms = [
+    ...(keys.length ? [`(?:${keys.join('|')})-${NUMBER}`] : []),
+    ...(rules.repo ? [`(?:${SEGMENT}(?:/${SEGMENT})+)?[#!]${NUMBER}`, '[0-9a-f]{40}|[0-9a-f]{7,10}'] : []),
+  ];
+  if (!forms.length) return null;
+  const pattern = new RegExp(`${BEFORE}(?:${forms.join('|')})${AFTER}`, 'gu');
+  return text => {
+    const found: ReferenceLink[] = [];
+    for (const m of text.matchAll(pattern)) {
+      const url = referenceFor(m[0], rules);
+      if (url) found.push({ start: m.index, end: m.index + m[0].length, url });
+    }
+    return found;
+  };
+}
+
+const folderParts = (path: string) => path.replace(/\\/g, '/').replace(/\/+$/, '');
+
+/** The rules of a session's folder: every Jira site, and the repository of the longest folder that is the session's or above it. */
+export function rulesFor(cwd: string, settings: ReferenceSettings): ReferenceRules {
+  const at = folderParts(cwd);
+  const repo = settings.repos
+    .filter(r => { const f = folderParts(r.folder); return at === f || at.startsWith(`${f}/`); })
+    .sort((a, b) => folderParts(b.folder).length - folderParts(a.folder).length)[0];
+  return { jira: settings.jira, repo: repo ? { kind: repo.kind, url: repo.url } : null };
+}
