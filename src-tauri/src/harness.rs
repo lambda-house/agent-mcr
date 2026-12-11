@@ -2284,21 +2284,34 @@ impl Store {
         running.chain(restarting).collect()
     }
 
+    /// `keep_listed_of` for a list asked with every record already in the store
+    #[cfg(test)]
+    fn keep_listed(&mut self, ids: &BTreeSet<&str>) -> bool {
+        self.keep_listed_of(ids, |_| true)
+    }
+
     /// Keep what the runner still lists: a session's record and its cockpit
     /// part go with it, except while it is being restarted, when the new
     /// runner does not list it yet (MCR-251 S3). Whether anything went.
-    fn keep_listed(&mut self, ids: &BTreeSet<&str>) -> bool {
+    /// Only a record the store held before the runner was asked (`known`)
+    /// goes (MCR-322). A launch registers its record after the runner's
+    /// answer to its spawn; a list made before that spawn does not name the
+    /// session, and applied after the launch registered, it took the record
+    /// of a running session away: no supervisor, no profile, and nobody who
+    /// could task or end it.
+    fn keep_listed_of(&mut self, ids: &BTreeSet<&str>, known: impl Fn(&str) -> bool) -> bool {
         let restarting = &self.restarting;
         let before = self.sessions.len();
-        let gone: Vec<String> = self.sessions.keys().filter(|k| !ids.contains(k.as_str()) && !restarting.contains(*k)).cloned().collect();
+        let gone: Vec<String> = self.sessions.keys().filter(|k| !ids.contains(k.as_str()) && !restarting.contains(*k) && known(k)).cloned().collect();
         let now = now_ms();
         for id in &gone {
             self.remember_ended(id, now);
         }
-        let restarting = &self.restarting;
-        self.sessions.retain(|k, _| ids.contains(k.as_str()) || restarting.contains(k));
-        // What a forgotten session published for the cockpit goes with it
-        let parts = self.cockpit.keep(|id| ids.contains(id) || restarting.contains(id));
+        self.sessions.retain(|k, _| !gone.contains(k));
+        // What a forgotten session published for the cockpit goes with it;
+        // a part without a record goes as before
+        let (sessions, restarting) = (&self.sessions, &self.restarting);
+        let parts = self.cockpit.keep(|id| ids.contains(id) || restarting.contains(id) || (sessions.contains_key(id) && !known(id)));
         parts || self.sessions.len() != before
     }
 
@@ -5281,6 +5294,9 @@ impl Harness {
 
     /// Reconcile the store with the runner without building the enriched Live rows.
     fn runner_sessions(&self) -> Result<Vec<Value>, String> {
+        // Read before the runner is asked: a session that registers after
+        // this is not this list's to forget (MCR-322)
+        let known: BTreeSet<String> = lock(&self.store).sessions.keys().cloned().collect();
         let mut list = self.runner(json!({"op": "list"}))?;
         let infos = match list["sessions"].take() {
             Value::Array(infos) => infos,
@@ -5289,8 +5305,8 @@ impl Harness {
         let ids: BTreeSet<&str> = infos.iter().filter_map(|i| i["id"].as_str()).collect();
         // A session being restarted keeps its record while the runner has none
         // for it: a runner restart resumes it under a new id (MCR-251 S3)
-        if lock(&self.store).sessions.keys().any(|k| !ids.contains(k.as_str())) {
-            self.update(|s| s.keep_listed(&ids));
+        if lock(&self.store).sessions.keys().any(|k| !ids.contains(k.as_str()) && known.contains(k)) {
+            self.update(|s| s.keep_listed_of(&ids, |id| known.contains(id)));
         }
         // An exit the service did not hear of (it was down, or restarting): the list says so
         let ended: Vec<&str> = {
@@ -22819,6 +22835,131 @@ mod tests {
         s.restarting.insert("live".into());
         s.keep_listed(&BTreeSet::new());
         assert!(s.sessions.contains_key("live") && !s.ended.contains_key("live"));
+    }
+
+    /// MCR-322: a list the runner made before a session's spawn does not
+    /// name it. Applied after the launch registered the session, it took
+    /// the record of a running executor away: its lead could not follow,
+    /// task or end it. Only a record the store held before the runner was
+    /// asked goes with a list
+    #[test]
+    fn a_runner_list_made_before_a_launch_does_not_forget_its_session() {
+        let mut s = Store::default();
+        let row = |up: Option<&str>| Tracked { profile: "claude".into(), state: "working".into(), role: "executor".into(), supervisor: up.map(str::to_owned), created_by: up.map(str::to_owned), ..Tracked::default() };
+        s.sessions.insert("lead".into(), row(None));
+        s.sessions.insert("left".into(), Tracked { agent_session: Some("conv-left".into()), ..row(Some("lead")) });
+        // What the poll reads before it asks the runner
+        let known: BTreeSet<String> = s.sessions.keys().cloned().collect();
+        // The runner makes its list here: "left" is gone from it, "new" is
+        // not spawned yet. Then the launch of "new" registers its record
+        let listed = BTreeSet::from(["lead"]);
+        s.sessions.insert("new".into(), row(Some("lead")));
+        for id in ["left", "new", "nobody"] {
+            s.cockpit.parts.insert(id.into(), crate::cockpit::Part::default());
+        }
+        assert!(s.keep_listed_of(&listed, |id| known.contains(id)));
+        s.trim();
+        let held: Vec<&str> = s.sessions.keys().map(String::as_str).collect();
+        assert_eq!(held, ["lead", "new"]);
+        let new = &s.sessions["new"];
+        assert_eq!((new.supervisor.as_deref(), new.created_by.as_deref(), new.role.as_str()), (Some("lead"), Some("lead"), "executor"));
+        assert!(s.under("lead", "new") && s.executors("lead") == ["new"] && s.started_by("lead", "new").is_ok());
+        // The one the store held before the list goes as ever, and is remembered (MCR-403)
+        assert_eq!(s.former_of("conv-left"), ["left"]);
+        // Its cockpit part stays with it; one without a record goes, as that of the session that left
+        assert_eq!(s.cockpit.parts.keys().map(String::as_str).collect::<Vec<_>>(), ["new"]);
+        // Nothing more for the same list to take
+        assert!(!s.keep_listed_of(&listed, |id| known.contains(id)));
+        // A list asked after it registered is the truth about it
+        let known: BTreeSet<String> = s.sessions.keys().cloned().collect();
+        assert!(s.keep_listed_of(&listed, |id| known.contains(id)));
+        assert!(!s.sessions.contains_key("new") && !s.cockpit.parts.contains_key("new"));
+    }
+
+    /// MCR-322, through the service: a poll's list that the runner made
+    /// before an `executor_create` spawned its session, and that the poll
+    /// applies after the launch registered it. The executor stays the
+    /// creator's, with its profile, role and first task
+    #[test]
+    #[cfg(unix)]
+    fn executor_create_keeps_its_session_when_an_earlier_runner_list_is_applied_late() {
+        let dir = socket_test_dir("mcr-322-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dunce::canonicalize(&dir).unwrap().display().to_string();
+        let listener = Listener::bind(dir.join("runner.sock")).unwrap();
+        let h = Arc::new(Harness::open(&dir));
+        h.update(|s| {
+            s.sessions.insert("lead".into(), Tracked { profile: "claude".into(), state: "idle".into(), cwd: cwd.clone(), ..Tracked::default() });
+        });
+        // The next list is the poll's: made when it is asked, answered late
+        let hold = Arc::new(AtomicBool::new(false));
+        let (made, list_made) = std::sync::mpsc::channel();
+        let (service, folder, holding) = (h.clone(), cwd.clone(), hold.clone());
+        let server = std::thread::spawn(move || {
+            let mut spawned = Vec::<Value>::new();
+            let mut late: Option<(Stream, Value)> = None;
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let out = match req["op"].as_str().unwrap() {
+                    "stop-test" => break,
+                    "hello" => json!({"protocol": runner::PROTOCOL}),
+                    "list" => {
+                        let mut sessions = vec![json!({"id": "lead", "cwd": folder, "meta": {"profile": "claude"}})];
+                        sessions.extend(spawned.iter().cloned());
+                        let list = json!({ "sessions": sessions });
+                        if holding.swap(false, Ordering::SeqCst) {
+                            late = Some((stream, list));
+                            made.send(()).unwrap();
+                            continue;
+                        }
+                        list
+                    }
+                    "spawn" => {
+                        let id = req["id"].as_str().unwrap().to_string();
+                        spawned.push(json!({"id": id, "cwd": req["cwd"], "meta": req["meta"]}));
+                        writeln!(stream, "{}", json!({})).unwrap();
+                        // The launch registers its session; only then does the earlier list reach the poll
+                        if let Some((mut poll, list)) = late.take() {
+                            let by = Instant::now() + Duration::from_secs(10);
+                            while !lock(&service.store).sessions.contains_key(&id) && Instant::now() < by {
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            writeln!(poll, "{list}").unwrap();
+                        }
+                        continue;
+                    }
+                    "write" | "forget" | "signal" => json!({}),
+                    "snapshot" => json!({"ok": true, "len": 0}),
+                    other => panic!("unexpected runner call {other}"),
+                };
+                writeln!(stream, "{out}").unwrap();
+            }
+        });
+        let out = std::thread::scope(|scope| {
+            hold.store(true, Ordering::SeqCst);
+            let poll = scope.spawn(|| h.runner_sessions().map(|_| ()));
+            list_made.recv_timeout(Duration::from_secs(10)).expect("the runner made the poll's list");
+            let out = h.agent_tool("lead", "executor_create", &json!({"profile": "lead@lead", "name": "worker", "role": "builds it", "task": "Say hello"}));
+            poll.join().unwrap().expect("the poll applied its list");
+            out.unwrap()
+        });
+        let id = out["id"].as_str().unwrap().to_string();
+        {
+            let store = lock(&h.store);
+            let t = store.sessions.get(&id).expect("the store holds the session executor_create started");
+            assert_eq!((t.supervisor.as_deref(), t.created_by.as_deref(), t.name.as_str(), t.role.as_str()), (Some("lead"), Some("lead"), "worker", "builds it"));
+            assert_eq!(t.agent_profile.as_ref().map(|r| r.id.as_str()), Some("lead@lead"));
+            let task = &store.tasks[out["task"].as_str().unwrap()];
+            assert_eq!((task.session.as_str(), task.by.as_str()), (id.as_str(), "lead"));
+        }
+        // What the lead was answered names the profile, and the executor is its to follow
+        assert_eq!(out["agentProfile"]["id"], "lead@lead", "{out}");
+        assert_eq!(h.mine("lead", &id).as_deref(), Ok(id.as_str()));
+        stop_test_runner(&dir, server);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

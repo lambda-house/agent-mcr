@@ -72,6 +72,10 @@
 - Before you update, **What's new** shows what the newer version brings, from the copy of the changelog in the Homebrew tap, which `brew update` already fetched. Agent MCR sends no request of its own. A tap without the copy (releases before this one) still links to the release page.
 - A release's page on GitHub now leads with that version's changelog.
 
+### Fixes
+
+- An executor that `executor_create` started is no longer left without its record. A list of sessions asked for just before its start could take the record away: the session then ran with no supervisor, role or state, its lead could not follow, task or end it, and its own reports were refused (MCR-322).
+
 ## Agent MCR 0.3.2 (2026-12-09)
 
 ### Sessions
