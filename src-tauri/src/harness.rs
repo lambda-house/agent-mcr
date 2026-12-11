@@ -17180,7 +17180,7 @@ mod tests {
         assert_eq!(lock(&h.store).tasks.len(), 2);
         assert_eq!(state(&first), ("working".to_string(), 0));
         let answer = WorkRig::read(&h, &w.signed());
-        assert!(answer["bound"]["w-1"]["named"][0]["session"] == "lead" && answer["bound"]["w-2"]["named"].as_array().map_or(true, |n| n.is_empty()), "{answer}");
+        assert!(answer["bound"]["w-1"]["named"][0]["session"] == "lead" && answer["bound"]["w-2"]["named"].as_array().is_none_or(|n| n.is_empty()), "{answer}");
         drop(h);
         drop(runner);
         let _ = std::fs::remove_dir_all(&dir);
