@@ -2,6 +2,8 @@
 
 **Agent Mission Control Room.** A local harness for a group of coding agents on macOS or Windows.
 
+![Agent MCR's Live view: the sessions of one folder with their state, context size and cost on the left, a session's terminal in the middle, and its Usage pane with context, cache, tokens and tool calls on the right](docs/images/live.png)
+
 - **Sessions.** The Claude Code and Codex sessions on this machine: active and inactive, who started whom, models, tokens, tool calls, and ticket mentions.
 - **Live.** Claude Code, Codex, Qwen Code and shell terminals running inside the app. They keep running when the app quits. Each shows what it is doing (working, idle, waiting for you), and the ones waiting for you are listed on top and raise a macOS notification. An earlier Claude Code, Codex or Qwen Code session can be resumed here.
 - **Supervisor.** A Supervisor session in the app, or an outside agent you allowed, creates and resumes sessions, gives them tasks and follows the results through an MCP server (below). It cannot answer permission prompts: those are yours.
@@ -9,7 +11,13 @@
 - **Documents.** The agents' own Markdown (instructions, rules, memory, plans, skills) by the folder their sessions work in, with what changed since you last read it.
 - **Planned.** A dependency graph, a git worktree per session, and memory shared between agents.
 
-How it is built: [ARCHITECTURE.md](ARCHITECTURE.md). The design it grows towards and its decisions: [docs/AGENT_HARNESS_DESIGN.md](docs/AGENT_HARNESS_DESIGN.md).
+## How it is built
+
+![Agent MCR's architecture: the app (a Tauri 2 window with a React webview over Rust commands), the harness service with the agent contract, the roles and the tools between sessions, the runner with the hosted sessions, and teob memory shared by the agents](docs/images/architecture.svg)
+
+A solid frame is built, a dashed one is a preview behind a feature flag ([docs/FEATURES.md](docs/FEATURES.md)), and a dotted one is planned or in review.
+
+The parts in detail: [ARCHITECTURE.md](ARCHITECTURE.md). The design it grows towards and its decisions: [docs/AGENT_HARNESS_DESIGN.md](docs/AGENT_HARNESS_DESIGN.md).
 
 ## Status
 
