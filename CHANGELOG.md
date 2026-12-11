@@ -72,6 +72,12 @@
 - Before you update, **What's new** shows what the newer version brings, from the copy of the changelog in the Homebrew tap, which `brew update` already fetched. Agent MCR sends no request of its own. A tap without the copy (releases before this one) still links to the release page.
 - A release's page on GitHub now leads with that version's changelog.
 
+### Agents working together
+
+- A question that a peer has read and not yet answered is no longer the first message to go when the message store is full (2,000 messages). Before, any new message could then remove it: the peer's `reply` failed with "No message", and the session that asked got no answer. Such a question now stays while both sessions run; older messages go first, read ones before unread ones (MCR-302).
+- A message is no longer lost as read when an agent's client gives up on a waiting call (`listen`, or `ask` with `wait`) before the answer arrives, for example at the client's own time limit for one tool call. When the client says that it gave up before the answer came, or when the answer cannot be handed over at all, the message is unread again and the session is told of it as usual. This holds for sessions started after the update. A client that drops an answer without saying so is not noticed; `listen` with `reply_to` still returns a reply that was already read (MCR-300).
+- The peer guide names the default time limits for one tool call: 60 seconds in Codex, 600 in Qwen Code. Claude Code has none below the 600 seconds a wait may last.
+
 ## Agent MCR 0.3.2 (2026-12-09)
 
 ### Sessions
