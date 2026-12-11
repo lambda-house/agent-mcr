@@ -1611,36 +1611,133 @@ pub fn ensure_unit(socket: &Path, unit: &Unit, protocol: u32) -> Result<Value, S
 
 /// `ensure_unit`, whole by `by`: every connect and hello ends by it, and
 /// by `HELLO_WAIT` from its start, however slowly the answer comes, and its
-/// socket with it (MCR-407 review rounds 9 and 10, P2). Only a start
-/// (`launchctl`) has no deadline of its own
+/// socket with it (MCR-407 review rounds 9 and 10, P2). So does the wait
+/// for a start: the consent is read and the unit started on a thread of
+/// its own, one start per socket at a time, and the caller waits for it
+/// until `by` at most (MCR-448); `launchctl` itself has no deadline
 pub fn ensure_unit_by(socket: &Path, unit: &Unit, protocol: u32, by: Instant) -> Result<Value, String> {
-    let hello = |socket: &Path| -> Result<Value, String> {
-        let deadline = (Instant::now() + crate::launch_gate::HELLO_WAIT).min(by);
-        let mut stream = ipc::connect_by(socket, deadline).map_err(|e| format!("Runner unavailable: {e}"))?;
-        ipc::write_line_by(&mut stream, &json!({"op": "hello"}), deadline).map_err(|e| format!("Runner: {e}"))?;
-        // A buffer at a time: the connection goes with this line (review round 10, P3-7)
-        let line = ipc::read_buffered_line_by(&mut BufReader::new(stream), deadline, 64 * 1024).map_err(|e| format!("Runner: {e}"))?;
-        let reply: Value = serde_json::from_slice(&line).map_err(|_| "Invalid runner reply")?;
-        match reply["error"].as_str() {
-            Some(e) => Err(e.to_string()),
-            None => Ok(reply),
+    let (owned, (label, flag, name)) = (socket.to_path_buf(), (unit.label, unit.flag, unit.name));
+    let starting = move || {
+        if owned.parent().and_then(consent) != Some(true) {
+            return Err(NOT_ALLOWED.to_string());
         }
+        start(&owned, &Unit { label, flag, name })
     };
-    if let Ok(h) = hello(socket) {
-        return check_protocol(h, unit, protocol);
-    }
     // Before anything is read or written about consent: another folder has no say over the units
-    if !may_manage(socket) || socket.parent().and_then(consent) != Some(true) {
+    ensure_with(socket, unit.name, by, |deadline| hello_by(socket, deadline), may_manage(socket), starting).and_then(|h| check_protocol(h, unit, protocol))
+}
+
+/// Why a unit's hello did not come
+enum Missed {
+    /// The connect ran out of time: a listener holds the path whose queue
+    /// is full (Linux; macOS refuses such a connect at once)
+    Busy(String),
+    /// Anything else: no listener, a refusal, a late or wrong answer
+    Other(String),
+}
+
+/// A unit's `hello` on `socket`, whole by `deadline`
+fn hello_by(socket: &Path, deadline: Instant) -> Result<Value, Missed> {
+    let mut stream = ipc::connect_by(socket, deadline).map_err(|e| {
+        let why = format!("Runner unavailable: {e}");
+        if e == ipc::LATE { Missed::Busy(why) } else { Missed::Other(why) }
+    })?;
+    let other = |e: String| Missed::Other(format!("Runner: {e}"));
+    ipc::write_line_by(&mut stream, &json!({"op": "hello"}), deadline).map_err(other)?;
+    // A buffer at a time: the connection goes with this line (review round 10, P3-7)
+    let line = ipc::read_buffered_line_by(&mut BufReader::new(stream), deadline, 64 * 1024).map_err(other)?;
+    let reply: Value = serde_json::from_slice(&line).map_err(|_| Missed::Other("Invalid runner reply".into()))?;
+    match reply["error"].as_str() {
+        Some(e) => Err(Missed::Other(e.to_string())),
+        None => Ok(reply),
+    }
+}
+
+/// `ensure_unit_by`'s steps, with its hello (`hello`, given its deadline),
+/// whether this process may manage the unit (`manage`) and its start
+/// (`start`, the consent and the start) given
+fn ensure_with(socket: &Path, name: &str, by: Instant, hello: impl Fn(Instant) -> Result<Value, Missed>, manage: bool, start: impl FnOnce() -> Result<(), String> + Send + 'static) -> Result<Value, String> {
+    let ask = || hello((Instant::now() + crate::launch_gate::HELLO_WAIT).min(by));
+    let mut tried = ask();
+    // A connect that ran out of time met a listener that holds the path: a
+    // unit started beside it could not take the path, and on Linux its own
+    // startup probe would wait on that listener, one more process each time.
+    // That listener is asked again until `by`, and nothing is started (MCR-449)
+    while matches!(tried, Err(Missed::Busy(_))) && Instant::now() < by {
+        tried = ask();
+    }
+    let why = match tried {
+        Ok(h) => return Ok(h),
+        Err(Missed::Busy(why)) => return Err(why),
+        Err(Missed::Other(why)) => why,
+    };
+    if !manage {
         return Err(NOT_ALLOWED.into());
     }
-    start(socket, unit)?;
+    // No time left, no start: the hello may have taken it all (MCR-448)
+    if Instant::now() >= by {
+        return Err(why);
+    }
+    started_by(socket, name, by, start)?;
     let deadline = (Instant::now() + START_WAIT).min(by);
     loop {
-        match hello(socket) {
-            Ok(h) => return check_protocol(h, unit, protocol),
-            Err(e) if Instant::now() >= deadline => return Err(format!("The {} did not start: {e}", unit.name)),
+        match ask() {
+            Ok(h) => return Ok(h),
+            Err(Missed::Busy(e) | Missed::Other(e)) if Instant::now() >= deadline => return Err(format!("The {name} did not start: {e}")),
             Err(_) => std::thread::sleep(Duration::from_millis(100)),
         }
+    }
+}
+
+/// A start under way, and how it went once it is over
+#[derive(Default)]
+struct Start {
+    done: Mutex<Option<Result<(), String>>>,
+    over: std::sync::Condvar,
+}
+
+/// The starts under way, by socket
+static STARTING: Mutex<BTreeMap<PathBuf, Arc<Start>>> = Mutex::new(BTreeMap::new());
+
+/// `start` run on a thread of its own, unless a start for `socket` is
+/// already under way, whose end is then waited for instead: one start at a
+/// time, however many ask. The caller waits until `by` at most; a start
+/// still under way then is left to end by itself (MCR-448)
+fn started_by(socket: &Path, name: &str, by: Instant, start: impl FnOnce() -> Result<(), String> + Send + 'static) -> Result<(), String> {
+    let (it, new) = {
+        let mut starting = lock(&STARTING);
+        match starting.get(socket) {
+            Some(it) => (it.clone(), false),
+            None => {
+                let it = Arc::new(Start::default());
+                starting.insert(socket.to_path_buf(), it.clone());
+                (it, true)
+            }
+        }
+    };
+    if new {
+        let (ending, path) = (it.clone(), socket.to_path_buf());
+        let spawned = std::thread::Builder::new().name("unit-start".into()).spawn(move || {
+            let result = start();
+            lock(&STARTING).remove(&path);
+            *lock(&ending.done) = Some(result);
+            ending.over.notify_all();
+        });
+        if let Err(e) = spawned {
+            lock(&STARTING).remove(socket);
+            return Err(format!("Cannot start the {name}: {e}"));
+        }
+    }
+    let mut done = lock(&it.done);
+    loop {
+        if let Some(result) = done.as_ref() {
+            return result.clone();
+        }
+        let left = by.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(format!("The {name} is still being started"));
+        }
+        done = it.over.wait_timeout(done, left).unwrap_or_else(|e| e.into_inner()).0;
     }
 }
 
@@ -1820,6 +1917,139 @@ mod tests {
         let dir = crate::ipc::test_socket_dir(&format!("amcr-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir.join("r.sock")
+    }
+
+    /// `ensure_with` on a thread of its own, its answer awaited for `bound`:
+    /// a caller that waits on a start without end fails here, not hangs
+    fn ensure_in(bound: Duration, ensure: impl FnOnce() -> Result<Value, String> + Send + 'static) -> Result<Value, String> {
+        let (told, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = told.send(ensure());
+        });
+        answer.recv_timeout(bound).expect("the caller still waits")
+    }
+
+    const LATE_HELLO: &str = "Runner unavailable: no answer in time";
+
+    /// MCR-448: a hello that took all the time leaves no start; a start
+    /// that does not end (a `launchctl` that never returns) holds its caller
+    /// until its deadline and no longer, and an ask meanwhile waits for that
+    /// start instead of starting another. Once it ends, the next ask starts again
+    #[test]
+    fn a_start_is_waited_for_until_the_deadline_and_never_doubled() {
+        let socket = temp_socket("start-bound");
+        let starts = Arc::new(AtomicUsize::new(0));
+        let counting = |starts: &Arc<AtomicUsize>| {
+            let starts = starts.clone();
+            move || {
+                starts.fetch_add(1, Ordering::SeqCst);
+                Ok::<(), String>(())
+            }
+        };
+        let gone = |_: Instant| -> Result<Value, Missed> { Err(Missed::Other("Runner unavailable: no listener".into())) };
+        let late = |deadline: Instant| -> Result<Value, Missed> {
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            Err(Missed::Other("Runner: no answer in time".into()))
+        };
+        // The hello took the whole budget: nothing is started, and its reason is told
+        let (path, start) = (socket.clone(), counting(&starts));
+        let told = ensure_in(Duration::from_secs(5), move || ensure_with(&path, "test unit", Instant::now() + Duration::from_millis(200), late, true, start));
+        assert_eq!(told.unwrap_err(), "Runner: no answer in time");
+        assert_eq!(starts.load(Ordering::SeqCst), 0, "started with no time left");
+
+        // A start that does not end
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (path, counted) = (socket.clone(), starts.clone());
+        let begun = Instant::now();
+        let told = ensure_in(Duration::from_secs(5), move || {
+            ensure_with(&path, "test unit", Instant::now() + Duration::from_millis(300), gone, true, move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let _ = held.recv_timeout(Duration::from_secs(30));
+                Ok(())
+            })
+        });
+        assert_eq!(told.unwrap_err(), "The test unit is still being started");
+        assert!(begun.elapsed() < Duration::from_secs(2), "past the deadline: {:?}", begun.elapsed());
+        // Asked again while it is under way: that start is waited for, no other begun
+        let (path, start) = (socket.clone(), counting(&starts));
+        let told = ensure_in(Duration::from_secs(5), move || ensure_with(&path, "test unit", Instant::now() + Duration::from_millis(300), gone, true, start));
+        assert_eq!(told.unwrap_err(), "The test unit is still being started");
+        assert_eq!(starts.load(Ordering::SeqCst), 1, "a second start beside the first");
+
+        // It ends: the next ask starts the unit again, and waits for its hello
+        release.send(()).unwrap();
+        let over = Instant::now() + Duration::from_secs(5);
+        while lock(&STARTING).contains_key(&socket) {
+            assert!(Instant::now() < over, "the start did not end");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (path, start) = (socket.clone(), counting(&starts));
+        let told = ensure_in(Duration::from_secs(5), move || ensure_with(&path, "test unit", Instant::now() + Duration::from_millis(300), gone, true, start));
+        assert!(told.unwrap_err().starts_with("The test unit did not start"));
+        assert_eq!(starts.load(Ordering::SeqCst), 2);
+    }
+
+    /// MCR-449: a connect that ran out of time met a listener that holds
+    /// the path (its queue full): that listener is asked again, and no unit
+    /// is started beside it, also when it stays full until the deadline
+    #[test]
+    fn a_full_listener_is_asked_again_and_nothing_is_started() {
+        let socket = temp_socket("busy");
+        let (starts, asked) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (path, counted, asking) = (socket.clone(), starts.clone(), asked.clone());
+        // Full twice, then it answers
+        let told = ensure_in(Duration::from_secs(5), move || {
+            let busy_then = move |_: Instant| match asking.fetch_add(1, Ordering::SeqCst) {
+                0 | 1 => Err(Missed::Busy(LATE_HELLO.into())),
+                _ => Ok(json!({"protocol": PROTOCOL})),
+            };
+            ensure_with(&path, "test unit", Instant::now() + Duration::from_secs(4), busy_then, true, move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+        });
+        assert_eq!(told.unwrap()["protocol"], PROTOCOL);
+        assert_eq!((asked.load(Ordering::SeqCst), starts.load(Ordering::SeqCst)), (3, 0));
+        // Full until the deadline
+        let (path, counted) = (socket.clone(), starts.clone());
+        let begun = Instant::now();
+        let told = ensure_in(Duration::from_secs(5), move || {
+            let busy = |deadline: Instant| -> Result<Value, Missed> {
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(50)));
+                Err(Missed::Busy(LATE_HELLO.into()))
+            };
+            ensure_with(&path, "test unit", Instant::now() + Duration::from_millis(300), busy, true, move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+        });
+        assert_eq!(told.unwrap_err(), LATE_HELLO);
+        assert!(begun.elapsed() < Duration::from_secs(2), "past the deadline: {:?}", begun.elapsed());
+        assert_eq!(starts.load(Ordering::SeqCst), 0, "a unit started beside a full listener");
+    }
+
+    /// MCR-449 on a real socket: on Linux a connect to a listener whose
+    /// queue is full runs out of time, and is told apart (`Missed::Busy`);
+    /// `ensure_unit_by` then answers that, not the consent (a test may
+    /// manage no unit) it would ask before a start. macOS refuses such a
+    /// connect at once: no listener answered
+    #[test]
+    #[cfg(unix)]
+    fn a_connect_to_a_full_listener_is_told_apart() {
+        let socket = temp_socket("full");
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let full = ipc::test_full_listener(&socket);
+        let missed = hello_by(&socket, Instant::now() + Duration::from_millis(300));
+        if cfg!(target_os = "linux") {
+            assert!(matches!(missed, Err(Missed::Busy(ref why)) if why == LATE_HELLO));
+            let path = socket.clone();
+            let told = ensure_in(Duration::from_secs(5), move || ensure_unit_by(&path, &RUNNER, PROTOCOL, Instant::now() + Duration::from_millis(300)));
+            assert_eq!(told.unwrap_err(), LATE_HELLO);
+        } else {
+            assert!(matches!(missed, Err(Missed::Other(_))));
+        }
+        drop(full);
+        let _ = std::fs::remove_dir_all(socket.parent().unwrap());
     }
 
     #[test]
