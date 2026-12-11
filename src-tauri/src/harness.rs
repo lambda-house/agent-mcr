@@ -16481,14 +16481,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A source file's text as the compiler reads it. `include_str!` keeps
+    /// the bytes of the checkout, and a Windows checkout has CRLF line
+    /// endings (the repository has no `.gitattributes`); the compiler turns
+    /// each CRLF into LF, so literals in the code never hold a CR
+    fn as_compiled(text: &str) -> String {
+        text.replace("\r\n", "\n")
+    }
+
+    /// The code of a source file above its tests module, in either line ending
+    fn above_tests(source: &str) -> String {
+        let text = as_compiled(source);
+        let at = text.find("\n#[cfg(test)]\nmod tests").expect("a tests module");
+        text[..at].to_string()
+    }
+
+    /// The cut of a source file does not depend on its line endings: a
+    /// CRLF copy gives what the LF copy gives
+    #[test]
+    fn a_source_cut_is_the_same_in_either_line_ending() {
+        let lf = "fn a() {}\n\n#[cfg(test)]\nmod tests {\n    fn b() {}\n}\n";
+        let crlf = lf.replace('\n', "\r\n");
+        assert_eq!(above_tests(lf), "fn a() {}\n");
+        assert_eq!(above_tests(&crlf), above_tests(lf));
+        assert_eq!(as_compiled(&crlf).matches("fn ").count(), 2);
+    }
+
     /// MCR-427 review r3, P2-1: one helper takes the sign-in for refs
     /// (`Harness::enter`), and only the entrances call it, each as it reads
     /// the frame; below them nothing reads the sign-in but the Work read's
-    /// own gate. A new reader or a new door fails here, to be looked at
+    /// own gate. A new reader or a new door fails here, to be looked at. It
+    /// reads the source as checked out here and as a CRLF copy, as a Windows
+    /// checkout holds it
     #[test]
     fn refs_are_stamped_only_at_an_entrance() {
         let source = include_str!("harness.rs");
-        let code = &source[..source.find("\n#[cfg(test)]\nmod tests").unwrap()];
+        let crlf = as_compiled(source).replace('\n', "\r\n");
+        for text in [source, crlf.as_str()] {
+            stamped_only_at_an_entrance(&above_tests(text));
+        }
+        // The only other module that may make one is the one that defines it
+        assert_eq!(as_compiled(include_str!("refs.rs")).matches("Entered(").count(), 2, "the type and the body of `at_door`");
+    }
+
+    fn stamped_only_at_an_entrance(code: &str) {
         let mut within = "";
         let (mut enter, mut read, mut made) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         for line in code.lines() {
@@ -16518,8 +16554,6 @@ mod tests {
             let at = code.find(wrapper).unwrap();
             assert!(code[..at].trim_end().ends_with("#[cfg(test)]"), "{wrapper} is for tests only");
         }
-        // The only other module that may make one is the one that defines it
-        assert_eq!(include_str!("refs.rs").matches("Entered(").count(), 2, "the type and the body of `at_door`");
     }
 
     /// MCR-427 review r3, P2-2: a ref with a token's shape (the synthetic
