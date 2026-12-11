@@ -224,6 +224,16 @@ it('keeps the need choices of S1 clickable inside a track, with the recommended 
   expect(vi.mocked(harnessApi.cockpitAct).mock.calls).toEqual([['b1', 'branch', 11, 'choose', 1]]);
 });
 
+it('shows what a need is about as the text the session gave: no link, no button (MCR-427)', async () => {
+  vi.mocked(harnessApi.cockpit).mockResolvedValue({ ...doc, actions: [
+    { id: 'which', title: 'Which one?', kind: 'question', by: 'b1', track: 'store', where: { session: 'b1' }, risk: 'reversible', need: true, refs: ['demo/w-5', 'MCR-427', 'https://example.com/x'], updated: 11 },
+  ] });
+  await show();
+  const about = host.querySelector('[data-action="which"] .ck-refs')!;
+  expect(about.textContent).toBe('About demo/w-5, MCR-427, https://example.com/x');
+  expect(about.querySelector('a, button')).toBeNull();
+});
+
 it('opens a track to its items, with the lead as its row in the list', async () => {
   await show();
   expect(host.querySelector('.ck-track-body')).toBeNull();

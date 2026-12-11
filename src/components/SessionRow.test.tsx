@@ -3,7 +3,6 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { HostedRow, ProgramLine } from './SessionRow';
-import { formatAge } from '../utils/agent';
 import type { Hosted } from '../utils/harness';
 
 let root: Root; let host: HTMLDivElement;
@@ -75,14 +74,16 @@ it('draws the meters in their own column: working filled, done with a check, the
   expect(host.querySelector('.hs-board-mark')).toBeNull();
 });
 
-it('says a session\'s last work call as a dated event and what it named, as text with no link (MCR-427)', async () => {
+it('says what a session named it works on, as its own text with no link, and no work call (MCR-427)', async () => {
   const base = hosted();
-  const h = hosted({ lastWork: { ref: 'demo/w-5', verb: 'claim', at: now - 120_000, signIn: 'run-a:1' }, harness: { ...base.harness!, refs: ['jira:MCR-30', 'demo/w-4'] } });
+  // A row that still carried a work call (an older service) shows none of it: the Work pane is the one place for those
+  const h = hosted({ ...({ lastWork: { ref: 'demo/w-5', verb: 'claim', at: now - 120_000, signIn: 'run-a:1' } } as Partial<Hosted>), harness: { ...base.harness!, refs: ['jira:MCR-30', 'demo/w-4'] } });
   await act(async () => root.render(<HostedRow hosted={h} label="build"/>));
   const line = host.querySelector('.hs-work-refs')!;
-  expect(line.textContent).toBe(`last worked on demo/w-5 (claim, ${formatAge(now - 120_000)}) · on jira:MCR-30, demo/w-4`);
-  expect(line.textContent).not.toContain('holds');
-  expect(line.getAttribute('title')).toContain("Who holds it is memory's answer");
+  expect(line.textContent).toBe('on jira:MCR-30, demo/w-4');
+  expect(host.textContent).not.toContain('demo/w-5');
+  expect(host.textContent).not.toContain('last worked');
+  expect(line.getAttribute('title')).toBe('Named by its last task, report or wait: jira:MCR-30, demo/w-4');
   expect(line.querySelector('a, button')).toBeNull();
   // Nothing named, nothing drawn; an ended session shows none
   await act(async () => root.render(<HostedRow hosted={hosted()} label="build"/>));

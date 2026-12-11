@@ -34,10 +34,12 @@ import '../styles/work.css';
 // project is read until one is chosen again. The service keeps answers per
 // sign-in (`work.rs`).
 //
-// MCR-427: `bound` names this app's sessions behind an item (memory's claim,
-// the last work call, the refs that name it). The service recorded it under
-// the sign-in the answer carries and joins only that sign-in's records, so it
-// is dropped with the rows at a change. Shown as text, never as a link.
+// MCR-427: `bound` names this app's sessions behind an item (the last work
+// call one of them made, the sessions whose refs name it). This answer is the
+// one door what the service observed leaves by: it joins only records of the
+// sign-in the rows were read under, and a read across a change of sign-in is
+// `changed` with no rows, which drops the project as above. Shown as text,
+// never as a link.
 
 const err = (e: unknown) => e instanceof Error ? e.message : String(e);
 const READ_EVERY_MS = 30_000;
