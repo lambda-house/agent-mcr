@@ -531,6 +531,8 @@ textarea.hs-local-ids { resize: vertical; line-height: 1.4; }
 /* What a session registered that it waits for; a mark for parts that ship as a preview */
 .hs-wait { display: inline-flex; align-items: center; gap: 4px; color: var(--text-muted); font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hs-wait.overdue { color: var(--warn); }
+/* MCR-427: the work items a session holds or works on, text only */
+.hs-work-refs { display: block; color: var(--text-muted); font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hs-preview { padding: 0 4px; border: 1px solid var(--line); border-radius: 7px; color: var(--text-muted); font-size: 9px; font-weight: 500; }
 /* Feature channels (features.rs): a badge beside a feature's or an agent's name, the preset choice, a surface that is off */
 .hs-welcome-go .hs-preview, .hs-pill .hs-preview { margin-left: 4px; }

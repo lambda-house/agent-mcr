@@ -146,7 +146,7 @@ impl Cache {
 /// A project's name as the work tools take it (teob memory's `ProjectName`:
 /// lower-case letters, digits and `. _ -`, starting with a letter or digit,
 /// at most 40). Anything else is refused before memory is asked.
-fn project_ok(name: &str) -> bool {
+pub(crate) fn project_ok(name: &str) -> bool {
     let b = name.as_bytes();
     !b.is_empty() && b.len() <= 40 && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit()) && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"._-".contains(c))
 }
@@ -385,9 +385,18 @@ fn within(until: Instant, call: impl FnOnce() -> Result<Value, Fail>) -> Result<
 /// of the service and its sign-in number. The number starts again at each
 /// start of the service, so the run is named too: two accounts on two runs
 /// never match
-fn identity(sign_in: u64) -> String {
-    static RUN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+pub(crate) fn identity(sign_in: u64) -> String {
     format!("{}:{sign_in}", RUN.get_or_init(crate::runner::random_id))
+}
+
+/// This run of the service, made once per process (`identity`; the service
+/// makes it as it opens, MCR-427)
+static RUN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Whether this process has made its run yet
+#[cfg(test)]
+pub(crate) fn run_made() -> bool {
+    RUN.get().is_some()
 }
 
 /// The sign-in the page binds a project it chooses to, before it keeps or
@@ -402,7 +411,7 @@ pub fn sign_in_now(memory: &Memory) -> Result<Value, String> {
 
 /// The answer for a read or a row under another sign-in than the page's: the
 /// page drops the project chosen under its own, its rows and its opened row
-fn rows_changed(project: &str) -> Value {
+pub(crate) fn rows_changed(project: &str) -> Value {
     json!({"state": "changed", "memory": DEFAULT_MEMORY, "project": project})
 }
 
