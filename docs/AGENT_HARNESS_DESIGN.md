@@ -28,6 +28,7 @@
 | D16 | **Proposed, awaits the owner's signature** (MCR-49 slice 1; the owner's go of 2026-11-18 and decisions of 2026-11-19 are in MCR-49 comments 15591 and 15805). Memory reaches sessions as a local MCP server, `mcr-memory`, that the harness service serves and registers for every session it starts, next to `mcr`. The server is a router of connected memories whose contract is the teob memory MCP tools, passed through unchanged; slice 1 has one backend, a remote memory service at the address the person enters (MCR-246: memory is a preview, off on a fresh install, and no address is built in; while it is off no session gets the server; an install that kept a sign-in to `mcp.memory.teob.cc` before keeps it and counts as on). Amends D3a for memory as D14 does for Slack: the operator signs in once (OAuth 2.1 with PKCE, loopback redirect) and the tokens are held on this Mac, in the macOS Keychain, by the service alone. No token reaches a session's configuration or environment. Replaces D3's gateway row for memory. Off until the operator connects it in the app after a native dialog; marked Preview. The server is not called `memory`, a common name for a person's own MCP server that ours would replace or share its pre-approval with (owner, 2026-11-19, MCR-80). `mcp__mcr-memory` is pre-approved for Claude sessions, and a call that names no memory goes to `mcr-agents` (owner, 2026-11-19). Parked with the harness work: a tool allow-list, pinned descriptions and a per-session identity sent to the memory service | proposed 2026-11-19 |
 | D17 | **Proposed, awaits the owner's signature** (MCR-177; the plan is MCR-177 comment 17319, the comparison of the stores MCR-101 comment 17318). Amends D14 and D16 for where the tokens are kept, and nothing else: the Slack tokens and the memory sign-in are held by the harness service alone in the system's secret store (`vault.rs`): the macOS Keychain, Windows Credential Manager (built with D13), and on Linux the desktop's Secret Service over D-Bus (gnome-keyring, KWallet, KeePassXC); never in a file. A store that is locked, refuses or does not answer is never taken for a missing token: the sign-in is kept and the reason is shown. On Linux the service never unlocks the keyring or raises a prompt, not even one the keyring asks for to confirm a write or a removal (that call is unavailable instead); the app unlocks it only on the person's action (Connect, Disconnect, Unlock keyring). Stated plainly: Credential Manager and the Secret Service keep no rule per program, so any program that runs as the person, agents included, can read the tokens while the store is unlocked; the Keychain's access list asks first (not verified for these items, MCR-91). D13's "Linux remains separately gated" stands: this gives Linux a store, not support | proposed 2026-11-26 |
 | D18 | **Proposed, awaits the owner's signature** (design of 2026-12-08, section "Agent profiles in the app"; continues MCR-126). Revision 3 (the owner's direction in the session of 2026-12-08): every role is an entry of one file `roles.yaml`, edited in the app in a form view and a YAML view; only the Supervisor role is fixed; the file is read as it is, with no approval, which replaces the approval by content hash of operator profile files. Every role still passes `profiles::check`, and no agent or supervisor tool writes a role. `auto` and `push = "feature-branches"` stay refused until a decision of their own (D18a, slice E4) and a security review | — |
+| D19 | **Proposed, awaits the owner's signature** (design of 2026-12-11, section "Work units"). Every project delivers through a work unit: a planner (a lead) builds an issue with subagents or implementer sessions, a validator that the harness starts outside the planner's lineage reviews each head, and the planner accepts the verdict against the unit's bar (no P1 or P2; P3s filed as issues), pushes, watches CI and merges to main. The owner approves the unit's charter once in the app (native dialog, digest in the secret store); without that approval, and for every lead outside a unit, `push: delivery` is lowered to none. Scope is the issues the unit was started for, plus follow-ups the planner files under them | — |
 
 ### What is built (revision 5)
 
@@ -1139,6 +1140,224 @@ E1 to E3 widen nothing a profile may hold. E1 is first so that the editor of E3 
 | `toml::to_string` of every valid profile parses back to the same struct | The editor's save | The round-trip test over every built-in and a profile with every field |
 | One build back is enough | The order E1 before E3 | The owner's answer to 1 |
 | A same-user program forging an approval is acceptable while a profile holds neither `auto` nor a push | No signed approval record | The security review before E4 |
+
+## Work units: one authorisation model for feature delivery (D19 proposed)
+
+**Status:** design of 2026-12-11, from the owner's direction in the session of that day. Nothing of it is built, and it has no issue yet. It builds on D18 (roles in `roles.yaml`), the delivering lead (MCR-136) and executors (D15). The owner answered three questions while it was being written; they are under "Decided". "Open for the owner" lists what is left.
+
+**Goal.** Every project on this Mac delivers features the same way, and the owner approves that way once, in advance, instead of typing "push" and "merge" in each session:
+
+1. A **planner** session takes one or more issues. It builds them itself with in-process subagents, or through implementer sessions it starts. It chooses between the two by how much it can run in parallel and how much context it can reuse.
+2. A **validator** session that the planner's lineage did not write reviews each head.
+3. The **planner** accepts the verdict against the unit's merge bar. It then pushes, opens or updates the pull request, watches CI and merges to main.
+
+A **work unit** is a named group of roles from `roles.yaml` together with the **charter** that says who may do what. The owner approves the charter once in the app. Each session the unit starts is a session of one of its roles, with that role's profile, pins and ceilings as today.
+
+### Why a unit, when a delivering lead exists already
+
+The delivering lead (`push: delivery`) already holds merge and push. Four things are missing to make it the standing model:
+
+| Gap today | Seen | The unit adds |
+|---|---|---|
+| `roles.yaml` is read with no approval (D18). Any agent can add `push: delivery` to a role with lead rules, and on Claude Code that role then merges without asking | D18, "No approval: what that changes" | A charter approved in the app. Without that approval, no session delivers |
+| "Its track's work only" is not written down anywhere. The owner names the scope in each session by hand | Release 0.4.1: four approved PRs each waited for a word typed in their author's session (11 Dec) | The unit's scope: the issues it was started for, recorded by the harness |
+| A validator the lead started is in the lead's lineage. When the lead writes code itself (with subagents, or by merging main into a branch), that validator's APPROVE is not independent | PR #110, e2056a0: the lead's own validator flagged this itself (11 Dec) | The harness starts every validator of a unit outside the planner's lineage |
+| The merge bar ("an APPROVE") is stricter than the bar the owner has set PR by PR since 10 Dec: no P1 or P2, P3s as follow-ups | #91 (36 rounds), #92 | The bar is a field of the charter, with a limit on review rounds |
+
+### The schema
+
+`roles.yaml` gains two top-level maps, `units` and `projects`. Roles stay as they are.
+
+```yaml
+roles:
+  lead: { rules: lead, agent: claude, permissions: { push: delivery, deny_sets: [force-push] }, … }
+  implementer: { rules: implementer, … }
+  implementer-codex: { rules: implementer, … }
+  validator-claude: { rules: validator, … }
+  validator: { rules: validator, … }
+
+units:
+  delivery:                         # the name; lower-case letters, digits and -
+    label: Feature delivery
+    default: true                   # the unit for a project that names none; at most one
+    planner: lead                   # a role with rules: lead
+    builders: [implementer, implementer-codex]  # roles the planner may start as executors
+    subagents: true                 # the planner may build with in-process subagents
+    validators: [validator-claude, validator]   # roles the harness starts for a review, in this order of choice
+    delivery:
+      by: planner                   # planner | owner (owner: everything as today; the planner asks for each word)
+      base: main
+      merge: merge                  # merge | squash | rebase: the one `gh pr merge` form the launch allows
+      bar: no-p1-p2                 # approve | no-p1-p2
+      followups: file               # every P3 left at the merge is filed as an issue first, named in the merge comment
+      ci: all                       # all: every check on the head passed and none is pending; or a list of check names
+      max_rounds: 8                 # after this many review rounds without acceptance, the planner asks the owner
+    limits:
+      max_builders: 4               # executors at once, below the planner role's own max_executors
+      max_followups: 5              # follow-up issues the planner may add to its own scope
+
+projects:                           # optional: per repository, what differs from the default unit
+  agent-mcr:
+    repo: lambda-house/agent-mcr    # owner/name on GitHub; the harness reads origin from the checkout to match it
+    unit: delivery
+    ci: [check, windows]            # overrides the unit's ci for this repository
+```
+
+| Part | Rule (checked by `units::check`, like `profiles::check`) |
+|---|---|
+| `planner` | A role in the file with `rules: lead`. With `delivery.by: planner`, its `permissions.push` must be `delivery`. With `by: owner`, it must be `none` |
+| `builders` | Roles with `rules: implementer` (or none). Never a role that delivers |
+| `subagents` | `false` tells the planner to build through `builders` only. The harness cannot see in-process subagents, so this rule lives in the role guide. Validation is independent either way (below) |
+| `validators` | Roles with `rules: validator` and `worktree: scratch`. At least one. A unit with `by: planner` and no validator is refused |
+| `delivery.bar` | `approve`: a verdict of approve, no findings left. `no-p1-p2`: approve, or a verdict whose remaining findings are all P3 |
+| `delivery.followups` | `file` is the only value in U1: with `bar: no-p1-p2`, each P3 left becomes an issue before the merge |
+| `delivery.ci` | `all`, or check names (letters, digits, `-`, `_`, space; at most 16) |
+| `delivery.max_rounds` | 1 to 30 |
+| `projects.<name>.repo` | `owner/name`. A checkout whose `origin` matches it gets this entry, and any other checkout gets the default unit. A `projects` entry may change `unit` and `ci` only |
+| `units` | At most 16; at most one with `default: true` |
+
+A unit names roles, so one role can serve several units. Deleting a role that a unit names is refused in the form, and the YAML view shows that refusal at its line.
+
+### The charter, and its approval in advance
+
+The **charter** is what the owner approves. It holds, in a fixed canonical order:
+
+- each unit's own fields (`units.<name>`), and every `projects` entry;
+- for each role a unit names: `rules`, `agent`, `permissions` and `limits`.
+
+It leaves out labels, summaries, definitions, skills, models and efforts. A change to those does not ask for a new approval. The D18 change notice still shows them.
+
+**Approval.** Settings → Units shows each unit as a fixed text in plain sentences: "The planner (Lead, Claude Code) may push branches and merge pull requests into main for the issues it was started for, when an independent validator's verdict on that exact head has no P1 or P2 finding, every P3 is filed as an issue, and every check passed. It may never force-push, push a tag, build, release, deploy or restart." The text also lists the projects and their checks. **Approve** opens a native dialog that names the charter's digest. The app then calls the op `units_approve`. That op is accepted from the app only, as `roles_saved` is: the service reads the file itself, computes the charter digest and keeps it in the secret store (`units::mark_approved`, beside `roles::mark_known`). The app sends no digest.
+
+**At every launch of a unit member**, the service computes the charter's digest from the file as it reads it and compares it with the stored one:
+
+- When they match, the planner launches with `push: delivery` and the unit's allow rules for the merge form.
+- When they do not, or the secret store does not answer, the planner launches lowered to `push: none` and recorded with `undelivered: charter not approved`. Its row says so and the Units screen shows what changed. The unit still runs: planner, builders and validators work as before, and the planner asks for push and merge as owner words, exactly as today.
+- **A lead outside a unit no longer delivers.** From U1, `push: delivery` takes effect only for the planner of an approved unit. Every other launch of such a role is lowered with `undelivered: no unit`. The delivery right then rests on the approval alone, not on a role field any agent can write.
+
+Stated plainly: on macOS another program cannot change the stored digest without a Keychain prompt. On Windows and Linux the store keeps no rule per program (D17), so a program set on it can write a matching digest. There the approval catches mistakes and agents that follow injected text, not a program set on getting around it. A further wall would be the administrator-owned file of D18's layer 3.
+
+### Lineage and independence
+
+| Who | Started by | Lineage | May review |
+|---|---|---|---|
+| Planner | The operator (app) or the root Supervisor, with `unit` and `issues` | Root of its unit | Nothing it built |
+| In-process subagent | The planner, inside its own process | The planner's: its code is the planner's work | Nothing |
+| Builder (implementer session) | The planner, `executor_create` with a `builders` role | Below the planner | Nothing |
+| Validator | **The harness**, on the planner's `review_request`. Supervisor: the planner's supervisor (the root Supervisor or nobody), never the planner | Outside the planner's lineage, related to it as `reviews` | Any head of its unit's lineage, one head per session |
+
+So a validator is independent of everything the planner, its subagents and its builders write, main merges by the planner included. `executor_create` from a planner refuses a role with `rules: validator` and points to `review_request`. A validator's `done` report goes to the operator and to the planner's inbox (relation `reviews`).
+
+**`review_request`** (planner only): `{issue, repo, commit, base, round, focus?}`.
+
+- The harness starts a fresh session of the unit's first available validator role in a scratch worktree at `commit` (`worktree: {repo, commit}`, `disposable` as the planner names it). Its task is fixed text naming issue, commit, base and round. `focus` goes into the task as data and is never typed (`plain_prompt`).
+- One validator per head, and a fresh one each round: a validator that has seen an earlier head is never asked again.
+- It refuses a commit when a review of that head is already open.
+- It also refuses when `round` is past `max_rounds`. The planner then asks the owner, as a need with the rounds so far.
+
+**Verdicts.** The validator's `done` report has a structured verdict, `{commit, verdict: approve | request-changes | reject, findings: [{severity: P1 | P2 | P3, title, where}]}`, kept by the harness with the report id. The text stays free. Severity is the validator's judgement. What decides acceptance is the bar, applied to these fields and recorded.
+
+### Scope: what the planner may deliver
+
+- **Issues.** A unit is started with `issues: [MCR-472, …]` (1 to 8 keys, checked with the ticket-key check and kept as text; the harness has no network client for tickets, MCR-24). They come from the operator's start in the app, or from the root Supervisor's `session_create`. Those keys are the unit's scope, recorded on the planner's `Tracked` and shown on its row and in the cockpit track.
+- **Follow-ups.** The planner may add an issue it filed itself: `scope_add {issue, parent, why}`, with `parent` in scope, at most `max_followups`. The harness cannot check the ticket. It records the addition and shows it on the row and in the cockpit, where the operator sees each addition and can take it back (`scope_remove`, operator only).
+- **Anything else** (another session's branch, an issue the unit was not started for) needs the owner's hand-over typed in the planner's terminal.
+  - The planner asks for it as a need (`ask: go`, with the issue in `detail`).
+  - It then records the answer with `scope_add {issue, by: owner, need}`.
+  - The harness accepts that only when the operator typed into that session after the need was raised. This is the same signal that tells a session its need was answered.
+  - A hand-over that a peer or the Supervisor relays is refused (owner words, as today).
+
+### Accepting and delivering
+
+The planner keeps a **delivery record** in the harness for each pull request. The harness checks what it can see locally and refuses the rest. GitHub is not asked: the service makes no network requests.
+
+1. **`delivery_check {issue, pr, head, base}`** before the merge. The harness checks:
+   - the issue is in scope;
+   - `base` equals the unit's `base`;
+   - a verdict from a validator of this unit names exactly `head` and meets the bar;
+   - with `no-p1-p2`, every P3 of that verdict has a follow-up key recorded (`followup {finding, issue}`);
+   - the validator's session is outside the planner's lineage (the harness knows the tree).
+
+   It answers `ok` with a record id, or the reasons it refuses. It cannot see CI, the PR's real head or its base on GitHub. Those stay the planner's checks, in the role guide.
+2. **The planner's own checks**, in the role guide as today:
+   - `gh pr view` shows `headRefOid == head` and `baseRefName == base`, right before the merge;
+   - CI, as `delivery.ci` says, on the head that will merge; when main has moved since the run, a merge of main or a re-run first, and a merge of main is a new head that needs a new review;
+   - a hand-in comment on the issue.
+3. **Merge**, with the one allowed form (`gh pr merge --merge -- <PR>` for `merge: merge`), then **`delivery_record {check_id, merge_commit, ci_run}`**. The merge comment on the issue names the commit, the CI run, the validator's report and every follow-up key.
+4. While CI runs, the planner registers a wait (`wait_register`) with the run. It never polls in a loop.
+
+Every `delivery_check` and `delivery_record` is kept in the store (a new part of `read_store`) and shown in the cockpit track as "delivered: PR, head, verdict, checks". This is the audit trail for the authority the owner approved in advance.
+
+### What stays the owner's
+
+Build, release, spend, paid, a version tag, deploys and restarts of the app, the runner or the service. Also: any force push or rewrite of main; a merge with `--admin`; any work outside scope; any change to the charter. A unit cannot add any of these, and a role's `owner_words` still adds words.
+
+### Who enforces what
+
+| Promise | Enforced by |
+|---|---|
+| No delivery without the owner's approval of this exact charter | The service, at launch (digest compare). Holds against agents on macOS; on Windows and Linux only against mistakes (above) |
+| The planner is a lead at the root or under the root Supervisor | `profiles::below`, as today |
+| Builders are only the unit's roles, never wider than the planner | `executor_create` (unit roles) and `lower_of`, as today |
+| Validators are independent | The harness starts them outside the lineage; `executor_create` refuses validator roles from a planner |
+| Only in-scope issues, a matching verdict, P3s filed | `delivery_check`. The merge itself is not stopped by the harness: the role guide makes the check a precondition, and the record makes a merge without one visible |
+| CI green on the merged head, head and base match | The planner (role guide), and on GitHub branch protection with required checks and "require branches to be up to date" (`strict`). **Owner step per repository**: agent-mcr's main has `strict = false` today (release lead, 11 Dec) |
+| No force push, no tag push | Claude Code deny rules (best-effort, as today), and on GitHub main's protection and the `v*` tag ruleset (MCR-195) |
+
+GitHub cannot tell an agent from the owner: they share the owner's credentials (MCR-254). The unit makes the authority explicit and recorded. It does not make it unforgeable.
+
+### Agents
+
+- **Planner on Claude Code:** delivers without asking, with the merge allow rule of its unit's `merge` form.
+- **Planner on Codex:** has the same authority, but Codex keeps its `on-request` approvals, so each push and merge still prompts the operator (D6). A Codex planner is a unit that asks at the end.
+- **Builders and validators:** any adapter their roles allow. A validator needs `worktree: scratch`.
+- **In-process subagents:** a Claude Code planner's subagents share its permissions and its deny rules. A subagent never delivers: the role guide reserves push and merge for the planner's own turn. The deny rules cannot tell the two apart, so the delivery record is where a stray merge would show.
+
+### Role guide changes
+
+- **Lead, in a unit:**
+  - the unit and its scope come from `whoami` (`unit`, `issues`, `charter`);
+  - choose subagents for small or context-heavy pieces, and builder sessions for parallel or long work in their own worktrees;
+  - get every review through `review_request`, a fresh one per head;
+  - accept only through `delivery_check`;
+  - file P3s with `followup` before the merge;
+  - after `max_rounds`, ask the owner;
+  - a merge of main into a branch is a new head and needs a new review.
+- **Validator:** the structured verdict and severities above; "a review of the merge of main is a review like any other".
+- `ROLE_COMMON`'s line on the delivering lead names the unit: a lead delivers only as an approved unit's planner.
+- `CLAUDE.md`, "Owner-only steps": in the same PR as U1, "only a delivering lead … with an independent APPROVE on that exact commit" becomes "only the planner of an approved work unit … with an independent verdict on that exact commit that meets the unit's bar".
+
+### Delivery order
+
+| Slice | What | Owed after the owner's build |
+|---|---|---|
+| **U1** Charter | `units`, `projects` in `RolesFile` and `units::check`; the charter digest; `units_approve` (app-only) and the native dialog; the Units part of Settings → Roles (form and YAML); delivery only for an approved unit's planner, `undelivered: charter not approved` / `no unit`; the role guide and `CLAUDE.md` lines; feature flag `work-units` with its row in `docs/FEATURES.md` | Approve the seeded unit and start a planner: `whoami` shows no push or merge in `ownerWords`. Edit `max_rounds` in the YAML outside the app: the next planner starts `undelivered` and the screen says what changed |
+| **U2** Start and review | `unit` and `issues` on `session_create` and the app's start; `builders` enforced in `executor_create`; `review_request` and harness-started validators with the `reviews` relation; structured verdicts; `scope_add` and `scope_remove` | A unit on one issue: builder executor, a validator started by the harness outside the planner's tree, its verdict in the planner's inbox |
+| **U3** Delivery record | `delivery_check`, `followup`, `delivery_record` in the store and `read_store`; the cockpit line per delivery | One PR delivered end to end, with its record shown in the cockpit; `delivery_check` refuses a head the verdict does not name, and an issue out of scope |
+| **Owner, per repository** | Branch protection on `main`: required checks and `strict`; the `v*` tag ruleset (MCR-195) | — |
+
+Seed: the seeded file gains `units.delivery` as above (default) and `projects.agent-mcr`. An existing file gets no unit, so nobody delivers until the owner adds and approves one. The Units screen offers to add the seeded unit.
+
+### Decided (owner, 2026-12-11)
+
+1. The charter is approved in the app: a native dialog, its digest in the secret store. A charter changed outside the screen launches its planner without delivery until it is approved again.
+2. Default bar: an independent verdict with no P1 or P2 on the exact head; every remaining P3 is filed as a follow-up issue before the merge.
+3. Scope: the issues the unit was started for, by the owner or the Supervisor, plus follow-ups the planner files under them. Other work needs the owner's typed hand-over.
+
+### Open for the owner
+
+1. **Projects with no `projects` entry** get the default unit with `ci: all`, read here as "all projects work this way". Or should a repository opt in?
+2. **`max_rounds` default of 8.** #91 needed 36 rounds before the owner set a bar. Is 8 the point to ask?
+3. **A lead outside any unit stops delivering at U1.** The release lead (mcr:30f51279a31a) and any lead started before U1 keep their pins, but are lowered at their next restart. Is that wanted, or should a bare delivering lead stay for one release?
+
+### Risk register (work units)
+
+| Assumption | Decision it supports | How to settle it |
+|---|---|---|
+| The validators' severities are consistent enough for a bar on them | `no-p1-p2` | Read the first 20 unit verdicts against the owner's own calls; tighten the role guide's severity definitions if they drift |
+| The planner runs `delivery_check` before every merge | Audit by record, not enforcement | The cockpit flags a PR merged by a unit's planner with no record. The planner's transcript shows each `gh pr merge` (session analysis) |
+| One validator per head is affordable | Fresh review each round | Count tokens per unit in the first week; `max_rounds` bounds it |
+| A Keychain item is out of reach of the agents on macOS | Approval as a wall on macOS | The access-list check of MCR-91 |
 
 ## Engineering defaults
 
