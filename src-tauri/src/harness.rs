@@ -90,8 +90,18 @@ const MAX_HOPS: u32 = 8;
 /// tool's error as `Refused (<reason>)`
 const PAIR_LIMIT: &str = "pair_limit";
 const HOP_LIMIT: &str = "hop_limit";
-/// How the operator's banner of a refused pair begins (MCR-296)
-const LOOP_BANNER: &str = "A message between two sessions was refused as a possible loop";
+/// The text of the operator's banner when a message from `me` to `to` was
+/// refused as a possible loop (MCR-296), for each reason. Ids only, never
+/// a name an agent wrote; well under `banner::TEXT_MAX` with the service's
+/// ids, so nothing of it is cut.
+fn loop_banner(why: &str, me: &str, to: &str) -> String {
+    if why == HOP_LIMIT {
+        format!("Reply from mcr:{me} to mcr:{to} refused ({HOP_LIMIT}): over {MAX_HOPS} replies in one chain, a possible loop. A new message still goes through.")
+    } else {
+        format!("Messages between mcr:{me} and mcr:{to} are refused ({PAIR_LIMIT}): {MAX_PAIR} sent in ten minutes, a possible loop. Look at both.")
+    }
+}
+
 /// What an `mcr` bridge tells the service, in a line of its own, when the
 /// agent's client cancelled a call that the service had not answered through
 /// that bridge yet (MCR-300): `params.requestId` names the call. The
@@ -4899,10 +4909,10 @@ pub struct Harness {
     launch_os: Option<&'static str>,
     /// Cockpit entries whose publisher was told that they are behind (`tell_outdated`)
     outdated_told: Mutex<BTreeSet<ToldOutdated>>,
-    /// The pairs of sessions refused as a possible loop whose sender was
-    /// marked, unordered, with the time (MCR-296): one mark per pair per
-    /// `SENT_WINDOW_MS`. In memory only: after a restart of the service a pair
-    /// can be marked once more
+    /// The pairs of sessions refused as a possible loop that the operator was
+    /// told of by a banner, unordered, with the time (MCR-296): one banner per
+    /// pair per `SENT_WINDOW_MS`. In memory only: after a restart of the
+    /// service a pair can be told of once more
     loop_told: Mutex<BTreeMap<(String, String), u64>>,
     dir: PathBuf,
     /// The state file could not be read and could not be kept aside: this
@@ -7783,14 +7793,11 @@ impl Harness {
         }
         let (from_name, to_name) = {
             let store = lock(&self.store);
-            let name = |id: &str| store.sessions.get(id).map(label).unwrap_or_default();
+            // A session the service does not track is named by its id
+            let name = |id: &str| store.sessions.get(id).map(label).unwrap_or_else(|| id.to_string());
             (name(me), name(to))
         };
-        notify_user(
-            &format!("Agent MCR: {from_name} and {to_name} may be in a loop"),
-            &format!("{LOOP_BANNER} ({why}): from mcr:{me} to mcr:{to}. Nothing more is sent between them until the limit allows it. Look at both sessions."),
-            Some(me),
-        );
+        notify_user(&format!("Agent MCR: {from_name} and {to_name} may be in a loop"), &loop_banner(why, me, to), Some(me));
     }
 
     /// A message as `read_inbox` shows it.
@@ -16017,7 +16024,7 @@ mod tests {
         // One banner for the pair, naming both by id; no mark on either session
         let told = banners();
         assert_eq!(told.len(), 1, "{told:?}");
-        assert!(told[0].starts_with(LOOP_BANNER) && told[0].contains(PAIR_LIMIT) && told[0].contains("mcr:a") && told[0].contains("mcr:b"), "{told:?}");
+        assert_eq!(told[0], loop_banner(PAIR_LIMIT, "a", "b"));
         assert!(lock(&h.store).sessions.values().all(|t| t.attention.is_none()));
         // Only that pair: a third session reaches both
         h.agent_tool("c", "send_message", &json!({"to": "a", "text": "from c"})).unwrap();
@@ -16058,10 +16065,46 @@ mod tests {
         // The question it answers stays as it was
         assert!(!lock(&h.store).messages[&last].answered);
         let told = banners();
-        assert!(told.len() == 1 && told[0].contains(HOP_LIMIT), "{told:?}");
+        assert_eq!(told, [loop_banner(HOP_LIMIT, sender, if sender == "a" { "b" } else { "a" })]);
         // A fresh message is not part of the chain
         let fresh = h.agent_tool(sender, "send_message", &json!({"to": if sender == "a" { "b" } else { "a" }, "text": "new topic"})).unwrap()["message"].as_str().unwrap().to_string();
         assert_eq!(lock(&h.store).messages[&fresh].hops, Some(0));
+        stop_two_peers(dir, server);
+    }
+
+    /// MCR-296 round 2: each reason's banner text fits what a banner shows
+    /// (`banner::TEXT_MAX`) whole, with room, for session ids as the
+    /// service makes them (12 characters) and as long as a UUID; it names
+    /// both ids and its reason, and only the pair's says the pair is held.
+    #[test]
+    fn the_loop_banner_fits_the_banner_for_each_reason() {
+        let id = runner::random_id()[..12].to_string();
+        let long = "x".repeat(36);
+        for why in [PAIR_LIMIT, HOP_LIMIT] {
+            let text = loop_banner(why, &id, &id);
+            assert!(text.chars().count() <= crate::banner::TEXT_MAX - 40, "{} chars: {text}", text.chars().count());
+            let text = loop_banner(why, &long, &long);
+            assert!(text.chars().count() <= crate::banner::TEXT_MAX, "{} chars: {text}", text.chars().count());
+            assert!(text.contains(why) && text.matches(&format!("mcr:{long}")).count() == 2, "{text}");
+        }
+        assert!(loop_banner(HOP_LIMIT, "a", "b").contains("A new message still goes through"));
+        assert!(!loop_banner(PAIR_LIMIT, "a", "b").contains("A new message"));
+    }
+
+    /// MCR-296 round 2: a session that spreads its messages over several
+    /// peers, none of them past `MAX_PAIR`, is still refused at `MAX_SENT`
+    /// with the old text, and that is no loop: no banner.
+    #[test]
+    fn the_session_limit_still_refuses_with_its_old_text_and_no_banner() {
+        let (dir, server, h) = peers(&["a", "b", "c", "d"]);
+        banners();
+        for i in 0..MAX_SENT {
+            let to = if i % 2 == 0 { "b" } else { "c" };
+            h.agent_tool("a", "send_message", &json!({"to": to, "text": format!("note {i}")})).unwrap();
+        }
+        let refused = h.agent_tool("a", "send_message", &json!({"to": "d", "text": "one more"})).unwrap_err();
+        assert_eq!(refused, format!("Refused: this session sent {MAX_SENT} messages in ten minutes. Stop and report to the operator."));
+        assert!(banners().is_empty());
         stop_two_peers(dir, server);
     }
 
