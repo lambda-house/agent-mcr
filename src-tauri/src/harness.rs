@@ -4655,6 +4655,10 @@ type FolderProbe = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 #[cfg(test)]
 type BindStep = Arc<dyn Fn(&Harness, &str) + Send + Sync>;
 
+/// A test's connector in place of `bind`'s connect to the runner (its socket, the deadline)
+#[cfg(test)]
+type BindConnect = Arc<dyn Fn(&Harness, &Path, Instant) -> Result<Stream, String> + Send + Sync>;
+
 pub struct Harness {
     /// Serialize launches, restarts and managed cleanup so a hosted session
     /// cannot take over a checkout while it is being removed.
@@ -4697,6 +4701,10 @@ pub struct Harness {
     /// launches' lock, `commit` under it before the binding is written (MCR-446)
     #[cfg(test)]
     bind_step: Mutex<Option<BindStep>>,
+    /// `bind`'s connect to the runner, in a test's hands: it runs in its
+    /// place (#105 review round 3, P3)
+    #[cfg(test)]
+    bind_connect: Mutex<Option<BindConnect>>,
     /// Asked in place of the disk whether a folder is there (`Harness::folder_there`):
     /// a test's share that went away (review round 10, P2-1)
     #[cfg(test)]
@@ -5038,7 +5046,7 @@ impl Harness {
         store.sessions.values_mut().for_each(|t| t.tools = false);
         // Who asked whom is not in the file: the questions kept there tell it again (MCR-291, review 17940)
         store.asked = store.messages.values().filter(|m| m.expects_reply).map(|m| (m.id.clone(), Asked { asker: m.from.clone(), peer: m.to.clone(), created: m.created })).collect();
-        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] after_ancestry: Mutex::new(None), #[cfg(test)] after_spawn: Mutex::new(None), #[cfg(test)] bind_step: Mutex::new(None), #[cfg(test)] folder_probe: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), roles_known: crate::roles::known_vault(), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), proof_marks: Mutex::new(BTreeMap::new()), #[cfg(test)] shown_stale: Mutex::new(BTreeSet::new()), #[cfg(test)] shown_mark: Mutex::new(BTreeMap::new()), #[cfg(test)] moved_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] timed_out_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
+        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] after_ancestry: Mutex::new(None), #[cfg(test)] after_spawn: Mutex::new(None), #[cfg(test)] bind_step: Mutex::new(None), #[cfg(test)] bind_connect: Mutex::new(None), #[cfg(test)] folder_probe: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), roles_known: crate::roles::known_vault(), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), proof_marks: Mutex::new(BTreeMap::new()), #[cfg(test)] shown_stale: Mutex::new(BTreeSet::new()), #[cfg(test)] shown_mark: Mutex::new(BTreeMap::new()), #[cfg(test)] moved_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] timed_out_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
         // What the first update is compared with (MCR-330): the store as read
         // and set up above, serialised as it would be written, so an update
         // that changes nothing after a start is no change. Before anything
@@ -5198,6 +5206,20 @@ impl Harness {
         }
     }
 
+    /// `bind`'s connection to the runner, by `deadline` (Windows: no
+    /// deadline, `ipc::connect_by`); a test's connector in its place if one is set
+    fn bind_connect(&self, deadline: Instant) -> Result<Stream, String> {
+        let socket = runner_socket(&self.dir);
+        #[cfg(test)]
+        {
+            let connect = lock(&self.bind_connect).clone();
+            if let Some(connect) = connect {
+                return connect(self, &socket, deadline);
+            }
+        }
+        ipc::connect_by(&socket, deadline).map_err(|e| format!("Runner unavailable: {e}"))
+    }
+
     /// The runner's session list on `stream`, a connection to it already
     /// made, whole by `deadline`: the request and the whole reply (`ipc`'s
     /// deadline helpers). `bind` asks it under the launches' lock, so a
@@ -5212,7 +5234,8 @@ impl Harness {
         if let Some(e) = reply["error"].as_str() {
             return Err(e.to_string());
         }
-        let Value::Array(sessions) = reply["sessions"].take() else {
+        // Checked: a reply of another shape is refused, not a panic (#105 review round 3, P3)
+        let Some(Value::Array(sessions)) = reply.get_mut("sessions").map(Value::take) else {
             return Err("The runner did not return its session list".into());
         };
         #[cfg(test)]
@@ -7142,15 +7165,24 @@ impl Harness {
             // and the whole list get what the connect left of `BIND_LIST_WAIT`;
             // nothing is asked again there (review round 2 of #105, P2)
             let begun = Instant::now();
-            #[cfg(test)]
-            self.bind_step("connect");
-            let stream = ipc::connect_by(&runner_socket(&self.dir), begun + BIND_LIST_WAIT).map_err(|e| format!("Runner unavailable: {e}"))?;
+            let stream = self.bind_connect(begun + BIND_LIST_WAIT)?;
             let left = BIND_LIST_WAIT.saturating_sub(begun.elapsed());
+            // A connect that used up the budget waits for no launch (#105 review round 3, P3)
+            if left.is_zero() {
+                return Err(format!("Runner: {}", ipc::LATE));
+            }
             let _lifecycle = lock(&self.worktree_lifecycle);
-            let listed = self.runner_list_on(stream, Instant::now() + left)?;
+            let deadline = Instant::now() + left;
+            let listed = self.runner_list_on(stream, deadline)?;
             let running = |id: &str| listed.iter().any(|s| s["exit"].is_null() && s["id"] == id);
             if let Some(gone) = std::iter::once(child).chain(supervisor).find(|id| !running(id)) {
                 return Err(format!("No running session {gone}"));
+            }
+            #[cfg(test)]
+            self.bind_step("scanned");
+            // What the scans found is taken by the deadline only (#105 review round 3, P3)
+            if Instant::now() >= deadline {
+                return Err(format!("Runner: {}", ipc::LATE));
             }
             #[cfg(test)]
             self.bind_step("commit");
@@ -13738,12 +13770,20 @@ mod tests {
     /// connect that stalls holds that lock against no other launch, and once
     /// it has used up `BIND_LIST_WAIT` the bind is refused, the relation as
     /// it was. P3: a whole, valid list accepted only after the deadline is
-    /// late as well. Each stall is a hook at its step (`connect`, `listed`)
+    /// late as well. Round 3, P3: the connector itself is the test's
+    /// (`bind_connect`) and sees the lock free while it runs; one that used up
+    /// the budget is refused without waiting for a launch that holds the
+    /// lock; what the scans found after the deadline is late; and a reply of
+    /// another shape is refused. Each other stall is a hook at its step
+    /// (`listed`, `scanned`)
     #[test]
     fn a_bind_connects_before_the_launches_lock_and_takes_no_late_list() {
         let dir = socket_test_dir("bind-connect-");
         std::fs::create_dir_all(&dir).unwrap();
         let listener = Listener::bind(dir.join("runner.sock")).unwrap();
+        // The list answered as a top-level array, not an object (round 3, P3)
+        let shapeless = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let array = shapeless.clone();
         let server = std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
@@ -13758,6 +13798,7 @@ mod tests {
                     "hello" => json!({"protocol": runner::PROTOCOL}),
                     "write" | "forget" => json!({}),
                     "snapshot" => json!({"ok": true, "len": 0}),
+                    "list" if array.load(Ordering::SeqCst) => json!([{"id": "up"}, {"id": "child"}]),
                     "list" => json!({"sessions": [
                         {"id": "up", "cwd": "/tmp", "meta": {"profile": "claude"}},
                         {"id": "child", "cwd": "/tmp", "meta": {"profile": "claude"}}
@@ -13773,28 +13814,59 @@ mod tests {
                 s.sessions.insert(id.into(), Tracked { profile: "claude".into(), state: "idle".into(), ..Tracked::default() });
             }
         });
-        // A connect that stalls, past the whole budget
-        let (stalled, stall) = std::sync::mpsc::channel();
-        let (go, going) = std::sync::mpsc::channel::<()>();
-        let (stalled, going) = (Mutex::new(stalled), Mutex::new(going));
-        *lock(&h.bind_step) = Some(Arc::new(move |_: &Harness, step: &str| {
-            if step == "connect" {
-                let _ = lock(&stalled).send(());
-                let _ = lock(&going).recv_timeout(Duration::from_secs(10));
+        // The connect, stalled past the whole budget, sees the launches'
+        // lock free while it runs, as another launch would take it
+        let (looked, free) = std::sync::mpsc::channel();
+        let looked = Mutex::new(looked);
+        *lock(&h.bind_connect) = Some(Arc::new(move |h: &Harness, socket: &Path, deadline: Instant| {
+            let _ = lock(&looked).send(h.worktree_lifecycle.try_lock().is_ok());
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            ipc::connect_by(socket, deadline).map_err(|e| format!("Runner unavailable: {e}"))
+        }));
+        let told = h.bind("child", Some("up"));
+        assert_eq!(free.recv_timeout(Duration::from_secs(1)), Ok(true), "the bind holds the launches' lock while it connects to the runner");
+        assert!(told.as_ref().is_err_and(|e| e.ends_with(ipc::LATE)), "a bind went on after its connect used up the budget: {told:?}");
+        assert!(lock(&h.store).sessions["child"].supervisor.is_none());
+
+        // ... and is refused while a launch holds that lock, before it lets go
+        *lock(&h.bind_connect) = Some(Arc::new(|_: &Harness, socket: &Path, deadline: Instant| {
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            ipc::connect_by(socket, deadline).map_err(|e| format!("Runner unavailable: {e}"))
+        }));
+        let early = std::thread::scope(|scope| {
+            let launching = lock(&h.worktree_lifecycle);
+            let (told, answer) = std::sync::mpsc::channel();
+            let h = &h;
+            scope.spawn(move || { let _ = told.send(h.bind("child", Some("up"))); });
+            let early = answer.recv_timeout(BIND_LIST_WAIT + Duration::from_secs(2));
+            drop(launching);
+            if early.is_err() {
+                let _ = answer.recv_timeout(Duration::from_secs(10));
+            }
+            early
+        });
+        assert_eq!(early, Ok(Err(format!("Runner: {}", ipc::LATE))), "a bind whose connect used up the budget waited for the launch");
+        *lock(&h.bind_connect) = None;
+        assert!(lock(&h.store).sessions["child"].supervisor.is_none());
+
+        // What the scans found, taken after the deadline
+        *lock(&h.bind_step) = Some(Arc::new(|_: &Harness, step: &str| {
+            if step == "scanned" {
                 std::thread::sleep(BIND_LIST_WAIT);
             }
         }));
-        std::thread::scope(|scope| {
-            let h = &h;
-            let binding = scope.spawn(move || h.bind("child", Some("up")));
-            stall.recv_timeout(Duration::from_secs(10)).expect("the bind reached its connect");
-            // What another launch takes first, while that connect waits
-            let free = h.worktree_lifecycle.try_lock().is_ok();
-            let _ = go.send(());
-            assert!(free, "the bind holds the launches' lock while it connects to the runner");
-            let told = binding.join().unwrap();
-            assert!(told.as_ref().is_err_and(|e| e.ends_with(ipc::LATE)), "a bind went on after its connect used up the budget: {told:?}");
-        });
+        assert_eq!(h.bind("child", Some("up")).unwrap_err(), format!("Runner: {}", ipc::LATE));
+        assert!(lock(&h.store).sessions["child"].supervisor.is_none());
+
+        // A list of another shape under the lock (the first one, before it, answers)
+        let shaping = shapeless.clone();
+        *lock(&h.bind_step) = Some(Arc::new(move |_: &Harness, step: &str| {
+            if step == "decided" {
+                shaping.store(true, Ordering::SeqCst);
+            }
+        }));
+        assert_eq!(h.bind("child", Some("up")).unwrap_err(), "The runner did not return its session list");
+        shapeless.store(false, Ordering::SeqCst);
         assert!(lock(&h.store).sessions["child"].supervisor.is_none());
 
         // A whole, valid list, accepted after the deadline
