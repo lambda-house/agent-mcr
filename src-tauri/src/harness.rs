@@ -1815,11 +1815,6 @@ fn current_of(sessions: &BTreeMap<String, Tracked>) -> BTreeMap<String, String> 
 /// An agent's call about a session that is not one of its executors
 const NOT_MINE: &str = "Refused: that session is not one of your executors. list_peers shows them; the operator connects sessions in the app.";
 
-/// What a session works on now (MCR-427), as the task its assigner gave it
-/// named it, with the sign-in the call came in under (`refs::Declared`,
-/// taken at the door); a task that names none leaves what it had. Called
-/// only in the update that queues the task and checks the assigner's right
-/// to (`Harness::assign`)
 /// Whether the service registered this session (MCR-427, review r6): the
 /// one row with a profile is the one a launch's registration writes, whose
 /// profile is a known one (`launch_as`). The only other row, the one
@@ -1833,6 +1828,11 @@ fn registered(t: &Tracked) -> bool {
 /// now, and no promise that it will pass later (review r4, P3-2)
 const NOT_REGISTERED: &str = "Refused: refs can be given only for a session the service has registered, and it has not registered this one (a session it did not start, or whose start it did not record). Assign the task without refs.";
 
+/// What a session works on now (MCR-427), as the task its assigner gave it
+/// named it, with the sign-in the call came in under (`refs::Declared`,
+/// taken at the door); a task that names none leaves what it had. Called
+/// only in the update that queues the task and checks the assigner's right
+/// to (`Harness::assign`)
 fn declare_refs(t: &mut Tracked, declared: &crate::refs::Declared) {
     if !declared.refs.is_empty() {
         t.refs = declared.refs.clone();
