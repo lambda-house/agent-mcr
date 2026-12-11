@@ -15,7 +15,7 @@
 
 ![Agent MCR's architecture: the app (a Tauri 2 window with a React webview over Rust commands), the harness service with the agent contract, the roles and the tools between sessions, the runner with the hosted sessions, and teob memory shared by the agents](docs/images/architecture.svg)
 
-A solid frame is built, a dashed one is a preview behind a feature flag ([docs/FEATURES.md](docs/FEATURES.md)), and a dotted one is planned or in review.
+A solid frame is built, a dashed one is a preview behind a feature flag ([docs/FEATURES.md](docs/FEATURES.md)), and a dotted one is planned.
 
 The parts in detail: [ARCHITECTURE.md](ARCHITECTURE.md). The design it grows towards and its decisions: [docs/AGENT_HARNESS_DESIGN.md](docs/AGENT_HARNESS_DESIGN.md).
 
