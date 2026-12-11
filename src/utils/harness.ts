@@ -135,7 +135,7 @@ export interface Tracked {
   draft?: boolean;
   /** The session it works for (id): that one gives it tasks and reads its results */
   supervisor?: string | null;
-  /** What it works on, as its last task, report or wait named it (MCR-427): `<project>/w-<N>` or `jira:<KEY>`, checked by the service; absent when none */
+  /** What it works on, as whoever assigned its work named it, at its creation or with a task (MCR-427): `<project>/w-<N>` or `jira:<KEY>`, checked by the service; absent when none */
   refs?: string[];
 }
 /** A subagent a Claude session started, as its files show it (activity, not verified liveness). */
@@ -448,8 +448,6 @@ export interface CockpitAction {
   unclickable?: ('say' | 'options' | 'url' | 'command')[];
   /** The action form of a need asked with `report` (MCR-124): a click names the need, and the service resolves it */
   need?: boolean;
-  /** A need's refs (MCR-427): the text the session gave (work items, ticket keys, links), shown as text, never joined or linked */
-  refs?: string[];
   /**
    * From the service, never published. `reportOpen`: it names a report in
    * `source`, and whether that report is still open. The rest is what the

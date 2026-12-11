@@ -101,8 +101,9 @@ export function HostedRow({ hosted: h, label, tooltip = label, session, detail =
 }
 
 /**
- * What a session works on (MCR-427): the items its last task, report or wait
- * named, exactly as the session said them and joined to nothing. Its work
+ * What a session works on (MCR-427): the items named by whoever assigned its
+ * work, at its creation or with a task, as they were given and joined to
+ * nothing. Its work
  * calls are not here: what the service observed is shown in the Work pane
  * only, under the sign-in of the rows it is joined to. Text only: the row is
  * a button, so no link sits in it (the Work pane has the item's Jira link).
@@ -110,7 +111,7 @@ export function HostedRow({ hosted: h, label, tooltip = label, session, detail =
 export function WorkRefs({ hosted: h }: { hosted: Hosted }) {
   const refs = h.harness?.refs ?? [];
   if (!refs.length) return null;
-  return <small className="hs-work-refs" title={`Named by its last task, report or wait: ${refs.join(', ')}`}>on {refs.join(', ')}</small>;
+  return <small className="hs-work-refs" title={`Named with the work it was given: ${refs.join(', ')}`}>on {refs.join(', ')}</small>;
 }
 
 /** A conversation that is not running: the agent mark, its title and its age. */

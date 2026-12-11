@@ -63,7 +63,7 @@ export interface WorkSession { session: string; name: string }
 /**
  * What the service knows of an item from this app's sessions (MCR-427): the
  * last work call one of them made on it, with when it was sent, and the
- * sessions whose refs, declared under this sign-in, name it. Dated events,
+ * sessions whose work was given with refs that name it, under this sign-in. Dated events,
  * never who holds it: memory's own row says that. Of the sign-in of the
  * answer it came with.
  */

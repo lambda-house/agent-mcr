@@ -74,7 +74,7 @@ it('draws the meters in their own column: working filled, done with a check, the
   expect(host.querySelector('.hs-board-mark')).toBeNull();
 });
 
-it('says what a session named it works on, as its own text with no link, and no work call (MCR-427)', async () => {
+it('says what a session was given to work on, as text with no link, and no work call (MCR-427)', async () => {
   const base = hosted();
   // A row that still carried a work call (an older service) shows none of it: the Work pane is the one place for those
   const h = hosted({ ...({ lastWork: { ref: 'demo/w-5', verb: 'claim', at: now - 120_000, signIn: 'run-a:1' } } as Partial<Hosted>), harness: { ...base.harness!, refs: ['jira:MCR-30', 'demo/w-4'] } });
@@ -83,7 +83,7 @@ it('says what a session named it works on, as its own text with no link, and no 
   expect(line.textContent).toBe('on jira:MCR-30, demo/w-4');
   expect(host.textContent).not.toContain('demo/w-5');
   expect(host.textContent).not.toContain('last worked');
-  expect(line.getAttribute('title')).toBe('Named by its last task, report or wait: jira:MCR-30, demo/w-4');
+  expect(line.getAttribute('title')).toBe('Named with the work it was given: jira:MCR-30, demo/w-4');
   expect(line.querySelector('a, button')).toBeNull();
   // Nothing named, nothing drawn; an ended session shows none
   await act(async () => root.render(<HostedRow hosted={hosted()} label="build"/>));
