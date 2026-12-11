@@ -298,9 +298,6 @@ pub trait Backend: Send + Sync {
         let _ = (name, args, wait, sign_in);
         Err(Fail::NotConnected)
     }
-    /// Forget what was learned about the other side (after a sign-in or a
-    /// disconnect) and is not kept with the sign-in it was learned under
-    fn reset(&self) {}
 }
 
 // ---- small helpers: URLs, encoding, randomness ----
@@ -1630,8 +1627,10 @@ struct Session {
 pub struct RemoteMcp {
     link: Arc<Link>,
     session: Mutex<Option<Session>>,
-    /// When the service last could not be reached at a session's start, and why
-    away: Mutex<Option<(Instant, Fail)>>,
+    /// When the service last could not be reached at a session's start, and
+    /// why, with the sign-in (`Link.epoch`) that start was made under: of no
+    /// use under another (review 19316 P2-6)
+    away: Mutex<Option<(u64, Instant, Fail)>>,
     next: AtomicU64,
     /// The time a session's start has when a call needs one (`QUICK`)
     quick: Duration,
@@ -1913,17 +1912,24 @@ impl Backend for RemoteMcp {
         }
         // Looked at with the session in hand: the one before us may just have found it away.
         // macOS's question holds only while it is on screen: once answered, the next start tries
-        if let Some((at, fail)) = lock(&self.away).as_ref() {
+        // Only a failure met under the sign-in now, looked at with it in hand
+        if let Some((_, at, fail)) = lock(&self.away).as_ref().filter(|(of, _, _)| *of == self.link.epoch()) {
             if at.elapsed() < AWAY_FOR && (*fail != Fail::KeychainQuestion || self.link.asking()) {
                 return Err(fail.clone());
             }
         }
         let found = self.start(epoch, &mut until);
         self.link.gate("away");
-        *lock(&self.away) = match &found {
-            Err(fail @ (Fail::Unreachable(_) | Fail::KeychainQuestion)) => Some((Instant::now(), fail.clone())),
-            _ => None,
-        };
+        {
+            // Kept only for the sign-in the start was made under, while it is the one
+            let mut away = lock(&self.away);
+            if self.link.epoch() == epoch {
+                *away = match &found {
+                    Err(fail @ (Fail::Unreachable(_) | Fail::KeychainQuestion)) => Some((epoch, Instant::now(), fail.clone())),
+                    _ => None,
+                };
+            }
+        }
         let session = found?;
         *held = Some(session.clone());
         Ok(session.info)
@@ -1965,12 +1971,6 @@ impl Backend for RemoteMcp {
     }
     fn call_tool_under(&self, name: &str, args: Value, wait: Duration, sign_in: u64) -> Result<Value, Fail> {
         self.call_under(name, args, wait, sign_in)
-    }
-    fn reset(&self) {
-        // The session is not touched (review 19316 P2-3, MCR-432): it carries the sign-in it
-        // was started under, so one of a sign-in that ended is never used again, and a reset
-        // that comes late cannot erase the next sign-in's
-        *lock(&self.away) = None;
     }
 }
 
@@ -2363,26 +2363,24 @@ impl Memory {
                 page(back.browser, kept.is_ok());
                 kept
             });
-            match outcome {
-                // The session and the tool list carry the sign-in they were made under
-                Ok(()) => me.backend.reset(),
-                Err(text) => {
-                    let failed = {
-                        let kept = link.keeping.take();
-                        // A later sign-in or a disconnect took over: this one changes nothing
-                        if called_off() {
-                            return;
-                        }
-                        let _ = link.forget_tokens();
-                        link.change_kept(&kept, |s| {
-                            s.state = String::new();
-                            s.access_expires = 0;
-                            s.problem = Some(Problem { kind: "sign_in".into(), text, at: now_ms() });
-                            s.forget_who();
-                        })
-                    };
-                    link.on_disk(failed);
-                }
+            // Nothing is reset: the MCP session, a failure to reach the service and the tool
+            // list carry the sign-in they were made under (review 19316 P2-3, P2-6)
+            if let Err(text) = outcome {
+                let failed = {
+                    let kept = link.keeping.take();
+                    // A later sign-in or a disconnect took over: this one changes nothing
+                    if called_off() {
+                        return;
+                    }
+                    let _ = link.forget_tokens();
+                    link.change_kept(&kept, |s| {
+                        s.state = String::new();
+                        s.access_expires = 0;
+                        s.problem = Some(Problem { kind: "sign_in".into(), text, at: now_ms() });
+                        s.forget_who();
+                    })
+                };
+                link.on_disk(failed);
             }
         });
         let mut status = self.status();
@@ -2518,9 +2516,9 @@ impl Memory {
         // Written once `keeping` is let go: the disk holds up no sign-in
         link.on_disk(ended);
         link.gate("disconnected");
-        // The tool list is not touched (MCR-432): it carries the sign-in it was listed
-        // under, which ended above, so nothing listed before is served again
-        self.backend.reset();
+        // Nothing kept of the other side is touched, and no lock of it is taken (MCR-432,
+        // review 19316 P2-3): the tool list, the MCP session and a failure to reach the
+        // service carry the sign-in they were made under, which ended above
         // Revoking the refresh token ends the grant, and the access tokens with it (RFC 7009).
         // Err(Some): the store could not be read; Err(None): there is a grant, but nowhere
         // to revoke it at
@@ -5196,6 +5194,32 @@ pub(crate) mod tests {
         go.send(()).unwrap();
         let answer = frame.join().unwrap();
         assert!(answer["error"].is_object(), "{answer}");
+    }
+
+    /// Review 19316 P2-6, kept by the owner (MCR-434 comment 19327): a failure
+    /// to reach the service is kept for the sign-in it was met under. One met
+    /// by a start that ends after another sign-in is not given to that one's
+    /// sessions: an initialize under it starts its own
+    #[test]
+    fn a_failed_start_of_one_sign_in_is_not_given_to_the_next() {
+        let rig = Arc::new(Rig::signed_in());
+        lock(&rig.world).fail_init = true;
+        let (came, go) = rig.memory.link.hold("away");
+        let first = {
+            let rig = rig.clone();
+            std::thread::spawn(move || rig.ask("initialize", json!({"protocolVersion": PROTOCOL_VERSION})))
+        };
+        came.recv_timeout(HEARD).expect("the start never ended");
+        rig.memory.disconnect();
+        rig.sign_in();
+        lock(&rig.world).fail_init = false;
+        go.send(()).unwrap();
+        let told = first.join().unwrap();
+        assert!(told["result"]["instructions"].as_str().unwrap().contains("did not answer"), "{told}");
+        let next = rig.ask("initialize", json!({"protocolVersion": PROTOCOL_VERSION}));
+        let instructions = next["result"]["instructions"].as_str().unwrap();
+        assert!(instructions.contains("Pass memory on every call."), "{instructions}");
+        assert!(rig.memory.status()["problem"].is_null(), "{}", rig.memory.status());
     }
 
     /// MCR-426 round 4: a call that got through does not wait for another
