@@ -520,7 +520,7 @@ odd name\thttps://github.com/a/b (fetch)\n";
             let jira: Vec<Jira> = serde_json::from_value(named["jira"].clone()).unwrap();
             let repo: Option<(Kind, String)> = (!named["repo"].is_null()).then(|| (serde_json::from_value(named["repo"]["kind"].clone()).unwrap(), named["repo"]["url"].as_str().unwrap().to_string()));
             // The table's rules are ones a setting may hold
-            let folder = if repo.is_some() { vec![Repo { folder: HOME.into(), kind: repo.as_ref().unwrap().0, url: repo.as_ref().unwrap().1.clone() }] } else { vec![] };
+            let folder: Vec<Repo> = repo.iter().map(|(kind, url)| Repo { folder: HOME.into(), kind: *kind, url: url.clone() }).collect();
             assert_eq!(Settings { jira: jira.clone(), repos: folder }.validate(), Ok(()), "{named}");
             let rules = Rules { jira: &jira, repo: repo.as_ref().map(|(k, u)| (*k, u.as_str())) };
             assert_eq!(rules.resolve(case["token"].as_str().unwrap()).as_deref(), case["url"].as_str(), "{case}");
