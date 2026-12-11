@@ -49,13 +49,14 @@ pub fn ok(r: &str) -> bool {
 
 const FORMS: &str = "a ref is <project>/w-<N> (a work item of memory mcr-agents, e.g. demo/w-12) or jira:<KEY> (e.g. jira:MCR-30)";
 
-/// The `refs` of a tool call: none when absent or null; else a list of at
-/// most `MAX_REFS` entries as given, each a ref of a form above, duplicates
-/// dropped in order.
-/// Anything else refuses the call, naming what is wrong.
+/// The `refs` of a tool call: none when the key is left out; else a list of
+/// at most `MAX_REFS` entries as given, each a ref of a form above,
+/// duplicates dropped in order.
+/// Anything else, `null` included (review r5, P3-3), refuses the call,
+/// naming what is wrong.
 pub fn of_args(args: &Value) -> Result<Vec<String>, String> {
     let list = match args.get("refs") {
-        None | Some(Value::Null) => return Ok(Vec::new()),
+        None => return Ok(Vec::new()),
         Some(Value::Array(list)) => list,
         Some(_) => return Err(format!("refs is a list: {FORMS}")),
     };
@@ -132,7 +133,7 @@ pub fn schema() -> Value {
         "type": "array",
         "maxItems": MAX_REFS,
         "items": {"type": "string"},
-        "description": "Optional: the work items this work is about, at most 8, so the Work pane shows which sessions an item was given to. A work item of memory mcr-agents as <project>/w-<N> (demo/w-12), or a Jira issue as jira:<KEY> (jira:MCR-30)",
+        "description": "Optional: the work items this work is about, at most 8. A work item of memory mcr-agents as <project>/w-<N> (demo/w-12): the Work pane shows which sessions it was given to. A Jira issue as jira:<KEY> (jira:MCR-30): shown as text on the session's row only, never in the Work pane, so name the memory item too for the pane",
     })
 }
 
@@ -198,7 +199,7 @@ pub(crate) mod tests {
     #[test]
     fn refs_of_a_call_are_checked_whole_and_kept_in_order_once() {
         assert_eq!(of_args(&json!({})).unwrap(), Vec::<String>::new());
-        assert_eq!(of_args(&json!({"refs": null})).unwrap(), Vec::<String>::new());
+        assert!(of_args(&json!({"refs": null})).unwrap_err().contains("refs is a list"), "a key given as null is no list");
         assert_eq!(of_args(&json!({"refs": []})).unwrap(), Vec::<String>::new());
         assert_eq!(of_args(&json!({"refs": ["demo/w-2", "jira:MCR-30", "demo/w-2"]})).unwrap(), vec!["demo/w-2", "jira:MCR-30"]);
         assert!(of_args(&json!({"refs": "demo/w-2"})).unwrap_err().contains("refs is a list"));
