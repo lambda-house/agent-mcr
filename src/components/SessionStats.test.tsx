@@ -111,6 +111,82 @@ describe('Session usage pane', () => {
     expect(rows).toEqual(['read34 KB', 'shell230 B']);
   });
 
+  it('shows what a Claude Code session started with, what its context cost, and the skills it never used (MCR-47)', async () => {
+    const full = {
+      ...indexed, tools: { Bash: 30, Read: 12, Skill: 1, mcp__mcr__whoami: 2 },
+      context: {
+        ...indexed.context!, responses: 40, contextSum: 8_800_000, largeResponses: 22, largeSum: 6_600_000,
+        held: { Read: 100_000 }, carried: { Bash: 2_048_000, Read: 1_024_000 },
+        start: {
+          system: 19_456, tools: { Bash: 4_096, 'mcp__claude-artifacts__guide': 2_048 }, toolsNow: 5, toolBytesNow: 10_240,
+          deferred: { mcr: { count: 34, bytes: 1_024 }, 'home-assistant': { count: 70, bytes: 3_072 } },
+          skillsListed: 3, skills: { deploy: 1_024, 'atlassian:catch-up': 2_048, 'atlassian:assess-release': 1_024 }, skillListings: 3, skillBytesSent: 12_288,
+          mcpInstructions: { mcr: 1_024 }, files: { 'repo/CLAUDE.md': 8_192 }, agents: 0,
+        },
+      },
+    } as unknown as Session;
+    vi.mocked(sessionApi.stats).mockResolvedValue(full);
+    await act(async () => root.render(<SessionStats session={hosted('claude', 'c1')} active/>)); await flush();
+    const text = () => host.textContent ?? '';
+    expect(text()).toContain('Average220K');
+    expect(text()).toContain('Above 200K55% of responses · 75% of input');
+    const start = host.querySelector('.hs-stats-start')!;
+    expect(start.querySelector('h4')?.textContent).toBe('At start · 42 KB');
+    // Largest first; a part with more inside it opens, the system prompt is one figure
+    const groups = () => [...start.querySelectorAll(':scope > ul > li')].map(li => li.textContent);
+    expect(groups()).toEqual(['System prompt19 KB', 'Instruction files18 KB', 'Tool definitions26 KB', 'Skill listing34 KB', 'Tool names1044 KB', 'MCP instructions11 KB']);
+    expect(start.textContent).toContain('Tool definitions now: 5 · 10 KB');
+    const button = (label: string) => [...host.querySelectorAll<HTMLButtonElement>('button.hs-stats-toggle')].find(b => b.textContent?.startsWith(label))!;
+    await act(async () => button('Tool names').click());
+    expect([...start.querySelectorAll('li.hs-stats-sub')].map(li => li.textContent)).toEqual(['home-assistant703 KB', 'mcr341 KB']);
+    // Servers whose tools were never called, with what they put into the start
+    await act(async () => button('2 MCP servers not called yet').click());
+    expect(start.textContent).toContain('2 MCP servers not called yet · 5 KB');
+    expect([...start.querySelectorAll(':scope > ul:last-of-type li')].map(li => li.textContent)).toEqual(['home-assistant3 KB', 'claude-artifacts2 KB']);
+    // Tools by what their output cost to read again, not by what they returned
+    const tools = [...host.querySelectorAll('li.hs-stats-wide')].map(li => li.textContent);
+    expect(tools).toEqual(['Bash3039 KB2.0 MB', 'Read12879 KB1000 KB', 'mcp__mcr__whoami20 B0 B', 'Skill10 B0 B']);
+    expect(text()).toContain('Tools · calls · returned · read again');
+    expect(text()).toContain('3 listed · 4 KB · sent 3 times, 12 KB');
+    await act(async () => button('2 never invoked').click());
+    expect(text()).toContain('2 never invoked · 3 KB');
+    expect(text()).toContain('atlassian:catch-up2 KB');
+  });
+
+  it('lists every running session with figures, dearest first, from what the Live list already read (MCR-47)', async () => {
+    localStorage.removeItem('hs-usage-all');
+    vi.mocked(sessionApi.stats).mockResolvedValue(indexed);
+    const other = (id: string, agentSession: string, exit: Hosted['exit'] = null): Hosted => ({ ...hosted('claude', agentSession), id, exit });
+    const figures = (id: string, output: number, more: object) => ({ ...indexed, id, usage: { ...indexed.usage, output }, models: { 'claude-opus-4-6': { input: 2_000_000, cached: 1_500_000, cacheWrite: 80_000, output, reasoning: 0 } }, context: { ...indexed.context!, ...more } }) as unknown as Session;
+    const picked: string[] = [];
+    const all = {
+      hosted: [hosted('claude', 'c1'), other('h2', 'c2'), other('h3', 'c3', { code: 0, signal: null } as Hosted['exit']), { ...hosted('shell', null), id: 'h4' }],
+      data: { 'claude:c1': figures('c1', 40_000, { responses: 10, contextSum: 1_000_000 }), 'claude:c2': figures('c2', 400_000, { now: 300_000, coldWakeups: 2, coldTokens: 500_000 }), 'claude:c3': figures('c3', 9_000_000, {}) },
+      label: (h: Hosted) => `session ${h.id}`, onSession: (id: string) => picked.push(id),
+    };
+    await act(async () => root.render(<SessionStats session={hosted('claude', 'c1')} active all={all}/>)); await flush();
+    const table = host.querySelector('.hs-usage-all')!;
+    // Closed until asked for; an ended session and a shell are no rows
+    const head = table.querySelector<HTMLButtonElement>('h4 button')!;
+    expect(head.textContent).toBe('All sessions · 2 · ≈ $17.70');
+    expect(table.querySelector('li')).toBeNull();
+    await act(async () => head.click());
+    expect([...table.querySelectorAll('li')].map(li => li.textContent)).toEqual([
+      'session h2≈ $13.35start 30K · now 300K · peak 150K · 2 comp. · 2 cold',
+      'session h1≈ $4.35start 30K · now 120K · avg 100K · peak 150K · 2 comp.',
+    ]);
+    expect(table.textContent).toContain('Held now: 420K · at start: 60K · compactions: 4 · cold wakeups: 2 (500K read uncached)');
+    // The session shown is marked and is no link; another one is opened by its row
+    expect(table.querySelector('li[aria-current]')?.textContent).toContain('session h1');
+    await act(async () => table.querySelector<HTMLButtonElement>('li button')!.click());
+    expect(picked).toEqual(['h2']);
+    expect(localStorage.getItem('hs-usage-all')).toBe('1');
+    // One session alone is no table
+    await act(async () => root.render(<SessionStats session={hosted('claude', 'c1')} active all={{ ...all, hosted: all.hosted.slice(0, 1) }}/>)); await flush();
+    expect(host.querySelector('.hs-usage-all')).toBeNull();
+    localStorage.removeItem('hs-usage-all');
+  });
+
   it('says why there is nothing to show', async () => {
     vi.mocked(sessionApi.stats).mockRejectedValue('Enable session access first');
     await act(async () => root.render(<SessionStats session={hosted('codex', 't1')} active/>)); await flush();

@@ -2,12 +2,38 @@
 
 ## Unreleased
 
+### Links for tickets and pull requests (Beta)
+
+- A ticket key, a pull request number and a commit hash in a session's terminal are now links, once you name where they live. Settings → **Links** takes your Jira sites with their project keys, and for each folder the repository its sessions work in (GitHub or GitLab). `MCR-417`, `#88`, GitLab's `!42`, `owner/repo#88` and a commit hash such as `be6884b` then open in your browser on a click, and the address shows under the mouse first.
+- Only the project keys you name are links, so `UTF-8` never is. A reference has to stand alone: a branch name, a path or a session id that holds one stays plain text.
+- A folder's repository holds for the folder and everything below it, its worktrees too. **From a session…** fills in a running session's folder and the project page its git remotes name; when the folder has more than one remote, you pick.
+- Agent MCR sends nothing to Jira, GitHub or GitLab and keeps no key for them: a click opens your browser, nothing more.
+- Agents are told. `whoami` lists the forms that are links in a session's folder with what each opens, and the working rules ask for the short form in the terminal and the full address everywhere else, such as a report, a Jira comment or a pull request.
+- Not yet: the same links in the Cockpit, on the Board and in Past's ticket mentions.
+- It is a Beta feature: Settings → Features shows it as **Links for tickets and pull requests**.
+
+### Usage: what fills the context
+
+- The Usage pane shows what a Claude session's context starts with: tool names per MCP server (with the servers that connected late), the skill listing and how often it was sent, MCP instructions and instruction files (MCR-47).
+- It also shows the average context per response, the share of responses above 200K tokens, and tools ranked by what their answers cost while they stay in context.
+- With two or more sessions running, an **All sessions** list (closed until clicked) shows each with its start, average and peak context, compactions, cold wakeups and cost, over the session's whole life.
+- The size left after a compaction is read again (MCR-317). The session history is read again once after the update.
+
+### Smaller answers from the mcr tools
+
+- The mcr tools a session calls at its start answer with less (MCR-463). `list_peers` gives short entries; `verbose: true` gives the whole entry. `bulletin_read` with `short: true` gives a note the session read before as its first line; without it every note is whole. `guide` takes a topic: peers, reporting, role or context.
+- `whoami`, `overview` and `session_status` carry a one-line `contextNote` instead of the whole explanation of the context figures, which is now `guide` with topic `context`. Each `list_peers` entry now also gives `formerIds`, the ids a session had before.
+
 ### Agents working together
 
 - A question that a peer has read and not yet answered is no longer the first message to go when the message store is full (2,000 messages). Before, any new message could then remove it: the peer's `reply` failed with "No message", and the session that asked got no answer. Such a question now stays while both sessions run: every other message goes before it, read ones before unread ones. This holds for up to 1,000 such questions; with more of them in a full store, messages go by age as before (MCR-302).
 - A message is no longer lost as read when an agent's client gives up on a waiting call (`listen`, or `ask` with `wait`) before the answer arrives, for example at the client's own time limit for one tool call. When the client says that it gave up before the answer came, or when the program that made the call (the session's `mcr` bridge, or `agent-mcr --harness-tool`) has ended before the answer is written, the message is unread again and the session is told of it as usual. This holds for sessions started after the update. Not noticed: a client that drops an answer without saying so, and a client that closed its side of a bridge that is still running. `listen` with `reply_to` still returns a reply that was already read (MCR-300).
 - The peer guide names the default time limits for one tool call: 60 seconds in Codex, 600 in Qwen Code. Claude Code has none below the 600 seconds a wait may last.
 - Two sessions that answer each other faster than about one message every 25 seconds between them, or in a chain of more than 8 replies, are refused. A pair may send each other 24 messages in ten minutes, and one chain of replies may hold 8; past either, the message is refused with the reason (`pair_limit` or `hop_limit`), nothing is sent, and you get one notification for the pair. A slower loop of new messages is not refused, only held to 24 messages per ten minutes. Harness notices, reports and Slack messages do not count (MCR-296).
+
+### Fixes
+
+- An executor that `executor_create` started is no longer left without its record. A list of sessions asked for just before its start could take the record away: the session then ran with no supervisor, role or state, its lead could not follow, task or end it, and its own reports were refused (MCR-322).
 
 ## Agent MCR 0.4.0 (2026-12-11)
 

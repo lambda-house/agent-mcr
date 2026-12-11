@@ -3,7 +3,9 @@ import { cacheState, compact, contextWindow, isIndexedAgent, sessionApi, usageSo
 import { harnessApi, runningFor, type AppCounters, type Hosted } from '../utils/harness';
 import { attachCounts, attachLine, attachTitle, type AttachCount } from '../utils/attachCount';
 import { estimatedCost } from '../utils/sessionCost';
+import { averageContext, contextParts, LARGE_CONTEXT, startGroups, totalBytes, unusedServers, unusedSkills, type PartRow } from '../utils/contextParts';
 import { keepSame } from '@lambda-house/ui';
+import SessionsUsage, { type AllSessions } from './SessionsUsage';
 
 const err = (e: unknown) => e instanceof Error ? e.message : String(e);
 const size = (bytes: number) => bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : bytes >= 1024 ? `${Math.round(bytes / 1024)} KB` : `${bytes} B`;
@@ -16,12 +18,26 @@ function modelSummary(name: string, m: Usage): string {
   return `${name}: ${compact(m.input)} in (${cached}) · ${compact(m.output)} out${reasoning}`;
 }
 
-/** Tools by what they returned, largest first; ties by calls. */
-export function toolRows(s: Session): { name: string; calls: number; bytes: number }[] {
+/**
+ * Tools by what their output cost: `carried` first (what they returned,
+ * counted again for every response that read it), then by what they returned;
+ * ties by calls. A session the index has no `carried` for is ranked by what
+ * the tools returned, as before MCR-47.
+ */
+export function toolRows(s: Session): { name: string; calls: number; bytes: number; carried: number }[] {
   const bytes = s.context?.toolBytes ?? {};
+  const { carried } = contextParts(s);
   return [...new Set([...Object.keys(s.tools), ...Object.keys(bytes)])]
-    .map(name => ({ name, calls: s.tools[name] ?? 0, bytes: bytes[name] ?? 0 }))
-    .sort((a, b) => b.bytes - a.bytes || b.calls - a.calls);
+    .map(name => ({ name, calls: s.tools[name] ?? 0, bytes: bytes[name] ?? 0, carried: carried[name] ?? 0 }))
+    .sort((a, b) => b.carried - a.carried || b.bytes - a.bytes || b.calls - a.calls);
+}
+
+/** Rows of a part of the start: a name, how many it stands for when that is known, and its size */
+function PartRows({ rows, most }: { rows: PartRow[]; most: number }) {
+  return <>{rows.map(r => <li key={r.name} className="hs-stats-sub" title={`${r.name}: ${r.count ? `${r.count} · ` : ''}${size(r.bytes)}`}>
+    <span className="hs-stats-name">{r.name}</span><span>{r.count ?? ''}</span><span>{size(r.bytes)}</span>
+    <i style={{ width: `${100 * r.bytes / most}%` }}/>
+  </li>)}</>;
 }
 
 const sameCount = (a: AttachCount | null, b: AttachCount | null) =>
@@ -76,8 +92,10 @@ export function TerminalCounts({ id, active }: { id: string; active: boolean }) 
  * model response behind). Tool output is shown in bytes: transcripts record
  * no tokens per tool.
  */
-export default function SessionStats({ session, active, onScreen = true }: {
+export default function SessionStats({ session, active, onScreen = true, all }: {
   session: Hosted; active: boolean;
+  /** Every running session with the Live list's figures, for the table of all of them (MCR-47) */
+  all?: AllSessions;
   /** The pane body is on screen with some size (review 18379): the app's counts are read only then */
   onScreen?: boolean;
 }) {
@@ -86,9 +104,12 @@ export default function SessionStats({ session, active, onScreen = true }: {
   const [stats, setStats] = useState<Session | null>(null);
   const [note, setNote] = useState('');
   const [allTools, setAllTools] = useState(false);
+  // Which lists of the start and of the skills are opened: this pane's own, gone with the session shown
+  const [open, setOpen] = useState<Record<string, boolean>>({});
+  const toggle = (key: string) => setOpen(held => ({ ...held, [key]: !held[key] }));
 
   useEffect(() => {
-    setStats(null); setNote(''); setAllTools(false);
+    setStats(null); setNote(''); setAllTools(false); setOpen({});
     if (!active || !id || !isIndexedAgent(provider)) return;
     let live = true;
     const load = () => sessionApi.stats(provider, id)
@@ -114,7 +135,17 @@ export default function SessionStats({ session, active, onScreen = true }: {
     const tools = toolRows(stats);
     const visibleTools = allTools ? tools : tools.slice(0, 14);
     const most = Math.max(1, ...tools.map(t => t.bytes));
+    const mostCarried = Math.max(1, ...tools.map(t => t.carried));
     const skills = Object.entries(c.skills).sort((a, b) => b[1] - a[1]);
+    const parts = contextParts(stats);
+    const start = startGroups(parts.start);
+    const startBytes = totalBytes(start);
+    const largest = Math.max(1, ...start.map(g => g.bytes));
+    const idle = unusedServers(parts.start, stats.tools);
+    const unused = unusedSkills(parts.start, c.skills);
+    const listing = totalBytes(Object.entries(parts.start.skills).map(([name, bytes]) => ({ name, bytes })));
+    const average = averageContext(parts);
+    const withCarried = tools.some(t => t.carried > 0);
     const models = Object.entries(stats.models)
       .filter(([name]) => name)
       .sort((a, b) => (b[1].input + b[1].output) - (a[1].input + a[1].output));
@@ -138,9 +169,29 @@ export default function SessionStats({ session, active, onScreen = true }: {
         <dl>
           <dt title="Input of the first reply: instructions, tool definitions and skill listings, before any work">At start</dt><dd>{compact(c.first)}</dd>
           <dt>Peak</dt><dd>{compact(c.peak)}</dd>
+          {average > 0 && <><dt title="The context an average response read. Every response reads the whole context again, so this, more than the size now, is what the session's input cost follows">Average</dt><dd>{compact(average)}</dd></>}
+          {parts.largeResponses > 0 && <><dt title={`Responses that read more than ${compact(LARGE_CONTEXT)}, and their share of all the input read`}>Above {compact(LARGE_CONTEXT)}</dt><dd>{percent(parts.largeResponses, parts.responses)} of responses · {percent(parts.largeSum, parts.contextSum)} of input</dd></>}
           <dt>Compactions</dt><dd>{c.compactions}</dd>
         </dl>
       </section>
+      {start.length > 0 && <section className="hs-stats-start">
+        <h4 title="What the session held before any work, as Claude Code recorded it: the first request's system prompt and tool definitions, and the listings and files added to the first prompt. Bytes, not tokens: the transcript records tokens per response, not per part. Every response reads all of it again.">At start · {size(startBytes)}</h4>
+        <ul>
+          {start.map(g => <li key={g.key} className={g.rows.length ? 'hs-stats-group' : undefined} title={`${g.name}: ${size(g.bytes)}`}>
+            {g.rows.length
+              ? <button type="button" className="hs-stats-toggle hs-stats-name" aria-expanded={!!open[g.key]} onClick={() => toggle(g.key)}>{g.name}</button>
+              : <span className="hs-stats-name">{g.name}</span>}
+            <span>{g.count ?? ''}</span><span>{size(g.bytes)}</span>
+            {!open[g.key] && <i style={{ width: `${100 * g.bytes / largest}%` }}/>}
+            {open[g.key] && <ul><PartRows rows={g.rows} most={Math.max(1, ...g.rows.map(r => r.bytes))}/></ul>}
+          </li>)}
+        </ul>
+        {parts.start.toolsNow > Object.keys(parts.start.tools).length && <p className="hs-stats-note" title="Definitions loaded since the start, through tool search, are sent with every request from then on">Tool definitions now: {parts.start.toolsNow} · {size(parts.start.toolBytesNow)}</p>}
+        {idle.length > 0 && <>
+          <p className="hs-stats-note"><button type="button" className="hs-stats-toggle" aria-expanded={!!open.idle} onClick={() => toggle('idle')}>{idle.length} MCP {idle.length === 1 ? 'server' : 'servers'} not called yet · {size(totalBytes(idle))}</button></p>
+          {open.idle && <ul><PartRows rows={idle} most={Math.max(1, ...idle.map(r => r.bytes))}/></ul>}
+        </>}
+      </section>}
       {cache && <section className={cache.warm ? 'hs-cache-warm' : cache.assumed ? undefined : 'hs-cache-cold'}>
         <h4 title="The prompt cache keeps the context ready between requests. Read from it, input costs about a tenth; once it has expired, the next request writes the whole context again (1.25× the input price for a 5-minute cache, 2× for a 1-hour one).">Cache</h4>
         <p className="hs-stats-big">{cache.warm ? (cache.assumed ? 'Probably warm' : 'Warm') : cache.assumed ? 'Unknown' : 'Cold'}<small>{cache.warm ? ` · ${cache.assumed ? '~' : ''}${runningFor(now, cache.until)} left` : cache.assumed ? ` · last request ${runningFor(c.cacheAt ?? cache.until, now)} ago` : ` · for ${runningFor(cache.until, now)}`}</small></p>
@@ -173,11 +224,13 @@ export default function SessionStats({ session, active, onScreen = true }: {
         })}</dl> : stats.model ? <dl><span className="hs-stats-row"><dt>Model</dt><dd title={stats.model}>{stats.model}</dd></span></dl> : null}
       </section>
       <section>
-        <h4 title="Calls, and the size of what each tool returned into the context. Bytes, not tokens: transcripts record no tokens per tool.">Tools · calls · returned</h4>
+        <h4 title={withCarried
+          ? 'Calls, the size of what each tool returned into the context, and what was read again: the same output counted once for every response that followed while the context still held it (until a compaction). Bytes, not tokens: transcripts record no tokens per tool.'
+          : 'Calls, and the size of what each tool returned into the context. Bytes, not tokens: transcripts record no tokens per tool.'}>Tools · calls · returned{withCarried ? ' · read again' : ''}</h4>
         {tools.length === 0 ? <p className="hs-stats-note">No tool calls yet.</p> : <ul>
-          {visibleTools.map(t => <li key={t.name} title={`${t.name}: ${t.calls} calls, ${size(t.bytes)} returned`}>
-            <span className="hs-stats-name">{t.name}</span><span>{t.calls}</span><span>{size(t.bytes)}</span>
-            <i style={{ width: `${100 * t.bytes / most}%` }}/>
+          {visibleTools.map(t => <li key={t.name} className={withCarried ? 'hs-stats-wide' : undefined} title={`${t.name}: ${t.calls} calls, ${size(t.bytes)} returned${withCarried ? `, ${size(t.carried)} read again` : ''}`}>
+            <span className="hs-stats-name">{t.name}</span><span>{t.calls}</span><span>{size(t.bytes)}</span>{withCarried && <span>{size(t.carried)}</span>}
+            <i style={{ width: `${100 * (withCarried ? t.carried / mostCarried : t.bytes / most)}%` }}/>
           </li>)}
           {tools.length > 14 && <li className="hs-stats-more">
             <button type="button" className="hs-stats-toggle" onClick={() => setAllTools(v => !v)}>
@@ -186,9 +239,20 @@ export default function SessionStats({ session, active, onScreen = true }: {
           </li>}
         </ul>}
       </section>
-      {skills.length > 0 && <section>
+      {(skills.length > 0 || parts.start.skillsListed > 0) && <section>
         <h4 title="Skills the agent invoked; whether they did their job is not recorded">Skills invoked</h4>
-        <ul>{skills.map(([name, n]) => <li key={name} title={`${name}: ${n}`}><span className="hs-stats-name">{name}</span><span>{n}</span></li>)}</ul>
+        {skills.length > 0
+          ? <ul>{skills.map(([name, n]) => <li key={name} title={`${name}: ${n}`}><span className="hs-stats-name">{name}</span><span>{n}</span></li>)}</ul>
+          : <p className="hs-stats-note">None yet.</p>}
+        {parts.start.skillsListed > 0 && <>
+          <p className="hs-stats-note" title="Every listed skill has an entry (its name and description) in the context from the start, invoked or not. The listing is sent again after a compaction or a resume.">
+            {parts.start.skillsListed} listed · {size(listing)}{parts.start.skillListings > 1 ? ` · sent ${parts.start.skillListings} times, ${size(parts.start.skillBytesSent)}` : ''}
+          </p>
+          {unused.length > 0 && <>
+            <p className="hs-stats-note"><button type="button" className="hs-stats-toggle" aria-expanded={!!open.unused} onClick={() => toggle('unused')}>{unused.length} never invoked · {size(totalBytes(unused))}</button></p>
+            {open.unused && <ul><PartRows rows={unused} most={Math.max(1, ...unused.map(r => r.bytes))}/></ul>}
+          </>}
+        </>}
       </section>}
       {hasDetails && <section>
         <h4>Session</h4>
@@ -205,5 +269,5 @@ export default function SessionStats({ session, active, onScreen = true }: {
     </>;
   };
 
-  return <aside className="hs-stats" aria-label="Session usage">{body()}<TerminalCounts id={session.id} active={active && onScreen}/></aside>;
+  return <aside className="hs-stats" aria-label="Session usage">{all && <SessionsUsage all={all} current={session.id}/>}{body()}<TerminalCounts id={session.id} active={active && onScreen}/></aside>;
 }
