@@ -19,6 +19,11 @@
 - With two or more sessions running, an **All sessions** list (closed until clicked) shows each with its start, average and peak context, compactions, cold wakeups and cost, over the session's whole life.
 - The size left after a compaction is read again (MCR-317). The session history is read again once after the update.
 
+### Smaller answers from the mcr tools
+
+- The mcr tools a session calls at its start answer with less (MCR-463). `list_peers` gives short entries; `verbose: true` gives the whole entry. `bulletin_read` with `short: true` gives a note the session read before as its first line; without it every note is whole. `guide` takes a topic: peers, reporting, role or context.
+- `whoami`, `overview` and `session_status` carry a one-line `contextNote` instead of the whole explanation of the context figures, which is now `guide` with topic `context`. Each `list_peers` entry now also gives `formerIds`, the ids a session had before.
+
 ## Agent MCR 0.4.0 (2026-12-11)
 
 ### Features: Stable, Beta and Experimental
