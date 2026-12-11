@@ -26,7 +26,7 @@ use crate::session_mcp::{read_frame, Protocol, Server};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -68,9 +68,28 @@ const MAX_TASKS: usize = 500;
 const MAX_TEXT: usize = 200_000;
 const MAX_WAIT: u64 = 600;
 const MAX_MESSAGES: usize = 2000;
+/// How many questions that can still be answered `trim` keeps ahead of every
+/// other message (MCR-302). With more of them in a full store it goes by age
+/// alone, as before: two sessions that only ask each other then lose their own
+/// oldest questions, and no other message makes room for them
+const OPEN_QUESTIONS_KEPT: usize = MAX_MESSAGES / 2;
 const MAX_MESSAGE_TEXT: usize = 20_000;
 /// Messages one session may send per ten minutes: stops two agents answering each other forever
 const MAX_SENT: usize = 40;
+/// What an `mcr` bridge tells the service, in a line of its own, when the
+/// agent's client cancelled a call that the service had not answered through
+/// that bridge yet (MCR-300): `params.requestId` names the call. The
+/// client's own `notifications/cancelled` cannot say that: a client also
+/// sends one for a call it had the answer of long before (the MCP SDK of
+/// Qwen Code, at a later abort of the same signal), and the service reads
+/// either only after the answer. A service that does not know the line
+/// ignores it, as any notification
+const UNANSWERED: &str = "agent-mcr/cancelled";
+/// How many answered waits one `mcr` connection remembers for that line,
+/// which is read after the call's answer was written. A client has few calls
+/// open at a time on one connection, and the line follows its call's answer
+/// closely or never comes
+const ANSWERS_KEPT: usize = 16;
 /// The name agents see the harness tools under (`mcp__mcr__…` in Claude Code)
 pub const AGENT_SERVER: &str = "mcr";
 /// What every hosted agent is told at launch, whatever its kind.
@@ -99,7 +118,7 @@ A peer in your folder may be changing the same files. Take its role into account
 - By name or id, with these tools only. They work for every agent kind and are recorded; other messaging between sessions is not.
 - `send_message`: tell a peer something. No reply is expected.
 - `ask` without `wait`: a question. Then end your turn. You are told in your terminal when the reply is in your inbox. Use `listen` only when you must wait inside the same turn.
-- When you cannot go on without the answer and the peer can answer soon, `ask` with `wait: true` (and `timeout_seconds`, at most 600) returns the reply to that question in the same call. Only that reply ends the wait. On `outcome: timeout` the question stays open and its reply reaches your inbox as usual: wait again with `listen` and `reply_to` set to the question's id, or end your turn; do not ask again. `outcome: closed` means nobody will answer (the peer ended). Keep `timeout_seconds` below your client's own limit for one tool call; if your client cut the call short, `listen` with `reply_to` returns the reply even after it was read.
+- When you cannot go on without the answer and the peer can answer soon, `ask` with `wait: true` (and `timeout_seconds`, at most 600) returns the reply to that question in the same call. Only that reply ends the wait. On `outcome: timeout` the question stays open and its reply reaches your inbox as usual: wait again with `listen` and `reply_to` set to the question's id, or end your turn; do not ask again. `outcome: closed` means nobody will answer (the peer ended). Keep `timeout_seconds` below your client's own limit for one tool call (by default 60 seconds in Codex and 600 in Qwen Code). If your client cut a wait short, a message the wait had taken for you is unread in your inbox again when the client told the harness that it gave up; and `listen` with `reply_to` returns the reply even after it was read.
 - When your terminal says a message is in your inbox, call `read_inbox`.
 - A message with `expectsReply` is a question whose sender waits: answer with `reply` and its id. What you write in your own terminal does not reach the sender.
 
@@ -2386,21 +2405,34 @@ impl Store {
         running.chain(restarting).collect()
     }
 
+    /// `keep_listed_of` for a list asked with every record already in the store
+    #[cfg(test)]
+    fn keep_listed(&mut self, ids: &BTreeSet<&str>) -> bool {
+        self.keep_listed_of(ids, |_| true)
+    }
+
     /// Keep what the runner still lists: a session's record and its cockpit
     /// part go with it, except while it is being restarted, when the new
     /// runner does not list it yet (MCR-251 S3). Whether anything went.
-    fn keep_listed(&mut self, ids: &BTreeSet<&str>) -> bool {
+    /// Only a record the store held before the runner was asked (`known`)
+    /// goes (MCR-322). A launch registers its record after the runner's
+    /// answer to its spawn; a list made before that spawn does not name the
+    /// session, and applied after the launch registered, it took the record
+    /// of a running session away: no supervisor, no profile, and nobody who
+    /// could task or end it.
+    fn keep_listed_of(&mut self, ids: &BTreeSet<&str>, known: impl Fn(&str) -> bool) -> bool {
         let restarting = &self.restarting;
         let before = self.sessions.len();
-        let gone: Vec<String> = self.sessions.keys().filter(|k| !ids.contains(k.as_str()) && !restarting.contains(*k)).cloned().collect();
+        let gone: Vec<String> = self.sessions.keys().filter(|k| !ids.contains(k.as_str()) && !restarting.contains(*k) && known(k)).cloned().collect();
         let now = now_ms();
         for id in &gone {
             self.remember_ended(id, now);
         }
-        let restarting = &self.restarting;
-        self.sessions.retain(|k, _| ids.contains(k.as_str()) || restarting.contains(k));
-        // What a forgotten session published for the cockpit goes with it
-        let parts = self.cockpit.keep(|id| ids.contains(id) || restarting.contains(id));
+        self.sessions.retain(|k, _| !gone.contains(k));
+        // What a forgotten session published for the cockpit goes with it;
+        // a part without a record goes as before
+        let (sessions, restarting) = (&self.sessions, &self.restarting);
+        let parts = self.cockpit.keep(|id| ids.contains(id) || restarting.contains(id) || (sessions.contains_key(id) && !known(id)));
         parts || self.sessions.len() != before
     }
 
@@ -2673,6 +2705,18 @@ impl Store {
         self.messages.values().filter(|m| m.from == session && m.expects_reply && !m.answered).map(|m| m.to_name.clone()).collect()
     }
 
+    /// A question that can still be answered (MCR-302): an `ask` nobody
+    /// answered, whose asker and asked peer have both not ended. A session
+    /// being restarted counts as there: its messages go over to its new id.
+    /// `trim` lets such a question go last, so that the peer's `reply` still
+    /// finds it, while there are at most `OPEN_QUESTIONS_KEPT` of them. One
+    /// whose asker or peer ended is kept no longer than any other message:
+    /// `reply` has nobody to reach.
+    fn open_question(&self, m: &Message) -> bool {
+        let there = |id: &str| self.restarting.contains(id) || self.sessions.get(id).is_some_and(|t| t.state != ENDED);
+        m.expects_reply && !m.answered && there(&m.from) && there(&m.to)
+    }
+
     /// The first answer to the question `asked` that `session` sent to `peer`
     /// (MCR-291), read or not: that peer's `reply`, or the harness's notice
     /// that nobody will answer. No other message is one, whatever it says.
@@ -2806,6 +2850,25 @@ impl Store {
         }
         out.sort_by_key(|m| m.created);
         out
+    }
+
+    /// The messages `ids` are unread again and their receiver not told yet
+    /// (MCR-300): a wait marked them read for an answer that did not reach
+    /// the agent, because its client gave up on the call or the answer
+    /// could not be written. They come back with `read_inbox` and `listen`,
+    /// and the notice path tells the receiver as of any unread message.
+    /// By id alone, so one that a restart moved to the session's new id
+    /// comes back there. Returns how many were put back.
+    fn untake(&mut self, ids: &[String]) -> usize {
+        let mut back = 0;
+        for id in ids {
+            if let Some(m) = self.messages.get_mut(id).filter(|m| m.read != 0) {
+                m.read = 0;
+                m.notified = false;
+                back += 1;
+            }
+        }
+        back
     }
 
     /// The session ended: nobody will answer what it was asked. Returns the
@@ -3169,9 +3232,17 @@ impl Store {
             self.waits.remove(&oldest);
         }
         self.notes.retain(|_, n| n.expires > now);
-        while self.messages.len() > MAX_MESSAGES {
-            let Some(oldest) = self.messages.values().min_by_key(|m| (m.read == 0, m.created)).map(|m| m.id.clone()) else { break };
-            self.messages.remove(&oldest);
+        // The oldest read message goes first, then the oldest unread one. A
+        // question that can still be answered goes after both (MCR-302),
+        // while there are at most `OPEN_QUESTIONS_KEPT` of them: past that
+        // number, counted once, they go by age as any message, so that a
+        // store full of them does not remove every other message as it comes
+        if self.messages.len() > MAX_MESSAGES {
+            let kept = self.messages.values().filter(|m| self.open_question(m)).count() <= OPEN_QUESTIONS_KEPT;
+            while self.messages.len() > MAX_MESSAGES {
+                let Some(oldest) = self.messages.values().min_by_key(|m| (kept && self.open_question(m), m.read == 0, m.created)).map(|m| m.id.clone()) else { break };
+                self.messages.remove(&oldest);
+            }
         }
         while self.asked.len() > MAX_MESSAGES {
             let Some(oldest) = self.asked.iter().min_by_key(|(_, q)| q.created).map(|(id, _)| id.clone()) else { break };
@@ -5545,6 +5616,9 @@ impl Harness {
 
     /// Reconcile the store with the runner without building the enriched Live rows.
     fn runner_sessions(&self) -> Result<Vec<Value>, String> {
+        // Read before the runner is asked: a session that registers after
+        // this is not this list's to forget (MCR-322)
+        let known: BTreeSet<String> = lock(&self.store).sessions.keys().cloned().collect();
         let mut list = self.runner(json!({"op": "list"}))?;
         let infos = match list["sessions"].take() {
             Value::Array(infos) => infos,
@@ -5553,8 +5627,8 @@ impl Harness {
         let ids: BTreeSet<&str> = infos.iter().filter_map(|i| i["id"].as_str()).collect();
         // A session being restarted keeps its record while the runner has none
         // for it: a runner restart resumes it under a new id (MCR-251 S3)
-        if lock(&self.store).sessions.keys().any(|k| !ids.contains(k.as_str())) {
-            self.update(|s| s.keep_listed(&ids));
+        if lock(&self.store).sessions.keys().any(|k| !ids.contains(k.as_str()) && known.contains(k)) {
+            self.update(|s| s.keep_listed_of(&ids, |id| known.contains(id)));
         }
         // An exit the service did not hear of (it was down, or restarting): the list says so
         let ended: Vec<&str> = {
@@ -7779,7 +7853,8 @@ impl Harness {
     /// `Store::asked_peer` at every check, so it follows a restart (review
     /// 17936) and is still known when `trim` removed the question (review
     /// 17932). Without a known peer it refuses: no sender is taken unchecked.
-    fn await_reply(&self, me: &str, asked: &str, timeout: Duration) -> Result<Value, String> {
+    /// `taken` gets the answer's id when this call marked it read (MCR-300).
+    fn await_reply(&self, me: &str, asked: &str, timeout: Duration, taken: &mut Vec<String>) -> Result<Value, String> {
         let known = lock(&self.store).asked_peer(me, asked);
         let Some(mut peer) = known else {
             return Err(format!("No question {asked} of yours: reply_to takes the message id that ask returned"));
@@ -7797,21 +7872,25 @@ impl Harness {
                 "note": "No reply yet. The question stays open: its reply arrives in your inbox, and you are told when you are idle. To wait for this reply alone again, call listen with reply_to set to this message id; do not ask again.",
             }));
         };
-        Ok(self.deliver_reply(asked, reply))
+        Ok(self.deliver_reply(asked, reply, taken))
     }
 
     /// The matched answer as `await_reply` returns it, from the copy taken
     /// under the lock: the stored one is marked read and notified if it is
     /// still there, and a `trim` in between does not lose it (review 17936).
-    fn deliver_reply(&self, asked: &str, reply: Message) -> Value {
-        self.update(|s| {
-            if let Some(m) = s.messages.get_mut(&reply.id) {
-                if m.read == 0 {
-                    m.read = now_ms();
-                }
-                m.notified = true;
+    /// Its id goes into `taken` when it was unread until now (MCR-300): one
+    /// the agent had read before stays read, whatever becomes of this call.
+    fn deliver_reply(&self, asked: &str, reply: Message, taken: &mut Vec<String>) -> Value {
+        let marked = self.update(|s| {
+            let m = s.messages.get_mut(&reply.id)?;
+            let unread = m.read == 0;
+            if unread {
+                m.read = now_ms();
             }
+            m.notified = true;
+            unread.then(|| m.id.clone())
         });
+        taken.extend(marked);
         // From nobody: the harness says the peer will not answer (it ended)
         let (outcome, note) = if reply.from.is_empty() {
             ("closed", "Nobody will reply: the harness closed the question, and its text says why.")
@@ -7983,16 +8062,21 @@ impl Harness {
         Ok(out)
     }
 
-    /// An agent's tool call as the bridge makes it, entering now
+    /// An agent's tool call as the bridge makes it, entering now. It has
+    /// nobody to hand the call's answer to, so nothing it marked read is ever
+    /// put back
     #[cfg(test)]
     fn agent_tool(&self, me: &str, name: &str, args: &Value) -> Result<Value, String> {
-        self.agent_tool_at(me, name, args, &self.enter())
+        self.agent_tool_at(me, name, args, &self.enter(), &mut Vec::new())
     }
 
     /// An agent's tool call; `under`: the sign-in (`work::identity`) when it
     /// came in, taken before any lookup it waits for, which the refs it names
-    /// are kept with (MCR-427, review r2 P2-2)
-    fn agent_tool_at(&self, me: &str, name: &str, args: &Value, under: &crate::refs::Entered) -> Result<Value, String> {
+    /// are kept with (MCR-427, review r2 P2-2). `taken` gets the ids of the
+    /// messages a wait (`listen`, `ask` with `wait`) marked read for its
+    /// answer (MCR-300): the connection puts them back with `Store::untake`
+    /// when that answer did not reach the agent.
+    fn agent_tool_at(&self, me: &str, name: &str, args: &Value, under: &crate::refs::Entered, taken: &mut Vec<String>) -> Result<Value, String> {
         let text = |key: &str| args[key].as_str().ok_or_else(|| format!("{key} is required"));
         let mut out = match name {
             "cockpit_publish" | "cockpit_patch" | "cockpit_read" => self.cockpit_tool(Some(me), name, args)?,
@@ -8242,7 +8326,7 @@ impl Harness {
                 let sent = self.send(me, text("to")?, text("question")?, true, None)?;
                 if wait {
                     let asked = sent["message"].as_str().unwrap_or_default();
-                    let mut out = self.await_reply(me, asked, Self::wait_seconds(args))?;
+                    let mut out = self.await_reply(me, asked, Self::wait_seconds(args), taken)?;
                     out["to"] = sent["to"].clone();
                     out
                 } else {
@@ -8278,10 +8362,12 @@ impl Harness {
                 match &args["reply_to"] {
                     Value::Null => {
                         self.wait_for(timeout, |s| (s.unread(me) > 0).then_some(()));
-                        Self::inbox(self.update(|s| s.take_unread(me)))
+                        let unread = self.update(|s| s.take_unread(me));
+                        taken.extend(unread.iter().map(|m| m.id.clone()));
+                        Self::inbox(unread)
                     }
                     // Only the answer to one question of yours, and no other message (MCR-291)
-                    Value::String(asked) => self.await_reply(me, asked, timeout)?,
+                    Value::String(asked) => self.await_reply(me, asked, timeout, taken)?,
                     _ => return Err("reply_to is the message id that ask returned".into()),
                 }
             }
@@ -8511,6 +8597,21 @@ impl Harness {
 
     /// `who` is the caller's process, asked through `Bridge`: once at connect
     /// and again at each request while it is unknown (MCR-129).
+    ///
+    /// A wait (`listen`, `ask` with `wait`) marks what it returns as read. An
+    /// answer the agent never gets must not cost it the message (MCR-300),
+    /// and the service learns of that in two ways. The answer cannot be
+    /// written (the caller is gone, as a `--harness-tool` command its shell
+    /// ended): what it took is unread again at once. Or the bridge says
+    /// that the client gave up on the call before its answer came
+    /// (`UNANSWERED`): the requests of a connection are served one after
+    /// the other, so that line is read after the wait ended and its answer
+    /// was written, and what the answer took is unread again then. A client
+    /// that cancels a call drops its answer, so nothing is shown twice. The
+    /// last `ANSWERS_KEPT` such answers are remembered per connection. A
+    /// client that drops an answer without a word is not noticed: for it
+    /// `listen` with `reply_to` still returns a read reply, and
+    /// `read_inbox` with `all` the rest.
     fn agent(&self, mut reader: impl BufRead, mut writer: impl Write, mcp_client: bool, who: impl Fn() -> Caller) -> std::io::Result<()> {
         // Refused callers still get a working MCP server whose tools say why
         let mut bridge = Bridge::default();
@@ -8527,6 +8628,8 @@ impl Harness {
         };
         let _ = identify(&mut bridge, &mut counted);
         let mut protocol = Protocol::default();
+        // What the last answered waits marked read, by request id (MCR-300)
+        let mut answered: VecDeque<(Value, Vec<String>)> = VecDeque::new();
         let result = loop {
             let frame = match read_frame(&mut reader) {
                 Ok(Some(frame)) => frame,
@@ -8535,12 +8638,39 @@ impl Harness {
             // The sign-in as the request comes in, before the caller is looked up (MCR-427)
             let under = self.enter();
             let me = identify(&mut bridge, &mut counted);
+            // The client gave up on a call before its answer came, and drops
+            // it: what that answer took is unread again. The frame goes on
+            // to `dispatch_for`, which answers no notification
+            if let Some(at) = unanswered_request(&frame).and_then(|id| answered.iter().position(|(request, _)| request == id)) {
+                if let Some((_, taken)) = answered.remove(at) {
+                    self.update(|s| s.untake(&taken));
+                }
+            }
+            let request = frame.get("id").cloned();
+            let mut taken = Vec::new();
             let call = |name: &str, args: Value| match &me {
-                Ok(me) => self.agent_tool_at(me, name, &args, &under),
+                Ok(me) => self.agent_tool_at(me, name, &args, &under, &mut taken),
                 Err(e) => Err(e.clone()),
             };
             if let Some(reply) = protocol.dispatch_for(&AGENT, frame, call) {
-                if let Err(e) = ipc::write_line(&mut writer, &reply) {
+                let written = ipc::write_line(&mut writer, &reply);
+                if !taken.is_empty() {
+                    match (&written, request) {
+                        (Ok(()), Some(request)) => {
+                            // An id a client used again names its last call
+                            answered.retain(|(earlier, _)| *earlier != request);
+                            answered.push_back((request, taken));
+                            if answered.len() > ANSWERS_KEPT {
+                                answered.pop_front();
+                            }
+                        }
+                        // Nobody reads an answer that could not be written
+                        _ => {
+                            self.update(|s| s.untake(&taken));
+                        }
+                    }
+                }
+                if let Err(e) = written {
                     break Err(e);
                 }
             }
@@ -10437,6 +10567,30 @@ fn agent_tools() -> Value {
 
 const AGENT: Server = Server { info: agent_info, tools: agent_tools };
 
+/// The request that the notification `method` in `frame` names in
+/// `params.requestId`. None for any other line, and for one that names no request
+fn names_request<'a>(frame: &'a Value, method: &str) -> Option<&'a Value> {
+    let notice = frame["jsonrpc"] == "2.0" && frame["method"] == method && frame.get("id").is_none();
+    Some(&frame["params"]["requestId"]).filter(|id| notice && (id.is_string() || id.is_number()))
+}
+
+/// The request a client's `notifications/cancelled` names (MCP): the client
+/// gave up on that call, as on its own time limit for one tool call or the
+/// person's interrupt, and ignores an answer that comes later (MCR-300)
+fn cancelled_request(frame: &Value) -> Option<&Value> {
+    names_request(frame, "notifications/cancelled")
+}
+
+/// The request a bridge's `UNANSWERED` line names
+fn unanswered_request(frame: &Value) -> Option<&Value> {
+    names_request(frame, UNANSWERED)
+}
+
+/// The bridge's `UNANSWERED` line for `request`
+fn unanswered_line(request: &Value) -> Vec<u8> {
+    format!("{}\n", json!({"jsonrpc": "2.0", "method": UNANSWERED, "params": {"requestId": request}})).into_bytes()
+}
+
 /// What `serve` holds once it has started: the owner lock of the state
 /// folder (MCR-293 D1), held for the life of the process, the socket it
 /// listens on and the store it opened.
@@ -10577,6 +10731,12 @@ struct BridgeState {
 /// (`launch_gate::open_by`). Only an MCP frame goes to the service
 /// (`launch_gate::mcp_frame`): any other line is answered here as the
 /// service answers one, never written to it (review round 7, P1)
+///
+/// On the agents' channel the bridge adds one line of its own: behind a
+/// client's `notifications/cancelled` for a call that is still in
+/// `pending`, `UNANSWERED` with that call's id (MCR-300). Only the bridge
+/// sees both directions in their order, so only it can tell a call the
+/// client gave up on from one it cancels after it had the answer
 fn bridge<R: Read + Send + 'static, W: Write + Send + 'static>(input: R, output: W, retry: Duration, channel: Channel, connect: impl Fn(Instant) -> Result<(Stream, bool), String>) -> Result<(), String> {
     let state = Arc::new((Mutex::new(BridgeState::default()), Condvar::new()));
     let output = Arc::new(Mutex::new(output));
@@ -10620,6 +10780,13 @@ fn bridge<R: Read + Send + 'static, W: Write + Send + 'static>(input: R, output:
                 Some("initialize") => s.initialize = Some(line.clone()),
                 Some("notifications/initialized") => s.initialized = Some(line.clone()),
                 _ => {}
+            }
+            // The client gave up on a call that the service has not answered
+            // yet, so it drops the answer: the service is told so behind the
+            // client's own line, in the same write (MCR-300). Not for a call
+            // already answered, whose cancellation says nothing of the kind
+            if let Some(request) = cancelled_request(&frame).filter(|request| channel == Channel::Agent && s.pending.contains(&request.to_string())) {
+                line.extend_from_slice(&unanswered_line(request));
             }
             // Wait out a restart; a request that can't be passed on is answered here
             let until = Instant::now() + retry;
@@ -16199,9 +16366,11 @@ mod tests {
         let h = Harness::open(&dir);
         let reply = h.update(|s| s.post(Message { from: "b".into(), to: "a".into(), text: "kept".into(), in_reply_to: Some("mq".into()), ..Message::default() }));
         h.update(|s| s.messages.remove(&reply.id));
-        let out = h.deliver_reply("mq", reply);
+        // Nothing was marked read, so nothing is there to put back (MCR-300)
+        let mut taken = Vec::new();
+        let out = h.deliver_reply("mq", reply, &mut taken);
         assert_eq!((&out["outcome"], &out["message"], &out["reply"]["text"]), (&json!("replied"), &json!("mq"), &json!("kept")));
-        assert!(lock(&h.store).messages.is_empty());
+        assert!(lock(&h.store).messages.is_empty() && taken.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -16215,6 +16384,313 @@ mod tests {
         let tools = agent_tools();
         let schema = |name: &str| tools["tools"].as_array().unwrap().iter().find(|t| t["name"] == name).unwrap()["inputSchema"]["properties"].clone();
         assert!(schema("ask")["wait"].is_object() && schema("ask")["timeout_seconds"].is_object() && schema("listen")["reply_to"].is_object());
+    }
+
+    /// MCR-302: the store at `MAX_MESSAGES` holds 1,999 unread messages and
+    /// one question that its peer read and has not answered. An unrelated
+    /// post takes the oldest unread message away and keeps the question,
+    /// which went first before, as the only read message. That holds while
+    /// the asker or the peer is being restarted. Answered, or with its asker
+    /// or its peer ended, the question goes as any read message does. A
+    /// store of nothing but open questions lets the oldest go, and stays
+    /// at its size. Open questions are kept so only up to
+    /// `OPEN_QUESTIONS_KEPT` of them: one more, and the oldest read one goes
+    /// first again; and a store full of them keeps a plain message that
+    /// comes, where each new one would otherwise go in the `trim` of its own
+    /// post while its sender is told that it was stored.
+    #[test]
+    fn trim_keeps_a_question_that_can_still_be_answered() {
+        // Whether the question and the oldest unread message are still there after the post
+        let after = |change: fn(&mut Store, &str)| {
+            let mut s = store_with("a", "working");
+            s.sessions.insert("b".into(), Tracked { profile: "claude".into(), state: "idle".into(), ..Tracked::default() });
+            let asked = s.post(Message { from: "a".into(), to: "b".into(), text: "ready?".into(), expects_reply: true, ..Message::default() });
+            assert_eq!(s.take_unread("b").len(), 1);
+            fill_messages(&mut s, MAX_MESSAGES - 1, asked.created);
+            assert_eq!(s.messages.len(), MAX_MESSAGES);
+            change(&mut s, &asked.id);
+            s.post(Message { from: "c".into(), to: "d".into(), text: "unrelated".into(), ..Message::default() });
+            s.trim();
+            assert_eq!(s.messages.len(), MAX_MESSAGES);
+            (s.messages.contains_key(&asked.id), s.messages.contains_key("fill0"))
+        };
+        assert_eq!(after(|_, _| ()), (true, false));
+        assert_eq!(after(|s, _| { s.restarting.insert("a".into()); s.end("a"); }), (true, false));
+        assert_eq!(after(|s, _| { s.restarting.insert("b".into()); s.end("b"); }), (true, false));
+        assert_eq!(after(|s, asked| s.messages.get_mut(asked).unwrap().answered = true), (false, true));
+        assert_eq!(after(|s, _| { s.end("a"); }), (false, true));
+        assert_eq!(after(|s, _| { s.end("b"); }), (false, true));
+
+        let mut s = store_with("a", "working");
+        s.sessions.insert("b".into(), Tracked { profile: "claude".into(), state: "idle".into(), ..Tracked::default() });
+        for i in 0..=MAX_MESSAGES as u64 {
+            let id = format!("q{i}");
+            s.messages.insert(id.clone(), Message { id, from: "a".into(), to: "b".into(), expects_reply: true, created: i + 1, ..Message::default() });
+        }
+        s.trim();
+        assert_eq!(s.messages.len(), MAX_MESSAGES);
+        assert!(!s.messages.contains_key("q0") && s.messages.contains_key("q1"));
+
+        // `open` questions that B read and the rest unread messages, all older than the post
+        let full = |open: usize| {
+            let mut s = store_with("a", "working");
+            s.sessions.insert("b".into(), Tracked { profile: "claude".into(), state: "idle".into(), ..Tracked::default() });
+            for i in 0..open as u64 {
+                let id = format!("q{i}");
+                s.messages.insert(id.clone(), Message { id, from: "a".into(), to: "b".into(), expects_reply: true, read: 1, notified: true, created: i + 1, ..Message::default() });
+            }
+            fill_messages(&mut s, MAX_MESSAGES - open, MAX_MESSAGES as u64);
+            assert_eq!(s.messages.len(), MAX_MESSAGES);
+            let plain = s.post(Message { from: "c".into(), to: "d".into(), text: "plain".into(), ..Message::default() }).id;
+            s.trim();
+            assert_eq!(s.messages.len(), MAX_MESSAGES);
+            (s.messages.contains_key(&plain), s.messages.contains_key("q0"), s.messages.contains_key("fill0"))
+        };
+        // The plain message, the oldest open question, the oldest unread message
+        assert_eq!(full(MAX_MESSAGES), (true, false, false));
+        assert_eq!(full(OPEN_QUESTIONS_KEPT), (true, true, false));
+        assert_eq!(full(OPEN_QUESTIONS_KEPT + 1), (true, false, true));
+    }
+
+    /// MCR-302 through the tools, as the issue has it: B read A's question,
+    /// the store filled up with unread messages, and an unrelated post came.
+    /// B's `reply` still finds the question ("No message" before), and A
+    /// gets the answer.
+    #[test]
+    fn a_peer_replies_to_a_read_question_after_the_store_filled_up() {
+        let (dir, server, h) = two_peers();
+        let asked = h.agent_tool("a", "ask", &json!({"to": "b", "question": "still open?"})).unwrap()["message"].as_str().unwrap().to_string();
+        assert_eq!(h.agent_tool("b", "read_inbox", &json!({})).unwrap()["messages"][0]["id"], json!(asked));
+        h.update(|s| {
+            let created = s.messages[&asked].created;
+            fill_messages(s, MAX_MESSAGES - 1, created);
+            assert_eq!(s.messages.len(), MAX_MESSAGES);
+        });
+        h.update(|s| s.post(Message { from: "c".into(), to: "d".into(), text: "unrelated".into(), ..Message::default() }));
+        {
+            let store = lock(&h.store);
+            assert_eq!((store.messages.len(), store.messages.contains_key(&asked), store.messages.contains_key("fill0")), (MAX_MESSAGES, true, false));
+        }
+        h.agent_tool("b", "reply", &json!({"message": asked, "text": "yes, still"})).unwrap();
+        let out = h.agent_tool("a", "listen", &json!({"reply_to": asked, "timeout_seconds": 0})).unwrap();
+        assert_eq!((&out["outcome"], &out["reply"]["from"]["id"], &out["reply"]["text"]), (&json!("replied"), &json!("b"), &json!("yes, still")));
+        stop_two_peers(dir, server);
+    }
+
+    /// The lines of the MCR-300 tests: what opens an agent's MCP connection,
+    /// one tool call, a client's cancellation of a call as the bridge passes
+    /// it on, and the bridge's own line behind it for a call that the
+    /// service has not answered yet.
+    fn mcp_open() -> String {
+        let initialize = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "clientInfo": {"name": "t"}, "capabilities": {}}});
+        format!("{initialize}\n{}\n", json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+    }
+
+    fn mcp_call(id: u64, name: &str, arguments: Value) -> String {
+        format!("{}\n", json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}}))
+    }
+
+    fn mcp_cancel(request: Value) -> String {
+        format!("{}\n", json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": request, "reason": "The request timed out"}}))
+    }
+
+    fn mcp_unanswered(request: Value) -> String {
+        format!("{}{}", mcp_cancel(request.clone()), String::from_utf8(unanswered_line(&request)).unwrap())
+    }
+
+    /// MCR-300, on the store: what a wait marked read is unread again and
+    /// its receiver not told yet, once; a message `trim` removed meanwhile
+    /// is passed over, and one a restart moved comes back at the new id.
+    #[test]
+    fn untake_makes_what_a_wait_marked_read_unread_again() {
+        let mut s = store_with("a", "working");
+        let one = s.post(Message { from: "b".into(), to: "a".into(), text: "one".into(), ..Message::default() });
+        let two = s.post(Message { from: "b".into(), to: "a".into(), text: "two".into(), ..Message::default() });
+        let taken: Vec<String> = s.take_unread("a").into_iter().map(|m| m.id).collect();
+        assert_eq!((taken.len(), s.unread("a")), (2, 0));
+        assert!(s.messages.values().all(|m| m.read != 0 && m.notified));
+        s.messages.remove(&two.id);
+        assert_eq!(s.untake(&taken), 1);
+        assert_eq!((s.messages[&one.id].read, s.messages[&one.id].notified, s.unread("a")), (0, false, 1));
+        assert_eq!(s.untake(&taken), 0);
+        // The next read returns it, and a restart in between takes it along
+        let again: Vec<String> = s.take_unread("a").into_iter().map(|m| m.id).collect();
+        assert_eq!(again, std::slice::from_ref(&one.id));
+        s.move_messages("a", "a2");
+        assert_eq!((s.untake(&again), s.unread("a"), s.unread("a2")), (1, 0, 1));
+        assert!(!s.messages[&one.id].notified);
+    }
+
+    /// MCR-300, the issue's case: A's client gives up on `ask` with `wait`
+    /// while the service waits, and says so (`notifications/cancelled`,
+    /// behind which the bridge puts its own line for a call not answered
+    /// yet). B's reply then ends the wait, which marks it read, and the
+    /// answer goes to a client that drops it. The service reads the
+    /// bridge's line after that answer: the reply is unread again, A is not
+    /// yet told of it, and the next inbox read returns it.
+    #[test]
+    fn a_cancelled_wait_leaves_the_reply_unread() {
+        let (dir, server, h) = two_peers();
+        std::thread::scope(|scope| {
+            let (reader, mut feed) = std::io::pipe().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let h = &h;
+            let served = scope.spawn(move || h.agent(BufReader::new(reader), Lines(tx, Vec::new()), true, || Caller::Session { id: "a".into(), supervisor: false }));
+            let answer = || serde_json::from_str::<Value>(&rx.recv_timeout(Duration::from_secs(20)).unwrap()).unwrap();
+            feed.write_all(mcp_open().as_bytes()).unwrap();
+            assert_eq!(answer()["id"], 1);
+            feed.write_all(mcp_call(2, "ask", json!({"to": "b", "question": "ready?", "wait": true, "timeout_seconds": 30})).as_bytes()).unwrap();
+            let asked = h.wait_for(Duration::from_secs(10), |s| s.messages.values().find(|m| m.text == "ready?").map(|m| m.id.clone())).unwrap();
+            // The client's own limit for one tool call ends before the service's wait does
+            feed.write_all(mcp_unanswered(json!(2)).as_bytes()).unwrap();
+            h.agent_tool("b", "reply", &json!({"message": asked, "text": "yes"})).unwrap();
+            let dropped = answer();
+            assert_eq!((&dropped["id"], &dropped["result"]["structuredContent"]["outcome"], &dropped["result"]["structuredContent"]["reply"]["text"]), (&json!(2), &json!("replied"), &json!("yes")));
+            // The answer was written with the reply marked read; the bridge's line behind it puts that back
+            let unread = h.wait_for(Duration::from_secs(10), |s| s.messages.values().find(|m| m.text == "yes").filter(|m| m.read == 0 && !m.notified).map(|_| s.unread("a")));
+            assert_eq!(unread, Some(1));
+            feed.write_all(mcp_call(3, "read_inbox", json!({})).as_bytes()).unwrap();
+            let inbox = answer();
+            assert_eq!((&inbox["id"], &inbox["result"]["structuredContent"]["messages"][0]["text"], &inbox["result"]["structuredContent"]["messages"][0]["inReplyTo"]), (&json!(3), &json!("yes"), &json!(asked)));
+            drop(feed);
+            served.join().unwrap().unwrap();
+        });
+        assert!(lock(&h.store).messages.values().all(|m| m.text != "yes" || m.read != 0));
+        stop_two_peers(dir, server);
+    }
+
+    /// MCR-300: the bridge's word that a call was cancelled unanswered puts
+    /// back what that call marked read, and nothing else. A reply the agent
+    /// had read before stays read when the `listen` that returned it again
+    /// is cancelled; a call that was not cancelled keeps its marks; the
+    /// word for another request, or with the id as another JSON type,
+    /// changes nothing; one read late, behind other calls of the
+    /// connection, still finds its call. A client's `notifications/cancelled`
+    /// alone puts nothing back: a client also sends one for a call whose
+    /// answer it had (the MCP SDK, at a later abort), and the agent would
+    /// read that message twice.
+    #[test]
+    fn a_cancellation_puts_back_only_what_its_own_call_marked_read() {
+        let dir = state_dir(None);
+        let h = Harness::open(&dir);
+        let asked = h.update(|s| {
+            for id in ["a", "b"] {
+                s.sessions.insert(id.into(), Tracked { profile: "claude".into(), state: "working".into(), ..Tracked::default() });
+            }
+            let asked = s.post(Message { from: "a".into(), to: "b".into(), text: "ready?".into(), expects_reply: true, ..Message::default() }).id;
+            s.post(Message { from: "b".into(), to: "a".into(), text: "yes".into(), in_reply_to: Some(asked.clone()), ..Message::default() });
+            asked
+        });
+        let reply_to = json!({"reply_to": asked, "timeout_seconds": 0});
+        let any = json!({"timeout_seconds": 0});
+        let input = [
+            mcp_open(),
+            // Marked read by this call, which the client cancelled: unread again, as call 3 shows
+            mcp_call(2, "listen", reply_to.clone()),
+            mcp_unanswered(json!(2)),
+            mcp_call(3, "listen", any.clone()),
+            // Read before this call returned it again: its cancellation puts nothing back
+            mcp_call(4, "listen", reply_to),
+            mcp_unanswered(json!(4)),
+            mcp_call(5, "listen", any.clone()),
+            // Not call 3's: another request, its id as text, or the client's line without the bridge's
+            mcp_unanswered(json!(99)),
+            mcp_unanswered(json!("3")),
+            mcp_cancel(json!(3)),
+            mcp_call(6, "listen", any.clone()),
+            // Call 3's, read behind three other calls
+            mcp_unanswered(json!(3)),
+            mcp_call(7, "listen", any),
+        ]
+        .concat();
+        let mut out = Vec::new();
+        h.agent(std::io::Cursor::new(input), &mut out, true, || Caller::Session { id: "a".into(), supervisor: false }).unwrap();
+        let replies: BTreeMap<u64, Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).map(|r| (r["id"].as_u64().unwrap(), r["result"]["structuredContent"].clone())).collect();
+        let texts = |id: u64| -> Vec<String> { replies[&id]["messages"].as_array().unwrap().iter().map(|m| m["text"].as_str().unwrap().to_string()).collect() };
+        assert_eq!((&replies[&2]["outcome"], &replies[&2]["reply"]["text"]), (&json!("replied"), &json!("yes")));
+        assert_eq!(texts(3), ["yes"]);
+        assert_eq!((&replies[&4]["outcome"], &replies[&4]["reply"]["text"]), (&json!("replied"), &json!("yes")));
+        assert!(texts(5).is_empty() && texts(6).is_empty());
+        assert_eq!(texts(7), ["yes"]);
+        assert_eq!(replies.len(), 7);
+        // Call 7 was not cancelled: its mark stays
+        assert_eq!(lock(&h.store).unread("a"), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// MCR-300: a client that uses a request id again means its last call
+    /// by it. The bridge's line can only be about that one, since it stands
+    /// behind it in the connection: what the earlier call with the id marked
+    /// read stays read, and the last call's message is unread again.
+    #[test]
+    fn a_reused_request_id_names_its_last_call() {
+        let dir = state_dir(None);
+        let h = Harness::open(&dir);
+        let (first, second) = h.update(|s| {
+            for id in ["a", "b"] {
+                s.sessions.insert(id.into(), Tracked { profile: "claude".into(), state: "working".into(), ..Tracked::default() });
+            }
+            let mut ask = |question: &str, answer: &str| {
+                let asked = s.post(Message { from: "a".into(), to: "b".into(), text: question.into(), expects_reply: true, ..Message::default() }).id;
+                s.post(Message { from: "b".into(), to: "a".into(), text: answer.into(), in_reply_to: Some(asked.clone()), ..Message::default() });
+                asked
+            };
+            (ask("ready?", "yes"), ask("green?", "no"))
+        });
+        let input = [
+            mcp_open(),
+            mcp_call(2, "listen", json!({"reply_to": first, "timeout_seconds": 0})),
+            mcp_call(2, "listen", json!({"reply_to": second, "timeout_seconds": 0})),
+            mcp_unanswered(json!(2)),
+            mcp_call(3, "listen", json!({"timeout_seconds": 0})),
+        ]
+        .concat();
+        let mut out = Vec::new();
+        h.agent(std::io::Cursor::new(input), &mut out, true, || Caller::Session { id: "a".into(), supervisor: false }).unwrap();
+        let replies: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).collect();
+        let last = replies.last().unwrap();
+        assert_eq!((replies.len(), &last["id"]), (4, &json!(3)));
+        let texts: Vec<&str> = last["result"]["structuredContent"]["messages"].as_array().unwrap().iter().map(|m| m["text"].as_str().unwrap()).collect();
+        assert_eq!(texts, ["no"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// MCR-300: the answer of a wait cannot be written, as to a
+    /// `--harness-tool listen` whose shell ended it at the shell's own time
+    /// limit. Nobody read that answer, so the message it marked read is
+    /// unread again and its receiver is told of it as of any other.
+    #[test]
+    fn a_wait_whose_answer_cannot_be_written_leaves_the_message_unread() {
+        let dir = state_dir(None);
+        let h = Harness::open(&dir);
+        let message = h.update(|s| {
+            s.sessions.insert("a".into(), Tracked { profile: "claude".into(), state: "working".into(), ..Tracked::default() });
+            s.post(Message { from: "b".into(), to: "a".into(), text: "one".into(), ..Message::default() }).id
+        });
+        // Takes `0` lines, then fails as a closed connection does; `1` is whether the store had the message as read then
+        struct Closes<'a>(usize, Vec<bool>, &'a Harness, &'a str);
+        impl Write for Closes<'_> {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.0 == 0 {
+                    self.1.push(lock(&self.2.store).messages[self.3].read != 0);
+                    return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "gone"));
+                }
+                self.0 -= buf.iter().filter(|b| **b == b'\n').count();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let input = [mcp_open(), mcp_call(2, "listen", json!({"timeout_seconds": 0}))].concat();
+        let mut closes = Closes(1, Vec::new(), &h, &message);
+        assert!(h.agent(std::io::Cursor::new(input), &mut closes, false, || Caller::Session { id: "a".into(), supervisor: false }).is_err());
+        // The wait had marked it read when its answer was written
+        assert_eq!(closes.1, [true]);
+        let store = lock(&h.store);
+        assert_eq!((store.messages[&message].read, store.messages[&message].notified, store.unread("a")), (0, false, 1));
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -19571,6 +20047,57 @@ mod tests {
         let reply = line(&mut from_bridge);
         assert_eq!(reply["id"], 3, "the replayed handshake's answer must not reach the agent: {reply}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-300: behind a client's cancellation of a call that the service
+    /// has not answered yet, the agents' bridge puts its own line
+    /// (`UNANSWERED`). Once the answer went to the client, the same
+    /// cancellation is passed on alone: the client had the answer, and the
+    /// service must not take its message for unread. The memory bridge adds
+    /// nothing in either case.
+    #[test]
+    fn the_agents_bridge_tells_the_service_of_a_call_cancelled_unanswered() {
+        for (channel, op) in [(Channel::Agent, "agent"), (Channel::Memory, "memory")] {
+            let dir = crate::ipc::test_socket_dir(&format!("mcr-b-{}", runner::random_id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("h.sock");
+            let listener = Listener::bind(&path).unwrap();
+            let (mut agent, input) = ipc::test_pair(&dir);
+            let (output, from_bridge) = ipc::test_pair(&dir);
+            from_bridge.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut from_bridge = BufReader::new(from_bridge);
+            std::thread::spawn(move || bridge(input, output, Duration::from_secs(10), channel, bridge_to(path, channel)));
+            let line = |r: &mut BufReader<Stream>| { let mut l = String::new(); r.read_line(&mut l).unwrap(); serde_json::from_str::<Value>(&l).unwrap() };
+            let (served, _) = listener.accept().unwrap();
+            served.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut service = BufReader::new(served.try_clone().unwrap());
+            writeln!(agent, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})).unwrap();
+            assert_eq!(line(&mut service)["op"], "hello");
+            writeln!(&served, "{}", json!({"protocol": PROTOCOL})).unwrap();
+            take_channel(&mut service, &served, op);
+            assert_eq!(line(&mut service)["method"], "initialize");
+            writeln!(&served, "{}", json!({"jsonrpc": "2.0", "id": 1, "result": {}})).unwrap();
+            assert_eq!(line(&mut from_bridge)["id"], 1);
+
+            // The client gives up on call 2 while the service still owes its answer
+            writeln!(agent, "{}", tool_call(2, "listen", json!({}))).unwrap();
+            assert_eq!(line(&mut service)["id"], 2);
+            let cancel = json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 2, "reason": "The request timed out"}});
+            writeln!(agent, "{cancel}").unwrap();
+            assert_eq!(line(&mut service), cancel);
+            if channel == Channel::Agent {
+                assert_eq!(line(&mut service), json!({"jsonrpc": "2.0", "method": UNANSWERED, "params": {"requestId": 2}}));
+            }
+            // The answer goes to the client; a cancellation after it comes alone, and the ping is the next line
+            writeln!(&served, "{}", json!({"jsonrpc": "2.0", "id": 2, "result": {}})).unwrap();
+            assert_eq!(line(&mut from_bridge)["id"], 2);
+            writeln!(agent, "{cancel}").unwrap();
+            writeln!(agent, "{}", json!({"jsonrpc": "2.0", "id": 3, "method": "ping"})).unwrap();
+            assert_eq!(line(&mut service), cancel, "{op}");
+            assert_eq!(line(&mut service)["id"], 3, "{op}");
+            drop((agent, from_bridge, service, served, listener));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
@@ -25120,6 +25647,131 @@ mod tests {
         s.restarting.insert("live".into());
         s.keep_listed(&BTreeSet::new());
         assert!(s.sessions.contains_key("live") && !s.ended.contains_key("live"));
+    }
+
+    /// MCR-322: a list the runner made before a session's spawn does not
+    /// name it. Applied after the launch registered the session, it took
+    /// the record of a running executor away: its lead could not follow,
+    /// task or end it. Only a record the store held before the runner was
+    /// asked goes with a list
+    #[test]
+    fn a_runner_list_made_before_a_launch_does_not_forget_its_session() {
+        let mut s = Store::default();
+        let row = |up: Option<&str>| Tracked { profile: "claude".into(), state: "working".into(), role: "executor".into(), supervisor: up.map(str::to_owned), created_by: up.map(str::to_owned), ..Tracked::default() };
+        s.sessions.insert("lead".into(), row(None));
+        s.sessions.insert("left".into(), Tracked { agent_session: Some("conv-left".into()), ..row(Some("lead")) });
+        // What the poll reads before it asks the runner
+        let known: BTreeSet<String> = s.sessions.keys().cloned().collect();
+        // The runner makes its list here: "left" is gone from it, "new" is
+        // not spawned yet. Then the launch of "new" registers its record
+        let listed = BTreeSet::from(["lead"]);
+        s.sessions.insert("new".into(), row(Some("lead")));
+        for id in ["left", "new", "nobody"] {
+            s.cockpit.parts.insert(id.into(), crate::cockpit::Part::default());
+        }
+        assert!(s.keep_listed_of(&listed, |id| known.contains(id)));
+        s.trim();
+        let held: Vec<&str> = s.sessions.keys().map(String::as_str).collect();
+        assert_eq!(held, ["lead", "new"]);
+        let new = &s.sessions["new"];
+        assert_eq!((new.supervisor.as_deref(), new.created_by.as_deref(), new.role.as_str()), (Some("lead"), Some("lead"), "executor"));
+        assert!(s.under("lead", "new") && s.executors("lead") == ["new"] && s.started_by("lead", "new").is_ok());
+        // The one the store held before the list goes as ever, and is remembered (MCR-403)
+        assert_eq!(s.former_of("conv-left"), ["left"]);
+        // Its cockpit part stays with it; one without a record goes, as that of the session that left
+        assert_eq!(s.cockpit.parts.keys().map(String::as_str).collect::<Vec<_>>(), ["new"]);
+        // Nothing more for the same list to take
+        assert!(!s.keep_listed_of(&listed, |id| known.contains(id)));
+        // A list asked after it registered is the truth about it
+        let known: BTreeSet<String> = s.sessions.keys().cloned().collect();
+        assert!(s.keep_listed_of(&listed, |id| known.contains(id)));
+        assert!(!s.sessions.contains_key("new") && !s.cockpit.parts.contains_key("new"));
+    }
+
+    /// MCR-322, through the service: a poll's list that the runner made
+    /// before an `executor_create` spawned its session, and that the poll
+    /// applies after the launch registered it. The executor stays the
+    /// creator's, with its profile, role and first task
+    #[test]
+    #[cfg(unix)]
+    fn executor_create_keeps_its_session_when_an_earlier_runner_list_is_applied_late() {
+        let dir = socket_test_dir("mcr-322-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dunce::canonicalize(&dir).unwrap().display().to_string();
+        let listener = Listener::bind(dir.join("runner.sock")).unwrap();
+        let h = Arc::new(Harness::open(&dir));
+        h.update(|s| {
+            s.sessions.insert("lead".into(), Tracked { profile: "claude".into(), state: "idle".into(), cwd: cwd.clone(), ..Tracked::default() });
+        });
+        // The next list is the poll's: made when it is asked, answered late
+        let hold = Arc::new(AtomicBool::new(false));
+        let (made, list_made) = std::sync::mpsc::channel();
+        let (service, folder, holding) = (h.clone(), cwd.clone(), hold.clone());
+        let server = std::thread::spawn(move || {
+            let mut spawned = Vec::<Value>::new();
+            let mut late: Option<(Stream, Value)> = None;
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let out = match req["op"].as_str().unwrap() {
+                    "stop-test" => break,
+                    "hello" => json!({"protocol": runner::PROTOCOL}),
+                    "list" => {
+                        let mut sessions = vec![json!({"id": "lead", "cwd": folder, "meta": {"profile": "claude"}})];
+                        sessions.extend(spawned.iter().cloned());
+                        let list = json!({ "sessions": sessions });
+                        if holding.swap(false, Ordering::SeqCst) {
+                            late = Some((stream, list));
+                            made.send(()).unwrap();
+                            continue;
+                        }
+                        list
+                    }
+                    "spawn" => {
+                        let id = req["id"].as_str().unwrap().to_string();
+                        spawned.push(json!({"id": id, "cwd": req["cwd"], "meta": req["meta"]}));
+                        writeln!(stream, "{}", json!({})).unwrap();
+                        // The launch registers its session; only then does the earlier list reach the poll
+                        if let Some((mut poll, list)) = late.take() {
+                            let by = Instant::now() + Duration::from_secs(10);
+                            while !lock(&service.store).sessions.contains_key(&id) && Instant::now() < by {
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            writeln!(poll, "{list}").unwrap();
+                        }
+                        continue;
+                    }
+                    "write" | "forget" | "signal" => json!({}),
+                    "snapshot" => json!({"ok": true, "len": 0}),
+                    other => panic!("unexpected runner call {other}"),
+                };
+                writeln!(stream, "{out}").unwrap();
+            }
+        });
+        let out = std::thread::scope(|scope| {
+            hold.store(true, Ordering::SeqCst);
+            let poll = scope.spawn(|| h.runner_sessions().map(|_| ()));
+            list_made.recv_timeout(Duration::from_secs(10)).expect("the runner made the poll's list");
+            let out = h.agent_tool("lead", "executor_create", &json!({"profile": "lead@lead", "name": "worker", "role": "builds it", "task": "Say hello"}));
+            poll.join().unwrap().expect("the poll applied its list");
+            out.unwrap()
+        });
+        let id = out["id"].as_str().unwrap().to_string();
+        {
+            let store = lock(&h.store);
+            let t = store.sessions.get(&id).expect("the store holds the session executor_create started");
+            assert_eq!((t.supervisor.as_deref(), t.created_by.as_deref(), t.name.as_str(), t.role.as_str()), (Some("lead"), Some("lead"), "worker", "builds it"));
+            assert_eq!(t.agent_profile.as_ref().map(|r| r.id.as_str()), Some("lead@lead"));
+            let task = &store.tasks[out["task"].as_str().unwrap()];
+            assert_eq!((task.session.as_str(), task.by.as_str()), (id.as_str(), "lead"));
+        }
+        // What the lead was answered names the profile, and the executor is its to follow
+        assert_eq!(out["agentProfile"]["id"], "lead@lead", "{out}");
+        assert_eq!(h.mine("lead", &id).as_deref(), Ok(id.as_str()));
+        stop_test_runner(&dir, server);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
