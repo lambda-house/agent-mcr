@@ -1,12 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### Links for tickets and pull requests (Beta)
+
+- A ticket key, a pull request number and a commit hash in a session's terminal are now links, once you name where they live. Settings → **Links** takes your Jira sites with their project keys, and for each folder the repository its sessions work in (GitHub or GitLab). `MCR-417`, `#88`, GitLab's `!42`, `owner/repo#88` and a commit hash such as `be6884b` then open in your browser on a click, and the address shows under the mouse first.
+- Only the project keys you name are links, so `UTF-8` never is. A reference has to stand alone: a branch name, a path or a session id that holds one stays plain text.
+- A folder's repository holds for the folder and everything below it, its worktrees too. **From a session…** fills in a running session's folder and the project page its git remotes name; when the folder has more than one remote, you pick.
+- Agent MCR sends nothing to Jira, GitHub or GitLab and keeps no key for them: a click opens your browser, nothing more.
+- Agents are told. `whoami` lists the forms that are links in a session's folder with what each opens, and the working rules ask for the short form where Agent MCR shows the text and the full address elsewhere, such as a Jira comment or a pull request.
+- Not yet: the same links in the Cockpit, on the Board and in Past's ticket mentions.
+- It is a Beta feature: Settings → Features shows it as **Links for tickets and pull requests**.
+
 ## Agent MCR 0.4.0 (2026-12-11)
 
 ### Features: Stable, Beta and Experimental
 
 - Agent MCR now says how far along each part of it is. What is ready for everyone is Stable. What works but is still being checked is **Beta**. What is early is **Experimental**. `docs/FEATURES.md` lists every feature with its stage.
 - On a first run, the welcome card asks which to offer, after the background question: Stable (the default), Beta or Experimental. Settings → **Features** changes the choice later, and switches each Beta or Experimental feature on or off by itself. **Follow the preset** drops your own switches.
-- Beta: roles and supervision (roles in a folder's **+** menu, Settings → Roles, Open supervisor, New executor), plan first as the default for a Claude Code session you start by hand, and links for tickets and pull requests (below).
+- Beta: roles and supervision (roles in a folder's **+** menu, Settings → Roles, Open supervisor, New executor), and plan first as the default for a Claude Code session you start by hand.
 - Experimental: memory, Slack, the local model server, Codex hooks, program status queries, outside supervisors, and roles that push and merge without asking (delivering leads).
 - What the choice changes is what Agent MCR offers you, never what a running session may do. A Supervisor that runs keeps its tile and Cockpit.
 - A feature you use stays on, whatever you choose, and is turned off in its own settings: memory that is on, a connected Slack, a local model server, or Codex hooks, program status or outside supervisors that are on.
@@ -67,15 +79,6 @@
 - Also not covered: your skills in `~/.agents/skills` (Codex and OpenCode send their names and descriptions to the endpoint), `CLAUDE.md` and other instruction files in folders above the session's, a link you or a program of yours places inside an endpoint home, and another account that can write a folder above Agent MCR's config folder.
 - **Windows: known regression.** Every launch on an endpoint is refused on Windows for now, including OpenCode with the local model server from 0.3.x, which worked there before. Start those sessions without an endpoint until it's fixed.
 - Your local model server from 0.3.x becomes the endpoint `local`. When you had chosen a default model for it, OpenCode uses it by default as before; otherwise give OpenCode a default endpoint in Settings → Inference.
-
-### Links for tickets and pull requests (Beta)
-
-- A ticket key, a pull request number and a commit hash in a session's terminal are now links, once you name where they live. Settings → **Links** takes your Jira sites with their project keys, and for each folder the repository its sessions work in (GitHub or GitLab). `MCR-417`, `#88`, GitLab's `!42`, `owner/repo#88` and a commit hash such as `be6884b` then open in your browser on a click, and the address shows under the mouse first.
-- Only the project keys you name are links, so `UTF-8` never is. A reference has to stand alone: a branch name, a path or a session id that holds one stays plain text.
-- A folder's repository holds for the folder and everything below it, its worktrees too. **From a session…** fills in a running session's folder and the project page its git remotes name; when the folder has more than one remote, you pick.
-- Agent MCR sends nothing to Jira, GitHub or GitLab and keeps no key for them: a click opens your browser, nothing more.
-- Agents are told. `whoami` lists the forms that are links in a session's folder with what each opens, and the working rules ask for the short form where Agent MCR shows the text and the full address elsewhere, such as a Jira comment or a pull request.
-- Not yet: the same links in the Cockpit, on the Board and in Past's ticket mentions.
 
 ### Update history
 
