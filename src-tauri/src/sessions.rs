@@ -10,11 +10,12 @@ pub mod opencode {
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-/// Stays 8 through MCR-287: Qwen Code chats are first indexed by this
-/// branch, so no stored index holds a Qwen session whose figures a re-read
-/// would fix; Claude Code's and Codex's parsing is unchanged. Raising it
-/// would re-read every user's whole history once for no gain
-pub const PARSER_VERSION: u32 = 8;
+/// 9 from MCR-47: Claude Code's `attachment`, `api-request-shape` and
+/// `compact_boundary` rows are read (what a session starts with, and the size
+/// a compaction left, MCR-317), and the per-response figures are new, so
+/// every file is read again once. Raise it only when a re-read fixes stored
+/// figures: it re-reads every user's whole history
+pub const PARSER_VERSION: u32 = 9;
 pub fn digest(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))
 }
@@ -152,6 +153,201 @@ pub struct Context {
     /// A compaction came after the latest response: the next request has a
     /// new prompt, so the cache not serving it says nothing about a pause
     pub after_compaction: bool,
+    /// Responses of the main conversation, each counted once
+    pub responses: u64,
+    /// Their input sides added up: over `responses`, the context an average response read
+    pub context_sum: u64,
+    /// Those whose input side was above `LARGE_CONTEXT`, and their input sides added up
+    pub large_responses: u64,
+    pub large_sum: u64,
+    /// Bytes each tool returned since the latest compaction: what of its output the context still holds
+    pub held: BTreeMap<String, u64>,
+    /// Per tool, `held` added up at every response: a result is read again by
+    /// each response that follows it, so this ranks tools by what they cost
+    pub carried: BTreeMap<String, u64>,
+    /// What the session started with (Claude Code records it; empty for the others)
+    pub start: StartParts,
+}
+/// A response that read more than this is counted as large (`Context.large_responses`).
+pub const LARGE_CONTEXT: u64 = 200_000;
+/// Names one map of `StartParts` keeps; what comes after is added up under `OTHER_PARTS`.
+const MAX_PARTS: usize = 128;
+const OTHER_PARTS: &str = "(other)";
+/// Characters of a name kept in `StartParts`.
+const MAX_PART_NAME: usize = 80;
+/// Tools listed by name only: how many, and the bytes of their names.
+#[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Listed {
+    pub count: u64,
+    pub bytes: u64,
+}
+/// What a Claude Code session starts with, as its transcript records it
+/// (2.1.345: `api-request-shape` rows and `attachment` rows). Sizes in bytes
+/// and names, never the text. The system prompt and the tool definitions are
+/// those of the first request; the listings (deferred tools, skills, MCP
+/// instructions) are added up until the first compaction (`attachment`).
+/// What came later (a compaction sends the listings again, tool search loads
+/// definitions) is in `skill_listings`, `skill_bytes_sent` and the `*_now`
+/// figures only.
+#[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct StartParts {
+    /// The system prompt of the first request recorded
+    pub system: u64,
+    /// Each tool definition sent with that request, as compact JSON
+    pub tools: BTreeMap<String, u64>,
+    /// Definitions sent with the latest request, those loaded since the start included
+    pub tools_now: u64,
+    pub tool_bytes_now: u64,
+    /// Tools listed without a definition, by server (`built-in` for the agent's own)
+    pub deferred: BTreeMap<String, Listed>,
+    /// Skills in the first listing, and each one's entry in it; a skill the
+    /// listing names but whose entry was not found has no entry here
+    pub skills_listed: u64,
+    pub skills: BTreeMap<String, u64>,
+    /// Listings sent, and their bytes added up
+    pub skill_listings: u64,
+    pub skill_bytes_sent: u64,
+    /// The instructions of each MCP server
+    pub mcp_instructions: BTreeMap<String, u64>,
+    /// Instruction and memory files, by the last two parts of their path
+    pub files: BTreeMap<String, u64>,
+    /// The agent listing
+    pub agents: u64,
+}
+/// Adds `bytes` under `name`, cut to `MAX_PART_NAME`; a map that is full takes it under `OTHER_PARTS`.
+fn part(map: &mut BTreeMap<String, u64>, name: &str, bytes: u64) {
+    let name: String = name.chars().take(MAX_PART_NAME).collect();
+    let key = if map.contains_key(&name) || map.len() < MAX_PARTS { name } else { OTHER_PARTS.into() };
+    *map.entry(key).or_default() += bytes;
+}
+/// The server of a tool name: `mcp__<server>__<tool>`, else the agent's own.
+fn tool_server(name: &str) -> &str {
+    name.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")).map_or("built-in", |(server, _)| server)
+}
+/// Where the entry of each named skill starts in a listing, in the listing's
+/// order: `- <name>:` or `- <name> (` at the start of a line, at or after the
+/// entry before. A name with no such line is left out.
+fn skill_starts<'a>(content: &str, names: impl Iterator<Item = &'a str>) -> Vec<(usize, &'a str)> {
+    let mut starts = Vec::new();
+    let mut from = 0;
+    for name in names {
+        let needle = format!("- {name}");
+        let mut at = from;
+        while let Some(found) = content[at..].find(&needle) {
+            let start = at + found;
+            let end = start + needle.len();
+            let line = start == 0 || content.as_bytes()[start - 1] == b'\n';
+            if line && (content[end..].starts_with(':') || content[end..].starts_with(" (")) {
+                starts.push((start, name));
+                from = end;
+                break;
+            }
+            // The needle starts with an ASCII character, so the next byte is a character's start
+            at = start + 1;
+        }
+    }
+    starts
+}
+impl StartParts {
+    /// An `api-request-shape` row: the system prompt and tool definitions of
+    /// a request. The first is the start; each one is the latest.
+    fn shape(&mut self, shape: &Value) {
+        let Some(tools) = shape["tools"].as_array() else {
+            return;
+        };
+        let sizes: Vec<(String, u64)> = tools.iter().map(|t| (strv(t, "name"), t.to_string().len() as u64)).collect();
+        self.tools_now = sizes.len() as u64;
+        self.tool_bytes_now = sizes.iter().map(|(_, bytes)| bytes).sum();
+        if self.tools.is_empty() && self.system == 0 {
+            self.system = shape["system"].as_array().map_or(0, |blocks| blocks.iter().map(|b| b["text"].as_str().map_or(0, str::len) as u64).sum());
+            for (name, bytes) in sizes {
+                part(&mut self.tools, &name, bytes);
+            }
+        }
+    }
+    /// An `attachment` row of the main conversation; `opening`: no compaction
+    /// came before it. The listings arrive as deltas: the first names most of
+    /// what the session starts with, and later ones before the first
+    /// compaction add what connected late, a whole MCP server in most files
+    /// (MCR-47 review 19448). Those are added, each per server or skill:
+    /// a resumed process sends the whole list again, so a server or skill
+    /// already known keeps the larger of its two figures instead of adding
+    /// them up, and a server whose tool list grew in place is undercounted by
+    /// what it added. After a compaction the listings are sent again whole:
+    /// they count in `skill_listings` and `skill_bytes_sent` only.
+    fn attachment(&mut self, a: &Value, opening: bool) {
+        let lines = |v: &Value| v.as_array().map_or(0, |l| l.iter().map(|x| x.as_str().map_or(0, |s| s.len() + 1) as u64).sum::<u64>());
+        match a["type"].as_str().unwrap_or("") {
+            "skill_listing" => {
+                let content = a["content"].as_str().unwrap_or("");
+                self.skill_listings += 1;
+                self.skill_bytes_sent += content.len() as u64;
+                if opening {
+                    let names: Vec<&str> = a["names"].as_array().map(|n| n.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+                    let first = self.skill_listings == 1;
+                    if first {
+                        self.skills_listed = a["skillCount"].as_u64().unwrap_or(names.len() as u64);
+                    }
+                    let starts = skill_starts(content, names.into_iter());
+                    let mut claimed = 0;
+                    for (n, (start, name)) in starts.iter().enumerate() {
+                        let end = starts.get(n + 1).map_or(content.len(), |next| next.0);
+                        claimed += end - start;
+                        let truncated: String = name.chars().take(MAX_PART_NAME).collect();
+                        if first {
+                            part(&mut self.skills, name, (end - start) as u64);
+                        } else if !self.skills.contains_key(&truncated) && self.skills.len() < MAX_PARTS {
+                            self.skills_listed += 1;
+                            part(&mut self.skills, name, (end - start) as u64);
+                        }
+                    }
+                    if first && content.len() > claimed {
+                        part(&mut self.skills, OTHER_PARTS, (content.len() - claimed) as u64);
+                    }
+                }
+            }
+            "deferred_tools_delta" if opening => {
+                let mut sent: BTreeMap<String, Listed> = BTreeMap::new();
+                for name in a["addedNames"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    let server: String = tool_server(name).chars().take(MAX_PART_NAME).collect();
+                    let listed = sent.entry(server).or_default();
+                    listed.count += 1;
+                    listed.bytes += name.len() as u64 + 1;
+                }
+                for (server, listed) in sent {
+                    let key = if self.deferred.contains_key(&server) || self.deferred.len() < MAX_PARTS { server } else { OTHER_PARTS.into() };
+                    let known = self.deferred.entry(key).or_default();
+                    known.count = known.count.max(listed.count);
+                    known.bytes = known.bytes.max(listed.bytes);
+                }
+            }
+            "mcp_instructions_delta" if opening => {
+                let names = a["addedNames"].as_array().into_iter().flatten();
+                let blocks = a["addedBlocks"].as_array().into_iter().flatten();
+                for (name, block) in names.zip(blocks) {
+                    let name: String = name.as_str().unwrap_or("").chars().take(MAX_PART_NAME).collect();
+                    let bytes = block.as_str().map_or(0, str::len) as u64;
+                    if let Some(known) = self.mcp_instructions.get_mut(&name) {
+                        *known = (*known).max(bytes);
+                    } else {
+                        part(&mut self.mcp_instructions, &name, bytes);
+                    }
+                }
+            }
+            "instructions" if self.files.is_empty() => {
+                for file in a["files"].as_array().into_iter().flatten() {
+                    let path = Path::new(file["path"].as_str().unwrap_or(""));
+                    let mut last: Vec<String> = path.components().rev().take(2).map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+                    last.reverse();
+                    part(&mut self.files, &last.join("/"), file["content"].as_str().map_or(0, str::len) as u64);
+                }
+            }
+            "agent_listing_delta" if self.agents == 0 => self.agents = lines(&a["addedLines"]),
+            _ => {}
+        }
+    }
 }
 /// Codex records no cache lifetime: a response this long after the one before
 /// that the cache did not serve is taken for a cold wakeup. Shorter gaps are
@@ -208,6 +404,36 @@ impl Context {
         if self.first == 0 {
             self.first = input;
         }
+    }
+    /// A response of the main conversation that was not counted before: its
+    /// input side goes into the average, and what the tools returned since
+    /// the latest compaction was read once more.
+    fn counted(&mut self, input: u64) {
+        if input == 0 {
+            return;
+        }
+        self.responses += 1;
+        self.context_sum += input;
+        if input > LARGE_CONTEXT {
+            self.large_responses += 1;
+            self.large_sum += input;
+        }
+        for (name, bytes) in &self.held {
+            *self.carried.entry(name.clone()).or_default() += bytes;
+        }
+    }
+    /// A compaction: the tool output the context held is gone from it.
+    fn compacted(&mut self) {
+        self.compactions += 1;
+        self.held.clear();
+    }
+    /// The figures without the per-name maps of MCR-47 (`held`, `carried`,
+    /// `start`): what a list of sessions carries. A snapshot holds every
+    /// session of the index, and the Live list asks for its rows every ten
+    /// seconds; only the stats pane of one session shows the maps
+    /// (`Index::stats_of`).
+    fn brief(&self) -> Self {
+        Self { held: BTreeMap::new(), carried: BTreeMap::new(), start: StartParts::default(), ..self.clone() }
     }
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -272,7 +498,7 @@ impl Session {
             tickets: self.tickets.clone(),
             memory_refs: self.memory_refs.clone(),
             skill_observations: self.skill_observations.clone(),
-            context: self.context.clone(),
+            context: self.context.brief(),
             events: VecDeque::new(),
             pending_events: Vec::new(),
             event_count: self.event_count,
@@ -401,6 +627,13 @@ struct Indexed {
     calls: HashMap<String, String>,
     cumulative: Usage,
     has_records: bool,
+    /// Codex: the session's token total at the latest `token_count` counted
+    /// as a response. Codex writes the same event again (a rate-limit update
+    /// repeats the last usage): one whose total did not move is no response.
+    /// In memory only, so the saved entry keeps its fields: after the app
+    /// starts again, a repeat of the count read before it counts once more
+    #[serde(skip)]
+    codex_total: u64,
     identity: String,
     observed_size: u64,
     caught_up: bool,
@@ -460,6 +693,7 @@ impl Indexed {
             calls: HashMap::new(),
             cumulative: Usage::default(),
             has_records: false,
+            codex_total: 0,
             identity: String::new(),
             observed_size: 0,
             caught_up: false,
@@ -492,6 +726,7 @@ impl Indexed {
     }
     fn returned(&mut self, call: &str, bytes: usize) {
         if let Some(name) = self.calls.remove(call) {
+            *self.session.context.held.entry(name.clone()).or_default() += bytes as u64;
             *self.session.context.tool_bytes.entry(name).or_default() += bytes as u64;
         }
     }
@@ -513,8 +748,14 @@ impl Indexed {
                 }
                 let last = &info["last_token_usage"];
                 let input = last["input_tokens"].as_u64().unwrap_or(0);
+                let total = info["total_token_usage"]["total_tokens"].as_u64().unwrap_or(0);
+                let repeated = total > 0 && total == self.codex_total;
+                self.codex_total = total;
                 self.session.context.response(input);
-                if input > 0 {
+                if !repeated {
+                    self.session.context.counted(input);
+                }
+                if input > 0 && !repeated {
                     let cached = last["cached_input_tokens"].as_u64().unwrap_or(0);
                     self.session.context.paused_response(millis(at), cached, input.saturating_sub(cached));
                 }
@@ -553,7 +794,7 @@ impl Indexed {
                     }
                 }
                 "compacted" => {
-                    self.session.context.compactions += 1;
+                    self.session.context.compacted();
                     self.session.context.after_compaction = true;
                     self.session.event(at, "memory", strv(p, "message"), None)
                 }
@@ -692,7 +933,9 @@ impl Indexed {
                     self.session.model = model.clone();
                     if m["usage"].is_object() {
                         let usage = Usage::from(&m["usage"], Records::Claude);
-                        if r["isSidechain"] != true {
+                        let main = r["isSidechain"] != true;
+                        let input = usage.input;
+                        if main {
                             self.session.context.response(usage.input);
                             let written = &m["usage"]["cache_creation"];
                             let ttl = if written["ephemeral_1h_input_tokens"].as_u64().unwrap_or(0) > 0 {
@@ -704,7 +947,10 @@ impl Indexed {
                             };
                             self.session.context.cache_response(millis(at), ttl, usage.cached, usage.input.saturating_sub(usage.cached));
                         }
-                        self.usage(strv(m, "id"), usage, model);
+                        // Claude writes a row per content block: a response counts at its first
+                        if self.usage(strv(m, "id"), usage, model) && main {
+                            self.session.context.counted(input);
+                        }
                     }
                 }
                 self.session.status = if m["stop_reason"].as_str() == Some("end_turn") {
@@ -720,8 +966,15 @@ impl Indexed {
             if r["subtype"] == "compact_boundary" && r["isSidechain"] != true {
                 self.session.context.now = r["compactMetadata"]["postTokens"].as_u64().unwrap_or(0);
             }
+            if kind == "api-request-shape" {
+                self.session.context.start.shape(&r["shape"]);
+            }
+            if kind == "attachment" && r["isSidechain"] != true {
+                let opening = self.session.context.compactions == 0;
+                self.session.context.start.attachment(&r["attachment"], opening);
+            }
             if r["isCompactSummary"] == true {
-                self.session.context.compactions += 1;
+                self.session.context.compacted();
                 if self.session.context.now == 0 {
                     self.session.context.now = value_text(&m["content"]).len() as u64 / 4;
                 }
@@ -823,6 +1076,7 @@ impl Indexed {
                     if !counted {
                         self.records.insert(responded, Usage::default());
                         self.session.context.response(usage.input);
+                        self.session.context.counted(usage.input);
                         self.session.context.paused_response(millis(at), usage.cached, usage.input.saturating_sub(usage.cached));
                     }
                     if let Some(window) = r["contextWindowSize"].as_u64() {
@@ -894,7 +1148,7 @@ impl Indexed {
                         len as u64 / 4
                     };
                     let ctx = &mut self.session.context;
-                    ctx.compactions += 1;
+                    ctx.compacted();
                     ctx.after_compaction = true;
                     ctx.now = now;
                     return;
@@ -1044,8 +1298,16 @@ impl Indexed {
                 subtype: String,
             }
             let relevant = match self.session.provider.as_str() {
+                // Besides the conversation: what the session started with
+                // (MCR-47), and the boundary of a compaction, which records the
+                // size it left. Until MCR-47 the boundary was not read here, so
+                // `row` never saw it and the size before the compaction stood
+                // until the next response (MCR-317)
                 "claude" => serde_json::from_slice::<RecordType>(&line)
-                    .map(|r| r.kind == "assistant" || r.kind == "user" || r.kind == "summary")
+                    .map(|r| {
+                        matches!(r.kind.as_str(), "assistant" | "user" | "summary" | "attachment" | "api-request-shape")
+                            || (r.kind == "system" && r.subtype == "compact_boundary")
+                    })
                     .unwrap_or(true),
                 // Qwen Code's other system records (snapshots) carry no
                 // figures; its telemetry holds the subagents' usage and its
@@ -1524,6 +1786,11 @@ impl Index {
     /// One session without its events: usage, tools and context figures.
     pub fn summary_of(&self, provider: &str, id: &str) -> Option<Session> {
         self.files.values().find(|i| i.session.provider == provider && i.session.id == id).map(|i| i.session.summary())
+    }
+    /// One session's summary with all of its context figures, the per-name
+    /// maps a list leaves out included: for the stats pane.
+    pub fn stats_of(&self, provider: &str, id: &str) -> Option<Session> {
+        self.files.values().find(|i| i.session.provider == provider && i.session.id == id).map(|i| Session { context: i.session.context.clone(), ..i.session.summary() })
     }
 
     pub fn source(&self, provider: &str, id: &str) -> Result<PathBuf, String> {
@@ -2142,6 +2409,126 @@ mod tests {
         assert_eq!((ctx.now, ctx.window, ctx.compactions), (40_000, 272_000, 1));
         assert_eq!(ctx.tool_bytes.get("shell"), Some(&4));
     }
+    /// MCR-47: what a Claude Code session starts with, from the rows 2.1.345
+    /// writes; sizes and names. The listings add up until the first
+    /// compaction (review 19448), each server and skill once
+    #[test]
+    fn the_start_of_a_claude_session_comes_from_its_shape_and_attachment_rows() {
+        let mut c = Indexed::new(Path::new("a.jsonl"), "claude");
+        let tool = |name: &str| json!({"name": name, "description": "d", "input_schema": {}});
+        let size = |name: &str| tool(name).to_string().len() as u64;
+        let named = |name: &str| name.len() as u64 + 1;
+        let (first, second, third) = ("- deploy: Deploys.\nSecond line - ship-local: not an entry\n", "- ship-local (ship): Ships.\n", "- plug:late: Late.");
+        let listing = format!("{first}{second}{third}");
+        c.row(json!({"type":"api-request-shape","shape":{"system":[{"type":"text","text":"abc"},{"type":"text","text":"defgh"}],"tools":[tool("Read"),tool("mcp__mcr__whoami")]}}));
+        c.row(json!({"type":"attachment","attachment":{"type":"skill_listing","isInitial":true,"skillCount":4,"names":["deploy","ship-local","plug:late","gone"],"content":listing}}));
+        c.row(json!({"type":"attachment","attachment":{"type":"deferred_tools_delta","addedNames":["CronCreate","mcp__mcr__ask","mcp__mcr__reply","mcp__home-assistant__x__y"]}}));
+        c.row(json!({"type":"attachment","attachment":{"type":"mcp_instructions_delta","addedNames":["mcr","atlassian"],"addedBlocks":["## mcr\nrules","## atlassian"]}}));
+        c.row(json!({"type":"attachment","attachment":{"type":"instructions","files":[{"path":"/Users/x/work/app/CLAUDE.md","content":"0123456789"},{"path":"/Users/x/.claude/projects/app/memory/MEMORY.md","content":"01234"}]}}));
+        c.row(json!({"type":"attachment","attachment":{"type":"agent_listing_delta","isInitial":true,"addedLines":["- a: one","- b: two"]}}));
+        // A subagent's attachment inside the file is not this session's start
+        c.row(json!({"type":"attachment","isSidechain":true,"attachment":{"type":"instructions","files":[{"path":"/x/SUB.md","content":"0123"}]}}));
+        // A later request shape changes the latest definitions, never the start
+        c.row(json!({"type":"api-request-shape","shape":{"system":[{"type":"text","text":"another prompt"}],"tools":[tool("Read"),tool("mcp__mcr__whoami"),tool("mcp__mcr__ask")]}}));
+        // Later listings before a compaction add what connected late; a
+        // server or skill sent again (a resume) keeps the larger figure, and
+        // a removal takes back nothing that was sent
+        c.row(json!({"type":"attachment","attachment":{"type":"skill_listing","isInitial":false,"skillCount":2,"names":["other","deploy"],"content":"- other: x\n- deploy: Deploys.\n"}}));
+        c.row(json!({"type":"attachment","attachment":{"type":"deferred_tools_delta","addedNames":["mcp__linear__find","mcp__mcr__ask","mcp__mcr__reply","mcp__mcr__listen"]}}));
+        c.row(json!({"type":"attachment","attachment":{"type":"deferred_tools_delta","addedNames":[],"removedNames":["CronCreate","mcp__mcr__ask"]}}));
+        c.row(json!({"type":"attachment","attachment":{"type":"mcp_instructions_delta","addedNames":["linear","mcr"],"addedBlocks":["## linear","## mcr"],"removedNames":["atlassian"]}}));
+        c.row(json!({"type":"attachment","attachment":{"type":"instructions","files":[{"path":"/x/LATER.md","content":"0123"}]}}));
+        // After a compaction the listings are sent again whole: sends only
+        c.row(json!({"type":"user","isCompactSummary":true,"message":{"role":"user","content":"summary"}}));
+        c.row(json!({"type":"attachment","attachment":{"type":"skill_listing","isInitial":false,"skillCount":1,"names":["after"],"content":"- after: y"}}));
+        c.row(json!({"type":"attachment","attachment":{"type":"deferred_tools_delta","addedNames":["mcp__kubernetes__pods","mcp__mcr__ask","mcp__mcr__reply","mcp__mcr__listen","mcp__mcr__whoami"]}}));
+        c.row(json!({"type":"attachment","attachment":{"type":"mcp_instructions_delta","addedNames":["kubernetes"],"addedBlocks":["## kubernetes"]}}));
+        let s = &c.session.context.start;
+        let sizes = |pairs: &[(&str, u64)]| pairs.iter().map(|(name, bytes)| (name.to_string(), *bytes)).collect::<BTreeMap<_, _>>();
+        assert_eq!(s.system, 8);
+        assert_eq!(s.tools, sizes(&[("Read", size("Read")), ("mcp__mcr__whoami", size("mcp__mcr__whoami"))]));
+        assert_eq!((s.tools_now, s.tool_bytes_now), (3, size("Read") + size("mcp__mcr__whoami") + size("mcp__mcr__ask")));
+        // An entry runs to the next entry's start; a name inside a line is no entry, and "gone" has none
+        assert_eq!(s.skills, sizes(&[("deploy", first.len() as u64), ("ship-local", second.len() as u64), ("plug:late", third.len() as u64), ("other", 11)]));
+        assert_eq!((s.skills_listed, s.skill_listings, s.skill_bytes_sent), (5, 3, listing.len() as u64 + 30 + 10));
+        let listed = |count, bytes| Listed { count, bytes };
+        assert_eq!(s.deferred, BTreeMap::from([
+            ("built-in".to_string(), listed(1, named("CronCreate"))),
+            ("home-assistant".to_string(), listed(1, named("mcp__home-assistant__x__y"))),
+            ("linear".to_string(), listed(1, named("mcp__linear__find"))),
+            ("mcr".to_string(), listed(3, named("mcp__mcr__ask") + named("mcp__mcr__reply") + named("mcp__mcr__listen"))),
+        ]));
+        assert_eq!(s.mcp_instructions, sizes(&[("atlassian", 12), ("linear", 9), ("mcr", 12)]));
+        assert_eq!(s.files, sizes(&[("app/CLAUDE.md", 10), ("memory/MEMORY.md", 5)]));
+        assert_eq!(s.agents, 18);
+        // A list of sessions carries the figures, not the maps
+        let brief = c.session.summary().context;
+        assert_eq!((brief.start.clone(), brief.held.len(), brief.carried.len()), (StartParts::default(), 0, 0));
+        // Nothing of the text is kept
+        let kept = serde_json::to_string(&c.session.context).unwrap();
+        assert!(!kept.contains("Deploys") && !kept.contains("rules") && !kept.contains("another prompt"), "{kept}");
+
+        // Another agent records none of it
+        let mut x = Indexed::new(Path::new("b.jsonl"), "codex");
+        x.row(json!({"type":"attachment","attachment":{"type":"instructions","files":[{"path":"/x/A.md","content":"0123"}]}}));
+        assert_eq!(x.session.context.start, StartParts::default());
+
+        // A map that is full adds the rest up under one name
+        let mut map = BTreeMap::new();
+        for n in 0..MAX_PARTS + 3 {
+            part(&mut map, &format!("tool-{n:04}"), 2);
+        }
+        part(&mut map, "tool-0001", 5);
+        assert_eq!((map.len(), map[OTHER_PARTS], map["tool-0001"]), (MAX_PARTS + 1, 6, 7));
+        part(&mut map, &"n".repeat(MAX_PART_NAME + 9), 1);
+        assert_eq!(map[OTHER_PARTS], 7);
+    }
+    /// MCR-47: a tool's result is read again by every response that follows
+    /// it until a compaction, so `carried` ranks tools by what they cost
+    #[test]
+    fn responses_are_counted_once_and_tool_output_is_carried_until_a_compaction() {
+        let mut c = Indexed::new(Path::new("a.jsonl"), "claude");
+        let turn = |id: &str, read: u64, side: bool| json!({"type":"assistant","isSidechain":side,"message":{"id":id,"model":"opus","usage":{"input_tokens":0,"cache_read_input_tokens":read,"output_tokens":1},
+            "content":[{"type":"tool_use","id":format!("call-{id}"),"name":"Read","input":{}}]}});
+        let result = |id: &str, text: &str| json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":format!("call-{id}"),"content":text}]}});
+        c.row(turn("m1", 100_000, false));
+        // Claude writes a row per content block: the same response again counts nothing
+        c.row(turn("m1", 100_000, false));
+        c.row(result("m1", "0123456789"));
+        c.row(turn("m2", 250_000, false));
+        c.row(result("m2", "01234"));
+        // A subagent's response inside the file read none of this context
+        c.row(turn("s1", 900_000, true));
+        c.row(turn("m3", 300_000, false));
+        let ctx = &c.session.context;
+        assert_eq!((ctx.responses, ctx.context_sum, ctx.large_responses, ctx.large_sum), (3, 650_000, 2, 550_000));
+        assert_eq!((ctx.held.get("Read"), ctx.carried.get("Read")), (Some(&15), Some(&25)), "10 bytes read by two responses, 5 by one");
+        c.row(json!({"type":"user","isCompactSummary":true,"message":{"content":"summary"}}));
+        c.row(turn("m4", 1_000, false));
+        let ctx = &c.session.context;
+        assert_eq!((ctx.responses, ctx.held.get("Read"), ctx.carried.get("Read"), ctx.tool_bytes.get("Read")), (4, None, Some(&25), Some(&15)), "a compaction takes the output out of the context, not out of the totals");
+
+        let mut x = Indexed::new(Path::new("b.jsonl"), "codex");
+        let count = |input: u64| json!({"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":input}}}});
+        x.row(json!({"type":"response_item","payload":{"type":"function_call","name":"shell","call_id":"c1","arguments":"{}"}}));
+        x.row(json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"abcd"}}));
+        x.row(count(40_000));
+        x.row(count(210_000));
+        x.row(json!({"type":"compacted","payload":{"message":"compacted"}}));
+        x.row(count(9_000));
+        let ctx = &x.session.context;
+        assert_eq!((ctx.responses, ctx.context_sum, ctx.large_responses, ctx.carried.get("shell"), ctx.held.get("shell")), (3, 259_000, 1, Some(&8), None));
+
+        // Codex writes a token_count again whose total did not move (a rate
+        // limit update): no second response (review 19448)
+        let mut x = Indexed::new(Path::new("c.jsonl"), "codex");
+        let count = |input: u64, total: u64| json!({"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":input},"total_token_usage":{"input_tokens":total,"total_tokens":total}}}});
+        x.row(count(40_000, 40_000));
+        x.row(count(40_000, 40_000));
+        x.row(count(50_000, 90_000));
+        let ctx = &x.session.context;
+        assert_eq!((ctx.responses, ctx.context_sum, ctx.now), (2, 90_000, 50_000));
+    }
     /// Qwen Code (MCR-287): the keys of its records as 0.29 writes them; the
     /// words are synthetic. The prompt count holds the cached part and the
     /// candidates count the thoughts: neither is added again. A repeated
@@ -2441,6 +2828,31 @@ mod tests {
         let first = events_before(&path, "claude", 20).unwrap();
         assert_eq!(first.len(), 20);
         assert_eq!(first[0].text, "message 1");
+        fs::remove_file(path).unwrap();
+    }
+    /// The rows `row` reads must pass the file's filter too: the start of a
+    /// session (MCR-47) and a compaction's boundary (MCR-317) come from kinds
+    /// the conversation itself does not have
+    #[test]
+    fn a_claude_file_gives_its_start_and_the_size_a_compaction_left() {
+        let path = std::env::temp_dir().join(format!("agent-mcr-start-test-{}.jsonl", std::process::id()));
+        let rows = [
+            json!({"type":"api-request-shape","shape":{"system":[{"type":"text","text":"prompt"}],"tools":[{"name":"Read","description":"d","input_schema":{}}]}}),
+            json!({"type":"attachment","attachment":{"type":"skill_listing","isInitial":true,"skillCount":1,"names":["deploy"],"content":"- deploy: Deploys."}}),
+            json!({"type":"assistant","message":{"id":"m1","model":"opus","usage":{"input_tokens":10,"cache_read_input_tokens":9_000,"output_tokens":1},"content":[]}}),
+            json!({"type":"system","subtype":"compact_boundary","compactMetadata":{"preTokens":9_010,"postTokens":700}}),
+            json!({"type":"user","isCompactSummary":true,"message":{"content":"summary"}}),
+            // A kind with nothing to read changes nothing
+            json!({"type":"file-history-snapshot","snapshot":{}}),
+        ];
+        let text: String = rows.iter().map(|r| format!("{r}\n")).collect();
+        fs::write(&path, text).unwrap();
+        let mut i = Indexed::new(&path, "claude");
+        i.read(&path, None, &mut ScanCounters::default()).unwrap();
+        let ctx = &i.session.context;
+        assert_eq!((ctx.start.system, ctx.start.tools.len(), ctx.start.skills.get("deploy")), (6, 1, Some(&18)));
+        assert_eq!((ctx.now, ctx.peak, ctx.compactions, ctx.responses), (700, 9_010, 1, 1), "the boundary's size, not the one before the compaction");
+        assert_eq!(i.session.malformed_lines, 0);
         fs::remove_file(path).unwrap();
     }
     #[test]
