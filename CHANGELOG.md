@@ -78,17 +78,18 @@
 ### Memory: the Work pane (Experimental)
 
 - With memory on, Live has a **Work** pane: the work items of a memory project, read only, with memory's own "held by …" for each (MCR-426).
-- Whoever assigns work can name the items it is about: an optional `refs` list on `executor_create`, `task_assign` and the app's own session create, as `<project>/w-<N>` for a memory work item or `jira:KEY-<N>` for a Jira issue (MCR-427). At most 8; a wrong one refuses the whole call and is never repeated back.
+- An agent or the Supervisor that assigns work can name the items it is about: an optional `refs` list on `executor_create` and `task_assign`, as `<project>/w-<N>` for a memory work item or `jira:KEY-<N>` for a Jira issue (MCR-427). At most 8; a wrong one refuses the whole call and is never repeated back. The app has no field for refs yet.
+- A session cannot name items for itself in this version: `report`, `wait_register` and a need take no work refs (MCR-444).
 - The Work pane shows which sessions an item was assigned to ("assigned to lead-2"), and the last work call a session made on it through memory ("last call here: lead-2, claim, 2 min ago"). A session's row shows its items as text ("on demo/w-4"). A Jira ref is row text only; name the memory item for the pane.
-- Refs bind only to a session Agent MCR has registered. A task with refs for a session it hasn't registered yet (a launch whose reply was lost, or a restart's replacement before it registers) is refused; give it without refs.
-- What the Work pane shows comes only from your current memory sign-in: after a change of account, items noted under the earlier one are no longer shown. Work calls are noted in memory only, never written to disk, and with no bodies or comment text.
+- Refs bind only to a session Agent MCR has registered. A task with refs for a session it hasn't registered yet (a launch whose reply was lost, or a restart's replacement before it registers) is refused.
+- The Work pane shows only what was noted under the current memory sign-in and the current run of the harness service: after a change of account or a restart of the service, "assigned to" and "last call here" are gone for what came before. A session row's "on demo/w-4" stays. Agent MCR keeps its note of a work call only while the harness service runs: it is never written to disk, and holds no bodies or comment text.
 
 ### Known issues
 
-- Starting an executor can wait on the folders of ended sessions while it holds the launch lock, so a network share that went away can hold up other launches (MCR-447).
-- A task assigned to a session Agent MCR has not registered yet, without refs, is tracked with no agent profile, so it can be typed before the agent is ready, or into a different Codex conversation (MCR-445; on earlier versions too).
-- On Linux, a runner listener that is full only for a moment can still lead to a second runner being started (MCR-452).
-- Bind or detach can report an error after the change was already made, if the runner is lost at that moment (MCR-453).
+- Starting an executor can wait on the folders of ended sessions while it holds the launch lock, so a network share that went away can hold up other starts and putting a session under a supervisor (MCR-447).
+- A task the Supervisor assigns, without refs, to a session Agent MCR has not registered yet is tracked with no agent profile. It can be typed before the agent is ready or into a different Codex conversation, counts as delivered as soon as it is typed, and later tasks for that session are refused until it registers (MCR-465; on earlier versions too).
+- Linux: when the runner's or the harness service's connection queue is full only for a moment, Agent MCR can still start a second one. On Linux and Windows, two callers that start the runner or service at the same moment can each start one, and a caller can wait until its deadline when the start could not begin (MCR-452).
+- Putting a session under a supervisor, or taking it away, can report an error after the change was already made, if the runner is lost at that moment (MCR-453).
 
 ## Agent MCR 0.3.2 (2026-12-09)
 
