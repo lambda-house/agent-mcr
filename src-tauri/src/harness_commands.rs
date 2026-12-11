@@ -1023,6 +1023,86 @@ pub async fn harness_copy_as_task(source: String, instruction: String, excerpt: 
     blocking(move || to_clipboard(&text)).await
 }
 
+/// Ask about a terminal selection in a session of its own (MCR-125 S1): the
+/// operator's question and the lines, framed as `task_copy::ask_text`, are
+/// the first task of a new session. With `fork`, it continues a copy of the
+/// source's conversation (`--fork-session`, `codex fork`), in the folder of
+/// that conversation; the service takes the conversation from its own
+/// record of the source, never from here. Without, a fresh session of
+/// `profile` in `cwd` (the source's folder when none), with the quoted
+/// lines only. With `supervise`, it is listed as the source's executor and
+/// quiet: the source is told nothing of it (`Tracked::quiet`). Operator only:
+/// no MCP tool or agent path reaches it.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn harness_ask_in_session(
+    source: String,
+    instruction: String,
+    excerpt: String,
+    fork: bool,
+    profile: Option<String>,
+    cwd: Option<String>,
+    supervise: bool,
+    plan: bool,
+    cols: u16,
+    rows: u16,
+    access: State<'_, AccessState>,
+    sessions: State<'_, SessionState>,
+) -> Result<Value, String> {
+    valid_id(&source)?;
+    let text = crate::task_copy::ask_text(&source, &instruction, &excerpt, fork, crate::secret_shape::looks_secret)?;
+    let profile = profile.filter(|p| !p.is_empty());
+    let cwd = cwd.filter(|c| !c.is_empty());
+    if fork && cwd.is_some() {
+        return Err("A copy of a conversation runs in that conversation's folder".into());
+    }
+    if !fork && profile.is_none() {
+        return Err("Choose the agent that answers".into());
+    }
+    // A folder the operator chose passes the rules of New agent (`harness_spawn`)
+    let chosen = match cwd {
+        Some(cwd) => {
+            let dir = dunce::canonicalize(&cwd).map_err(|e| format!("{cwd}: {e}"))?;
+            if !dir.is_dir() {
+                return Err(format!("Not a folder: {cwd}"));
+            }
+            let home = dirs::home_dir().and_then(|h| dunce::canonicalize(h).ok());
+            let known = access.may_list(&dir)
+                || home.as_deref() == Some(dir.as_path())
+                || sessions.index.lock().map(|i| i.knows_directory(&dir)).unwrap_or(false);
+            if !known {
+                return Err("Start sessions in a folder you opened, your home folder, or a folder an agent worked in".into());
+            }
+            Some(dir)
+        }
+        None => None,
+    };
+    blocking(move || {
+        let mut create = json!({
+            "op": "create", "cols": cols, "rows": rows, "task": text, "plan": plan,
+            "supervisor": supervise.then_some(&source), "role": if supervise { "executor" } else { "" }, "quiet": supervise,
+        });
+        if let Some(profile) = profile {
+            create["profile"] = json!(profile);
+        }
+        if fork {
+            create["fork"] = json!(source);
+        } else {
+            // The source's folder by the runner's record, unless one was chosen
+            let dir = match chosen {
+                Some(dir) => dir,
+                None => {
+                    let list = Client::connect(&socket()?).and_then(|mut c| c.call(json!({"op": "list"}))).map_err(|_| "The runner is not running.".to_string())?;
+                    session_folder(&list, &source)?
+                }
+            };
+            create["cwd"] = json!(dir.display().to_string());
+        }
+        service(create)
+    })
+    .await
+}
+
 /// The operator's own copy of a terminal selection (the Copy item of the
 /// terminal's right-click menu, Ctrl+Shift+C on Windows and Linux): through
 /// the platform's tool like every other copy of the app, not the webview's

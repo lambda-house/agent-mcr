@@ -56,7 +56,7 @@ pub static ENVELOPE: Envelope = Envelope {
     // Its CLI resumes by `--session ses_…`, but the harness takes only UUID
     // ids at the launch builders and in the service's lookup, so a resume
     // never reaches it: a gap until MCR-410 (MCR-418)
-    history: History { store: Store::Database, resume: false },
+    history: History { store: Store::Database, resume: false, fork: false },
     stop: Envelope::stop_with(Interrupt::Signal("INT")),
 };
 

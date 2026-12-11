@@ -11,6 +11,7 @@ import { createPlugin, pluginRegistry, type LiveControllerContext } from '../plu
 import { useSessionsView } from '../sessionsView';
 import { sessionApi } from '../utils/sessions';
 import { useStore } from '../store';
+import { useFeatures } from '../utils/features';
 import { DEFAULT_LIVE_LIST } from '../utils/harness';
 import { liveNav } from '../utils/liveNav';
 import { hostedDetail } from './SessionRow';
@@ -45,7 +46,7 @@ const renders: string[] = [];
 const kept = vi.hoisted(() => ({ retained: [] as string[][], retain(ids: Set<string>) { this.retained.push([...ids].sort()); }, protect: vi.fn(), forget: vi.fn() }));
 vi.mock('./TerminalPane', async () => {
   const { useEffect, useRef } = await import('react');
-  return { keep: kept, default: ({ id, focusOnMount, onQuit, isSession, onSession, needs, onNeed, focusAt, onFocused }: { id: string; focusOnMount?: boolean; onQuit?: () => void; isSession?: (id: string) => boolean; onSession?: (id: string) => void; needs?: { open: (part: string, id: string) => boolean; own?: string }; onNeed?: (part: string, id: string) => void; focusAt?: number; onFocused?: () => void }) => {
+  return { keep: kept, default: ({ id, focusOnMount, onQuit, isSession, onSession, needs, onNeed, focusAt, onFocused, ask }: { id: string; focusOnMount?: boolean; onQuit?: () => void; isSession?: (id: string) => boolean; onSession?: (id: string) => void; needs?: { open: (part: string, id: string) => boolean; own?: string }; onNeed?: (part: string, id: string) => void; focusAt?: number; onFocused?: () => void; ask?: { onAsked: (id: string) => void } }) => {
     renders.push(id);
     useEffect(() => { mounts.push(id); return () => { unmounts.push(id); }; }, [id]);
     useEffect(() => { givenIsSession.push(isSession); }, [isSession]);
@@ -54,7 +55,7 @@ vi.mock('./TerminalPane', async () => {
     const take = useRef(focusOnMount); take.current = focusOnMount;
     const keys = useRef<HTMLTextAreaElement>(null);
     useEffect(() => { const frame = requestAnimationFrame(() => { if (take.current) keys.current?.focus(); }); return () => cancelAnimationFrame(frame); }, [id]);
-    return <div data-terminal={id} data-focus-at={focusAt ?? ''} data-links={['r1', 'e1', 's1', 'nobody'].filter(x => isSession?.(x)).join(' ')} data-needs={needs ? `${needs.own}: ${['supervisor/pr18-q2', 'r1/fix-2', 'supervisor/gone-1'].filter(k => needs.open(k.split('/')[0], k.split('/')[1])).join(' ')}` : ''}><button aria-label={`quit ${id}`} onClick={onQuit}/><button aria-label={`link in ${id}`} onClick={() => onSession?.(linkTo)}/><button aria-label={`need link in ${id}`} onClick={() => onNeed?.('supervisor', 'pr18-q2')}/><textarea ref={keys} aria-label={`keyboard of ${id}`}/></div>;
+    return <div data-terminal={id} data-focus-at={focusAt ?? ''} data-links={['r1', 'e1', 's1', 'nobody'].filter(x => isSession?.(x)).join(' ')} data-needs={needs ? `${needs.own}: ${['supervisor/pr18-q2', 'r1/fix-2', 'supervisor/gone-1'].filter(k => needs.open(k.split('/')[0], k.split('/')[1])).join(' ')}` : ''}><button aria-label={`quit ${id}`} onClick={onQuit}/><button aria-label={`link in ${id}`} onClick={() => onSession?.(linkTo)}/><button aria-label={`need link in ${id}`} onClick={() => onNeed?.('supervisor', 'pr18-q2')}/>{ask && <button aria-label={`ask in ${id}`} onClick={() => ask.onAsked('n1')}/>}<textarea ref={keys} aria-label={`keyboard of ${id}`}/></div>;
   } };
 });
 
@@ -119,7 +120,7 @@ beforeEach(() => {
   useStore.setState({ liveList: DEFAULT_LIVE_LIST });
   vi.spyOn(document, 'hasFocus').mockReturnValue(true);
 });
-afterEach(async () => { await act(async () => root.unmount()); host.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+afterEach(async () => { await act(async () => root.unmount()); host.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals(); useFeatures.setState({ status: null }); });
 
 const rows = () => [...host.querySelectorAll('.hs-dir > ul > li')];
 const folders = () => [...host.querySelectorAll('.hs-dir')];
@@ -1781,6 +1782,29 @@ describe('panes on the workbench layout', () => {
     expect(shown()).toHaveLength(2);
     // Shown again, it is mounted again (and takes from the keep only what it missed)
     expect(mounts.length).toBe(before + 1);
+  });
+
+  it('opens the session asked about a selection beside the one asked in, only an agent\'s offering it (MCR-125 S1)', async () => {
+    const shell: Hosted = { ...ended, id: 's1', started: 3, exit: null, title: 'Second shell' };
+    vi.mocked(harnessApi.list).mockResolvedValue([shell, running]);
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    await act(async () => row('Fixing tests').click()); await flush();
+    expect(shown()).toEqual(['r1']);
+    // Not offered while its feature is off (none is read here)
+    expect(button('ask in r1')).toBeNull();
+    const ask = { id: 'ask-in-session' as const, channel: 'beta' as const, label: '', summary: '', inUse: false, own: null };
+    act(() => useFeatures.setState({ status: { preset: 'beta', chosen: true, features: [{ ...ask, on: true }] } }));
+    await flush();
+    expect(button('ask in r1')).not.toBeNull();
+    await act(async () => row('Second shell').click()); await flush();
+    expect(button('ask in s1')).toBeNull();
+    await act(async () => row('Fixing tests').click()); await flush();
+    const answer: Hosted = { ...running, id: 'n1', started: 4, title: 'Answering' };
+    vi.mocked(harnessApi.list).mockResolvedValue([shell, running, answer]);
+    await act(async () => button('ask in r1').click()); await flush();
+    // A pane of its own beside the source, which keeps its pane
+    expect(shown()).toEqual(['r1', 'n1']);
+    expect(types()).toEqual(['live-sessions', 'session', 'session']);
   });
 
   it('has the list as a pane: it splits into an empty pane, which offers the sessions no pane shows', async () => {

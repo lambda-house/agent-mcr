@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Ask about a selection (Beta)
+
+- Select lines in an agent's terminal, right-click and choose **Ask in a sub-session…** (or press Cmd+Shift+C), then type your question. A new session answers it in a pane beside the one you asked in.
+- By default the answer comes from a copy of that session's conversation, so it already knows what the lines are about; the session itself goes on as it was. Claude Code, Codex and Qwen Code can be copied. For another agent, or if you choose, a new session answers with only the lines you selected.
+- The new session is listed under the one you asked in, which is not told of it: its reports reach you only. It starts in plan mode, because a copy works in the same folder. You can turn both off in the dialog.
+- **Copy as task** is still there, beside Ask. Text that looks like a token or a key is refused, as before.
+- It is a Beta feature: Settings → Features shows it as **Ask about a selection**.
+
 ### Links for tickets and pull requests (Beta)
 
 - A ticket key, a pull request number and a commit hash in a session's terminal are now links, once you name where they live. Settings → **Links** takes your Jira sites with their project keys, and for each folder the repository its sessions work in (GitHub or GitLab). `MCR-417`, `#88`, GitLab's `!42`, `owner/repo#88` and a commit hash such as `be6884b` then open in your browser on a click, and the address shows under the mouse first.

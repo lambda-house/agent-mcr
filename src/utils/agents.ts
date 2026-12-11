@@ -31,6 +31,8 @@ export interface AgentInfo {
   inference: string[];
   history: 'jsonl' | 'database' | 'none';
   resume: boolean;
+  /** Its command line continues a copy of a conversation (MCR-125 S1); absent from an older service */
+  fork?: boolean;
   /** Takes prompts and ends turns: it can be restarted on its conversation */
   isAgent: boolean;
   takesTasks: boolean;

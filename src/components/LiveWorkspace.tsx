@@ -4,6 +4,7 @@ import { ArrowLeft, ArrowRight, BarChart3, BellRing, Check, ChevronDown, Chevron
 import { Button, Dialog, Menu, keepSame } from '@lambda-house/ui';
 import { LayoutView, Pane, PaneMenu, PaneTitle, ShellTools, closeLeaf, findLeaf, leaves as leavesOf, splitLeaf, usePaneTypes, type Layout, type LayoutNode, type PaneContext, type PaneRef, type PaneType } from '@lambda-house/workbench';
 import TerminalPane, { keep } from './TerminalPane';
+import type { AskSetup } from './TaskCopyDialog';
 import AgentMark from './AgentMark';
 import SessionStats from './SessionStats';
 import ChangesPane from './ChangesPane';
@@ -390,6 +391,8 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const supervisionOn = useFeature(FEATURE.supervision);
   /** Plan first is the default only while its feature is on; the dialog's box still decides for one session */
   const planFirstOn = useFeature(FEATURE.planFirst);
+  /** Ask in a sub-session (MCR-125 S1): offered only while its feature is on */
+  const askOn = useFeature(FEATURE.askInSession);
   /** The plan answer for a start without the dialog: none (the agent's own default) while plan first is on, else not in plan */
   const quickPlan = (profile: string) => !planFirstOn && status?.profiles.find(p => p.id === profile)?.planFirst ? false : undefined;
   const [copied, setCopied] = useState(false);
@@ -707,6 +710,26 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     setFocusedPane(id);
     pluginRegistry.emitEvent('pane:split', { leafId, dir });
   }, [setLayout, setFocusedPane]);
+  // Ask in a sub-session (MCR-125 S1): the new session opens in a pane split off the source's,
+  // or where sessions open when the source's pane is gone
+  const openBeside = useCallback((source: string, id: string) => {
+    setOpened(o => o.includes(id) ? o : [...o, id]);
+    setSelected(id);
+    const pane = newPaneId('p');
+    const item: PaneItem = { kind: 'session', id };
+    setLayout(prev => {
+      const from = findLeafByItem(prev, { kind: 'session', id: source });
+      return from ? splitLeaf(prev, from.id, 'row', 'after', { kind: 'leaf', id: pane, pane: paneOf(item) }, newPaneId('s')) : addSlot(prev, pane, item);
+    });
+    setFocusedPane(pane);
+    pluginRegistry.emitEvent('session:selected', { id });
+  }, [setLayout, setFocusedPane]);
+  /** Ask in a sub-session, for an agent's session: the installed agents that take a question */
+  const askSetup = (h: Hosted): AskSetup | undefined => {
+    if (!askOn || !isAgent(h)) return undefined;
+    const agents = offered(knownAgents(), foundAgents).filter(a => a.takesTasks && startable.some(p => p.id === a.id)).map(a => ({ id: a.id, label: a.label, fork: !!a.fork }));
+    return { agent: h.harness?.profile || h.meta.profile || '', agents, onAsked: id => { void refresh(); openBeside(h.id, id); } };
+  };
   const closePane = useCallback((leafId: string) => {
     setLayout(prev => closeLeaf(prev, leafId));
     pluginRegistry.emitEvent('pane:closed', { leafId });
@@ -1649,7 +1672,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                       // Only the selected, focused pane takes the keyboard on mount, or a link's focus;
                       // never from the card a need link opened over the Supervisor's terminal
                       const selectedPane = selected === h.id && focusedItem?.kind === 'session' && focusedItem.id === h.id;
-                      return <TerminalPane key={h.id} id={h.id} name={sessionLabel(h)} active={active} newLineOnShiftEnter={newLineOnShiftEnter(h)} focusOnMount={selectedPane && !(cardKeeps && isSupervisor(h))} onQuit={() => quit(h)} isSession={isSession} onSession={follow} onEnded={followEnded} needs={needsOf(h.id)} onNeed={followNeed} references={referencesOf(h.cwd)} focusAt={selectedPane && linked?.id === h.id ? linked.at : undefined} onFocused={() => setLinked(l => l?.id === h.id ? null : l)}/>;
+                      return <TerminalPane key={h.id} id={h.id} name={sessionLabel(h)} active={active} newLineOnShiftEnter={newLineOnShiftEnter(h)} focusOnMount={selectedPane && !(cardKeeps && isSupervisor(h))} onQuit={() => quit(h)} isSession={isSession} onSession={follow} onEnded={followEnded} needs={needsOf(h.id)} onNeed={followNeed} references={referencesOf(h.cwd)} focusAt={selectedPane && linked?.id === h.id ? linked.at : undefined} onFocused={() => setLinked(l => l?.id === h.id ? null : l)} ask={askSetup(h)}/>;
                     }}>
                       {onScreen => <>
                         {!parked && stats && isFocused && <SessionStats session={h} active={active} onScreen={onScreen} all={{ hosted, data: metrics, label: sessionLabel, onSession: select }}/>}

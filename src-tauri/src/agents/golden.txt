@@ -63,6 +63,12 @@ history: records=Some(Claude) transcripts=Some((".claude/projects", 1)) interrup
     cmd: Ok((["cmd.exe", "/d", "/v:off", "/c", "%AMCR_LAUNCH%"], ["AMCR_LAUNCH=\"claude\" \"--permission-mode\" \"acceptEdits\" \"--allowedTools\" \"mcp__mcr\" \"mcp__mcr-memory\" \"--mcp-config\" \"/cfg/claude-mcp.json\" \"--settings\" \"/cfg/claude-hooks.json\" \"--plugin-dir\" \"/cfg/claude-plugin\" \"--append-system-prompt\" \"<PEER_NOTE>\" \"--resume\" \"11111111-2222-3333-4444-555555555555\""]))
     env: []
     mode: macos=Some("acceptEdits (adapter default)") linux=Some("acceptEdits (adapter default)")
+  [fork]
+    unix: Ok("exec claude '--permission-mode' 'acceptEdits' '--disallowedTools' 'Edit(//cfg/**)' 'Write(//cfg/**)' '--allowedTools' 'mcp__mcr' 'mcp__mcr-memory' --mcp-config '/cfg/claude-mcp.json' --settings '/cfg/claude-hooks.json' --plugin-dir '/cfg/claude-plugin' --append-system-prompt '<PEER_NOTE>' --resume 11111111-2222-3333-4444-555555555555 --fork-session --session-id 66666666-7777-4888-9999-aaaaaaaaaaaa -- 'fix '\\''quoted'\\'' input'")
+    windows: Ok(["claude", "--permission-mode", "acceptEdits", "--allowedTools", "mcp__mcr", "mcp__mcr-memory", "--mcp-config", "/cfg/claude-mcp.json", "--settings", "/cfg/claude-hooks.json", "--plugin-dir", "/cfg/claude-plugin", "--append-system-prompt", "<PEER_NOTE>", "--resume", "11111111-2222-3333-4444-555555555555", "--fork-session", "--session-id", "66666666-7777-4888-9999-aaaaaaaaaaaa"])
+    cmd: Ok((["cmd.exe", "/d", "/v:off", "/c", "%AMCR_LAUNCH%"], ["AMCR_LAUNCH=\"claude\" \"--permission-mode\" \"acceptEdits\" \"--allowedTools\" \"mcp__mcr\" \"mcp__mcr-memory\" \"--mcp-config\" \"/cfg/claude-mcp.json\" \"--settings\" \"/cfg/claude-hooks.json\" \"--plugin-dir\" \"/cfg/claude-plugin\" \"--append-system-prompt\" \"<PEER_NOTE>\" \"--resume\" \"11111111-2222-3333-4444-555555555555\" \"--fork-session\" \"--session-id\" \"66666666-7777-4888-9999-aaaaaaaaaaaa\""]))
+    env: []
+    mode: macos=Some("acceptEdits (adapter default)") linux=Some("acceptEdits (adapter default)")
   [supervisor]
     unix: Ok("exec claude '--permission-mode' 'acceptEdits' '--disallowedTools' 'Edit(//cfg/**)' 'Write(//cfg/**)' '--allowedTools' 'mcp__mcr' 'mcp__mcr-memory' --mcp-config '/cfg/claude-supervisor-mcp.json' --settings '/cfg/claude-supervisor-hooks.json' --plugin-dir '/cfg/claude-plugin' --append-system-prompt '<PEER_NOTE>' --session-id 11111111-2222-3333-4444-555555555555 -- 'fix '\\''quoted'\\'' input'")
     windows: Ok(["claude", "--permission-mode", "acceptEdits", "--allowedTools", "mcp__mcr", "mcp__mcr-memory", "--mcp-config", "/cfg/claude-supervisor-mcp.json", "--settings", "/cfg/claude-supervisor-hooks.json", "--plugin-dir", "/cfg/claude-plugin", "--append-system-prompt", "<PEER_NOTE>", "--session-id", "11111111-2222-3333-4444-555555555555"])
@@ -220,6 +226,12 @@ history: records=Some(Codex) transcripts=Some((".codex/sessions", 3)) interrupt=
     cmd: Ok((["cmd.exe", "/d", "/v:off", "/c", "%AMCR_LAUNCH%"], ["AMCR_LAUNCH=\"codex\" \"resume\" \"--sandbox\" \"workspace-write\" \"--ask-for-approval\" \"on-request\" \"-c\" \"notify=['/x/mcr','--harness-hook','codex-notify']\" \"-c\" \"tui.notifications=true\" \"-c\" \"mcp_servers.mcr.command='/x/mcr'\" \"-c\" \"mcp_servers.mcr.args=['--harness-mcp']\" \"-c\" \"mcp_servers.mcr-memory.command='/x/mcr'\" \"-c\" \"mcp_servers.mcr-memory.args=['--memory-mcp']\" \"-c\" \"developer_instructions='<PEER_NOTE>'\" \"11111111-2222-3333-4444-555555555555\""]))
     env: []
     mode: macos=Some("workspace-write (adapter default)") linux=Some("workspace-write (adapter default)")
+  [fork]
+    unix: Ok("exec codex fork --sandbox workspace-write --ask-for-approval on-request -c 'notify=[\"/x/mcr\",\"--harness-hook\",\"codex-notify\"]' -c tui.notifications=true -c 'mcp_servers.mcr.command=\"/x/mcr\"' -c 'mcp_servers.mcr.args=[\"--harness-mcp\"]' -c 'mcp_servers.mcr-memory.command=\"/x/mcr\"' -c 'mcp_servers.mcr-memory.args=[\"--memory-mcp\"]' -c 'developer_instructions=\"<PEER_NOTE>\"' 11111111-2222-3333-4444-555555555555 -- 'fix '\\''quoted'\\'' input'")
+    windows: Ok(["codex", "fork", "--sandbox", "workspace-write", "--ask-for-approval", "on-request", "-c", "notify=['/x/mcr','--harness-hook','codex-notify']", "-c", "tui.notifications=true", "-c", "mcp_servers.mcr.command='/x/mcr'", "-c", "mcp_servers.mcr.args=['--harness-mcp']", "-c", "mcp_servers.mcr-memory.command='/x/mcr'", "-c", "mcp_servers.mcr-memory.args=['--memory-mcp']", "-c", "developer_instructions='<PEER_NOTE>'", "11111111-2222-3333-4444-555555555555"])
+    cmd: Ok((["cmd.exe", "/d", "/v:off", "/c", "%AMCR_LAUNCH%"], ["AMCR_LAUNCH=\"codex\" \"fork\" \"--sandbox\" \"workspace-write\" \"--ask-for-approval\" \"on-request\" \"-c\" \"notify=['/x/mcr','--harness-hook','codex-notify']\" \"-c\" \"tui.notifications=true\" \"-c\" \"mcp_servers.mcr.command='/x/mcr'\" \"-c\" \"mcp_servers.mcr.args=['--harness-mcp']\" \"-c\" \"mcp_servers.mcr-memory.command='/x/mcr'\" \"-c\" \"mcp_servers.mcr-memory.args=['--memory-mcp']\" \"-c\" \"developer_instructions='<PEER_NOTE>'\" \"11111111-2222-3333-4444-555555555555\""]))
+    env: []
+    mode: macos=Some("workspace-write (adapter default)") linux=Some("workspace-write (adapter default)")
   [supervisor]
     unix: Err("This harness cannot supervise agents")
     windows: Err("This harness cannot supervise agents")
@@ -362,6 +374,12 @@ history: records=Some(Qwen) transcripts=Some((".qwen/projects", 2)) interrupt=ke
     cmd: Ok((["cmd.exe", "/d", "/v:off", "/c", "%AMCR_LAUNCH%"], ["AMCR_LAUNCH=\"qwen\" \"--approval-mode\" \"auto-edit\" \"--mcp-config\" \"/cfg/qwen-mcp.json\" \"--allowed-tools=mcp__mcr\" \"--allowed-tools=mcp__mcr-memory\" \"--append-system-prompt\" \"<PEER_NOTE>\" \"--resume\" \"11111111-2222-3333-4444-555555555555\""]))
     env: ["QWEN_CODE_SYSTEM_DEFAULTS_PATH=/cfg/qwen-hooks.json", "QWEN_CODE="]
     mode: macos=Some("auto-edit (adapter default)") linux=Some("auto-edit (adapter default)")
+  [fork]
+    unix: Ok("unset QWEN_CODE; export QWEN_CODE_SYSTEM_DEFAULTS_PATH='/cfg/qwen-hooks.json'; exec qwen '--approval-mode' 'auto-edit' '--exclude-tools=Edit(//cfg/**)' '--exclude-tools=Write(//cfg/**)' '--mcp-config' '/cfg/qwen-mcp.json' '--allowed-tools=mcp__mcr' '--allowed-tools=mcp__mcr-memory' '--append-system-prompt' '<PEER_NOTE>' '--resume' '11111111-2222-3333-4444-555555555555' '--fork-session' '--session-id' '66666666-7777-4888-9999-aaaaaaaaaaaa' '--prompt-interactive=fix '\\''quoted'\\'' input'")
+    windows: Ok(["qwen", "--approval-mode", "auto-edit", "--mcp-config", "/cfg/qwen-mcp.json", "--allowed-tools=mcp__mcr", "--allowed-tools=mcp__mcr-memory", "--append-system-prompt", "<PEER_NOTE>", "--resume", "11111111-2222-3333-4444-555555555555", "--fork-session", "--session-id", "66666666-7777-4888-9999-aaaaaaaaaaaa"])
+    cmd: Ok((["cmd.exe", "/d", "/v:off", "/c", "%AMCR_LAUNCH%"], ["AMCR_LAUNCH=\"qwen\" \"--approval-mode\" \"auto-edit\" \"--mcp-config\" \"/cfg/qwen-mcp.json\" \"--allowed-tools=mcp__mcr\" \"--allowed-tools=mcp__mcr-memory\" \"--append-system-prompt\" \"<PEER_NOTE>\" \"--resume\" \"11111111-2222-3333-4444-555555555555\" \"--fork-session\" \"--session-id\" \"66666666-7777-4888-9999-aaaaaaaaaaaa\""]))
+    env: ["QWEN_CODE_SYSTEM_DEFAULTS_PATH=/cfg/qwen-hooks.json", "QWEN_CODE="]
+    mode: macos=Some("auto-edit (adapter default)") linux=Some("auto-edit (adapter default)")
   [supervisor]
     unix: Err("This harness cannot supervise agents")
     windows: Err("This harness cannot supervise agents")
@@ -435,6 +453,12 @@ history: records=None transcripts=None interrupt=signal INT working=signal INT i
     cmd: Err("A shell has no session to resume and takes no task")
     env: []
     mode: macos=None linux=None
+  [fork]
+    unix: Err("Terminal cannot continue a copy of a conversation")
+    windows: Err("Terminal cannot continue a copy of a conversation")
+    cmd: Err("Terminal cannot continue a copy of a conversation")
+    env: []
+    mode: macos=None linux=None
   [supervisor]
     unix: Err("This harness cannot supervise agents")
     windows: Err("This harness cannot supervise agents")
@@ -500,6 +524,12 @@ history: records=None transcripts=None interrupt=key "\u{1b}" working=key "\u{1b
     unix: Ok("exec agy --mode accept-edits --conversation 11111111-2222-3333-4444-555555555555 --prompt-interactive '<PEER_NOTE>\nUse the shell to call Agent MCR tools: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nfix '\\''quoted'\\'' input'")
     windows: Ok(["agy", "--mode", "accept-edits", "--conversation", "11111111-2222-3333-4444-555555555555"])
     cmd: Ok((["cmd.exe", "/d", "/v:off", "/c", "%AMCR_LAUNCH%"], ["AMCR_LAUNCH=\"agy\" \"--mode\" \"accept-edits\" \"--conversation\" \"11111111-2222-3333-4444-555555555555\""]))
+    env: []
+    mode: macos=Some("accept-edits (adapter default)") linux=Some("accept-edits (adapter default)")
+  [fork]
+    unix: Err("Antigravity cannot continue a copy of a conversation")
+    windows: Err("Antigravity cannot continue a copy of a conversation")
+    cmd: Err("Antigravity cannot continue a copy of a conversation")
     env: []
     mode: macos=Some("accept-edits (adapter default)") linux=Some("accept-edits (adapter default)")
   [supervisor]
@@ -573,6 +603,12 @@ history: records=None transcripts=None interrupt=key "\u{1b}" working=key "\u{1b
     unix: Ok("exec pi --append-system-prompt '<PEER_NOTE>\nUse the shell to call Agent MCR tools: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.' --session '11111111-2222-3333-4444-555555555555' 'Task:\nfix '\\''quoted'\\'' input'")
     windows: Ok(["pi", "--session", "11111111-2222-3333-4444-555555555555"])
     cmd: Ok((["cmd.exe", "/d", "/v:off", "/c", "%AMCR_LAUNCH%"], ["AMCR_LAUNCH=\"pi\" \"--session\" \"11111111-2222-3333-4444-555555555555\""]))
+    env: []
+    mode: macos=None linux=None
+  [fork]
+    unix: Err("Pi cannot continue a copy of a conversation")
+    windows: Err("Pi cannot continue a copy of a conversation")
+    cmd: Err("Pi cannot continue a copy of a conversation")
     env: []
     mode: macos=None linux=None
   [supervisor]
@@ -656,6 +692,12 @@ history: records=None transcripts=None interrupt=signal INT working=signal INT i
     unix: Ok("exec /usr/bin/env OPENCODE_CONFIG_CONTENT='{\"$schema\":\"https://opencode.ai/config.json\",\"mcp\":{\"servers\":{\"mcr\":{\"command\":[\"/x/mcr\",\"--harness-mcp\"],\"enabled\":true,\"type\":\"local\"},\"mcr-memory\":{\"command\":[\"/x/mcr\",\"--memory-mcp\"],\"enabled\":true,\"type\":\"local\"}}},\"permission\":{\"bash\":\"ask\",\"edit\":{\"*\":\"allow\",\"/cfg/**\":\"deny\"},\"external_directory\":\"ask\",\"shell\":\"ask\",\"webfetch\":\"ask\"},\"plugins\":[\"/cfg/opencode-plugin\"]}' opencode --standalone --session '11111111-2222-3333-4444-555555555555' --prompt '<PEER_NOTE>\nIf the mcr MCP tools are not loaded, use the shell to call them: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nfix '\\''quoted'\\'' input'")
     windows: Ok(["opencode", "--standalone", "--session", "11111111-2222-3333-4444-555555555555"])
     cmd: Ok((["cmd.exe", "/d", "/v:off", "/c", "%AMCR_LAUNCH%"], ["AMCR_LAUNCH=\"opencode\" \"--standalone\" \"--session\" \"11111111-2222-3333-4444-555555555555\""]))
+    env: ["OPENCODE_CONFIG_CONTENT={\"$schema\":\"https://opencode.ai/config.json\",\"mcp\":{\"servers\":{\"mcr\":{\"command\":[\"/x/mcr\",\"--harness-mcp\"],\"enabled\":true,\"type\":\"local\"},\"mcr-memory\":{\"command\":[\"/x/mcr\",\"--memory-mcp\"],\"enabled\":true,\"type\":\"local\"}}},\"permission\":{\"bash\":\"ask\",\"edit\":{\"*\":\"allow\",\"/cfg/**\":\"deny\"},\"external_directory\":\"ask\",\"shell\":\"ask\",\"webfetch\":\"ask\"},\"plugins\":[\"/cfg/opencode-plugin\"]}"]
+    mode: macos=Some("edit (adapter default)") linux=Some("edit (adapter default)")
+  [fork]
+    unix: Err("OpenCode cannot continue a copy of a conversation")
+    windows: Err("OpenCode cannot continue a copy of a conversation")
+    cmd: Err("OpenCode cannot continue a copy of a conversation")
     env: ["OPENCODE_CONFIG_CONTENT={\"$schema\":\"https://opencode.ai/config.json\",\"mcp\":{\"servers\":{\"mcr\":{\"command\":[\"/x/mcr\",\"--harness-mcp\"],\"enabled\":true,\"type\":\"local\"},\"mcr-memory\":{\"command\":[\"/x/mcr\",\"--memory-mcp\"],\"enabled\":true,\"type\":\"local\"}}},\"permission\":{\"bash\":\"ask\",\"edit\":{\"*\":\"allow\",\"/cfg/**\":\"deny\"},\"external_directory\":\"ask\",\"shell\":\"ask\",\"webfetch\":\"ask\"},\"plugins\":[\"/cfg/opencode-plugin\"]}"]
     mode: macos=Some("edit (adapter default)") linux=Some("edit (adapter default)")
   [supervisor]

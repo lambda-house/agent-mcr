@@ -855,6 +855,13 @@ export const harnessApi = {
   cockpitAct: (by: string, id: string, updated: number, act: CockpitAct, option?: number) => invoke<CockpitActed>('harness_cockpit_act', { by, id, updated, act, option: option ?? null }),
   /** Copy as task (MCR-125 v0): the instruction and the excerpt as one task text on the clipboard. Starts and stores nothing */
   copyAsTask: (source: string, instruction: string, excerpt: string) => invoke<void>('harness_copy_as_task', { source, instruction, excerpt }),
+  /**
+   * Ask about a selection in a session of its own (MCR-125 S1). With `fork`, a copy of the
+   * source's conversation, which the service takes from its own record; else a fresh
+   * session of `profile` in the source's folder. `supervise` lists it under the source, quiet
+   */
+  askInSession: (a: { source: string; instruction: string; excerpt: string; fork: boolean; profile: string | null; supervise: boolean; plan: boolean; cols?: number; rows?: number }) =>
+    invoke<Hosted>('harness_ask_in_session', { source: a.source, instruction: a.instruction, excerpt: a.excerpt, fork: a.fork, profile: a.profile, cwd: null, supervise: a.supervise, plan: a.plan, cols: a.cols ?? 120, rows: a.rows ?? 32 }),
   /** The operator's copy of a terminal selection, through the platform's clipboard tool */
   copyText: (text: string) => invoke<void>('harness_copy_text', { text }),
   /** A note from the person; without a folder it is for every session */

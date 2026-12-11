@@ -1420,6 +1420,7 @@ fn main() {
             harness_commands::harness_cockpit,
             harness_commands::harness_cockpit_act,
             harness_commands::harness_copy_as_task,
+            harness_commands::harness_ask_in_session,
             harness_commands::harness_copy_text,
             harness_commands::harness_changes,
             harness_commands::harness_note_post,

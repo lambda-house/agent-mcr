@@ -19,6 +19,8 @@ use std::fmt::Write as _;
 
 const GOLDEN: &str = include_str!("golden.txt");
 const ID: &str = "11111111-2222-3333-4444-555555555555";
+/// The new conversation of a fork
+const FORK_ID: &str = "66666666-7777-4888-9999-aaaaaaaaaaaa";
 
 /// FNV-1a: a stable digest of a file the launch writes, so the record stays
 /// small and still shows which file changed
@@ -169,6 +171,8 @@ fn record() -> String {
         launch(&mut out, "bare", &base);
         launch(&mut out, "no task, no note, memory off", &Launch { task: None, note: false, memory: false, ..base });
         launch(&mut out, "resume", &Launch { resume: Some(ID), agent_session: None, ..base });
+        // A copy of the conversation under the harness's new id (MCR-125 S1): refused where the envelope has no fork
+        launch(&mut out, "fork", &Launch { resume: Some(ID), fork: true, agent_session: Some(FORK_ID), ..base });
         launch(&mut out, "supervisor", &Launch { supervisor: true, ..base });
         launch(&mut out, "own hooks", &Launch { own_hooks: true, ..base });
         launch(&mut out, "plan first", &Launch { plan_first: true, ..base });

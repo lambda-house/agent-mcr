@@ -359,6 +359,9 @@ pub struct History {
     pub store: Store,
     /// Its command line takes a conversation to continue
     pub resume: bool,
+    /// Its command line continues a copy of a conversation, which leaves the
+    /// conversation itself as it was (MCR-125 S1: asking about a selection)
+    pub fork: bool,
 }
 
 /// How its current turn is stopped: at an idle prompt and while a turn runs.

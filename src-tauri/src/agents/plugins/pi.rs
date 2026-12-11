@@ -25,7 +25,7 @@ pub static ENVELOPE: Envelope = Envelope {
     intake: Intake { mcp: Mcp::None, note: Note::SystemPrompt },
     surface: NO_SURFACE,
     inference: &[],
-    history: History { store: Store::None, resume: true },
+    history: History { store: Store::None, resume: true, fork: false },
     stop: Envelope::stop_with(Interrupt::Key("\x1b")),
 };
 

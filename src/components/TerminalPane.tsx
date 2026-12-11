@@ -10,7 +10,7 @@ import { excerptFromSelection } from '../utils/taskCopy';
 import { openExternal } from '../utils/tauri';
 import { webLinks, webTarget, type ReferenceMatcher, type WebTarget } from '../utils/terminalLinks';
 import { isCopyKey, isNewLineKey, isTaskKey, terminalTask, type TerminalTask } from '../utils/terminalTask';
-import TaskCopyDialog from './TaskCopyDialog';
+import TaskCopyDialog, { type AskSetup } from './TaskCopyDialog';
 import { MAX_KEPT, TerminalKeep } from '../utils/terminalKeep';
 import { disableOutputScrollbarReveal, tryWebgl } from '../utils/terminalRenderer';
 import { isBannerRefusal, isHeldRefusal, madeByTerminal, useBannerHold } from '../utils/bannerHold';
@@ -127,12 +127,14 @@ class TerminalView {
  * with no text is saved and its path typed. Ctrl-V reaches the agent as ^V
  * (Claude Code reads the clipboard image itself).
  */
-export default function TerminalPane({ id, name, active, focusOnMount = false, onQuit, isSession, onSession, onEnded, needs, onNeed, references, focusAt, onFocused, newLineOnShiftEnter = false }: {
+export default function TerminalPane({ id, name, active, focusOnMount = false, onQuit, isSession, onSession, onEnded, needs, onNeed, references, focusAt, onFocused, newLineOnShiftEnter = false, ask }: {
   id: string; active: boolean;
   /** An agent chat: Shift+Enter types a new line (LF) instead of sending the line */
   newLineOnShiftEnter?: boolean;
   /** The selected pane may take the keyboard when it mounts. */
   focusOnMount?: boolean;
+  /** An agent's session: its selection may be asked about in a session of its own (MCR-125 S1) */
+  ask?: AskSetup;
   /** Its name in the Live list, for the Copy as task dialog (MCR-125) */
   name?: string;
   /** The session ended right after the person pressed keys in it: they quit the agent themselves */
@@ -182,10 +184,13 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
   // Copy as task (MCR-125 v0): the right-click menu on a selection, and the dialog with its passage
   const [menu, setMenu] = useState<{ x: number; y: number; text: string } | null>(null);
   const [task, setTask] = useState<string | null>(null);
+  /** The dialog asks (MCR-125 S1) when it may, unless it was opened as Copy as task */
+  const [asking, setAsking] = useState(true);
   const say = (text: string) => { setNotice(text); setTimeout(() => setNotice(n => n === text ? '' : n), 4000); };
-  const openTask = (selection: string) => {
+  const openTask = (selection: string, toAsk = true) => {
     setMenu(null);
     const excerpt = excerptFromSelection(selection);
+    setAsking(toAsk);
     if (excerpt.trim()) setTask(excerpt);
     else say('Nothing to copy as a task: the selection holds only the frame the agent draws.');
   };
@@ -587,14 +592,14 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
     element.addEventListener('dragover', onDragOver, true);
     element.addEventListener('drop', onDrop, true);
 
-    // A right click on a selection offers Copy and Copy as task. Taken before
+    // A right click on a selection offers Copy, Ask in a sub-session (an agent's) and Copy as task. Taken before
     // xterm's own handler, which would select the word under the pointer; a
     // right click without a selection is xterm's as before
     const onContextMenu = (e: MouseEvent) => {
       const text = t.hasSelection() ? t.getSelection() : '';
       if (!text.trim()) return;
       e.preventDefault(); e.stopPropagation();
-      setMenu({ x: Math.min(e.clientX, window.innerWidth - 190), y: Math.min(e.clientY, window.innerHeight - 80), text });
+      setMenu({ x: Math.min(e.clientX, window.innerWidth - 190), y: Math.min(e.clientY, window.innerHeight - 110), text });
     };
     element.addEventListener('contextmenu', onContextMenu, true);
 
@@ -673,7 +678,8 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
     {(ended || notice) && <div className="hs-terminal-notice" role="status">{notice || 'The session ended.'}</div>}
     {menu && <Menu label="Selection" at={{ top: menu.y, left: menu.x }} focusIndex={1} onClose={() => setMenu(null)} items={[
       { label: 'Copy', onSelect: () => copyText(menu.text) },
-      { label: 'Copy as task…', onSelect: () => openTask(menu.text) },
+      ...(ask ? [{ label: 'Ask in a sub-session…', onSelect: () => openTask(menu.text) }] : []),
+      { label: 'Copy as task…', onSelect: () => openTask(menu.text, false) },
     ]}/>}
     {link && <ConfirmDialog title="Open this link in your browser?" confirmLabel="Open link" cancelIsDefault
       onCancel={() => setLink(null)} onConfirm={() => { setLink(null); browse(link.href); }}>
@@ -683,6 +689,6 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
       </dl>
       <p>{link.why}</p>
     </ConfirmDialog>}
-    {task !== null && <TaskCopyDialog source={id} name={name} excerpt={task} onDone={copied} onCancel={() => setTask(null)}/>}
+    {task !== null && <TaskCopyDialog source={id} name={name} excerpt={task} ask={asking ? ask : undefined} onDone={asked => { if (asked) setTask(null); else copied(); }} onCancel={() => setTask(null)}/>}
   </div>;
 }

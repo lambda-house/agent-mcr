@@ -44,7 +44,7 @@ pub static ENVELOPE: Envelope = Envelope {
         supervision: false,
     },
     inference: &[],
-    history: History { store: Store::None, resume: true },
+    history: History { store: Store::None, resume: true, fork: false },
     stop: Envelope::stop_with(Interrupt::Key("\x1b")),
 };
 
