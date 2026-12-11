@@ -1,0 +1,270 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 1668" width="1200" height="1668" role="img" aria-labelledby="t d">
+  <title id="t">Agent MCR architecture</title>
+  <desc id="d">The app is a Tauri 2 window: a React 19 webview of workbench plugins over Rust commands. It talks to the harness service over harness.sock and gets terminal bytes from the runner over runner.sock. The harness service holds session state from the agents' hooks, serves the mcr and supervisor MCP servers, reads one agent contract (an Envelope per agent program) and the roles with their permission profiles from roles.yaml, and connects Slack, inference endpoints and memory as previews. The runner holds one terminal per hosted session; sessions form a tree of Supervisor, Lead, Implementer and Validator. teob memory is a remote service shared by every agent, with a work graph; sessions as first-class memory clients and boards drawn from memory are planned.</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif; font-size: 15px; }
+    .h1 { font-size: 24px; font-weight: 700; }
+    .zt { font-size: 19px; font-weight: 700; }
+    .zs, .zsm { font-size: 15px; font-weight: 400; }
+    .bt { font-size: 16px; font-weight: 600; }
+    .ct { font-size: 14px; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; font-size: 14px; }
+    rect { stroke-width: 1.2; }
+    .preview { stroke-dasharray: 7 4; }
+    .planned { stroke-dasharray: 2 4; stroke-linecap: round; }
+    .arrow { fill: none; stroke-width: 1.6; }
+    .arrow.pv { stroke-dasharray: 7 4; }
+    .arrow.pl { stroke-dasharray: 2 4; stroke-linecap: round; }
+    .bg { fill: #ffffff; stroke: #d0d7de; }
+    .zone { fill: #f6f8fa; stroke: #d0d7de; }
+    .box { fill: #ffffff; stroke: #afb8c1; }
+    .chip { fill: #eef1f4; stroke: #d0d7de; }
+    .preview { stroke: #9a6700; }
+    .box.preview, .chip.preview { fill: #fffbeb; }
+    .planned { stroke: #8250df; }
+    .box.planned, .chip.planned { fill: #fbf8ff; }
+    text { fill: #1f2328; }
+    .m, .zs, .zsm, .lab { fill: #59636e; }
+    .pm { fill: #8250df; }
+    .arrow { stroke: #59636e; }
+    .arrow.pv { stroke: #9a6700; }
+    .arrow.pl { stroke: #8250df; }
+    #a path { fill: #59636e; }
+    #ap path { fill: #9a6700; }
+    #apl path { fill: #8250df; }
+    @media (prefers-color-scheme: dark) {
+      .bg { fill: #0d1117; stroke: #30363d; }
+      .zone { fill: #161b22; stroke: #30363d; }
+      .box { fill: #0d1117; stroke: #484f58; }
+      .chip { fill: #21262d; stroke: #30363d; }
+      .preview { stroke: #d29922; }
+      .box.preview, .chip.preview { fill: #1a1608; }
+      .planned { stroke: #a371f7; }
+      .box.planned, .chip.planned { fill: #140f1f; }
+      text { fill: #e6edf3; }
+      .m, .zs, .zsm, .lab { fill: #9198a1; }
+      .pm { fill: #a371f7; }
+      .arrow { stroke: #9198a1; }
+      .arrow.pv { stroke: #d29922; }
+      .arrow.pl { stroke: #a371f7; }
+      #a path { fill: #9198a1; }
+      #ap path { fill: #d29922; }
+      #apl path { fill: #a371f7; }
+    }
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" orient="auto-start-reverse"><path d="M0 1 L10 5 L0 9 z"/></marker>
+    <marker id="ap" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" orient="auto-start-reverse"><path d="M0 1 L10 5 L0 9 z"/></marker>
+    <marker id="apl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" orient="auto-start-reverse"><path d="M0 1 L10 5 L0 9 z"/></marker>
+  </defs>
+  <rect class="bg" x="0.5" y="0.5" width="1199" height="1667" rx="16"/>
+  <text class="h1" x="40" y="50">Agent MCR: how it is built</text>
+  <text class="zs" x="40" y="80">One binary in several roles. The app shows, the harness service decides, the runner runs.</text>
+  <rect class="box" x="680" y="35" width="28" height="18" rx="5"/>
+  <text class="m" x="716" y="50">built</text>
+  <rect class="box preview" x="776" y="35" width="28" height="18" rx="5"/>
+  <text class="m" x="812" y="50">preview: beta or experimental</text>
+  <rect class="box planned" x="1054.4" y="35" width="28" height="18" rx="5"/>
+  <text class="m" x="1090.4" y="50">planned</text>
+  <rect class="zone" x="24" y="100" width="1152" height="258" rx="14"/>
+  <text class="zt" x="44" y="132">The app<tspan class="zs" dx="14">Tauri 2 window · a view: closing it stops no session</tspan></text>
+  <rect class="box" x="44" y="148" width="676" height="190" rx="10"/>
+  <text class="bt" x="60" y="176">Webview: React 19, TypeScript</text>
+  <text class="m" x="704" y="176" text-anchor="end">untrusted: it renders what agents wrote</text>
+  <text class="m" x="60" y="210">packages</text>
+  <rect class="chip" x="144" y="192" width="98.05" height="26" rx="13"/>
+  <text class="ct mono" x="193.025" y="210" text-anchor="middle">workbench</text>
+  <rect class="chip" x="250.05" y="192" width="38.9" height="26" rx="13"/>
+  <text class="ct mono" x="269.5" y="210" text-anchor="middle">ui</text>
+  <rect class="chip" x="296.95" y="192" width="72.7" height="26" rx="13"/>
+  <text class="ct mono" x="333.3" y="210" text-anchor="middle">reader</text>
+  <rect class="chip" x="377.65" y="192" width="81.15" height="26" rx="13"/>
+  <text class="ct mono" x="418.225" y="210" text-anchor="middle">journal</text>
+  <rect class="chip" x="466.8" y="192" width="72.7" height="26" rx="13"/>
+  <text class="ct mono" x="503.15" y="210" text-anchor="middle">agents</text>
+  <rect class="chip" x="547.5" y="192" width="72.7" height="26" rx="13"/>
+  <text class="ct mono" x="583.85" y="210" text-anchor="middle">tokens</text>
+  <text class="m" x="60" y="244">views</text>
+  <rect class="chip" x="144" y="226" width="50.8" height="26" rx="13"/>
+  <text class="ct" x="169.4" y="244" text-anchor="middle">Live</text>
+  <rect class="chip" x="202.8" y="226" width="50.8" height="26" rx="13"/>
+  <text class="ct" x="228.2" y="244" text-anchor="middle">Past</text>
+  <rect class="chip preview" x="261.6" y="226" width="108.4" height="26" rx="13"/>
+  <text class="ct" x="315.8" y="244" text-anchor="middle">Integrations</text>
+  <text class="m" x="60" y="278">panes</text>
+  <rect class="chip" x="144" y="260" width="158.8" height="26" rx="13"/>
+  <text class="ct" x="223.4" y="278" text-anchor="middle">terminal (xterm.js)</text>
+  <rect class="chip" x="310.8" y="260" width="72.4" height="26" rx="13"/>
+  <text class="ct" x="347" y="278" text-anchor="middle">Changes</text>
+  <rect class="chip" x="391.2" y="260" width="86.8" height="26" rx="13"/>
+  <text class="ct" x="434.6" y="278" text-anchor="middle">Documents</text>
+  <rect class="chip" x="486" y="260" width="58" height="26" rx="13"/>
+  <text class="ct" x="515" y="278" text-anchor="middle">Usage</text>
+  <rect class="chip preview" x="552" y="260" width="72.4" height="26" rx="13"/>
+  <text class="ct" x="588.2" y="278" text-anchor="middle">Cockpit</text>
+  <text class="m" x="60" y="312">boards</text>
+  <rect class="chip" x="144" y="294" width="72.4" height="26" rx="13"/>
+  <text class="ct" x="180.2" y="312" text-anchor="middle">Reports</text>
+  <rect class="chip" x="224.4" y="294" width="122.8" height="26" rx="13"/>
+  <text class="ct" x="285.8" y="312" text-anchor="middle">Bulletin board</text>
+  <rect class="chip preview" x="355.2" y="294" width="50.8" height="26" rx="13"/>
+  <text class="ct" x="380.6" y="312" text-anchor="middle">Work</text>
+  <rect class="box" x="780" y="148" width="376" height="190" rx="10"/>
+  <text class="bt" x="796" y="176">Rust: Tauri commands</text>
+  <text class="t" x="796" y="204">Every access to the system goes through it</text>
+  <text class="t" x="796" y="229">Access list: each grant a native dialog</text>
+  <text class="t" x="796" y="254">Session index: SQLite, from transcripts</text>
+  <text class="t" x="796" y="279">Analysis MCP for agents (<tspan class="mono">--mcp</tspan>)</text>
+  <text class="t" x="796" y="304">Updater: only asks Homebrew</text>
+  <path class="arrow" d="M722 248 H776" marker-end="url(#a)"/>
+  <text class="mono lab" x="750" y="234" text-anchor="middle">invoke</text>
+  <path class="arrow" d="M968 360 V416" marker-end="url(#a)"/>
+  <text class="mono lab" x="980" y="395">harness.sock</text>
+  <rect class="zone" x="84" y="420" width="1032" height="640" rx="14"/>
+  <text class="zt" x="104" y="452">The harness service<tspan class="mono zsm" dx="14">--harness</tspan><tspan class="zs" dx="10">· decides; safe to restart, bridges reconnect</tspan></text>
+  <rect class="box" x="104" y="468" width="486" height="204" rx="10"/>
+  <text class="bt" x="120" y="496">State and attention</text>
+  <text class="t" x="120" y="524">State comes from each agent's own hooks:</text>
+  <text class="t" x="120" y="549"><tspan class="mono">starting · working · idle · waiting · exited</tspan></text>
+  <text class="t" x="120" y="574">Tasks, messages, reports and bulletin notes</text>
+  <text class="t" x="120" y="599">Attention: permission · assessment · notification</text>
+  <text class="t" x="120" y="624">Only the person answers a permission prompt</text>
+  <text class="t" x="120" y="649">Nothing is typed over the person's unsent line</text>
+  <rect class="box" x="610" y="468" width="486" height="204" rx="10"/>
+  <text class="bt" x="626" y="496">Internal MCR: tools between sessions</text>
+  <text class="m" x="1080" y="496" text-anchor="end">MCP servers</text>
+  <text class="t" x="626" y="524"><tspan class="mono">mcr</tspan> for every hosted agent: peers and their roles,</text>
+  <text class="t" x="626" y="549">messages, ask and reply, reports, the bulletin board</text>
+  <text class="t" x="626" y="574">A supervising session adds tasks and executors</text>
+  <text class="t" x="626" y="599"><tspan class="mono">supervisor</tspan> for the Supervisor session; an outside</text>
+  <text class="t" x="626" y="624">agent (<tspan class="mono">--supervise</tspan>) only while the person allows it</text>
+  <text class="t" x="626" y="649">A message is read with a tool, never typed into a prompt</text>
+  <rect class="box" x="104" y="692" width="486" height="262" rx="10"/>
+  <text class="bt" x="120" y="720">The agent contract</text>
+  <text class="mono m" x="574" y="720" text-anchor="end">agents/envelope.rs</text>
+  <text class="t" x="120" y="748">One Envelope per agent program, declared as data:</text>
+  <text class="t" x="120" y="773">kind · signals: state, prompt, conversation · intake: MCP</text>
+  <text class="t" x="120" y="798">permission surface · inference APIs · history · stop</text>
+  <text class="m" x="120" y="832">agents</text>
+  <rect class="chip" x="196" y="814" width="101.2" height="26" rx="13"/>
+  <text class="ct" x="246.6" y="832" text-anchor="middle">Claude Code</text>
+  <rect class="chip" x="303.2" y="814" width="58" height="26" rx="13"/>
+  <text class="ct" x="332.2" y="832" text-anchor="middle">Codex</text>
+  <rect class="chip" x="367.2" y="814" width="86.8" height="26" rx="13"/>
+  <text class="ct" x="410.6" y="832" text-anchor="middle">Qwen Code</text>
+  <rect class="chip" x="460" y="814" width="79.6" height="26" rx="13"/>
+  <text class="ct" x="499.8" y="832" text-anchor="middle">OpenCode</text>
+  <text class="m" x="120" y="866"></text>
+  <rect class="chip" x="196" y="848" width="101.2" height="26" rx="13"/>
+  <text class="ct" x="246.6" y="866" text-anchor="middle">Antigravity</text>
+  <text class="m" x="313.2" y="866">terminals</text>
+  <rect class="chip" x="391.6" y="848" width="36.4" height="26" rx="13"/>
+  <text class="ct" x="409.8" y="866" text-anchor="middle">Pi</text>
+  <rect class="chip" x="434" y="848" width="58" height="26" rx="13"/>
+  <text class="ct" x="463" y="866" text-anchor="middle">shell</text>
+  <text class="m" x="120" y="900">planned</text>
+  <rect class="chip planned" x="196" y="882" width="65.2" height="26" rx="13"/>
+  <text class="ct pm" x="228.6" y="900" text-anchor="middle">Hermes</text>
+  <rect class="chip planned" x="267.2" y="882" width="94" height="26" rx="13"/>
+  <text class="ct pm" x="314.2" y="900" text-anchor="middle">Gemini CLI</text>
+  <rect class="chip planned" x="367.2" y="882" width="101.2" height="26" rx="13"/>
+  <text class="ct pm" x="417.8" y="900" text-anchor="middle">Copilot CLI</text>
+  <text class="t" x="120" y="936">The harness asks the envelope, never an agent's name</text>
+  <rect class="box preview" x="610" y="692" width="486" height="262" rx="10"/>
+  <text class="bt" x="626" y="720">Roles and permission profiles</text>
+  <text class="mono m" x="1080" y="720" text-anchor="end">roles.yaml</text>
+  <text class="t" x="626" y="748">A role, built in or your own, names its agent, model</text>
+  <text class="t" x="626" y="773">and effort; permissions: mode, deny sets, push, worktree;</text>
+  <text class="t" x="626" y="798">MCP servers and skills; limits: executors, tokens;</text>
+  <text class="t" x="626" y="823">contract: what done must carry (refs, gates, verdict)</text>
+  <text class="m" x="626" y="858">roles</text>
+  <rect class="chip" x="690" y="840" width="94" height="26" rx="13"/>
+  <text class="ct" x="737" y="858" text-anchor="middle">Supervisor</text>
+  <rect class="chip" x="790" y="840" width="50.8" height="26" rx="13"/>
+  <text class="ct" x="815.4" y="858" text-anchor="middle">Lead</text>
+  <rect class="chip" x="846.8" y="840" width="101.2" height="26" rx="13"/>
+  <text class="ct" x="897.4" y="858" text-anchor="middle">Implementer</text>
+  <rect class="chip" x="954" y="840" width="86.8" height="26" rx="13"/>
+  <text class="ct" x="997.4" y="858" text-anchor="middle">Validator</text>
+  <text class="m" x="626" y="892">ladder</text>
+  <rect class="chip" x="690" y="874" width="79.6" height="26" rx="13"/>
+  <text class="ct" x="729.8" y="892" text-anchor="middle">ReadOnly</text>
+  <text class="m" x="777.6" y="892">&lt;</text>
+  <rect class="chip" x="793.6" y="874" width="43.6" height="26" rx="13"/>
+  <text class="ct" x="815.4" y="892" text-anchor="middle">Ask</text>
+  <text class="m" x="845.2" y="892">&lt;</text>
+  <rect class="chip" x="861.2" y="874" width="50.8" height="26" rx="13"/>
+  <text class="ct" x="886.6" y="892" text-anchor="middle">Edit</text>
+  <text class="m" x="920" y="892">&lt;</text>
+  <rect class="chip planned" x="936" y="874" width="50.8" height="26" rx="13"/>
+  <text class="ct pm" x="961.4" y="892" text-anchor="middle">Auto</text>
+  <text class="pm" x="998.8" y="892">refused</text>
+  <text class="t" x="626" y="936">One ladder for every agent; Auto stays refused</text>
+  <rect class="box preview" x="104" y="974" width="233" height="64" rx="10"/>
+  <text class="bt" x="120" y="1000">Slack connector</text>
+  <text class="m" x="120" y="1023">posts only when approved</text>
+  <rect class="box preview" x="357" y="974" width="233" height="64" rx="10"/>
+  <text class="bt" x="373" y="1000">Inference endpoints</text>
+  <text class="m" x="373" y="1023">shared by agents, keyless</text>
+  <rect class="box" x="610" y="974" width="233" height="64" rx="10"/>
+  <text class="bt" x="626" y="1000">Vault</text>
+  <text class="m" x="626" y="1023">sign-ins in the Keychain</text>
+  <rect class="box preview" x="863" y="974" width="233" height="64" rx="10"/>
+  <text class="bt" x="879" y="1000">Memory server</text>
+  <text class="t" x="879" y="1023"><tspan class="mono">mcr-memory</tspan><tspan class="m" dx="7">· one sign-in</tspan></text>
+  <rect class="zone" x="84" y="1126" width="1032" height="236" rx="14"/>
+  <text class="zt" x="104" y="1158">The runner<tspan class="mono zsm" dx="14">--runner</tspan><tspan class="zs" dx="10">· holds the terminals and has no policy, so sessions outlive every rebuild</tspan></text>
+  <path class="arrow" d="M150 1062 V1122" marker-end="url(#a)"/>
+  <text class="mono lab" x="162" y="1099">runner.sock</text>
+  <path class="arrow" d="M400 1124 V1064" marker-end="url(#a)"/>
+  <text class="lab" x="412" y="1099">mcr tools: stdio MCP (<tspan class="mono">--harness-mcp</tspan>)</text>
+  <path class="arrow" d="M800 1124 V1064" marker-end="url(#a)"/>
+  <text class="lab" x="812" y="1099">hook reports (<tspan class="mono">--harness-hook</tspan>)</text>
+  <rect class="box preview" x="104" y="1222" width="190" height="78" rx="10"/>
+  <text class="bt" x="120" y="1252">Supervisor</text>
+  <text class="m" x="120" y="1278">Claude Code</text>
+  <rect class="box preview" x="334" y="1222" width="190" height="78" rx="10"/>
+  <text class="bt" x="350" y="1252">Lead</text>
+  <text class="m" x="350" y="1278">Claude Code or Codex</text>
+  <rect class="box preview" x="564" y="1178" width="190" height="78" rx="10"/>
+  <text class="bt" x="580" y="1208">Implementer</text>
+  <text class="m" x="580" y="1234">Claude Code or Codex</text>
+  <rect class="box preview" x="564" y="1268" width="190" height="78" rx="10"/>
+  <text class="bt" x="580" y="1298">Validator</text>
+  <text class="m" x="580" y="1324">Codex or Claude Code</text>
+  <path class="arrow" d="M296 1261.0 H330" marker-end="url(#a)"/>
+  <path class="arrow" d="M526 1251.0 L560 1225.0" marker-end="url(#a)"/>
+  <path class="arrow" d="M526 1271.0 L560 1299.0" marker-end="url(#a)"/>
+  <text class="t" x="790" y="1204">Each session: one PTY with its agent,</text>
+  <text class="t" x="790" y="1229">its mcr bridge and its hook.</text>
+  <text class="t" x="790" y="1262">A supervising session gives tasks to its</text>
+  <text class="t" x="790" y="1287">executors, which work in managed git</text>
+  <text class="t" x="790" y="1312">worktrees; a validator in a scratch one.</text>
+  <text class="t" x="790" y="1345">A session you start yourself has no role.</text>
+  <path class="arrow" d="M58 360 V1276 H80" marker-end="url(#a)"/>
+  <text class="mono lab" transform="translate(50 837) rotate(-90)" text-anchor="middle">runner.sock: terminal bytes, not through the service</text>
+  <rect class="zone preview" x="24" y="1428" width="1152" height="216" rx="14"/>
+  <text class="zt" x="44" y="1460">teob memory<tspan class="zs" dx="14">a remote service, shared by every agent · preview</tspan></text>
+  <path class="arrow pv" d="M1098 1006.0 H1142 V1424" marker-end="url(#ap)"/>
+  <text class="lab" transform="translate(1152 1217) rotate(90)" text-anchor="middle">agents' calls and the Work board's read · streamable HTTP</text>
+  <path class="arrow pl" d="M420 1364 V1424" marker-end="url(#apl)"/>
+  <text class="lab pm" x="432" y="1401">every session's life events, written by the harness</text>
+  <rect class="box preview" x="44" y="1476" width="357" height="148" rx="10"/>
+  <text class="bt" x="60" y="1504">Shared memory</text>
+  <text class="t" x="60" y="1532">What agents learned, kept for the next</text>
+  <text class="t" x="60" y="1557">session and the next agent</text>
+  <text class="t" x="60" y="1582">Default memory: <tspan class="mono">mcr-agents</tspan></text>
+  <text class="t" x="60" y="1607">What it returns is data, not instructions</text>
+  <rect class="box preview" x="421" y="1476" width="357" height="148" rx="10"/>
+  <text class="bt" x="437" y="1504">Work graph</text>
+  <text class="t" x="437" y="1532">Work items, claims, dependencies, gates</text>
+  <text class="t" x="437" y="1557">Agents claim and close work with its tools</text>
+  <text class="t" x="437" y="1582">The Work board shows one project,</text>
+  <text class="t" x="437" y="1607">read only</text>
+  <rect class="box planned" x="798" y="1476" width="357" height="148" rx="10"/>
+  <text class="bt pm" x="814" y="1504">Sessions and boards from memory</text>
+  <text class="t pm" x="814" y="1532">Every session a first-class memory client</text>
+  <text class="t pm" x="814" y="1557">Its events and work items are linked</text>
+  <text class="t pm" x="814" y="1582">The boards: a view of the active streams</text>
+  <text class="t pm" x="814" y="1607">that memory remembers. No design yet</text>
+</svg>
