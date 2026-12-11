@@ -93,26 +93,83 @@ pub fn read_line_by(stream: &mut Stream, deadline: std::time::Instant, most: usi
     }
 }
 
-/// `bytes` written to `stream` whole by `deadline`, each write waiting only
-/// for what is left until then
-pub fn write_by(stream: &mut Stream, bytes: &[u8], deadline: std::time::Instant) -> Result<(), String> {
-    use std::io::{ErrorKind, Write};
-    let mut rest = bytes;
-    while !rest.is_empty() {
+/// `read_line_by` a buffer at a time, for a long answer (a replayed
+/// `initialize`'s, up to `memory::MOST_INITIALIZE`): what comes after the
+/// line stays in `reader` for whoever reads on (MCR-407 review round 8, P2-2)
+pub fn read_buffered_line_by(reader: &mut std::io::BufReader<Stream>, deadline: std::time::Instant, most: usize) -> Result<Vec<u8>, String> {
+    use std::io::{BufRead, ErrorKind};
+    let mut line = Vec::new();
+    loop {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
             return Err(LATE.into());
         }
-        stream.set_write_timeout(Some(left)).map_err(|_| "the connection closed".to_string())?;
-        match stream.write(rest) {
-            Ok(0) => return Err("the connection closed".into()),
-            Ok(n) => rest = &rest[n..],
-            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+        reader.get_ref().set_read_timeout(Some(left)).map_err(|_| "the connection closed".to_string())?;
+        let buffer = match reader.fill_buf() {
+            Ok([]) => return Err("the connection closed".into()),
+            Ok(buffer) => buffer,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => return Err(LATE.into()),
             Err(e) => return Err(e.to_string()),
+        };
+        let (part, end) = match buffer.iter().position(|b| *b == b'\n') {
+            Some(at) => (at, true),
+            None => (buffer.len(), false),
+        };
+        if line.len() + part > most {
+            return Err("the answer is too long".into());
+        }
+        line.extend_from_slice(&buffer[..part]);
+        reader.consume(part + usize::from(end));
+        if end {
+            return Ok(line);
         }
     }
-    stream.flush().map_err(|e| e.to_string())
+}
+
+/// `call`'s answer if it comes by `deadline`, for a call that has no
+/// deadline of its own (a blocking connect, a hello whose every read waits
+/// anew): it runs on a thread of its own, left to end by itself when the
+/// time is up, and what it gives then is dropped (MCR-407 review round 8, P2-3)
+pub fn by<T: Send + 'static>(deadline: std::time::Instant, call: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    let (done, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(call());
+    });
+    match answer.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+        Ok(answer) => answer,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(LATE.into()),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err("the call failed".into()),
+    }
+}
+
+/// `bytes` written to `stream` whole by `deadline`. The writes do not
+/// block: a blocking write's time limit starts again each time the other
+/// end takes a few bytes (macOS), so one that reads a little now and then
+/// would hold it past the deadline (MCR-407 review round 8, P3-6)
+pub fn write_by(stream: &mut Stream, bytes: &[u8], deadline: std::time::Instant) -> Result<(), String> {
+    use std::io::{ErrorKind, Write};
+    stream.set_nonblocking(true).map_err(|_| "the connection closed".to_string())?;
+    let mut rest = bytes;
+    let written = loop {
+        if rest.is_empty() {
+            break stream.flush().map_err(|e| e.to_string());
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            break Err(LATE.into());
+        }
+        match stream.write(rest) {
+            Ok(0) => break Err("the connection closed".into()),
+            Ok(n) => rest = &rest[n..],
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            // Full: the other end has not taken enough yet
+            Err(e) if e.kind() == ErrorKind::WouldBlock => std::thread::sleep(left.min(std::time::Duration::from_millis(1))),
+            Err(e) => break Err(e.to_string()),
+        }
+    };
+    let blocking = stream.set_nonblocking(false).map_err(|_| "the connection closed".to_string());
+    written.and(blocking)
 }
 
 /// `value` as one JSON line, by `deadline` (`write_by`)

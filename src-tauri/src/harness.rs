@@ -5448,7 +5448,7 @@ impl Harness {
             let listed = self.runner(json!({"op": "list"}))?;
             match supervisor_listed(&listed, asked) {
                 Some(id) => Err(id),
-                None => Ok(self.launch_as(&json!({"profile": role.profile.id, "cwd": folder.display().to_string(), "name": "Supervisor", "cols": req["cols"], "rows": req["rows"]}), true, Some(role), None, Origin::Operator)?),
+                None => Ok(self.launch_as(&json!({"profile": role.profile.id, "cwd": folder.display().to_string(), "name": "Supervisor", "cols": req["cols"], "rows": req["rows"]}), true, Some(role), None, None, Origin::Operator)?),
             }
         };
         match started {
@@ -5470,7 +5470,7 @@ impl Harness {
                 fields.remove("plan");
             }
         }
-        self.create_as(&req, false, None, origin)
+        self.create_as(&req, false, None, None, origin)
     }
 
     /// End a session's agent and continue its conversation in a new process,
@@ -5594,7 +5594,7 @@ impl Harness {
     fn restart_launch(&self, plan: Resume) -> Result<Value, String> {
         let Resume { id, req, supervisor, launch, resumed, moved_agent } = plan;
         let id = id.as_str();
-        let started = self.launch_as(&req, supervisor, launch, Some(id), Origin::Agent);
+        let started = self.launch_as(&req, supervisor, launch, Some(id), None, Origin::Agent);
         let new = match started {
             Ok(new) => new,
             Err(e) => {
@@ -5825,13 +5825,16 @@ impl Harness {
             .any(|(_, pin)| pin.is_some_and(|r| crate::profiles::pinned(&self.dir, &r).map_or(true, |l| l.profile.delivers())))
     }
 
-    fn create_as(&self, req: &Value, supervisor: bool, pinned: Option<crate::profiles::Launchable>, origin: Origin) -> Result<Value, String> {
+    /// `below`: whether the session it will work for works below a
+    /// delivering lead, when the caller already asked (`executor_create`):
+    /// the launch takes that answer and asks no other (MCR-407 review round 8, P2-1)
+    fn create_as(&self, req: &Value, supervisor: bool, pinned: Option<crate::profiles::Launchable>, below: Option<bool>, origin: Origin) -> Result<Value, String> {
         self.not_while_runner_restarts()?;
         let _lifecycle = lock(&self.worktree_lifecycle);
-        self.launch_as(req, supervisor, pinned, None, origin)
+        self.launch_as(req, supervisor, pinned, None, below, origin)
     }
 
-    fn launch_as(&self, req: &Value, supervisor: bool, pinned: Option<crate::profiles::Launchable>, replacing: Option<&str>, origin: Origin) -> Result<Value, String> {
+    fn launch_as(&self, req: &Value, supervisor: bool, pinned: Option<crate::profiles::Launchable>, replacing: Option<&str>, below: Option<bool>, origin: Origin) -> Result<Value, String> {
         let home = self.launch_home()?;
         let resume = req["resume"].as_str().filter(|s| !s.is_empty());
         // Where it is decides its endpoint, below (`find_resumable_anywhere`)
@@ -5950,7 +5953,7 @@ impl Harness {
                 None => None,
             };
             let up_max = up_profile.as_ref().and_then(|p| p.limits.max_executors);
-            below_delivering_lead = self.below_delivering_lead(up, &sessions);
+            below_delivering_lead = below.unwrap_or_else(|| self.below_delivering_lead(up, &sessions));
             let store = lock(&self.store);
             if store.chain(up).len() + 1 > MAX_DEPTH {
                 return Err(format!("Refused: more than {MAX_DEPTH} levels of supervisors"));
@@ -7485,6 +7488,101 @@ impl Harness {
         }
     }
 
+    /// `executor_create` for `me`, whose answer to whether it works below a
+    /// delivering lead is `below`, asked once by the caller
+    fn executor_create(&self, me: &str, args: &Value, below: bool) -> Result<Value, String> {
+        let mine = self.session(me)?;
+        let profile = args["profile"].as_str().filter(|p| !p.is_empty()).unwrap_or(mine["harness"]["profile"].as_str().unwrap_or("")).to_string();
+        // Never wider than the creator's own profile (16639 9.2, 16647 L6): an
+        // agent profile, or a bare adapter taken as its bare line, is lowered to it
+        let own_ref = lock(&self.store).sessions.get(me).and_then(|t| t.agent_profile.clone());
+        let mut own = match &own_ref {
+            Some(r) => Some(crate::profiles::pinned(&self.dir, r).map_err(|e| format!("Refused: your own profile's ceiling cannot be read, so no executor is started ({e})"))?.profile),
+            None => None,
+        };
+        // Below a delivering lead the push and merge denies are part of
+        // the ceiling, though its pin may not hold them (a role the
+        // Supervisor started for that lead): the executor's profile
+        // records them (MCR-407 review round 6, P2-2), and its record of
+        // the ceiling says so, so a refresh lowers to them again (round 7,
+        // P2-5). Its line gets them in any case, bare too: `launch_as`
+        // is given this same answer, `below`, and asks no other
+        let mut own_ref = own_ref;
+        if let (Some(o), Some(r)) = (own.as_mut().filter(|o| !o.delivers()), own_ref.as_mut()) {
+            if below {
+                crate::profiles::with_delivery_denies(o);
+                r.below_delivering_lead = true;
+            }
+        }
+        // Its profile's limit on executors, besides the harness's own (16771 M1)
+        if let Some(max) = own.as_ref().and_then(|o| o.limits.max_executors) {
+            let running = lock(&self.store).executors(me).len();
+            if running >= max as usize {
+                return Err(format!("Refused: your profile allows {max} executors, and you have {running}"));
+            }
+        }
+        let asked = if crate::profiles::is_profile_id(&profile) { Some(crate::profiles::choose(&self.dir, &profile)?) } else { own.as_ref().and_then(|_| crate::profiles::bare(&profile)) };
+        if !adapter(asked.as_ref().map_or(profile.as_str(), |a| a.profile.adapter.as_str())).is_agent() {
+            return Err("An executor is an agent session: a profile id (see whoami and the guide), claude, codex or qwen".into());
+        }
+        // The root Supervisor is pinned to its role (MCR-406), but its
+        // executors were never lowered to it: the role limits how many
+        // it starts, and an executor that works for the root keeps
+        // delivery (MCR-136), as below an unpinned root
+        let root = mine["meta"]["role"] == "supervisor";
+        let (launch, lowered) = match (asked, &own) {
+            (Some(a), Some(_)) if root => {
+                let (l, notes) = crate::profiles::below(a, true)?;
+                if crate::profiles::is_profile_id(&profile) { (Some(l), notes) } else { (None, notes) }
+            }
+            (Some(a), Some(own)) => {
+                let (mut l, notes) = crate::profiles::lower_of(&a, own)?;
+                // Recorded whether or not it was lowered, for a refresh (16771 M2)
+                l.ceiling = own_ref.clone();
+                // A bare request that the ceiling leaves as it was stays a bare launch
+                if notes.is_empty() && !crate::profiles::is_profile_id(&profile) { (None, notes) } else { (Some(l), notes) }
+            }
+            // A creator without a profile has no ceiling to lower to, but an
+            // executor never delivers unless it works for the root (MCR-136)
+            (Some(a), None) => {
+                let (l, notes) = crate::profiles::below(a, mine["meta"]["role"] == "supervisor")?;
+                (Some(l), notes)
+            }
+            (None, _) => (None, Vec::new()),
+        };
+        if let Some(task) = args["task"].as_str() {
+            plain_prompt(task)?;
+        }
+        // In its own folder or below: starting an agent anywhere else is the operator's action in the app
+        let home = mine["cwd"].as_str().unwrap_or("");
+        let cwd = match args["cwd"].as_str().filter(|c| !c.is_empty()) {
+            Some(wanted) => {
+                let dir = dunce::canonicalize(wanted).map_err(|e| format!("{wanted}: {e}"))?;
+                if home.is_empty() || !dir.starts_with(home) {
+                    return Err(format!("Refused: an executor starts in your folder ({home}) or below it. For another folder, ask the operator to start it in the app and connect it to you."));
+                }
+                // A session in the home folder must not reach Downloads or cloud storage this way (MCR-42)
+                if dir.as_path() != Path::new(home) && crate::agent::guarded(&dir, dirs::home_dir().as_deref()) {
+                    return Err("Refused: that folder is one macOS guards (Downloads, Documents, cloud storage and the like). The operator starts sessions there in the app.".into());
+                }
+                Some(dir.display().to_string())
+            }
+            None if args["worktree"].is_null() => Some(home.to_string()),
+            None => None,
+        };
+        let created = self.create_as(&json!({
+            "profile": profile, "cwd": cwd, "worktree": args["worktree"], "name": args["name"], "role": args["role"].as_str().filter(|r| !r.is_empty()).unwrap_or("executor"),
+            "task": args["task"], "supervisor": me, "by": me,
+        }), false, launch, Some(below), Origin::Agent)?;
+        let mut out = Self::brief(&created);
+        out["task"] = created["task"].clone();
+        if !lowered.is_empty() {
+            out["lowered"] = json!(lowered);
+        }
+        out["note"] = json!("Started as your executor; the operator sees it in the session list under yours. Follow its first task with task_wait, or end your turn: you are told in your inbox when the task ends. You cannot answer its permission prompts.");
+        Ok(out)
+    }
+
     fn agent_tool(&self, me: &str, name: &str, args: &Value) -> Result<Value, String> {
         let text = |key: &str| args[key].as_str().ok_or_else(|| format!("{key} is required"));
         let mut out = match name {
@@ -7896,96 +7994,12 @@ impl Harness {
             }
             // A session that has executors directs them with the task tools, and them only (MCR-41)
             "executor_create" => {
-                let mine = self.session(me)?;
-                let profile = args["profile"].as_str().filter(|p| !p.is_empty()).unwrap_or(mine["harness"]["profile"].as_str().unwrap_or("")).to_string();
-                // Never wider than the creator's own profile (16639 9.2, 16647 L6): an
-                // agent profile, or a bare adapter taken as its bare line, is lowered to it
-                let own_ref = lock(&self.store).sessions.get(me).and_then(|t| t.agent_profile.clone());
-                let mut own = match &own_ref {
-                    Some(r) => Some(crate::profiles::pinned(&self.dir, r).map_err(|e| format!("Refused: your own profile's ceiling cannot be read, so no executor is started ({e})"))?.profile),
-                    None => None,
-                };
-                // Below a delivering lead the push and merge denies are part of
-                // the ceiling, though its pin may not hold them (a role the
-                // Supervisor started for that lead): the executor's profile
-                // records them (MCR-407 review round 6, P2-2), and its record of
-                // the ceiling says so, so a refresh lowers to them again (round 7,
-                // P2-5). Its line gets them in any case, bare too
-                // (`below_delivering_lead` in `launch_as`)
-                let mut own_ref = own_ref;
-                if let (Some(o), Some(r)) = (own.as_mut().filter(|o| !o.delivers()), own_ref.as_mut()) {
-                    if self.below_delivering_lead(me, &self.runner_sessions().unwrap_or_default()) {
-                        crate::profiles::with_delivery_denies(o);
-                        r.below_delivering_lead = true;
-                    }
-                }
-                // Its profile's limit on executors, besides the harness's own (16771 M1)
-                if let Some(max) = own.as_ref().and_then(|o| o.limits.max_executors) {
-                    let running = lock(&self.store).executors(me).len();
-                    if running >= max as usize {
-                        return Err(format!("Refused: your profile allows {max} executors, and you have {running}"));
-                    }
-                }
-                let asked = if crate::profiles::is_profile_id(&profile) { Some(crate::profiles::choose(&self.dir, &profile)?) } else { own.as_ref().and_then(|_| crate::profiles::bare(&profile)) };
-                if !adapter(asked.as_ref().map_or(profile.as_str(), |a| a.profile.adapter.as_str())).is_agent() {
-                    return Err("An executor is an agent session: a profile id (see whoami and the guide), claude, codex or qwen".into());
-                }
-                // The root Supervisor is pinned to its role (MCR-406), but its
-                // executors were never lowered to it: the role limits how many
-                // it starts, and an executor that works for the root keeps
-                // delivery (MCR-136), as below an unpinned root
-                let root = mine["meta"]["role"] == "supervisor";
-                let (launch, lowered) = match (asked, &own) {
-                    (Some(a), Some(_)) if root => {
-                        let (l, notes) = crate::profiles::below(a, true)?;
-                        if crate::profiles::is_profile_id(&profile) { (Some(l), notes) } else { (None, notes) }
-                    }
-                    (Some(a), Some(own)) => {
-                        let (mut l, notes) = crate::profiles::lower_of(&a, own)?;
-                        // Recorded whether or not it was lowered, for a refresh (16771 M2)
-                        l.ceiling = own_ref.clone();
-                        // A bare request that the ceiling leaves as it was stays a bare launch
-                        if notes.is_empty() && !crate::profiles::is_profile_id(&profile) { (None, notes) } else { (Some(l), notes) }
-                    }
-                    // A creator without a profile has no ceiling to lower to, but an
-                    // executor never delivers unless it works for the root (MCR-136)
-                    (Some(a), None) => {
-                        let (l, notes) = crate::profiles::below(a, mine["meta"]["role"] == "supervisor")?;
-                        (Some(l), notes)
-                    }
-                    (None, _) => (None, Vec::new()),
-                };
-                if let Some(task) = args["task"].as_str() {
-                    plain_prompt(task)?;
-                }
-                // In its own folder or below: starting an agent anywhere else is the operator's action in the app
-                let home = mine["cwd"].as_str().unwrap_or("");
-                let cwd = match args["cwd"].as_str().filter(|c| !c.is_empty()) {
-                    Some(wanted) => {
-                        let dir = dunce::canonicalize(wanted).map_err(|e| format!("{wanted}: {e}"))?;
-                        if home.is_empty() || !dir.starts_with(home) {
-                            return Err(format!("Refused: an executor starts in your folder ({home}) or below it. For another folder, ask the operator to start it in the app and connect it to you."));
-                        }
-                        // A session in the home folder must not reach Downloads or cloud storage this way (MCR-42)
-                        if dir.as_path() != Path::new(home) && crate::agent::guarded(&dir, dirs::home_dir().as_deref()) {
-                            return Err("Refused: that folder is one macOS guards (Downloads, Documents, cloud storage and the like). The operator starts sessions there in the app.".into());
-                        }
-                        Some(dir.display().to_string())
-                    }
-                    None if args["worktree"].is_null() => Some(home.to_string()),
-                    None => None,
-                };
-                let created = self.create_as(&json!({
-                    "profile": profile, "cwd": cwd, "worktree": args["worktree"], "name": args["name"], "role": args["role"].as_str().filter(|r| !r.is_empty()).unwrap_or("executor"),
-                    "task": args["task"], "supervisor": me, "by": me,
-                }), false, launch, Origin::Agent)?;
-                let mut out = Self::brief(&created);
-                out["task"] = created["task"].clone();
-                if !lowered.is_empty() {
-                    out["lowered"] = json!(lowered);
-                }
-                out["note"] = json!("Started as your executor; the operator sees it in the session list under yours. Follow its first task with task_wait, or end your turn: you are told in your inbox when the task ends. You cannot answer its permission prompts.");
-                out
+                // Whether it works below a delivering lead, asked once: the
+                // ceiling's denies, the ceiling's mark and its line all follow
+                // this one answer, so a bind of this session meanwhile cannot
+                // set them apart (MCR-407 review round 8, P2-1)
+                let below = self.below_delivering_lead(me, &self.runner_sessions().unwrap_or_default());
+                self.executor_create(me, args, below)?
             }
             "task_assign" => {
                 let session = self.mine(me, text("session")?)?;
@@ -10007,12 +10021,13 @@ fn bridge<R: Read + Send + 'static, W: Write + Send + 'static>(input: R, output:
     let failed = |id: &str, message: &str| format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":-32000,\"message\":{}}}}}\n", json!(message)).into_bytes();
     // A tool call the gate refused: the tool's error, as the service gives one
     let refused = |id: &str, why: &str| format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{}}}\n", json!({"content": [{"type": "text", "text": why}], "isError": true})).into_bytes();
-    let (mut socket, ladder) = connect(Instant::now() + launch_gate::HELLO_WAIT)?;
+    let (socket, ladder) = connect(Instant::now() + launch_gate::HELLO_WAIT)?;
     {
         let mut s = lock(&state.0);
         s.stream = Some(socket.try_clone().map_err(|e| e.to_string())?);
         s.ladder = ladder;
     }
+    let mut reader = BufReader::new(socket);
 
     let (shared, out) = (state.clone(), output.clone());
     std::thread::spawn(move || {
@@ -10025,10 +10040,11 @@ fn bridge<R: Read + Send + 'static, W: Write + Send + 'static>(input: R, output:
             }
             let frame: Value = serde_json::from_slice(&line).unwrap_or(Value::Null);
             if !launch_gate::mcp_frame(&frame) {
-                // As the service's MCP server answers it: a parse error, or an invalid request with its id
+                // As the service's MCP server answers it: a parse error, or an invalid request with its id,
+                // or with none for what is no object (a batch, review round 8, P3-5)
                 let reply = match serde_json::from_slice::<Value>(&line) {
                     Err(_) => Some(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "Parse error"}})),
-                    Ok(_) if frame["id"].is_string() || frame["id"].is_number() => Some(json!({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": -32600, "message": "Invalid JSON-RPC request"}})),
+                    Ok(_) if frame["id"].is_string() || frame["id"].is_number() || !frame.is_object() => Some(json!({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": -32600, "message": "Invalid JSON-RPC request"}})),
                     Ok(_) => None,
                 };
                 if let Some(reply) = reply {
@@ -10081,7 +10097,6 @@ fn bridge<R: Read + Send + 'static, W: Write + Send + 'static>(input: R, output:
     });
 
     loop {
-        let mut reader = BufReader::new(socket.try_clone().map_err(|e| e.to_string())?);
         loop {
             let mut line = Vec::new();
             if reader.read_until(b'\n', &mut line).unwrap_or(0) == 0 {
@@ -10108,36 +10123,39 @@ fn bridge<R: Read + Send + 'static, W: Write + Send + 'static>(input: R, output:
         };
         let until = Instant::now() + retry;
         let ladder;
-        (socket, ladder) = loop {
+        (reader, ladder) = loop {
             std::thread::sleep(Duration::from_millis(300));
             if lock(&state.0).closed {
                 return Ok(());
             }
             // One deadline for the whole exchange, never past the retry's (review round 7, P2-3)
             let deadline = (Instant::now() + launch_gate::HELLO_WAIT).min(until);
-            let fresh = connect(deadline).and_then(|(mut stream, ladder)| {
+            let fresh = connect(deadline).and_then(|(stream, ladder)| {
+                let mut reader = BufReader::new(stream);
                 if let Some(initialize) = &replay {
-                    ipc::write_by(&mut stream, initialize, deadline)?;
-                    // Its answer went to the agent the first time: read whole, at most a frame's size, by the deadline
-                    ipc::read_line_by(&mut stream, deadline, crate::session_mcp::MAX_MESSAGE as usize)?;
+                    ipc::write_by(reader.get_mut(), initialize, deadline)?;
+                    // Its answer went to the agent the first time: read whole by the deadline, as
+                    // long as the longest a service of this build writes (review round 8, P2-2);
+                    // what follows it stays in `reader`, which the bridge reads on
+                    ipc::read_buffered_line_by(&mut reader, deadline, crate::memory::MOST_INITIALIZE)?;
                     if let Some(initialized) = &announce {
-                        ipc::write_by(&mut stream, initialized, deadline)?;
+                        ipc::write_by(reader.get_mut(), initialized, deadline)?;
                     }
                     // The bridge's own reads wait as long as a call takes
-                    ipc::no_time_limit(&stream)?;
+                    ipc::no_time_limit(reader.get_ref())?;
                 }
-                Ok((stream, ladder))
+                Ok((reader, ladder))
             });
             match fresh {
                 // A connection made after the deadline is none: the agent was told the service is gone
-                Ok(stream) if Instant::now() < until => break stream,
+                Ok(fresh) if Instant::now() < until => break fresh,
                 Ok(_) => return Err(format!("Harness service unavailable: {}", ipc::LATE)),
                 Err(e) if Instant::now() >= until => return Err(format!("Harness service unavailable: {e}")),
                 Err(_) => {}
             }
         };
         let mut s = lock(&state.0);
-        s.stream = Some(socket.try_clone().map_err(|e| e.to_string())?);
+        s.stream = Some(reader.get_ref().try_clone().map_err(|e| e.to_string())?);
         // This connection's own answer: nothing the last one said carries over
         s.ladder = ladder;
         state.1.notify_all();
@@ -10150,8 +10168,19 @@ fn bridge_to(path: PathBuf, channel: Channel) -> impl Fn(Instant) -> Result<(Str
 
 /// `--supervise`: an outside agent's stdio ⇄ the service's supervisor MCP.
 pub fn supervise_bridge(dir: &Path) -> Result<(), String> {
-    let (dir, connect) = (dir.to_path_buf(), bridge_to(socket(dir), Channel::Supervise));
-    bridge(std::io::stdin(), std::io::stdout(), BRIDGE_RETRY, Channel::Supervise, move |deadline| ensure(&dir).and_then(|_| connect(deadline)))
+    bridge(std::io::stdin(), std::io::stdout(), BRIDGE_RETRY, Channel::Supervise, supervise_connect(dir.to_path_buf()))
+}
+
+/// The Supervisor bridge's connector: the service started if needed, then
+/// a connection made. The whole of it ends by its deadline: the start's
+/// hello, whose every read waits anew, is waited for no longer (MCR-407
+/// review round 8, P2-3)
+fn supervise_connect(dir: PathBuf) -> impl Fn(Instant) -> Result<(Stream, bool), String> {
+    let connect = bridge_to(socket(&dir), Channel::Supervise);
+    move |deadline| {
+        let dir = dir.clone();
+        ipc::by(deadline, move || ensure(&dir)).and_then(|_| connect(deadline))
+    }
 }
 
 /// `--harness-mcp`: a hosted agent's stdio ⇄ the harness tools. The service
@@ -13742,6 +13771,25 @@ mod tests {
             assert!(denies(&line_of(&after), agent), "{exec} below {worker}, refreshed after the detach: {}", line_of(&after));
         }
 
+        // Review round 8, P2-1: `executor_create` asks once whether its caller
+        // works below a delivering lead, and the executor's profile, its
+        // record of the ceiling and its line all follow that one answer. The
+        // worker is bound to the lead, or detached from it, after the
+        // question and before the launch: the three still agree, as the
+        // answer had them
+        for (start_below, asked) in [("bare", false), ("dlead", true)] {
+            end_all();
+            let w = h.tool("session_create", &json!({"profile": "custom@watch-codex", "cwd": cwd, "supervisor": start_below})).unwrap()["id"].as_str().unwrap().to_string();
+            assert_eq!(h.below_delivering_lead(&w, &h.sessions().unwrap()), asked);
+            // The bind in between
+            h.bind(&w, if asked { None } else { Some("dlead") }).unwrap();
+            assert_eq!(h.below_delivering_lead(&w, &h.sessions().unwrap()), !asked, "the chain says otherwise now");
+            let e = h.executor_create(&w, &json!({"profile": "custom@watch-qwen"}), asked).unwrap()["id"].as_str().unwrap().to_string();
+            assert_eq!(last_spawn(), e);
+            let ceiling = lock(&h.store).sessions[&e].agent_profile.clone().unwrap().ceiling.unwrap();
+            assert_eq!((pin_denies(&e), ceiling.below_delivering_lead, denies(&line_of(&e), "qwen")), (asked, asked, asked), "asked {asked}: {}", line_of(&e));
+        }
+
         let mut stream = Stream::connect(dir.join("runner.sock")).unwrap();
         writeln!(stream, "{}", json!({"op": "stop-test"})).unwrap();
         server.join().unwrap();
@@ -16019,6 +16067,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Review round 8, P2-2: the `initialize` result is as long as a memory
+    /// service's instructions make it, here 1.1 MiB, past a request's limit:
+    /// it reaches the agent the first time, and the replay to the restarted
+    /// service reads it whole too, and loses nothing the service writes after it
     #[test]
     fn memory_bridge_replays_the_handshake_to_a_restarted_service() {
         let dir = crate::ipc::test_socket_dir(&format!("mcr-b-{}", runner::random_id()));
@@ -16038,8 +16090,12 @@ mod tests {
         writeln!(&first, "{}", json!({"protocol": PROTOCOL})).unwrap();
         take_channel(&mut service, &first, "memory");
         assert_eq!(line(&mut service)["method"], "initialize");
-        writeln!(&first, "{}", json!({"jsonrpc": "2.0", "id": 1, "result": {}})).unwrap();
-        assert_eq!(line(&mut from_bridge)["id"], 1);
+        let large = json!({"jsonrpc": "2.0", "id": 1, "result": {"instructions": "x".repeat(1100 * 1024)}});
+        assert!(large.to_string().len() > crate::session_mcp::MAX_MESSAGE as usize);
+        let (answer, to) = (large.clone(), first.try_clone().unwrap());
+        let writing = std::thread::spawn(move || ipc::write_line(&mut &to, &answer).unwrap());
+        assert_eq!(line(&mut from_bridge), large);
+        writing.join().unwrap();
         // The service restarts: the bridge finds the new one and says who it is and what was agreed
         drop(service);
         drop(first);
@@ -16049,6 +16105,16 @@ mod tests {
         writeln!(&second, "{}", json!({"protocol": PROTOCOL})).unwrap();
         take_channel(&mut service, &second, "memory");
         assert_eq!(line(&mut service)["method"], "initialize");
+        // The same answer, and a notification in the same write right after it
+        let mut both = format!("{large}\n").into_bytes();
+        both.extend(format!("{}\n", json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})).into_bytes());
+        let to = second.try_clone().unwrap();
+        let writing = std::thread::spawn(move || (&to).write_all(&both).unwrap());
+        assert_eq!(line(&mut from_bridge)["method"], "notifications/tools/list_changed", "the replay's answer stays with the bridge; what follows it reaches the agent");
+        writing.join().unwrap();
+        // ... and the agent's calls reach the new service
+        writeln!(agent, "{}", json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).unwrap();
+        assert_eq!(line(&mut service)["id"], 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -16352,9 +16418,13 @@ mod tests {
             let told = ask(frame);
             assert_eq!((told["id"].clone(), told["error"]["code"].clone()), (json!(id), json!(-32600)), "{told}");
         }
-        assert_eq!(ask(tool_call(11, "task_assign", json!({"session": "s", "text": "t"})))["result"]["structuredContent"]["started"], "task_assign");
+        // A batch is answered as the service's dispatcher answers one, with no id (review round 8, P3-5)
+        let told = ask(json!([{"jsonrpc": "2.0", "id": 12, "method": "ping"}]));
+        assert_eq!((told["id"].clone(), told["error"]["code"].clone()), (Value::Null, json!(-32600)), "{told}");
+        assert_eq!(ask(tool_call(11,"task_assign", json!({"session": "s", "text": "t"})))["result"]["structuredContent"]["started"], "task_assign");
         let heard = service.heard();
         assert!(heard.iter().all(|(_, _, v)| v.get("op").is_none() || ["hello", "agent"].contains(&v["op"].as_str().unwrap_or(""))), "{heard:?}");
+        assert!(heard.iter().all(|(_, _, v)| v.is_object()), "the batch was never sent: {heard:?}");
         drop(service);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -16618,12 +16688,14 @@ mod tests {
     /// bridge gives up there instead of waiting for ever, and a connection
     /// made after it is none. The same for the Antigravity plugin's bridge,
     /// whose connector goes through the same exchange (`plugin_connect`),
-    /// also when its very first connection meets a silent `hello`
+    /// also when its very first connection meets a silent `hello`. Round 8,
+    /// P3-6: or takes the replayed `initialize`, longer than the socket
+    /// holds, a few bytes at a time, so the write goes on and never ends
     #[test]
     fn a_bridge_reconnect_to_a_stalled_service_ends_at_its_deadline() {
         let ladder = json!({"protocol": PROTOCOL, "ladder": crate::agents::envelope::LADDER});
         for plugin in [false, true] {
-            for stall_at in ["hello", "check", "initialize"] {
+            for stall_at in ["hello", "check", "initialize", "write"] {
                 let dir = crate::ipc::test_socket_dir(&format!("mcr-b-{}", runner::random_id()));
                 std::fs::create_dir_all(&dir).unwrap();
                 let path = dir.join("h.sock");
@@ -16644,8 +16716,11 @@ mod tests {
                 assert_eq!(line(&mut service)["op"], "hello");
                 writeln!(&first, "{ladder}").unwrap();
                 take_channel(&mut service, &first, "agent");
-                writeln!(agent, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})).unwrap();
+                let params = if stall_at == "write" { json!({"padding": "x".repeat(512 * 1024)}) } else { json!({}) };
+                let initialize = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": params}).to_string();
+                let writing = std::thread::spawn(move || { writeln!(agent, "{initialize}").unwrap(); agent });
                 assert_eq!(line(&mut service)["method"], "initialize");
+                let agent = writing.join().unwrap();
                 writeln!(&first, "{}", json!({"jsonrpc": "2.0", "id": 1, "result": {}})).unwrap();
                 assert_eq!(line(&mut from_bridge)["id"], 1);
                 // The service exits; the one in its place stalls
@@ -16665,6 +16740,17 @@ mod tests {
                         let mut said = String::new();
                         if stall_at != "hello" && reader.read_line(&mut said).unwrap_or(0) > 0 {
                             writeln!(&stream, "{answer}").unwrap();
+                            if stall_at == "write" {
+                                take_channel(&mut reader, &stream, "agent");
+                                // The replayed `initialize` taken a few bytes now and then, never whole
+                                let mut bit = [0u8; 16];
+                                for _ in 0..40 {
+                                    std::thread::sleep(Duration::from_millis(150));
+                                    if (&stream).read(&mut bit).unwrap_or(0) == 0 || stopping.load(Ordering::SeqCst) {
+                                        break;
+                                    }
+                                }
+                            }
                             if stall_at == "initialize" {
                                 take_channel(&mut reader, &stream, "agent");
                                 said.clear();
@@ -16713,6 +16799,151 @@ mod tests {
         BufReader::new(silent).read_to_string(&mut heard).unwrap();
         assert_eq!(heard.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).collect::<Vec<_>>(), [json!({"op": "hello"})]);
         drop((agent, from_bridge, listener));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review round 8, P3-6: a replayed `initialize`'s answer is read up to
+    /// the longest a service of this build writes (`memory::MOST_INITIALIZE`),
+    /// and not a byte further: one of that length is taken and the bridge
+    /// goes on, one a byte longer is refused as too long
+    #[test]
+    fn a_replayed_answer_is_read_up_to_the_longest_a_service_writes() {
+        for (most, taken) in [(crate::memory::MOST_INITIALIZE, true), (crate::memory::MOST_INITIALIZE + 1, false)] {
+            let dir = crate::ipc::test_socket_dir(&format!("mcr-b-{}", runner::random_id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("h.sock");
+            let listener = Listener::bind(&path).unwrap();
+            let (mut agent, input) = ipc::test_pair(&dir);
+            let (output, from_bridge) = ipc::test_pair(&dir);
+            let mut from_bridge = BufReader::new(from_bridge);
+            let (ended, end) = std::sync::mpsc::channel();
+            let to = path.clone();
+            std::thread::spawn(move || { let _ = ended.send(bridge(input, output, Duration::from_secs(if taken { 10 } else { 1 }), Channel::Memory, bridge_to(to, Channel::Memory))); });
+            let line = |r: &mut BufReader<Stream>| { let mut l = String::new(); r.read_line(&mut l).unwrap(); serde_json::from_str::<Value>(&l).unwrap() };
+            // An answer whose line is `most` bytes long, without its end
+            let frame = |n: usize| json!({"jsonrpc": "2.0", "id": 1, "result": {"instructions": "x".repeat(n)}}).to_string();
+            let answer = frame(most - frame(0).len());
+            assert_eq!(answer.len(), most);
+            let (first, _) = listener.accept().unwrap();
+            let mut service = BufReader::new(first.try_clone().unwrap());
+            assert_eq!(line(&mut service)["op"], "hello");
+            writeln!(&first, "{}", json!({"protocol": PROTOCOL})).unwrap();
+            take_channel(&mut service, &first, "memory");
+            writeln!(agent, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})).unwrap();
+            assert_eq!(line(&mut service)["method"], "initialize");
+            writeln!(&first, "{}", json!({"jsonrpc": "2.0", "id": 1, "result": {}})).unwrap();
+            assert_eq!(line(&mut from_bridge)["id"], 1);
+            drop(service);
+            first.shutdown(std::net::Shutdown::Both).unwrap();
+            // Every service in its place answers the replay with that line, and says what came next
+            let stop = Arc::new(AtomicBool::new(false));
+            let stopping = stop.clone();
+            let (next, heard) = std::sync::mpsc::channel::<Value>();
+            let restarted = std::thread::spawn(move || {
+                let mut held = Vec::new();
+                for stream in listener.incoming() {
+                    let Ok(stream) = stream else { return held };
+                    if stopping.load(Ordering::SeqCst) {
+                        return held;
+                    }
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut said = String::new();
+                    if reader.read_line(&mut said).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    writeln!(&stream, "{}", json!({"protocol": PROTOCOL})).unwrap();
+                    take_channel(&mut reader, &stream, "memory");
+                    said.clear();
+                    reader.read_line(&mut said).unwrap();
+                    assert_eq!(serde_json::from_str::<Value>(&said).unwrap()["method"], "initialize");
+                    let _ = (&stream).write_all(format!("{answer}\n").as_bytes());
+                    said.clear();
+                    if reader.read_line(&mut said).unwrap_or(0) > 0 {
+                        let _ = next.send(serde_json::from_str(&said).unwrap_or(Value::Null));
+                    }
+                    held.push(reader);
+                }
+                held
+            });
+            // The agent's next call reaches the service that answered the replay; none
+            // whose answer was a byte too long is used, and the bridge gives up
+            writeln!(agent, "{}", json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).unwrap();
+            if taken {
+                assert_eq!(heard.recv_timeout(Duration::from_secs(10)).expect("the bridge goes on")["id"], 2);
+            } else {
+                let why = end.recv_timeout(Duration::from_secs(1) + launch_gate::HELLO_WAIT * 2).expect("the bridge gives up").unwrap_err();
+                assert!(why.contains("Harness service unavailable"), "{why}");
+                assert!(heard.try_recv().is_err(), "nothing went to a service whose answer was too long");
+                assert_eq!(line(&mut from_bridge)["error"]["code"], -32000, "the agent is told");
+            }
+            stop.store(true, Ordering::SeqCst);
+            drop(Stream::connect(&path));
+            drop(restarted.join().unwrap());
+            drop((agent, from_bridge));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Review round 8, P3-6: a connection the connector makes only after the
+    /// retry's end is none: the bridge ends with `LATE` and lets go of it,
+    /// though the connector called it a success
+    #[test]
+    fn a_connection_made_after_the_retry_is_none() {
+        let dir = crate::ipc::test_socket_dir(&format!("mcr-b-{}", runner::random_id()));
+        let (bridge_end, service_end) = ipc::test_pair(&dir);
+        let (late_end, late_service) = ipc::test_pair(&dir);
+        let ends = Mutex::new(vec![late_end, bridge_end]);
+        let connect = |deadline: Instant| {
+            let (stream, first) = { let mut ends = ends.lock().unwrap(); let first = ends.len() == 2; (ends.pop(), first) };
+            if !first {
+                // Past the deadline, which is the retry's end, then a success
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(200));
+            }
+            stream.map(|s| (s, true)).ok_or_else(|| "no more".to_string())
+        };
+        let (_agent, input) = ipc::test_pair(&dir);
+        let (output, _from_bridge) = ipc::test_pair(&dir);
+        // The first service exits at once
+        service_end.shutdown(std::net::Shutdown::Both).unwrap();
+        let why = bridge(input, output, Duration::from_secs(1), Channel::Agent, connect).unwrap_err();
+        assert!(why.contains(ipc::LATE), "{why}");
+        let mut heard = Vec::new();
+        // macOS refuses the setting once the other end is gone, which is what is asked
+        let _ = late_service.set_read_timeout(Some(Duration::from_secs(5)));
+        assert_eq!((&late_service).read_to_end(&mut heard).unwrap(), 0, "the late connection was let go of, unused");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review round 8, P2-3: the Supervisor bridge's own connector, whose
+    /// first step asks the service's hello to start it if needed, ends by
+    /// its deadline when that hello comes a byte now and then without end
+    #[test]
+    fn the_supervisor_connector_ends_by_its_deadline() {
+        let dir = crate::ipc::test_socket_dir(&format!("mcr-b-{}", runner::random_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = Listener::bind(socket(&dir)).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        let trickling = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut said = String::new();
+            BufReader::new(stream.try_clone().unwrap()).read_line(&mut said).unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&said).unwrap()["op"], "hello");
+            let _ = (&stream).write_all(b"{");
+            while !stopping.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(100));
+                if (&stream).write_all(b" ").is_err() {
+                    break;
+                }
+            }
+        });
+        let connect = supervise_connect(dir.clone());
+        let started = Instant::now();
+        let why = connect(started + Duration::from_secs(1)).unwrap_err();
+        assert!(why.contains(ipc::LATE), "{why}");
+        assert!(started.elapsed() < Duration::from_millis(1500), "past the deadline: {:?}", started.elapsed());
+        stop.store(true, Ordering::SeqCst);
+        trickling.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -16897,12 +17128,12 @@ mod tests {
         assert!(refused(json!({"profile": "shell", "cwd": "/tmp", "task": "ls"})).contains("a task for a shell"));
         assert!(refused(json!({"profile": "pi", "cwd": "/tmp", "task": "go"})).contains("can't tell when this agent finishes"));
         // The app's start, and any other path through the launch, refuses it too (review r13, 1)
-        let e = harness.launch_as(&json!({"profile": "pi", "cwd": "/tmp", "task": "go"}), false, None, None, Origin::Operator).unwrap_err();
+        let e = harness.launch_as(&json!({"profile": "pi", "cwd": "/tmp", "task": "go"}), false, None, None, None, Origin::Operator).unwrap_err();
         assert!(e.contains("pi takes no task: the harness can't tell when it finishes a turn"), "{e}");
         // A role's retry that expects another agent than the role now resolves to is refused (review r15)
-        let e = harness.launch_as(&json!({"profile": "lead@lead", "cwd": "/tmp", "agent": "codex"}), false, None, None, Origin::Operator).unwrap_err();
+        let e = harness.launch_as(&json!({"profile": "lead@lead", "cwd": "/tmp", "agent": "codex"}), false, None, None, None, Origin::Operator).unwrap_err();
         assert!(e.contains("lead@lead now starts Claude Code, not Codex"), "{e}");
-        let e = harness.launch_as(&json!({"profile": "lead@lead", "cwd": "/tmp", "agent": "claude"}), false, None, None, Origin::Operator).unwrap_err();
+        let e = harness.launch_as(&json!({"profile": "lead@lead", "cwd": "/tmp", "agent": "claude"}), false, None, None, None, Origin::Operator).unwrap_err();
         assert!(!e.contains("now starts"), "the expected agent passes: {e}");
         assert!(lock(&harness.store).sessions.is_empty());
         // A resume names no profile: it is not taken for a shell (MCR-76), and an id without a transcript is `create`'s to refuse

@@ -122,6 +122,12 @@ const AWAY_FOR: Duration = Duration::from_secs(20);
 /// A tool call may run a model on the other side.
 const CALL: Duration = Duration::from_secs(180);
 const MAX_ANSWER: u64 = 4 * 1024 * 1024;
+/// The longest `initialize` result line this server writes: the memory
+/// service's instructions are passed on only while they take at most
+/// `MAX_ANSWER` bytes written, and its own words and the frame are short. A
+/// bridge replaying `initialize` to a restarted service reads its answer up
+/// to this (MCR-407 review round 8, P2-2)
+pub(crate) const MOST_INITIALIZE: usize = MAX_ANSWER as usize + 64 * 1024;
 /// An access token is renewed this long before it runs out.
 const RENEW_BEFORE_MS: u64 = 60_000;
 /// `access_expires` of an access token that the vault did not keep: the next
@@ -2183,6 +2189,8 @@ impl Memory {
                         let ours = format!("{DATA_NOTE} A call that leaves `memory` out goes to the memory `{DEFAULT_MEMORY}`.");
                         match self.noted(self.backend.info(AT_START)) {
                             Ok(info) => match info["instructions"].as_str().filter(|t| !t.trim().is_empty()) {
+                                // Within `MOST_INITIALIZE` whatever they hold (a lossy decoding can lengthen them)
+                                Some(theirs) if json!(theirs).to_string().len() > MAX_ANSWER as usize => format!("{ours} Its own instructions are too long to pass on."),
                                 Some(theirs) => format!("{ours}\n\nFrom the memory service:\n{theirs}"),
                                 None => ours,
                             },

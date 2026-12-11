@@ -127,7 +127,9 @@ pub fn open(path: &Path, channel: Channel, cli: bool) -> Result<(Stream, bool), 
 
 /// `open`, whole by `deadline`
 pub fn open_by(path: &Path, channel: Channel, cli: bool, deadline: Instant) -> Result<(Stream, bool), String> {
-    let stream = Stream::connect(path).map_err(|e| format!("Harness service unavailable: {e}"))?;
+    // A connect can wait on a listener whose backlog is full: no longer than the deadline (review round 8, P2-3)
+    let path = path.to_path_buf();
+    let stream = ipc::by(deadline, move || Stream::connect(&path).map_err(|e| e.to_string())).map_err(|e| format!("Harness service unavailable: {e}"))?;
     negotiate(stream, channel, cli, deadline)
 }
 

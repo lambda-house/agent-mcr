@@ -425,7 +425,8 @@ fn mcp_frame(frame: &Value) -> bool {
 /// service there; nothing is relayed otherwise. A line that is no MCP frame
 /// is answered here as the service answers one, and never sent. Answers go
 /// out whole lines at a time, so one of the bridge's own never cuts into
-/// the service's
+/// the service's. An answer that cannot be written ends the bridge and its
+/// connection, whichever side wrote it (review round 8, P2-4)
 pub(crate) fn bridge_io<W: Write + Send + 'static>(
     mut socket: crate::ipc::Stream,
     input: impl Read + Send + 'static,
@@ -436,7 +437,7 @@ pub(crate) fn bridge_io<W: Write + Send + 'static>(
     let output = Arc::new(Mutex::new(output));
     let emit = |output: &Mutex<W>, line: &[u8]| {
         let mut out = output.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = out.write_all(line).and_then(|_| out.flush());
+        out.write_all(line).and_then(|_| out.flush())
     };
     let mut to_service = socket.try_clone().map_err(|e| e.to_string())?;
     let out = output.clone();
@@ -464,13 +465,17 @@ pub(crate) fn bridge_io<W: Write + Send + 'static>(
                 parsed => {
                     let reply = match parsed {
                         Err(_) => Some(json!({"jsonrpc":"2.0","id":Value::Null,"error":{"code":-32700,"message":"Parse error"}})),
-                        Ok(frame) if frame["id"].is_string() || frame["id"].is_number() => Some(json!({"jsonrpc":"2.0","id":frame["id"],"error":{"code":-32600,"message":"Invalid JSON-RPC request"}})),
+                        // With no id for what is no object (a batch, review round 8, P3-5)
+                        Ok(frame) if frame["id"].is_string() || frame["id"].is_number() || !frame.is_object() => Some(json!({"jsonrpc":"2.0","id":frame["id"],"error":{"code":-32600,"message":"Invalid JSON-RPC request"}})),
                         Ok(_) => None,
                     };
                     if let Some(reply) = reply {
                         let mut text = reply.to_string().into_bytes();
                         text.push(b'\n');
-                        emit(&out, &text);
+                        if emit(&out, &text).is_err() {
+                            let _ = to_service.shutdown(std::net::Shutdown::Both);
+                            return;
+                        }
                     }
                 }
             }
@@ -482,7 +487,12 @@ pub(crate) fn bridge_io<W: Write + Send + 'static>(
         let mut line = Vec::new();
         match from_service.read_until(b'\n', &mut line) {
             Ok(0) => return Ok(()),
-            Ok(_) => emit(&output, &line),
+            Ok(_) => {
+                if let Err(e) = emit(&output, &line) {
+                    let _ = from_service.get_ref().shutdown(std::net::Shutdown::Both);
+                    return Err(format!("The agent's end is gone: {e}"));
+                }
+            }
             Err(e) => return Err(e.to_string()),
         }
     }
@@ -866,6 +876,8 @@ mod socket_tests {
             json!({"op": "create", "id": 7, "profile": "shell"}).to_string(),
             json!({"jsonrpc":"2.0","id":8,"op":"agent","method":"tools/list"}).to_string(),
             "not json".to_string(),
+            // A batch: answered as the service's dispatcher answers one (review round 8, P3-5)
+            json!([{"jsonrpc":"2.0","id":9,"method":"ping"}]).to_string(),
             json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}).to_string(),
         ];
         let input = std::io::Cursor::new(lines.iter().map(|l| format!("{l}\n")).collect::<String>().into_bytes());
@@ -873,12 +885,58 @@ mod socket_tests {
         bridge_io(client, input, out.clone(), std::time::Duration::from_secs(5)).unwrap();
         let answers = out.lines();
         let by_id = |id: Value| answers.iter().find(|a| a["id"] == id).cloned().unwrap_or_else(|| panic!("{id}: {answers:?}"));
-        assert_eq!(answers.len(), 5, "{answers:?}");
+        assert_eq!(answers.len(), 6, "{answers:?}");
         assert_eq!(by_id(json!(1))["result"]["serverInfo"]["name"], ANALYSIS_NAME);
         assert_eq!(by_id(json!(2))["result"]["tools"].as_array().unwrap().len(), 7);
         assert_eq!(by_id(json!(7))["error"]["code"], -32600);
         assert_eq!(by_id(json!(8))["error"]["code"], -32600, "never sent: the service would have listed its tools");
-        assert_eq!(by_id(Value::Null)["error"]["code"], -32700);
+        let unnamed: Vec<&Value> = answers.iter().filter(|a| a["id"].is_null()).map(|a| &a["error"]["code"]).collect();
+        assert_eq!(unnamed, [&json!(-32700), &json!(-32600)]);
+        assert!(answers.iter().all(|a| a["id"] != 9), "the batch was never sent");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An agent's end that takes no more answers
+    struct Gone;
+
+    impl Write for Gone {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    /// Review round 8, P2-4: the agent closed its end for answers, but its
+    /// input stays open. The bridge's next answer cannot be written, an
+    /// answer of the service's or one of its own: it ends, and lets go of
+    /// its connection to the service, whose 16 places are not held by a
+    /// bridge nobody can hear
+    #[test]
+    fn a_bridge_whose_agent_is_gone_lets_go_of_the_service() {
+        let dir = short_temp_dir("g");
+        for own in [false, true] {
+            let (client, server) = stream_pair(&dir);
+            let service = Arc::new(Service::default());
+            let s = service.clone();
+            let served = std::thread::spawn(move || s.serve_stream(server, Arc::new(Mutex::new(Index::default())), 1));
+            let (mut agent, input) = crate::ipc::test_pair(&dir);
+            // The service's answer, or the bridge's own to a line it never sends
+            let line = if own { json!({"op": "create", "id": 5}) } else { json!({"jsonrpc":"2.0","id":1,"method":"ping"}) };
+            crate::ipc::write_line(&mut agent, &line).unwrap();
+            let (told, ended) = std::sync::mpsc::channel();
+            std::thread::spawn(move || { let _ = told.send(bridge_io(client, input, Gone, std::time::Duration::from_secs(5))); });
+            let told = ended.recv_timeout(std::time::Duration::from_secs(10)).unwrap_or_else(|_| panic!("own {own}: the bridge waits on with nobody to hear it"));
+            // The service's answer is lost on the bridge's main side, which says so;
+            // its own on the input side, which shuts the connection, and the main side sees it end
+            assert_eq!(told.is_err(), !own, "{told:?}");
+            // The service's connection ends: its serving thread returns
+            let (done, joined) = std::sync::mpsc::channel();
+            std::thread::spawn(move || { let _ = done.send(served.join()); });
+            joined.recv_timeout(std::time::Duration::from_secs(10)).unwrap_or_else(|_| panic!("own {own}: the service still holds the connection")).unwrap();
+            drop(agent);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
