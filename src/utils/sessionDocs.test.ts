@@ -196,7 +196,18 @@ describe('a session’s memory', () => {
     // Code is not prose
     const code = 'Run `echo [[who]]` then [[who]]\n\n```sh\n[[ -f who ]] && echo [[who]]\n```\n\n    [[who]]\n\n~~~\n[[who]]\n```\n[[who]]\n~~~\n[[who]]';
     expect(noteLinks(code, from, all)).toBe('Run `echo [[who]]` then [who](<who.md>)\n\n```sh\n[[ -f who ]] && echo [[who]]\n```\n\n    [[who]]\n\n~~~\n[[who]]\n```\n[[who]]\n~~~\n[who](<who.md>)');
-    // Only a memory's own folder: the same name in a file that is no memory is not a note
+    // A fence closes at a line of its character no shorter than it, with nothing after it
+    for (const text of ['````\n```\n[[who]]\n````', '```\n``` not a close\n[[who]]\n```', '~~~~\n~~~\n[[who]]\n~~~~', '```\r\n[[who]]\r\n```\r'])
+      expect(noteLinks(text, from, all)).toBe(text);
+    expect(noteLinks('```\n[[who]]\n````\n[[who]]', from, all)).toBe('```\n[[who]]\n````\n[who](<who.md>)');
+    // A run of backticks in its info string makes no fence
+    expect(noteLinks('``` a ` b\n[[who]]', from, all)).toBe('``` a ` b\n[who](<who.md>)');
+    // A code span ends at a run of the same length; a run nothing closes is text
+    for (const text of ['``a`[[who]]``', '`` [[who]] ` ``', '```x``[[who]]```']) expect(noteLinks(text, from, all)).toBe(text);
+    expect(noteLinks('`a` [[who]] ``b`` [[who]]', from, all)).toBe('`a` [who](<who.md>) ``b`` [who](<who.md>)');
+    expect(noteLinks('`` [[who]]', from, all)).toBe('`` [who](<who.md>)');
+    // The label is the name as written, its punctuation escaped: a trailing backslash or bracket cannot break the link
+    expect(noteLinks('[[a_b*]] [[odd\\]]', from, [...all, note('a_b*'), note('odd', { title: 'odd\\' })])).toBe('[a\\_b\\*](<a_b*.md>) [odd\\\\](<odd.md>)');
     expect(noteLinks('[[CLAUDE]]', from, [...all, entryOf('/work/repo/CLAUDE.md')])).toBe('[[CLAUDE]]');
   });
 

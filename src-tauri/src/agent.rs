@@ -332,6 +332,8 @@ fn parse_header(text: &str) -> Header {
     if text.starts_with("---") {
         let mut consumed = lines.next().map_or(0, str::len);
         let mut key: Option<&str> = None;
+        // How far the keys right under `metadata:` stand in: a `type` further in belongs to one of them
+        let mut under: Option<usize> = None;
         for raw in lines {
             consumed += raw.len();
             let line = raw.trim_end_matches(['\r', '\n']);
@@ -342,6 +344,7 @@ fn parse_header(text: &str) -> Header {
             let indented = line.starts_with([' ', '\t']);
             if let Some((k, v)) = line.split_once(':').filter(|_| !indented) {
                 key = Some(k.trim());
+                under = None;
                 match k.trim() {
                     // `globs: src/**/*.ts, *.md` or a list on the next lines
                     "globs" | "paths" => {
@@ -371,7 +374,11 @@ fn parse_header(text: &str) -> Header {
                 }
             } else if let Some(item) = line.trim().strip_prefix("- ").filter(|_| matches!(key, Some("globs" | "paths"))) {
                 header.globs.push(unquote(item));
-            } else if indented && key == Some("metadata") {
+            } else if indented && key == Some("metadata") && !line.trim().is_empty() {
+                let depth = line.len() - line.trim_start().len();
+                if *under.get_or_insert(depth) != depth {
+                    continue;
+                }
                 if let Some(("type", v)) = line.trim().split_once(':').map(|(k, v)| (k.trim(), v)) {
                     header.memory_type = memory_type(v).or(header.memory_type.take());
                 }
@@ -781,9 +788,32 @@ fn small_text(path: &Path) -> Option<String> {
     if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
         return None;
     }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    // Something put there after the look above: a link is not followed, and a pipe does not hold the open
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let file = options.open(path).ok()?;
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return None;
+    }
     let mut buf = Vec::new();
-    fs::File::open(path).ok()?.take(4096).read_to_end(&mut buf).ok()?;
+    file.take(4096).read_to_end(&mut buf).ok()?;
     Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Whether `path` lies below `home` with no symbolic link on the way: each
+/// part is looked at from the top, and nothing behind a link is asked.
+fn no_links(path: &Path, home: &Path) -> bool {
+    let Ok(rest) = path.strip_prefix(home) else { return false };
+    let mut at = home.to_path_buf();
+    rest.components().all(|part| {
+        at.push(part);
+        fs::symlink_metadata(&at).is_ok_and(|m| !m.file_type().is_symlink())
+    })
 }
 
 /// `path` with its `.` and `..` parts worked out by name, nothing asked of the file system.
@@ -805,8 +835,11 @@ fn lexical(path: &Path) -> PathBuf {
 /// alone: no git process runs and no folder is listed. A work tree's `.git`
 /// is a file that names its git dir, whose `commondir` names the
 /// repository's; a submodule's git dir has none, and it is a repository of
-/// its own. None outside a repository, and for anything outside `home` or
-/// in a folder macOS guards: those are never asked.
+/// its own. None outside a repository, and for anything outside `home`
+/// (a resolved path) or in a folder macOS guards: those are never asked,
+/// by name or through a symbolic link, for no link below `home` is
+/// followed on the way to a git dir. A git dir without `HEAD` is none: git
+/// would not take it either.
 fn repo_root(dir: &Path, home: &Path) -> Option<PathBuf> {
     let asked = |p: &Path| p.starts_with(home) && !guarded(p, Some(home));
     for ancestor in dir.ancestors().take_while(|a| asked(a)) {
@@ -817,7 +850,7 @@ fn repo_root(dir: &Path, home: &Path) -> Option<PathBuf> {
         }
         let text = small_text(&git)?;
         let git_dir = lexical(&ancestor.join(text.lines().next()?.strip_prefix("gitdir:")?.trim()));
-        if !asked(&git_dir) {
+        if !asked(&git_dir) || !no_links(&git_dir, home) || small_text(&git_dir.join("HEAD")).is_none() {
             return None;
         }
         let Some(common) = small_text(&git_dir.join("commondir")) else {
@@ -825,7 +858,7 @@ fn repo_root(dir: &Path, home: &Path) -> Option<PathBuf> {
         };
         let common = lexical(&git_dir.join(common.trim()));
         let root = common.parent().filter(|root| common.file_name().is_some_and(|n| n == ".git") && asked(root))?;
-        return root.join(".git").is_dir().then(|| root.to_path_buf());
+        return (no_links(&common, home) && common.is_dir()).then(|| root.to_path_buf());
     }
     None
 }
@@ -1281,6 +1314,10 @@ mod tests {
         assert_eq!(parse_header("---\nmetadata:\n  type: x\n---\n").memory_type, None);
         assert_eq!(parse_header("---\nhooks:\n  type: project\n---\n").memory_type, None);
         assert_eq!(parse_header("type: user\n").memory_type, None);
+        // Only a key right under `metadata`: one under a key of its own is that key's
+        assert_eq!(parse_header("---\nmetadata:\n  source:\n    type: project\n---\n").memory_type, None);
+        assert_eq!(parse_header("---\nmetadata:\n  source:\n    type: user\n  type: project\n---\n").memory_type.as_deref(), Some("project"));
+        assert_eq!(parse_header("---\nmetadata:\n\n  type: user\n---\n").memory_type.as_deref(), Some("user"));
         assert_eq!(unquote("'it''s'"), "it's");
         assert_eq!(unquote("\""), "\"");
         assert_eq!(unquote("\u{e9}"), "\u{e9}");
@@ -1314,6 +1351,7 @@ mod tests {
         fs::create_dir_all(repo.join("src").join("deep")).unwrap();
         fs::create_dir_all(&tree).unwrap();
         fs::write(repo.join(".git/worktrees/fix/commondir"), "../..\n").unwrap();
+        fs::write(repo.join(".git/worktrees/fix/HEAD"), "ref: refs/heads/fix\n").unwrap();
         fs::write(tree.join(".git"), format!("gitdir: {}\n", repo.join(".git/worktrees/fix").display())).unwrap();
         assert_eq!(repo_root(&repo, &home), Some(repo.clone()));
         assert_eq!(repo_root(&repo.join("src/deep"), &home), Some(repo.clone()));
@@ -1324,6 +1362,7 @@ mod tests {
         let module = repo.join("vendor").join("lib");
         fs::create_dir_all(&module).unwrap();
         fs::create_dir_all(repo.join(".git/modules/lib")).unwrap();
+        fs::write(repo.join(".git/modules/lib/HEAD"), "ref: refs/heads/main\n").unwrap();
         fs::write(module.join(".git"), "gitdir: ../../.git/modules/lib\n").unwrap();
         assert_eq!(repo_root(&module, &home), Some(module.clone()));
 
@@ -1345,6 +1384,28 @@ mod tests {
         assert_eq!(repo_root(&stray, &home), None);
         fs::write(stray.join(".git"), "not a git file\n").unwrap();
         assert_eq!(repo_root(&stray, &home), None);
+        // A git dir with a `commondir` and no `HEAD` is none: git would not take it
+        fs::create_dir_all(repo.join(".git/worktrees/bare")).unwrap();
+        fs::write(repo.join(".git/worktrees/bare/commondir"), "../..\n").unwrap();
+        fs::write(stray.join(".git"), format!("gitdir: {}\n", repo.join(".git/worktrees/bare").display())).unwrap();
+        assert_eq!(repo_root(&stray, &home), None);
+        // A link on the way to the git dir is not followed, wherever it leads (here: to the real one)
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(repo.join(".git/worktrees"), home.join("work/link")).unwrap();
+            fs::write(stray.join(".git"), format!("gitdir: {}\n", home.join("work/link/fix").display())).unwrap();
+            assert_eq!(repo_root(&stray, &home), None);
+            fs::write(stray.join(".git"), format!("gitdir: {}\n", repo.join(".git/worktrees/fix").display())).unwrap();
+            assert_eq!(repo_root(&stray, &home), Some(repo.clone()));
+            // `small_text` reads no pipe and follows no link
+            let fifo = home.join("work/fifo");
+            assert!(std::process::Command::new("mkfifo").arg(&fifo).status().is_ok_and(|s| s.success()));
+            assert_eq!(small_text(&fifo), None);
+            std::os::unix::fs::symlink(repo.join(".git/worktrees/fix/HEAD"), home.join("work/head")).unwrap();
+            assert_eq!(small_text(&home.join("work/head")), None);
+            assert!(small_text(&repo.join(".git/worktrees/fix/HEAD")).is_some());
+            fs::write(stray.join(".git"), "not a git file\n").unwrap();
+        }
 
         // The notes of the repository name the work tree and the subfolder; another project's and Qwen Code's name none
         let note = |agent: &str, project: &str, about: &Path| {

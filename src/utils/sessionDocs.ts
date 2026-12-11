@@ -153,7 +153,9 @@ export function memoryOf(entries: SessionDoc[], folder: string): MemoryStore[] {
   for (const e of entries) {
     if (e.kind !== 'memory') continue;
     const dir = memoryFolder(e.path);
-    byDir.set(dir, [...(byDir.get(dir) ?? []), e]);
+    const files = byDir.get(dir);
+    if (files) files.push(e);
+    else byDir.set(dir, [e]);
   }
   const order = { own: 0, shared: 1, below: 2 };
   const known = new Set(MEMORY_TYPES.map((t) => t.type));
@@ -175,7 +177,7 @@ export function memoryOf(entries: SessionDoc[], folder: string): MemoryStore[] {
 
 /** The session that wrote a note, from its frontmatter (`metadata.originSessionId`); '' when it says none. */
 export function noteSession(content: string): string {
-  const header = /^﻿?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(\r?\n|$)/.exec(content)?.[1] ?? '';
+  const header = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(\r?\n|$)/.exec(content)?.[1] ?? '';
   return /^[ \t]+originSessionId:[ \t]*["']?([A-Za-z0-9-]+)["']?[ \t]*\r?$/m.exec(header)?.[1] ?? '';
 }
 
@@ -202,19 +204,46 @@ export function noteLinks(content: string, from: AgentEntry, entries: AgentEntry
   const link = (whole: string, name: string) => {
     const note = find(name.trim());
     const way = note ? wayTo(from.path, note.path) : '';
-    // `<…>` takes spaces; a path it cannot hold stays text
-    return note && !/[<>\n]/.test(way) ? `[${name.trim()}](<${way}>)` : whole;
+    // `<…>` takes spaces; a path it cannot hold stays text. The label is the name as written: each mark
+    // that would change it (emphasis, code, an escape, an entity, a bracket) escaped
+    return note && !/[<>\n]/.test(way) ? `[${name.trim().replace(/[\\`*_~&<>[\]!]/g, '\\$&')}](<${way}>)` : whole;
   };
-  let fence = '';
+  const names = (text: string) => text.replace(/\[\[([^[\]|\n]+)\]\]/g, link);
+  // A fence ends at a line of the same character, at least as long, with nothing after it (CommonMark)
+  let fence: { char: string; length: number } | null = null;
   return content.split('\n').map((line) => {
-    const mark = /^\s{0,3}(`{3,}|~{3,})/.exec(line)?.[1];
-    if (mark) {
-      if (!fence) fence = mark[0];
-      else if (mark[0] === fence) fence = '';
+    const mark = /^ {0,3}(`{3,}|~{3,})(.*?)\r?$/.exec(line);
+    if (fence) {
+      if (mark && mark[1][0] === fence.char && mark[1].length >= fence.length && !mark[2].trim()) fence = null;
       return line;
     }
-    if (fence || /^( {4}|\t)/.test(line)) return line;
-    // Code spans (the odd parts) stay as written
-    return line.split(/(`+[^`]*`+)/).map((part, i) => (i % 2 ? part : part.replace(/\[\[([^[\]|\n]+)\]\]/g, link))).join('');
+    if (mark && !(mark[1][0] === '`' && mark[2].includes('`'))) {
+      fence = { char: mark[1][0], length: mark[1].length };
+      return line;
+    }
+    if (/^( {4}|\t)/.test(line)) return line;
+    return outsideCodeSpans(line, names);
   }).join('\n');
+}
+
+/** `line` with `change` applied to its text outside code spans: a run of backticks opens one that the next run of the same length closes. */
+function outsideCodeSpans(line: string, change: (text: string) => string): string {
+  const runs = [...line.matchAll(/`+/g)].map((r) => ({ start: r.index ?? 0, length: r[0].length }));
+  // The next run of the same length after each, found in one pass from the end
+  const next: number[] = [];
+  const last = new Map<number, number>();
+  for (let i = runs.length - 1; i >= 0; i--) {
+    next[i] = last.get(runs[i].length) ?? -1;
+    last.set(runs[i].length, i);
+  }
+  let out = '', at = 0;
+  for (let i = 0; i < runs.length; i++) {
+    const j = next[i];
+    if (j < 0) continue; // no run closes it: its backticks are text
+    const after = runs[j].start + runs[j].length;
+    out += change(line.slice(at, runs[i].start)) + line.slice(runs[i].start, after);
+    at = after;
+    i = j;
+  }
+  return out + change(line.slice(at));
 }

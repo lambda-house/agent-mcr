@@ -225,6 +225,24 @@ describe('A session’s agent documents', () => {
       expect(host.querySelector('.markdown-body')?.textContent).toContain('MCR-417 holds every check.');
     });
 
+    it('a note whose file did not change since it was read shows no change, though its names became links', async () => {
+      // The copy saved at the last read is the file as it was on disk
+      const saved: Record<string, string> = { ...FILES };
+      const markRead = vi.fn(async () => {});
+      reader.host.changes = { useIsTracked: () => true, readSnapshot: vi.fn(async (path: string) => ({ content: saved[path], readAt: 1 })), markRead };
+      const notice = () => host.querySelector('.changes-notice');
+      await render(<SessionDocuments folder="/work/repo" active/>); await flush();
+      await open('links-not-hashes'); await flush();
+      expect([...host.querySelectorAll('.markdown-body a')].map(a => a.textContent)).toEqual(['one-list']);
+      expect(notice()).toBeNull();
+      expect(markRead).not.toHaveBeenCalled();
+      // A line the agent changed since then still shows
+      saved[`${dir}/links-not-hashes.md`] = text('Write links. See [[one-list]].');
+      await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Back to the agent documents"]')!.click());
+      await open('links-not-hashes'); await flush();
+      expect(notice()?.textContent).toContain('1 place changed since you');
+    });
+
     it('shows the index as what it is, and its lines open their notes', async () => {
       await render(<SessionDocuments folder="/work/repo" active/>); await flush();
       await open('Index (MEMORY.md)');

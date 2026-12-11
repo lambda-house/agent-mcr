@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import { AlertCircle, ArrowLeft, Bot, Brain, RotateCw } from 'lucide-react';
 import { Button } from '@lambda-house/ui';
 import { enableAgents, refreshAgents, useAgents, type AgentEntry, type AgentKind } from '@lambda-house/agents';
-import { ErrorBoundary, MarkdownViewer, resolveLinkPath, useReaderContext } from '@lambda-house/reader';
+import { ErrorBoundary, MarkdownViewer, ReaderProvider, resolveLinkPath, useReaderContext, type Reader } from '@lambda-house/reader';
 import { agents, useWatchAgents } from '../agents';
 import { homeFolder } from '../utils/tauri';
 import { formatAge } from '../utils/agent';
@@ -226,6 +226,17 @@ function DocumentView({ entry, folder, listed, open, back }: {
 
   // A note names other notes as `[[name]]`: links to them, which `follow` opens here
   const text = useMemo(() => content !== null && entry.kind === 'memory' ? noteLinks(content, entry, listed) : content, [content, entry, listed]);
+  // The reader shows what changed since the last read by comparing its text with the copy saved
+  // then, which is the file as it was: that copy gets the same links, so only the file's changes show
+  const viewer = useMemo((): Reader => {
+    const changes = reader.host.changes;
+    if (entry.kind !== 'memory' || !changes) return reader;
+    const readSnapshot = async (path: string) => {
+      const snapshot = await changes.readSnapshot(path);
+      return snapshot && path === entry.path ? { ...snapshot, content: noteLinks(snapshot.content, entry, listed) } : snapshot;
+    };
+    return { ...reader, host: { ...reader.host, changes: { ...changes, readSnapshot } } };
+  }, [reader, entry, listed]);
 
   return <div className="hs-docs-view">
     <header className="hs-changes-head">
@@ -242,7 +253,9 @@ function DocumentView({ entry, folder, listed, open, back }: {
         : <div className="document-content hs-docs-content" onClick={follow}>
           <div className="document-content-inner">
             <ErrorBoundary fallback={<div className="render-error"><AlertCircle size={24}/><p>This document could not be rendered.</p></div>}>
-              <MarkdownViewer group={SESSION_DOCS_GROUP} content={text} documentPath={entry.path}/>
+              <ReaderProvider reader={viewer}>
+                <MarkdownViewer group={SESSION_DOCS_GROUP} content={text} documentPath={entry.path}/>
+              </ReaderProvider>
             </ErrorBoundary>
           </div>
         </div>}
