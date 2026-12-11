@@ -420,6 +420,23 @@ fn mcp_frame(frame: &Value) -> bool {
     frame.is_object() && frame["jsonrpc"] == "2.0" && frame.get("op").is_none()
 }
 
+/// What a bridge answers for a line it does not send (no MCP frame), as the
+/// MCP server (`Protocol::dispatch_for`) answers an invalid one: a parse
+/// error; nothing for a notification (a JSON-RPC 2.0 object with a method
+/// and no id); otherwise an invalid request, with its id where that is a
+/// string or a number, else null (`{}`, a batch: MCR-407 review round 9, P3-2).
+/// Both bridges, the harness's and this one, answer by it
+pub fn not_sent(line: &[u8]) -> Option<Value> {
+    let Ok(frame) = serde_json::from_slice::<Value>(line) else {
+        return Some(json!({"jsonrpc": "2.0", "id": Value::Null, "error": {"code": -32700, "message": "Parse error"}}));
+    };
+    if frame.is_object() && frame["jsonrpc"] == "2.0" && frame["method"].is_string() && frame.get("id").is_none() {
+        return None;
+    }
+    let id = if frame["id"].is_string() || frame["id"].is_number() { frame["id"].clone() } else { Value::Null };
+    Some(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32600, "message": "Invalid JSON-RPC request"}}))
+}
+
 /// The bridge itself: `input`'s lines to the analysis service on `socket`,
 /// its answers to `output`, once `analysis_handshake` found the analysis
 /// service there; nothing is relayed otherwise. A line that is no MCP frame
@@ -462,14 +479,8 @@ pub(crate) fn bridge_io<W: Write + Send + 'static>(
                         break;
                     }
                 }
-                parsed => {
-                    let reply = match parsed {
-                        Err(_) => Some(json!({"jsonrpc":"2.0","id":Value::Null,"error":{"code":-32700,"message":"Parse error"}})),
-                        // With no id for what is no object (a batch, review round 8, P3-5)
-                        Ok(frame) if frame["id"].is_string() || frame["id"].is_number() || !frame.is_object() => Some(json!({"jsonrpc":"2.0","id":frame["id"],"error":{"code":-32600,"message":"Invalid JSON-RPC request"}})),
-                        Ok(_) => None,
-                    };
-                    if let Some(reply) = reply {
+                _ => {
+                    if let Some(reply) = not_sent(&line) {
                         let mut text = reply.to_string().into_bytes();
                         text.push(b'\n');
                         if emit(&out, &text).is_err() {
@@ -878,6 +889,10 @@ mod socket_tests {
             "not json".to_string(),
             // A batch: answered as the service's dispatcher answers one (review round 8, P3-5)
             json!([{"jsonrpc":"2.0","id":9,"method":"ping"}]).to_string(),
+            // Invalid objects get an invalid request with no id; a notification, even one not sent, nothing (round 9, P3-2)
+            "{}".to_string(),
+            json!({"jsonrpc":"1.0","method":"ping"}).to_string(),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized","op":"agent"}).to_string(),
             json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}).to_string(),
         ];
         let input = std::io::Cursor::new(lines.iter().map(|l| format!("{l}\n")).collect::<String>().into_bytes());
@@ -885,13 +900,13 @@ mod socket_tests {
         bridge_io(client, input, out.clone(), std::time::Duration::from_secs(5)).unwrap();
         let answers = out.lines();
         let by_id = |id: Value| answers.iter().find(|a| a["id"] == id).cloned().unwrap_or_else(|| panic!("{id}: {answers:?}"));
-        assert_eq!(answers.len(), 6, "{answers:?}");
+        assert_eq!(answers.len(), 8, "{answers:?}");
         assert_eq!(by_id(json!(1))["result"]["serverInfo"]["name"], ANALYSIS_NAME);
         assert_eq!(by_id(json!(2))["result"]["tools"].as_array().unwrap().len(), 7);
         assert_eq!(by_id(json!(7))["error"]["code"], -32600);
         assert_eq!(by_id(json!(8))["error"]["code"], -32600, "never sent: the service would have listed its tools");
         let unnamed: Vec<&Value> = answers.iter().filter(|a| a["id"].is_null()).map(|a| &a["error"]["code"]).collect();
-        assert_eq!(unnamed, [&json!(-32700), &json!(-32600)]);
+        assert_eq!(unnamed, [&json!(-32700), &json!(-32600), &json!(-32600), &json!(-32600)]);
         assert!(answers.iter().all(|a| a["id"] != 9), "the batch was never sent");
         let _ = std::fs::remove_dir_all(&dir);
     }

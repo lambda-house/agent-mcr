@@ -125,11 +125,12 @@ pub fn open(path: &Path, channel: Channel, cli: bool) -> Result<(Stream, bool), 
     open_by(path, channel, cli, Instant::now() + HELLO_WAIT)
 }
 
-/// `open`, whole by `deadline`
+/// `open`, whole by `deadline`: the connect too, which can wait on a
+/// listener whose queue is full and is waited for no longer
+/// (`ipc::connect_by`, review rounds 8 to 10, P2), so a bridge's next try
+/// asks the path again and reaches a service that took its place
 pub fn open_by(path: &Path, channel: Channel, cli: bool, deadline: Instant) -> Result<(Stream, bool), String> {
-    // A connect can wait on a listener whose backlog is full: no longer than the deadline (review round 8, P2-3)
-    let path = path.to_path_buf();
-    let stream = ipc::by(deadline, move || Stream::connect(&path).map_err(|e| e.to_string())).map_err(|e| format!("Harness service unavailable: {e}"))?;
+    let stream = ipc::connect_by(path, deadline).map_err(|e| format!("Harness service unavailable: {e}"))?;
     negotiate(stream, channel, cli, deadline)
 }
 

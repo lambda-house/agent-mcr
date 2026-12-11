@@ -4716,6 +4716,10 @@ type DuringWrite = Box<dyn FnMut(&mut Store, &str) + Send>;
 #[cfg(test)]
 type OnScreen = Box<dyn FnOnce(&Harness) + Send>;
 
+/// A test's answer to whether a folder is there, in place of the disk's
+#[cfg(test)]
+type FolderProbe = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 pub struct Harness {
     /// Serialize launches, restarts and managed cleanup so a hosted session
     /// cannot take over a checkout while it is being removed.
@@ -4752,6 +4756,14 @@ pub struct Harness {
     /// screen is read (a word from the app, MCR-354)
     #[cfg(test)]
     on_screen: Mutex<Option<OnScreen>>,
+    /// Run once by the next `executor_create` once it has asked the chain
+    /// above its caller, before it starts the executor (MCR-407 review round 10, P3-3)
+    #[cfg(test)]
+    after_ancestry: Mutex<Option<OnScreen>>,
+    /// Asked in place of the disk whether a folder is there (`Harness::folder_there`):
+    /// a test's share that went away (review round 10, P2-1)
+    #[cfg(test)]
+    folder_probe: Mutex<Option<FolderProbe>>,
     #[cfg(test)]
     launch_home: Option<PathBuf>,
     /// The Codex socket check for tests, in place of running Codex: None
@@ -5094,7 +5106,7 @@ impl Harness {
         // The run's part of the sign-in (MCR-427): made here, so that no
         // bridge thread waits for it at its first work call
         crate::work::identity(0);
-        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] pauses: Mutex::new(BTreeMap::new()), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), observed: Default::default(), roles_known: crate::roles::known_vault(), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), proof_marks: Mutex::new(BTreeMap::new()), #[cfg(test)] shown_stale: Mutex::new(BTreeSet::new()), #[cfg(test)] shown_mark: Mutex::new(BTreeMap::new()), #[cfg(test)] moved_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] timed_out_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
+        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] pauses: Mutex::new(BTreeMap::new()), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] after_ancestry: Mutex::new(None), #[cfg(test)] folder_probe: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), observed: Default::default(), roles_known: crate::roles::known_vault(), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), proof_marks: Mutex::new(BTreeMap::new()), #[cfg(test)] shown_stale: Mutex::new(BTreeSet::new()), #[cfg(test)] shown_mark: Mutex::new(BTreeMap::new()), #[cfg(test)] moved_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] timed_out_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
         // What the first update is compared with (MCR-330): the store as read
         // and set up above, serialised as it would be written, so an update
         // that changes nothing after a start is no change. Before anything
@@ -5566,7 +5578,7 @@ impl Harness {
                 fields.remove("plan");
             }
         }
-        self.create_as(&req, false, None, None, origin, &declared)
+        self.create_as(&req, false, None, origin, &declared)
     }
 
     /// End a session's agent and continue its conversation in a new process,
@@ -5926,14 +5938,11 @@ impl Harness {
     }
 
     /// `declared`: the refs the request named (MCR-427), checked and kept with
-    /// the sign-in it came in under by its caller, never read from `req` here.
-    /// `below`: whether the session it will work for works below a
-    /// delivering lead, when the caller already asked (`executor_create`):
-    /// the launch takes that answer and asks no other (MCR-407 review round 8, P2-1)
-    fn create_as(&self, req: &Value, supervisor: bool, pinned: Option<crate::profiles::Launchable>, below: Option<bool>, origin: Origin, declared: &crate::refs::Declared) -> Result<Value, String> {
+    /// the sign-in it came in under by its caller, never read from `req` here
+    fn create_as(&self, req: &Value, supervisor: bool, pinned: Option<crate::profiles::Launchable>, origin: Origin, declared: &crate::refs::Declared) -> Result<Value, String> {
         self.not_while_runner_restarts()?;
         let _lifecycle = lock(&self.worktree_lifecycle);
-        self.launch_as(req, supervisor, pinned, None, below, origin, declared)
+        self.launch_as(req, supervisor, pinned, None, None, origin, declared)
     }
 
     // Each argument is settled by a caller and never read from `req` (the
@@ -6631,6 +6640,11 @@ impl Harness {
         // Until the disk has answered, the folder counts as there for everyone
         // else who asks: a share that went away hangs this caller, not all of them
         lock(&self.folders).insert(cwd.to_string(), (now, true));
+        #[cfg(test)]
+        let probe = lock(&self.folder_probe).clone();
+        #[cfg(test)]
+        let there = probe.map_or_else(|| folder_there(cwd), |probe| probe(cwd));
+        #[cfg(not(test))]
         let there = folder_there(cwd);
         let mut folders = lock(&self.folders);
         folders.retain(|_, (at, _)| now.duration_since(*at) < Duration::from_millis(FOLDER_CHECK_MS));
@@ -7125,6 +7139,16 @@ impl Harness {
     }
 
     /// Put a live session under a supervisor, or make it independent (`None`).
+    /// What is asked of the runner and the disk (the session list, the
+    /// folders of ended sessions, a pinned profile) is asked first, with no
+    /// lock held: a share that went away holds this bind, not every launch
+    /// (MCR-407 review round 10, P2-1). Under the launches' lock, only the
+    /// chain is read again from the store and the binding written: a launch
+    /// that asked the chain above it (`below_delivering_lead`) starts its
+    /// session before the chain can change, so a child started after a bind
+    /// has the denies the bind brought (round 9, P2-1). A bind waits for a
+    /// launch under way, at most Git's budget and the runner's spawn. The
+    /// notices go out after the lock is let go of
     fn bind(&self, child: &str, supervisor: Option<&str>) -> Result<Value, String> {
         let sessions = self.sessions()?;
         let live = |id: &str| sessions.iter().find(|s| s["exit"].is_null() && s["id"] == id);
@@ -7145,8 +7169,13 @@ impl Harness {
                 return Err("Refused: that session is a lead that delivers, and an executor never delivers. Put it under the Supervisor, or start the work below that session as a new executor".into());
             }
         }
-        let before = lock(&self.store).sessions.get(child).and_then(|t| t.supervisor.clone());
-        self.update(|s| s.bind(child, supervisor))?;
+        let before = {
+            let _lifecycle = lock(&self.worktree_lifecycle);
+            self.update(|s| {
+                let before = s.sessions.get(child).and_then(|t| t.supervisor.clone());
+                s.bind(child, supervisor).map(|_| before)
+            })?
+        };
         match (supervisor, before) {
             (Some(up), _) => self.introduce(child, up),
             (None, Some(was)) => {
@@ -7602,9 +7631,24 @@ impl Harness {
         }
     }
 
-    /// `executor_create` for `me`, whose answer to whether it works below a
-    /// delivering lead is `below`, asked once by the caller
-    fn executor_create(&self, me: &str, args: &Value, below: bool, declared: &crate::refs::Declared) -> Result<Value, String> {
+    /// `executor_create` for `me`. Whether it works below a delivering lead
+    /// is asked once: the ceiling's denies, the ceiling's mark and the line
+    /// all follow that one answer (MCR-407 review round 8, P2-1). It is asked
+    /// under the launches' lock, which `bind` takes too, and the executor is
+    /// started before that lock is let go of: no bind comes between the
+    /// answer and the launch (round 9, P2-1). `declared`: the refs its
+    /// caller parsed from the raw arguments first (MCR-427)
+    fn executor_create(&self, me: &str, args: &Value, declared: &crate::refs::Declared) -> Result<Value, String> {
+        self.not_while_runner_restarts()?;
+        let _lifecycle = lock(&self.worktree_lifecycle);
+        let below = self.below_delivering_lead(me, &self.runner_sessions().unwrap_or_default());
+        #[cfg(test)]
+        {
+            let hook = lock(&self.after_ancestry).take();
+            if let Some(hook) = hook {
+                hook(self);
+            }
+        }
         let mine = self.session(me)?;
         let profile = args["profile"].as_str().filter(|p| !p.is_empty()).unwrap_or(mine["harness"]["profile"].as_str().unwrap_or("")).to_string();
         // Never wider than the creator's own profile (16639 9.2, 16647 L6): an
@@ -7684,10 +7728,11 @@ impl Harness {
             None if args["worktree"].is_null() => Some(home.to_string()),
             None => None,
         };
-        let created = self.create_as(&json!({
+        // `create_as` under the lock already held
+        let created = self.launch_as(&json!({
             "profile": profile, "cwd": cwd, "worktree": args["worktree"], "name": args["name"], "role": args["role"].as_str().filter(|r| !r.is_empty()).unwrap_or("executor"),
             "task": args["task"], "supervisor": me, "by": me,
-        }), false, launch, Some(below), Origin::Agent, declared)?;
+        }), false, launch, None, Some(below), Origin::Agent, declared)?;
         let mut out = Self::brief(&created);
         out["task"] = created["task"].clone();
         if !lowered.is_empty() {
@@ -8119,12 +8164,7 @@ impl Harness {
             "executor_create" => {
                 // What it will work on (MCR-427): parsed first, from the raw arguments
                 let declared = crate::refs::Declared::of(args, under)?;
-                // Whether it works below a delivering lead, asked once: the
-                // ceiling's denies, the ceiling's mark and its line all follow
-                // this one answer, so a bind of this session meanwhile cannot
-                // set them apart (MCR-407 review round 8, P2-1)
-                let below = self.below_delivering_lead(me, &self.runner_sessions().unwrap_or_default());
-                self.executor_create(me, args, below, &declared)?
+                self.executor_create(me, args, &declared)?
             }
             "task_assign" => {
                 let declared = crate::refs::Declared::of(args, under)?;
@@ -10280,14 +10320,8 @@ fn bridge<R: Read + Send + 'static, W: Write + Send + 'static>(input: R, output:
             }
             let frame: Value = serde_json::from_slice(&line).unwrap_or(Value::Null);
             if !launch_gate::mcp_frame(&frame) {
-                // As the service's MCP server answers it: a parse error, or an invalid request with its id,
-                // or with none for what is no object (a batch, review round 8, P3-5)
-                let reply = match serde_json::from_slice::<Value>(&line) {
-                    Err(_) => Some(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "Parse error"}})),
-                    Ok(_) if frame["id"].is_string() || frame["id"].is_number() || !frame.is_object() => Some(json!({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": -32600, "message": "Invalid JSON-RPC request"}})),
-                    Ok(_) => None,
-                };
-                if let Some(reply) = reply {
+                // As the service's MCP server answers it (review round 8, P3-5; round 9, P3-2)
+                if let Some(reply) = crate::session_mcp::not_sent(&line) {
                     let mut text = reply.to_string().into_bytes();
                     text.push(b'\n');
                     emit(&out, &text);
@@ -10395,6 +10429,12 @@ fn bridge<R: Read + Send + 'static, W: Write + Send + 'static>(input: R, output:
             }
         };
         let mut s = lock(&state.0);
+        // The agent's input ended while this connection was made: nobody will
+        // write to it, so it is let go of, which ends the service's side too
+        // (MCR-407 review round 9, P2-5)
+        if s.closed {
+            return Ok(());
+        }
         s.stream = Some(reader.get_ref().try_clone().map_err(|e| e.to_string())?);
         // This connection's own answer: nothing the last one said carries over
         s.ladder = ladder;
@@ -10402,6 +10442,8 @@ fn bridge<R: Read + Send + 'static, W: Write + Send + 'static>(input: R, output:
     }
 }
 
+/// A bridge's connector: each try's connect and exchange whole by its
+/// deadline, on the calling thread (`launch_gate::open_by`, MCR-407 review round 10, P2-2)
 fn bridge_to(path: PathBuf, channel: Channel) -> impl Fn(Instant) -> Result<(Stream, bool), String> {
     move |deadline| launch_gate::open_by(&path, channel, false, deadline)
 }
@@ -10412,15 +10454,12 @@ pub fn supervise_bridge(dir: &Path) -> Result<(), String> {
 }
 
 /// The Supervisor bridge's connector: the service started if needed, then
-/// a connection made. The whole of it ends by its deadline: the start's
-/// hello, whose every read waits anew, is waited for no longer (MCR-407
-/// review round 8, P2-3)
+/// a connection made, each connect and hello ending by the deadline
+/// (`runner::ensure_unit_by`, MCR-407 review rounds 8 to 10, P2), on the
+/// calling thread. Only a start's `launchctl` has no deadline of its own
 fn supervise_connect(dir: PathBuf) -> impl Fn(Instant) -> Result<(Stream, bool), String> {
     let connect = bridge_to(socket(&dir), Channel::Supervise);
-    move |deadline| {
-        let dir = dir.clone();
-        ipc::by(deadline, move || ensure(&dir)).and_then(|_| connect(deadline))
-    }
+    move |deadline| runner::ensure_unit_by(&socket(&dir), &SERVICE, PROTOCOL, deadline).and_then(|_| connect(deadline))
 }
 
 /// `--harness-mcp`: a hosted agent's stdio ⇄ the harness tools. The service
@@ -10578,13 +10617,14 @@ pub fn plugin_bridge(dir: Option<&Path>) -> Result<(), String> {
 }
 
 /// The plugin bridge's connection: tried for as long as the hosted question
-/// was, then opened by the same bounded exchange as every bridge's
-/// (`launch_gate::negotiate`), so a service that accepts and stays silent
-/// holds it no longer than the deadline (review round 7, P2-4)
+/// was, and never past the deadline, each connect too (`connect_for_hook`,
+/// review rounds 9 and 10, P2), then opened by the same bounded exchange as
+/// every bridge's (`launch_gate::negotiate`), so a service that accepts and
+/// stays silent holds it no longer than the deadline (review round 7, P2-4)
 fn plugin_connect(path: PathBuf) -> impl Fn(Instant) -> Result<(Stream, bool), String> {
     move |deadline| {
         let within = HOSTED_WAIT.min(deadline.saturating_duration_since(Instant::now()));
-        let stream = connect_for_hook(&path, within).ok_or("Harness service unavailable")?;
+        let stream = connect_for_hook(&path, within).ok_or_else(|| "Harness service unavailable: nothing listens".to_string())?;
         launch_gate::negotiate(stream, Channel::Agent, false, deadline)
     }
 }
@@ -10811,10 +10851,12 @@ fn served_payload(event: &str, payload: &Value, depth: Option<u32>) -> Value {
 /// restart of the service takes (MCR-251 S3), so no turn end is lost to it.
 const HOOK_RETRY: Duration = Duration::from_secs(2);
 
+/// A connection to `path`, tried again until `within` is over; each
+/// connect ends by then too (`ipc::connect_by`, MCR-407 review round 10, P2-2)
 fn connect_for_hook(path: &Path, within: Duration) -> Option<Stream> {
     let until = Instant::now() + within;
     loop {
-        match Stream::connect(path) {
+        match ipc::connect_by(path, until) {
             Ok(stream) => return Some(stream),
             Err(_) if Instant::now() >= until => return None,
             Err(_) => std::thread::sleep(Duration::from_millis(100)),
@@ -14011,24 +14053,82 @@ mod tests {
             assert!(denies(&line_of(&after), agent), "{exec} below {worker}, refreshed after the detach: {}", line_of(&after));
         }
 
-        // Review round 8, P2-1: `executor_create` asks once whether its caller
-        // works below a delivering lead, and the executor's profile, its
-        // record of the ceiling and its line all follow that one answer. The
-        // worker is bound to the lead, or detached from it, after the
-        // question and before the launch: the three still agree, as the
-        // answer had them
-        for (start_below, asked) in [("bare", false), ("dlead", true)] {
+        // Review rounds 8 to 10, P2-1 and P3-3: `executor_create` asks once
+        // whether its caller works below a delivering lead, and the
+        // executor's profile, its record of the ceiling and its line all
+        // follow that one answer. A bind that comes while that answer is out
+        // (the executor not started yet) waits for the launch, so the
+        // executor gets the chain as it was asked: a worker started bare
+        // and bound to the lead meanwhile starts this one with none of the
+        // denies, one detached from the lead meanwhile with all of them.
+        // The bind is through once the launch is, and the next executor
+        // follows the chain it made. Every wait is bounded: a regression
+        // fails here instead of hanging
+        for (start_below, bound_below) in [("bare", true), ("dlead", false)] {
             end_all();
             let w = h.tool("session_create", &json!({"profile": "custom@watch-codex", "cwd": cwd, "supervisor": start_below})).unwrap()["id"].as_str().unwrap().to_string();
-            assert_eq!(h.below_delivering_lead(&w, &h.sessions().unwrap()), asked);
-            // The bind in between
-            h.bind(&w, if asked { None } else { Some("dlead") }).unwrap();
-            assert_eq!(h.below_delivering_lead(&w, &h.sessions().unwrap()), !asked, "the chain says otherwise now");
-            let e = h.executor_create(&w, &json!({"profile": "custom@watch-qwen"}), asked, &crate::refs::Declared::default()).unwrap()["id"].as_str().unwrap().to_string();
-            assert_eq!(last_spawn(), e);
+            let asked_below = !bound_below;
+            assert_eq!(h.below_delivering_lead(&w, &h.sessions().unwrap()), asked_below);
+            let (decided, outstanding) = std::sync::mpsc::channel();
+            let (go, launch) = std::sync::mpsc::channel::<()>();
+            *lock(&h.after_ancestry) = Some(Box::new(move |_: &Harness| {
+                let _ = decided.send(());
+                let _ = launch.recv_timeout(Duration::from_secs(10));
+            }));
+            let (bound, binding) = std::sync::mpsc::channel();
+            let (started, launched) = std::sync::mpsc::channel();
+            let e = std::thread::scope(|scope| {
+                let (h, w) = (&h, &w);
+                scope.spawn(move || { let _ = started.send(h.agent_tool(w, "executor_create", &json!({"profile": "custom@watch-qwen"}))); });
+                outstanding.recv_timeout(Duration::from_secs(10)).expect("the executor asked the chain");
+                scope.spawn(move || { let _ = bound.send(h.bind(w, if bound_below { Some("dlead") } else { None }).map(|_| ())); });
+                let early = binding.recv_timeout(Duration::from_millis(300));
+                let _ = go.send(());
+                let e = launched.recv_timeout(Duration::from_secs(10)).expect("the executor started").unwrap()["id"].as_str().unwrap().to_string();
+                assert!(early.is_err(), "the bind went through while the executor's answer was out: {early:?}");
+                binding.recv_timeout(Duration::from_secs(10)).expect("the bind went through after the launch").unwrap();
+                e
+            });
+            assert!(spawned.lock().unwrap().iter().any(|r| r["id"] == e.as_str()));
             let ceiling = lock(&h.store).sessions[&e].agent_profile.clone().unwrap().ceiling.unwrap();
-            assert_eq!((pin_denies(&e), ceiling.below_delivering_lead, denies(&line_of(&e), "qwen")), (asked, asked, asked), "asked {asked}: {}", line_of(&e));
+            assert_eq!((pin_denies(&e), ceiling.below_delivering_lead, denies(&line_of(&e), "qwen")), (asked_below, asked_below, asked_below), "started below {start_below}: {}", line_of(&e));
+            assert_eq!(h.below_delivering_lead(&w, &h.sessions().unwrap()), bound_below, "the chain says otherwise now");
+            let next = h.agent_tool(&w, "executor_create", &json!({"profile": "custom@watch-qwen"})).unwrap()["id"].as_str().unwrap().to_string();
+            assert_eq!(last_spawn(), next);
+            let ceiling = lock(&h.store).sessions[&next].agent_profile.clone().unwrap().ceiling.unwrap();
+            assert_eq!((pin_denies(&next), ceiling.below_delivering_lead, denies(&line_of(&next), "qwen")), (bound_below, bound_below, bound_below), "after the bind: {}", line_of(&next));
         }
+
+        // Review round 10, P2-1: a bind asks about the folders of ended
+        // sessions before it takes the launches' lock: while a folder on a
+        // share that went away keeps it waiting, the lock is free, and a
+        // launch goes on; the bind goes through once the disk answers
+        end_all();
+        let w = h.tool("session_create", &json!({"profile": "custom@watch-codex", "cwd": cwd, "supervisor": "bare"})).unwrap()["id"].as_str().unwrap().to_string();
+        lock(&h.folders).clear();
+        let (asking, asked) = std::sync::mpsc::channel();
+        let (answer, answered) = std::sync::mpsc::channel::<()>();
+        let answered = Mutex::new(answered);
+        *lock(&h.folder_probe) = Some(Arc::new(move |_: &str| {
+            let _ = asking.send(());
+            let _ = lock(&answered).recv_timeout(Duration::from_secs(10));
+            true
+        }));
+        let (bound, binding) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let (h, w) = (&h, &w);
+            scope.spawn(move || { let _ = bound.send(h.bind(w, Some("dlead")).map(|_| ())); });
+            asked.recv_timeout(Duration::from_secs(10)).expect("the bind asks about an ended session's folder");
+            let free = h.worktree_lifecycle.try_lock().is_ok();
+            // Bounded by the probe's own wait: a bind that held the lock would keep this launch until then
+            let other = h.agent_tool("bare", "executor_create", &json!({"profile": "qwen"})).map(|out| out["id"].as_str().unwrap_or("").to_string());
+            let _ = answer.send(());
+            assert!(free, "the launches' lock is held while the folder is asked about");
+            assert!(other.is_ok(), "a launch waits for the bind's folder question: {other:?}");
+            binding.recv_timeout(Duration::from_secs(10)).expect("the bind goes through once the disk answers").unwrap();
+        });
+        *lock(&h.folder_probe) = None;
+        assert_eq!(lock(&h.store).sessions[&w].supervisor.as_deref(), Some("dlead"));
 
         let mut stream = Stream::connect(dir.join("runner.sock")).unwrap();
         writeln!(stream, "{}", json!({"op": "stop-test"})).unwrap();
@@ -17707,6 +17807,11 @@ mod tests {
             // The listener wakes for this connection, sees `stop` and returns
             drop(Stream::connect(&self.path));
             accepting.join().unwrap();
+            // The path goes with the listener: a test sees it gone, where a
+            // connect could still be taken by a copy of the listening socket
+            // a child forked by another test holds until its exec (review round 9, P3-1)
+            // (never a panic here: `stop` also runs from `drop`, maybe while a test panics)
+            let _ = std::fs::remove_file(&self.path);
             self.cut();
             for thread in std::mem::take(&mut *self.threads.lock().unwrap()) {
                 thread.join().unwrap();
@@ -17726,18 +17831,22 @@ mod tests {
     }
 
     /// A bridge of `channel`'s kind to `path`, as `--harness-mcp` or
-    /// `--supervise` runs it: what an agent writes, and what it reads back
+    /// `--supervise` runs it: what an agent writes, and what it reads back,
+    /// within ten seconds: a bridge that answers nothing fails the test
+    /// instead of hanging it (MCR-407 review round 10, P3-6)
     fn bridged(path: &Path, channel: Channel) -> impl FnMut(Value) -> Value {
         let dir = path.parent().unwrap();
         let (mut agent, input) = ipc::test_pair(dir);
         let (output, from_bridge) = ipc::test_pair(dir);
+        // Set while both ends are open (macOS refuses it once one has gone)
+        from_bridge.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let mut from_bridge = BufReader::new(from_bridge);
         let to = path.to_path_buf();
         std::thread::spawn(move || bridge(input, output, Duration::from_secs(10), channel, bridge_to(to, channel)));
         move |frame: Value| {
             writeln!(agent, "{frame}").unwrap();
             let mut line = String::new();
-            from_bridge.read_line(&mut line).unwrap();
+            from_bridge.read_line(&mut line).unwrap_or_else(|e| panic!("no answer to {frame}: {e}"));
             serde_json::from_str::<Value>(&line).unwrap()
         }
     }
@@ -17804,8 +17913,7 @@ mod tests {
             assert_eq!(said, if connected { vec!["connection", "listener"] } else { vec!["listener"] });
             // The wake-up connection `stop` makes is taken by no thread: nothing else is said
             assert!(exits.recv_timeout(Duration::from_millis(200)).is_err());
-            assert!(Stream::connect(&path).is_err(), "connected {connected}: the path still takes a connection");
-            let _ = std::fs::remove_file(&path);
+            assert!(std::fs::symlink_metadata(&path).is_err(), "connected {connected}: the socket's path is still there");
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -17867,6 +17975,11 @@ mod tests {
         // A batch is answered as the service's dispatcher answers one, with no id (review round 8, P3-5)
         let told = ask(json!([{"jsonrpc": "2.0", "id": 12, "method": "ping"}]));
         assert_eq!((told["id"].clone(), told["error"]["code"].clone()), (Value::Null, json!(-32600)), "{told}");
+        // So is an invalid object, `{}` among them (round 9, P3-2; a notification's silence: `session_mcp::not_sent`'s test)
+        for invalid in [json!({}), json!({"jsonrpc": "1.0", "method": "ping"})] {
+            let told = ask(invalid.clone());
+            assert_eq!((told["id"].clone(), told["error"]["code"].clone()), (Value::Null, json!(-32600)), "{invalid}: {told}");
+        }
         assert_eq!(ask(tool_call(11,"task_assign", json!({"session": "s", "text": "t"})))["result"]["structuredContent"]["started"], "task_assign");
         let heard = service.heard();
         assert!(heard.iter().all(|(_, _, v)| v.get("op").is_none() || ["hello", "agent"].contains(&v["op"].as_str().unwrap_or(""))), "{heard:?}");
@@ -18330,6 +18443,14 @@ mod tests {
         }
     }
 
+    /// `f`'s answer, or none when it has not come within `bound`, so a
+    /// regression fails its test instead of hanging it (review round 9, P3-3)
+    fn in_time<T: Send + 'static>(bound: Duration, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        let (done, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || { let _ = done.send(f()); });
+        answer.recv_timeout(bound).ok()
+    }
+
     /// Review round 8, P3-6: a connection the connector makes only after the
     /// retry's end is none: the bridge ends with `LATE` and lets go of it,
     /// though the connector called it a success
@@ -18339,7 +18460,7 @@ mod tests {
         let (bridge_end, service_end) = ipc::test_pair(&dir);
         let (late_end, late_service) = ipc::test_pair(&dir);
         let ends = Mutex::new(vec![late_end, bridge_end]);
-        let connect = |deadline: Instant| {
+        let connect = move |deadline: Instant| {
             let (stream, first) = { let mut ends = ends.lock().unwrap(); let first = ends.len() == 2; (ends.pop(), first) };
             if !first {
                 // Past the deadline, which is the retry's end, then a success
@@ -18347,22 +18468,33 @@ mod tests {
             }
             stream.map(|s| (s, true)).ok_or_else(|| "no more".to_string())
         };
-        let (_agent, input) = ipc::test_pair(&dir);
+        let (agent, input) = ipc::test_pair(&dir);
         let (output, _from_bridge) = ipc::test_pair(&dir);
         // The first service exits at once
         service_end.shutdown(std::net::Shutdown::Both).unwrap();
-        let why = bridge(input, output, Duration::from_secs(1), Channel::Agent, connect).unwrap_err();
+        // Bounded (round 9, P3-3): a bridge that took the late connection would wait on it for good
+        let Some(told) = in_time(Duration::from_secs(10), move || bridge(input, output, Duration::from_secs(1), Channel::Agent, connect)) else {
+            let _ = late_service.shutdown(std::net::Shutdown::Both);
+            drop(agent);
+            panic!("the bridge still runs on the late connection");
+        };
+        let why = told.unwrap_err();
         assert!(why.contains(ipc::LATE), "{why}");
         let mut heard = Vec::new();
         // macOS refuses the setting once the other end is gone, which is what is asked
         let _ = late_service.set_read_timeout(Some(Duration::from_secs(5)));
         assert_eq!((&late_service).read_to_end(&mut heard).unwrap(), 0, "the late connection was let go of, unused");
+        drop(agent);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Review round 8, P2-3: the Supervisor bridge's own connector, whose
-    /// first step asks the service's hello to start it if needed, ends by
-    /// its deadline when that hello comes a byte now and then without end
+    /// Review rounds 8 to 10, P2-3 and P2-2: the Supervisor bridge's own
+    /// connector, whose first step asks the service's hello to start it if
+    /// needed, ends by its deadline when that hello comes a byte now and
+    /// then without end, on the calling thread: each try's hello ends by
+    /// that try's deadline, and its socket with it, so tries in a row leave
+    /// nothing running. With the hello late and no consent here, it is told
+    /// that background processes are not allowed, and starts nothing
     #[test]
     fn the_supervisor_connector_ends_by_its_deadline() {
         let dir = crate::ipc::test_socket_dir(&format!("mcr-b-{}", runner::random_id()));
@@ -18370,26 +18502,174 @@ mod tests {
         let listener = Listener::bind(socket(&dir)).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
+        // Each connection's number, once its other end let go of it
+        let (ended, ends) = std::sync::mpsc::channel::<usize>();
         let trickling = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            let mut said = String::new();
-            BufReader::new(stream.try_clone().unwrap()).read_line(&mut said).unwrap();
-            assert_eq!(serde_json::from_str::<Value>(&said).unwrap()["op"], "hello");
-            let _ = (&stream).write_all(b"{");
-            while !stopping.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(100));
-                if (&stream).write_all(b" ").is_err() {
+            let mut connections = Vec::new();
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                if stopping.load(Ordering::SeqCst) {
                     break;
                 }
+                let (n, stopping, ended) = (connections.len() + 1, stopping.clone(), ended.clone());
+                connections.push(std::thread::spawn(move || {
+                    let mut said = String::new();
+                    BufReader::new(stream.try_clone().unwrap()).read_line(&mut said).unwrap();
+                    assert_eq!(serde_json::from_str::<Value>(&said).unwrap()["op"], "hello");
+                    let _ = (&stream).write_all(b"{");
+                    while !stopping.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(100));
+                        if (&stream).write_all(b" ").is_err() {
+                            let _ = ended.send(n);
+                            break;
+                        }
+                    }
+                }));
             }
+            let taken = connections.len();
+            for connection in connections {
+                connection.join().unwrap();
+            }
+            taken
         });
-        let connect = supervise_connect(dir.clone());
+        let teardown = || {
+            stop.store(true, Ordering::SeqCst);
+            drop(Stream::connect(socket(&dir)));
+        };
+        let connect = Arc::new(supervise_connect(dir.clone()));
+        for n in 1..=3 {
+            let (c, started) = (connect.clone(), Instant::now());
+            // Bounded (round 9, P3-3): a connector that waits on the hello would hang here
+            let Some(told) = in_time(Duration::from_secs(5), move || c(started + Duration::from_millis(400))) else {
+                teardown();
+                panic!("try {n}: the connector still waits on the hello");
+            };
+            assert_eq!(told.unwrap_err(), runner::NOT_ALLOWED, "try {n}");
+            assert!(started.elapsed() < Duration::from_millis(900), "try {n}: past the deadline: {:?}", started.elapsed());
+            // This try's socket is let go of with it
+            let gone = ends.recv_timeout(Duration::from_secs(2));
+            if gone != Ok(n) {
+                teardown();
+                panic!("try {n}: its socket is still open: {gone:?}");
+            }
+        }
+        teardown();
+        assert_eq!(trickling.join().unwrap(), 3, "one connection for each try");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review round 10, P2-2 and P3-4: where a listener whose queue is full
+    /// holds the service's path, every bridge's connector ends by its
+    /// deadline, a hosted agent's, the Supervisor's (whose first step asks
+    /// the service's hello) and the Antigravity plugin's, which tries again
+    /// within the hosted wait. On Linux the connect itself would wait for as
+    /// long as that listener stays; macOS refuses it at once. Each is run
+    /// with a bound of its own, so a connect without a deadline fails here
+    #[test]
+    #[cfg(unix)]
+    fn every_connector_ends_by_its_deadline_at_a_full_listener() {
+        let dir = crate::ipc::test_socket_dir(&format!("mcr-b-{}", runner::random_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = socket(&dir);
+        let full = ipc::test_full_listener(&path);
+        type Connector = Box<dyn Fn(Instant) -> Result<(Stream, bool), String> + Send>;
+        let connectors: [(&str, Connector); 3] = [
+            ("agent", Box::new(bridge_to(path.clone(), Channel::Agent))),
+            ("supervisor", Box::new(supervise_connect(dir.clone()))),
+            ("plugin", Box::new(plugin_connect(path.clone()))),
+        ];
+        for (name, connect) in connectors {
+            let started = Instant::now();
+            let told = in_time(Duration::from_secs(5), move || connect(started + Duration::from_millis(500)).map(|_| ())).unwrap_or_else(|| panic!("{name}: the connector still waits on the full listener"));
+            assert!(told.is_err(), "{name}: connected to a full listener");
+            assert!(started.elapsed() < Duration::from_millis(1500), "{name}: past the deadline: {:?}", started.elapsed());
+        }
+        drop(full);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review round 10, P2-2: a bridge whose service went away finds a
+    /// listener whose queue is full at its path, and then, while it still
+    /// tries, a healthy service in its place: it reaches that one within the
+    /// retry, and the agent's next call is answered there. A connect with no
+    /// deadline would have waited on the full listener (Linux) until the
+    /// retry was over
+    #[test]
+    #[cfg(unix)]
+    fn a_bridge_reaches_a_service_that_took_a_full_listeners_place() {
+        let dir = socket_test_dir("mcr-407-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("h.sock");
+        let first = LadderService::start(&path, true);
+        let mut ask = bridged(&path, Channel::Agent);
+        assert_eq!(ask(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}))["id"], 1);
+        // The service exits; a listener that never accepts takes the path
+        drop(first);
+        let full = ipc::test_full_listener(&path);
+        std::thread::sleep(Duration::from_secs(1));
+        // A healthy service takes its place, the full one still there
+        std::fs::remove_file(&path).unwrap();
+        let second = LadderService::start(&path, true);
         let started = Instant::now();
-        let why = connect(started + Duration::from_secs(1)).unwrap_err();
-        assert!(why.contains(ipc::LATE), "{why}");
-        assert!(started.elapsed() < Duration::from_millis(1500), "past the deadline: {:?}", started.elapsed());
-        stop.store(true, Ordering::SeqCst);
-        trickling.join().unwrap();
+        let told = ask(tool_call(2, "task_assign", json!({"session": "s", "text": "t"})));
+        assert_eq!(told["result"]["structuredContent"]["started"], "task_assign", "{told}");
+        assert!(started.elapsed() < launch_gate::HELLO_WAIT + Duration::from_secs(2), "{:?}", started.elapsed());
+        assert!(second.heard().iter().any(|(_, _, v)| v["params"]["name"] == "task_assign"));
+        drop((second, full));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review round 9, P2-5: the agent's input ends while the bridge makes
+    /// its new connection, here while the restarted service answers the
+    /// replayed `initialize`: that connection is let go of once made, so
+    /// the service's side ends, and the bridge ends too
+    #[test]
+    fn input_that_ends_during_a_reconnect_ends_the_bridge() {
+        let dir = crate::ipc::test_socket_dir(&format!("mcr-b-{}", runner::random_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("h.sock");
+        let listener = Listener::bind(&path).unwrap();
+        let (mut agent, input) = ipc::test_pair(&dir);
+        let (output, from_bridge) = ipc::test_pair(&dir);
+        let mut from_bridge = BufReader::new(from_bridge);
+        let (ended, end) = std::sync::mpsc::channel();
+        let to = path.clone();
+        std::thread::spawn(move || { let _ = ended.send(bridge(input, output, Duration::from_secs(10), Channel::Agent, bridge_to(to, Channel::Agent))); });
+        let line = |r: &mut BufReader<Stream>| { let mut l = String::new(); r.read_line(&mut l).unwrap(); serde_json::from_str::<Value>(&l).unwrap() };
+        // The first service: the handshake, then it goes
+        let (first, _) = listener.accept().unwrap();
+        let mut service = BufReader::new(first.try_clone().unwrap());
+        writeln!(agent, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})).unwrap();
+        assert_eq!(line(&mut service)["op"], "hello");
+        writeln!(&first, "{}", json!({"protocol": PROTOCOL})).unwrap();
+        take_channel(&mut service, &first, "agent");
+        assert_eq!(line(&mut service)["method"], "initialize");
+        writeln!(&first, "{}", json!({"jsonrpc": "2.0", "id": 1, "result": {}})).unwrap();
+        assert_eq!(line(&mut from_bridge)["id"], 1);
+        drop(service);
+        first.shutdown(std::net::Shutdown::Both).unwrap();
+        // The second: the replay comes, and the agent's input ends before it is answered
+        let (second, _) = listener.accept().unwrap();
+        // Bounded, and set while the bridge is known to hold its end (macOS
+        // refuses it once that end has gone): a bridge that kept the
+        // connection would leave the last read here waiting (review round 10, P3-5)
+        second.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        agent.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut service = BufReader::new(second.try_clone().unwrap());
+        assert_eq!(line(&mut service)["op"], "hello");
+        writeln!(&second, "{}", json!({"protocol": PROTOCOL})).unwrap();
+        take_channel(&mut service, &second, "agent");
+        assert_eq!(line(&mut service)["method"], "initialize");
+        agent.shutdown(std::net::Shutdown::Write).unwrap();
+        // The bridge saw the end first, the order that stranded it: its input
+        // thread lets go of its end of the agent's input only once it marked
+        // the bridge closed, and the agent then reads the end
+        assert_eq!(agent.read(&mut [0u8; 1]).map_err(|e| e.kind()), Ok(0), "the input thread recorded the end");
+        let _ = writeln!(&second, "{}", json!({"jsonrpc": "2.0", "id": 1, "result": {}}));
+        let mut rest = String::new();
+        assert_eq!(service.read_line(&mut rest).map_err(|e| e.kind()), Ok(0), "the service's side ends: {rest}");
+        end.recv_timeout(Duration::from_secs(10)).expect("the bridge ends").unwrap();
+        drop((agent, from_bridge, listener));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
