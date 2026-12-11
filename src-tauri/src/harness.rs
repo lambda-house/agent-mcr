@@ -46,6 +46,12 @@ const MAX_LIVE: usize = 40;
 /// Levels of supervisor above a session, and executors one session may have
 const MAX_DEPTH: usize = 5;
 pub(crate) const MAX_EXECUTORS: usize = 12;
+/// How often a bind decides again when the record it decided on changed under it (MCR-446)
+const BIND_TRIES: usize = 3;
+/// How long `bind` waits for the runner's answer on whether both ends still
+/// run: the connect before the launches' lock, and the request and the whole
+/// list under it, together (MCR-446)
+const BIND_LIST_WAIT: Duration = Duration::from_secs(2);
 /// Open waits one session may have registered, and waits kept in all
 const MAX_OPEN_WAITS: usize = 10;
 const MAX_WAITS: usize = 400;
@@ -4645,6 +4651,14 @@ type OnScreen = Box<dyn FnOnce(&Harness) + Send>;
 #[cfg(test)]
 type FolderProbe = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
+/// What a test lets happen at a step of `bind`
+#[cfg(test)]
+type BindStep = Arc<dyn Fn(&Harness, &str) + Send + Sync>;
+
+/// A test's connector in place of `bind`'s connect to the runner (its socket, the deadline)
+#[cfg(test)]
+type BindConnect = Arc<dyn Fn(&Harness, &Path, Instant) -> Result<Stream, String> + Send + Sync>;
+
 pub struct Harness {
     /// Serialize launches, restarts and managed cleanup so a hosted session
     /// cannot take over a checkout while it is being removed.
@@ -4673,10 +4687,24 @@ pub struct Harness {
     /// screen is read (a word from the app, MCR-354)
     #[cfg(test)]
     on_screen: Mutex<Option<OnScreen>>,
-    /// Run once by the next `executor_create` once it has asked the chain
-    /// above its caller, before it starts the executor (MCR-407 review round 10, P3-3)
+    /// Run once by the next `below_delivering_lead`, at its snapshot of the
+    /// chain above its caller, before a pin is read (MCR-407 review round
+    /// 10, P3-3; at the snapshot itself since MCR-446, P3-4)
     #[cfg(test)]
     after_ancestry: Mutex<Option<OnScreen>>,
+    /// Run once by the next launch once the runner took its spawn and
+    /// before the session's record is written: a session listed with no
+    /// record yet (MCR-446)
+    #[cfg(test)]
+    after_spawn: Mutex<Option<OnScreen>>,
+    /// Run by `bind` at each step, by name: `decided` before it takes the
+    /// launches' lock, `commit` under it before the binding is written (MCR-446)
+    #[cfg(test)]
+    bind_step: Mutex<Option<BindStep>>,
+    /// `bind`'s connect to the runner, in a test's hands: it runs in its
+    /// place (#105 review round 3, P3)
+    #[cfg(test)]
+    bind_connect: Mutex<Option<BindConnect>>,
     /// Asked in place of the disk whether a folder is there (`Harness::folder_there`):
     /// a test's share that went away (review round 10, P2-1)
     #[cfg(test)]
@@ -5018,7 +5046,7 @@ impl Harness {
         store.sessions.values_mut().for_each(|t| t.tools = false);
         // Who asked whom is not in the file: the questions kept there tell it again (MCR-291, review 17940)
         store.asked = store.messages.values().filter(|m| m.expects_reply).map(|m| (m.id.clone(), Asked { asker: m.from.clone(), peer: m.to.clone(), created: m.created })).collect();
-        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] after_ancestry: Mutex::new(None), #[cfg(test)] folder_probe: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), roles_known: crate::roles::known_vault(), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), proof_marks: Mutex::new(BTreeMap::new()), #[cfg(test)] shown_stale: Mutex::new(BTreeSet::new()), #[cfg(test)] shown_mark: Mutex::new(BTreeMap::new()), #[cfg(test)] moved_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] timed_out_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
+        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] after_ancestry: Mutex::new(None), #[cfg(test)] after_spawn: Mutex::new(None), #[cfg(test)] bind_step: Mutex::new(None), #[cfg(test)] bind_connect: Mutex::new(None), #[cfg(test)] folder_probe: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), roles_known: crate::roles::known_vault(), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), proof_marks: Mutex::new(BTreeMap::new()), #[cfg(test)] shown_stale: Mutex::new(BTreeSet::new()), #[cfg(test)] shown_mark: Mutex::new(BTreeMap::new()), #[cfg(test)] moved_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] timed_out_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
         // What the first update is compared with (MCR-330): the store as read
         // and set up above, serialised as it would be written, so an update
         // that changes nothing after a start is no change. Before anything
@@ -5176,6 +5204,46 @@ impl Harness {
             Value::Array(sessions) => Ok(sessions),
             _ => Err("The runner did not return its session list".into()),
         }
+    }
+
+    /// `bind`'s connection to the runner, by `deadline` (Windows: no
+    /// deadline, `ipc::connect_by`); a test's connector in its place if one is set
+    fn bind_connect(&self, deadline: Instant) -> Result<Stream, String> {
+        let socket = runner_socket(&self.dir);
+        #[cfg(test)]
+        {
+            let connect = lock(&self.bind_connect).clone();
+            if let Some(connect) = connect {
+                return connect(self, &socket, deadline);
+            }
+        }
+        ipc::connect_by(&socket, deadline).map_err(|e| format!("Runner unavailable: {e}"))
+    }
+
+    /// The runner's session list on `stream`, a connection to it already
+    /// made, whole by `deadline`: the request and the whole reply (`ipc`'s
+    /// deadline helpers). `bind` asks it under the launches' lock, so a
+    /// runner that answers a little at a time holds that lock until the
+    /// deadline and no longer, and a whole answer read or decoded after the
+    /// deadline is late as well; the time running out is a refusal (MCR-446,
+    /// review rounds 1 and 2 of #105, P2-2 and P3)
+    fn runner_list_on(&self, mut stream: Stream, deadline: Instant) -> Result<Vec<Value>, String> {
+        ipc::write_line_by(&mut stream, &json!({"op": "list"}), deadline).map_err(|e| format!("Runner: {e}"))?;
+        let line = ipc::read_buffered_line_by(&mut BufReader::new(stream), deadline, 64 * 1024 * 1024).map_err(|e| format!("Runner: {e}"))?;
+        let mut reply: Value = serde_json::from_slice(&line).map_err(|_| "Invalid runner reply")?;
+        if let Some(e) = reply["error"].as_str() {
+            return Err(e.to_string());
+        }
+        // Checked: a reply of another shape is refused, not a panic (#105 review round 3, P3)
+        let Some(Value::Array(sessions)) = reply.get_mut("sessions").map(Value::take) else {
+            return Err("The runner did not return its session list".into());
+        };
+        #[cfg(test)]
+        self.bind_step("listed");
+        if Instant::now() >= deadline {
+            return Err(format!("Runner: {}", ipc::LATE));
+        }
+        Ok(sessions)
     }
 
     /// A session with a managed worktree whose process the runner says has
@@ -5832,6 +5900,13 @@ impl Harness {
                 (id, pin)
             }).collect()
         };
+        #[cfg(test)]
+        {
+            let hook = lock(&self.after_ancestry).take();
+            if let Some(hook) = hook {
+                hook(self);
+            }
+        }
         line.into_iter()
             .take_while(|(id, _)| !root(id))
             .any(|(_, pin)| pin.is_some_and(|r| crate::profiles::pinned(&self.dir, &r).map_or(true, |l| l.profile.delivers())))
@@ -6346,6 +6421,13 @@ impl Harness {
             }
         }
         let worktree = pending.map(crate::worktrees::Pending::keep);
+        #[cfg(test)]
+        {
+            let hook = lock(&self.after_spawn).take();
+            if let Some(hook) = hook {
+                hook(self);
+            }
+        }
 
         let now = now_ms();
         let first_task = task.map(|_| format!("t{}", &runner::random_id()[..10]));
@@ -6536,6 +6618,15 @@ impl Harness {
         folders.retain(|_, (at, _)| now.duration_since(*at) < Duration::from_millis(FOLDER_CHECK_MS));
         folders.insert(cwd.to_string(), (now, there));
         there
+    }
+
+    /// A test's hook at a step of `bind`, if one is set
+    #[cfg(test)]
+    fn bind_step(&self, step: &str) {
+        let hook = lock(&self.bind_step).clone();
+        if let Some(hook) = hook {
+            hook(self, step);
+        }
     }
 
     /// The lock of the one who writes to a session's terminal now.
@@ -7034,33 +7125,83 @@ impl Harness {
     /// session before the chain can change, so a child started after a bind
     /// has the denies the bind brought (round 9, P2-1). A bind waits for a
     /// launch under way, at most Git's budget and the runner's spawn. The
-    /// notices go out after the lock is let go of
+    /// notices go out after the lock is let go of.
+    /// What the decision was made on is asked again under that lock: both
+    /// ends still running, of the runner alone (an ended session keeps its
+    /// record) and whole by `BIND_LIST_WAIT` or refused, its connection made
+    /// before that lock (`runner_list_on`),
+    /// and the child's record with the same pin. A launch under
+    /// way has its session listed before its record is written, so a bind
+    /// that came in between decided on no pin; it decides again, at most
+    /// `BIND_TRIES` times, and refuses after that (MCR-446)
     fn bind(&self, child: &str, supervisor: Option<&str>) -> Result<Value, String> {
-        let sessions = self.sessions()?;
-        let live = |id: &str| sessions.iter().find(|s| s["exit"].is_null() && s["id"] == id);
-        let it = live(child).ok_or_else(|| format!("No running session {child}"))?;
-        if it["meta"]["role"] == "supervisor" {
-            return Err("The Supervisor sees every session and works for nobody".into());
-        }
-        if let Some(up) = supervisor {
-            let above = live(up).ok_or_else(|| format!("No running session {up}"))?;
-            if !adapter(above["harness"]["profile"].as_str().unwrap_or("")).is_agent() {
-                return Err("Only an agent session can have executors".into());
+        let mut tries = 1;
+        let before = loop {
+            let sessions = self.sessions()?;
+            let live = |id: &str| sessions.iter().find(|s| s["exit"].is_null() && s["id"] == id);
+            let it = live(child).ok_or_else(|| format!("No running session {child}"))?;
+            if it["meta"]["role"] == "supervisor" {
+                return Err("The Supervisor sees every session and works for nobody".into());
             }
-            // A delivering lead works for the root Supervisor or for nobody (MCR-136);
-            // a pin that cannot be read counts as delivering when it was a lead's
-            let recorded = lock(&self.store).sessions.get(child).and_then(|t| t.agent_profile.clone());
-            let delivers = recorded.is_some_and(|r| crate::profiles::pinned(&self.dir, &r).map(|l| l.profile.delivers()).unwrap_or(r.role == "lead"));
-            if delivers && above["meta"]["role"] != "supervisor" {
-                return Err("Refused: that session is a lead that delivers, and an executor never delivers. Put it under the Supervisor, or start the work below that session as a new executor".into());
+            // The record the decision is made on, with its pin: none yet while its launch is under way
+            let seen = lock(&self.store).sessions.get(child).map(|t| t.agent_profile.clone());
+            if let Some(up) = supervisor {
+                let above = live(up).ok_or_else(|| format!("No running session {up}"))?;
+                if !adapter(above["harness"]["profile"].as_str().unwrap_or("")).is_agent() {
+                    return Err("Only an agent session can have executors".into());
+                }
+                // A delivering lead works for the root Supervisor or for nobody (MCR-136);
+                // a pin that cannot be read counts as delivering when it was a lead's
+                let delivers = seen.clone().flatten().is_some_and(|r| crate::profiles::pinned(&self.dir, &r).map(|l| l.profile.delivers()).unwrap_or(r.role == "lead"));
+                if delivers && above["meta"]["role"] != "supervisor" {
+                    return Err("Refused: that session is a lead that delivers, and an executor never delivers. Put it under the Supervisor, or start the work below that session as a new executor".into());
+                }
             }
-        }
-        let before = {
+            #[cfg(test)]
+            self.bind_step("decided");
+            // The connection to the runner is made before the launches' lock:
+            // on Windows a connect has no deadline (`ipc::connect_by`), and the
+            // lock's holder waits for nothing unbounded. Under it the request
+            // and the whole list get what the connect left of `BIND_LIST_WAIT`;
+            // nothing is asked again there (review round 2 of #105, P2)
+            let begun = Instant::now();
+            let stream = self.bind_connect(begun + BIND_LIST_WAIT)?;
+            let left = BIND_LIST_WAIT.saturating_sub(begun.elapsed());
+            // A connect that used up the budget waits for no launch (#105 review round 3, P3)
+            if left.is_zero() {
+                return Err(format!("Runner: {}", ipc::LATE));
+            }
             let _lifecycle = lock(&self.worktree_lifecycle);
-            self.update(|s| {
+            let deadline = Instant::now() + left;
+            let listed = self.runner_list_on(stream, deadline)?;
+            let running = |id: &str| listed.iter().any(|s| s["exit"].is_null() && s["id"] == id);
+            if let Some(gone) = std::iter::once(child).chain(supervisor).find(|id| !running(id)) {
+                return Err(format!("No running session {gone}"));
+            }
+            #[cfg(test)]
+            self.bind_step("scanned");
+            // What the scans found is taken by the deadline only (#105 review round 3, P3)
+            if Instant::now() >= deadline {
+                return Err(format!("Runner: {}", ipc::LATE));
+            }
+            #[cfg(test)]
+            self.bind_step("commit");
+            let written = self.update(|s| {
+                // An exit the service recorded after the runner's answer (review round 1 of #105, P3-1)
+                if let Some(gone) = std::iter::once(child).chain(supervisor).find(|id| s.sessions.get(*id).is_some_and(|t| t.state == ENDED)) {
+                    return Err(format!("No running session {gone}"));
+                }
+                if s.sessions.get(child).map(|t| t.agent_profile.clone()) != seen {
+                    return Ok(None);
+                }
                 let before = s.sessions.get(child).and_then(|t| t.supervisor.clone());
-                s.bind(child, supervisor).map(|_| before)
-            })?
+                s.bind(child, supervisor).map(|_| Some(before))
+            })?;
+            match written {
+                Some(before) => break before,
+                None if tries < BIND_TRIES => tries += 1,
+                None => return Err("Refused: that session's record changed while it was being bound. Try again".into()),
+            }
         };
         match (supervisor, before) {
             (Some(up), _) => self.introduce(child, up),
@@ -7527,13 +7668,6 @@ impl Harness {
         self.not_while_runner_restarts()?;
         let _lifecycle = lock(&self.worktree_lifecycle);
         let below = self.below_delivering_lead(me, &self.runner_sessions().unwrap_or_default());
-        #[cfg(test)]
-        {
-            let hook = lock(&self.after_ancestry).take();
-            if let Some(hook) = hook {
-                hook(self);
-            }
-        }
         let mine = self.session(me)?;
         let profile = args["profile"].as_str().filter(|p| !p.is_empty()).unwrap_or(mine["harness"]["profile"].as_str().unwrap_or("")).to_string();
         // Never wider than the creator's own profile (16639 9.2, 16647 L6): an
@@ -13523,6 +13657,234 @@ mod tests {
         stop_test_runner(&dir, server);
     }
 
+    /// MCR-446, review round 1 of #105, P2-2: what `bind` asks the runner
+    /// under the launches' lock is whole by one deadline, the connect, the
+    /// request and the whole answer. A runner that answers a byte at a time,
+    /// each well inside a read's own wait, and on Linux one whose queue is
+    /// full, holds that lock until `BIND_LIST_WAIT` and no longer: the bind
+    /// is refused and writes nothing. So it is when the service records an
+    /// end's exit after the runner answered (P3-1)
+    #[test]
+    #[cfg(unix)]
+    fn a_bind_waits_on_the_runner_until_its_deadline_only() {
+        let dir = socket_test_dir("bind-by-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dunce::canonicalize(&dir).unwrap().display().to_string();
+        let listener = Listener::bind(dir.join("runner.sock")).unwrap();
+        let slow = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (slowly, folder) = (slow.clone(), cwd.clone());
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let out = match req["op"].as_str().unwrap() {
+                    "stop-test" => break,
+                    "hello" => json!({"protocol": runner::PROTOCOL}),
+                    "list" if slowly.load(Ordering::SeqCst) => {
+                        // Never the line's end; a gone reader ends it, the test's bound at the latest
+                        let begun = Instant::now();
+                        while begun.elapsed() < Duration::from_secs(10) && stream.write_all(b" ").is_ok() {
+                            std::thread::sleep(Duration::from_millis(200));
+                        }
+                        continue;
+                    }
+                    "write" | "forget" => json!({}),
+                    "snapshot" => json!({"ok": true, "len": 0}),
+                    "list" => json!({"sessions": (["up", "child"].map(|id| json!({"id": id, "cwd": folder, "meta": {"profile": "claude"}})))}),
+                    other => panic!("unexpected runner call {other}"),
+                };
+                writeln!(stream, "{out}").unwrap();
+            }
+        });
+        let h = Harness::open(&dir);
+        h.update(|s| {
+            for id in ["up", "child"] {
+                s.sessions.insert(id.into(), Tracked { profile: "claude".into(), state: "idle".into(), cwd: cwd.clone(), ..Tracked::default() });
+            }
+        });
+        // The first list, before the lock, answers; the one under it comes a byte at a time
+        let slowing = slow.clone();
+        *lock(&h.bind_step) = Some(Arc::new(move |_: &Harness, step: &str| {
+            if step == "decided" {
+                slowing.store(true, Ordering::SeqCst);
+            }
+        }));
+        let begun = Instant::now();
+        let told = h.bind("child", Some("up"));
+        let took = begun.elapsed();
+        assert_eq!(told.unwrap_err(), format!("Runner: {}", ipc::LATE));
+        assert!(took < BIND_LIST_WAIT + Duration::from_secs(2), "the bind held the launches' lock for {took:?}");
+        assert!(lock(&h.store).sessions["child"].supervisor.is_none());
+        assert!(h.worktree_lifecycle.try_lock().is_ok());
+        slow.store(false, Ordering::SeqCst);
+
+        // Linux: the runner's queue is full when the bind asks under the lock.
+        // The runner is set aside (its path renamed), and a full listener held
+        // for the test's bound takes the path; macOS refuses such a connect at once
+        #[cfg(target_os = "linux")]
+        {
+            let (path, aside) = (dir.join("runner.sock"), dir.join("runner-aside.sock"));
+            let (filling, setting_aside) = (path.clone(), aside.clone());
+            *lock(&h.bind_step) = Some(Arc::new(move |_: &Harness, step: &str| {
+                if step == "decided" {
+                    std::fs::rename(&filling, &setting_aside).unwrap();
+                    let full = ipc::test_full_listener(&filling);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_secs(10));
+                        drop(full);
+                    });
+                }
+            }));
+            let begun = Instant::now();
+            let told = h.bind("child", Some("up"));
+            let took = begun.elapsed();
+            assert_eq!(told.unwrap_err(), format!("Runner unavailable: {}", ipc::LATE));
+            assert!(took < BIND_LIST_WAIT + Duration::from_secs(2), "the bind held the launches' lock for {took:?}");
+            assert!(lock(&h.store).sessions["child"].supervisor.is_none());
+            let _ = std::fs::remove_file(&path);
+            std::fs::rename(&aside, &path).unwrap();
+        }
+        // P3-1: an exit the service records after the runner's answer, before
+        // the binding is written, is one too: the bind is refused
+        let end = Mutex::new(Some("up"));
+        *lock(&h.bind_step) = Some(Arc::new(move |h: &Harness, step: &str| {
+            let id = if step == "commit" { lock(&end).take() } else { None };
+            if let Some(id) = id {
+                h.update(|s| s.sessions.get_mut(id).unwrap().state = ENDED.into());
+            }
+        }));
+        assert_eq!(h.bind("child", Some("up")).unwrap_err(), "No running session up");
+        assert!(lock(&h.store).sessions["child"].supervisor.is_none());
+        h.update(|s| s.sessions.get_mut("up").unwrap().state = "idle".into());
+        *lock(&h.bind_step) = None;
+        // The runner answering at once again, the bind goes through
+        h.bind("child", Some("up")).unwrap();
+        assert_eq!(lock(&h.store).sessions["child"].supervisor.as_deref(), Some("up"));
+        stop_test_runner(&dir, server);
+    }
+
+    /// Review round 2 of #105, P2: `bind` makes its connection to the runner
+    /// before the launches' lock (on Windows a connect has no deadline): a
+    /// connect that stalls holds that lock against no other launch, and once
+    /// it has used up `BIND_LIST_WAIT` the bind is refused, the relation as
+    /// it was. P3: a whole, valid list accepted only after the deadline is
+    /// late as well. Round 3, P3: the connector itself is the test's
+    /// (`bind_connect`) and sees the lock free while it runs; one that used up
+    /// the budget is refused without waiting for a launch that holds the
+    /// lock; what the scans found after the deadline is late; and a reply of
+    /// another shape is refused. Each other stall is a hook at its step
+    /// (`listed`, `scanned`)
+    #[test]
+    fn a_bind_connects_before_the_launches_lock_and_takes_no_late_list() {
+        let dir = socket_test_dir("bind-connect-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = Listener::bind(dir.join("runner.sock")).unwrap();
+        // The list answered as a top-level array, not an object (round 3, P3)
+        let shapeless = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let array = shapeless.clone();
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                // A bind refused before its request lets go of its connection unasked
+                if BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).is_err() || line.is_empty() {
+                    continue;
+                }
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let out = match req["op"].as_str().unwrap() {
+                    "stop-test" => break,
+                    "hello" => json!({"protocol": runner::PROTOCOL}),
+                    "write" | "forget" => json!({}),
+                    "snapshot" => json!({"ok": true, "len": 0}),
+                    "list" if array.load(Ordering::SeqCst) => json!([{"id": "up"}, {"id": "child"}]),
+                    "list" => json!({"sessions": [
+                        {"id": "up", "cwd": "/tmp", "meta": {"profile": "claude"}},
+                        {"id": "child", "cwd": "/tmp", "meta": {"profile": "claude"}}
+                    ]}),
+                    other => panic!("unexpected runner call {other}"),
+                };
+                writeln!(stream, "{out}").unwrap();
+            }
+        });
+        let h = Harness::open(&dir);
+        h.update(|s| {
+            for id in ["up", "child"] {
+                s.sessions.insert(id.into(), Tracked { profile: "claude".into(), state: "idle".into(), ..Tracked::default() });
+            }
+        });
+        // The connect, stalled past the whole budget, sees the launches'
+        // lock free while it runs, as another launch would take it
+        let (looked, free) = std::sync::mpsc::channel();
+        let looked = Mutex::new(looked);
+        *lock(&h.bind_connect) = Some(Arc::new(move |h: &Harness, socket: &Path, deadline: Instant| {
+            let _ = lock(&looked).send(h.worktree_lifecycle.try_lock().is_ok());
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            ipc::connect_by(socket, deadline).map_err(|e| format!("Runner unavailable: {e}"))
+        }));
+        let told = h.bind("child", Some("up"));
+        assert_eq!(free.recv_timeout(Duration::from_secs(1)), Ok(true), "the bind holds the launches' lock while it connects to the runner");
+        assert!(told.as_ref().is_err_and(|e| e.ends_with(ipc::LATE)), "a bind went on after its connect used up the budget: {told:?}");
+        assert!(lock(&h.store).sessions["child"].supervisor.is_none());
+
+        // ... and is refused while a launch holds that lock, before it lets go
+        *lock(&h.bind_connect) = Some(Arc::new(|_: &Harness, socket: &Path, deadline: Instant| {
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            ipc::connect_by(socket, deadline).map_err(|e| format!("Runner unavailable: {e}"))
+        }));
+        let early = std::thread::scope(|scope| {
+            let launching = lock(&h.worktree_lifecycle);
+            let (told, answer) = std::sync::mpsc::channel();
+            let h = &h;
+            scope.spawn(move || { let _ = told.send(h.bind("child", Some("up"))); });
+            let early = answer.recv_timeout(BIND_LIST_WAIT + Duration::from_secs(2));
+            drop(launching);
+            if early.is_err() {
+                let _ = answer.recv_timeout(Duration::from_secs(10));
+            }
+            early
+        });
+        assert_eq!(early, Ok(Err(format!("Runner: {}", ipc::LATE))), "a bind whose connect used up the budget waited for the launch");
+        *lock(&h.bind_connect) = None;
+        assert!(lock(&h.store).sessions["child"].supervisor.is_none());
+
+        // What the scans found, taken after the deadline
+        *lock(&h.bind_step) = Some(Arc::new(|_: &Harness, step: &str| {
+            if step == "scanned" {
+                std::thread::sleep(BIND_LIST_WAIT);
+            }
+        }));
+        assert_eq!(h.bind("child", Some("up")).unwrap_err(), format!("Runner: {}", ipc::LATE));
+        assert!(lock(&h.store).sessions["child"].supervisor.is_none());
+
+        // A list of another shape under the lock (the first one, before it, answers)
+        let shaping = shapeless.clone();
+        *lock(&h.bind_step) = Some(Arc::new(move |_: &Harness, step: &str| {
+            if step == "decided" {
+                shaping.store(true, Ordering::SeqCst);
+            }
+        }));
+        assert_eq!(h.bind("child", Some("up")).unwrap_err(), "The runner did not return its session list");
+        shapeless.store(false, Ordering::SeqCst);
+        assert!(lock(&h.store).sessions["child"].supervisor.is_none());
+
+        // A whole, valid list, accepted after the deadline
+        *lock(&h.bind_step) = Some(Arc::new(|_: &Harness, step: &str| {
+            if step == "listed" {
+                std::thread::sleep(BIND_LIST_WAIT);
+            }
+        }));
+        assert_eq!(h.bind("child", Some("up")).unwrap_err(), format!("Runner: {}", ipc::LATE));
+        assert!(lock(&h.store).sessions["child"].supervisor.is_none());
+        *lock(&h.bind_step) = None;
+        h.bind("child", Some("up")).unwrap();
+        assert_eq!(lock(&h.store).sessions["child"].supervisor.as_deref(), Some("up"));
+        let mut stream = Stream::connect(dir.join("runner.sock")).unwrap();
+        writeln!(stream, "{}", json!({"op": "stop-test"})).unwrap();
+        server.join().unwrap();
+    }
+
     /// MCR-136 review 17005 P1: an executor never delivers, whoever starts it.
     /// A creator without a profile, the Supervisor's session_create for
     /// another session, a bind and a restart all keep delivery for a lead
@@ -13542,46 +13904,66 @@ mod tests {
         let hung_up: Arc<Mutex<std::collections::BTreeSet<String>>> = Arc::default();
         // The sessions a part of the test is done with end, so the live ones stay below the harness's limit
         let ended = hung_up.clone();
+        // Each connection on a thread of its own, as the runner's: a bind
+        // connects before the launches' lock and asks once it holds it, while
+        // the launch under way asks the runner too (#105 round 2, P2)
+        let (stop, path) = (Arc::new(std::sync::atomic::AtomicBool::new(false)), dir.join("runner.sock"));
         let server = std::thread::spawn(move || {
+            let mut connections = Vec::new();
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
-                let mut line = String::new();
-                BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
-                let req: Value = serde_json::from_str(&line).unwrap();
-                let out = match req["op"].as_str().unwrap() {
-                    "stop-test" => break,
-                    "hello" => json!({"protocol": runner::PROTOCOL}),
-                    "spawn" => {
-                        seen.lock().unwrap().push(req.clone());
-                        json!({})
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let (seen, hung_up, folder, stop, path) = (seen.clone(), hung_up.clone(), folder.clone(), stop.clone(), path.clone());
+                connections.push(std::thread::spawn(move || {
+                    let mut line = String::new();
+                    if BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).is_err() || line.is_empty() {
+                        return;
                     }
-                    "write" | "forget" => json!({}),
-                    "signal" => {
-                        hung_up.lock().unwrap().insert(req["id"].as_str().unwrap().to_string());
-                        json!({})
-                    }
-                    "snapshot" => json!({"ok": true, "len": 0}),
-                    "list" => {
-                        let mut sessions = vec![
-                            json!({"id": "root", "cwd": folder, "meta": {"profile": "claude", "role": "supervisor"}}),
-                            json!({"id": "bare", "cwd": folder, "meta": {"profile": "claude"}}),
-                            json!({"id": "dlead", "cwd": folder, "meta": {"profile": "claude"}}),
-                            // Ended already, so a restart starts it again without a hangup
-                            json!({"id": "old", "cwd": folder, "exit": 0, "meta": {"profile": "claude"}}),
-                        ];
-                        let gone = hung_up.lock().unwrap().clone();
-                        sessions.extend(seen.lock().unwrap().iter().map(|r| {
-                            let mut s = json!({"id": r["id"], "cwd": r["cwd"], "meta": r["meta"]});
-                            if gone.contains(r["id"].as_str().unwrap()) {
-                                s["exit"] = json!(0);
-                            }
-                            s
-                        }));
-                        json!({ "sessions": sessions })
-                    }
-                    other => panic!("unexpected runner call {other}"),
-                };
-                writeln!(stream, "{out}").unwrap();
+                    let req: Value = serde_json::from_str(&line).unwrap();
+                    let out = match req["op"].as_str().unwrap() {
+                        "stop-test" => {
+                            stop.store(true, Ordering::SeqCst);
+                            drop(Stream::connect(&path));
+                            return;
+                        }
+                        "hello" => json!({"protocol": runner::PROTOCOL}),
+                        "spawn" => {
+                            seen.lock().unwrap().push(req.clone());
+                            json!({})
+                        }
+                        "write" | "forget" => json!({}),
+                        "signal" => {
+                            hung_up.lock().unwrap().insert(req["id"].as_str().unwrap().to_string());
+                            json!({})
+                        }
+                        "snapshot" => json!({"ok": true, "len": 0}),
+                        "list" => {
+                            let mut sessions = vec![
+                                json!({"id": "root", "cwd": folder, "meta": {"profile": "claude", "role": "supervisor"}}),
+                                json!({"id": "bare", "cwd": folder, "meta": {"profile": "claude"}}),
+                                json!({"id": "dlead", "cwd": folder, "meta": {"profile": "claude"}}),
+                                // Ended already, so a restart starts it again without a hangup
+                                json!({"id": "old", "cwd": folder, "exit": 0, "meta": {"profile": "claude"}}),
+                            ];
+                            let gone = hung_up.lock().unwrap().clone();
+                            sessions.extend(seen.lock().unwrap().iter().map(|r| {
+                                let mut s = json!({"id": r["id"], "cwd": r["cwd"], "meta": r["meta"]});
+                                if gone.contains(r["id"].as_str().unwrap()) {
+                                    s["exit"] = json!(0);
+                                }
+                                s
+                            }));
+                            json!({ "sessions": sessions })
+                        }
+                        other => panic!("unexpected runner call {other}"),
+                    };
+                    let _ = writeln!(stream, "{out}");
+                }));
+            }
+            for connection in connections {
+                connection.join().unwrap();
             }
         });
         let h = Harness::open(&dir);
@@ -13652,6 +14034,60 @@ mod tests {
         assert!(lock(&h.store).sessions[&independent].supervisor.is_none());
         h.bind(&independent, Some("root")).unwrap();
         assert_eq!(lock(&h.store).sessions[&independent].supervisor.as_deref(), Some("root"));
+
+        // MCR-446: the runner lists a launch's session before the record
+        // with its pin is written. A bind that decides in that moment decided
+        // on no pin; it waits for the launch, finds the record changed under
+        // it and decides again: the delivering lead is refused below a session
+        // that is not the root. Each step is a hook, every wait bounded
+        let (paused, at_spawn) = std::sync::mpsc::channel();
+        let (go, resume) = std::sync::mpsc::channel::<()>();
+        let resume = Mutex::new(resume);
+        *lock(&h.after_spawn) = Some(Box::new(move |_: &Harness| {
+            let _ = paused.send(());
+            let _ = lock(&resume).recv_timeout(Duration::from_secs(10));
+        }));
+        let (decided, decision) = std::sync::mpsc::channel();
+        let decided = Mutex::new(decided);
+        *lock(&h.bind_step) = Some(Arc::new(move |_: &Harness, step: &str| {
+            if step == "decided" {
+                let _ = lock(&decided).send(());
+            }
+        }));
+        let lead = std::thread::scope(|scope| {
+            let (h, cwd) = (&h, &cwd);
+            let (launch, launch_done) = std::sync::mpsc::channel();
+            scope.spawn(move || { let _ = launch.send(h.tool("session_create", &json!({"profile": "lead@claude-opus", "cwd": cwd}))); });
+            at_spawn.recv_timeout(Duration::from_secs(10)).expect("the launch reached its spawn");
+            let lead = spawned.lock().unwrap().last().unwrap()["id"].as_str().unwrap().to_string();
+            assert!(!lock(&h.store).sessions.contains_key(&lead), "the launch wrote its record before the bind");
+            let (bound, binding) = std::sync::mpsc::channel();
+            let child = lead.clone();
+            scope.spawn(move || { let _ = bound.send(h.bind(&child, Some("bare")).map(|_| ())); });
+            decision.recv_timeout(Duration::from_secs(10)).expect("the bind decided on no record");
+            let _ = go.send(());
+            launch_done.recv_timeout(Duration::from_secs(10)).expect("the launch ended").unwrap();
+            let told = binding.recv_timeout(Duration::from_secs(10)).expect("the bind ended");
+            assert!(told.as_ref().is_err_and(|e| e.contains("never delivers")), "a delivering lead bound below a session: {told:?}");
+            lead
+        });
+        assert!(launched(&lead).delivers());
+        assert!(lock(&h.store).sessions[&lead].supervisor.is_none());
+        // ... and an end that the bind waited on is asked again under the
+        // lock: a supervisor that ended meanwhile (its record stays) is none
+        let worker = h.tool("session_create", &json!({"profile": "qwen", "cwd": cwd})).unwrap()["id"].as_str().unwrap().to_string();
+        let above = h.tool("session_create", &json!({"profile": "claude", "cwd": cwd})).unwrap()["id"].as_str().unwrap().to_string();
+        let (ending, gone) = (ended.clone(), above.clone());
+        *lock(&h.bind_step) = Some(Arc::new(move |_: &Harness, step: &str| {
+            if step == "decided" {
+                ending.lock().unwrap().insert(gone.clone());
+            }
+        }));
+        let told = h.bind(&worker, Some(&above));
+        *lock(&h.bind_step) = None;
+        assert_eq!(told.unwrap_err(), format!("No running session {above}"));
+        assert!(lock(&h.store).sessions[&worker].supervisor.is_none());
+        ended.lock().unwrap().extend([lead, worker]);
 
         // A restart below a non-root session drops delivery, also for a pin that has it, with refresh or without
         let lead = crate::profiles::choose(&dir, "lead@claude-opus").unwrap();
@@ -13826,26 +14262,43 @@ mod tests {
             let w = h.tool("session_create", &json!({"profile": "custom@watch-codex", "cwd": cwd, "supervisor": start_below})).unwrap()["id"].as_str().unwrap().to_string();
             let asked_below = !bound_below;
             assert_eq!(h.below_delivering_lead(&w, &h.sessions().unwrap()), asked_below);
+            // At the snapshot of the chain itself, whether the launches' lock is held there (MCR-446, P3-4)
             let (decided, outstanding) = std::sync::mpsc::channel();
             let (go, launch) = std::sync::mpsc::channel::<()>();
-            *lock(&h.after_ancestry) = Some(Box::new(move |_: &Harness| {
-                let _ = decided.send(());
+            *lock(&h.after_ancestry) = Some(Box::new(move |h: &Harness| {
+                let _ = decided.send(h.worktree_lifecycle.try_lock().is_err());
                 let _ = launch.recv_timeout(Duration::from_secs(10));
+            }));
+            // The bind's steps; where it writes the binding, whether it holds
+            // the launches' lock and the executor was started by then
+            let (stepped, steps) = std::sync::mpsc::channel();
+            let stepped = Mutex::new(stepped);
+            let (started_so_far, before) = (spawned.clone(), spawned.lock().unwrap().len());
+            *lock(&h.bind_step) = Some(Arc::new(move |h: &Harness, step: &str| {
+                let at = (step == "commit").then(|| (h.worktree_lifecycle.try_lock().is_err(), started_so_far.lock().unwrap().len() > before));
+                if matches!(step, "decided" | "commit") {
+                    let _ = lock(&stepped).send((step.to_string(), at));
+                }
             }));
             let (bound, binding) = std::sync::mpsc::channel();
             let (started, launched) = std::sync::mpsc::channel();
-            let e = std::thread::scope(|scope| {
+            let (e, held, decided, commit) = std::thread::scope(|scope| {
                 let (h, w) = (&h, &w);
                 scope.spawn(move || { let _ = started.send(h.agent_tool(w, "executor_create", &json!({"profile": "custom@watch-qwen"}))); });
-                outstanding.recv_timeout(Duration::from_secs(10)).expect("the executor asked the chain");
+                let held = outstanding.recv_timeout(Duration::from_secs(10)).expect("the executor asked the chain");
                 scope.spawn(move || { let _ = bound.send(h.bind(w, if bound_below { Some("dlead") } else { None }).map(|_| ())); });
-                let early = binding.recv_timeout(Duration::from_millis(300));
+                // The bind decided while the executor's answer was out; only then may the launch go on
+                let decided = steps.recv_timeout(Duration::from_secs(10));
                 let _ = go.send(());
                 let e = launched.recv_timeout(Duration::from_secs(10)).expect("the executor started").unwrap()["id"].as_str().unwrap().to_string();
-                assert!(early.is_err(), "the bind went through while the executor's answer was out: {early:?}");
                 binding.recv_timeout(Duration::from_secs(10)).expect("the bind went through after the launch").unwrap();
-                e
+                let commit = steps.recv_timeout(Duration::from_secs(10));
+                (e, held, decided, commit)
             });
+            *lock(&h.bind_step) = None;
+            assert!(held, "the chain was read with the launches' lock free");
+            assert_eq!(decided, Ok(("decided".to_string(), None)));
+            assert_eq!(commit, Ok(("commit".to_string(), Some((true, true)))), "the bind wrote its binding without the lock, or while the executor's answer was out");
             assert!(spawned.lock().unwrap().iter().any(|r| r["id"] == e.as_str()));
             let ceiling = lock(&h.store).sessions[&e].agent_profile.clone().unwrap().ceiling.unwrap();
             assert_eq!((pin_denies(&e), ceiling.below_delivering_lead, denies(&line_of(&e), "qwen")), (asked_below, asked_below, asked_below), "started below {start_below}: {}", line_of(&e));
@@ -17044,8 +17497,9 @@ mod tests {
     /// needed, ends by its deadline when that hello comes a byte now and
     /// then without end, on the calling thread: each try's hello ends by
     /// that try's deadline, and its socket with it, so tries in a row leave
-    /// nothing running. With the hello late and no consent here, it is told
-    /// that background processes are not allowed, and starts nothing
+    /// nothing running. With the hello late it is told so, and starts
+    /// nothing: no time is left for a start, so not even whether it may
+    /// manage the service is asked (#105 round 1, P2-4)
     #[test]
     fn the_supervisor_connector_ends_by_its_deadline() {
         let dir = crate::ipc::test_socket_dir(&format!("mcr-b-{}", runner::random_id()));
@@ -17095,7 +17549,7 @@ mod tests {
                 teardown();
                 panic!("try {n}: the connector still waits on the hello");
             };
-            assert_eq!(told.unwrap_err(), runner::NOT_ALLOWED, "try {n}");
+            assert_eq!(told.unwrap_err(), format!("Runner: {}", ipc::LATE), "try {n}");
             assert!(started.elapsed() < Duration::from_millis(900), "try {n}: past the deadline: {:?}", started.elapsed());
             // This try's socket is let go of with it
             let gone = ends.recv_timeout(Duration::from_secs(2));
