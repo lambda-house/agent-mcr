@@ -53,6 +53,35 @@ export interface WorkProject {
   closedEarlier: number;
   /** The sign-in it was read under, with the run of the service: rows opened under another are closed */
   signIn?: string;
+  /** This app's sessions behind the items, by item id (MCR-427): recorded under this same sign-in by the service */
+  bound?: Record<string, WorkBound>;
+}
+
+/** A hosted session, by id and the name the app shows */
+export interface WorkSession { session: string; name: string }
+
+/**
+ * What the service knows of an item from this app's sessions (MCR-427): the
+ * last work call one of them made on it, with when it was sent, and the
+ * sessions whose work was given with refs that name it, under this sign-in. Dated events,
+ * never who holds it: memory's own row says that. Of the sign-in of the
+ * answer it came with.
+ */
+export interface WorkBound {
+  last?: WorkSession & { verb: string; at: number };
+  named?: WorkSession[];
+}
+
+/** A session as a row names it: its name, else its id */
+const sessionName = (s: WorkSession) => s.name || s.session;
+
+/** What the pane says of an item's sessions, as text; empty when there is nothing */
+export function boundText(b: WorkBound | undefined, ago: (at: number) => string): string {
+  if (!b) return '';
+  const parts: string[] = [];
+  if (b.last) parts.push(`last call here: ${sessionName(b.last)}, ${b.last.verb}, ${ago(b.last.at)}`);
+  if (b.named?.length) parts.push(`assigned to ${b.named.map(sessionName).join(', ')}`);
+  return parts.join(' · ');
 }
 
 export interface WorkItem {

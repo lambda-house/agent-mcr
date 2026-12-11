@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Agents working together
+
+- A question that a peer has read and not yet answered is no longer the first message to go when the message store is full (2,000 messages). Before, any new message could then remove it: the peer's `reply` failed with "No message", and the session that asked got no answer. Such a question now stays while both sessions run; older messages go first, read ones before unread ones (MCR-302).
+- A message is no longer lost as read when an agent's client gives up on a waiting call (`listen`, or `ask` with `wait`) before the answer arrives, for example at the client's own time limit for one tool call. When the client says that it gave up before the answer came, or when the answer cannot be handed over at all, the message is unread again and the session is told of it as usual. This holds for sessions started after the update. A client that drops an answer without saying so is not noticed; `listen` with `reply_to` still returns a reply that was already read (MCR-300).
+- The peer guide names the default time limits for one tool call: 60 seconds in Codex, 600 in Qwen Code. Claude Code has none below the 600 seconds a wait may last.
+
+## Agent MCR 0.4.0 (2026-12-11)
+
 ### Features: Stable, Beta and Experimental
 
 - Agent MCR now says how far along each part of it is. What is ready for everyone is Stable. What works but is still being checked is **Beta**. What is early is **Experimental**. `docs/FEATURES.md` lists every feature with its stage.
@@ -34,6 +42,9 @@
 - A memory connection whose first answer is long, from long instructions of the memory service, reconnects to a restarted harness service as before. Instructions longer than 4 MB are no longer passed on; the session is told they were too long. So is an error of the memory service that long. An `initialize` whose request id is longer than 256 bytes is refused as an invalid request.
 - On macOS and Linux, a connection that keeps failing to reach a stalled harness service gives up each try at its deadline, the connect included, and starts no extra threads, so it holds no growing number of threads or sockets, and it reaches a new harness service as soon as one takes the old one's place. On Windows the connect itself still has no time limit.
 - Putting a session under a supervisor no longer holds up the start of other sessions while Agent MCR checks the folders of ended sessions, such as one on a network share that went away.
+- A lead that pushes and merges is refused below a session other than the Supervisor also when it is put there while its own start is still being recorded; before, that moment let it through with its push and merge rights. A session is no longer put below one that ended while the binding waited, and a runner that stalls does not hold up the start of other sessions while a session is put under a supervisor: the binding waits for the runner's answer at most two seconds, and on Windows, where connecting has no time limit, it connects before it holds anything up (MCR-446).
+- An outside Supervisor's connection that has to start the harness service waits for that start at most until its deadline, even when `launchctl` does not return, and starts the service once at a time however often it tries; when the service's first answer took the whole deadline, it starts nothing. A slow disk where Agent MCR keeps its settings no longer holds that connection past its deadline either (MCR-448).
+- Linux: when the runner's or the harness service's connection queue is full, Agent MCR asks it again instead of starting another runner or service each time, also when a later try connects but gets no answer (MCR-449).
 - An agent's connection to a restarting harness service ends when the agent closes it during the reconnect, instead of staying open.
 - The session-analysis bridge ends, and frees its place at the analysis service, when its client stops reading its answers.
 - A role's executor below a worker that works for a lead that pushes and merges keeps `git push` and `gh pr merge` denied when it is restarted with its profile refreshed, also after that worker was moved away from the lead. An executor started right after its worker was put under such a lead has them too.
@@ -72,11 +83,21 @@
 - Before you update, **What's new** shows what the newer version brings, from the copy of the changelog in the Homebrew tap, which `brew update` already fetched. Agent MCR sends no request of its own. A tap without the copy (releases before this one) still links to the release page.
 - A release's page on GitHub now leads with that version's changelog.
 
-### Agents working together
+### Memory: the Work pane (Experimental)
 
-- A question that a peer has read and not yet answered is no longer the first message to go when the message store is full (2,000 messages). Before, any new message could then remove it: the peer's `reply` failed with "No message", and the session that asked got no answer. Such a question now stays while both sessions run; older messages go first, read ones before unread ones (MCR-302).
-- A message is no longer lost as read when an agent's client gives up on a waiting call (`listen`, or `ask` with `wait`) before the answer arrives, for example at the client's own time limit for one tool call. When the client says that it gave up before the answer came, or when the answer cannot be handed over at all, the message is unread again and the session is told of it as usual. This holds for sessions started after the update. A client that drops an answer without saying so is not noticed; `listen` with `reply_to` still returns a reply that was already read (MCR-300).
-- The peer guide names the default time limits for one tool call: 60 seconds in Codex, 600 in Qwen Code. Claude Code has none below the 600 seconds a wait may last.
+- With memory on, Live has a **Work** pane: the work items of a memory project, read only, with memory's own "held by …" for each (MCR-426).
+- An agent or the Supervisor that assigns work can name the items it is about: an optional `refs` list on `executor_create` and `task_assign`, as `<project>/w-<N>` for a memory work item or `jira:KEY-<N>` for a Jira issue (MCR-427). At most 8; a wrong one refuses the whole call and is never repeated back. The app has no field for refs yet.
+- A session cannot name items for itself in this version: `report`, `wait_register` and a need take no work refs (MCR-444).
+- The Work pane shows which sessions an item was assigned to ("assigned to lead-2"), and the last work call a session made on it through memory ("last call here: lead-2, claim, 2 min ago"). A session's row shows its items as text ("on demo/w-4"). A Jira ref is row text only; name the memory item for the pane.
+- Refs bind only to a session Agent MCR has registered. A task with refs for a session it hasn't registered yet (a launch whose reply was lost, or a restart's replacement before it registers) is refused.
+- The Work pane shows only what was noted under the current memory sign-in and the current run of the harness service: after a change of account or a restart of the service, "assigned to" and "last call here" are gone for what came before. A session row's "on demo/w-4" stays. Agent MCR keeps its note of a work call only while the harness service runs: it is never written to disk, and holds no bodies or comment text.
+
+### Known issues
+
+- Starting an executor can wait on the folders of ended sessions while it holds the launch lock, so a network share that went away can hold up other starts and putting a session under a supervisor (MCR-447).
+- A task the Supervisor assigns, without refs, to a session Agent MCR has not registered yet is tracked with no agent profile. It can be typed before the agent is ready or into a different Codex conversation, counts as delivered as soon as it is typed, and later tasks for that session are refused until it registers (MCR-465; on earlier versions too).
+- Linux: when the runner's or the harness service's connection queue is full only for a moment, Agent MCR can still start a second one. On Linux and Windows, two callers that start the runner or service at the same moment can each start one, and a caller can wait until its deadline when the start could not begin (MCR-452).
+- Putting a session under a supervisor, or taking it away, can report an error after the change was already made, if the runner is lost at that moment (MCR-453).
 
 ## Agent MCR 0.3.2 (2026-12-09)
 
