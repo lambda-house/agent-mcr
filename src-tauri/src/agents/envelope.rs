@@ -192,9 +192,8 @@ pub enum Rung {
 /// P1-1): it starts every launch through a profile with the ladder's
 /// guards. No client of this build (the app, an agent's or the
 /// Supervisor's bridge, the tool client) sends a service that does not name
-/// it a start, resume, restart, executor or Supervisor that would run an
-/// agent whose line the ladder changed (`Surface::line_has_ladder`), which
-/// that service would start without its guard (`launch_gate`). Additive; a
+/// it any request that can start or restart a session, whatever its agent
+/// (`launch_gate`, the owner's decision on review round 4). Additive; a
 /// later change of what a launch carries raises it
 pub const LADDER: u32 = 1;
 
@@ -314,19 +313,13 @@ impl Surface {
             None => None,
         }
     }
-    /// Whether its launch line carries what the ladder (MCR-407) added: a
-    /// rung and a guard of the harness's own, not an OS sandbox's words,
-    /// which were there before (Codex). Claude Code, Qwen Code, OpenCode
-    /// and Antigravity; a service from before the ladder would start them
-    /// without it, so the app sends it none of their launches (`LADDER`)
-    pub fn line_has_ladder(&self) -> bool {
-        !self.rungs.is_empty() && !self.sandbox
-    }
     /// Whether the push and merge denies the harness owns
     /// (`profiles::NO_DELIVERY_DENIES`, below a delivering lead, MCR-136)
-    /// reach it: as deny rules where it takes them, and in OpenCode's
-    /// `permission` block as shell patterns (`opencode::permission`, MCR-407
-    /// P2-9), although a profile's own lists do not
+    /// reach it: as deny rules where it takes them (Claude Code, Qwen Code),
+    /// and in OpenCode's `permission` block as shell patterns
+    /// (`opencode::permission`, MCR-407 P2-9), although a profile's own
+    /// lists do not. `Launch::line_profile` adds them to every such line
+    /// below a delivering lead (review round 4, P2-5)
     pub fn takes_delivery_denies(&self) -> bool {
         self.tools.deny || self.guard == Guard::PermissionBestEffort
     }

@@ -357,11 +357,10 @@ pub struct Launch<'a> {
     /// Required with an endpoint; an ordinary launch has none
     pub home: Option<&'a str>,
     /// Set only by the harness: the session works for a lead that delivers
-    /// (MCR-136), and only that lead pushes and merges. An adapter that
-    /// takes the push and merge denies as its own patterns and has no tool
-    /// lists (OpenCode) denies them whatever its profile says, bare or
-    /// custom (MCR-407 review round 3, P2-3); the others get them in their
-    /// profile, lowered by `profiles::lower_of`
+    /// (MCR-136), and only that lead pushes and merges. Every adapter that
+    /// can express the push and merge denies gets them on its line, whatever
+    /// its profile says, bare or custom (`line_profile`; MCR-407 review
+    /// rounds 3 and 4)
     pub below_delivering_lead: bool,
     /// The session's folder as checked: physical, and text without loss
     /// (`harness::launch_as`). An endpoint line goes into it right before
@@ -392,20 +391,28 @@ impl<'a> Launch<'a> {
     /// session uses (`Resolved::model`, the profile's when it names that
     /// endpoint), so no vendor model of a role goes to the endpoint, as after
     /// a resume that runs a conversation where it is (review of 0800a02)
+    ///
+    /// Below a delivering lead (`below_delivering_lead`) it holds the push
+    /// and merge denies (`profiles::NO_DELIVERY_DENIES`) wherever the
+    /// adapter takes them (`Surface::takes_delivery_denies`: Claude Code,
+    /// Qwen Code, OpenCode), bare or from a role (MCR-407 review round 4, P2-5)
     fn line_profile(&self) -> Option<std::borrow::Cow<'a, crate::profiles::AgentProfile>> {
-        let p = match self.agent {
+        let mut p = match self.agent {
             Some(p) => std::borrow::Cow::Borrowed(p),
             None => std::borrow::Cow::Owned(crate::profiles::bare(self.profile)?.profile),
         };
-        Some(match self.inference {
-            None => p,
-            Some(_) => {
-                let mut p = p.into_owned();
-                p.inference.model = None;
-                p.inference.fallback_model = None;
-                std::borrow::Cow::Owned(p)
+        if self.inference.is_some() {
+            let p = p.to_mut();
+            p.inference.model = None;
+            p.inference.fallback_model = None;
+        }
+        if self.below_delivering_lead && adapter(self.profile).envelope().surface.takes_delivery_denies() {
+            let missing: Vec<String> = crate::profiles::NO_DELIVERY_DENIES.iter().filter(|r| !p.tools.deny.iter().any(|d| d == *r)).map(|r| r.to_string()).collect();
+            if !missing.is_empty() {
+                p.to_mut().tools.deny.extend(missing);
             }
-        })
+        }
+        Some(p)
     }
 
     /// The rung word the line starts in: the profile's (or the bare

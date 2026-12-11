@@ -1138,7 +1138,11 @@ pub async fn harness_spawn(
         if !access.access.lock().map(|a| a.session_workspace).unwrap_or(false) {
             return Err("Turn on the Sessions workspace to resume earlier sessions".into());
         }
-        return blocking(move || service(json!({"op": "create", "resume": id, "cols": cols, "rows": rows}))).await;
+        return blocking(move || {
+            let home = dirs::home_dir().ok_or("Home directory unavailable")?;
+            service(harness::resume_request(&config_dir()?, &home, &id, cols, rows))
+        })
+        .await;
     }
     let dir = dunce::canonicalize(&cwd).map_err(|e| format!("{cwd}: {e}"))?;
     if !dir.is_dir() {

@@ -296,7 +296,7 @@ fn checked(l: &super::super::Launch) -> Result<(), String> {
 /// - below a delivering lead (MCR-136), the push and merge denies the
 ///   lead's executors get (`profiles::NO_DELIVERY_DENIES`: from the
 ///   harness for a session that works for such a lead, bare or custom,
-///   `Launch::below_delivering_lead`, or lowered into the profile by
+///   `Launch::below_delivering_lead` through `line_profile`, or lowered into the profile by
 ///   `lower_of`) deny those commands in `bash` and `shell`, after `*`
 ///   (`shell_pattern`; the probe denied `git push --force*` so).
 ///   Best-effort, as every deny rule: the boundary is branch protection.
@@ -331,11 +331,7 @@ pub fn permission(l: &super::super::Launch) -> Value {
     };
     // In this order too: the commands denied after `*` (serde_json orders
     // the keys, and `*` sorts before every pattern here)
-    let mut rules: Vec<String> = l.line_profile().map(|p| p.tools.deny.clone()).unwrap_or_default();
-    if l.below_delivering_lead {
-        rules.extend(crate::profiles::NO_DELIVERY_DENIES.iter().map(|r| r.to_string()));
-    }
-    let denied: Vec<String> = rules.iter().filter_map(|r| shell_pattern(r)).collect();
+    let denied: Vec<String> = l.line_profile().map(|p| p.tools.deny.iter().filter_map(|r| shell_pattern(r)).collect()).unwrap_or_default();
     let shell = if denied.is_empty() {
         json!("ask")
     } else {
