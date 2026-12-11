@@ -48,8 +48,9 @@ const MAX_DEPTH: usize = 5;
 pub(crate) const MAX_EXECUTORS: usize = 12;
 /// How often a bind decides again when the record it decided on changed under it (MCR-446)
 const BIND_TRIES: usize = 3;
-/// How long `bind` waits, under the launches' lock, for the runner's whole
-/// answer on whether both ends still run (MCR-446)
+/// How long `bind` waits for the runner's answer on whether both ends still
+/// run: the connect before the launches' lock, and the request and the whole
+/// list under it, together (MCR-446)
 const BIND_LIST_WAIT: Duration = Duration::from_secs(2);
 /// Open waits one session may have registered, and waits kept in all
 const MAX_OPEN_WAITS: usize = 10;
@@ -5197,24 +5198,29 @@ impl Harness {
         }
     }
 
-    /// The runner's session list, whole by `deadline`: the connect, the
-    /// request and the whole reply (`ipc`'s deadline helpers). `bind` asks it
-    /// under the launches' lock, so a runner whose queue is full (Linux), or
-    /// that answers a little at a time, holds that lock until the deadline
-    /// and no longer; the time running out is a refusal (MCR-446, review
-    /// round 1 of #105, P2-2). Windows' connect has no deadline (`ipc::connect_by`)
-    fn runner_list_by(&self, deadline: Instant) -> Result<Vec<Value>, String> {
-        let mut stream = ipc::connect_by(&runner_socket(&self.dir), deadline).map_err(|e| format!("Runner unavailable: {e}"))?;
+    /// The runner's session list on `stream`, a connection to it already
+    /// made, whole by `deadline`: the request and the whole reply (`ipc`'s
+    /// deadline helpers). `bind` asks it under the launches' lock, so a
+    /// runner that answers a little at a time holds that lock until the
+    /// deadline and no longer, and a whole answer read or decoded after the
+    /// deadline is late as well; the time running out is a refusal (MCR-446,
+    /// review rounds 1 and 2 of #105, P2-2 and P3)
+    fn runner_list_on(&self, mut stream: Stream, deadline: Instant) -> Result<Vec<Value>, String> {
         ipc::write_line_by(&mut stream, &json!({"op": "list"}), deadline).map_err(|e| format!("Runner: {e}"))?;
         let line = ipc::read_buffered_line_by(&mut BufReader::new(stream), deadline, 64 * 1024 * 1024).map_err(|e| format!("Runner: {e}"))?;
         let mut reply: Value = serde_json::from_slice(&line).map_err(|_| "Invalid runner reply")?;
         if let Some(e) = reply["error"].as_str() {
             return Err(e.to_string());
         }
-        match reply["sessions"].take() {
-            Value::Array(sessions) => Ok(sessions),
-            _ => Err("The runner did not return its session list".into()),
+        let Value::Array(sessions) = reply["sessions"].take() else {
+            return Err("The runner did not return its session list".into());
+        };
+        #[cfg(test)]
+        self.bind_step("listed");
+        if Instant::now() >= deadline {
+            return Err(format!("Runner: {}", ipc::LATE));
         }
+        Ok(sessions)
     }
 
     /// A session with a managed worktree whose process the runner says has
@@ -7099,7 +7105,8 @@ impl Harness {
     /// notices go out after the lock is let go of.
     /// What the decision was made on is asked again under that lock: both
     /// ends still running, of the runner alone (an ended session keeps its
-    /// record) and whole by `BIND_LIST_WAIT` or refused (`runner_list_by`),
+    /// record) and whole by `BIND_LIST_WAIT` or refused, its connection made
+    /// before that lock (`runner_list_on`),
     /// and the child's record with the same pin. A launch under
     /// way has its session listed before its record is written, so a bind
     /// that came in between decided on no pin; it decides again, at most
@@ -7129,8 +7136,18 @@ impl Harness {
             }
             #[cfg(test)]
             self.bind_step("decided");
+            // The connection to the runner is made before the launches' lock:
+            // on Windows a connect has no deadline (`ipc::connect_by`), and the
+            // lock's holder waits for nothing unbounded. Under it the request
+            // and the whole list get what the connect left of `BIND_LIST_WAIT`;
+            // nothing is asked again there (review round 2 of #105, P2)
+            let begun = Instant::now();
+            #[cfg(test)]
+            self.bind_step("connect");
+            let stream = ipc::connect_by(&runner_socket(&self.dir), begun + BIND_LIST_WAIT).map_err(|e| format!("Runner unavailable: {e}"))?;
+            let left = BIND_LIST_WAIT.saturating_sub(begun.elapsed());
             let _lifecycle = lock(&self.worktree_lifecycle);
-            let listed = self.runner_list_by(Instant::now() + BIND_LIST_WAIT)?;
+            let listed = self.runner_list_on(stream, Instant::now() + left)?;
             let running = |id: &str| listed.iter().any(|s| s["exit"].is_null() && s["id"] == id);
             if let Some(gone) = std::iter::once(child).chain(supervisor).find(|id| !running(id)) {
                 return Err(format!("No running session {gone}"));
@@ -13716,6 +13733,86 @@ mod tests {
         stop_test_runner(&dir, server);
     }
 
+    /// Review round 2 of #105, P2: `bind` makes its connection to the runner
+    /// before the launches' lock (on Windows a connect has no deadline): a
+    /// connect that stalls holds that lock against no other launch, and once
+    /// it has used up `BIND_LIST_WAIT` the bind is refused, the relation as
+    /// it was. P3: a whole, valid list accepted only after the deadline is
+    /// late as well. Each stall is a hook at its step (`connect`, `listed`)
+    #[test]
+    fn a_bind_connects_before_the_launches_lock_and_takes_no_late_list() {
+        let dir = socket_test_dir("bind-connect-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = Listener::bind(dir.join("runner.sock")).unwrap();
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                // A bind refused before its request lets go of its connection unasked
+                if BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).is_err() || line.is_empty() {
+                    continue;
+                }
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let out = match req["op"].as_str().unwrap() {
+                    "stop-test" => break,
+                    "hello" => json!({"protocol": runner::PROTOCOL}),
+                    "write" | "forget" => json!({}),
+                    "snapshot" => json!({"ok": true, "len": 0}),
+                    "list" => json!({"sessions": [
+                        {"id": "up", "cwd": "/tmp", "meta": {"profile": "claude"}},
+                        {"id": "child", "cwd": "/tmp", "meta": {"profile": "claude"}}
+                    ]}),
+                    other => panic!("unexpected runner call {other}"),
+                };
+                writeln!(stream, "{out}").unwrap();
+            }
+        });
+        let h = Harness::open(&dir);
+        h.update(|s| {
+            for id in ["up", "child"] {
+                s.sessions.insert(id.into(), Tracked { profile: "claude".into(), state: "idle".into(), ..Tracked::default() });
+            }
+        });
+        // A connect that stalls, past the whole budget
+        let (stalled, stall) = std::sync::mpsc::channel();
+        let (go, going) = std::sync::mpsc::channel::<()>();
+        let (stalled, going) = (Mutex::new(stalled), Mutex::new(going));
+        *lock(&h.bind_step) = Some(Arc::new(move |_: &Harness, step: &str| {
+            if step == "connect" {
+                let _ = lock(&stalled).send(());
+                let _ = lock(&going).recv_timeout(Duration::from_secs(10));
+                std::thread::sleep(BIND_LIST_WAIT);
+            }
+        }));
+        std::thread::scope(|scope| {
+            let h = &h;
+            let binding = scope.spawn(move || h.bind("child", Some("up")));
+            stall.recv_timeout(Duration::from_secs(10)).expect("the bind reached its connect");
+            // What another launch takes first, while that connect waits
+            let free = h.worktree_lifecycle.try_lock().is_ok();
+            let _ = go.send(());
+            assert!(free, "the bind holds the launches' lock while it connects to the runner");
+            let told = binding.join().unwrap();
+            assert!(told.as_ref().is_err_and(|e| e.ends_with(ipc::LATE)), "a bind went on after its connect used up the budget: {told:?}");
+        });
+        assert!(lock(&h.store).sessions["child"].supervisor.is_none());
+
+        // A whole, valid list, accepted after the deadline
+        *lock(&h.bind_step) = Some(Arc::new(|_: &Harness, step: &str| {
+            if step == "listed" {
+                std::thread::sleep(BIND_LIST_WAIT);
+            }
+        }));
+        assert_eq!(h.bind("child", Some("up")).unwrap_err(), format!("Runner: {}", ipc::LATE));
+        assert!(lock(&h.store).sessions["child"].supervisor.is_none());
+        *lock(&h.bind_step) = None;
+        h.bind("child", Some("up")).unwrap();
+        assert_eq!(lock(&h.store).sessions["child"].supervisor.as_deref(), Some("up"));
+        let mut stream = Stream::connect(dir.join("runner.sock")).unwrap();
+        writeln!(stream, "{}", json!({"op": "stop-test"})).unwrap();
+        server.join().unwrap();
+    }
+
     /// MCR-136 review 17005 P1: an executor never delivers, whoever starts it.
     /// A creator without a profile, the Supervisor's session_create for
     /// another session, a bind and a restart all keep delivery for a lead
@@ -13735,46 +13832,66 @@ mod tests {
         let hung_up: Arc<Mutex<std::collections::BTreeSet<String>>> = Arc::default();
         // The sessions a part of the test is done with end, so the live ones stay below the harness's limit
         let ended = hung_up.clone();
+        // Each connection on a thread of its own, as the runner's: a bind
+        // connects before the launches' lock and asks once it holds it, while
+        // the launch under way asks the runner too (#105 round 2, P2)
+        let (stop, path) = (Arc::new(std::sync::atomic::AtomicBool::new(false)), dir.join("runner.sock"));
         let server = std::thread::spawn(move || {
+            let mut connections = Vec::new();
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
-                let mut line = String::new();
-                BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
-                let req: Value = serde_json::from_str(&line).unwrap();
-                let out = match req["op"].as_str().unwrap() {
-                    "stop-test" => break,
-                    "hello" => json!({"protocol": runner::PROTOCOL}),
-                    "spawn" => {
-                        seen.lock().unwrap().push(req.clone());
-                        json!({})
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let (seen, hung_up, folder, stop, path) = (seen.clone(), hung_up.clone(), folder.clone(), stop.clone(), path.clone());
+                connections.push(std::thread::spawn(move || {
+                    let mut line = String::new();
+                    if BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).is_err() || line.is_empty() {
+                        return;
                     }
-                    "write" | "forget" => json!({}),
-                    "signal" => {
-                        hung_up.lock().unwrap().insert(req["id"].as_str().unwrap().to_string());
-                        json!({})
-                    }
-                    "snapshot" => json!({"ok": true, "len": 0}),
-                    "list" => {
-                        let mut sessions = vec![
-                            json!({"id": "root", "cwd": folder, "meta": {"profile": "claude", "role": "supervisor"}}),
-                            json!({"id": "bare", "cwd": folder, "meta": {"profile": "claude"}}),
-                            json!({"id": "dlead", "cwd": folder, "meta": {"profile": "claude"}}),
-                            // Ended already, so a restart starts it again without a hangup
-                            json!({"id": "old", "cwd": folder, "exit": 0, "meta": {"profile": "claude"}}),
-                        ];
-                        let gone = hung_up.lock().unwrap().clone();
-                        sessions.extend(seen.lock().unwrap().iter().map(|r| {
-                            let mut s = json!({"id": r["id"], "cwd": r["cwd"], "meta": r["meta"]});
-                            if gone.contains(r["id"].as_str().unwrap()) {
-                                s["exit"] = json!(0);
-                            }
-                            s
-                        }));
-                        json!({ "sessions": sessions })
-                    }
-                    other => panic!("unexpected runner call {other}"),
-                };
-                writeln!(stream, "{out}").unwrap();
+                    let req: Value = serde_json::from_str(&line).unwrap();
+                    let out = match req["op"].as_str().unwrap() {
+                        "stop-test" => {
+                            stop.store(true, Ordering::SeqCst);
+                            drop(Stream::connect(&path));
+                            return;
+                        }
+                        "hello" => json!({"protocol": runner::PROTOCOL}),
+                        "spawn" => {
+                            seen.lock().unwrap().push(req.clone());
+                            json!({})
+                        }
+                        "write" | "forget" => json!({}),
+                        "signal" => {
+                            hung_up.lock().unwrap().insert(req["id"].as_str().unwrap().to_string());
+                            json!({})
+                        }
+                        "snapshot" => json!({"ok": true, "len": 0}),
+                        "list" => {
+                            let mut sessions = vec![
+                                json!({"id": "root", "cwd": folder, "meta": {"profile": "claude", "role": "supervisor"}}),
+                                json!({"id": "bare", "cwd": folder, "meta": {"profile": "claude"}}),
+                                json!({"id": "dlead", "cwd": folder, "meta": {"profile": "claude"}}),
+                                // Ended already, so a restart starts it again without a hangup
+                                json!({"id": "old", "cwd": folder, "exit": 0, "meta": {"profile": "claude"}}),
+                            ];
+                            let gone = hung_up.lock().unwrap().clone();
+                            sessions.extend(seen.lock().unwrap().iter().map(|r| {
+                                let mut s = json!({"id": r["id"], "cwd": r["cwd"], "meta": r["meta"]});
+                                if gone.contains(r["id"].as_str().unwrap()) {
+                                    s["exit"] = json!(0);
+                                }
+                                s
+                            }));
+                            json!({ "sessions": sessions })
+                        }
+                        other => panic!("unexpected runner call {other}"),
+                    };
+                    let _ = writeln!(stream, "{out}");
+                }));
+            }
+            for connection in connections {
+                connection.join().unwrap();
             }
         });
         let h = Harness::open(&dir);
@@ -14087,7 +14204,9 @@ mod tests {
             let (started_so_far, before) = (spawned.clone(), spawned.lock().unwrap().len());
             *lock(&h.bind_step) = Some(Arc::new(move |h: &Harness, step: &str| {
                 let at = (step == "commit").then(|| (h.worktree_lifecycle.try_lock().is_err(), started_so_far.lock().unwrap().len() > before));
-                let _ = lock(&stepped).send((step.to_string(), at));
+                if matches!(step, "decided" | "commit") {
+                    let _ = lock(&stepped).send((step.to_string(), at));
+                }
             }));
             let (bound, binding) = std::sync::mpsc::channel();
             let (started, launched) = std::sync::mpsc::channel();
