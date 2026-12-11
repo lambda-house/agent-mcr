@@ -703,9 +703,9 @@ pub struct Link {
     /// Hears each renewal on a worker end: whether it took its turn
     #[cfg(test)]
     ended: Mutex<Option<std::sync::mpsc::Sender<bool>>>,
-    /// The next write of the state file waits for a test's word (`hold_write`)
+    /// Named points where a test holds the next thread to come (`hold`, `gate`)
     #[cfg(test)]
-    hold_write: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    gates: Mutex<std::collections::BTreeMap<&'static str, (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
 }
 
 /// Move a state file that cannot be read out of the way, as
@@ -758,7 +758,7 @@ impl Link {
         }
         let open = Arc::new(Open::default());
         let vault = Box::new(Watched { vault, open: open.clone() });
-        let link = Self { dir: dir.to_path_buf(), frozen, names: Mutex::new(None), agent: agent(), vault, open, question_after: Mutex::new(QUESTION_AFTER), warming: std::sync::atomic::AtomicBool::new(false), warmed: AtomicU64::new(0), state: Mutex::new(state), meta: Mutex::new(None), refreshing: Mutex::new(()), keeping: Mutex::new(()), unkept: Mutex::new(None), epoch: AtomicU64::new(0), copies: AtomicU64::new(0), written: Mutex::new(0), #[cfg(test)] ended: Mutex::new(None), #[cfg(test)] hold_write: Mutex::new(None) };
+        let link = Self { dir: dir.to_path_buf(), frozen, names: Mutex::new(None), agent: agent(), vault, open, question_after: Mutex::new(QUESTION_AFTER), warming: std::sync::atomic::AtomicBool::new(false), warmed: AtomicU64::new(0), state: Mutex::new(state), meta: Mutex::new(None), refreshing: Mutex::new(()), keeping: Mutex::new(()), unkept: Mutex::new(None), epoch: AtomicU64::new(0), copies: AtomicU64::new(0), written: Mutex::new(0), #[cfg(test)] ended: Mutex::new(None), #[cfg(test)] gates: Mutex::new(Default::default()) };
         if decided {
             // Written once, so the decision is the file's from now on
             link.change(|_| {});
@@ -843,8 +843,7 @@ impl Link {
             let Ok(bytes) = serde_json::to_vec_pretty(&*state) else { return };
             (bytes, self.copies.fetch_add(1, Ordering::SeqCst) + 1)
         };
-        #[cfg(test)]
-        self.held_write();
+        self.gate("write");
         let mut written = lock(&self.written);
         if *written >= copy {
             return;
@@ -852,6 +851,7 @@ impl Link {
         // Counted as written even when the write fails, which is said: an older copy
         // that comes after must not land over what is in memory now
         *written = copy;
+        self.gate("disk");
         let tmp = self.dir.join("memory-state.json.tmp");
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
@@ -864,14 +864,39 @@ impl Link {
         }
     }
 
-    /// The next write of the state file waits until `go` is sent or dropped,
-    /// after `came` heard it come
+    /// The next thread to come to the point `at` (`gate`) waits there until
+    /// `go` is sent or dropped, after `came` heard it come. The points: "write"
+    /// (a change before it writes the state file), "disk" (the writer, before
+    /// the file is written), "tools" (`tool_list` before the list's lock),
+    /// "away" (`info` once a session's start ended), "disconnected" (a
+    /// disconnect once `keeping` is let go), "kept" (a renewal once `keeping`
+    /// is let go)
     #[cfg(test)]
-    fn hold_write(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    pub(crate) fn hold(&self, at: &'static str) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
         let (came, heard) = std::sync::mpsc::channel();
         let (go, wait) = std::sync::mpsc::channel();
-        *lock(&self.hold_write) = Some((came, wait));
+        lock(&self.gates).insert(at, (came, wait));
         (heard, go)
+    }
+
+    /// A point a test may hold a thread at (`hold`); nothing outside tests
+    fn gate(&self, at: &'static str) {
+        #[cfg(test)]
+        {
+            let held = lock(&self.gates).remove(at);
+            if let Some((came, go)) = held {
+                let _ = came.send(());
+                let _ = go.recv_timeout(tests::HEARD);
+            }
+        }
+        #[cfg(not(test))]
+        let _ = at;
+    }
+
+    /// A change of the state as a test makes it
+    #[cfg(test)]
+    fn set(&self, with: impl FnOnce(&mut State)) {
+        self.change(with);
     }
 
     /// A renewal on a worker ended, having taken its turn or not
@@ -879,15 +904,6 @@ impl Link {
     fn renewal_ended(&self, took: bool) {
         if let Some(ended) = lock(&self.ended).as_ref() {
             let _ = ended.send(took);
-        }
-    }
-
-    #[cfg(test)]
-    fn held_write(&self) {
-        let held = lock(&self.hold_write).take();
-        if let Some((came, go)) = held {
-            let _ = came.send(());
-            let _ = go.recv_timeout(tests::HEARD);
         }
     }
 
@@ -1215,6 +1231,7 @@ impl Link {
                 renewed
             })
         };
+        self.gate("kept");
         match kept {
             Some(renewed) => {
                 let unwritten = match (&renewed.rotation, &renewed.access) {
@@ -1615,6 +1632,7 @@ impl Backend for RemoteMcp {
             }
         }
         let found = self.start(epoch, &mut until);
+        self.link.gate("away");
         *lock(&self.away) = match &found {
             Err(fail @ (Fail::Unreachable(_) | Fail::KeychainQuestion)) => Some((Instant::now(), fail.clone())),
             _ => None,
@@ -2196,6 +2214,7 @@ impl Memory {
             });
             (held, removed)
         };
+        link.gate("disconnected");
         // The tool list is not touched (MCR-432): it carries the sign-in it was listed
         // under, which ended above, so nothing listed before is served again
         self.backend.reset();
@@ -2237,6 +2256,7 @@ impl Memory {
     /// The tools of the connected memory, asked at most once a minute.
     fn tool_list(&self) -> Result<Value, Fail> {
         let epoch = self.link.epoch();
+        self.link.gate("tools");
         if let Some((listed, at, tools)) = lock(&self.tools).as_ref() {
             if *listed == epoch && at.elapsed() < TOOLS_FRESH {
                 return Ok(tools.clone());
@@ -2475,6 +2495,8 @@ pub(crate) mod tests {
         hold_refusal: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
         /// Calls of this tool are answered HTTP 503, as by a service that is away
         fail_tool: Option<String>,
+        /// `initialize` is answered HTTP 503, as by a service that is away
+        fail_init: bool,
         /// The next call of one tool is answered as it arrives, and the answer given only once let go (`Rig::hold_tool`)
         hold_tool: Option<(String, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     }
@@ -2574,6 +2596,9 @@ pub(crate) mod tests {
                     return res(404, Value::Null);
                 }
                 if w.list_fails && method == "tools/list" {
+                    return res(503, Value::Null);
+                }
+                if method == "initialize" && w.fail_init {
                     return res(503, Value::Null);
                 }
                 if method == "tools/call" && w.fail_tool.is_some() && message["params"]["name"].as_str() == w.fail_tool.as_deref() {
@@ -3051,7 +3076,7 @@ pub(crate) mod tests {
         }
         /// Renew the access token now, through a call.
         fn renew(&self) {
-            self.memory.link.change(|s| s.access_expires = 1);
+            self.memory.link.set(|s| s.access_expires = 1);
             let told = self.call("clock", json!({}));
             assert_eq!(told["result"]["isError"], false, "{told}");
         }
@@ -3305,7 +3330,7 @@ pub(crate) mod tests {
         assert!(rig.memory.connect(Some("someone else"), None).is_err());
         assert_eq!(lock(&rig.world).registered.len(), 1);
         // A renewal keeps it
-        rig.memory.link.change(|s| s.access_expires = 1);
+        rig.memory.link.set(|s| s.access_expires = 1);
         assert_eq!(rig.call("clock", json!({}))["result"]["isError"], false);
         assert_eq!(lock(&rig.world).count("POST /oauth/token"), 2);
         assert_eq!(rig.memory.status()["clientName"], "Agent MCR (tim)");
@@ -3361,7 +3386,7 @@ pub(crate) mod tests {
         lock(&rig.world).who = json!({"organisation": "Acme", "person": "Ada"});
         rig.sign_in();
         lock(&rig.world).token_error = Some((400, "invalid_grant"));
-        rig.memory.link.change(|s| s.access_expires = 1);
+        rig.memory.link.set(|s| s.access_expires = 1);
         rig.call("clock", json!({}));
         assert_eq!(rig.state(), "signed_out");
         assert!(!rig.visible().contains("Acme"), "{}", rig.visible());
@@ -3690,7 +3715,7 @@ pub(crate) mod tests {
     #[test]
     fn a_token_about_to_run_out_is_renewed_before_the_call() {
         let rig = Rig::signed_in();
-        rig.memory.link.change(|s| s.access_expires = now_ms() + 1000);
+        rig.memory.link.set(|s| s.access_expires = now_ms() + 1000);
         rig.call("clock", json!({}));
         let world = lock(&rig.world);
         assert_eq!((world.count("POST /oauth/token"), world.issued), (2, 2));
@@ -3780,7 +3805,7 @@ pub(crate) mod tests {
     fn a_vault_that_cannot_be_read_does_not_cost_the_sign_in() {
         let rig = Rig::signed_in();
         // The token is due for renewal, and the vault is locked
-        rig.memory.link.change(|s| s.access_expires = now_ms() + 1000);
+        rig.memory.link.set(|s| s.access_expires = now_ms() + 1000);
         let locked = Unavailable("the vault is locked");
         rig.vault.refuse(Some(locked));
         let told = rig.call("clock", json!({}));
@@ -3964,7 +3989,7 @@ pub(crate) mod tests {
         let rig = Rig::signed_in();
         let memory = Memory::tuned(&rig.dir, Box::new(rig.vault.clone()), |remote| RemoteMcp { quick: Duration::from_millis(300), ..remote });
         // Due: the session's start renews the token, on a worker, as its time is short
-        memory.link.change(|s| s.access_expires = 1);
+        memory.link.set(|s| s.access_expires = 1);
         let renewals = || lock(&rig.world).count("POST /oauth/token");
         let before = renewals();
         let turn = lock(&memory.link.refreshing);
@@ -4180,7 +4205,7 @@ pub(crate) mod tests {
     #[test]
     fn a_question_that_was_refused_says_that_it_asks_again() {
         let rig = Rig::signed_in();
-        rig.memory.link.change(|s| s.access_expires = now_ms() + 1000);
+        rig.memory.link.set(|s| s.access_expires = now_ms() + 1000);
         rig.vault.refuse(Some(vault::KEYCHAIN_REFUSED));
         let told = rig.call("clock", json!({}));
         let text = "macOS did not let Agent MCR read its stored sign-in. If you chose Deny, it asks again the next time memory is used.";
@@ -4203,7 +4228,7 @@ pub(crate) mod tests {
         for rotation in [true, false] {
             let rig = Rig::signed_in();
             lock(&rig.world).no_rotation = !rotation;
-            rig.memory.link.change(|s| s.access_expires = now_ms() + 1000);
+            rig.memory.link.set(|s| s.access_expires = now_ms() + 1000);
             rig.vault.refuse_set("access.2", Some(Unavailable("the vault is locked")));
             assert_eq!(rig.call("clock", json!({}))["result"]["isError"], false);
             assert_eq!(rig.state(), "connected");
@@ -4247,7 +4272,7 @@ pub(crate) mod tests {
     #[test]
     fn a_rotated_refresh_token_the_vault_did_not_keep_is_held_and_written_again() {
         let rig = Rig::signed_in();
-        rig.memory.link.change(|s| s.access_expires = now_ms() + 1000);
+        rig.memory.link.set(|s| s.access_expires = now_ms() + 1000);
         rig.vault.refuse_set("refresh.2", Some(Unavailable("the vault is locked")));
         assert_eq!(rig.call("clock", json!({}))["result"]["isError"], false);
         assert_eq!(rig.state(), "connected");
@@ -4258,7 +4283,7 @@ pub(crate) mod tests {
         let text = rig.memory.status()["problem"]["text"].as_str().unwrap().to_string();
         assert!(text.contains("calls go through") && text.contains("held in memory only") && text.contains("connected again"), "{text}");
         // The next renewal sends the held token, not the spent one, and holds the next
-        rig.memory.link.change(|s| s.access_expires = now_ms() + 1000);
+        rig.memory.link.set(|s| s.access_expires = now_ms() + 1000);
         assert_eq!(rig.call("clock", json!({}))["result"]["isError"], false);
         assert_eq!(lock(&rig.world).spent, ["refresh-secret-1", "refresh-secret-2"]);
         assert_eq!(rig.state(), "connected");
@@ -4273,7 +4298,7 @@ pub(crate) mod tests {
 
         // A disconnect while one is held revokes the held one: it is the grant's live token
         let rig = Rig::signed_in();
-        rig.memory.link.change(|s| s.access_expires = now_ms() + 1000);
+        rig.memory.link.set(|s| s.access_expires = now_ms() + 1000);
         rig.vault.refuse_set("refresh.2", Some(Unavailable("the vault is locked")));
         rig.call("clock", json!({}));
         assert_eq!(rig.memory.disconnect()["state"], "disconnected");
@@ -4288,7 +4313,7 @@ pub(crate) mod tests {
         let rig = Rig::signed_in();
         rig.vault.set("meta.2", "{not json").unwrap();
         let again = Memory::with(&rig.dir, Box::new(rig.vault.clone()), None);
-        again.link.change(|s| s.access_expires = now_ms() + 1000);
+        again.link.set(|s| s.access_expires = now_ms() + 1000);
         let told = again.handle(&Ok("s1".into()), &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "clock", "arguments": {}}})).unwrap();
         assert_eq!(told["result"]["content"][0]["text"], Fail::Unusable.text());
         assert_eq!(again.status()["state"], "connected");
@@ -4307,7 +4332,7 @@ pub(crate) mod tests {
     #[test]
     fn a_description_the_vault_says_it_does_not_hold_ends_the_sign_in() {
         let rig = Rig::signed_in();
-        rig.memory.link.change(|s| s.access_expires = now_ms() + 1000);
+        rig.memory.link.set(|s| s.access_expires = now_ms() + 1000);
         rig.vault.delete("meta.2").unwrap();
         *lock(&rig.memory.link.meta) = None;
         assert_eq!(rig.call("clock", json!({}))["result"]["content"][0]["text"], Fail::SignedOut.text());
@@ -4318,7 +4343,7 @@ pub(crate) mod tests {
     #[test]
     fn a_grant_the_vault_says_it_does_not_hold_is_over() {
         let rig = Rig::signed_in();
-        rig.memory.link.change(|s| s.access_expires = now_ms() + 1000);
+        rig.memory.link.set(|s| s.access_expires = now_ms() + 1000);
         rig.vault.delete("refresh.2").unwrap();
         assert_eq!(rig.call("clock", json!({}))["result"]["content"][0]["text"], Fail::SignedOut.text());
         assert_eq!(rig.state(), "signed_out");
@@ -4537,10 +4562,10 @@ pub(crate) mod tests {
     #[test]
     fn a_state_write_that_stalls_holds_no_reader() {
         let rig = Arc::new(Rig::signed_in());
-        let (came, go) = rig.memory.link.hold_write();
+        let (came, go) = rig.memory.link.hold("write");
         let writing = {
             let rig = rig.clone();
-            std::thread::spawn(move || rig.memory.link.change(|s| s.problem = Some(Problem { kind: "unreachable".into(), text: "away".into(), at: 1 })))
+            std::thread::spawn(move || rig.memory.link.set(|s| s.problem = Some(Problem { kind: "unreachable".into(), text: "away".into(), at: 1 })))
         };
         came.recv_timeout(HEARD).expect("came: never heard");
         let (done, answered) = std::sync::mpsc::channel();
@@ -4567,17 +4592,17 @@ pub(crate) mod tests {
     #[test]
     fn a_later_state_is_not_written_over_by_an_earlier_one() {
         let rig = Arc::new(Rig::signed_in());
-        let (came, go) = rig.memory.link.hold_write();
+        let (came, go) = rig.memory.link.hold("write");
         let first = {
             let rig = rig.clone();
-            std::thread::spawn(move || rig.memory.link.change(|s| s.since = 1))
+            std::thread::spawn(move || rig.memory.link.set(|s| s.since = 1))
         };
         came.recv_timeout(HEARD).expect("came: never heard");
         let (done, changed) = std::sync::mpsc::channel();
         let second = {
             let rig = rig.clone();
             std::thread::spawn(move || {
-                rig.memory.link.change(|s| s.since = 2);
+                rig.memory.link.set(|s| s.since = 2);
                 let _ = done.send(());
             })
         };
@@ -4638,12 +4663,12 @@ pub(crate) mod tests {
     #[test]
     fn a_warning_set_while_a_call_clears_the_earlier_trouble_stays() {
         let rig = Arc::new(Rig::signed_in());
-        rig.memory.link.change(|s| s.problem = Some(Problem { kind: "unreachable".into(), text: "away".into(), at: 1 }));
+        rig.memory.link.set(|s| s.problem = Some(Problem { kind: "unreachable".into(), text: "away".into(), at: 1 }));
         let meanwhile = rig.clone();
         *lock(&rig.memory.before_clear) = Some(Box::new(move || {
             // Another call renews, and the vault does not keep the rotated token
             meanwhile.vault.refuse_set("refresh.2", Some(Unavailable("the Keychain is locked")));
-            meanwhile.memory.link.change(|s| s.access_expires = 1);
+            meanwhile.memory.link.set(|s| s.access_expires = 1);
             assert_eq!(meanwhile.call("clock", json!({}))["result"]["isError"], false);
         }));
         assert_eq!(rig.call("clock", json!({}))["result"]["isError"], false);
@@ -4666,7 +4691,7 @@ pub(crate) mod tests {
         rig.memory.disconnect();
         rig.sign_in();
         let trouble = Problem { kind: "unreachable".into(), text: "B's own".into(), at: 1 };
-        rig.memory.link.change(|s| s.problem = Some(trouble.clone()));
+        rig.memory.link.set(|s| s.problem = Some(trouble.clone()));
         go.send(()).unwrap();
         assert_eq!(caller.join().unwrap()["result"]["isError"], false);
         assert_eq!(rig.memory.link.snapshot().problem, Some(trouble));
@@ -4853,7 +4878,7 @@ pub(crate) mod tests {
     #[test]
     fn a_slow_renewal_does_not_hold_a_start_up_and_is_not_cut_short() {
         let rig = Rig::signed_in();
-        rig.memory.link.change(|s| s.access_expires = 1);
+        rig.memory.link.set(|s| s.access_expires = 1);
         lock(&rig.world).token_slow = AT_START * 3;
         let started = Instant::now();
         let hello = rig.ask("initialize", json!({}));
@@ -4919,7 +4944,7 @@ pub(crate) mod tests {
         let base = lock(&rig.world).base.clone();
         rig.vault.set("meta.2", &json!({"resource": format!("{base}/mcp"), "issuer": base, "authorizationEndpoint": format!("{base}/authorize"), "tokenEndpoint": format!("{other}/oauth/token"), "registrationEndpoint": format!("{base}/oauth/register")}).to_string()).unwrap();
         let again = Memory::with(&rig.dir, Box::new(rig.vault.clone()), None);
-        again.link.change(|s| s.access_expires = 1);
+        again.link.set(|s| s.access_expires = 1);
         let told = again.handle(&Ok("s1".into()), &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "clock", "arguments": {}}})).unwrap();
         assert_eq!(told["result"]["content"][0]["text"], Fail::Unusable.text());
         assert_eq!((again.status()["state"].as_str(), again.status()["problem"]["kind"].as_str()), (Some("connected"), Some("sign_in_unusable")));
@@ -5204,7 +5229,7 @@ pub(crate) mod tests {
         state["vaultNames"] = json!(0);
         std::fs::write(rig.dir.join("memory-state.json"), state.to_string()).unwrap();
         let again = Memory::with(&rig.dir, Box::new(rig.vault.clone()), None);
-        again.link.change(|s| s.access_expires = 1);
+        again.link.set(|s| s.access_expires = 1);
         assert_eq!(again.handle(&Ok("s1".into()), &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "clock", "arguments": {}}})).unwrap()["result"]["isError"], false);
         assert_eq!(again.status()["state"], "connected");
         let held: Vec<String> = rig.vault.0.lock().unwrap().keys().cloned().collect();
@@ -5241,7 +5266,7 @@ pub(crate) mod tests {
         rig.vault.set("access", "left-by-an-earlier-build").unwrap();
         let counted = Counted { held: rig.vault.clone(), ..Counted::default() };
         let again = Memory::with(&rig.dir, Box::new(counted.clone()), None);
-        again.link.change(|s| s.access_expires = 1);
+        again.link.set(|s| s.access_expires = 1);
         let told = again.handle(&Ok("s1".into()), &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "clock", "arguments": {}}})).unwrap();
         assert_eq!(told["result"]["content"][0]["text"], Fail::SignedOut.text());
         assert_eq!(*lock(&counted.taken), [both_sets()]);
