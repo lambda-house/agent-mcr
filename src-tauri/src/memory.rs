@@ -695,18 +695,25 @@ pub struct Link {
     /// changes nothing, once the number has moved on: nobody has to wait for
     /// a call that is under way
     epoch: AtomicU64,
-    /// The number of the last copy of the state taken for the file (`change`)
+    /// The number of the last copy of the state taken for the file (`change`),
+    /// raised under `state`
     copies: AtomicU64,
-    /// Held while the state file is written, never with `state`: the number of
-    /// the copy written last. Only writers of the file wait for the disk
-    written: Mutex<u64>,
+    /// Who writes the state file and what it holds (`write`). Held only for
+    /// a moment, never across the disk and never with `state`
+    writer: Mutex<Writer>,
+    /// Heard when a write of the state file ends
+    wrote: std::sync::Condvar,
     /// Hears each renewal on a worker end: whether it took its turn
     #[cfg(test)]
     ended: Mutex<Option<std::sync::mpsc::Sender<bool>>>,
     /// Named points where a test holds the next thread to come (`hold`, `gate`)
     #[cfg(test)]
-    gates: Mutex<std::collections::BTreeMap<&'static str, (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    gates: Mutex<std::collections::BTreeMap<&'static str, Gate>>,
 }
+
+/// A point a test holds a thread at (`Link::hold`): the word that one came, the wait for the go
+#[cfg(test)]
+type Gate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 
 /// Move a state file that cannot be read out of the way, as
 /// `memory-state.unread-<date>-<time>.json` beside it, as the harness does
@@ -721,6 +728,32 @@ fn keep_aside(file: &Path) -> bool {
             true
         }
         Err(_) => false,
+    }
+}
+
+/// The state file's writer (`Link::write`)
+#[derive(Default)]
+struct Writer {
+    /// A write is under way: whoever holds it writes until the file holds
+    /// the latest copy, or a write fails
+    busy: bool,
+    /// The copy the file holds: raised only when a rename succeeded
+    on_disk: u64,
+    /// The last copy whose write failed, and how many writes failed
+    failed: u64,
+    failures: u64,
+}
+
+/// A change made in memory that the file may not hold yet: its copy's
+/// number, or none when nothing changed or the file is not written in this
+/// run. It reaches the file through `Link::soon` or `Link::on_disk`
+#[must_use = "a change reaches the file only through `soon` or `on_disk`"]
+struct Unwritten(Option<u64>);
+
+impl Unwritten {
+    /// This change and a later one: written when the later one is
+    fn and(self, later: Unwritten) -> Unwritten {
+        Unwritten(later.0.or(self.0))
     }
 }
 
@@ -758,10 +791,11 @@ impl Link {
         }
         let open = Arc::new(Open::default());
         let vault = Box::new(Watched { vault, open: open.clone() });
-        let link = Self { dir: dir.to_path_buf(), frozen, names: Mutex::new(None), agent: agent(), vault, open, question_after: Mutex::new(QUESTION_AFTER), warming: std::sync::atomic::AtomicBool::new(false), warmed: AtomicU64::new(0), state: Mutex::new(state), meta: Mutex::new(None), refreshing: Mutex::new(()), keeping: Mutex::new(()), unkept: Mutex::new(None), epoch: AtomicU64::new(0), copies: AtomicU64::new(0), written: Mutex::new(0), #[cfg(test)] ended: Mutex::new(None), #[cfg(test)] gates: Mutex::new(Default::default()) };
+        let link = Self { dir: dir.to_path_buf(), frozen, names: Mutex::new(None), agent: agent(), vault, open, question_after: Mutex::new(QUESTION_AFTER), warming: std::sync::atomic::AtomicBool::new(false), warmed: AtomicU64::new(0), state: Mutex::new(state), meta: Mutex::new(None), refreshing: Mutex::new(()), keeping: Mutex::new(()), unkept: Mutex::new(None), epoch: AtomicU64::new(0), copies: AtomicU64::new(0), writer: Mutex::new(Writer::default()), wrote: std::sync::Condvar::new(), #[cfg(test)] ended: Mutex::new(None), #[cfg(test)] gates: Mutex::new(Default::default()) };
         if decided {
             // Written once, so the decision is the file's from now on
-            link.change(|_| {});
+            let decided = link.change(|_| {});
+            link.on_disk(decided);
         }
         link
     }
@@ -813,55 +847,119 @@ impl Link {
             },
             Some(_) => {
                 if lock(&self.state).address.is_none() {
-                    self.change(|s| s.address = s.address.take().or_else(|| Some(LEGACY_ADDRESS.to_string())));
+                    let filled = self.change(|s| s.address = s.address.take().or_else(|| Some(LEGACY_ADDRESS.to_string())));
+                    self.soon(filled);
                 }
                 Ok(Some(LEGACY_ADDRESS.to_string()))
             }
         }
     }
 
-    /// Change the state, then write it to the file. The state's lock is let go
-    /// before the write (comment 19238 on MCR-434): what reads the state (every
-    /// agent frame, the status, the Work pane) waits for no disk. Each copy is
-    /// numbered under that lock and written under `written`, and one older than
-    /// the copy written last is not written: the file ends with the last change
-    fn change(&self, with: impl FnOnce(&mut State)) {
+    /// Change the state in memory, under `state`, and number the copy the
+    /// file is to hold (`Unwritten`). What reads the state (every agent frame,
+    /// the status, the Work pane) waits for no disk (comment 19238 on MCR-434)
+    fn change(&self, with: impl FnOnce(&mut State)) -> Unwritten {
         self.change_if(|state| {
             with(state);
             true
-        });
+        })
     }
 
     /// `change`, when `with` says it changed something: a look at the state and
     /// the change it decides are one step
-    fn change_if(&self, with: impl FnOnce(&mut State) -> bool) {
-        let (bytes, copy) = {
-            let mut state = lock(&self.state);
-            if !with(&mut state) || self.frozen {
-                return;
-            }
-            let Ok(bytes) = serde_json::to_vec_pretty(&*state) else { return };
-            (bytes, self.copies.fetch_add(1, Ordering::SeqCst) + 1)
-        };
-        self.gate("write");
-        let mut written = lock(&self.written);
-        if *written >= copy {
-            return;
+    fn change_if(&self, with: impl FnOnce(&mut State) -> bool) -> Unwritten {
+        let mut state = lock(&self.state);
+        if !with(&mut state) || self.frozen {
+            return Unwritten(None);
         }
-        // Counted as written even when the write fails, which is said: an older copy
-        // that comes after must not land over what is in memory now
-        *written = copy;
-        self.gate("disk");
+        Unwritten(Some(self.copies.fetch_add(1, Ordering::SeqCst) + 1))
+    }
+
+    /// Have the file hold `change`, never waiting for another writer: a write
+    /// under way looks at the state again before it ends, and writes this
+    /// one (an optional note: the operator's status, a renewal's expiry)
+    fn soon(&self, change: Unwritten) {
+        if change.0.is_some() {
+            self.write(None);
+        }
+    }
+
+    /// Have the file hold `change`, and wait until it holds it or a later
+    /// copy, or until a write of it failed: for what a restarted service
+    /// reads back (on or off, a sign-in and its end). Whether the file holds it
+    fn on_disk(&self, change: Unwritten) -> bool {
+        change.0.is_none_or(|copy| self.write(Some(copy)))
+    }
+
+    /// Write the latest state to the file, unless a write is under way. The
+    /// one under way writes until the file holds the latest copy, or a write
+    /// fails: `on_disk` counts a copy only once its rename succeeded, and a
+    /// failed write leaves it, so the next change writes the latest again
+    /// (review 19316 P2-1). `need`: the copy the caller waits for, which a
+    /// later one includes; a caller that waited for a write that failed with
+    /// it gives up (false), as on main. None never waits for another writer.
+    /// No lock is held across the disk
+    fn write(&self, need: Option<u64>) -> bool {
+        self.gate("write");
+        let mut writer = lock(&self.writer);
+        let failures = writer.failures;
+        loop {
+            if let Some(copy) = need {
+                if writer.on_disk >= copy {
+                    return true;
+                }
+                if writer.failures != failures && writer.failed >= copy {
+                    return false;
+                }
+            }
+            if !writer.busy {
+                break;
+            }
+            // The write under way takes this change along
+            if need.is_none() {
+                return true;
+            }
+            writer = self.wrote.wait(writer).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        if self.copies.load(Ordering::SeqCst) <= writer.on_disk {
+            return true;
+        }
+        writer.busy = true;
+        drop(writer);
+        loop {
+            let (bytes, copy) = {
+                let state = lock(&self.state);
+                (serde_json::to_vec_pretty(&*state).map_err(std::io::Error::from), self.copies.load(Ordering::SeqCst))
+            };
+            self.gate("disk");
+            let result = bytes.and_then(|bytes| self.put(&bytes));
+            let mut writer = lock(&self.writer);
+            match &result {
+                Ok(()) => writer.on_disk = copy,
+                Err(e) => {
+                    eprintln!("memory: the state was not written: {e}");
+                    writer.failed = copy;
+                    writer.failures += 1;
+                }
+            }
+            // A change numbered after this copy was taken found the write busy: written next
+            if result.is_err() || self.copies.load(Ordering::SeqCst) == copy {
+                writer.busy = false;
+                self.wrote.notify_all();
+                return need.is_none_or(|copy| writer.on_disk >= copy);
+            }
+        }
+    }
+
+    /// The state file, written whole beside it and renamed over it
+    fn put(&self, bytes: &[u8]) -> std::io::Result<()> {
         let tmp = self.dir.join("memory-state.json.tmp");
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
         // The config folder is user-only on Windows (`ipc::private_dir`)
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let result = options.open(&tmp).and_then(|mut f| f.write_all(&bytes)).and_then(|()| std::fs::rename(&tmp, self.dir.join("memory-state.json")));
-        if let Err(e) = result {
-            eprintln!("memory: the state was not written: {e}");
-        }
+        options.open(&tmp).and_then(|mut f| f.write_all(bytes)).and_then(|()| std::fs::rename(&tmp, self.dir.join("memory-state.json")))
     }
 
     /// The next thread to come to the point `at` (`gate`) waits there until
@@ -896,7 +994,8 @@ impl Link {
     /// A change of the state as a test makes it
     #[cfg(test)]
     fn set(&self, with: impl FnOnce(&mut State)) {
-        self.change(with);
+        let change = self.change(with);
+        self.on_disk(change);
     }
 
     /// A renewal on a worker ended, having taken its turn or not
@@ -978,13 +1077,14 @@ impl Link {
     /// `state`, which every sign-in and end of one takes after its number moved
     fn problem(&self, of: u64, fail: &Fail) {
         let problem = Problem { kind: fail.kind().into(), text: fail.text(), at: now_ms() };
-        self.change_if(|s| {
+        let noted = self.change_if(|s| {
             let ours = self.epoch() == of;
             if ours {
                 s.problem = Some(problem);
             }
             ours
         });
+        self.soon(noted);
     }
 
     /// A call under the sign-in `of` got through: the earlier trouble with the
@@ -996,7 +1096,7 @@ impl Link {
     /// from the cache asks nobody: it does not clear macOS's question while it
     /// is open (review 17872 P3-3)
     fn cleared(&self, of: u64) {
-        self.change_if(|s| {
+        let cleared = self.change_if(|s| {
             let unwritten = lock(&self.unkept).is_some() || s.access_expires == RENEW_NOW;
             let over = s.problem.as_ref().is_some_and(|p| ["unreachable", "vault_unavailable", UNSAVED, "refused"].contains(&p.kind.as_str()) || (p.kind == "keychain_question" && !self.asking()));
             let clear = self.epoch() == of && over && !unwritten;
@@ -1005,6 +1105,7 @@ impl Link {
             }
             clear
         });
+        self.soon(cleared);
     }
 
     /// Take every token out of the vault, under both sets of names, in one
@@ -1068,20 +1169,24 @@ impl Link {
     /// sign-in the caller started under: after a disconnect or a new sign-in
     /// there is nothing of the caller's to drop.
     fn signed_out(&self, epoch: u64) -> Fail {
-        let _kept = lock(&self.keeping);
-        if self.epoch() != epoch {
-            return Fail::NotConnected;
-        }
-        self.epoch.fetch_add(1, Ordering::SeqCst);
-        // What could not be removed is no longer used, and the next sign-in replaces it
-        let _ = self.forget_tokens();
-        let problem = Problem { kind: "signed_out".into(), text: Fail::SignedOut.text(), at: now_ms() };
-        self.change(|s| {
-            s.state = "signed_out".into();
-            s.access_expires = 0;
-            s.problem = Some(problem);
-            s.forget_who();
-        });
+        let ended = {
+            let _kept = lock(&self.keeping);
+            if self.epoch() != epoch {
+                return Fail::NotConnected;
+            }
+            self.epoch.fetch_add(1, Ordering::SeqCst);
+            // What could not be removed is no longer used, and the next sign-in replaces it
+            let _ = self.forget_tokens();
+            let problem = Problem { kind: "signed_out".into(), text: Fail::SignedOut.text(), at: now_ms() };
+            self.change(|s| {
+                s.state = "signed_out".into();
+                s.access_expires = 0;
+                s.problem = Some(problem);
+                s.forget_who();
+            })
+        };
+        // Written once `keeping` is let go: the disk holds up no disconnect or sign-in
+        self.on_disk(ended);
         Fail::SignedOut
     }
 
@@ -1156,7 +1261,8 @@ impl Link {
             if access { "Each call renews the sign-in until a save succeeds." } else { "Each call tries to save it again until a save succeeds." },
             if held { " Until then the renewed sign-in is held in memory only: if the Agent MCR service restarts first, memory has to be connected again." } else { "" },
         );
-        self.change(|s| s.problem = Some(Problem { kind: UNSAVED.into(), text, at: now_ms() }));
+        let noted = self.change(|s| s.problem = Some(Problem { kind: UNSAVED.into(), text, at: now_ms() }));
+        self.soon(noted);
     }
 
     /// The rotated refresh token of this sign-in that the vault did not keep
@@ -1220,7 +1326,7 @@ impl Link {
         let kept = {
             let _kept = lock(&self.keeping);
             (self.epoch() == epoch).then(|| {
-                let renewed = self.keep(&answer);
+                let (renewed, changed) = self.keep(&answer);
                 // A rotated token the vault did not keep is the one that renews next:
                 // the one in the vault is spent. Nothing is removed
                 match &renewed.rotation {
@@ -1228,9 +1334,14 @@ impl Link {
                     Rotation::Kept => *lock(&self.unkept) = None,
                     Rotation::Same => {}
                 }
-                renewed
+                (renewed, changed)
             })
         };
+        // The new expiry is written once `keeping` is let go, and waits for no other writer
+        let kept = kept.map(|(renewed, changed)| {
+            self.soon(changed);
+            renewed
+        });
         self.gate("kept");
         match kept {
             Some(renewed) => {
@@ -1271,7 +1382,7 @@ impl Link {
     /// it is the one that cannot be had again, and it is kept, or held, even
     /// when the rest of the answer cannot be used. An access token the vault
     /// did not keep is renewed at the next call (`RENEW_NOW`).
-    fn keep(&self, answer: &Value) -> Renewed {
+    fn keep(&self, answer: &Value) -> (Renewed, Unwritten) {
         let rotation = match answer["refresh_token"].as_str().filter(|t| !t.is_empty()) {
             None => Rotation::Same,
             Some(refresh) => match self.vault.set(&self.account("refresh"), refresh) {
@@ -1279,6 +1390,7 @@ impl Link {
                 Err(why) => Rotation::NotKept(refresh.to_string(), why),
             },
         };
+        let mut changed = Unwritten(None);
         let access = match answer["access_token"].as_str().filter(|t| !t.is_empty()) {
             None => Err("the authorization server sent no access token"),
             Some(_) if !answer["token_type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("bearer")) => Err("the authorization server sent a token of a kind this app does not use"),
@@ -1286,14 +1398,14 @@ impl Link {
                 let written = self.vault.set(&self.account("access"), access);
                 let expires = if written.is_ok() { answer["expires_in"].as_u64().map(|s| now_ms() + s * 1000).unwrap_or(0) } else { RENEW_NOW };
                 // Who and where with it: a renewal updates them, and an answer without them clears them
-                self.change(|s| {
+                changed = self.change(|s| {
                     s.access_expires = expires;
                     s.told(answer);
                 });
                 Ok((access.to_string(), written))
             }
         };
-        Renewed { rotation, access }
+        (Renewed { rotation, access }, changed)
     }
 }
 
@@ -1925,10 +2037,11 @@ impl Memory {
     pub fn switch(&self, on: bool) -> Value {
         // Off first, so no Connect starts between the two: in one step with a
         // Connect's start (`keeping`), which looks at it again (review 17767 P3-4)
-        {
+        let switched = {
             let _kept = lock(&self.link.keeping);
-            self.link.change(|s| s.on = Some(on));
-        }
+            self.link.change(|s| s.on = Some(on))
+        };
+        self.link.on_disk(switched);
         if !on && !self.link.snapshot().state.is_empty() {
             return self.disconnect();
         }
@@ -1964,7 +2077,8 @@ impl Memory {
         if before.state == "connecting" && before.address.as_deref() != Some(address.as_str()) {
             return Err(format!("A sign-in to {} is under way. Cancel it first", before.address.unwrap_or_default()));
         }
-        link.change(|s| s.address = Some(address.clone()));
+        let entered = link.change(|s| s.address = Some(address.clone()));
+        link.on_disk(entered);
         let until = Instant::now() + FOR_THE_APP;
         let part = name_part(&name.map(str::to_string).unwrap_or_else(|| Self::suggested(&link.snapshot())));
         let registered_as = client_name(&part);
@@ -2013,14 +2127,16 @@ impl Memory {
             if !self.on() {
                 return Err("Memory is turned off. Turn it on in Settings, Memory for agents, first".into());
             }
-            link.change(|s| {
+            let connecting = link.change(|s| {
                 s.state = "connecting".into();
                 s.problem = None;
                 s.forget_who();
                 s.name = Some(part);
             });
-            self.flow.fetch_add(1, Ordering::SeqCst) + 1
+            (self.flow.fetch_add(1, Ordering::SeqCst) + 1, connecting)
         };
+        let (flow, connecting) = flow;
+        link.on_disk(connecting);
         let me = self.clone();
         std::thread::spawn(move || {
             let link = &me.link;
@@ -2049,18 +2165,22 @@ impl Memory {
                     *lock(&link.names) = Some(NAMES_2);
                     link.vault.set(&link.account("client"), &client).map_err(kept_text)?;
                     link.keep_meta(&meta)?;
-                    let renewed = link.keep(&answer);
+                    let (renewed, changed) = link.keep(&answer);
                     if let Rotation::NotKept(_, why) = renewed.rotation {
                         return Err(kept_text(why));
                     }
                     renewed.access.map_err(str::to_string)?.1.map_err(kept_text)?;
-                    link.change(|s| {
+                    let connected = link.change(|s| {
                         s.state = "connected".into();
                         s.since = now_ms();
                         s.problem = None;
                         s.client_name = Some(registered_as);
                     });
-                    Ok(())
+                    Ok(changed.and(connected))
+                });
+                // Written once `keeping` is let go, and before the browser is told
+                let kept = kept.map(|connected| {
+                    link.on_disk(connected);
                 });
                 page(back.browser, kept.is_ok());
                 kept
@@ -2071,18 +2191,21 @@ impl Memory {
                     *lock(&me.tools) = None;
                 }
                 Err(text) => {
-                    let _kept = lock(&link.keeping);
-                    // A later sign-in or a disconnect took over: this one changes nothing
-                    if called_off() {
-                        return;
-                    }
-                    let _ = link.forget_tokens();
-                    link.change(|s| {
-                        s.state = String::new();
-                        s.access_expires = 0;
-                        s.problem = Some(Problem { kind: "sign_in".into(), text, at: now_ms() });
-                        s.forget_who();
-                    });
+                    let failed = {
+                        let _kept = lock(&link.keeping);
+                        // A later sign-in or a disconnect took over: this one changes nothing
+                        if called_off() {
+                            return;
+                        }
+                        let _ = link.forget_tokens();
+                        link.change(|s| {
+                            s.state = String::new();
+                            s.access_expires = 0;
+                            s.problem = Some(Problem { kind: "sign_in".into(), text, at: now_ms() });
+                            s.forget_who();
+                        })
+                    };
+                    link.on_disk(failed);
                 }
             }
         });
@@ -2161,7 +2284,7 @@ impl Memory {
         // (`keeping`): either it kept them and they are taken here, or it sees that
         // it was called off. Nothing here waits for a call that is under way: the
         // app waits ten seconds at most, and a renewal may take longer
-        let (held, removed) = {
+        let (held, removed, ended) = {
             let _kept = lock(&link.keeping);
             self.flow.fetch_add(1, Ordering::SeqCst);
             let was = link.epoch.fetch_add(1, Ordering::SeqCst);
@@ -2205,15 +2328,17 @@ impl Memory {
                 None => refresh,
             };
             let held = (meta, client, refresh);
-            link.change(|s| {
+            let ended = link.change(|s| {
                 s.state = String::new();
                 s.since = 0;
                 s.access_expires = 0;
                 s.problem = None;
                 s.forget_who();
             });
-            (held, removed)
+            (held, removed, ended)
         };
+        // Written once `keeping` is let go: the disk holds up no sign-in
+        link.on_disk(ended);
         link.gate("disconnected");
         // The tool list is not touched (MCR-432): it carries the sign-in it was listed
         // under, which ended above, so nothing listed before is served again
@@ -2244,11 +2369,12 @@ impl Memory {
         };
         if let Some((kind, text)) = told {
             let problem = Problem { kind: kind.into(), text, at: now_ms() };
-            link.change(|s| {
+            let told = link.change(|s| {
                 if s.state.is_empty() {
                     s.problem = Some(problem);
                 }
             });
+            link.on_disk(told);
         }
         self.status()
     }
@@ -4615,6 +4741,70 @@ pub(crate) mod tests {
         second.join().unwrap();
         assert_eq!(file(&rig.dir)["since"], 2);
         assert_eq!(rig.memory.link.snapshot().since, 2);
+    }
+
+    /// Review 19316 P2-1: a write that failed is not counted as written. The
+    /// earlier change waits before the writer; the later one's rename fails;
+    /// once the disk is back, the earlier change writes the latest state
+    #[test]
+    fn a_later_state_whose_write_failed_is_written_by_an_earlier_change() {
+        let rig = Arc::new(Rig::signed_in());
+        let path = rig.dir.join("memory-state.json");
+        let (came, go) = rig.memory.link.hold("write");
+        let first = {
+            let rig = rig.clone();
+            std::thread::spawn(move || rig.memory.link.set(|s| s.since = 1))
+        };
+        came.recv_timeout(HEARD).expect("came: never heard");
+        // The rename fails: a folder stands where the file goes
+        let before = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        rig.memory.link.set(|s| s.since = 2);
+        assert!(path.is_dir(), "the later state was written");
+        // The disk is back, with the file as it was
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, &before).unwrap();
+        go.send(()).unwrap();
+        first.join().unwrap();
+        assert_eq!(file(&rig.dir)["since"], 2);
+    }
+
+    /// Review 19316 P2-7: the Work pane's read, answered while a renewal's
+    /// write of the state file stalls, returns as on main: its note waits
+    /// for no other writer, and the stalled writer takes it along
+    #[test]
+    fn a_work_reply_does_not_wait_for_a_renewal_writing_the_state() {
+        let rig = Arc::new(Rig::signed_in());
+        rig.answer("work_show", json!({"content": [], "structuredContent": {"item": {"id": "w-1"}}, "isError": false}));
+        rig.memory.link.set(|s| s.problem = Some(Problem { kind: "unreachable".into(), text: "away".into(), at: 1 }));
+        let (came, go) = rig.hold_tool("work_show");
+        let (done, answered) = std::sync::mpsc::channel();
+        let reading = {
+            let rig = rig.clone();
+            std::thread::spawn(move || {
+                let _ = done.send(rig.memory.read_for_app("work_show", json!({"memory": DEFAULT_MEMORY, "project": "main", "id": "w-1"}), HEARD));
+            })
+        };
+        came.recv_timeout(HEARD).expect("the read never came");
+        // A renewal, whose write of the state file stalls
+        rig.memory.link.set(|s| s.access_expires = 1);
+        let (writing, write) = rig.memory.link.hold("disk");
+        let renewal = {
+            let rig = rig.clone();
+            std::thread::spawn(move || rig.memory.link.bearer(None).map(drop))
+        };
+        writing.recv_timeout(HEARD).expect("the renewal never wrote");
+        go.send(()).unwrap();
+        let answer = answered.recv_timeout(HEARD);
+        let problem = rig.memory.link.snapshot().problem;
+        write.send(()).unwrap();
+        assert!(answer.expect("the Work reply waited for the renewal's write").is_ok());
+        assert_eq!(problem, None);
+        assert_eq!(renewal.join().unwrap(), Ok(()));
+        reading.join().unwrap();
+        // The stalled writer wrote the cleared note too
+        assert!(file(&rig.dir)["problem"].is_null(), "{}", file(&rig.dir));
     }
 
     /// MCR-426 round 4: a call that got through does not wait for another
