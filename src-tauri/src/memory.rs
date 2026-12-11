@@ -672,7 +672,9 @@ pub struct Link {
     /// A look-up for the status is under way (`warm`), and how many ended
     warming: std::sync::atomic::AtomicBool,
     warmed: AtomicU64,
-    state: Mutex<State>,
+    /// The state, with its problem's generation: changed only through
+    /// `change` (under a sign-in) or `change_kept` (by one, or its end)
+    state: Mutex<Published>,
     /// The authorization server that was signed in to, as the vault holds it,
     /// with the sign-in (`epoch`) it was read or kept under: of no use under
     /// another. Held across the one vault read that fills it (`meta`), so two
@@ -683,8 +685,10 @@ pub struct Link {
     /// one refresh at a time
     refreshing: Mutex<()>,
     /// Held while tokens are put into the vault or taken out of it, with the
-    /// look at whether they still should be. Never held across the network
-    keeping: Mutex<()>,
+    /// look at whether they still should be. Never held across the network.
+    /// Its guard (`Kept`) is the only way to move the sign-in's number
+    /// (`next_epoch`) and to change the state without one (`change_kept`)
+    keeping: Keeping,
     /// A rotated refresh token the vault did not keep, with the sign-in
     /// (`epoch`) it belongs to: the token that renews next, and written again
     /// at the next call. In memory only; after a restart the spent one in the
@@ -728,6 +732,41 @@ fn keep_aside(file: &Path) -> bool {
             true
         }
         Err(_) => false,
+    }
+}
+
+/// The state with what is kept of it in memory only
+struct Published {
+    state: State,
+    /// The generation of `state.problem`: raised by every change that alters
+    /// it, so a clear can name the problem it looked at (`Of`)
+    problem: u64,
+}
+
+/// What a change of the state stands on (R1, round 1 of PR #100): the
+/// sign-in it was made under, and for a clear the problem it looked at
+#[derive(Clone, Copy)]
+struct Of {
+    epoch: u64,
+    /// The generation of the problem a clear looked at (`Published::problem`)
+    problem: Option<u64>,
+}
+
+impl Of {
+    fn sign_in(epoch: u64) -> Self {
+        Self { epoch, problem: None }
+    }
+}
+
+/// The lock held while tokens go into the vault or out of it (`Link.keeping`)
+struct Keeping(Mutex<()>);
+
+/// `keeping` in hand: the sign-in's number cannot move while it is held
+struct Kept<'a>(#[allow(dead_code)] std::sync::MutexGuard<'a, ()>);
+
+impl Keeping {
+    fn take(&self) -> Kept<'_> {
+        Kept(lock(&self.0))
     }
 }
 
@@ -791,10 +830,10 @@ impl Link {
         }
         let open = Arc::new(Open::default());
         let vault = Box::new(Watched { vault, open: open.clone() });
-        let link = Self { dir: dir.to_path_buf(), frozen, names: Mutex::new(None), agent: agent(), vault, open, question_after: Mutex::new(QUESTION_AFTER), warming: std::sync::atomic::AtomicBool::new(false), warmed: AtomicU64::new(0), state: Mutex::new(state), meta: Mutex::new(None), refreshing: Mutex::new(()), keeping: Mutex::new(()), unkept: Mutex::new(None), epoch: AtomicU64::new(0), copies: AtomicU64::new(0), writer: Mutex::new(Writer::default()), wrote: std::sync::Condvar::new(), #[cfg(test)] ended: Mutex::new(None), #[cfg(test)] gates: Mutex::new(Default::default()) };
+        let link = Self { dir: dir.to_path_buf(), frozen, names: Mutex::new(None), agent: agent(), vault, open, question_after: Mutex::new(QUESTION_AFTER), warming: std::sync::atomic::AtomicBool::new(false), warmed: AtomicU64::new(0), state: Mutex::new(Published { state, problem: 0 }), meta: Mutex::new(None), refreshing: Mutex::new(()), keeping: Keeping(Mutex::new(())), unkept: Mutex::new(None), epoch: AtomicU64::new(0), copies: AtomicU64::new(0), writer: Mutex::new(Writer::default()), wrote: std::sync::Condvar::new(), #[cfg(test)] ended: Mutex::new(None), #[cfg(test)] gates: Mutex::new(Default::default()) };
         if decided {
             // Written once, so the decision is the file's from now on
-            let decided = link.change(|_| {});
+            let decided = link.change_kept(&link.keeping.take(), |_| {});
             link.on_disk(decided);
         }
         link
@@ -837,7 +876,7 @@ impl Link {
     /// when none was entered. `Ok(None)`: the vault says it holds no sign-in,
     /// so there is none to send a token for. One of this build without an
     /// address is unusable: no token goes anywhere with it.
-    fn resource(&self) -> Result<Option<String>, Fail> {
+    fn resource(&self, of: u64) -> Result<Option<String>, Fail> {
         match self.names()? {
             None => Ok(None),
             Some(NAMES_2) => match self.meta()? {
@@ -846,8 +885,11 @@ impl Link {
                 Some(_) => Err(Fail::Unusable),
             },
             Some(_) => {
-                if lock(&self.state).address.is_none() {
-                    let filled = self.change(|s| s.address = s.address.take().or_else(|| Some(LEGACY_ADDRESS.to_string())));
+                if lock(&self.state).state.address.is_none() {
+                    let filled = self.change(Of::sign_in(of), |s| {
+                        s.address = s.address.take().or_else(|| Some(LEGACY_ADDRESS.to_string()));
+                        true
+                    });
                     self.soon(filled);
                 }
                 Ok(Some(LEGACY_ADDRESS.to_string()))
@@ -855,24 +897,54 @@ impl Link {
         }
     }
 
-    /// Change the state in memory, under `state`, and number the copy the
-    /// file is to hold (`Unwritten`). What reads the state (every agent frame,
-    /// the status, the Work pane) waits for no disk (comment 19238 on MCR-434)
-    fn change(&self, with: impl FnOnce(&mut State)) -> Unwritten {
-        self.change_if(|state| {
-            with(state);
+    /// The one door for a change of the state (R1): `with` is applied only
+    /// while `of` is the sign-in now and, for a clear, while the problem is
+    /// still the one it looked at; both are looked at under `state`. Every
+    /// move of the sign-in's number (`next_epoch`) comes before the
+    /// `change_kept` of the sign-in or of its end, so a change made under one
+    /// sign-in lands before that one's end, or not at all. `with` says
+    /// whether it changed something
+    fn change(&self, of: Of, with: impl FnOnce(&mut State) -> bool) -> Unwritten {
+        self.apply(|held| self.epoch() == of.epoch && of.problem.is_none_or(|seen| seen == held.problem) && with(&mut held.state))
+    }
+
+    /// A change by a sign-in or by its end (`connect`, the sign-in kept or
+    /// failed, `signed_out`, `disconnect`), by the operator's switch, or the
+    /// file's first write: with `keeping` in hand, under which the sign-in's
+    /// number cannot move, so it is made under the number there is
+    fn change_kept(&self, _kept: &Kept<'_>, with: impl FnOnce(&mut State)) -> Unwritten {
+        self.apply(|held| {
+            with(&mut held.state);
             true
         })
     }
 
-    /// `change`, when `with` says it changed something: a look at the state and
-    /// the change it decides are one step
-    fn change_if(&self, with: impl FnOnce(&mut State) -> bool) -> Unwritten {
-        let mut state = lock(&self.state);
-        if !with(&mut state) || self.frozen {
+    /// Change the state in memory, under `state`, and number the copy the
+    /// file is to hold (`Unwritten`). What reads the state (every agent frame,
+    /// the status, the Work pane) waits for no disk (comment 19238 on MCR-434)
+    fn apply(&self, with: impl FnOnce(&mut Published) -> bool) -> Unwritten {
+        let mut held = lock(&self.state);
+        let problem = held.state.problem.clone();
+        if !with(&mut held) {
+            return Unwritten(None);
+        }
+        if held.state.problem != problem {
+            held.problem += 1;
+        }
+        if self.frozen {
             return Unwritten(None);
         }
         Unwritten(Some(self.copies.fetch_add(1, Ordering::SeqCst) + 1))
+    }
+
+    /// The generation of the problem now (`Published::problem`)
+    fn problem_seen(&self) -> u64 {
+        lock(&self.state).problem
+    }
+
+    /// Move the sign-in's number on: only with `keeping` in hand
+    fn next_epoch(&self, _kept: &Kept<'_>) -> u64 {
+        self.epoch.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     /// Have the file hold `change`, never waiting for another writer: a write
@@ -928,8 +1000,8 @@ impl Link {
         drop(writer);
         loop {
             let (bytes, copy) = {
-                let state = lock(&self.state);
-                (serde_json::to_vec_pretty(&*state).map_err(std::io::Error::from), self.copies.load(Ordering::SeqCst))
+                let held = lock(&self.state);
+                (serde_json::to_vec_pretty(&held.state).map_err(std::io::Error::from), self.copies.load(Ordering::SeqCst))
             };
             self.gate("disk");
             let result = bytes.and_then(|bytes| self.put(&bytes));
@@ -994,7 +1066,10 @@ impl Link {
     /// A change of the state as a test makes it
     #[cfg(test)]
     fn set(&self, with: impl FnOnce(&mut State)) {
-        let change = self.change(with);
+        let change = self.change(Of::sign_in(self.epoch()), |s| {
+            with(s);
+            true
+        });
         self.on_disk(change);
     }
 
@@ -1007,7 +1082,7 @@ impl Link {
     }
 
     fn snapshot(&self) -> State {
-        lock(&self.state).clone()
+        lock(&self.state).state.clone()
     }
 
     /// Whether macOS is asking now whether this program may use the vault's
@@ -1039,7 +1114,7 @@ impl Link {
                 let link = self.clone();
                 std::thread::spawn(move || {
                     // An earlier build's sign-in fills in its address here (`resource`)
-                    let _ = link.resource();
+                    let _ = link.resource(link.epoch());
                     let _ = link.meta();
                     link.warming.store(false, Ordering::SeqCst);
                     link.warmed.fetch_add(1, Ordering::SeqCst);
@@ -1077,29 +1152,28 @@ impl Link {
     /// `state`, which every sign-in and end of one takes after its number moved
     fn problem(&self, of: u64, fail: &Fail) {
         let problem = Problem { kind: fail.kind().into(), text: fail.text(), at: now_ms() };
-        let noted = self.change_if(|s| {
-            let ours = self.epoch() == of;
-            if ours {
-                s.problem = Some(problem);
-            }
-            ours
+        let noted = self.change(Of::sign_in(of), |s| {
+            s.problem = Some(problem);
+            true
         });
         self.soon(noted);
     }
 
     /// A call under the sign-in `of` got through: the earlier trouble with the
     /// service or the vault is over, but not while a renewed token is one the
-    /// vault did not keep (that lasts until a write succeeds), and not for
-    /// another sign-in. Looked at and cleared in one step under `state`, so a
-    /// warning set meanwhile is never cleared (MCR-426 round 5): `unsaved`
-    /// sets its token (`unkept`, `RENEW_NOW`) before its problem. A tool list
-    /// from the cache asks nobody: it does not clear macOS's question while it
-    /// is open (review 17872 P3-3)
-    fn cleared(&self, of: u64) {
-        let cleared = self.change_if(|s| {
-            let unwritten = lock(&self.unkept).is_some() || s.access_expires == RENEW_NOW;
+    /// vault did not keep (that lasts until a write succeeds), not for
+    /// another sign-in, and not for a problem set after the answer came
+    /// (`seen`, its generation then: review 19316 P3-1). Looked at and
+    /// cleared in one step under `state`, so a warning set meanwhile is never
+    /// cleared (MCR-426 round 5): `unsaved` sets its token (`unkept`,
+    /// `RENEW_NOW`) before its problem. A tool list from the cache asks
+    /// nobody: it does not clear macOS's question while it is open (review
+    /// 17872 P3-3)
+    fn cleared(&self, of: u64, seen: u64) {
+        let cleared = self.change(Of { epoch: of, problem: Some(seen) }, |s| {
+            let unwritten = lock(&self.unkept).as_ref().is_some_and(|(held, _)| *held == of) || s.access_expires == RENEW_NOW;
             let over = s.problem.as_ref().is_some_and(|p| ["unreachable", "vault_unavailable", UNSAVED, "refused"].contains(&p.kind.as_str()) || (p.kind == "keychain_question" && !self.asking()));
-            let clear = self.epoch() == of && over && !unwritten;
+            let clear = over && !unwritten;
             if clear {
                 s.problem = None;
             }
@@ -1170,15 +1244,15 @@ impl Link {
     /// there is nothing of the caller's to drop.
     fn signed_out(&self, epoch: u64) -> Fail {
         let ended = {
-            let _kept = lock(&self.keeping);
+            let kept = self.keeping.take();
             if self.epoch() != epoch {
                 return Fail::NotConnected;
             }
-            self.epoch.fetch_add(1, Ordering::SeqCst);
+            self.next_epoch(&kept);
             // What could not be removed is no longer used, and the next sign-in replaces it
             let _ = self.forget_tokens();
             let problem = Problem { kind: "signed_out".into(), text: Fail::SignedOut.text(), at: now_ms() };
-            self.change(|s| {
+            self.change_kept(&kept, |s| {
                 s.state = "signed_out".into();
                 s.access_expires = 0;
                 s.problem = Some(problem);
@@ -1230,7 +1304,7 @@ impl Link {
         }
         // Nowhere to send a token, no token is read; the vault's word that the
         // description is not there ends the sign-in, as a missing grant does
-        let Some(to) = self.resource()? else { return Err(self.signed_out(epoch)) };
+        let Some(to) = self.resource(epoch)? else { return Err(self.signed_out(epoch)) };
         self.keep_unkept(epoch);
         let due = state.access_expires != 0 && now_ms() + RENEW_BEFORE_MS >= state.access_expires;
         // A vault that cannot be read says nothing about the sign-in: it is kept (`Fail::Vault`)
@@ -1253,7 +1327,7 @@ impl Link {
     /// renewed token (`UNSAVED`): not `vault_unavailable`, which says that
     /// memory cannot be used and offers an unlock. `access`: the access token
     /// is the one not saved, so every call renews until a save succeeds
-    fn unsaved(&self, why: Unavailable, access: bool) {
+    fn unsaved(&self, epoch: u64, why: Unavailable, access: bool) {
         let held = lock(&self.unkept).is_some();
         let text = format!(
             "Memory works and its calls go through, but the secret store could not save a renewed token ({}). {}{}",
@@ -1261,7 +1335,12 @@ impl Link {
             if access { "Each call renews the sign-in until a save succeeds." } else { "Each call tries to save it again until a save succeeds." },
             if held { " Until then the renewed sign-in is held in memory only: if the Agent MCR service restarts first, memory has to be connected again." } else { "" },
         );
-        let noted = self.change(|s| s.problem = Some(Problem { kind: UNSAVED.into(), text, at: now_ms() }));
+        // Only for the renewal's sign-in: it notes this after `keeping` is let go,
+        // and a disconnect and another sign-in may come between (review 19316 P2-5)
+        let noted = self.change(Of::sign_in(epoch), |s| {
+            s.problem = Some(Problem { kind: UNSAVED.into(), text, at: now_ms() });
+            true
+        });
         self.soon(noted);
     }
 
@@ -1276,7 +1355,7 @@ impl Link {
     /// without waiting for a vault macOS may hold. The write is under
     /// `keeping`, as every change of `unkept` is
     fn keep_unkept(&self, epoch: u64) {
-        let _kept = lock(&self.keeping);
+        let _kept = self.keeping.take();
         let held = lock(&self.unkept).clone();
         let written = match &held {
             None => return,
@@ -1324,9 +1403,9 @@ impl Link {
         };
         // The answer may arrive after a disconnect, which did not wait for it
         let kept = {
-            let _kept = lock(&self.keeping);
+            let _kept = self.keeping.take();
             (self.epoch() == epoch).then(|| {
-                let (renewed, changed) = self.keep(&answer);
+                let (renewed, changed) = self.keep(&answer, epoch);
                 // A rotated token the vault did not keep is the one that renews next:
                 // the one in the vault is spent. Nothing is removed
                 match &renewed.rotation {
@@ -1353,7 +1432,7 @@ impl Link {
                 if let Some(why) = unwritten {
                     // The sign-in stands: the call gets the token the server sent, and the next renews
                     eprintln!("memory: the renewed sign-in could not be kept in the secret store: {}", why.0);
-                    self.unsaved(why, matches!(renewed.access, Ok((_, Err(_)))));
+                    self.unsaved(epoch, why, matches!(renewed.access, Ok((_, Err(_)))));
                 }
                 match renewed.access {
                     Ok((access, _)) => Ok(access),
@@ -1382,7 +1461,7 @@ impl Link {
     /// it is the one that cannot be had again, and it is kept, or held, even
     /// when the rest of the answer cannot be used. An access token the vault
     /// did not keep is renewed at the next call (`RENEW_NOW`).
-    fn keep(&self, answer: &Value) -> (Renewed, Unwritten) {
+    fn keep(&self, answer: &Value, of: u64) -> (Renewed, Unwritten) {
         let rotation = match answer["refresh_token"].as_str().filter(|t| !t.is_empty()) {
             None => Rotation::Same,
             Some(refresh) => match self.vault.set(&self.account("refresh"), refresh) {
@@ -1398,9 +1477,10 @@ impl Link {
                 let written = self.vault.set(&self.account("access"), access);
                 let expires = if written.is_ok() { answer["expires_in"].as_u64().map(|s| now_ms() + s * 1000).unwrap_or(0) } else { RENEW_NOW };
                 // Who and where with it: a renewal updates them, and an answer without them clears them
-                changed = self.change(|s| {
+                changed = self.change(Of::sign_in(of), |s| {
                     s.access_expires = expires;
                     s.told(answer);
+                    true
                 });
                 Ok((access.to_string(), written))
             }
@@ -2027,7 +2107,7 @@ impl Memory {
     /// Whether the person turned memory on (MCR-246): only then does a session
     /// that starts get the memory server.
     pub fn on(&self) -> bool {
-        lock(&self.link.state).on == Some(true)
+        lock(&self.link.state).state.on == Some(true)
     }
 
     /// Turn memory on or off (MCR-246), as the person said in the app. Off
@@ -2038,8 +2118,8 @@ impl Memory {
         // Off first, so no Connect starts between the two: in one step with a
         // Connect's start (`keeping`), which looks at it again (review 17767 P3-4)
         let switched = {
-            let _kept = lock(&self.link.keeping);
-            self.link.change(|s| s.on = Some(on))
+            let kept = self.link.keeping.take();
+            self.link.change_kept(&kept, |s| s.on = Some(on))
         };
         self.link.on_disk(switched);
         if !on && !self.link.snapshot().state.is_empty() {
@@ -2077,7 +2157,11 @@ impl Memory {
         if before.state == "connecting" && before.address.as_deref() != Some(address.as_str()) {
             return Err(format!("A sign-in to {} is under way. Cancel it first", before.address.unwrap_or_default()));
         }
-        let entered = link.change(|s| s.address = Some(address.clone()));
+        // In one step with a sign-in and the end of one (`keeping`), as every change made without a sign-in's number
+        let entered = {
+            let kept = link.keeping.take();
+            link.change_kept(&kept, |s| s.address = Some(address.clone()))
+        };
         link.on_disk(entered);
         let until = Instant::now() + FOR_THE_APP;
         let part = name_part(&name.map(str::to_string).unwrap_or_else(|| Self::suggested(&link.snapshot())));
@@ -2119,7 +2203,7 @@ impl Memory {
         // that failed above has changed nothing. In one step with a sign-in that is
         // about to keep its tokens, so two cannot both end as connected
         let flow = {
-            let _kept = lock(&link.keeping);
+            let kept = link.keeping.take();
             if self.connected() {
                 return Err("Memory is already connected".into());
             }
@@ -2127,7 +2211,7 @@ impl Memory {
             if !self.on() {
                 return Err("Memory is turned off. Turn it on in Settings, Memory for agents, first".into());
             }
-            let connecting = link.change(|s| {
+            let connecting = link.change_kept(&kept, |s| {
                 s.state = "connecting".into();
                 s.problem = None;
                 s.forget_who();
@@ -2154,23 +2238,23 @@ impl Memory {
                     // Whether this sign-in still stands is looked at and acted on in one step
                     // with a disconnect (`keeping`): what arrives for one that was called off
                     // is never kept, and is revoked
-                    let kept = lock(&link.keeping);
+                    let kept = link.keeping.take();
                     if called_off() {
                         drop(kept);
                         link.revoke(&meta, &client, refresh, FOR_THE_APP);
                         return Err("The sign-in was called off".to_string());
                     }
-                    link.epoch.fetch_add(1, Ordering::SeqCst);
+                    let now = link.next_epoch(&kept);
                     // Kept under this build's names (`NAMES_2`), with the address in `meta`
                     *lock(&link.names) = Some(NAMES_2);
                     link.vault.set(&link.account("client"), &client).map_err(kept_text)?;
                     link.keep_meta(&meta)?;
-                    let (renewed, changed) = link.keep(&answer);
+                    let (renewed, changed) = link.keep(&answer, now);
                     if let Rotation::NotKept(_, why) = renewed.rotation {
                         return Err(kept_text(why));
                     }
                     renewed.access.map_err(str::to_string)?.1.map_err(kept_text)?;
-                    let connected = link.change(|s| {
+                    let connected = link.change_kept(&kept, |s| {
                         s.state = "connected".into();
                         s.since = now_ms();
                         s.problem = None;
@@ -2192,13 +2276,13 @@ impl Memory {
                 }
                 Err(text) => {
                     let failed = {
-                        let _kept = lock(&link.keeping);
+                        let kept = link.keeping.take();
                         // A later sign-in or a disconnect took over: this one changes nothing
                         if called_off() {
                             return;
                         }
                         let _ = link.forget_tokens();
-                        link.change(|s| {
+                        link.change_kept(&kept, |s| {
                             s.state = String::new();
                             s.access_expires = 0;
                             s.problem = Some(Problem { kind: "sign_in".into(), text, at: now_ms() });
@@ -2284,10 +2368,12 @@ impl Memory {
         // (`keeping`): either it kept them and they are taken here, or it sees that
         // it was called off. Nothing here waits for a call that is under way: the
         // app waits ten seconds at most, and a renewal may take longer
-        let (held, removed, ended) = {
-            let _kept = lock(&link.keeping);
+        let (held, removed, ended, end) = {
+            let kept = link.keeping.take();
             self.flow.fetch_add(1, Ordering::SeqCst);
-            let was = link.epoch.fetch_add(1, Ordering::SeqCst);
+            // The number this disconnect ends with; the sign-in's was the one before
+            let end = link.next_epoch(&kept);
+            let was = end - 1;
             // A rotated refresh token the vault did not keep is the grant's live one
             let unkept = link.unkept(was);
             // Tried, never waited for (MCR-432): a read of it under way may wait for
@@ -2328,14 +2414,14 @@ impl Memory {
                 None => refresh,
             };
             let held = (meta, client, refresh);
-            let ended = link.change(|s| {
+            let ended = link.change_kept(&kept, |s| {
                 s.state = String::new();
                 s.since = 0;
                 s.access_expires = 0;
                 s.problem = None;
                 s.forget_who();
             });
-            (held, removed, ended)
+            (held, removed, ended, end)
         };
         // Written once `keeping` is let go: the disk holds up no sign-in
         link.on_disk(ended);
@@ -2369,10 +2455,14 @@ impl Memory {
         };
         if let Some((kind, text)) = told {
             let problem = Problem { kind: kind.into(), text, at: now_ms() };
-            let told = link.change(|s| {
-                if s.state.is_empty() {
+            // Only while this disconnect's end is the latest: a sign-in and its own end
+            // that came meanwhile keep their status (review 19316 P3-2)
+            let told = link.change(Of::sign_in(end), |s| {
+                let ours = s.state.is_empty();
+                if ours {
                     s.problem = Some(problem);
                 }
+                ours
             });
             link.on_disk(told);
         }
@@ -2403,6 +2493,8 @@ impl Memory {
             Err(fail @ (Fail::NoModelKey | Fail::Unreachable(_) | Fail::KeychainQuestion | Fail::Vault(_) | Fail::Unusable | Fail::Refused(_))) => self.link.problem(of, fail),
             // A call that got through says the earlier trouble with the service or the vault is over (`cleared`)
             Ok(_) => {
+                // The problem as the answer found it: one set after is not this call's to clear
+                let seen = self.link.problem_seen();
                 #[cfg(test)]
                 {
                     let meanwhile = lock(&self.before_clear).take();
@@ -2410,7 +2502,7 @@ impl Memory {
                         meanwhile();
                     }
                 }
-                self.link.cleared(of)
+                self.link.cleared(of, seen)
             }
             _ => {}
         }
@@ -4543,7 +4635,7 @@ pub(crate) mod tests {
             let (held, holds) = std::sync::mpsc::channel();
             std::thread::scope(|scope| {
                 scope.spawn(move || {
-                    let _kept = lock(&link.keeping);
+                    let _kept = link.keeping.take();
                     held.send(()).unwrap();
                     // As a renewal keeps a rotated token
                     let _ = link.vault.set("refresh.2", "refresh-synthetic-held");
@@ -4805,6 +4897,100 @@ pub(crate) mod tests {
         reading.join().unwrap();
         // The stalled writer wrote the cleared note too
         assert!(file(&rig.dir)["problem"].is_null(), "{}", file(&rig.dir));
+    }
+
+    /// Review 19316 P2-5: a renewal whose rotated token the vault did not
+    /// keep notes that for its own sign-in only. A disconnect and another
+    /// sign-in that come before its note keep their status
+    #[test]
+    fn a_renewals_unsaved_warning_is_not_shown_under_the_next_sign_in() {
+        let rig = Arc::new(Rig::signed_in());
+        rig.vault.refuse_set("refresh.2", Some(Unavailable("the Keychain is locked")));
+        rig.memory.link.set(|s| s.access_expires = 1);
+        let (came, go) = rig.memory.link.hold("kept");
+        let caller = {
+            let rig = rig.clone();
+            std::thread::spawn(move || rig.call("clock", json!({})))
+        };
+        came.recv_timeout(HEARD).expect("the renewal never kept its answer");
+        rig.memory.disconnect();
+        rig.vault.refuse_set("refresh.2", None);
+        rig.sign_in();
+        go.send(()).unwrap();
+        caller.join().unwrap();
+        assert_eq!(rig.memory.link.snapshot().problem, None, "{}", rig.memory.status());
+    }
+
+    /// Review 19316 P3-1: a clear names the problem it looked at. One set for
+    /// the same sign-in after the answer came, before its clear, stays
+    #[test]
+    fn a_problem_set_after_a_call_got_through_is_not_cleared_by_it() {
+        let rig = Arc::new(Rig::signed_in());
+        rig.memory.link.set(|s| s.problem = Some(Problem { kind: "unreachable".into(), text: "away".into(), at: 1 }));
+        let meanwhile = rig.clone();
+        *lock(&rig.memory.before_clear) = Some(Box::new(move || {
+            let of = meanwhile.memory.sign_in_number();
+            meanwhile.memory.link.problem(of, &Fail::Refused("refused again".into()));
+        }));
+        assert!(rig.ask("tools/list", json!({}))["result"]["tools"].is_array());
+        assert!(lock(&rig.memory.before_clear).is_none(), "the call cleared nothing");
+        let problem = rig.memory.status()["problem"].clone();
+        assert_eq!((problem["kind"].as_str(), problem["text"].as_str()), (Some("refused"), Some(Fail::Refused("refused again".into()).text().as_str())), "{problem}");
+    }
+
+    /// Review 19316 P3-2: a disconnect's late warning is for its own end. A
+    /// sign-in and its disconnect that come between keep their clean status
+    #[test]
+    fn a_late_disconnect_warning_leaves_the_next_disconnect_alone() {
+        let rig = Arc::new(Rig::signed_in());
+        let (came, go) = rig.memory.link.hold("disconnected");
+        let first = {
+            let rig = rig.clone();
+            std::thread::spawn(move || rig.memory.disconnect())
+        };
+        came.recv_timeout(HEARD).expect("the disconnect never came");
+        rig.sign_in();
+        assert!(rig.memory.disconnect()["problem"].is_null());
+        // The first disconnect's revocation is not confirmed
+        lock(&rig.world).revoke_fails = true;
+        go.send(()).unwrap();
+        first.join().unwrap();
+        assert!(rig.memory.status()["problem"].is_null(), "{}", rig.memory.status());
+    }
+
+    /// R1 (round 1 of PR #100), read from the source: the state changes
+    /// through one door. `change_kept`, which needs no sign-in's number, is
+    /// called only by a sign-in, its end, the operator's switch and the file's
+    /// first write; the sign-in's number moves only in `next_epoch`, which
+    /// needs `keeping`; `state` is locked only by the door and by readers
+    #[test]
+    fn the_state_changes_through_one_door() {
+        let source = include_str!("memory.rs");
+        let code = &source[..source.find("#[cfg(test)]\npub(crate) mod tests").unwrap()];
+        let (mut within, mut kept, mut moved, mut locked) = ("", Vec::new(), Vec::new(), std::collections::BTreeSet::new());
+        for line in code.lines() {
+            let text = line.trim_start();
+            if text.starts_with("//") {
+                continue;
+            }
+            for prefix in ["fn ", "pub fn ", "pub(crate) fn "] {
+                if let Some(rest) = text.strip_prefix(prefix) {
+                    within = &rest[..rest.find(['(', '<']).unwrap()];
+                }
+            }
+            if text.contains("change_kept(") && !text.starts_with("fn change_kept") {
+                kept.push(within);
+            }
+            if text.contains("epoch.fetch_add(") {
+                moved.push(within);
+            }
+            if text.contains("lock(&") && text.contains(".state)") {
+                locked.insert(within);
+            }
+        }
+        assert_eq!(kept, ["open", "signed_out", "switch", "connect", "connect", "connect", "connect", "disconnect"]);
+        assert_eq!(moved, ["next_epoch"]);
+        assert_eq!(locked.into_iter().collect::<Vec<_>>(), ["apply", "on", "problem_seen", "resource", "snapshot", "write"]);
     }
 
     /// MCR-426 round 4: a call that got through does not wait for another
