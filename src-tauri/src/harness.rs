@@ -48,6 +48,9 @@ const MAX_DEPTH: usize = 5;
 pub(crate) const MAX_EXECUTORS: usize = 12;
 /// How often a bind decides again when the record it decided on changed under it (MCR-446)
 const BIND_TRIES: usize = 3;
+/// How long `bind` waits, under the launches' lock, for the runner's whole
+/// answer on whether both ends still run (MCR-446)
+const BIND_LIST_WAIT: Duration = Duration::from_secs(2);
 /// Open waits one session may have registered, and waits kept in all
 const MAX_OPEN_WAITS: usize = 10;
 const MAX_WAITS: usize = 400;
@@ -5194,6 +5197,26 @@ impl Harness {
         }
     }
 
+    /// The runner's session list, whole by `deadline`: the connect, the
+    /// request and the whole reply (`ipc`'s deadline helpers). `bind` asks it
+    /// under the launches' lock, so a runner whose queue is full (Linux), or
+    /// that answers a little at a time, holds that lock until the deadline
+    /// and no longer; the time running out is a refusal (MCR-446, review
+    /// round 1 of #105, P2-2). Windows' connect has no deadline (`ipc::connect_by`)
+    fn runner_list_by(&self, deadline: Instant) -> Result<Vec<Value>, String> {
+        let mut stream = ipc::connect_by(&runner_socket(&self.dir), deadline).map_err(|e| format!("Runner unavailable: {e}"))?;
+        ipc::write_line_by(&mut stream, &json!({"op": "list"}), deadline).map_err(|e| format!("Runner: {e}"))?;
+        let line = ipc::read_buffered_line_by(&mut BufReader::new(stream), deadline, 64 * 1024 * 1024).map_err(|e| format!("Runner: {e}"))?;
+        let mut reply: Value = serde_json::from_slice(&line).map_err(|_| "Invalid runner reply")?;
+        if let Some(e) = reply["error"].as_str() {
+            return Err(e.to_string());
+        }
+        match reply["sessions"].take() {
+            Value::Array(sessions) => Ok(sessions),
+            _ => Err("The runner did not return its session list".into()),
+        }
+    }
+
     /// A session with a managed worktree whose process the runner says has
     /// already exited (a natural exit, Close session in Live, an exit after
     /// `finish_worktree` stopped waiting): its end only checks the worktree
@@ -7076,7 +7099,8 @@ impl Harness {
     /// notices go out after the lock is let go of.
     /// What the decision was made on is asked again under that lock: both
     /// ends still running, of the runner alone (an ended session keeps its
-    /// record), and the child's record with the same pin. A launch under
+    /// record) and whole by `BIND_LIST_WAIT` or refused (`runner_list_by`),
+    /// and the child's record with the same pin. A launch under
     /// way has its session listed before its record is written, so a bind
     /// that came in between decided on no pin; it decides again, at most
     /// `BIND_TRIES` times, and refuses after that (MCR-446)
@@ -7106,7 +7130,7 @@ impl Harness {
             #[cfg(test)]
             self.bind_step("decided");
             let _lifecycle = lock(&self.worktree_lifecycle);
-            let listed = self.runner_list_for_worktree(Duration::from_secs(2))?;
+            let listed = self.runner_list_by(Instant::now() + BIND_LIST_WAIT)?;
             let running = |id: &str| listed.iter().any(|s| s["exit"].is_null() && s["id"] == id);
             if let Some(gone) = std::iter::once(child).chain(supervisor).find(|id| !running(id)) {
                 return Err(format!("No running session {gone}"));
@@ -7114,6 +7138,10 @@ impl Harness {
             #[cfg(test)]
             self.bind_step("commit");
             let written = self.update(|s| {
+                // An exit the service recorded after the runner's answer (review round 1 of #105, P3-1)
+                if let Some(gone) = std::iter::once(child).chain(supervisor).find(|id| s.sessions.get(*id).is_some_and(|t| t.state == ENDED)) {
+                    return Err(format!("No running session {gone}"));
+                }
                 if s.sessions.get(child).map(|t| t.agent_profile.clone()) != seen {
                     return Ok(None);
                 }
@@ -7586,33 +7614,13 @@ impl Harness {
     /// all follow that one answer (MCR-407 review round 8, P2-1). It is asked
     /// under the launches' lock, which `bind` takes too, and the executor is
     /// started before that lock is let go of: no bind comes between the
-    /// answer and the launch (round 9, P2-1). The caller's own row (the list
-    /// asks about the folders of ended sessions) and the folder asked for are
-    /// looked up before that lock: a share that went away holds this request,
-    /// not every launch and bind (MCR-447)
+    /// answer and the launch (round 9, P2-1)
     fn executor_create(&self, me: &str, args: &Value) -> Result<Value, String> {
-        let mine = self.session(me)?;
-        let profile = args["profile"].as_str().filter(|p| !p.is_empty()).unwrap_or(mine["harness"]["profile"].as_str().unwrap_or("")).to_string();
-        // In its own folder or below: starting an agent anywhere else is the operator's action in the app
-        let home = mine["cwd"].as_str().unwrap_or("");
-        let cwd = match args["cwd"].as_str().filter(|c| !c.is_empty()) {
-            Some(wanted) => {
-                let dir = dunce::canonicalize(wanted).map_err(|e| format!("{wanted}: {e}"))?;
-                if home.is_empty() || !dir.starts_with(home) {
-                    return Err(format!("Refused: an executor starts in your folder ({home}) or below it. For another folder, ask the operator to start it in the app and connect it to you."));
-                }
-                // A session in the home folder must not reach Downloads or cloud storage this way (MCR-42)
-                if dir.as_path() != Path::new(home) && crate::agent::guarded(&dir, dirs::home_dir().as_deref()) {
-                    return Err("Refused: that folder is one macOS guards (Downloads, Documents, cloud storage and the like). The operator starts sessions there in the app.".into());
-                }
-                Some(dir.display().to_string())
-            }
-            None if args["worktree"].is_null() => Some(home.to_string()),
-            None => None,
-        };
         self.not_while_runner_restarts()?;
         let _lifecycle = lock(&self.worktree_lifecycle);
         let below = self.below_delivering_lead(me, &self.runner_sessions().unwrap_or_default());
+        let mine = self.session(me)?;
+        let profile = args["profile"].as_str().filter(|p| !p.is_empty()).unwrap_or(mine["harness"]["profile"].as_str().unwrap_or("")).to_string();
         // Never wider than the creator's own profile (16639 9.2, 16647 L6): an
         // agent profile, or a bare adapter taken as its bare line, is lowered to it
         let own_ref = lock(&self.store).sessions.get(me).and_then(|t| t.agent_profile.clone());
@@ -7673,6 +7681,23 @@ impl Harness {
         if let Some(task) = args["task"].as_str() {
             plain_prompt(task)?;
         }
+        // In its own folder or below: starting an agent anywhere else is the operator's action in the app
+        let home = mine["cwd"].as_str().unwrap_or("");
+        let cwd = match args["cwd"].as_str().filter(|c| !c.is_empty()) {
+            Some(wanted) => {
+                let dir = dunce::canonicalize(wanted).map_err(|e| format!("{wanted}: {e}"))?;
+                if home.is_empty() || !dir.starts_with(home) {
+                    return Err(format!("Refused: an executor starts in your folder ({home}) or below it. For another folder, ask the operator to start it in the app and connect it to you."));
+                }
+                // A session in the home folder must not reach Downloads or cloud storage this way (MCR-42)
+                if dir.as_path() != Path::new(home) && crate::agent::guarded(&dir, dirs::home_dir().as_deref()) {
+                    return Err("Refused: that folder is one macOS guards (Downloads, Documents, cloud storage and the like). The operator starts sessions there in the app.".into());
+                }
+                Some(dir.display().to_string())
+            }
+            None if args["worktree"].is_null() => Some(home.to_string()),
+            None => None,
+        };
         // `create_as` under the lock already held
         let created = self.launch_as(&json!({
             "profile": profile, "cwd": cwd, "worktree": args["worktree"], "name": args["name"], "role": args["role"].as_str().filter(|r| !r.is_empty()).unwrap_or("executor"),
@@ -13583,6 +13608,114 @@ mod tests {
         stop_test_runner(&dir, server);
     }
 
+    /// MCR-446, review round 1 of #105, P2-2: what `bind` asks the runner
+    /// under the launches' lock is whole by one deadline, the connect, the
+    /// request and the whole answer. A runner that answers a byte at a time,
+    /// each well inside a read's own wait, and on Linux one whose queue is
+    /// full, holds that lock until `BIND_LIST_WAIT` and no longer: the bind
+    /// is refused and writes nothing. So it is when the service records an
+    /// end's exit after the runner answered (P3-1)
+    #[test]
+    #[cfg(unix)]
+    fn a_bind_waits_on_the_runner_until_its_deadline_only() {
+        let dir = socket_test_dir("bind-by-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dunce::canonicalize(&dir).unwrap().display().to_string();
+        let listener = Listener::bind(dir.join("runner.sock")).unwrap();
+        let slow = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (slowly, folder) = (slow.clone(), cwd.clone());
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let out = match req["op"].as_str().unwrap() {
+                    "stop-test" => break,
+                    "hello" => json!({"protocol": runner::PROTOCOL}),
+                    "list" if slowly.load(Ordering::SeqCst) => {
+                        // Never the line's end; a gone reader ends it, the test's bound at the latest
+                        let begun = Instant::now();
+                        while begun.elapsed() < Duration::from_secs(10) && stream.write_all(b" ").is_ok() {
+                            std::thread::sleep(Duration::from_millis(200));
+                        }
+                        continue;
+                    }
+                    "write" | "forget" => json!({}),
+                    "snapshot" => json!({"ok": true, "len": 0}),
+                    "list" => json!({"sessions": (["up", "child"].map(|id| json!({"id": id, "cwd": folder, "meta": {"profile": "claude"}})))}),
+                    other => panic!("unexpected runner call {other}"),
+                };
+                writeln!(stream, "{out}").unwrap();
+            }
+        });
+        let h = Harness::open(&dir);
+        h.update(|s| {
+            for id in ["up", "child"] {
+                s.sessions.insert(id.into(), Tracked { profile: "claude".into(), state: "idle".into(), cwd: cwd.clone(), ..Tracked::default() });
+            }
+        });
+        // The first list, before the lock, answers; the one under it comes a byte at a time
+        let slowing = slow.clone();
+        *lock(&h.bind_step) = Some(Arc::new(move |_: &Harness, step: &str| {
+            if step == "decided" {
+                slowing.store(true, Ordering::SeqCst);
+            }
+        }));
+        let begun = Instant::now();
+        let told = h.bind("child", Some("up"));
+        let took = begun.elapsed();
+        assert_eq!(told.unwrap_err(), format!("Runner: {}", ipc::LATE));
+        assert!(took < BIND_LIST_WAIT + Duration::from_secs(2), "the bind held the launches' lock for {took:?}");
+        assert!(lock(&h.store).sessions["child"].supervisor.is_none());
+        assert!(h.worktree_lifecycle.try_lock().is_ok());
+        slow.store(false, Ordering::SeqCst);
+
+        // Linux: the runner's queue is full when the bind asks under the lock.
+        // The runner is set aside (its path renamed), and a full listener held
+        // for the test's bound takes the path; macOS refuses such a connect at once
+        #[cfg(target_os = "linux")]
+        {
+            let (path, aside) = (dir.join("runner.sock"), dir.join("runner-aside.sock"));
+            let (filling, setting_aside) = (path.clone(), aside.clone());
+            *lock(&h.bind_step) = Some(Arc::new(move |_: &Harness, step: &str| {
+                if step == "decided" {
+                    std::fs::rename(&filling, &setting_aside).unwrap();
+                    let full = ipc::test_full_listener(&filling);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_secs(10));
+                        drop(full);
+                    });
+                }
+            }));
+            let begun = Instant::now();
+            let told = h.bind("child", Some("up"));
+            let took = begun.elapsed();
+            assert_eq!(told.unwrap_err(), format!("Runner unavailable: {}", ipc::LATE));
+            assert!(took < BIND_LIST_WAIT + Duration::from_secs(2), "the bind held the launches' lock for {took:?}");
+            assert!(lock(&h.store).sessions["child"].supervisor.is_none());
+            let _ = std::fs::remove_file(&path);
+            std::fs::rename(&aside, &path).unwrap();
+        }
+        // P3-1: an exit the service records after the runner's answer, before
+        // the binding is written, is one too: the bind is refused
+        let end = Mutex::new(Some("up"));
+        *lock(&h.bind_step) = Some(Arc::new(move |h: &Harness, step: &str| {
+            let id = if step == "commit" { lock(&end).take() } else { None };
+            if let Some(id) = id {
+                h.update(|s| s.sessions.get_mut(id).unwrap().state = ENDED.into());
+            }
+        }));
+        assert_eq!(h.bind("child", Some("up")).unwrap_err(), "No running session up");
+        assert!(lock(&h.store).sessions["child"].supervisor.is_none());
+        h.update(|s| s.sessions.get_mut("up").unwrap().state = "idle".into());
+        *lock(&h.bind_step) = None;
+        // The runner answering at once again, the bind goes through
+        h.bind("child", Some("up")).unwrap();
+        assert_eq!(lock(&h.store).sessions["child"].supervisor.as_deref(), Some("up"));
+        stop_test_runner(&dir, server);
+    }
+
     /// MCR-136 review 17005 P1: an executor never delivers, whoever starts it.
     /// A creator without a profile, the Supervisor's session_create for
     /// another session, a bind and a restart all keep delivery for a lead
@@ -14015,38 +14148,6 @@ mod tests {
         });
         *lock(&h.folder_probe) = None;
         assert_eq!(lock(&h.store).sessions[&w].supervisor.as_deref(), Some("dlead"));
-
-        // MCR-447: `executor_create` asks for its caller's row (with the
-        // folders of ended sessions) before it takes the launches' lock:
-        // while a share that went away keeps it waiting, the lock is free,
-        // and a bind goes through; the executor starts once the disk answers
-        end_all();
-        let w = h.tool("session_create", &json!({"profile": "custom@watch-codex", "cwd": cwd, "supervisor": "dlead"})).unwrap()["id"].as_str().unwrap().to_string();
-        lock(&h.folders).clear();
-        let (asking, asked) = std::sync::mpsc::channel();
-        let (answer, answered) = std::sync::mpsc::channel::<()>();
-        let answered = Mutex::new(answered);
-        *lock(&h.folder_probe) = Some(Arc::new(move |_: &str| {
-            let _ = asking.send(());
-            let _ = lock(&answered).recv_timeout(Duration::from_secs(10));
-            true
-        }));
-        let (made, making) = std::sync::mpsc::channel();
-        std::thread::scope(|scope| {
-            let h = &h;
-            scope.spawn(move || { let _ = made.send(h.agent_tool("bare", "executor_create", &json!({"profile": "qwen"})).map(|out| out["id"].as_str().unwrap_or("").to_string())); });
-            asked.recv_timeout(Duration::from_secs(10)).expect("the executor's request asks about an ended session's folder");
-            let free = h.worktree_lifecycle.try_lock().is_ok();
-            // Bounded by the probe's own wait: a request that held the lock would keep this bind until then
-            let other = h.bind(&w, None).map(|_| ());
-            let _ = answer.send(());
-            assert!(free, "the launches' lock is held while the executor's request asks about a folder");
-            assert!(other.is_ok(), "a bind waits for the executor's folder question: {other:?}");
-            let e = making.recv_timeout(Duration::from_secs(10)).expect("the executor starts once the disk answers").unwrap();
-            assert_eq!(lock(&h.store).sessions[&e].supervisor.as_deref(), Some("bare"));
-        });
-        *lock(&h.folder_probe) = None;
-        assert!(lock(&h.store).sessions[&w].supervisor.is_none());
 
         let mut stream = Stream::connect(dir.join("runner.sock")).unwrap();
         writeln!(stream, "{}", json!({"op": "stop-test"})).unwrap();
@@ -17205,8 +17306,9 @@ mod tests {
     /// needed, ends by its deadline when that hello comes a byte now and
     /// then without end, on the calling thread: each try's hello ends by
     /// that try's deadline, and its socket with it, so tries in a row leave
-    /// nothing running. With the hello late and no consent here, it is told
-    /// that background processes are not allowed, and starts nothing
+    /// nothing running. With the hello late it is told so, and starts
+    /// nothing: no time is left for a start, so not even whether it may
+    /// manage the service is asked (#105 round 1, P2-4)
     #[test]
     fn the_supervisor_connector_ends_by_its_deadline() {
         let dir = crate::ipc::test_socket_dir(&format!("mcr-b-{}", runner::random_id()));
@@ -17256,7 +17358,7 @@ mod tests {
                 teardown();
                 panic!("try {n}: the connector still waits on the hello");
             };
-            assert_eq!(told.unwrap_err(), runner::NOT_ALLOWED, "try {n}");
+            assert_eq!(told.unwrap_err(), format!("Runner: {}", ipc::LATE), "try {n}");
             assert!(started.elapsed() < Duration::from_millis(900), "try {n}: past the deadline: {:?}", started.elapsed());
             // This try's socket is let go of with it
             let gone = ends.recv_timeout(Duration::from_secs(2));
