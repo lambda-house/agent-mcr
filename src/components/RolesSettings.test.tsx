@@ -11,8 +11,8 @@ vi.mock('../utils/harness', async importOriginal => ({
 }));
 
 const agents: RoleAgent[] = [
-  { id: 'claude', label: 'Claude Code', supervises: true, takesTasks: true, model: true, fallbackModel: true, efforts: ['low', 'medium', 'high', 'xhigh', 'max'], modes: ['plan', 'manual', 'acceptEdits', 'auto'], tools: true, planFirst: true },
-  { id: 'codex', label: 'Codex', supervises: false, takesTasks: true, model: true, fallbackModel: false, efforts: ['low', 'medium', 'high', 'xhigh'], modes: ['read-only', 'workspace-write'], tools: false, planFirst: false, inference: ['openai-responses'] },
+  { id: 'claude', label: 'Claude Code', supervises: true, takesTasks: true, model: true, fallbackModel: true, efforts: ['low', 'medium', 'high', 'xhigh', 'max'], modes: ['plan', 'manual', 'acceptEdits', 'auto'], rungs: { plan: 'readOnly', manual: 'ask', acceptEdits: 'edit' }, tools: true, planFirst: true },
+  { id: 'codex', label: 'Codex', supervises: false, takesTasks: true, model: true, fallbackModel: false, efforts: ['low', 'medium', 'high', 'xhigh'], modes: ['read-only', 'workspace-write'], rungs: { 'read-only': 'readOnly', 'workspace-write': 'edit' }, tools: false, planFirst: false, inference: ['openai-responses'] },
 ];
 const file: RolesFile = { roles: {
   supervisor: { label: 'Supervisor', agent: 'claude', model: 'opus', permissions: { mode: 'acceptEdits' } },
@@ -122,8 +122,30 @@ it('says what a change of agent took out', async () => {
   await act(async () => root.render(<RolesSettings/>)); await flush();
   const select = q<HTMLSelectElement>('select[aria-label="Agent"]');
   await act(async () => { select.value = 'codex'; select.dispatchEvent(new Event('change', { bubbles: true })); }); await flush();
-  expect(host.textContent).toContain('Cleared, because Codex does not take it: mode (now read-only), deny rules.');
-  expect(harnessApi.renderRoles).toHaveBeenLastCalledWith({ roles: { ...file.roles, lead: { label: 'Lead', rules: 'lead', agent: 'codex', model: 'opus', permissions: { mode: 'read-only', push: 'delivery' } } } });
+  expect(host.textContent).toContain('Cleared, because Codex does not take it: mode (now workspace-write, the same step), deny rules.');
+  expect(harnessApi.renderRoles).toHaveBeenLastCalledWith({ roles: { ...file.roles, lead: { label: 'Lead', rules: 'lead', agent: 'codex', model: 'opus', permissions: { mode: 'workspace-write', push: 'delivery' } } } });
+});
+
+it('keeps a read-only role read-only on another agent, and makes the operator choose where it has no such step (review round 3, P2-5)', async () => {
+  const agy: RoleAgent = { id: 'antigravity', label: 'Antigravity', supervises: false, takesTasks: false, model: false, fallbackModel: false, efforts: [], modes: ['plan', 'accept-edits'], rungs: { plan: 'readOnly', 'accept-edits': 'edit' }, tools: false, planFirst: false, bareMode: 'accept-edits', modeOptional: true };
+  const roles: RolesFile = { roles: { ...file.roles, notes: { label: 'Notes', agent: 'codex', permissions: { mode: 'read-only' } }, asks: { label: 'Asks', agent: 'claude', permissions: { mode: 'manual' } } } };
+  vi.mocked(harnessApi.roles).mockResolvedValue({ text: TEXT, saved: true, view: view(roles), agents: [...agents, agy] });
+  await act(async () => root.render(<RolesSettings/>)); await flush();
+  const toAntigravity = async () => {
+    const select = q<HTMLSelectElement>('select[aria-label="Agent"]');
+    await act(async () => { select.value = 'antigravity'; select.dispatchEvent(new Event('change', { bubbles: true })); }); await flush();
+  };
+  await act(async () => (host.querySelector('[data-role-row="notes"]') as HTMLButtonElement).click()); await flush();
+  await toAntigravity();
+  expect(q<HTMLSelectElement>('select[aria-label="Mode"]').value).toBe('plan');
+  expect(harnessApi.renderRoles).toHaveBeenLastCalledWith(expect.objectContaining({ roles: expect.objectContaining({ notes: { label: 'Notes', agent: 'antigravity', permissions: { mode: 'plan' } } }) }));
+  // Claude Code's manual asks before every edit; Antigravity has no such step
+  await act(async () => (host.querySelector('[data-role-row="asks"]') as HTMLButtonElement).click()); await flush();
+  await toAntigravity();
+  const mode = q<HTMLSelectElement>('select[aria-label="Mode"]');
+  expect([mode.value, [...mode.options].find(o => o.value === 'manual')?.disabled]).toEqual(['manual', true]);
+  expect(host.textContent).toContain('Antigravity has no step that asks before every edit: choose a mode');
+  expect(host.textContent).toContain('Antigravity has no mode manual: this role is refused. Choose another mode.');
 });
 
 it('offers the endpoints the agent speaks, and then only their models (MCR-408)', async () => {

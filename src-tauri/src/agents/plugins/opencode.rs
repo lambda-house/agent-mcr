@@ -294,9 +294,11 @@ fn checked(l: &super::super::Launch) -> Result<(), String> {
 ///   patterns cannot name refuses the launch (`guard_dir`, MCR-407 P1-3).
 ///
 /// - below a delivering lead (MCR-136), the push and merge denies the
-///   lead's executors get (`profiles::NO_DELIVERY_DENIES`, lowered into the
-///   profile by `lower_of`) deny those commands in `bash` and `shell`,
-///   after `*` (`shell_pattern`; the probe denied `git push --force*` so).
+///   lead's executors get (`profiles::NO_DELIVERY_DENIES`: from the
+///   harness for a session that works for such a lead, bare or custom,
+///   `Launch::below_delivering_lead` through `line_profile`, or lowered into the profile by
+///   `lower_of`) deny those commands in `bash` and `shell`, after `*`
+///   (`shell_pattern`; the probe denied `git push --force*` so).
 ///   Best-effort, as every deny rule: the boundary is branch protection.
 ///
 /// This block is merged over the person's own and the project's config
@@ -363,7 +365,7 @@ fn guard_dir(l: &super::super::Launch) -> Result<Option<String>, String> {
         return Ok(None);
     }
     let dir = l.settings.strip_suffix(PLUGIN).ok_or("An OpenCode launch names its plugin in Agent MCR's config folder")?;
-    super::super::guarded_dir(Path::new(dir), super::super::OPENCODE_GLOB_REFUSED, "OpenCode")
+    super::super::guarded_dir(Path::new(dir), super::super::OPENCODE_GLOB_REFUSED, "OpenCode", ENVELOPE.surface.guard == Guard::PermissionBestEffort)
 }
 
 /// The `mcr` server (and `mcr-memory` while memory is on), started by the

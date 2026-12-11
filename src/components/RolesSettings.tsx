@@ -251,7 +251,7 @@ function RoleForm({ name, def, info, agents, endpoints: read, file, busy, cleare
       <select aria-label="Agent" value={def.agent} disabled={busy} onChange={e => {
         const next = agents.find(x => x.id === e.target.value);
         if (!next) return;
-        const r = onAgent(name, def, next, endpoints);
+        const r = onAgent(name, def, next, endpoints, a);
         onChange(r.def, r.cleared.length ? `Cleared, because ${next.label} does not take it: ${r.cleared.join(', ')}.` : '');
       }}>
         {!a && <option value={def.agent}>{def.agent} (not in this app)</option>}
