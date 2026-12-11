@@ -298,7 +298,8 @@ pub trait Backend: Send + Sync {
         let _ = (name, args, wait, sign_in);
         Err(Fail::NotConnected)
     }
-    /// Forget what was learned about the other side (after a disconnect).
+    /// Forget what was learned about the other side (after a sign-in or a
+    /// disconnect) and is not kept with the sign-in it was learned under
     fn reset(&self) {}
 }
 
@@ -658,10 +659,11 @@ pub struct Link {
     frozen: bool,
     /// Under which names the sign-in's secrets are in the vault, as the vault
     /// says (`names`): `NAMES_2`, or 0 for the plain names of a sign-in an
-    /// earlier build made. None: not looked up yet. Never from the state
-    /// file, which any process can write (review 17767 P3-2). Held only for
-    /// a moment, never across a vault call
-    names: Mutex<Option<u8>>,
+    /// earlier build made, with the sign-in (`epoch`) it was looked up or set
+    /// under: of no use under another. None: not looked up yet. Never from
+    /// the state file, which any process can write (review 17767 P3-2). Held
+    /// only for a moment, never across a vault call
+    names: Mutex<Option<(u64, u8)>>,
     agent: Agent,
     /// `Watched`: every call is noted in `open`
     vault: Box<dyn Vault>,
@@ -676,11 +678,11 @@ pub struct Link {
     /// `change` (under a sign-in) or `change_kept` (by one, or its end)
     state: Mutex<Published>,
     /// The authorization server that was signed in to, as the vault holds it,
-    /// with the sign-in (`epoch`) it was read or kept under: of no use under
-    /// another. Held across the one vault read that fills it (`meta`), so two
-    /// readers never raise macOS's question twice (MCR-257); a disconnect and a
-    /// sign-out only try it, and never wait for that read (MCR-432)
-    meta: Mutex<Option<(u64, Meta)>>,
+    /// with the sign-in it was read or kept under, and the one read of it
+    /// under way (`MetaCache`). Held only for a moment, never across the
+    /// vault: a disconnect, a sign-out and a sign-in never wait for a read
+    /// macOS holds (MCR-432, review 19316 P2-2)
+    meta: Mutex<MetaCache>,
     /// A refresh token is spent by its use, and a spent one ends the grant:
     /// one refresh at a time
     refreshing: Mutex<()>,
@@ -758,6 +760,58 @@ impl Of {
     }
 }
 
+/// The sign-in's description as the link holds it (`Link::meta`)
+#[derive(Default)]
+struct MetaCache {
+    /// With the sign-in (`epoch`) it was read or kept under: of no use under another
+    held: Option<(u64, Meta)>,
+    /// The one read of it from the vault under way: never two at once, so
+    /// macOS asks once (MCR-257)
+    reading: Option<Arc<Reading>>,
+}
+
+/// One read of the description from the vault, under the sign-in `epoch`,
+/// and its answer once it ended
+struct Reading {
+    epoch: u64,
+    answer: Mutex<Option<Result<Option<Meta>, Fail>>>,
+    ended: std::sync::Condvar,
+}
+
+impl Reading {
+    fn wait(&self) -> Result<Option<Meta>, Fail> {
+        let mut answer = lock(&self.answer);
+        loop {
+            if let Some(answer) = answer.as_ref() {
+                return answer.clone();
+            }
+            answer = self.ended.wait(answer).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+/// The reader's part of a `Reading`: when it ends, by return or panic, the
+/// read is no longer under way and whoever waits for it hears its answer
+struct Reader<'a> {
+    link: &'a Link,
+    reading: Arc<Reading>,
+    answer: Option<Result<Option<Meta>, Fail>>,
+}
+
+impl Drop for Reader<'_> {
+    fn drop(&mut self) {
+        {
+            let mut cache = lock(&self.link.meta);
+            if cache.reading.as_ref().is_some_and(|r| Arc::ptr_eq(r, &self.reading)) {
+                cache.reading = None;
+            }
+        }
+        let answer = self.answer.take().unwrap_or(Err(Fail::Vault(Unavailable("the read of the sign-in's description ended without an answer"))));
+        *lock(&self.reading.answer) = Some(answer);
+        self.reading.ended.notify_all();
+    }
+}
+
 /// The lock held while tokens go into the vault or out of it (`Link.keeping`)
 struct Keeping(Mutex<()>);
 
@@ -830,7 +884,7 @@ impl Link {
         }
         let open = Arc::new(Open::default());
         let vault = Box::new(Watched { vault, open: open.clone() });
-        let link = Self { dir: dir.to_path_buf(), frozen, names: Mutex::new(None), agent: agent(), vault, open, question_after: Mutex::new(QUESTION_AFTER), warming: std::sync::atomic::AtomicBool::new(false), warmed: AtomicU64::new(0), state: Mutex::new(Published { state, problem: 0 }), meta: Mutex::new(None), refreshing: Mutex::new(()), keeping: Keeping(Mutex::new(())), unkept: Mutex::new(None), epoch: AtomicU64::new(0), copies: AtomicU64::new(0), writer: Mutex::new(Writer::default()), wrote: std::sync::Condvar::new(), #[cfg(test)] ended: Mutex::new(None), #[cfg(test)] gates: Mutex::new(Default::default()) };
+        let link = Self { dir: dir.to_path_buf(), frozen, names: Mutex::new(None), agent: agent(), vault, open, question_after: Mutex::new(QUESTION_AFTER), warming: std::sync::atomic::AtomicBool::new(false), warmed: AtomicU64::new(0), state: Mutex::new(Published { state, problem: 0 }), meta: Mutex::new(MetaCache::default()), refreshing: Mutex::new(()), keeping: Keeping(Mutex::new(())), unkept: Mutex::new(None), epoch: AtomicU64::new(0), copies: AtomicU64::new(0), writer: Mutex::new(Writer::default()), wrote: std::sync::Condvar::new(), #[cfg(test)] ended: Mutex::new(None), #[cfg(test)] gates: Mutex::new(Default::default()) };
         if decided {
             // Written once, so the decision is the file's from now on
             let decided = link.change_kept(&link.keeping.take(), |_| {});
@@ -850,7 +904,8 @@ impl Link {
     /// a sign-in sets it and its end forgets it. No lock is held across the
     /// vault, and an answer that comes after a sign-in set it changes nothing
     fn names(&self) -> Result<Option<u8>, Fail> {
-        if let Some(known) = *lock(&self.names) {
+        let epoch = self.epoch();
+        if let Some(known) = self.names_now() {
             return Ok(Some(known));
         }
         let found = if self.vault.get(&names_of(NAMES_2, "meta")).map_err(Fail::Vault)?.is_some() {
@@ -860,13 +915,27 @@ impl Link {
         } else {
             return Ok(None);
         };
-        Ok(Some(*lock(&self.names).get_or_insert(found)))
+        // Kept only for the sign-in it was looked up under, and only if none was set meanwhile
+        let mut held = lock(&self.names);
+        match *held {
+            Some((of, known)) if of == self.epoch() => Ok(Some(known)),
+            _ if self.epoch() == epoch => {
+                *held = Some((epoch, found));
+                Ok(Some(found))
+            }
+            _ => Ok(Some(found)),
+        }
+    }
+
+    /// The names kept for the sign-in now, looked at under `names`
+    fn names_now(&self) -> Option<u8> {
+        lock(&self.names).filter(|(of, _)| *of == self.epoch()).map(|(_, names)| names)
     }
 
     /// The vault's name of `account` for this sign-in, once `names` found it
     /// (`bearer` looks first); this build's names for one being made
     fn account(&self, account: &str) -> String {
-        names_of(lock(&self.names).unwrap_or(NAMES_2), account)
+        names_of(self.names_now().unwrap_or(NAMES_2), account)
     }
 
     /// Where this sign-in's tokens go: the memory service's address kept with
@@ -1096,8 +1165,8 @@ impl Link {
     /// for). `None`: not looked up yet. The resource is `None` for a
     /// description without one (`Fail::Unusable`)
     fn held(&self) -> Option<(Option<String>, String)> {
-        let names = (*lock(&self.names))?;
-        let meta = self.meta.try_lock().ok()?.clone().filter(|(of, _)| *of == self.epoch())?.1;
+        let names = self.names_now()?;
+        let meta = lock(&self.meta).held.clone().filter(|(of, _)| *of == self.epoch())?.1;
         let resource = if names == NAMES_2 { Some(meta.resource).filter(|r| !r.is_empty()) } else { Some(LEGACY_ADDRESS.to_string()) };
         Some((resource, meta.issuer))
     }
@@ -1193,11 +1262,8 @@ impl Link {
         if let Err(why) = &removed {
             eprintln!("memory: the tokens could not all be removed from the secret store: {}", why.0);
         }
-        // Tried, never waited for: a read under way may wait for macOS's question, and
-        // what it holds is of no use under the next sign-in (`meta`)
-        if let Ok(mut held) = self.meta.try_lock() {
-            *held = None;
-        }
+        // A read under way is not waited for: what it gives is of no use under the next sign-in (`meta`)
+        lock(&self.meta).held = None;
         *lock(&self.unkept) = None;
         *lock(&self.names) = None;
         removed
@@ -1210,28 +1276,57 @@ impl Link {
     /// `Fail::Unusable`, not a missing one: no token goes anywhere with it,
     /// and a sign-in ends only on the vault's word that it is not there.
     fn meta(&self) -> Result<Option<Meta>, Fail> {
-        let epoch = self.epoch();
-        let mut held = lock(&self.meta);
-        match held.as_ref() {
-            Some((of, meta)) if *of == epoch => return Ok(Some(meta.clone())),
-            // Another sign-in's, or one that ended
-            Some(_) => *held = None,
-            None => {}
+        loop {
+            let (epoch, reading, mine) = {
+                let mut cache = lock(&self.meta);
+                let epoch = self.epoch();
+                if let Some((_, meta)) = cache.held.as_ref().filter(|(of, _)| *of == epoch) {
+                    return Ok(Some(meta.clone()));
+                }
+                match cache.reading.clone() {
+                    Some(reading) => (epoch, reading, false),
+                    None => {
+                        let reading = Arc::new(Reading { epoch, answer: Mutex::new(None), ended: std::sync::Condvar::new() });
+                        cache.reading = Some(reading.clone());
+                        (epoch, reading, true)
+                    }
+                }
+            };
+            if !mine {
+                // One read at a time (MCR-257): its answer is ours if it was read under our
+                // sign-in; else it is looked at again once that read ended
+                self.gate("meta");
+                let answer = reading.wait();
+                if reading.epoch == epoch {
+                    return answer;
+                }
+                continue;
+            }
+            let mut reader = Reader { link: self, reading, answer: None };
+            let answer = self.read_meta();
+            if let Ok(Some(meta)) = &answer {
+                // Kept only for the sign-in it was read under, and never over one a sign-in kept
+                let mut cache = lock(&self.meta);
+                if self.epoch() == epoch && !cache.held.as_ref().is_some_and(|(of, _)| *of == epoch) {
+                    cache.held = Some((epoch, meta.clone()));
+                }
+            }
+            reader.answer = Some(answer.clone());
+            return answer;
         }
+    }
+
+    /// The description as the vault holds it, with no lock held
+    fn read_meta(&self) -> Result<Option<Meta>, Fail> {
         let Some(names) = self.names()? else { return Ok(None) };
         let Some(text) = self.vault.get(&names_of(names, "meta")).map_err(Fail::Vault)? else { return Ok(None) };
-        let meta = serde_json::from_str::<Meta>(&text).ok().filter(Meta::sound).ok_or(Fail::Unusable)?;
-        // Read across a disconnect or another sign-in: not kept for the next one
-        if self.epoch() == epoch {
-            *held = Some((epoch, meta.clone()));
-        }
-        Ok(Some(meta))
+        serde_json::from_str::<Meta>(&text).ok().filter(Meta::sound).map(Some).ok_or(Fail::Unusable)
     }
 
     /// Keep the authorization server's description with the secrets.
     fn keep_meta(&self, meta: &Meta) -> Result<(), String> {
         self.vault.set(&self.account("meta"), &serde_json::to_string(meta).map_err(|e| e.to_string())?).map_err(kept_text)?;
-        *lock(&self.meta) = Some((self.epoch(), meta.clone()));
+        lock(&self.meta).held = Some((self.epoch(), meta.clone()));
         Ok(())
     }
 
@@ -1872,10 +1967,9 @@ impl Backend for RemoteMcp {
         self.call_under(name, args, wait, sign_in)
     }
     fn reset(&self) {
-        // Not waited for: a session that is being started is of another sign-in by its number
-        if let Ok(mut held) = self.session.try_lock() {
-            *held = None;
-        }
+        // The session is not touched (review 19316 P2-3, MCR-432): it carries the sign-in it
+        // was started under, so one of a sign-in that ended is never used again, and a reset
+        // that comes late cannot erase the next sign-in's
         *lock(&self.away) = None;
     }
 }
@@ -2246,7 +2340,7 @@ impl Memory {
                     }
                     let now = link.next_epoch(&kept);
                     // Kept under this build's names (`NAMES_2`), with the address in `meta`
-                    *lock(&link.names) = Some(NAMES_2);
+                    *lock(&link.names) = Some((now, NAMES_2));
                     link.vault.set(&link.account("client"), &client).map_err(kept_text)?;
                     link.keep_meta(&meta)?;
                     let (renewed, changed) = link.keep(&answer, now);
@@ -2270,10 +2364,8 @@ impl Memory {
                 kept
             });
             match outcome {
-                Ok(()) => {
-                    me.backend.reset();
-                    *lock(&me.tools) = None;
-                }
+                // The session and the tool list carry the sign-in they were made under
+                Ok(()) => me.backend.reset(),
                 Err(text) => {
                     let failed = {
                         let kept = link.keeping.take();
@@ -2376,9 +2468,9 @@ impl Memory {
             let was = end - 1;
             // A rotated refresh token the vault did not keep is the grant's live one
             let unkept = link.unkept(was);
-            // Tried, never waited for (MCR-432): a read of it under way may wait for
-            // macOS's question. Without it, the description comes from the take below
-            let known = link.meta.try_lock().ok().and_then(|mut held| held.take()).filter(|(of, _)| *of == was).map(|(_, meta)| meta);
+            // A read of it under way is not waited for (MCR-432): without it, the
+            // description comes from the take below
+            let known = lock(&link.meta).held.take().filter(|(of, _)| *of == was).map(|(_, meta)| meta);
             *lock(&link.unkept) = None;
             // One read and removal of all of them, in the vault's share of what is left
             // of the time: the wait for `keeping` counts, as a renewal or a sign-out may
@@ -2391,8 +2483,8 @@ impl Memory {
             let accounts = both_sets();
             let accounts: Vec<&str> = accounts.iter().map(String::as_str).collect();
             let (mut values, removed) = if share.is_zero() { (vec![Err(vault::TOO_LATE); accounts.len()], Err(vault::TOO_LATE)) } else { link.vault.take(&accounts, share) };
-            let plain = match lock(&link.names).take() {
-                Some(names) => names != NAMES_2,
+            let plain = match lock(&link.names).take().filter(|(of, _)| *of == was) {
+                Some((_, names)) => names != NAMES_2,
                 None => !matches!(values.first(), Some(Ok(Some(_)))) && matches!(values.get(ACCOUNTS.len()), Some(Ok(Some(_)))),
             };
             if plain {
@@ -2469,18 +2561,29 @@ impl Memory {
         self.status()
     }
 
-    /// The tools of the connected memory, asked at most once a minute.
+    /// The tools of the connected memory, asked at most once a minute. A kept
+    /// list carries the sign-in it was listed under, looked at with the list
+    /// in hand: a frame that came before a disconnect is not given the list
+    /// of the sign-in that ended (review 19316 P2-4). One listed under a
+    /// sign-in that ended meanwhile is not kept
     fn tool_list(&self) -> Result<Value, Fail> {
-        let epoch = self.link.epoch();
         self.link.gate("tools");
-        if let Some((listed, at, tools)) = lock(&self.tools).as_ref() {
-            if *listed == epoch && at.elapsed() < TOOLS_FRESH {
-                return Ok(tools.clone());
+        let epoch = {
+            let held = lock(&self.tools);
+            let epoch = self.link.epoch();
+            if let Some((_, at, tools)) = held.as_ref().filter(|(listed, _, _)| *listed == epoch) {
+                if at.elapsed() < TOOLS_FRESH {
+                    return Ok(tools.clone());
+                }
             }
-        }
+            epoch
+        };
         // Asked without holding the list: a disconnect must not wait for the memory service
         let tools = self.backend.list_tools()?;
-        *lock(&self.tools) = Some((epoch, Instant::now(), tools.clone()));
+        let mut held = lock(&self.tools);
+        if self.link.epoch() == epoch {
+            *held = Some((epoch, Instant::now(), tools.clone()));
+        }
         Ok(tools)
     }
 
@@ -4552,7 +4655,7 @@ pub(crate) mod tests {
         let rig = Rig::signed_in();
         rig.memory.link.set(|s| s.access_expires = now_ms() + 1000);
         rig.vault.delete("meta.2").unwrap();
-        *lock(&rig.memory.link.meta) = None;
+        lock(&rig.memory.link.meta).held = None;
         assert_eq!(rig.call("clock", json!({}))["result"]["content"][0]["text"], Fail::SignedOut.text());
         assert_eq!(rig.state(), "signed_out");
         assert!(rig.vault.0.lock().unwrap().is_empty());
@@ -4993,6 +5096,108 @@ pub(crate) mod tests {
         assert_eq!(locked.into_iter().collect::<Vec<_>>(), ["apply", "on", "problem_seen", "resource", "snapshot", "write"]);
     }
 
+    /// A second memory on `rig`'s folder, vault and service, as after a start
+    /// of the service: it has read nothing of the sign-in yet
+    fn restarted(rig: &Rig) -> Arc<Rig> {
+        Arc::new(Rig { memory: Memory::with(&rig.dir, Box::new(rig.vault.clone()), None), vault: rig.vault.clone(), world: rig.world.clone(), dir: rig.dir.clone() })
+    }
+
+    /// Review 19316 P2-2: a read of the sign-in's description that macOS
+    /// holds holds up neither the next sign-in, which keeps its own, nor
+    /// that sign-in's disconnect
+    #[test]
+    fn a_held_read_of_the_description_holds_up_no_later_sign_in() {
+        let rig = restarted(&Rig::signed_in());
+        let (began, go) = rig.vault.hold_get("meta.2");
+        let reading = {
+            let rig = rig.clone();
+            std::thread::spawn(move || rig.memory.link.meta().map(|m| m.is_some()))
+        };
+        began.recv_timeout(HEARD).expect("the read never began");
+        rig.memory.disconnect();
+        let (done, answered) = std::sync::mpsc::channel();
+        let next = {
+            let rig = rig.clone();
+            std::thread::spawn(move || {
+                rig.sign_in();
+                let _ = done.send(rig.memory.disconnect()["state"].clone());
+            })
+        };
+        let state = answered.recv_timeout(HEARD);
+        go.send(()).unwrap();
+        assert_eq!(state.expect("the sign-in or its disconnect waited for the held read"), "disconnected");
+        next.join().unwrap();
+        // The vault was emptied before the held read went on
+        assert_eq!(reading.join().unwrap(), Ok(false));
+    }
+
+    /// MCR-257 with R2: one read of the description at a time. A second
+    /// reader waits for the read under way and takes its answer, so macOS
+    /// asks once
+    #[test]
+    fn two_readers_of_the_description_read_the_vault_once() {
+        let rig = restarted(&Rig::signed_in());
+        let before = rig.vault.7.load(Ordering::SeqCst);
+        let (began, go) = rig.vault.hold_get("meta.2");
+        let read = || {
+            let rig = rig.clone();
+            std::thread::spawn(move || rig.memory.link.meta().map(|m| m.map(|m| m.issuer)))
+        };
+        let first = read();
+        began.recv_timeout(HEARD).expect("the read never began");
+        let (joined, join) = rig.memory.link.hold("meta");
+        let second = read();
+        let waited = joined.recv_timeout(HEARD);
+        join.send(()).unwrap();
+        go.send(()).unwrap();
+        waited.expect("the second reader did not wait for the read under way");
+        let issuer = Some(lock(&rig.world).base.clone());
+        assert_eq!(first.join().unwrap(), Ok(issuer.clone()));
+        assert_eq!(second.join().unwrap(), Ok(issuer));
+        // The first read's two: which names the vault holds, and the description
+        assert_eq!(rig.vault.7.load(Ordering::SeqCst) - before, 2);
+    }
+
+    /// Review 19316 P2-3 (MCR-432): a disconnect takes no session lock and
+    /// erases no session: one that ends late leaves the next sign-in's alone
+    #[test]
+    fn a_late_disconnect_leaves_the_next_sign_ins_session_alone() {
+        let rig = Arc::new(Rig::signed_in());
+        let (came, go) = rig.memory.link.hold("disconnected");
+        let first = {
+            let rig = rig.clone();
+            std::thread::spawn(move || rig.memory.disconnect())
+        };
+        came.recv_timeout(HEARD).expect("the disconnect never came");
+        rig.sign_in();
+        assert_eq!(rig.call("clock", json!({}))["result"]["isError"], false);
+        let starts = || lock(&rig.world).mcp.iter().filter(|m| m["method"] == "initialize").count();
+        let started = starts();
+        go.send(()).unwrap();
+        first.join().unwrap();
+        assert_eq!(rig.call("clock", json!({}))["result"]["isError"], false);
+        assert_eq!(starts(), started, "the late disconnect erased the next sign-in's session");
+    }
+
+    /// Review 19316 P2-4: a frame that came before a disconnect and reaches
+    /// the tool list after it is not given the list of the sign-in that
+    /// ended: it is asked for again, and the disconnected link says so
+    #[test]
+    fn a_tool_list_of_a_sign_in_that_ended_is_not_given_to_a_frame_under_way() {
+        let rig = Arc::new(Rig::signed_in());
+        assert_eq!(rig.ask("tools/list", json!({}))["result"]["tools"].as_array().map(Vec::len), Some(2));
+        let (came, go) = rig.memory.link.hold("tools");
+        let frame = {
+            let rig = rig.clone();
+            std::thread::spawn(move || rig.ask("tools/list", json!({})))
+        };
+        came.recv_timeout(HEARD).expect("the frame never came");
+        rig.memory.disconnect();
+        go.send(()).unwrap();
+        let answer = frame.join().unwrap();
+        assert!(answer["error"].is_object(), "{answer}");
+    }
+
     /// MCR-426 round 4: a call that got through does not wait for another
     /// call writing a held rotated token to the vault (as macOS may hold it),
     /// and the warning stays until that write succeeds
@@ -5126,7 +5331,7 @@ pub(crate) mod tests {
     fn a_disconnect_does_not_wait_for_a_read_of_the_description() {
         let rig = Arc::new(Rig::signed_in());
         // Read from the vault again, as after a start of the service
-        *lock(&rig.memory.link.meta) = None;
+        lock(&rig.memory.link.meta).held = None;
         let (began, go) = rig.vault.hold_get("meta.2");
         let reading = {
             let rig = rig.clone();
