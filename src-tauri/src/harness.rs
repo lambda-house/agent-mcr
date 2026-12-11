@@ -17184,7 +17184,7 @@ mod tests {
         let (came, go) = runner.hold_after("list", 2);
         let refused = std::thread::scope(|scope| {
             let go = go;
-            let assign = scope.spawn(|| with_refs());
+            let assign = scope.spawn(with_refs);
             came.recv_timeout(crate::memory::tests::HEARD).unwrap();
             h.update(|s| s.sessions.insert("lead".into(), Tracked { state: "unknown".into(), since: 1, ..Tracked::default() }));
             go.send(()).unwrap();
