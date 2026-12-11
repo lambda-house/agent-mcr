@@ -106,15 +106,21 @@ describe('references in terminal text (MCR-455)', () => {
     }
   });
 
-  it('reads a long line of path-like text in linear time (review of 608c032)', () => {
+  it('reads a long line of path-like text in linear time (reviews of 608c032 and 302b2de)', () => {
     // An unbounded path part made the pattern try every split of such a
     // line: 32,000 characters took 570 ms in V8 and 15 s in JavaScriptCore
     const match = referenceMatcher(cases.rules.gitlab)!;
-    for (const unit of ['_.a', 'a/', 'a-', 'a.b/']) {
-      const line = unit.repeat(Math.ceil(64_000 / unit.length));
+    // Runs of 100-character parts joined by `/`: a try from every `_` or `a`
+    // after a `.` read up to 20 parts, 1.8 s for 64k characters in
+    // JavaScriptCore at 302b2de (review of 302b2de)
+    const paths = (unit: string) => (Array(25).fill(unit.repeat(100).slice(0, 100)).join('/') + '/');
+    // Lengths at which the old patterns took over a second in node too
+    const lines: [string, number][] = [['_.a', 64_000], ['a/', 64_000], ['a-', 64_000], ['a.b/', 64_000], [paths('_.'), 512_000], [paths('_.a'), 512_000], [paths('_..'), 512_000]];
+    for (const [unit, length] of lines) {
+      const line = unit.repeat(Math.ceil(length / unit.length));
       const start = performance.now();
       expect(match(line)).toEqual([]);
-      expect([unit, performance.now() - start < 1_000]).toEqual([unit, true]);
+      expect([unit.slice(0, 8), performance.now() - start < 250]).toEqual([unit.slice(0, 8), true]);
     }
   });
 

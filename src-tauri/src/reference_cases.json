@@ -102,6 +102,7 @@
     { "rules": "github", "text": "a=be6884b b@be6884b $be6884b", "links": [] },
     { "rules": "gitlab", "text": "see gitlab.com/group/app!3 and gitlab.com/group/app#3 here", "links": [] },
     { "rules": "github", "text": "o/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#5 is too long a part", "links": [] },
+    { "rules": "github", "text": "x_.owner/repo#7 and ..owner/repo#7 start no path after a dot", "links": [] },
     { "rules": "jira", "text": "MCR-417 #88 be6884b a/b#1", "links": ["MCR-417"] },
     { "rules": "none", "text": "MCR-417 #88 be6884b", "links": [] }
   ]

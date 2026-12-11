@@ -143,7 +143,10 @@ export function referenceMatcher(rules: ReferenceRules): ReferenceMatcher | null
   const keys = rules.jira.flatMap(j => j.projects).filter(k => KEY.test(k));
   const forms = [
     ...(keys.length ? [`(?:${keys.join('|')})-${NUMBER}`] : []),
-    ...(rules.repo ? [`(?:${SEGMENT}(?:/${SEGMENT}){1,${MAX_PARTS - 1}})?[#!]${NUMBER}`, '[0-9a-f]{40}|[0-9a-f]{7,10}'] : []),
+    // A path starts after no `.` either: inside a run of path characters
+    // (`_._./a_.a/…`) only its first may then start one, so each character
+    // is read by at most one try of up to 20 parts (review of 302b2de)
+    ...(rules.repo ? [`(?:(?<!\\.)${SEGMENT}(?:/${SEGMENT}){1,${MAX_PARTS - 1}})?[#!]${NUMBER}`, '[0-9a-f]{40}|[0-9a-f]{7,10}'] : []),
   ];
   if (!forms.length) return null;
   const pattern = new RegExp(`${BEFORE}(?:${forms.join('|')})${AFTER}`, 'gu');

@@ -8,7 +8,7 @@
 - Only the project keys you name are links, so `UTF-8` never is. A reference has to stand alone: a branch name, a path or a session id that holds one stays plain text.
 - A folder's repository holds for the folder and everything below it, its worktrees too. **From a session…** fills in a running session's folder and the project page its git remotes name; when the folder has more than one remote, you pick.
 - Agent MCR sends nothing to Jira, GitHub or GitLab and keeps no key for them: a click opens your browser, nothing more.
-- Agents are told. `whoami` lists the forms that are links in a session's folder with what each opens, and the working rules ask for the short form where Agent MCR shows the text and the full address elsewhere, such as a Jira comment or a pull request.
+- Agents are told. `whoami` lists the forms that are links in a session's folder with what each opens, and the working rules ask for the short form in the terminal and the full address everywhere else, such as a report, a Jira comment or a pull request.
 - Not yet: the same links in the Cockpit, on the Board and in Past's ticket mentions.
 - It is a Beta feature: Settings → Features shows it as **Links for tickets and pull requests**.
 
