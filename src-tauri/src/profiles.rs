@@ -447,6 +447,16 @@ pub struct ProfileRef {
     /// does that again rather than refuse for want of a ceiling
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub undelivered: bool,
+    /// On a ceiling (`ceiling`): the creator it names ran below a lead that
+    /// delivers, so the push and merge denies (`NO_DELIVERY_DENIES`) were
+    /// part of that ceiling, though the creator's pin may not hold them (a
+    /// role the Supervisor started for that lead, or a Codex profile, which
+    /// takes no deny rule). A refresh lowers to the ceiling with them again,
+    /// whatever the chain is by then (MCR-407 review round 7, P2-5). Read
+    /// as false where it is missing; a build before it drops it when it
+    /// rewrites the store (a downgrade, the operator's own step)
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub below_delivering_lead: bool,
 }
 
 /// `Tracked.agent_profile` as stored: anything this build cannot read as a
@@ -918,7 +928,7 @@ impl Launchable {
     }
     /// What the session records (`Tracked.agent_profile`)
     pub fn reference(&self) -> ProfileRef {
-        ProfileRef { id: self.profile.id.clone(), version: self.profile.version, role: self.profile.role.as_str().into(), digest: self.digest.clone(), lowered: self.lowered, words: self.profile.contract.owner_words.clone(), ceiling: self.ceiling.clone().map(Box::new), undelivered: self.undelivered }
+        ProfileRef { id: self.profile.id.clone(), version: self.profile.version, role: self.profile.role.as_str().into(), digest: self.digest.clone(), lowered: self.lowered, words: self.profile.contract.owner_words.clone(), ceiling: self.ceiling.clone().map(Box::new), undelivered: self.undelivered, below_delivering_lead: false }
     }
 }
 
@@ -1370,8 +1380,18 @@ pub fn refreshed(config_dir: &Path, r: &ProfileRef) -> Result<Launchable, String
     };
     match r.ceiling.as_deref() {
         Some(c) => {
-            let cap = pinned(config_dir, c).map_err(|e| format!("The ceiling this session was started under cannot be read ({e}): restart it without refresh_profile"))?;
-            let (mut l, _) = lower_of(&now, &cap.profile)?;
+            let mut cap = pinned(config_dir, c).map_err(|e| format!("The ceiling this session was started under cannot be read ({e}): restart it without refresh_profile"))?.profile;
+            // Below a delivering lead the push and merge denies were part of
+            // the ceiling: again now, whatever the chain is (review round 7, P2-5)
+            if c.below_delivering_lead {
+                with_delivery_denies(&mut cap);
+            }
+            let (mut l, _) = lower_of(&now, &cap)?;
+            // Never dropped in silence: an agent that takes them has them, or the refresh is refused
+            let takes = crate::agents::adapter(&l.profile.adapter).envelope().surface.takes_delivery_denies();
+            if c.below_delivering_lead && takes && !NO_DELIVERY_DENIES.iter().all(|r| l.profile.tools.deny.iter().any(|d| d == r)) {
+                return Err(format!("Refused: {} would lose the push and merge denies of the ceiling it was started under", l.profile.id));
+            }
             l.ceiling = Some(c.clone());
             Ok(l)
         }
@@ -1380,6 +1400,18 @@ pub fn refreshed(config_dir: &Path, r: &ProfileRef) -> Result<Launchable, String
         // Lowered without a recorded ceiling: the profile as it is now could be wider
         None if r.lowered => Err("This session's profile was lowered to a ceiling that is not recorded: restart it without refresh_profile".into()),
         None => Ok(now),
+    }
+}
+
+/// `NO_DELIVERY_DENIES` added to `p`'s deny rules where they are missing: a
+/// ceiling below a delivering lead, held in memory only, so a profile of an
+/// agent that takes no deny rule (Codex) may be one (MCR-407 review rounds
+/// 6 and 7, P2-2 and P2-5)
+pub fn with_delivery_denies(p: &mut AgentProfile) {
+    for rule in NO_DELIVERY_DENIES {
+        if !p.tools.deny.iter().any(|d| d == rule) {
+            p.tools.deny.push(rule.to_string());
+        }
     }
 }
 

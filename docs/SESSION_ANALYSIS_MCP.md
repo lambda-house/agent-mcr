@@ -21,7 +21,7 @@ For clients using the common JSON server configuration, substitute the exact exe
 }
 ```
 
-Clients with a different configuration format need the same command and argument. The bridge implements MCP initialization, tool discovery, structured results with text compatibility, ping and stdio shutdown. It supports protocol versions 2024-11-05, 2025-03-26, 2025-06-18 and 2025-11-25. See the MCP [lifecycle](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle) and [tools](https://modelcontextprotocol.io/specification/2025-11-25/server/tools) specifications.
+Clients with a different configuration format need the same command and argument. The bridge implements MCP initialization, tool discovery, structured results with text compatibility, ping and stdio shutdown. It supports protocol versions 2024-11-05, 2025-03-26, 2025-06-18 and 2025-11-25. Before it passes anything on, the bridge asks the socket which server it is (`agent-mcr/identify`) and goes on only with the Agent MCR analysis service; if the app that runs is from an earlier version, quit and reopen it. See the MCP [lifecycle](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle) and [tools](https://modelcontextprotocol.io/specification/2025-11-25/server/tools) specifications.
 
 On Windows use the executable path copied from the app, for example `C:\\Users\\name\\AppData\\Local\\Programs\\Agent MCR\\agent-mcr.exe` in JSON; backslashes in JSON must be doubled.
 
