@@ -195,3 +195,17 @@ it('never offers auto, on any role or agent, and offers the default where a role
   expect(modes()).toEqual([['', 'accept-edits (adapter default)'], ['plan', 'plan'], ['accept-edits', 'accept-edits']]);
   expect(host.textContent).toContain('Starts in the mode accept-edits, its default.');
 });
+
+it('shows a saved auto mode as refused, not as a choice, and says the role does not start (MCR-407 P3-11)', async () => {
+  const agy: RoleAgent = { id: 'antigravity', label: 'Antigravity', supervises: false, takesTasks: false, model: false, fallbackModel: false, efforts: [], modes: ['plan', 'accept-edits'], tools: false, planFirst: false, bareMode: 'accept-edits', modeOptional: true };
+  const withAuto: RolesFile = { roles: { ...file.roles, notes: { label: 'Notes', agent: 'antigravity', permissions: { mode: 'auto' } } } };
+  vi.mocked(harnessApi.roles).mockResolvedValue({ text: TEXT, saved: true, view: view(withAuto), agents: [...agents, agy] });
+  await act(async () => root.render(<RolesSettings/>)); await flush();
+  await act(async () => (host.querySelector('[data-role-row="notes"]') as HTMLButtonElement).click()); await flush();
+  const select = q<HTMLSelectElement>('select[aria-label="Mode"]');
+  const options = [...select.options].map(o => [o.value, o.textContent, o.disabled]);
+  expect(options).toEqual([['', 'accept-edits (adapter default)', false], ['auto', 'auto (refused)', true], ['plan', 'plan', false], ['accept-edits', 'accept-edits', false]]);
+  expect(select.value).toBe('auto');
+  expect(host.textContent).toContain('The mode auto is refused');
+  expect(host.textContent).not.toContain('Starts in the mode auto');
+});

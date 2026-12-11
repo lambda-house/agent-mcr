@@ -1,3 +1,4 @@
+import type { AgentGuard } from './agents';
 import { basename } from './paths';
 export { tildePath } from './paths';
 import { Channel, invoke } from '@tauri-apps/api/core';
@@ -75,6 +76,10 @@ export interface RoleAgent {
   bareMode?: string | null;
   /** A role may leave its mode out and runs on `bareMode` (OpenCode, Antigravity; MCR-407) */
   modeOptional?: boolean;
+  /** The modes that on this system still ask before each edit (OpenCode's edit on Windows, MCR-407); absent from an older service: none */
+  editAsks?: string[];
+  /** How the config folder's guard reaches it; `permissionBestEffort` promises nothing (MCR-442); absent from an older service */
+  guard?: AgentGuard;
   planFirst: boolean;
   /** The endpoint APIs it speaks (MCR-408); absent from an older service: none */
   inference?: InferenceApi[];

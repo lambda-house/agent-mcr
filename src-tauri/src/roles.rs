@@ -462,11 +462,24 @@ pub fn agents() -> Vec<serde_json::Value> {
             serde_json::json!({
                 "id": a.id(), "label": a.profile().label,
                 "supervises": a.can_supervise(), "takesTasks": level >= profiles::Level::C2,
-                "model": can.model, "fallbackModel": can.fallback_model, "efforts": can.efforts, "modes": a.envelope().surface.rungs.iter().filter(|(_, r)| *r < crate::agents::envelope::Rung::Auto).map(|(w, _)| *w).collect::<Vec<_>>(), "bareMode": a.envelope().surface.bare_word(), "modeOptional": a.envelope().surface.mode_optional, "tools": a.envelope().surface.tools.deny, "toolsOnly": a.envelope().surface.tools.only, "planFirst": can.plan_first,
+                "model": can.model, "fallbackModel": can.fallback_model, "efforts": can.efforts, "modes": a.envelope().surface.rungs.iter().filter(|(_, r)| *r < crate::agents::envelope::Rung::Auto).map(|(w, _)| *w).collect::<Vec<_>>(), "bareMode": a.envelope().surface.bare_word(), "modeOptional": a.envelope().surface.mode_optional, "editAsks": edit_asks(a), "guard": a.envelope().surface.guard, "tools": a.envelope().surface.tools.deny, "toolsOnly": a.envelope().surface.tools.only, "planFirst": can.plan_first,
                 "inference": a.envelope().inference,
             })
         })
         .collect()
+}
+
+/// The modes in which the agent still asks before each edit on this
+/// system, although the mode's own words say it edits unasked: OpenCode's
+/// `edit` on Windows, where the deny that keeps it out of the config folder
+/// cannot be written, so its block asks instead (`opencode::permission`;
+/// MCR-407 P3-10). Settings → Roles says so
+fn edit_asks(a: &dyn crate::agents::Adapter) -> Vec<&'static str> {
+    let s = a.envelope().surface;
+    if s.guard != crate::agents::envelope::Guard::PermissionBestEffort || crate::agents::host_os() != "windows" {
+        return Vec::new();
+    }
+    s.rungs.iter().filter(|(_, r)| *r == crate::agents::envelope::Rung::Edit).map(|(w, _)| *w).collect()
 }
 
 /// What the Roles screen shows of a file: each role with the id it is
@@ -492,6 +505,18 @@ pub fn view(file: &RolesFile, endpoints: Option<&crate::inference::Settings>) ->
 
 #[cfg(test)]
 mod tests {
+    /// MCR-407 P3-10: on Windows, OpenCode's edit asks before each edit
+    /// (no deny can be written there), and Settings → Roles is told so
+    #[test]
+    fn opencode_edit_asks_on_windows_and_the_roles_screen_is_told() {
+        let asks = |os: &'static str, id: &str| crate::agents::with_host_os(os, || agents().into_iter().find(|a| a["id"] == id).unwrap()["editAsks"].clone());
+        assert_eq!(asks("windows", "opencode"), serde_json::json!(["edit"]));
+        assert_eq!(crate::agents::with_host_os("windows", || crate::agents::opencode_permission(&crate::agents::Launch { profile: "opencode", exe: "/x", settings: "C:/cfg/opencode-plugin/index.js", ..Default::default() }))["edit"], "ask");
+        for (os, id) in [("macos", "opencode"), ("linux", "opencode"), ("windows", "claude"), ("windows", "antigravity"), ("windows", "qwen")] {
+            assert_eq!(asks(os, id), serde_json::json!([]), "{os} {id}");
+        }
+    }
+
     /// Review r30: the save asks about the agent that really starts; one that may not hold the seat gives way to Claude
     #[test]
     fn a_supervisor_role_starts_its_agent_only_where_it_may_hold_the_seat() {

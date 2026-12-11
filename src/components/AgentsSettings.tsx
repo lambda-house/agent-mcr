@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { SettingRow } from '@lambda-house/ui';
 import { SettingsSection } from '@lambda-house/workbench';
 import { harnessApi, type AgentCheck, AGENTS_CHECKED } from '../utils/harness';
-import { useAgents, type AgentInfo } from '../utils/agents';
+import { BEST_EFFORT_GUARD, useAgents, type AgentInfo } from '../utils/agents';
 import { openExternal } from '../utils/tauri';
 import { ChannelBadge } from './ChannelBadge';
 import AgentMark from './AgentMark';
@@ -32,7 +32,7 @@ export function agentFacts(a: AgentInfo): string {
     `history: ${HISTORY[a.history]}${a.resume ? ', resumable' : ''}`,
   ];
   if (a.inference.length) parts.push(`inference: ${a.inference.join(', ')}`);
-  const line = `${parts.join('; ')}.`;
+  const line = `${parts.join('; ')}.${a.guard === 'permissionBestEffort' ? ` ${BEST_EFFORT_GUARD}` : ''}`;
   return a.gaps.length ? `${line} Not yet: ${a.gaps.map(g => GAP_TEXT[g] ?? g).join('; ')}.` : line;
 }
 

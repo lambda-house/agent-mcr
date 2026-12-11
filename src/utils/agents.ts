@@ -6,6 +6,12 @@ import { invoke } from '@tauri-apps/api/core';
  * list the start menus, Welcome, the install panel, History and Settings → Agents read, in place of
  * lists of names of their own. Every agent is on; an installed one is offered.
  */
+/** How the config folder's guard reaches an agent (`envelope::Guard`) */
+export type AgentGuard = 'denyRules' | 'permissionBestEffort' | 'sandbox' | 'none';
+
+/** What the page may say of a best-effort guard: never that it protects (MCR-442) */
+export const BEST_EFFORT_GUARD = 'Its permission rules are best-effort: a project\'s own OpenCode agent settings can widen them, read-only included, and a write into Agent MCR\'s settings folder from inside its working folder is not reliably denied (MCR-442).';
+
 export interface AgentInfo {
   id: string;
   label: string;
@@ -19,8 +25,8 @@ export interface AgentInfo {
   ladder?: { word: string; rung: 'readOnly' | 'ask' | 'edit' | 'auto' }[];
   /** The mode its bare line starts in */
   bareMode: string | null;
-  /** How the config folder's guard reaches it; absent from an older service */
-  guard?: 'denyRules' | 'permission' | 'sandbox' | 'none';
+  /** How the config folder's guard reaches it; absent from an older service. `permissionBestEffort`: OpenCode's block, which a project's agent rules can widen (MCR-442) */
+  guard?: AgentGuard;
   /** The endpoint APIs it can be pointed at (Settings → Inference, MCR-408) */
   inference: string[];
   history: 'jsonl' | 'database' | 'none';

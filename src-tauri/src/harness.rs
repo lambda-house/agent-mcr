@@ -5922,6 +5922,8 @@ impl Harness {
         // The adapter names the files its line reads: its own, never another agent's
         let (settings, mcp) = agent.file_names(supervisor, memory);
         let (settings, mcp) = (self.dir.join(settings), self.dir.join(mcp));
+        // Its guard names the config folder: never under another name (MCR-407 P2-7)
+        let settings_text = crate::agents::launch_path(&settings, agent)?;
         // A session with a role gets the plugin with its role skill too (agent-mcr:role);
         // the bare root Supervisor gets the supervisor's (16647 M5)
         // A role the operator defined gets a folder of its own: its guide holds the definition (MCR-400)
@@ -6142,7 +6144,7 @@ impl Harness {
             note: agent.takes_note(&agent_home),
             profile: &profile,
             exe: &exe,
-            settings: &settings.display().to_string(),
+            settings: &settings_text,
             mcp: &mcp.display().to_string(),
             agent_session: agent_session.as_deref(),
             resume,

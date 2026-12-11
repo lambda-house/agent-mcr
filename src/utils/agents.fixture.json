@@ -222,7 +222,7 @@
       "prompt",
       "resume"
     ],
-    "guard": "permission",
+    "guard": "permissionBestEffort",
     "history": "database",
     "id": "opencode",
     "inference": [

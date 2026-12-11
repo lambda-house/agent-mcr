@@ -190,10 +190,11 @@ pub enum Rung {
 /// and `profiles::check` refuses each by name
 /// The service's `settings` answer names it (`ladder`, MCR-407 P1-1): it
 /// starts every launch through a profile with the ladder's guards. An app
-/// whose service does not name it starts no role on an agent whose profile
-/// may leave its mode out (`mode_optional`), which that service would start
-/// without its guard. Additive; a later change of what a launch carries
-/// raises it
+/// whose service does not name it sends that service no start, resume,
+/// restart or Supervisor that would run an agent whose line the ladder
+/// changed (`Surface::line_has_ladder`), which that service would start
+/// without its guard (`harness_commands::launch`). Additive; a later change
+/// of what a launch carries raises it
 pub const LADDER: u32 = 1;
 
 pub const NEVER: &[&str] = &[
@@ -231,9 +232,15 @@ pub enum Guard {
     /// Deny rules for its file tools on its command line (Claude Code's
     /// `--disallowedTools`, Qwen Code's `--exclude-tools`); Unix only
     DenyRules,
-    /// Its permission config (OpenCode's `permission`): writing outside the
-    /// session's folder asks, and its edits in the config folder are denied
-    Permission,
+    /// Its permission config (OpenCode's `permission`), best-effort and not
+    /// guaranteed: the block asks before writes outside the session's
+    /// folder and denies its edits under the config folder's absolute path,
+    /// but OpenCode 2.4.5 evaluates an in-folder write by its relative path,
+    /// which that deny does not match, and appends a project's own agent
+    /// rules after the block, which can widen any rung, read-only included.
+    /// A documented limit until MCR-442 (owner, 11 Dec 2026), like
+    /// Antigravity's missing guard
+    PermissionBestEffort,
     /// Its sandbox writes the session's folder and temporary folders only
     /// (Codex's workspace-write); nothing is passed
     Sandbox,
@@ -305,6 +312,22 @@ impl Surface {
             None if self.mode_optional => self.bare.filter(|r| *r < Rung::Auto),
             None => None,
         }
+    }
+    /// Whether its launch line carries what the ladder (MCR-407) added: a
+    /// rung and a guard of the harness's own, not an OS sandbox's words,
+    /// which were there before (Codex). Claude Code, Qwen Code, OpenCode
+    /// and Antigravity; a service from before the ladder would start them
+    /// without it, so the app sends it none of their launches (`LADDER`)
+    pub fn line_has_ladder(&self) -> bool {
+        !self.rungs.is_empty() && !self.sandbox
+    }
+    /// Whether the push and merge denies the harness owns
+    /// (`profiles::NO_DELIVERY_DENIES`, below a delivering lead, MCR-136)
+    /// reach it: as deny rules where it takes them, and in OpenCode's
+    /// `permission` block as shell patterns (`opencode::permission`, MCR-407
+    /// P2-9), although a profile's own lists do not
+    pub fn takes_delivery_denies(&self) -> bool {
+        self.tools.deny || self.guard == Guard::PermissionBestEffort
     }
 }
 
@@ -605,8 +628,11 @@ mod tests {
         assert!(!conform(crate::agents::adapter("opencode").envelope()).contains(&Gap::Permissions));
     }
 
-    /// How the config folder's guard reaches each agent; Antigravity's is a
-    /// documented limit (D7)
+    /// How the config folder's guard reaches each agent; Antigravity's
+    /// missing one and OpenCode's best-effort block are documented limits
+    /// (D7). OpenCode's stays declared best-effort until MCR-442 makes its
+    /// block hold against a project's agent rules and in-folder writes:
+    /// whoever closes it changes this on purpose
     #[test]
     fn each_agent_declares_how_its_guard_is_passed() {
         let guards: Vec<_> = adapters().map(|a| (a.id(), a.envelope().surface.guard)).collect();
@@ -619,9 +645,13 @@ mod tests {
                 ("shell", Guard::None),
                 ("antigravity", Guard::None),
                 ("pi", Guard::None),
-                ("opencode", Guard::Permission),
+                ("opencode", Guard::PermissionBestEffort),
             ]
         );
+        // Only these hold: none (Antigravity) and best-effort (OpenCode,
+        // MCR-442) are limits the page and the summaries state, never promises
+        let holds: Vec<_> = adapters().filter(|a| matches!(a.envelope().surface.guard, Guard::DenyRules | Guard::Sandbox)).map(|a| a.id()).collect();
+        assert_eq!(holds, ["claude", "codex", "qwen"]);
     }
 
     /// MCR-418: what the harness asked by name it now asks the envelope or

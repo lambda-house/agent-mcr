@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { RoleAgent, RoleDef } from './harness';
-import { clean, inShort, lineupText, newName, onAgent, parseList, renamed, roleModes, validName } from './roles';
+import { BEST_EFFORT_GUARD } from './agents';
+import { clean, inShort, lineupText, MODE_SAYS, newName, onAgent, parseList, renamed, roleModes, validName } from './roles';
 
 const agent = (id: string, over: Partial<RoleAgent> = {}): RoleAgent => ({
   id, label: id === 'claude' ? 'Claude Code' : id === 'codex' ? 'Codex' : id, supervises: id === 'claude', takesTasks: ['claude', 'codex', 'qwen'].includes(id),
@@ -39,6 +40,39 @@ describe('roles form', () => {
     expect(inShort('notes', { agent: 'antigravity' }, agent('antigravity'), false)).toContain('Starts in the mode accept-edits, its default.');
     // Every other agent gets a mode, as before
     expect(onAgent('notes', { agent: 'opencode' }, agent('codex')).def.permissions?.mode).toBe('read-only');
+  });
+
+  it('says what OpenCode\'s edit does where it asks before each edit, as on Windows (MCR-407 P3-10)', () => {
+    const windows = agent('opencode', { editAsks: ['edit'] });
+    for (const def of [{ agent: 'opencode', permissions: { mode: 'edit' } }, { agent: 'opencode' }] as RoleDef[]) {
+      const said = inShort('notes', def, windows, false).join(' ');
+      expect(said).toContain('on this system it asks you before every edit');
+      expect(said).not.toContain('without asking');
+    }
+    expect(inShort('notes', { agent: 'opencode', permissions: { mode: 'edit' } }, agent('opencode'), false)).toContain(MODE_SAYS.edit);
+    expect(inShort('notes', { agent: 'opencode', permissions: { mode: 'ask' } }, windows, false)).toContain(MODE_SAYS.ask);
+  });
+
+  it('promises no guard OpenCode cannot keep: its block is best-effort until MCR-442', () => {
+    const opencode = agent('opencode', { guard: 'permissionBestEffort' });
+    for (const mode of [undefined, 'read-only', 'ask', 'edit']) {
+      const said = inShort('notes', { agent: 'opencode', permissions: mode ? { mode } : {} }, opencode, false).join(' ');
+      expect(said).toContain(BEST_EFFORT_GUARD);
+      expect(said).not.toMatch(/protects|It changes no file/);
+    }
+    expect(inShort('notes', { agent: 'opencode', permissions: { mode: 'read-only' } }, opencode, false)).toContain('Its edit tools are denied, but only best-effort: a project\'s own OpenCode agent settings can allow them again.');
+    // A guard that holds says nothing of the kind
+    expect(inShort('notes', { agent: 'claude', permissions: { mode: 'plan' } }, agent('claude', { guard: 'denyRules' }), false).join(' ')).not.toContain('best-effort');
+  });
+
+  it('shows a saved auto role as refused, never as starting in auto (MCR-407 P3-11)', () => {
+    const agy = agent('antigravity', { modes: ['plan', 'accept-edits'] });
+    const said = inShort('notes', { agent: 'antigravity', permissions: { mode: 'auto' } }, agy, false);
+    expect(said.join(' ')).toContain('The mode auto is refused');
+    expect(said.join(' ')).not.toContain('Starts in the mode auto');
+    // From an older service that still lists auto: the same
+    expect(inShort('notes', { agent: 'antigravity', permissions: { mode: 'auto' } }, agent('antigravity'), false).join(' ')).toContain('The mode auto is refused');
+    expect(inShort('lead', { agent: 'claude', permissions: { mode: 'auto' } }, agent('claude'), false).join(' ')).toContain('The mode auto is refused');
   });
 
   it('keeps an endpoint where the next agent speaks its API, and its model with it (MCR-408)', () => {

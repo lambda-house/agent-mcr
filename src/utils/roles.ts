@@ -1,4 +1,5 @@
 import type { InferenceEndpoint, RoleAgent, RoleDef, RolesFile } from './harness';
+import { BEST_EFFORT_GUARD } from './agents';
 
 // Settings → Roles (MCR-400): the pure part of the form. The file's own rules
 // are checked in Rust (`roles.rs`, `profiles::check`); what is here only keeps
@@ -125,7 +126,14 @@ export function inShort(name: string, def: RoleDef, a: RoleAgent | undefined, de
   out.push(name === SUPERVISOR ? "The Supervisor's rules are fixed." : def.rules ? `The harness's rules for a ${def.rules} come first.` : 'No harness rules: the definition is the whole role.');
   // A mode the Supervisor never takes (plan, auto) refuses the role: the built-in Claude Supervisor starts instead,
   // and the summary says so rather than promise the mode (review r35)
+  const effective = p.mode ?? (a.modeOptional ? a.bareMode ?? undefined : undefined);
   if (name === SUPERVISOR && p.mode && !roleModes(name, a).includes(p.mode)) out.push(`The Supervisor never starts in the mode ${p.mode}: this role is refused, and the built-in Claude Code Supervisor starts instead, editing files in its folder without asking.`);
+  // A saved mode the form no longer offers (auto, until D18a) is refused when the role starts: never promised (MCR-407 P3-11)
+  else if (p.mode && a.modes.length && !roleModes(name, a).includes(p.mode)) out.push(p.mode === 'auto' ? 'The mode auto is refused: no role may let the agent approve its own actions (D18a). This role does not start until you choose another mode.' : `${a.label} has no mode ${p.mode}: this role is refused. Choose another mode.`);
+  // What the mode does here, where it differs from its words: OpenCode's edit on Windows asks (MCR-407 P3-10)
+  else if (effective && a.editAsks?.includes(effective)) out.push(`${p.mode ? `Starts in the mode ${effective}` : `Starts in the mode ${effective}, its default`}, but on this system it asks you before every edit: the rule meant to keep it out of Agent MCR's settings folder cannot be written here. Commands, the web and files outside its folder ask too.`);
+  // A best-effort block promises no read-only (MCR-442)
+  else if (a.guard === 'permissionBestEffort' && effective === 'read-only') out.push('Its edit tools are denied, but only best-effort: a project\'s own OpenCode agent settings can allow them again.');
   else if (!p.mode && a.modeOptional && a.bareMode) out.push(`Starts in the mode ${a.bareMode}, its default.`);
   else out.push(p.mode && MODE_SAYS[p.mode] ? MODE_SAYS[p.mode] : p.mode ? `Starts in the mode ${p.mode}.` : `${a.label} is started as its own settings say. A role cannot set how it asks.`);
   // The Supervisor never starts in plan mode (roles.rs drops it): no promise of a plan (review r33, 2)
@@ -134,6 +142,8 @@ export function inShort(name: string, def: RoleDef, a: RoleAgent | undefined, de
   const denied = p.deny_sets?.includes('push-and-merge') || (p.deny?.includes('Bash(git push:*)') && p.deny?.includes('Bash(gh pr merge:*)'));
   if (a.tools && p.push !== 'delivery' && !denied) out.push('No rule of it denies git push and gh pr merge: it asks you first, as for any command.');
   if (!a.tools) out.push(`${a.label} takes no deny rules from a role.`);
+  // Where its mode is shown, the limit of its guard too: nothing here says OpenCode protects the settings folder (MCR-442)
+  if (a.guard === 'permissionBestEffort') out.push(BEST_EFFORT_GUARD);
   if (def.endpoint) out.push(`Runs on your endpoint "${def.endpoint}" (Settings → Inference) with ${def.model ? `its model "${def.model}"` : 'its default model'}, not on ${a.label}'s own provider.`);
   else if (def.model) out.push(`The model name "${def.model}" is passed to ${a.label} as written.`);
   return out;

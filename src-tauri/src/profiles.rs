@@ -771,13 +771,22 @@ pub fn check(p: &AgentProfile, origin: Origin) -> Result<(), String> {
     }
 
     // Tools: deny and only lists, best-effort (M2), never an allow list
-    if !p.tools.deny.is_empty() && !surface.tools.deny {
+    // Where only the harness's push and merge denies reach the agent
+    // (OpenCode's shell patterns, MCR-407 P2-9), a profile holds those alone
+    let delivery_only = surface.takes_delivery_denies() && p.tools.deny.iter().all(|r| NO_DELIVERY_DENIES.contains(&r.as_str()));
+    if !p.tools.deny.is_empty() && !surface.tools.deny && !delivery_only {
         return Err(format!("tools: {} has no tool lists", p.adapter));
     }
     if p.tools.only.is_some() && !surface.tools.only {
         return Err(format!("tools.only: {} takes no list of the only tools it has", p.adapter));
     }
     list("tools.deny", &p.tools.deny, MAX_LIST, tool_rule)?;
+    // A rule the agent would read in another shape (Qwen Code's comma) is
+    // refused, never split; `lower_of` checks its result here too, so a
+    // creator's rule an executor cannot take as written refuses (MCR-407 P1-6)
+    if let Some(fault) = p.tools.deny.iter().find_map(|r| a.deny_rule_fault(r)) {
+        return Err(fault);
+    }
     if let Some(only) = &p.tools.only {
         list("tools.only", only, MAX_LIST, tool_rule)?;
     }
@@ -1121,7 +1130,17 @@ pub fn lower_of(asked: &Launchable, caller: &AgentProfile) -> Result<(Launchable
             }
         }
     }
-    let extra: Vec<String> = caller_deny.iter().filter(|r| !p.tools.deny.contains(r)).cloned().collect();
+    let mut extra: Vec<String> = caller_deny.iter().filter(|r| !p.tools.deny.contains(r)).cloned().collect();
+    // Without tool lists, the push and merge denies still reach an agent
+    // that takes them as its own patterns (OpenCode, MCR-407 P2-9)
+    if !surface.tools.deny && surface.takes_delivery_denies() {
+        let (passed, rest): (Vec<String>, Vec<String>) = extra.into_iter().partition(|r| NO_DELIVERY_DENIES.contains(&r.as_str()));
+        if !passed.is_empty() {
+            notes.push(format!("tools.deny gets your push and merge denies, which {} takes as its own patterns: {}", p.adapter, passed.join(", ")));
+            p.tools.deny.extend(passed);
+        }
+        extra = rest;
+    }
     if !extra.is_empty() {
         if surface.tools.deny {
             notes.push(format!("tools.deny gets your rules too: {}", extra.join(", ")));
@@ -1158,7 +1177,11 @@ pub fn lower_of(asked: &Launchable, caller: &AgentProfile) -> Result<(Launchable
         notes.push("limits.tokens_soft is lowered to yours".into());
         p.limits.tokens_soft = tokens;
     }
-    let executors = min(p.limits.max_executors.map(u64::from), caller.limits.max_executors.map(u64::from)).map(|n| n as u32);
+    // An agent that takes no tasks has no executors to limit, and `check`
+    // refuses a limit on one: the creator's is not handed down to it (found
+    // with MCR-407 P2-9: no lead with a limit could start an OpenCode executor)
+    let takes_tasks = level(crate::agents::adapter(&p.adapter)) >= Level::C2;
+    let executors = min(p.limits.max_executors.map(u64::from), caller.limits.max_executors.map(u64::from).filter(|_| takes_tasks)).map(|n| n as u32);
     if executors != p.limits.max_executors {
         notes.push("limits.max_executors is lowered to yours".into());
         p.limits.max_executors = executors;
@@ -1185,7 +1208,7 @@ fn undeliver(p: &mut AgentProfile, notes: &mut Vec<String>) {
     }
     p.permissions.push = Push::None;
     notes.push("permissions.push delivery is lowered to none: an executor never delivers, its lead does".into());
-    if crate::agents::adapter(&p.adapter).envelope().surface.tools.deny {
+    if crate::agents::adapter(&p.adapter).envelope().surface.takes_delivery_denies() {
         let missing: Vec<String> = NO_DELIVERY_DENIES.iter().filter(|r| !p.tools.deny.iter().any(|d| d == *r)).map(|r| r.to_string()).collect();
         if !missing.is_empty() {
             notes.push(format!("tools.deny gets {} back: below a lead, only the lead pushes and merges", missing.join(", ")));
@@ -2772,6 +2795,70 @@ mod tests {
         assert!(!crate::agents::adapter("qwen").delivers_unasked(&p), "a Qwen lead asks before a push or a merge");
         let (exec, _) = lower_of(&bare("qwen").unwrap(), &p).unwrap();
         assert!(NO_DELIVERY_DENIES.iter().all(|r| exec.profile.tools.deny.iter().any(|d| d == r)), "{:?}", exec.profile.tools.deny);
+    }
+
+    /// MCR-407 P1-6 (review round 2): Qwen Code splits `--exclude-tools` at
+    /// each comma, so a deny rule with one is refused wherever it would
+    /// reach Qwen: in a role, inherited from an executor's creator, and at
+    /// the launch of a profile that got past both (an older pin). Never split
+    #[test]
+    fn a_qwen_deny_rule_with_a_comma_is_refused_never_split() {
+        let comma = "Edit(//work/data,old/**)";
+        let role = |deny: &[&str]| parse(&format!("{}[tools]\ndeny = {}\n", base("qwen", "implementer", "auto-edit"), serde_json::to_string(deny).unwrap()), Origin::Operator);
+        assert!(role(&[comma]).unwrap_err().contains("splits"), "a role");
+        assert!(role(&[" Bash(rm:*)"]).is_err(), "Qwen Code trims each part");
+        assert!(role(&["Edit(//work/data/**)"]).is_ok());
+        // Claude Code takes the rule as one word: a creator on it may hold it
+        let mut creator = bare("claude").unwrap().profile;
+        creator.tools.deny = vec![comma.into()];
+        assert!(check(&creator, Origin::Operator).is_ok());
+        let refused = lower_of(&bare("qwen").unwrap(), &creator).unwrap_err();
+        assert!(refused.contains("lowered profile is refused") && refused.contains("splits"), "inherited: {refused}");
+        // The launch itself refuses it too
+        let mut pinned = bare("qwen").unwrap().profile;
+        pinned.tools.deny = vec![comma.into()];
+        let l = crate::agents::Launch { profile: "qwen", exe: "/x/mcr", settings: "/cfg/qwen-hooks.json", mcp: "/cfg/qwen-mcp.json", agent: Some(&pinned), ..Default::default() };
+        let refused = crate::agents::with_host_os("macos", || crate::agents::command_line(&l)).unwrap_err();
+        assert!(refused.contains("splits"), "{refused}");
+    }
+
+    /// MCR-407 P2-9 (review round 2): below a delivering lead, an OpenCode
+    /// executor gets the push and merge denies the lead's executors get, as
+    /// shell patterns after `*` in its permission block; its own deny
+    /// rules, and any other of the lead's, are not passed
+    #[test]
+    fn an_opencode_executor_below_a_delivering_lead_is_denied_push_and_merge() {
+        let dir = Path::new("/nonexistent-config-dir");
+        let lead = choose(dir, "lead@claude-opus").unwrap().profile;
+        assert_eq!(lead.permissions.push, Push::Delivery);
+        for asked in [bare("opencode").unwrap(), parse(&base("opencode", "custom", "edit"), Origin::Operator).map(|p| Launchable { text: String::new(), digest: String::new(), profile: p, lowered: false, ceiling: None, undelivered: false }).unwrap()] {
+            let (low, notes) = lower_of(&asked, &lead).unwrap();
+            assert_eq!(low.profile.tools.deny, NO_DELIVERY_DENIES.map(String::from).to_vec(), "{notes:?}");
+            assert!(notes.iter().any(|n| n.contains("push and merge denies")), "{notes:?}");
+            assert_eq!(parse(&low.text, Origin::Operator).unwrap(), low.profile, "the lowered profile loads again");
+            let l = crate::agents::Launch { profile: "opencode", exe: "/x/mcr", settings: "/cfg/opencode-plugin/index.js", agent: Some(&low.profile), ..Default::default() };
+            let block = crate::agents::with_host_os("macos", || crate::agents::opencode_permission(&l));
+            let shell = serde_json::json!({ "*": "ask", "git push*": "deny", "gh pr merge*": "deny" });
+            assert_eq!(block["shell"], shell);
+            assert_eq!(block["bash"], shell);
+            let text = block["shell"].to_string();
+            assert!(text.find("\"*\"").unwrap() < text.find("\"git push*\"").unwrap() && text.find("\"*\"").unwrap() < text.find("\"gh pr merge*\"").unwrap(), "the denies come after `*`: {text}");
+            // The line carries it
+            assert!(crate::agents::with_host_os("macos", || crate::agents::command_line(&l)).unwrap().contains("git push*"));
+        }
+        // A delivering OpenCode lead itself is not denied: only its executors
+        let l = crate::agents::Launch { profile: "opencode", exe: "/x/mcr", settings: "/cfg/opencode-plugin/index.js", ..Default::default() };
+        assert_eq!(crate::agents::with_host_os("macos", || crate::agents::opencode_permission(&l))["shell"], "ask");
+        // An OpenCode role takes no deny rule of its own, nor more than those two
+        let own = |deny: &[&str]| parse(&format!("{}[tools]\ndeny = {}\n", base("opencode", "custom", "edit"), serde_json::to_string(deny).unwrap()), Origin::Operator);
+        assert!(own(&["Bash(rm:*)"]).unwrap_err().contains("no tool lists"));
+        assert!(own(&["Bash(git push:*)", "Edit"]).is_err());
+        // A creator that does not deliver but denies push passes that deny too; its other rules are named as not passed
+        let mut implementer = bare("claude").unwrap().profile;
+        implementer.tools.deny = vec!["Bash(git push:*)".into(), "Bash(rm:*)".into()];
+        let (low, notes) = lower_of(&bare("opencode").unwrap(), &implementer).unwrap();
+        assert_eq!(low.profile.tools.deny, ["Bash(git push:*)"]);
+        assert!(notes.iter().any(|n| n.contains("cannot be passed to opencode")), "{notes:?}");
     }
 
     /// MCR-407 B (lead, 10 Dec 2026): a role written before E3 for an agent

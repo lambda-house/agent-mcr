@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgentsSettings, GAP_TEXT, agentFacts } from './AgentsSettings';
 import { harnessApi, type AgentCheck, type AgentFound } from '../utils/harness';
-import { agentInfo, agents } from '../utils/agents';
+import { BEST_EFFORT_GUARD, agentInfo, agents } from '../utils/agents';
 import { openExternal } from '../utils/tauri';
 
 vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { agentCheck: vi.fn() } }));
@@ -45,6 +45,9 @@ describe('Settings → Agents (MCR-406)', () => {
     // Its rungs a role may name, never Auto (MCR-407)
     expect(agentFacts(agentInfo('antigravity')!)).toContain('modes plan, accept-edits (starts in accept-edits)');
     expect(agentFacts(agentInfo('opencode')!)).toContain('modes read-only, ask, edit (starts in edit)');
+    // OpenCode's block is best-effort until MCR-442, and its facts say so; a guard that holds is not qualified
+    expect(agentFacts(agentInfo('opencode')!)).toContain(BEST_EFFORT_GUARD);
+    expect(agentFacts(agentInfo('claude')!)).not.toContain('best-effort');
     expect(agentFacts(agentInfo('claude')!)).toContain('modes plan, manual, acceptEdits (starts in acceptEdits)');
     const agy = agentInfo('antigravity')!;
     expect(agentFacts(agy)).toContain(`level ${agy.level}`);
