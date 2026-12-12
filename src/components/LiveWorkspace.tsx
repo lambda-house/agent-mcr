@@ -20,7 +20,7 @@ import { cacheClass, indexedSession, useSessionMetrics } from './SessionMetrics'
 import { EarlierRow, HostedRow, hostedDetail, needsYou, ProgramLine } from './SessionRow';
 import UpdateBar from './UpdateBar';
 import { UpdateRun } from './UpdateRun';
-import { isUpdateInstall, sessionResolver, agentProfileLabel, agentProfileTitle, canRestart, directorySections, ENDED_ROW_GRACE_MS, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, AGENTS_CHECKED, harnessApi, LEGACY_SERVICE_HINT, SESSIONS_MOVED, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type AgentCheck, type HarnessStatus, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
+import { isUpdateInstall, sessionResolver, branchRequest, keptWorktreeNote, heldCheckoutNote, agentProfileLabel, agentProfileTitle, canRestart, directorySections, ENDED_ROW_GRACE_MS, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, AGENTS_CHECKED, harnessApi, LEGACY_SERVICE_HINT, SESSIONS_MOVED, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type AgentCheck, type HarnessStatus, type OnBranch, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
 import { useStore } from '../store';
 import { adoptColour, colourSession, ownColour, shownColour, TILE_COLOUR_LABEL, TILE_COLOURS, type TileColour } from '../utils/tileColours';
 import { EMPTY_HISTORY, renamed, step, visit } from '../utils/liveHistory';
@@ -43,7 +43,7 @@ import { formatSessionTitle, sessionApi, type Session } from '../utils/sessions'
 class AgentMissing extends Error {}
 
 /** A start that found its agent missing (MCR-281): what to start once it is installed; `supervisor` for a new executor, `root` for the Supervisor itself */
-interface MissingStart { agent: string; profile: string; cwd: string; resume: string; supervisor?: string; root?: boolean; check?: AgentCheck; plan?: boolean }
+interface MissingStart { agent: string; profile: string; cwd: string; resume: string; supervisor?: string; root?: boolean; check?: AgentCheck; plan?: boolean; onBranch?: OnBranch }
 
 /** Whether `agent` may start in `folder` (MCR-281); null when the check could not be asked, which never stops a start */
 const askAgent = (agent: string, folder: string) => Promise.resolve().then(() => harnessApi.agentReady(agent, folder)).catch(() => null);
@@ -400,6 +400,15 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const [newAgentOpen, setNewAgentOpen] = useState(false);
   // Each New agent dialog starts with it on: turning it off is for the one session
   useEffect(() => { if (newAgentOpen) setPlanFirst(planFirstOn); }, [newAgentOpen, planFirstOn]);
+  /** New agent dialog: the session works on a branch, in a worktree the harness makes (MCR-233). Off in every new dialog */
+  const [onBranch, setOnBranch] = useState(false);
+  const [branch, setBranch] = useState('');
+  const [branchBase, setBranchBase] = useState('');
+  /** Why the last start on a branch was refused: kept in the dialog, which stays open, while the list's own error line goes with the next poll */
+  const [branchError, setBranchError] = useState('');
+  useEffect(() => { if (newAgentOpen) { setOnBranch(false); setBranch(''); setBranchBase(''); setBranchError(''); } }, [newAgentOpen]);
+  /** What became of a session's managed worktree at its forget (MCR-233): kept by Close session and why, held by a session that ended on its own, or why a close was refused. Until another session is chosen */
+  const [worktreeNote, setWorktreeNote] = useState('');
   const [projectFilter, setProjectFilter] = useState('');
   const [pinned, setPinned] = useState<string[]>(() => { try { return JSON.parse(localStorage.getItem(PINNED_KEY) || '[]') as string[]; } catch { return []; } });
   const pin = (next: string[]) => { setPinned(next); try { localStorage.setItem(PINNED_KEY, JSON.stringify(next)); } catch { /* not kept */ } };
@@ -439,6 +448,10 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const toggleDocuments = () => toggleSide('documents');
   // Sessions to forget after exit and any report acknowledgement. The value says whether the pane was cleared.
   const closing = useRef(new Map<string, boolean>());
+  // Of those, the ones the person closed with Close session: only their forget checks a managed worktree (MCR-233)
+  const closedHere = useRef(new Set<string>());
+  // Of those, the ones whose `session:closed` waits for the forget: a Close session of a session holding a worktree may be refused, and the session stays
+  const closedOnForget = useRef(new Set<string>());
   // The service's list has been read since this view mounted: before that an empty list says nothing
   const listRead = useRef(false);
   const [listed, setListed] = useState(false);
@@ -679,6 +692,8 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const bannerAsk = useBannerHold(s => (s.held && s.session ? s.at : 0));
   useEffect(() => { if (bannerAsk && active && status) void refresh(); }, [bannerAsk]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { setBannerNote(''); }, [selected]);
+  // As the banner's note: the next session chosen takes it away
+  useEffect(() => { if (selected) setWorktreeNote(''); }, [selected]);
   useEffect(() => {
     const acknowledge = () => {
       if (!active || document.hidden || !document.hasFocus()) return;
@@ -829,12 +844,12 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     return bare(p);
   };
   const notOffered = (what: string) => `${agentShort(what)} is not started by the running harness service, which is from an earlier build. ${LEGACY_SERVICE_HINT}`;
-  const start = async (overrideProfile?: string, overrideCwd?: string, overrideResume?: string, from: 'app' | 'plugin' = 'app', check = true, plan?: boolean, resumeAgent?: string, expectAgent?: string) => {
+  const start = async (overrideProfile?: string, overrideCwd?: string, overrideResume?: string, from: 'app' | 'plugin' = 'app', check = true, plan?: boolean, resumeAgent?: string, expectAgent?: string, onto?: OnBranch) => {
     const p = overrideProfile ?? profile;
     const dir = overrideCwd ?? cwd;
     const res = overrideResume ?? resume;
     if (!status || (!dir && !res) || starting) return;
-    setStarting(true); setError('');
+    setStarting(true); setError(''); setBranchError('');
     try {
       if (!offeredNow(p, res, resumeAgent)) throw new (from === 'plugin' ? AgentMissing : Error)(notOffered(resumeAgent ?? agentToCheck(p, res, status.agentProfiles ?? [], resumable) ?? p));
       // A resume's agent as the caller knows it (the Journal's, older than Live's list), so its install is checked (review r6, 3)
@@ -847,7 +862,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
         if (asked && !asked.ready) {
           const name = agentLabel(agent);
           if (from === 'plugin') throw new AgentMissing(`${name} is not installed: the ${agentProgram(agent)} command was not found. Install it, then start the session again.`);
-          setMissing({ agent, profile: p, cwd: folder, resume: res, check: asked.check, plan });
+          setMissing({ agent, profile: p, cwd: folder, resume: res, check: asked.check, plan, onBranch: onto });
           setNewAgentOpen(false);
           return;
         }
@@ -856,11 +871,12 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
       // a role that resolves to another by then, so a roles.yaml changed meanwhile starts nothing unchecked (review r16)
       if (!res && p.includes('@')) expectAgent ??= status.agentProfiles?.find(x => x.id === p)?.adapter;
       // The choice of the New agent dialog only: any other start leaves plan mode to the service (MCR-318)
-      const h = res ? await harnessApi.spawn('', '', 120, 32, res) : expectAgent ? await harnessApi.spawn(p, dir, 120, 32, undefined, undefined, plan, expectAgent) : plan === undefined ? await harnessApi.spawn(p, dir, 120, 32) : await harnessApi.spawn(p, dir, 120, 32, undefined, undefined, plan);
+      // On a branch (MCR-233): the backend takes the repository from the folder, and makes the worktree before the session starts
+      const h = res ? await harnessApi.spawn('', '', 120, 32, res) : onto ? await harnessApi.spawn(p, dir, 120, 32, undefined, undefined, plan, expectAgent, onto) : expectAgent ? await harnessApi.spawn(p, dir, 120, 32, undefined, undefined, plan, expectAgent) : plan === undefined ? await harnessApi.spawn(p, dir, 120, 32) : await harnessApi.spawn(p, dir, 120, 32, undefined, undefined, plan);
       setResume(''); setNewAgentOpen(false); setMissing(null); await refresh(); select(h.id); loadResumable();
       pluginRegistry.emitEvent('session:started', { id: h.id, profile: p, cwd: h.cwd });
     }
-    catch (e) { setError(err(e)); if (e instanceof AgentMissing) throw e; }
+    catch (e) { setError(err(e)); if (onto) setBranchError(err(e)); if (e instanceof AgentMissing) throw e; }
     finally { setStarting(false); }
   };
   // The install panel of a start that found its agent missing (MCR-281), over the focused pane
@@ -921,7 +937,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     // The Supervisor starts as the Supervisor, in its own folder and seat, never as a plain session there (r2, 4)
     if (target.root) void openSupervisor(true);
     else if (target.supervisor) void startExecutor(target.cwd, target.supervisor, target.profile, check, expected(target));
-    else void start(target.profile, target.cwd, target.resume, 'app', check, target.plan, target.resume ? target.agent : undefined, target.resume ? undefined : expected(target));
+    else void start(target.profile, target.cwd, target.resume, 'app', check, target.plan, target.resume ? target.agent : undefined, target.resume ? undefined : expected(target), target.resume ? undefined : target.onBranch);
   };
   const supervisor = hosted.find(h => !h.exit && isSupervisor(h));
   // The one read of the cockpit (MCR-219): its panel over the Supervisor's terminal, and the need links in every terminal
@@ -984,11 +1000,6 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     finally { openingSupervisor.current = false; setStarting(false); }
   };
   const act = (fn: () => Promise<void>) => { fn().then(refresh).catch(e => setError(err(e))); };
-  const close = (h: Hosted) => {
-    if (!closing.current.has(h.id)) closing.current.set(h.id, false);
-    // The process can exit between the list read and HUP. The poll still applies the close.
-    act(() => harnessApi.signal(h.id, 'HUP'));
-  };
   const finishClosing = useCallback((h: Hosted) => {
     const { id, exit } = h;
     const paneClosed = closing.current.get(id);
@@ -999,18 +1010,46 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
       setOpened(o => o.filter(x => x !== id));
       setLayout(l => removeSessionFromLayout(l, id));
       setSelected(s => s === id ? '' : s);
-      if (!paneClosed) pluginRegistry.emitEvent('session:closed', { id });
+      if (!paneClosed) {
+        if (closedHere.current.has(id) && h.harness?.worktree) closedOnForget.current.add(id);
+        else pluginRegistry.emitEvent('session:closed', { id });
+      }
     }
     if (hasReport) closing.current.set(id, true);
     else {
       closing.current.delete(id);
-      void harnessApi.forget(id).then(refresh).catch(e => setError(err(e)));
+      // Only Close session checks a managed worktree before its session is forgotten (MCR-233): one that stayed is said here, with
+      // the reason. A session that ended on its own keeps its worktree and its place in the list, and that is said too
+      const byClose = closedHere.current.delete(id);
+      const holds = !!h.harness?.worktree;
+      void (byClose ? harnessApi.forget(id, true) : harnessApi.forget(id)).then(done => {
+        if (closedOnForget.current.delete(id)) pluginRegistry.emitEvent('session:closed', { id });
+        const note = keptWorktreeNote(done) || heldCheckoutNote(done);
+        if (note && mounted.current) setWorktreeNote(note);
+        return refresh();
+      // A close that was refused for its worktree stays on screen through the reads of the list: the session is still listed, to close again
+      }).catch(e => { closedOnForget.current.delete(id); if (byClose && holds) { if (mounted.current) setWorktreeNote(err(e)); } else setError(err(e)); });
     }
   }, [refresh]);
+  const close = (h: Hosted) => {
+    if (!closing.current.has(h.id)) closing.current.set(h.id, false);
+    closedHere.current.add(h.id);
+    // A session that ended and stayed listed for its worktree has nothing to hang up: its close is the forget
+    if (h.exit) { finishClosing(h); return; }
+    // The process can exit between the list read and HUP: the list then shows it ended, and the poll applies the close. A HUP
+    // that failed for a session still running (or a list that cannot be read) is no Close session: its later exit checks no worktree
+    harnessApi.signal(h.id, 'HUP').then(refresh).catch(async e => {
+      setError(err(e));
+      const row = await harnessApi.list().then(rows => rows.find(r => r.id === h.id), () => undefined);
+      if (!row?.exit) closedHere.current.delete(h.id);
+      await refresh();
+    });
+  };
   useEffect(() => {
     hosted.forEach(finishClosing);
     const listed = new Set(hosted.map(h => h.id));
     for (const id of closing.current.keys()) if (!listed.has(id)) closing.current.delete(id);
+    for (const id of closedHere.current) if (!listed.has(id)) closedHere.current.delete(id);
   }, [hosted, finishClosing]);
   const quit = (h: Hosted) => {
     if (!closing.current.has(h.id)) closing.current.set(h.id, false);
@@ -1085,7 +1124,8 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     { label: 'Colour…', icon: <Palette size={13}/>, run: () => setColouring(h.id) },
     { label: 'Copy reference', icon: <Copy size={13}/>, run: () => copyReference(h) },
     ...(canRestart(h, !!status?.legacyService) ? [{ label: 'Restart (reload settings)', icon: <RotateCw size={13}/>, run: () => restart(h) }] : []),
-    ...(!h.exit ? [{ label: 'Close session', icon: <X size={13}/>, run: () => close(h) }] : []),
+    // An ended session is listed without a report only while it holds a managed worktree (MCR-233): its close checks the checkout
+    ...(!h.exit || (h.harness?.worktree && !h.harness.attention?.report) ? [{ label: 'Close session', icon: <X size={13}/>, run: () => close(h) }] : []),
     ...(h.exit && h.harness?.attention?.report ? [{ label: 'Mark report as seen', icon: <Check size={13}/>, run: () => act(() => harnessApi.ack(h.id, h.harness!.attention!.since)) }] : []),
   ];
   const names = new Map(hosted.map(h => [h.id, sessionLabel(h)]));
@@ -1225,10 +1265,13 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const closeNewAgent = () => { setNewAgentOpen(false); setProjectFilter(''); setResume(''); };
   /** The chosen harness can start in plan mode, and a new session is asked for (MCR-318) */
   const plansFirst = !selectedResume && !!status?.profiles.find(p => p.id === profile)?.planFirst;
+  /** A branch of its own is offered for a new session of an agent (the service gives a terminal no worktree), with the managed worktrees of roles and supervision (MCR-233) */
+  const branchOffered = supervisionOn && !selectedResume && !!knownAgents().find(a => a.id === profile)?.isAgent;
+  const branchAsked = branchOffered && onBranch;
   const defaultNewAgent = () => (
     <Dialog open={newAgentOpen} onClose={closeNewAgent} title="New agent" size="lg" footerLayout="spread" footer={<>
       <Button variant="ghost" size="sm" onClick={closeNewAgent}>Cancel</Button>
-      <Button variant="primary" size="sm" icon={<Play size={12}/>} disabled={!status || (!selectedResume && !startable.some(p => p.id === profile)) || (!cwd && !selectedResume) || starting} onClick={() => void start(profile, cwd, selectedResume?.id ?? '', 'app', true, plansFirst ? planFirst : undefined)}>
+      <Button variant="primary" size="sm" icon={<Play size={12}/>} disabled={!status || (!selectedResume && !startable.some(p => p.id === profile)) || (!cwd && !selectedResume) || starting || (branchAsked && !branch.trim())} onClick={() => void start(profile, cwd, selectedResume?.id ?? '', 'app', true, plansFirst ? planFirst : undefined, undefined, undefined, branchAsked ? branchRequest(branch, branchBase) : undefined)}>
         {starting ? 'Starting…' : selectedResume ? `Resume ${agentShort(selectedResume.agent)}` : `Start ${(status?.profiles ?? []).find(p => p.id === profile)?.label ?? profile}`}
       </Button>
     </>}>
@@ -1318,6 +1361,17 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
             <input type="checkbox" checked={planFirst} onChange={e => setPlanFirst(e.target.checked)}/>
             <span>Start in plan mode</span>
           </label>}
+          {branchOffered && <label className="hs-modal-check" title="The harness makes a Git worktree for the branch and starts the session in it, so this session's changes stay apart from the folder's own checkout">
+            <input type="checkbox" checked={onBranch} onChange={e => { setOnBranch(e.target.checked); setBranchError(''); }}/>
+            <span>Work on a branch, in a worktree of its own</span>
+            <ChannelBadge channel="beta"/>
+          </label>}
+          {branchAsked && <div className="hs-branch">
+            <input value={branch} onChange={e => { setBranch(e.target.value); setBranchError(''); }} placeholder="Branch: a new name, or one that exists" aria-label="Branch" spellCheck={false} autoCapitalize="off" autoCorrect="off"/>
+            <input value={branchBase} onChange={e => { setBranchBase(e.target.value); setBranchError(''); }} placeholder="From: what the folder has checked out" aria-label="Base of a new branch" spellCheck={false} autoCapitalize="off" autoCorrect="off"/>
+          </div>}
+          {branchAsked && <p className="hs-modal-hint">The session starts in a new folder, wt/{'<branch>'} beside the repository{cwd ? `; ${base(cwd)} must be the top folder of a Git checkout` : ''}. A new branch starts from the base, and a branch that exists is checked out as it is. Closing the session removes the checkout when it is clean and its commits are merged or pushed; otherwise it is kept. Git keeps the branch.</p>}
+          {branchAsked && branchError && <div className="hs-error" role="alert">{branchError}</div>}
         </div>}
         <input type="hidden" aria-label="Working folder" value={cwd} readOnly/>
       </div>
@@ -1333,6 +1387,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
       <div className="hs-list-body">
       {error && <div className="hs-error" role="alert">{error}</div>}
       {bannerNote && <div className="hs-error" role="status">{bannerNote}</div>}
+      {worktreeNote && <div className="hs-error" role="status">{worktreeNote}</div>}
       {status?.storeNotice && (() => {
         const notice = status.storeNotice;
         const lines = storeNoticeLines(notice);

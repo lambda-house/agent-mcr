@@ -52,6 +52,10 @@ const BIND_TRIES: usize = 3;
 /// run: the connect before the launches' lock, and the request and the whole
 /// list under it, together (MCR-446)
 const BIND_LIST_WAIT: Duration = Duration::from_secs(2);
+/// How long Close session waits for the runner's list when the session
+/// holds a managed worktree: the connect before the launches' lock, and the
+/// request and the whole list under it, together (MCR-233)
+const CLOSE_LIST_WAIT: Duration = Duration::from_secs(2);
 /// Open waits one session may have registered, and waits kept in all
 const MAX_OPEN_WAITS: usize = 10;
 const MAX_WAITS: usize = 400;
@@ -76,6 +80,32 @@ const OPEN_QUESTIONS_KEPT: usize = MAX_MESSAGES / 2;
 const MAX_MESSAGE_TEXT: usize = 20_000;
 /// Messages one session may send per ten minutes: stops two agents answering each other forever
 const MAX_SENT: usize = 40;
+/// The window of `MAX_SENT` and `MAX_PAIR`: ten minutes
+const SENT_WINDOW_MS: u64 = 600_000;
+/// Messages two sessions may send each other with `send_message`, `ask` and
+/// `reply` per `SENT_WINDOW_MS`, both directions together (MCR-296): a pair
+/// that answers each other is refused at half of it each, well before
+/// either reaches `MAX_SENT`. The arithmetic is in `docs/ARCHITECTURE.md`
+const MAX_PAIR: usize = 24;
+/// Replies one chain of `reply` may hold after the message it starts from
+/// (MCR-296): the reply that would be one more is refused
+const MAX_HOPS: u32 = 8;
+/// The stable reasons of the two refusals (MCR-296), at the start of the
+/// tool's error as `Refused (<reason>)`
+const PAIR_LIMIT: &str = "pair_limit";
+const HOP_LIMIT: &str = "hop_limit";
+/// The text of the operator's banner when a message from `me` to `to` was
+/// refused as a possible loop (MCR-296), for each reason. Ids only, never
+/// a name an agent wrote; well under `banner::TEXT_MAX` with the service's
+/// ids, so nothing of it is cut.
+fn loop_banner(why: &str, me: &str, to: &str) -> String {
+    if why == HOP_LIMIT {
+        format!("Reply from mcr:{me} to mcr:{to} refused ({HOP_LIMIT}): over {MAX_HOPS} replies in one chain, a possible loop. A new message still goes through.")
+    } else {
+        format!("Messages between mcr:{me} and mcr:{to} are refused ({PAIR_LIMIT}): {MAX_PAIR} sent in ten minutes, a possible loop. Look at both.")
+    }
+}
+
 /// What an `mcr` bridge tells the service, in a line of its own, when the
 /// agent's client cancelled a call that the service had not answered through
 /// that bridge yet (MCR-300): `params.requestId` names the call. The
@@ -1946,6 +1976,14 @@ pub struct Message {
     pub expects_reply: bool,
     pub answered: bool,
     pub in_reply_to: Option<String>,
+    /// Set on what a session sent with `send_message`, `ask` or `reply`, and
+    /// only there (MCR-296): how many replies lead from it back to the message
+    /// its chain starts from, 0 for that one. `MAX_PAIR` counts these
+    /// messages, and `MAX_HOPS` bounds the number. `None` on what the harness,
+    /// a report, a finished task or Slack puts into an inbox. Kept in the
+    /// file with the message, so it outlives a restart of the service
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hops: Option<u32>,
     /// It came from the Slack connector: the channel, the sender and the thread, or the post it is about
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slack: Option<Value>,
@@ -2445,6 +2483,18 @@ impl Store {
         let (sessions, restarting) = (&self.sessions, &self.restarting);
         let parts = self.cockpit.keep(|id| ids.contains(id) || restarting.contains(id) || (sessions.contains_key(id) && !known(id)));
         parts || self.sessions.len() != before
+    }
+
+    /// What keeps the operator from forgetting an ended session: its restart
+    /// under way, or a report nobody has seen.
+    fn may_forget(&self, id: &str) -> Result<(), String> {
+        if self.restarting.contains(id) {
+            return Err("The session is restarting".into());
+        }
+        if self.sessions.get(id).is_some_and(|t| t.pending_report.is_some() || t.attention.as_ref().is_some_and(|a| a.report.is_some())) {
+            return Err("Mark the session's report as seen before forgetting it".into());
+        }
+        Ok(())
     }
 
     /// Keep what a resume needs of a session that is about to be forgotten
@@ -5005,6 +5055,11 @@ pub struct Harness {
     launch_os: Option<&'static str>,
     /// Cockpit entries whose publisher was told that they are behind (`tell_outdated`)
     outdated_told: Mutex<BTreeSet<ToldOutdated>>,
+    /// The pairs of sessions refused as a possible loop that the operator was
+    /// told of by a banner, unordered, with the time (MCR-296): one banner per
+    /// pair per `SENT_WINDOW_MS`. In memory only: after a restart of the
+    /// service a pair can be told of once more
+    loop_told: Mutex<BTreeMap<(String, String), u64>>,
     dir: PathBuf,
     /// The state file could not be read and could not be kept aside: this
     /// run writes no store (MCR-99)
@@ -5084,6 +5139,42 @@ pub struct Harness {
 
 fn runner_socket(dir: &Path) -> PathBuf {
     dir.join("runner.sock")
+}
+
+/// The start of the report Close session writes for a session that held a
+/// managed worktree (MCR-233)
+const CLOSED_BY_OPERATOR: &str = "Closed by the operator. Its conversation is kept.";
+
+/// How long `end_worktree` gives `Managed::cleanup`
+const CLEANUP_WAIT: Duration = Duration::from_secs(6);
+
+/// Whether a cleanup that ended at `now`, with its time running out at `by`,
+/// checked the checkout: removed, or kept for a finding about its content
+/// that came within its time. A refusal for what could not be read (a
+/// missing or unreadable folder, a Git that did not start) or one that came
+/// with the time spent is no finding (MCR-233 review, P3)
+fn cleanup_checked(result: &Result<u64, crate::worktrees::Fault>, by: Instant, now: Instant) -> bool {
+    match result {
+        Ok(_) => true,
+        Err(fault) => !fault.unread && now < by,
+    }
+}
+
+/// One request to the runner on `runner`, a connection to it already made,
+/// with the whole answer by `deadline` (`ipc`'s deadline helpers); the time
+/// running out is a refusal
+fn runner_ask_on(runner: &mut BufReader<Stream>, req: &Value, deadline: Instant) -> Result<Value, String> {
+    ipc::write_line_by(runner.get_mut(), req, deadline).map_err(|e| format!("Runner: {e}"))?;
+    let line = ipc::read_buffered_line_by(runner, deadline, 64 * 1024 * 1024).map_err(|e| format!("Runner: {e}"))?;
+    let reply: Value = serde_json::from_slice(&line).map_err(|_| "Invalid runner reply")?;
+    if let Some(e) = reply["error"].as_str() {
+        return Err(e.to_string());
+    }
+    // A whole answer read or decoded after the deadline is late as well, as in `runner_list_on`
+    if Instant::now() >= deadline {
+        return Err(format!("Runner: {}", ipc::LATE));
+    }
+    Ok(reply)
 }
 
 pub fn socket(dir: &Path) -> PathBuf {
@@ -5334,7 +5425,7 @@ impl Harness {
         // The run's part of the sign-in (MCR-427): made here, so that no
         // bridge thread waits for it at its first work call
         crate::work::identity(0);
-        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] pauses: Mutex::new(BTreeMap::new()), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] after_ancestry: Mutex::new(None), #[cfg(test)] after_spawn: Mutex::new(None), #[cfg(test)] bind_step: Mutex::new(None), #[cfg(test)] bind_connect: Mutex::new(None), #[cfg(test)] folder_probe: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), observed: Default::default(), roles_known: crate::roles::known_vault(), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), proof_marks: Mutex::new(BTreeMap::new()), #[cfg(test)] shown_stale: Mutex::new(BTreeSet::new()), #[cfg(test)] shown_mark: Mutex::new(BTreeMap::new()), #[cfg(test)] moved_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] timed_out_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
+        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] pauses: Mutex::new(BTreeMap::new()), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] after_ancestry: Mutex::new(None), #[cfg(test)] after_spawn: Mutex::new(None), #[cfg(test)] bind_step: Mutex::new(None), #[cfg(test)] bind_connect: Mutex::new(None), #[cfg(test)] folder_probe: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), loop_told: Mutex::new(BTreeMap::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), observed: Default::default(), roles_known: crate::roles::known_vault(), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), proof_marks: Mutex::new(BTreeMap::new()), #[cfg(test)] shown_stale: Mutex::new(BTreeSet::new()), #[cfg(test)] shown_mark: Mutex::new(BTreeMap::new()), #[cfg(test)] moved_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] timed_out_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
         // What the first update is compared with (MCR-330): the store as read
         // and set up above, serialised as it would be written, so an update
         // that changes nothing after a start is no change. Before anything
@@ -5549,56 +5640,88 @@ impl Harness {
     fn finish_worktree(&self, id: &str) -> Option<(Value, String)> {
         let tree = lock(&self.store).sessions.get(id)?.worktree.clone()?;
         let deadline = Instant::now() + Duration::from_secs(2);
-        let result = (|| {
-            loop {
-                let time = deadline.saturating_duration_since(Instant::now());
-                if time.is_zero() {
-                    return Err("the runner did not confirm the exit in time".into());
-                }
-                let sessions = self.runner_list_for_worktree(time)?;
-                let ended = sessions.iter().find(|s| s["id"] == id).ok_or("the runner no longer lists the session")?;
-                if !ended["exit"].is_null() {
-                    if sessions.iter().filter(|s| s["exit"].is_null()).filter_map(|s| s["cwd"].as_str()).any(|cwd| {
-                        Path::new(cwd).starts_with(&tree.path)
-                            || dunce::canonicalize(cwd).is_ok_and(|path| path.starts_with(&tree.path))
-                    }) {
-                        return Err("a running session still uses the worktree".into());
-                    }
-                    break;
-                }
-                std::thread::sleep(time.min(Duration::from_millis(100)));
+        let listed = (|| loop {
+            let time = deadline.saturating_duration_since(Instant::now());
+            if time.is_zero() {
+                return Err("the runner did not confirm the exit in time".to_string());
             }
-            tree.cleanup(Instant::now() + Duration::from_secs(6))
+            let sessions = self.runner_list_for_worktree(time)?;
+            let ended = sessions.iter().find(|s| s["id"] == id).ok_or("the runner no longer lists the session")?;
+            if !ended["exit"].is_null() {
+                return Ok(sessions);
+            }
+            std::thread::sleep(time.min(Duration::from_millis(100)));
         })();
+        let (worktree, summary, _) = self.end_worktree(id, &tree, listed);
+        Some((worktree, summary))
+    }
+
+    /// What becomes of `tree`, the managed worktree of the session `id`,
+    /// once the runner's list shows its exit: `listed` is that list, or why
+    /// there is none. Removed when `Managed::cleanup` finds it clean and
+    /// merged or pushed, kept with the reason otherwise. The last value says
+    /// whether the checkout was checked: false when the runner did not
+    /// confirm the exit, when a running session still uses the folder, when
+    /// something the cleanup asked could not be read (`Fault::unread`), and
+    /// when the cleanup's time ran out before it had an answer (MCR-233
+    /// review, P3). A caller that drops the session's record asks it first
+    fn end_worktree(&self, id: &str, tree: &crate::worktrees::Managed, listed: Result<Vec<Value>, String>) -> (Value, String, bool) {
+        let unused = listed.and_then(|sessions| {
+            let used = sessions.iter().filter(|s| s["exit"].is_null()).filter_map(|s| s["cwd"].as_str()).any(|cwd| {
+                Path::new(cwd).starts_with(&tree.path)
+                    || dunce::canonicalize(cwd).is_ok_and(|path| path.starts_with(&tree.path))
+            });
+            if used { Err("a running session still uses the worktree".to_string()) } else { Ok(()) }
+        });
+        let (result, checked) = match unused {
+            Err(reason) => (Err(reason), false),
+            Ok(()) => {
+                let by = Instant::now() + CLEANUP_WAIT;
+                let result = tree.cleanup(by);
+                let checked = cleanup_checked(&result, by, Instant::now());
+                (result.map_err(String::from), checked)
+            }
+        };
         let path = &tree.path;
-        Some(match result {
+        match result {
             Ok(bytes) => {
                 self.update(|s| {
                     if let Some(t) = s.sessions.get_mut(id) {
                         t.worktree = None;
                     }
                 });
-                (json!({"status": "removed", "path": path, "bytesFreed": bytes}), format!("Removed worktree {} (estimated {bytes} bytes freed).", path.display()))
+                (json!({"status": "removed", "path": path, "bytesFreed": bytes}), format!("Removed worktree {} (estimated {bytes} bytes freed).", path.display()), true)
             }
             Err(reason) => {
-                (json!({"status": "kept", "path": path, "bytesFreed": 0, "reason": reason}), format!("Kept worktree {} (0 bytes freed): {reason}.", path.display()))
+                (json!({"status": "kept", "path": path, "bytesFreed": 0, "reason": reason}), format!("Kept worktree {} (0 bytes freed): {reason}.", path.display()), checked)
             }
-        })
+        }
     }
 
-    /// Forget an ended session at the operator's request, after any open report is seen.
-    fn forget_ended(&self, id: &str) -> Result<Value, String> {
+    /// Forget an ended session at the operator's request, after any open
+    /// report is seen. One whose record holds a managed worktree (MCR-233) is
+    /// forgotten only by `close`, Live's Close session, which checks the
+    /// checkout first (`close_worktree`). Any other forget (Settings →
+    /// Harnesses, an exit typed in the terminal) leaves that session listed
+    /// as ended and answers `checkout`, the folder it holds: nothing is
+    /// removed and no record is dropped, since the record is all that says
+    /// the checkout is the harness's
+    fn forget_ended(&self, id: &str, close: bool) -> Result<Value, String> {
         // Task-result notices still have the executor relation when they are posted.
         self.tell_assigners();
         let socket = runner_socket(&self.dir);
         runner::ensure(&socket)?;
+        let held = lock(&self.store).sessions.get(id).and_then(|t| t.worktree.as_ref().map(|tree| tree.path.clone()));
+        let worktree = match held {
+            None => None,
+            Some(path) if !close => {
+                lock(&self.store).may_forget(id)?;
+                return Ok(json!({ "checkout": path }));
+            }
+            Some(_) => self.close_worktree(id, &socket)?,
+        };
         self.update(|s| {
-            if s.restarting.contains(id) {
-                return Err("The session is restarting".into());
-            }
-            if s.sessions.get(id).is_some_and(|t| t.pending_report.is_some() || t.attention.as_ref().is_some_and(|a| a.report.is_some())) {
-                return Err("Mark the session's report as seen before forgetting it".into());
-            }
+            s.may_forget(id)?;
             // Keep the report check and removal together. The runner checks for exit.
             match Client::connect(&socket)?.call(json!({"op": "forget", "id": id})) {
                 Err(e) if e != format!("No session {id}") => return Err(e),
@@ -5607,8 +5730,68 @@ impl Harness {
             s.remember_ended(id, now_ms());
             s.sessions.remove(id);
             s.cockpit.keep(|tracked| tracked != id);
-            Ok(json!({}))
+            Ok(match &worktree {
+                Some(worktree) => json!({ "worktree": worktree }),
+                None => json!({}),
+            })
         })
+    }
+
+    /// Close session in Live, for a session with a managed worktree
+    /// (MCR-233): the page sent the hangup and, once the runner had the
+    /// exit, the forget with `close`. The session's record is all that says
+    /// the checkout is the harness's, so before it goes the worktree gets the
+    /// checks of `session_end` and `executor_end` (`end_worktree`): a clean
+    /// checkout whose commits are merged or pushed is removed; one with
+    /// changes, unpushed commits or other files is kept, with the reason on
+    /// the Board and in the answer, and the forget goes on. A checkout that
+    /// could not be checked keeps its record: the forget is refused with the
+    /// reason, and the close can be asked again. So is the forget of a
+    /// session the runner still runs or no longer lists, and one `may_forget`
+    /// refuses, which checks nothing.
+    /// The connection to the runner is made before the launches' lock, and
+    /// the list is asked under it, whole by what the connect left of
+    /// `CLOSE_LIST_WAIT` (`bind`'s rule, MCR-446); the lock is let go of
+    /// before `forget_ended` asks the runner to forget
+    fn close_worktree(&self, id: &str, socket: &Path) -> Result<Option<Value>, String> {
+        lock(&self.store).may_forget(id)?;
+        let begun = Instant::now();
+        let mut runner = ipc::connect_by(socket, begun + CLOSE_LIST_WAIT).map(BufReader::new).map_err(|e| format!("Runner unavailable: {e}"))?;
+        let left = CLOSE_LIST_WAIT.saturating_sub(begun.elapsed());
+        if left.is_zero() {
+            return Err(format!("Runner: {}", ipc::LATE));
+        }
+        // As every start and end that makes or checks a worktree: one at a time
+        let _lifecycle = lock(&self.worktree_lifecycle);
+        // Read under the lock: an end that came first may have removed it
+        let tree = lock(&self.store).sessions.get(id).and_then(|t| t.worktree.clone());
+        let Some(tree) = tree else {
+            return Ok(None);
+        };
+        let mut reply = runner_ask_on(&mut runner, &json!({"op": "list"}), Instant::now() + left)?;
+        let Some(Value::Array(sessions)) = reply.get_mut("sessions").map(Value::take) else {
+            return Err("The runner did not return its session list".into());
+        };
+        let unchecked = |reason: &str| format!("Not closed: the worktree {} was not checked, because {reason}. The session stays in the list: close it again", tree.path.display());
+        match sessions.iter().find(|s| s["id"] == id) {
+            Some(listed) if listed["exit"].is_null() => return Err("The session is still running".into()),
+            Some(_) => {}
+            None => return Err(unchecked("the runner no longer lists the session")),
+        }
+        let (worktree, summary, checked) = self.end_worktree(id, &tree, Ok(sessions));
+        if !checked {
+            return Err(unchecked(worktree["reason"].as_str().unwrap_or("it could not be read")));
+        }
+        // Once per session: a close whose forget failed after this is asked
+        // again, and its report is already on the Board (MCR-233 review, P3)
+        self.update(|s| {
+            if s.reports.iter().any(|r| r.session == id && r.kind == "done" && r.text.starts_with(CLOSED_BY_OPERATOR)) {
+                return;
+            }
+            let (name, cwd) = s.sessions.get(id).map(|t| (label(t), t.cwd.clone())).unwrap_or_default();
+            s.reports.push(Report { id: format!("r{}", &runner::random_id()[..10]), session: id.to_string(), name, cwd, kind: "done".into(), text: format!("{CLOSED_BY_OPERATOR} {summary}"), created: now_ms(), ..Report::default() });
+        });
+        Ok(Some(worktree))
     }
 
     /// The runner's terminals with what this service knows about each.
@@ -6231,6 +6414,20 @@ impl Harness {
     // profile, the restart, the delivery chain, the origin, the refs)
     #[allow(clippy::too_many_arguments)]
     fn launch_as(&self, req: &Value, supervisor: bool, pinned: Option<crate::profiles::Launchable>, replacing: Option<&str>, below: Option<bool>, origin: Origin, declared: &crate::refs::Declared) -> Result<Value, String> {
+        // A launch that fails after its worktree's branch was made says so:
+        // the checkout is undone, the branch stays (MCR-233 review, P3)
+        let mut branch_made = None;
+        self.launch_with(req, supervisor, pinned, replacing, below, origin, declared, &mut branch_made).map_err(|reason| match branch_made {
+            Some(note) => format!("{reason}{note}"),
+            None => reason,
+        })
+    }
+
+    /// `launch_as`, which adds `branch_made` to a refusal: the note of a
+    /// branch `worktrees::create` made for this launch, set once the checkout
+    /// is made and cleared when the session has it
+    #[allow(clippy::too_many_arguments)]
+    fn launch_with(&self, req: &Value, supervisor: bool, pinned: Option<crate::profiles::Launchable>, replacing: Option<&str>, below: Option<bool>, origin: Origin, declared: &crate::refs::Declared, branch_made: &mut Option<String>) -> Result<Value, String> {
         let home = self.launch_home()?;
         // A fork (MCR-125 S1): a copy of a hosted session's conversation, which that
         // session goes on with as it was. The operator's only; the conversation is the
@@ -6465,6 +6662,7 @@ impl Harness {
             }
             None => None,
         };
+        *branch_made = pending.as_ref().and_then(|pending| pending.created_branch()).map(str::to_owned);
         let dir = match &pending {
             Some(pending) => pending.worktree().path.clone(),
             None => original_dir.expect("unmanaged working folder"),
@@ -6758,11 +6956,15 @@ impl Harness {
                 Ok(_) => return Err(reason),
                 Err(_) => {
                     let tree = pending.take().unwrap().keep();
+                    // The checkout stays, and its branch is in use there
+                    *branch_made = None;
                     return Err(format!("{reason}. Kept {} because the launch could not be confirmed", tree.path.display()));
                 }
             }
         }
         let worktree = pending.map(crate::worktrees::Pending::keep);
+        // From here the session has the checkout and its branch
+        *branch_made = None;
         #[cfg(test)]
         {
             let hook = lock(&self.after_spawn).take();
@@ -7871,24 +8073,46 @@ impl Harness {
         }
     }
 
-    fn send(&self, me: &str, to: &str, text: &str, expects_reply: bool, in_reply_to: Option<String>) -> Result<Value, String> {
+    /// Store a message from `me` to the peer `to` (`send_message`, `ask`,
+    /// `reply`). `hops` is its place in a chain of replies (MCR-296): 0 for
+    /// a message that answers none, else one more than the message it
+    /// answers. Refused, with nothing stored, past `MAX_SENT` for the
+    /// session, `MAX_PAIR` for the two sessions or `MAX_HOPS` for the chain.
+    fn send(&self, me: &str, to: &str, text: &str, expects_reply: bool, in_reply_to: Option<String>, hops: u32) -> Result<Value, String> {
         let text = text.trim();
         if text.is_empty() || text.len() > MAX_MESSAGE_TEXT {
             return Err(format!("The message is empty or longer than {MAX_MESSAGE_TEXT} bytes"));
         }
         let to = self.peer(me, to)?;
-        let message = self.update(|s| {
-            let since = now_ms().saturating_sub(600_000);
+        // A refusal says why, and the reason when it was a possible loop
+        let sent = self.update(|s| {
+            let since = now_ms().saturating_sub(SENT_WINDOW_MS);
             if s.messages.values().filter(|m| m.from == me && m.created >= since).count() >= MAX_SENT {
-                return Err(format!("Refused: this session sent {MAX_SENT} messages in ten minutes. Stop and report to the operator."));
+                return Err((format!("Refused: this session sent {MAX_SENT} messages in ten minutes. Stop and report to the operator."), None));
+            }
+            let pair = s.messages.values().filter(|m| m.hops.is_some() && m.created >= since && ((m.from == me && m.to == to) || (m.from == to && m.to == me))).count();
+            if pair >= MAX_PAIR {
+                return Err((format!("Refused ({PAIR_LIMIT}): this session and mcr:{to} sent each other {pair} messages in ten minutes, at most {MAX_PAIR}, which looks like two sessions answering each other in a loop. Nothing was sent. Stop messaging that session; if the work needs it, report to the operator (report with kind needs_human)."), Some(PAIR_LIMIT)));
+            }
+            if hops > MAX_HOPS {
+                return Err((format!("Refused ({HOP_LIMIT}): this would be reply {hops} in one chain of replies, at most {MAX_HOPS}, which looks like two sessions answering each other in a loop. Nothing was sent. If you have something new to say, send it as a new message; if the two of you go round in circles, stop and report to the operator (report with kind needs_human)."), Some(HOP_LIMIT)));
             }
             if let Some(id) = &in_reply_to {
                 if let Some(asked) = s.messages.get_mut(id) {
                     asked.answered = true;
                 }
             }
-            Ok(s.post(Message { from: me.into(), to: to.clone(), text: text.into(), expects_reply, in_reply_to, ..Message::default() }))
-        })?;
+            Ok(s.post(Message { from: me.into(), to: to.clone(), text: text.into(), expects_reply, in_reply_to, hops: Some(hops), ..Message::default() }))
+        });
+        let message = match sent {
+            Ok(message) => message,
+            Err((why, a_loop)) => {
+                if let Some(reason) = a_loop {
+                    self.tell_loop(me, &to, reason);
+                }
+                return Err(why);
+            }
+        };
         self.nudge(&to);
         Ok(json!({
             "message": message.id, "to": { "id": to, "name": message.to_name },
@@ -7898,6 +8122,32 @@ impl Harness {
                 "Stored. The peer is told when it is idle."
             },
         }))
+    }
+
+    /// Tell the operator that a message `me` sent to `to` was refused as a
+    /// possible loop (MCR-296): a banner, once per pair per `SENT_WINDOW_MS`.
+    /// No mark: the session's next tool call would take it away
+    /// (`drop_prompt`), and a mark of the harness's own would stand in front
+    /// of the one the agent raises when it reports, as the refusal tells it
+    /// to. Nothing is typed and nobody is woken.
+    fn tell_loop(&self, me: &str, to: &str, why: &str) {
+        let now = now_ms();
+        let pair = if me < to { (me.to_string(), to.to_string()) } else { (to.to_string(), me.to_string()) };
+        {
+            let mut told = lock(&self.loop_told);
+            told.retain(|_, at| now.saturating_sub(*at) < SENT_WINDOW_MS);
+            if told.contains_key(&pair) {
+                return;
+            }
+            told.insert(pair, now);
+        }
+        let (from_name, to_name) = {
+            let store = lock(&self.store);
+            // A session the service does not track is named by its id
+            let name = |id: &str| store.sessions.get(id).map(label).unwrap_or_else(|| id.to_string());
+            (name(me), name(to))
+        };
+        notify_user(&format!("Agent MCR: {from_name} and {to_name} may be in a loop"), &loop_banner(why, me, to), Some(me));
     }
 
     /// A message as `read_inbox` shows it.
@@ -8388,7 +8638,7 @@ impl Harness {
                 })?;
                 json!({ "removed": id })
             }
-            "send_message" => self.send(me, text("to")?, text("text")?, false, None)?,
+            "send_message" => self.send(me, text("to")?, text("text")?, false, None, 0)?,
             "ask" => {
                 // With wait, the answer comes back in this call (MCR-291)
                 let wait = match &args["wait"] {
@@ -8399,7 +8649,7 @@ impl Harness {
                 if !wait && !args["timeout_seconds"].is_null() {
                     return Err("timeout_seconds goes with wait: true; nothing was sent".into());
                 }
-                let sent = self.send(me, text("to")?, text("question")?, true, None)?;
+                let sent = self.send(me, text("to")?, text("question")?, true, None, 0)?;
                 if wait {
                     let asked = sent["message"].as_str().unwrap_or_default();
                     let mut out = self.await_reply(me, asked, Self::wait_seconds(args), taken)?;
@@ -8418,7 +8668,9 @@ impl Harness {
                 if asked.from.is_empty() {
                     return Err("That is a notice from the harness; there is nobody to reply to".into());
                 }
-                self.send(me, &asked.from, text("text")?, false, Some(asked.id))?
+                // One more than the message it answers (MCR-296); a report or a finished task counts as 0
+                let hops = asked.hops.unwrap_or(0).saturating_add(1);
+                self.send(me, &asked.from, text("text")?, false, Some(asked.id), hops)?
             }
             "read_inbox" => {
                 if args["all"].as_bool().unwrap_or(false) {
@@ -9507,7 +9759,8 @@ impl Harness {
             "restart" => self.restart(req["id"].as_str().unwrap_or(""), req["force"] == true, req["refreshProfile"] == true),
             // The person's runner restart, after the app's native dialog (MCR-251 S3)
             "runner_restart" => self.runner_restart(req["dryRun"] == true),
-            "forget_ended" => self.forget_ended(id()?),
+            // `close`: Live's Close session, the one forget that checks a managed worktree (MCR-233)
+            "forget_ended" => self.forget_ended(id()?, req["close"] == true),
             "settings" => {
                 if let Some(on) = req["outsideSupervisors"].as_bool() {
                     self.update(|s| s.outside_supervisors = on);
@@ -16188,7 +16441,13 @@ mod tests {
     /// A runner that lists the live sessions `a` and `b`, for the MCR-291 tests
     /// that send through the tools. Unix sockets, as every test runner here.
     fn two_peers_runner(dir: &Path) -> std::thread::JoinHandle<()> {
+        peers_runner(dir, &["a", "b"])
+    }
+
+    /// A runner that lists the live sessions `ids`, all Claude in /tmp.
+    fn peers_runner(dir: &Path, ids: &[&str]) -> std::thread::JoinHandle<()> {
         let listener = Listener::bind(dir.join("runner.sock")).unwrap();
+        let listed: Vec<Value> = ids.iter().map(|id| json!({"id": id, "cwd": "/tmp", "meta": {"profile": "claude"}})).collect();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
@@ -16198,10 +16457,7 @@ mod tests {
                 let out = match req["op"].as_str().unwrap() {
                     "stop-test" => break,
                     "hello" => json!({"protocol": runner::PROTOCOL}),
-                    "list" => json!({"sessions": [
-                        {"id": "a", "cwd": "/tmp", "meta": {"profile": "claude"}},
-                        {"id": "b", "cwd": "/tmp", "meta": {"profile": "claude"}}
-                    ]}),
+                    "list" => json!({"sessions": listed}),
                     "snapshot" => json!({"ok": true, "len": 0}),
                     "write" => json!({}),
                     other => panic!("unexpected runner call {other}"),
@@ -16230,6 +16486,208 @@ mod tests {
         writeln!(stream, "{}", json!({"op": "stop-test"})).unwrap();
         server.join().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The service of the MCR-296 tests: the sessions `ids`, all at work.
+    fn peers(ids: &[&str]) -> (PathBuf, std::thread::JoinHandle<()>, Harness) {
+        let dir = socket_test_dir("mcr296-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let server = peers_runner(&dir, ids);
+        let h = Harness::open(&dir);
+        h.update(|s| {
+            for id in ids {
+                s.sessions.insert((*id).into(), Tracked { name: id.to_uppercase(), profile: "claude".into(), state: "working".into(), ..Tracked::default() });
+            }
+        });
+        (dir, server, h)
+    }
+
+    /// Every stored message `minutes` older, as if that time had passed. A
+    /// burst can stamp a few milliseconds ahead of the clock (`post`), so a
+    /// test that leaves a window ages by a minute more.
+    fn age_messages(h: &Harness, minutes: u64) {
+        h.update(|s| s.messages.values_mut().for_each(|m| m.created = m.created.saturating_sub(minutes * 60_000)));
+    }
+
+    fn banners() -> Vec<String> {
+        NOTIFIED.with(|n| n.borrow_mut().drain(..).collect())
+    }
+
+    /// MCR-296 Done when 1 and 3: two agents that answer each other with
+    /// fresh messages are refused at `MAX_PAIR`, with the typed reason, when
+    /// each has sent half of it, far below `MAX_SENT`. The refused message is
+    /// not stored and is not called stored; the operator gets one banner for
+    /// the pair in the window, whichever side is refused. A third session
+    /// still reaches both, and the pair talks again once the window passed.
+    #[test]
+    fn two_agents_that_ping_pong_are_refused_before_the_session_limit() {
+        const { assert!(MAX_PAIR / 2 < MAX_SENT) };
+        let (dir, server, h) = peers(&["a", "b", "c"]);
+        banners();
+        for round in 0..MAX_PAIR / 2 {
+            h.agent_tool("a", "send_message", &json!({"to": "b", "text": format!("ping {round}")})).unwrap();
+            h.agent_tool("b", "send_message", &json!({"to": "a", "text": format!("pong {round}")})).unwrap();
+        }
+        let stored = lock(&h.store).messages.len();
+        let refused = h.agent_tool("a", "send_message", &json!({"to": "b", "text": "ping again"})).unwrap_err();
+        assert!(refused.starts_with(&format!("Refused ({PAIR_LIMIT}):")) && refused.contains("mcr:b") && !refused.contains("Stored"), "{refused}");
+        // The other side, and an ask, are refused as well; nothing was stored
+        let refused = h.agent_tool("b", "ask", &json!({"to": "a", "question": "pong?"})).unwrap_err();
+        assert!(refused.starts_with(&format!("Refused ({PAIR_LIMIT}):")), "{refused}");
+        assert_eq!(lock(&h.store).messages.len(), stored);
+        assert!(lock(&h.store).messages.values().all(|m| m.text != "ping again" && m.text != "pong?"));
+        // Each side sent far fewer than its own limit
+        let sent = |id: &str| lock(&h.store).messages.values().filter(|m| m.from == id).count();
+        assert_eq!((sent("a"), sent("b")), (MAX_PAIR / 2, MAX_PAIR / 2));
+        // One banner for the pair, naming both by id; no mark on either session
+        let told = banners();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0], loop_banner(PAIR_LIMIT, "a", "b"));
+        assert!(lock(&h.store).sessions.values().all(|t| t.attention.is_none()));
+        // Only that pair: a third session reaches both
+        h.agent_tool("c", "send_message", &json!({"to": "a", "text": "from c"})).unwrap();
+        h.agent_tool("a", "send_message", &json!({"to": "c", "text": "to c"})).unwrap();
+        // After the window the pair talks again
+        age_messages(&h, 11);
+        h.agent_tool("a", "send_message", &json!({"to": "b", "text": "later"})).unwrap();
+        assert!(banners().is_empty());
+        stop_two_peers(dir, server);
+    }
+
+    /// MCR-296 Done when 2 and 3: a chain of replies is refused past
+    /// `MAX_HOPS`, long before the pair limit, and the count is kept on the
+    /// stored message: after a restart of the service, the reply to the last
+    /// message of the chain is still refused. A fresh message starts at 0.
+    #[test]
+    fn a_chain_of_replies_is_refused_past_the_hop_limit_also_after_a_restart() {
+        const { assert!((MAX_HOPS as usize) + 2 < MAX_PAIR) };
+        let (dir, server, h) = peers(&["a", "b"]);
+        banners();
+        let mut last = h.agent_tool("a", "ask", &json!({"to": "b", "question": "start?"})).unwrap()["message"].as_str().unwrap().to_string();
+        assert_eq!(lock(&h.store).messages[&last].hops, Some(0));
+        let mut sender = "b";
+        for hop in 1..=MAX_HOPS {
+            last = h.agent_tool(sender, "reply", &json!({"message": last, "text": format!("hop {hop}")})).unwrap()["message"].as_str().unwrap().to_string();
+            assert_eq!(lock(&h.store).messages[&last].hops, Some(hop));
+            sender = if sender == "a" { "b" } else { "a" };
+        }
+        // Kept in the file with the message
+        let file: Value = serde_json::from_slice(&std::fs::read(dir.join(STATE_FILE)).unwrap()).unwrap();
+        assert_eq!(file["messages"][&last]["hops"], json!(MAX_HOPS));
+        drop(h);
+        let h = Harness::open(&dir);
+        assert_eq!(lock(&h.store).messages[&last].hops, Some(MAX_HOPS));
+        let refused = h.agent_tool(sender, "reply", &json!({"message": last, "text": "one more"})).unwrap_err();
+        assert!(refused.starts_with(&format!("Refused ({HOP_LIMIT}):")) && !refused.contains("Stored"), "{refused}");
+        assert!(lock(&h.store).messages.values().all(|m| m.text != "one more"));
+        // The question it answers stays as it was
+        assert!(!lock(&h.store).messages[&last].answered);
+        let told = banners();
+        assert_eq!(told, [loop_banner(HOP_LIMIT, sender, if sender == "a" { "b" } else { "a" })]);
+        // A fresh message is not part of the chain
+        let fresh = h.agent_tool(sender, "send_message", &json!({"to": if sender == "a" { "b" } else { "a" }, "text": "new topic"})).unwrap()["message"].as_str().unwrap().to_string();
+        assert_eq!(lock(&h.store).messages[&fresh].hops, Some(0));
+        stop_two_peers(dir, server);
+    }
+
+    /// MCR-296 round 2: each reason's banner text fits what a banner shows
+    /// (`banner::TEXT_MAX`) whole, with room, for session ids as the
+    /// service makes them (12 characters) and as long as a UUID; it names
+    /// both ids and its reason, and only the pair's says the pair is held.
+    #[test]
+    fn the_loop_banner_fits_the_banner_for_each_reason() {
+        let id = runner::random_id()[..12].to_string();
+        let long = "x".repeat(36);
+        for why in [PAIR_LIMIT, HOP_LIMIT] {
+            let text = loop_banner(why, &id, &id);
+            assert!(text.chars().count() <= crate::banner::TEXT_MAX - 40, "{} chars: {text}", text.chars().count());
+            let text = loop_banner(why, &long, &long);
+            assert!(text.chars().count() <= crate::banner::TEXT_MAX, "{} chars: {text}", text.chars().count());
+            assert!(text.contains(why) && text.matches(&format!("mcr:{long}")).count() == 2, "{text}");
+        }
+        assert!(loop_banner(HOP_LIMIT, "a", "b").contains("A new message still goes through"));
+        assert!(!loop_banner(PAIR_LIMIT, "a", "b").contains("A new message"));
+    }
+
+    /// MCR-296 round 2: a session that spreads its messages over several
+    /// peers, none of them past `MAX_PAIR`, is still refused at `MAX_SENT`
+    /// with the old text, and that is no loop: no banner.
+    #[test]
+    fn the_session_limit_still_refuses_with_its_old_text_and_no_banner() {
+        let (dir, server, h) = peers(&["a", "b", "c", "d"]);
+        banners();
+        for i in 0..MAX_SENT {
+            let to = if i % 2 == 0 { "b" } else { "c" };
+            h.agent_tool("a", "send_message", &json!({"to": to, "text": format!("note {i}")})).unwrap();
+        }
+        let refused = h.agent_tool("a", "send_message", &json!({"to": "d", "text": "one more"})).unwrap_err();
+        assert_eq!(refused, format!("Refused: this session sent {MAX_SENT} messages in ten minutes. Stop and report to the operator."));
+        assert!(banners().is_empty());
+        stop_two_peers(dir, server);
+    }
+
+    /// MCR-296 Done when 4: a lead with five executors asks each one, gets
+    /// the answers, follows up and gets the answers again, while each
+    /// executor's reports and finished tasks (no peer messages, so not
+    /// counted) fill its inbox. A review of four rounds in ten minutes, each
+    /// a request, findings, a fix and a verdict in one chain, goes through.
+    /// Nothing is refused and the operator is told nothing.
+    #[test]
+    fn a_lead_with_executors_and_a_review_of_a_few_rounds_are_not_refused() {
+        let (dir, server, h) = peers(&["lead", "e1", "e2", "e3", "e4", "e5", "author", "reviewer"]);
+        banners();
+        let executors = ["e1", "e2", "e3", "e4", "e5"];
+        // What the harness posts between a lead and its executors is no peer message
+        h.update(|s| {
+            for e in executors {
+                for i in 0..MAX_PAIR {
+                    s.post(Message { from: e.into(), to: "lead".into(), text: format!("Your executor reports a piece of work done:\n{i}"), ..Message::default() });
+                }
+            }
+        });
+        for round in 0..2 {
+            let asked: Vec<String> = executors.iter().map(|e| h.agent_tool("lead", "ask", &json!({"to": e, "question": format!("status {round}?")})).unwrap()["message"].as_str().unwrap().to_string()).collect();
+            for (e, q) in executors.iter().zip(&asked) {
+                h.agent_tool(e, "reply", &json!({"message": q, "text": "on track"})).unwrap();
+            }
+            for e in executors {
+                h.agent_tool("lead", "send_message", &json!({"to": e, "text": "carry on"})).unwrap();
+            }
+        }
+        for round in 0..4 {
+            let asked = h.agent_tool("author", "ask", &json!({"to": "reviewer", "question": format!("review round {round}?")})).unwrap()["message"].as_str().unwrap().to_string();
+            let findings = h.agent_tool("reviewer", "reply", &json!({"message": asked, "text": "two findings"})).unwrap()["message"].as_str().unwrap().to_string();
+            let fixed = h.agent_tool("author", "reply", &json!({"message": findings, "text": "fixed"})).unwrap()["message"].as_str().unwrap().to_string();
+            h.agent_tool("reviewer", "reply", &json!({"message": fixed, "text": "approve"})).unwrap();
+        }
+        assert!(banners().is_empty());
+        assert!(lock(&h.store).sessions.values().all(|t| t.attention.is_none()));
+        stop_two_peers(dir, server);
+    }
+
+    /// MCR-296 Done when 4: a release lead sends one peer a short status
+    /// every minute for an hour, and the peer acknowledges every fifth one;
+    /// two bursts of twenty in a minute go through as well. No window holds
+    /// `MAX_PAIR` of them, so nothing is refused.
+    #[test]
+    fn a_release_lead_with_many_status_messages_over_an_hour_is_not_refused() {
+        let (dir, server, h) = peers(&["release", "watcher"]);
+        banners();
+        for minute in 0..60 {
+            let sent = h.agent_tool("release", "send_message", &json!({"to": "watcher", "text": format!("minute {minute}: green")})).unwrap()["message"].as_str().unwrap().to_string();
+            if minute % 5 == 0 {
+                h.agent_tool("watcher", "reply", &json!({"message": sent, "text": "seen"})).unwrap();
+            }
+            age_messages(&h, 1);
+        }
+        for _ in 0..2 {
+            age_messages(&h, 11);
+            for i in 0..20 {
+                h.agent_tool("release", "send_message", &json!({"to": "watcher", "text": format!("step {i} done")})).unwrap();
+            }
+        }
+        assert!(banners().is_empty());
+        stop_two_peers(dir, server);
     }
 
     /// MCR-291 Done when 1 and 3: `ask` with wait returns the reply to its own
@@ -16980,6 +17438,194 @@ mod tests {
         // An ended session without a managed worktree is refused as before
         exit(other);
         assert_eq!(h.tool("session_end", &json!({"session": other})).unwrap_err(), "The session has ended");
+        stop_test_runner(&dir, server);
+    }
+
+    /// MCR-233 review, P3: a cleanup checked the checkout when it removed it,
+    /// or kept it for a finding that came within its time; a refusal with the
+    /// time spent, or for what could not be read, is no finding. The deadline
+    /// is given, so no test waits out the six seconds.
+    #[test]
+    fn a_cleanup_checked_the_checkout_only_with_a_finding_in_time() {
+        use crate::worktrees::Fault;
+        let by = Instant::now();
+        let (before, after) = (by - Duration::from_millis(1), by);
+        let found = || Err(Fault { why: "the worktree has uncommitted or untracked changes".into(), unread: false });
+        let unread = || Err(Fault { why: "Git: could not start".into(), unread: true });
+        assert!(cleanup_checked(&Ok(4096), by, before) && cleanup_checked(&Ok(4096), by, after), "a removal is a check, late or not");
+        assert!(cleanup_checked(&found(), by, before));
+        assert!(!cleanup_checked(&found(), by, after), "a refusal with the time spent is the time's");
+        assert!(!cleanup_checked(&unread(), by, before) && !cleanup_checked(&unread(), by, after));
+    }
+
+    /// MCR-233: the operator starts a session on a branch from the New agent
+    /// dialog. The harness makes the worktree by the path an agent's request
+    /// takes. Only Close session in Live (the hangup, then the forget with
+    /// `close`) checks the checkout, as `session_end` does; any other forget
+    /// leaves the session and its checkout as they are, and a checkout that
+    /// could not be checked keeps its record.
+    #[test]
+    #[cfg(unix)]
+    fn the_operator_starts_on_a_branch_and_the_close_checks_the_worktree() {
+        let base = crate::ipc::test_socket_dir("mcr233");
+        std::fs::create_dir_all(&base).unwrap();
+        let fixture = tempfile::tempdir_in(base).unwrap();
+        let dir = dunce::canonicalize(fixture.path()).unwrap();
+        let track = dir.join("track");
+        let checkout = track.join("repo");
+        let head = crate::worktrees::tests::init(&checkout);
+        let git = crate::worktrees::tests::git;
+        let (spawned, server) = codex_root_runner(&dir, Arc::new(Mutex::new(Vec::new())));
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+        // The app's request, as `harness_spawn` makes it for the folder it checked
+        let ask = |profile: &str, folder: &Path, branch: &str, from: Option<&str>| {
+            let mut create = json!({"op": "create", "profile": profile, "cwd": folder, "cols": 120, "rows": 32});
+            crate::harness_commands::on_branch(&mut create, folder, branch, from)?;
+            h.control(&create)
+        };
+        let start = |branch: &str, from: Option<&str>| ask("claude", &checkout, branch, from);
+        // Close session in Live: the hangup goes to the runner, and once the list shows the exit, the forget with `close`
+        let close = |id: &str| h.control(&json!({"op": "forget_ended", "id": id, "close": true}));
+        // Settings → Harnesses' forget, and the forget after an exit typed in the terminal
+        let forget = |id: &str| h.control(&json!({"op": "forget_ended", "id": id}));
+        let hang_up = |id: &str| {
+            Client::connect(&runner_socket(&dir)).unwrap().call(json!({"op": "signal", "id": id, "signal": "HUP"})).unwrap();
+            h.runner_event(&json!({"event": "exited", "id": id}));
+        };
+        let reported = |id: &str, what: &str| lock(&h.store).board_reports().iter().any(|r| r.session == id && r.text.starts_with("Closed by the operator. Its conversation is kept.") && r.text.contains(what));
+        let holds = |id: &str| lock(&h.store).sessions.get(id).is_some_and(|t| t.worktree.is_some());
+
+        // No base: the branch starts at what the folder has checked out, in `wt` beside the checkout
+        let first = start(" feature/one ", None).unwrap();
+        let first_id = first["id"].as_str().unwrap();
+        let tree = track.join("wt/feature%2Fone");
+        assert_eq!(first["cwd"], json!(tree));
+        assert_eq!(lock(&spawned).last().unwrap()["cwd"], json!(tree), "the agent starts in the checkout");
+        assert_eq!((git(&tree, &["branch", "--show-current"]).as_str(), git(&tree, &["rev-parse", "HEAD"])), ("feature/one", head.clone()));
+        {
+            let store = lock(&h.store);
+            let t = &store.sessions[first_id];
+            assert_eq!(t.worktree.as_ref().unwrap().path, tree);
+            assert_eq!((t.supervisor.as_deref(), t.created_by.as_deref()), (None, None), "the operator's own session");
+        }
+        std::fs::write(tree.join("untracked"), "my work").unwrap();
+        hang_up(first_id);
+        // A forget that is no Close session removes nothing and forgets nothing: it names the checkout the session holds
+        assert_eq!(forget(first_id).unwrap(), json!({"checkout": tree}));
+        assert!(holds(first_id) && tree.is_dir() && !reported(first_id, "worktree"));
+        // A close whose forget then failed has written its report; the close asked again writes none
+        assert_eq!(h.close_worktree(first_id, &runner_socket(&dir)).unwrap().unwrap()["status"], "kept");
+        assert!(holds(first_id) && reported(first_id, "Kept worktree"));
+        // The close: a checkout with work in it is kept, with the reason; the session is forgotten all the same
+        let kept = close(first_id).unwrap();
+        assert_eq!(lock(&h.store).board_reports().iter().filter(|r| r.session == first_id && r.text.starts_with(CLOSED_BY_OPERATOR)).count(), 1, "one report for one close");
+        assert_eq!((&kept["worktree"]["status"], &kept["worktree"]["path"], &kept["worktree"]["bytesFreed"]), (&json!("kept"), &json!(tree), &json!(0)), "{kept}");
+        assert!(kept["worktree"]["reason"].as_str().unwrap().contains("untracked"));
+        assert_eq!(std::fs::read(tree.join("untracked")).unwrap(), b"my work");
+        assert!(!lock(&h.store).sessions.contains_key(first_id));
+        assert!(reported(first_id, "Kept worktree") && reported(first_id, "untracked"));
+
+        // A clean checkout at its base goes with the close, and Git keeps the branch
+        let second = start("two", Some("main")).unwrap();
+        let second_id = second["id"].as_str().unwrap();
+        assert_eq!(second["cwd"], json!(track.join("wt/two")));
+        hang_up(second_id);
+        assert_eq!(forget(second_id).unwrap(), json!({"checkout": track.join("wt/two")}));
+        assert!(holds(second_id) && track.join("wt/two").is_dir(), "a clean checkout stays too, when the forget is no close");
+        let removed = close(second_id).unwrap();
+        assert_eq!(removed["worktree"]["status"], "removed", "{removed}");
+        assert!(removed["worktree"]["bytesFreed"].as_u64().unwrap() > 0);
+        assert!(!track.join("wt/two").exists());
+        assert_eq!(git(&checkout, &["rev-parse", "refs/heads/two"]), head);
+        assert!(!lock(&h.store).sessions.contains_key(second_id));
+        assert!(reported(second_id, "Removed worktree"));
+
+        // A forget that is refused checks nothing: the report is seen first
+        let third = start("three", None).unwrap();
+        let third_id = third["id"].as_str().unwrap();
+        let report = h.update(|s| {
+            s.set_state(third_id, "idle");
+            s.report(third_id, "done", "Ready to read").unwrap()
+        });
+        hang_up(third_id);
+        assert!(close(third_id).unwrap_err().contains("report as seen"));
+        assert!(forget(third_id).unwrap_err().contains("report as seen"));
+        assert!(track.join("wt/three").is_dir() && holds(third_id));
+        assert!(!reported(third_id, "worktree"));
+        h.control(&json!({"op": "ack", "id": third_id, "since": report.created})).unwrap();
+        assert_eq!(close(third_id).unwrap()["worktree"]["status"], "removed");
+        assert!(!track.join("wt/three").exists());
+
+        // A session the runner still runs is not closed and not checked
+        let fourth = start("four", None).unwrap();
+        let fourth_id = fourth["id"].as_str().unwrap();
+        assert_eq!(close(fourth_id).unwrap_err(), "The session is still running");
+        assert!(track.join("wt/four").is_dir() && holds(fourth_id) && !reported(fourth_id, "worktree"));
+
+        // A checkout that could not be checked keeps its record: here another running session works in it
+        let guest = h.control(&json!({"op": "create", "profile": "claude", "cwd": track.join("wt/four"), "cols": 120, "rows": 32})).unwrap();
+        let guest_id = guest["id"].as_str().unwrap();
+        hang_up(fourth_id);
+        let unchecked = close(fourth_id).unwrap_err();
+        assert!(unchecked.starts_with("Not closed: the worktree ") && unchecked.contains("was not checked, because a running session still uses the worktree"), "{unchecked}");
+        assert!(track.join("wt/four").is_dir() && holds(fourth_id) && !reported(fourth_id, "worktree"));
+        // ... and the close asked again, once that session ended, checks it
+        hang_up(guest_id);
+        assert_eq!(forget(guest_id).unwrap(), json!({}), "a session without a managed worktree is forgotten as before");
+        // So does one the runner no longer lists
+        let fifth = start("five", None).unwrap();
+        let fifth_id = fifth["id"].as_str().unwrap();
+        hang_up(fifth_id);
+        Client::connect(&runner_socket(&dir)).unwrap().call(json!({"op": "forget", "id": fifth_id})).unwrap();
+        assert!(close(fifth_id).unwrap_err().contains("was not checked, because the runner no longer lists the session"));
+        assert!(track.join("wt/five").is_dir() && holds(fifth_id));
+        assert_eq!(close(fourth_id).unwrap()["worktree"]["status"], "removed");
+        assert!(!track.join("wt/four").exists() && !lock(&h.store).sessions.contains_key(fourth_id));
+        // A checkout whose folder cannot be read was not checked either: the record stays, and the close asked again checks it
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let sixth = start("six", None).unwrap();
+            let sixth_id = sixth["id"].as_str().unwrap();
+            hang_up(sixth_id);
+            let six = track.join("wt/six");
+            std::fs::set_permissions(&six, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let unread = close(sixth_id);
+            std::fs::set_permissions(&six, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let unread = unread.unwrap_err();
+            assert!(unread.starts_with("Not closed: the worktree ") && unread.contains("was not checked, because"), "{unread}");
+            assert!(six.is_dir() && holds(sixth_id) && !reported(sixth_id, "worktree"));
+            assert_eq!(close(sixth_id).unwrap()["worktree"]["status"], "removed");
+            assert!(!six.exists() && !lock(&h.store).sessions.contains_key(sixth_id));
+        }
+
+        // What is refused before a branch is made starts nothing and leaves nothing: no session, no checkout, no branch
+        // The session the runner no longer lists is left out of the count: a later read of the runner's
+        // list drops its record (`keep_listed`, older than MCR-233), which this test neither needs nor asserts
+        let others = || lock(&h.store).sessions.keys().filter(|id| *id != fifth_id).count();
+        let (sessions, spawns) = (others(), lock(&spawned).len());
+        for (branch, from, why) in [("lane", Some("no-such-base"), "Git:"), ("a..b", None, "Invalid worktree branch name"), ("-x", None, "Invalid worktree branch name"), ("main", None, "cannot also be its base"), ("lane", Some("--upload-pack=x"), "Invalid worktree revision")] {
+            let refused = start(branch, from).unwrap_err();
+            assert!(refused.contains(why), "{branch}: {refused}");
+        }
+        // A folder inside the checkout is not taken for it, and a terminal gets no worktree
+        std::fs::create_dir(checkout.join("inside")).unwrap();
+        assert_eq!(ask("claude", &checkout.join("inside"), "lane", None).unwrap_err(), crate::worktrees::NOT_A_ROOT);
+        assert!(ask("shell", &checkout, "lane", None).unwrap_err().contains("new agent sessions"));
+        assert!(git(&checkout, &["branch", "--list", "lane", "a..b"]).is_empty());
+        // A launch that fails after the branch was made undoes the checkout and says that the branch stays
+        std::fs::write(dir.join("auto-mode.json"), "not the file").unwrap();
+        let late = start("late", None).unwrap_err();
+        assert!(late.starts_with(auto_mode::INVALID) && late.contains(&format!("The branch late was created at {head} and is kept")), "{late}");
+        assert_eq!(git(&checkout, &["rev-parse", "refs/heads/late"]), head);
+        // ... and one on a branch that was there names no branch
+        let again = start("late", None).unwrap_err();
+        assert!(again.starts_with(auto_mode::INVALID) && !again.contains("was created"), "{again}");
+        std::fs::remove_file(dir.join("auto-mode.json")).unwrap();
+        assert_eq!((others(), lock(&spawned).len()), (sessions, spawns));
+        let mut made: Vec<_> = std::fs::read_dir(track.join("wt")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        made.sort();
+        assert_eq!(made, ["feature%2Fone", "five"]);
         stop_test_runner(&dir, server);
     }
 

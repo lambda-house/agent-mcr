@@ -840,6 +840,8 @@ pub struct Held(
     pub std::sync::atomic::AtomicUsize,
     /// The next `get` of one account waits until it is let go, after saying it began (`hold_get`)
     std::sync::Mutex<Option<HeldGet>>,
+    /// The next `set` of one account waits until it is let go, after saying it began (`hold_set`)
+    std::sync::Mutex<Option<HeldGet>>,
 );
 
 /// One account's next read, held (`Held::hold_get`): the account, the word that it began, the wait for the go
@@ -921,6 +923,15 @@ impl Held {
         (began_heard, go)
     }
 
+    /// The next `set` of `account` alone waits until `go` is sent or dropped,
+    /// after `began` heard it, as a Keychain write macOS holds; then it writes
+    pub fn hold_set(&self, account: &str) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (began, began_heard) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel();
+        *self.9.lock().unwrap() = Some((account.to_string(), began, wait));
+        (began_heard, go)
+    }
+
     fn refused(&self) -> Result<(), Unavailable> {
         let next = self.5.lock().unwrap().take();
         let slow = next.or(*self.3.lock().unwrap());
@@ -951,6 +962,11 @@ impl Vault for Held {
         Ok(self.0.lock().unwrap().get(account).cloned())
     }
     fn set(&self, account: &str, secret: &str) -> Result<(), Unavailable> {
+        let held = self.9.lock().unwrap().take_if(|(of, _, _)| of == account);
+        if let Some((_, began, go)) = held {
+            let _ = began.send(());
+            let _ = go.recv();
+        }
         self.refused()?;
         if let Some(why) = self.2.lock().unwrap().get(account) {
             return Err(*why);

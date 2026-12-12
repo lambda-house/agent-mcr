@@ -51,6 +51,57 @@ pub struct Managed {
     disposable: Vec<String>,
 }
 
+/// Why a look at a checkout stopped. `unread`: what was asked could not be
+/// had, so it says nothing about the checkout's content: its folder is
+/// missing or cannot be read (a volume that went away), a file in it cannot
+/// be read, or Git did not start or answer. Any other is a finding: changes,
+/// unpushed commits, another owner, Git's own refusal (MCR-233 review, P3 1).
+#[derive(Debug)]
+pub struct Fault {
+    pub why: String,
+    pub unread: bool,
+}
+
+impl Fault {
+    fn unread(why: impl Into<String>) -> Self {
+        Self { why: why.into(), unread: true }
+    }
+}
+
+impl From<String> for Fault {
+    fn from(why: String) -> Self {
+        Self { why, unread: false }
+    }
+}
+
+impl From<&str> for Fault {
+    fn from(why: &str) -> Self {
+        why.to_string().into()
+    }
+}
+
+impl From<Fault> for String {
+    fn from(fault: Fault) -> Self {
+        fault.why
+    }
+}
+
+impl std::fmt::Display for Fault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+/// An error of a file-system read: a missing file is a finding (`missing`),
+/// any other error says only that it could not be read
+fn read_fault(e: &io::Error, missing: impl FnOnce() -> String) -> Fault {
+    if e.kind() == io::ErrorKind::NotFound {
+        missing().into()
+    } else {
+        Fault::unread(e.to_string())
+    }
+}
+
 const MAX_DISPOSABLE: usize = 32;
 
 /// Exact relative paths under the worktree root, written with `/`: no
@@ -94,11 +145,21 @@ pub fn lenient<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Managed>
 pub struct Pending {
     managed: Option<Managed>,
     head: String,
+    /// The note for a branch `create` made for this checkout, which stays
+    /// when the checkout is undone (`kept_branch_note`)
+    created: Option<String>,
 }
 
 impl Pending {
     pub fn worktree(&self) -> &Managed {
         self.managed.as_ref().expect("pending worktree")
+    }
+
+    /// What a launch that fails after `create` adds to its refusal when
+    /// `create` made the branch: a drop undoes the checkout, never the
+    /// branch (MCR-233 review, P3). None for a branch that existed
+    pub fn created_branch(&self) -> Option<&str> {
+        self.created.as_deref()
     }
 
     pub fn keep(mut self) -> Managed {
@@ -115,7 +176,7 @@ impl Pending {
     fn roll_back(mut self) -> Result<(), String> {
         let tree = self.managed.take().expect("pending worktree");
         let deadline = Instant::now() + ROLLBACK;
-        let Err(reason) = tree.remove(deadline, Some(&self.head)) else {
+        let Err(Fault { why: reason, .. }) = tree.remove(deadline, Some(&self.head)) else {
             return Ok(());
         };
         let deadline = Instant::now() + ROLLBACK;
@@ -185,6 +246,30 @@ impl Drop for Pending {
     }
 }
 
+/// What `create` says of a `repo` that is a folder inside a checkout: the
+/// app says it in the operator's words (MCR-233). A bare repository is
+/// refused before it, with Git's own text (`rev-parse --show-toplevel`
+/// fails there).
+pub const NOT_A_ROOT: &str = "worktree.repo must be the root of a Git checkout";
+
+/// The operator's request from the New agent dialog (MCR-233), in the shape
+/// `create` takes from an agent. `repo` is the folder the app checked, never
+/// a path the page names. The branch and the base are the page's text: they
+/// get the checks an agent's get, here before anything is asked of the
+/// service and in `create` again, with Git's own. No base: what the folder
+/// has checked out.
+pub fn operator_request(repo: &Path, branch: &str, base: Option<&str>) -> Result<serde_json::Value, String> {
+    let branch = branch.trim();
+    if branch.is_empty() {
+        return Err("Name the branch to work on".into());
+    }
+    plain_branch(branch)?;
+    let base = base.map(str::trim).filter(|base| !base.is_empty()).unwrap_or("HEAD");
+    plain_revision(base)?;
+    let repo = repo.to_str().ok_or("The folder's path is not valid UTF-8")?;
+    Ok(serde_json::json!({"repo": repo, "branch": branch, "base": base}))
+}
+
 pub fn create(
     request: Request,
     track: Option<&Path>,
@@ -217,7 +302,7 @@ pub fn create(
     allowed(&repo)?;
     let deadline = Instant::now() + Duration::from_secs(8);
     if git_path(&repo, "--show-toplevel", deadline)? != repo {
-        return Err("worktree.repo must be the root of a Git checkout".into());
+        return Err(NOT_A_ROOT.into());
     }
     let common = git_path(&repo, "--git-common-dir", deadline)?;
     allowed(&common)?;
@@ -390,6 +475,7 @@ pub fn create(
                 disposable,
             }),
             head: start.clone(),
+            created: kept.clone(),
         };
         let checkout = (|| -> Result<(), String> {
             pending.worktree().check_checkout(deadline)?;
@@ -452,10 +538,28 @@ fn may_create_branch(version: Option<(u32, u32)>) -> Result<(), String> {
     }
 }
 
-fn branch_folder(repo: &Path, branch: &str, deadline: Instant) -> Result<String, String> {
+/// What no branch name is, asked before Git's own `check-ref-format`.
+fn plain_branch(branch: &str) -> Result<(), String> {
     if branch.is_empty() || branch.starts_with('-') || branch == "HEAD" || branch.len() > 200 {
         return Err("Invalid worktree branch name".into());
     }
+    Ok(())
+}
+
+/// What no revision is, asked before Git resolves it.
+fn plain_revision(revision: &str) -> Result<(), String> {
+    if revision.is_empty()
+        || revision.starts_with('-')
+        || revision.len() > 1024
+        || revision.chars().any(char::is_control)
+    {
+        return Err("Invalid worktree revision".into());
+    }
+    Ok(())
+}
+
+fn branch_folder(repo: &Path, branch: &str, deadline: Instant) -> Result<String, String> {
+    plain_branch(branch)?;
     let full = format!("refs/heads/{branch}");
     if !run(repo, &["check-ref-format", &full], deadline)?
         .status
@@ -479,11 +583,14 @@ fn branch_folder(repo: &Path, branch: &str, deadline: Instant) -> Result<String,
 }
 
 impl Managed {
-    pub fn cleanup(&self, deadline: Instant) -> Result<u64, String> {
+    /// Removes the checkout when it is clean and merged or pushed; otherwise
+    /// says why it stays, and whether that is a finding about its content or
+    /// only that something could not be read (`Fault::unread`)
+    pub fn cleanup(&self, deadline: Instant) -> Result<u64, Fault> {
         self.remove(deadline, None)
     }
 
-    fn remove(&self, deadline: Instant, rollback_head: Option<&str>) -> Result<u64, String> {
+    fn remove(&self, deadline: Instant, rollback_head: Option<&str>) -> Result<u64, Fault> {
         self.verify_owner(deadline)?;
         let head = self.check_checkout(deadline)?;
         if let Some(original) = rollback_head {
@@ -495,7 +602,7 @@ impl Managed {
             if !contains(&self.path, &remote, &head, deadline)?
                 && !contains(&self.path, base, &head, deadline)?
             {
-                return Err(format!("branch {branch} has an unpushed or unmerged HEAD (checked local {remote} and base {base})"));
+                return Err(format!("branch {branch} has an unpushed or unmerged HEAD (checked local {remote} and base {base})").into());
             }
         }
         let status = checked(
@@ -620,9 +727,9 @@ impl Managed {
             deadline.saturating_duration_since(Instant::now()),
             OUTPUT_LIMIT,
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| Fault::unread(e.to_string()))?;
         if !removed.status.success() {
-            return Err(failure(&removed));
+            return Err(failure(&removed).into());
         }
         Ok(bytes)
     }
@@ -632,7 +739,7 @@ impl Managed {
     /// Anything it cannot read counts as work.
     fn kept_state(&self, deadline: Instant) -> Kept {
         if let Err(why) = self.verify_owner(deadline) {
-            return Kept::Unverified(why);
+            return Kept::Unverified(why.into());
         }
         let names = fs::read_dir(&self.path)
             .and_then(|entries| entries.map(|e| e.map(|e| e.file_name())).collect::<io::Result<Vec<_>>>());
@@ -648,7 +755,7 @@ impl Managed {
         }
     }
 
-    fn check_checkout(&self, deadline: Instant) -> Result<String, String> {
+    fn check_checkout(&self, deadline: Instant) -> Result<String, Fault> {
         let head = commit(&self.path, "HEAD", deadline)?;
         let symbolic = run(&self.path, &["symbolic-ref", "-q", "HEAD"], deadline)?;
         match &self.checkout {
@@ -667,29 +774,43 @@ impl Managed {
         }
     }
 
-    fn verify_owner(&self, deadline: Instant) -> Result<(), String> {
+    /// Whether the checkout is still the one the harness made. A folder that
+    /// is gone while its repository is there was removed (a finding); one
+    /// gone with its repository, or a file that cannot be read, is `unread`
+    fn verify_owner(&self, deadline: Instant) -> Result<(), Fault> {
         let missing = || "the path is no longer the harness-owned worktree".to_string();
-        if canonical(&self.path)? != self.path
-            || !fs::symlink_metadata(self.path.join(".git")).is_ok_and(|m| m.is_file())
+        let path = match canonical(&self.path) {
+            Err(fault) if fs::symlink_metadata(&self.path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                && fs::symlink_metadata(&self.repo).is_ok_and(|m| m.is_dir()) =>
+            {
+                return Err(format!("the worktree folder is gone ({fault})").into());
+            }
+            path => path?,
+        };
+        if path != self.path {
+            return Err(missing().into());
+        }
+        let git_file = fs::symlink_metadata(self.path.join(".git")).map_err(|e| read_fault(&e, missing))?;
+        if !git_file.is_file()
             || git_path(&self.path, "--absolute-git-dir", deadline)? != self.admin
             || git_path(&self.path, "--show-toplevel", deadline)? != self.path
             || git_path(&self.path, "--git-common-dir", deadline)?
                 != git_path(&self.repo, "--git-common-dir", deadline)?
         {
-            return Err(missing());
+            return Err(missing().into());
         }
         let marker = self.admin.join(OWNER_FILE);
-        if !fs::symlink_metadata(&marker)
-            .is_ok_and(|m| m.is_file() && m.len() == self.owner.len() as u64)
-            || fs::read(&marker).ok().as_deref() != Some(self.owner.as_bytes())
+        let meta = fs::symlink_metadata(&marker).map_err(|e| read_fault(&e, missing))?;
+        if !(meta.is_file() && meta.len() == self.owner.len() as u64)
+            || fs::read(&marker).map_err(|e| read_fault(&e, missing))? != self.owner.as_bytes()
         {
-            return Err(missing());
+            return Err(missing().into());
         }
         Ok(())
     }
 }
 
-fn contains(repo: &Path, reference: &str, head: &str, deadline: Instant) -> Result<bool, String> {
+fn contains(repo: &Path, reference: &str, head: &str, deadline: Instant) -> Result<bool, Fault> {
     let out = run(
         repo,
         &[
@@ -705,25 +826,19 @@ fn contains(repo: &Path, reference: &str, head: &str, deadline: Instant) -> Resu
         return Ok(false);
     }
     if !out.status.success() {
-        return Err(failure(&out));
+        return Err(failure(&out).into());
     }
     let tip = object_id(&out.stdout)?;
     let relation = run(repo, &["merge-base", "--is-ancestor", head, &tip], deadline)?;
     match relation.status.code() {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
-        _ => Err(failure(&relation)),
+        _ => Err(failure(&relation).into()),
     }
 }
 
-fn commit(repo: &Path, revision: &str, deadline: Instant) -> Result<String, String> {
-    if revision.is_empty()
-        || revision.starts_with('-')
-        || revision.len() > 1024
-        || revision.chars().any(char::is_control)
-    {
-        return Err("Invalid worktree revision".into());
-    }
+fn commit(repo: &Path, revision: &str, deadline: Instant) -> Result<String, Fault> {
+    plain_revision(revision)?;
     let out = checked(
         repo,
         &[
@@ -734,7 +849,7 @@ fn commit(repo: &Path, revision: &str, deadline: Instant) -> Result<String, Stri
         ],
         deadline,
     )?;
-    object_id(&out.stdout)
+    Ok(object_id(&out.stdout)?)
 }
 
 fn object_id(bytes: &[u8]) -> Result<String, String> {
@@ -750,7 +865,7 @@ fn line(bytes: &[u8]) -> Result<&str, String> {
     Ok(value.trim_end_matches(['\r', '\n']))
 }
 
-fn git_path(cwd: &Path, flag: &str, deadline: Instant) -> Result<PathBuf, String> {
+fn git_path(cwd: &Path, flag: &str, deadline: Instant) -> Result<PathBuf, Fault> {
     let out = checked(
         cwd,
         &["rev-parse", "--path-format=absolute", flag],
@@ -763,26 +878,30 @@ fn git_path(cwd: &Path, flag: &str, deadline: Instant) -> Result<PathBuf, String
     canonical(path)
 }
 
-fn canonical(path: &Path) -> Result<PathBuf, String> {
-    dunce::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))
+/// A path with every link resolved; one that cannot be had is `unread`
+fn canonical(path: &Path) -> Result<PathBuf, Fault> {
+    dunce::canonicalize(path).map_err(|e| Fault::unread(format!("{}: {e}", path.display())))
 }
 
-fn run(repo: &Path, args: &[impl AsRef<OsStr>], deadline: Instant) -> Result<Output, String> {
+/// Git's answer, whatever its status; a Git that did not start or answer
+/// (in time, within the output limit) is `unread`
+fn run(repo: &Path, args: &[impl AsRef<OsStr>], deadline: Instant) -> Result<Output, Fault> {
     git::run(
         repo,
         args,
         deadline.saturating_duration_since(Instant::now()),
         OUTPUT_LIMIT,
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| Fault::unread(e.to_string()))
 }
 
-fn checked(repo: &Path, args: &[impl AsRef<OsStr>], deadline: Instant) -> Result<Output, String> {
+/// Git's answer when it succeeded; its refusal is a finding
+fn checked(repo: &Path, args: &[impl AsRef<OsStr>], deadline: Instant) -> Result<Output, Fault> {
     let out = run(repo, args, deadline)?;
     if out.status.success() {
         Ok(out)
     } else {
-        Err(failure(&out))
+        Err(failure(&out).into())
     }
 }
 
@@ -801,12 +920,15 @@ fn failure(out: &Output) -> String {
     }
 }
 
-fn disk_bytes(path: &Path, deadline: Instant) -> Result<u64, String> {
+/// The checkout's size on disk, or what in it keeps it. A file it cannot
+/// read, and the time running out, are `unread`
+fn disk_bytes(path: &Path, deadline: Instant) -> Result<u64, Fault> {
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
+    let unread = |e: io::Error| Fault::unread(e.to_string());
     #[cfg(unix)]
-    let device = fs::symlink_metadata(path).map_err(|e| e.to_string())?.dev();
-    let mut dirs = vec![fs::read_dir(path).map_err(|e| e.to_string())?];
+    let device = fs::symlink_metadata(path).map_err(unread)?.dev();
+    let mut dirs = vec![fs::read_dir(path).map_err(unread)?];
     let mut total = 0u64;
     while let Some(dir) = dirs.last_mut() {
         let Some(entry) = dir.next() else {
@@ -814,13 +936,13 @@ fn disk_bytes(path: &Path, deadline: Instant) -> Result<u64, String> {
             continue;
         };
         if Instant::now() >= deadline {
-            return Err("timed out measuring worktree size".into());
+            return Err(Fault::unread("timed out measuring worktree size"));
         }
-        let entry = entry.map_err(|e| e.to_string())?;
+        let entry = entry.map_err(unread)?;
         if entry.file_name() == ".git" && entry.path().parent() != Some(path) {
             return Err("the worktree contains a nested Git checkout".into());
         }
-        let meta = fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?;
+        let meta = fs::symlink_metadata(entry.path()).map_err(unread)?;
         // Git lists no named pipe, socket or device, so neither its status nor
         // its list of ignored files can vouch for one: keep the checkout.
         let kind = meta.file_type();
@@ -842,7 +964,7 @@ fn disk_bytes(path: &Path, deadline: Instant) -> Result<u64, String> {
             };
             #[cfg(not(unix))]
             let what = "a special file";
-            return Err(format!("the worktree contains {what}"));
+            return Err(format!("the worktree contains {what}").into());
         }
         #[cfg(unix)]
         if meta.dev() != device {
@@ -866,7 +988,7 @@ fn disk_bytes(path: &Path, deadline: Instant) -> Result<u64, String> {
         let size = meta.len();
         total = total.saturating_add(size);
         if meta.is_dir() {
-            dirs.push(fs::read_dir(entry.path()).map_err(|e| e.to_string())?);
+            dirs.push(fs::read_dir(entry.path()).map_err(unread)?);
         }
     }
     Ok(total)
@@ -985,7 +1107,7 @@ pub mod tests {
         };
         let kept = make(&repo, json!({"repo": repo, "branch": "kept", "base": "main"})).keep();
         generated(&kept.path);
-        assert!(kept.cleanup(deadline()).unwrap_err().contains("worktree.disposable"));
+        assert!(kept.cleanup(deadline()).unwrap_err().why.contains("worktree.disposable"));
         assert!(kept.path.join("src-tauri/gen/schemas/acl.json").is_file());
         let listed = make(
             &repo,
@@ -996,7 +1118,7 @@ pub mod tests {
         // A name that only starts like a disposable path is not below it
         fs::create_dir_all(listed.path.join("src-tauri/generated")).unwrap();
         fs::write(listed.path.join("src-tauri/generated/.env"), "secret").unwrap();
-        assert!(listed.cleanup(deadline()).unwrap_err().contains("disposable paths"));
+        assert!(listed.cleanup(deadline()).unwrap_err().why.contains("disposable paths"));
         fs::remove_dir_all(listed.path.join("src-tauri/generated")).unwrap();
         listed.cleanup(deadline()).unwrap();
         assert!(!listed.path.exists());
@@ -1032,7 +1154,7 @@ pub mod tests {
         let kept = make(&repo, request("kept")).keep();
         generated(&kept.path);
         fs::write(kept.path.join("src-tauri/gen/other.json"), "{}").unwrap();
-        assert!(kept.cleanup(deadline()).unwrap_err().contains("disposable paths"));
+        assert!(kept.cleanup(deadline()).unwrap_err().why.contains("disposable paths"));
         assert!(kept.path.join("src-tauri/gen/other.json").is_file());
         assert!(kept.path.join("src-tauri/gen/schemas/acl.json").is_file());
     }
@@ -1065,7 +1187,7 @@ pub mod tests {
         fs::write(kept.path.join("src-tauri/gen/schemas/acl.json"), "{}").unwrap();
         let pipe = kept.path.join("src-tauri/gen/ipc.log");
         fifo(&pipe);
-        let error = kept.cleanup(deadline()).unwrap_err();
+        let error = kept.cleanup(deadline()).unwrap_err().why;
         assert!(error.contains("named pipe"), "{error}");
         assert!(fs::symlink_metadata(&pipe).is_ok());
         assert!(kept.path.join("src-tauri/gen/schemas/acl.json").is_file());
@@ -1080,7 +1202,7 @@ pub mod tests {
         fs::write(kept.path.join("target/object"), "built").unwrap();
         let pipe = kept.path.join("target/server.pipe");
         fifo(&pipe);
-        let error = kept.cleanup(deadline()).unwrap_err();
+        let error = kept.cleanup(deadline()).unwrap_err().why;
         assert!(error.contains("named pipe"), "{error}");
         assert!(fs::symlink_metadata(&pipe).is_ok());
         assert!(kept.path.join("target/object").is_file());
@@ -1123,7 +1245,7 @@ pub mod tests {
         );
         assert!(managed
             .cleanup(deadline())
-            .unwrap_err()
+            .unwrap_err().why
             .contains("unpushed"));
         assert!(managed.path.is_dir());
         git(&repo, &["update-ref", "refs/remotes/origin/feature", &head]);
@@ -1147,19 +1269,19 @@ pub mod tests {
         fs::write(managed.path.join("tracked"), "modified").unwrap();
         assert!(managed
             .cleanup(deadline())
-            .unwrap_err()
+            .unwrap_err().why
             .contains("uncommitted"));
         git(&managed.path, &["restore", "--", "tracked"]);
         fs::write(managed.path.join("untracked"), "new").unwrap();
         assert!(managed
             .cleanup(deadline())
-            .unwrap_err()
+            .unwrap_err().why
             .contains("untracked"));
         fs::remove_file(managed.path.join("untracked")).unwrap();
         fs::write(managed.path.join(".env"), "fixture").unwrap();
         assert!(managed
             .cleanup(deadline())
-            .unwrap_err()
+            .unwrap_err().why
             .contains("ignored files"));
         assert_eq!(fs::read(managed.path.join(".env")).unwrap(), b"fixture");
     }
@@ -1184,7 +1306,7 @@ pub mod tests {
         git(&managed.path, &["commit", "-qam", "detached work"]);
         assert!(managed
             .cleanup(deadline())
-            .unwrap_err()
+            .unwrap_err().why
             .contains("commit changed"));
         assert!(managed.path.is_dir());
     }
@@ -1203,9 +1325,49 @@ pub mod tests {
         git(&repo, &["worktree", "add", "--no-checkout", "--", path, "feature"]);
         assert!(managed
             .cleanup(deadline())
-            .unwrap_err()
+            .unwrap_err().why
             .contains("no longer the harness-owned worktree"));
         assert!(managed.path.exists());
+    }
+
+    /// MCR-233 review, P3 1: a cleanup that could not read the checkout says
+    /// so (`unread`), so Close session keeps its record and can be asked
+    /// again; a finding about its content does not, and neither does a folder
+    /// that is gone while its repository is there.
+    #[test]
+    fn a_checkout_that_cannot_be_read_is_no_finding() {
+        let (_root, repo) = fixture();
+        let parent = repo.parent().unwrap().to_path_buf();
+        // Gone with its repository, as when a volume goes away: nothing was found
+        let away = make(&repo, json!({"repo": repo, "branch": "away", "base": "main"})).keep();
+        let (moved_repo, moved_wt) = (parent.join("moved repo"), parent.join("moved wt"));
+        fs::rename(&repo, &moved_repo).unwrap();
+        fs::rename(parent.join("wt"), &moved_wt).unwrap();
+        let fault = away.cleanup(deadline()).unwrap_err();
+        assert!(fault.unread, "{fault}");
+        fs::rename(&moved_repo, &repo).unwrap();
+        fs::rename(&moved_wt, parent.join("wt")).unwrap();
+        // A folder that cannot be read: nothing was found either, and once it can, it is checked
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = make(&repo, json!({"repo": repo, "branch": "locked", "base": "main"})).keep();
+            fs::set_permissions(&locked.path, fs::Permissions::from_mode(0o000)).unwrap();
+            let fault = locked.cleanup(deadline()).unwrap_err();
+            fs::set_permissions(&locked.path, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(fault.unread, "{fault}");
+            assert!(locked.cleanup(deadline()).is_ok());
+            assert!(!locked.path.exists());
+        }
+        away.cleanup(deadline()).unwrap();
+        // Findings: changes in it, and a folder removed while its repository stays
+        let dirty = make(&repo, json!({"repo": repo, "branch": "dirty", "base": "main"})).keep();
+        fs::write(dirty.path.join("untracked"), "work").unwrap();
+        let fault = dirty.cleanup(deadline()).unwrap_err();
+        assert!(!fault.unread && fault.why.contains("untracked"), "{fault}");
+        fs::remove_dir_all(&dirty.path).unwrap();
+        let fault = dirty.cleanup(deadline()).unwrap_err();
+        assert!(!fault.unread && fault.why.contains("the worktree folder is gone"), "{fault}");
     }
 
     /// Every hook event Git 2.54 knows (githooks(5)), so a lifecycle step
@@ -1717,5 +1879,107 @@ pub mod tests {
             .unwrap()
             .contains("Invalid worktree branch"));
         assert!(!repo.parent().unwrap().join("wt").exists());
+    }
+
+    /// MCR-233: the operator's request from the New agent dialog names the
+    /// folder the app checked and treats the page's branch and base as text.
+    #[test]
+    fn the_operators_request_takes_the_checked_folder_and_checks_the_pages_text() {
+        let (_root, repo) = fixture();
+        assert_eq!(
+            operator_request(&repo, "  feature/new ", None).unwrap(),
+            json!({"repo": repo, "branch": "feature/new", "base": "HEAD"})
+        );
+        assert_eq!(operator_request(&repo, "lane", Some("  ")).unwrap()["base"], "HEAD");
+        assert_eq!(
+            operator_request(&repo, "lane", Some(" origin/main ")).unwrap()["base"],
+            "origin/main"
+        );
+        assert_eq!(
+            operator_request(&repo, "  ", Some("main")).unwrap_err(),
+            "Name the branch to work on"
+        );
+        for branch in ["--force", "-b", "HEAD", &"x".repeat(201)] {
+            assert_eq!(
+                operator_request(&repo, branch, None).unwrap_err(),
+                "Invalid worktree branch name",
+                "{branch}"
+            );
+        }
+        for base in ["--all", "-", "ma\nin", &"x".repeat(1025)] {
+            assert_eq!(
+                operator_request(&repo, "lane", Some(base)).unwrap_err(),
+                "Invalid worktree revision",
+                "{base:?}"
+            );
+        }
+    }
+
+    /// MCR-233: that request goes through `create` as an agent's does. A new
+    /// branch starts at what the folder has checked out, and a request Git
+    /// refuses leaves no branch and no checkout.
+    #[test]
+    fn the_operators_request_starts_at_the_folders_head_and_a_refused_one_makes_nothing() {
+        let (_root, repo) = fixture();
+        let track = repo.parent().unwrap();
+        plain(&repo, &["checkout", "-q", "-b", "current"]);
+        fs::write(repo.join("tracked"), "current").unwrap();
+        plain(&repo, &["commit", "-qam", "on current"]);
+        let head = git(&repo, &["rev-parse", "HEAD"]);
+        let ask = |folder: &Path, branch: &str, base: Option<&str>| {
+            let request = operator_request(folder, branch, base).unwrap();
+            create(serde_json::from_value(request).unwrap(), None, None, track, "test")
+        };
+        let pending = ask(&repo, "feature/new", None).unwrap();
+        // A launch that fails from here has this to say: the branch was made and stays
+        assert!(pending.created_branch().is_some_and(|note| note.contains(&format!("The branch feature/new was created at {head} and is kept"))));
+        let path = pending.worktree().path.clone();
+        assert_eq!(path, track.join("wt").join("feature%2Fnew"));
+        assert_eq!(git(&path, &["branch", "--show-current"]), "feature/new");
+        assert_eq!(git(&path, &["rev-parse", "HEAD"]), head);
+        assert_eq!(fs::read(path.join("tracked")).unwrap(), b"current");
+        // Clean and at its base, the folder's branch: removed, and Git keeps the branch
+        pending.keep().cleanup(deadline()).unwrap();
+        assert!(!path.exists());
+        assert_eq!(branch_at(&repo, "feature/new"), Some(head.clone()));
+        // An existing branch is checked out, whatever the base says
+        git(&repo, &["branch", "existing", "main"]);
+        let existing = ask(&repo, "existing", None).unwrap();
+        assert_eq!(existing.created_branch(), None, "a branch that was there is no branch the harness made");
+        assert_eq!(
+            git(&existing.worktree().path, &["rev-parse", "HEAD"]),
+            git(&repo, &["rev-parse", "main"])
+        );
+        drop(existing);
+        let made = || fs::read_dir(track.join("wt")).unwrap().count();
+        assert_eq!(made(), 0, "a launch that never started rolls its checkout back");
+        // ... and the branch made for it stays: the drop undoes the checkout only
+        drop(ask(&repo, "left", None).unwrap());
+        assert_eq!((made(), branch_at(&repo, "left")), (0, Some(head.clone())));
+        for (branch, base, why) in [
+            ("a..b", None, "Invalid worktree branch name"),
+            ("lane", Some("no-such-base"), "Git:"),
+            ("current", None, "cannot also be its base"),
+            ("main", Some("--upload-pack=x"), "Invalid worktree revision"),
+        ] {
+            let refused = operator_request(&repo, branch, base)
+                .and_then(|request| {
+                    create(serde_json::from_value(request).unwrap(), None, None, track, "test").map(drop)
+                })
+                .unwrap_err();
+            assert!(refused.contains(why), "{branch}: {refused}");
+        }
+        assert_eq!(made(), 0);
+        assert_eq!((branch_at(&repo, "lane"), branch_at(&repo, "a..b")), (None, None));
+        // A folder inside the checkout is not taken for the checkout
+        let inside = repo.join("inside");
+        fs::create_dir(&inside).unwrap();
+        assert_eq!(ask(&inside, "lane", None).err().unwrap(), NOT_A_ROOT);
+        // Nor a folder that is no checkout at all, or a bare repository: Git's own refusal
+        assert!(ask(track, "lane", None).err().unwrap().starts_with("Git:"));
+        let bare = track.join("bare.git");
+        plain(track, &["init", "--bare", "-q", "bare.git"]);
+        assert!(ask(&bare, "lane", None).err().unwrap().starts_with("Git:"));
+        assert_eq!((made(), branch_at(&repo, "lane")), (0, None));
     }
 }
