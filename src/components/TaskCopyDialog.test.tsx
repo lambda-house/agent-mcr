@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import TaskCopyDialog from './TaskCopyDialog';
 import { harnessApi } from '../utils/harness';
 import { MAX_EXCERPT } from '../utils/taskCopy';
+import { ACTION_BUTTON_FIRST } from '../utils/platform';
 import { isCopyKey, isTaskKey, terminalTask } from '../utils/terminalTask';
 import { buildMenu, type Command, type MenuItem } from '../utils/commands';
 
@@ -130,7 +131,10 @@ it('asks in a fork of an agent\'s conversation by default, listed under it and p
   const on = renderAsk();
   expect(document.querySelector('h2')?.textContent).toBe('Ask about this selection');
   const buttons = Array.from(document.querySelectorAll('button')).map(b => b.textContent);
-  expect(buttons.indexOf('Ask in a sub-session')).toBeLessThan(buttons.indexOf('Copy as task'));
+  // Ask is the dialog's action: first on Windows, last (in the corner) on macOS and Linux
+  const [ask, copy] = [buttons.indexOf('Ask in a sub-session'), buttons.indexOf('Copy as task')];
+  expect(ask).toBe(ACTION_BUTTON_FIRST ? 0 : buttons.length - 1);
+  expect(copy).toBe(ACTION_BUTTON_FIRST ? 1 : buttons.length - 2);
   expect(button('Ask in a sub-session').disabled).toBe(true);
   const select = document.querySelector('select') as HTMLSelectElement;
   expect(Array.from(select.options).map(o => o.textContent)).toEqual(['A copy of this conversation', 'A new Claude Code session (these lines only)', 'A new OpenCode session (these lines only)']);
