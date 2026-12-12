@@ -690,6 +690,9 @@ textarea.hs-local-ids { resize: vertical; line-height: 1.4; }
 .tc-instruction { width: 100%; box-sizing: border-box; margin-bottom: 8px; padding: 8px; resize: vertical; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--input); color: var(--text); font: inherit; font-size: var(--fs-14); }
 .tc-instruction:focus { outline: 2px solid var(--accent-fill); outline-offset: -1px; }
 .tc-dialog .tc-note { font-size: 12px; }
+.tc-options { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; margin-bottom: 10px; font-size: var(--fs-12); color: var(--text); }
+.tc-options label { display: inline-flex; gap: 6px; align-items: center; }
+.tc-options select { max-width: 100%; font: inherit; }
 .tc-dialog .modal-actions { align-items: center; }
 .tc-keys { margin-right: auto; font-size: 11px; color: var(--text-muted); }
 /* The Documents tab's two groups: the session folder's documents, then the agents' own */

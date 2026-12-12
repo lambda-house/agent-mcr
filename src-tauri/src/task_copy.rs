@@ -128,6 +128,21 @@ pub fn task_text(source: &str, instruction: &str, excerpt: &str, looks_secret: i
     ))
 }
 
+/// The first task of a session the operator starts to answer a question
+/// about a selection (MCR-125 S1): a fixed preamble that says what it is
+/// for, then `task_text`. A fork carries its source's conversation, so it is
+/// told not to go on with that work; a fresh session has the quoted lines
+/// only. Both are told to change no files unless the question asks.
+pub fn ask_text(source: &str, instruction: &str, excerpt: &str, forked: bool, looks_secret: impl Fn(&str) -> bool) -> Result<String, String> {
+    let task = task_text(source, instruction, excerpt, looks_secret)?;
+    let preamble = if forked {
+        format!("You are a copy of the conversation of session mcr:{source}, started by the operator to answer the question below. Do not go on with that session's work: answer the question, and change no files unless it asks you to.")
+    } else {
+        format!("The operator started you to answer the question below, about lines in the terminal of session mcr:{source}. Answer it, and change no files unless it asks you to.")
+    };
+    Ok(format!("{preamble}\n\n{task}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,6 +179,21 @@ mod tests {
         assert_eq!(clean(raw), "red okrevend    x");
         // Blank lines: one at most in a row, none at the ends
         assert_eq!(excerpt_lines("\n\na\n\n\n\nb\n\n"), "a\n\nb");
+    }
+
+    #[test]
+    fn a_question_is_framed_by_a_fixed_preamble_and_refused_as_a_copy_is() {
+        let fork = ask_text("ab12", "Why did this fail?", "error: x", true, never).unwrap();
+        assert!(fork.starts_with("You are a copy of the conversation of session mcr:ab12") && fork.contains("Do not go on with that session's work"), "{fork}");
+        assert!(fork.ends_with(&task_text("ab12", "Why did this fail?", "error: x", never).unwrap()), "{fork}");
+        let fresh = ask_text("ab12", "Why did this fail?", "error: x", false, never).unwrap();
+        assert!(fresh.starts_with("The operator started you to answer the question below") && !fresh.contains("copy of the conversation"), "{fresh}");
+        // The preamble comes first: no instruction of the operator's can lead with a command
+        assert!(ask_text("ab12", "/compact", "x", true, never).unwrap_err().contains("can't start with"));
+        let secret = |s: &str| s.contains("hunter2");
+        let e = ask_text("ab12", "Why?", "token: hunter2", true, secret).unwrap_err();
+        assert!(e.contains("credential") && !e.contains("hunter2"));
+        assert!(ask_text("AB12", "Why?", "x", false, never).is_err());
     }
 
     #[test]

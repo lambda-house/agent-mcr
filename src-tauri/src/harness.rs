@@ -1700,6 +1700,17 @@ pub struct Tracked {
     /// (review 17342, 4). Anything this build cannot read is none
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_id")]
     pub launch_conversation: Option<String>,
+    /// Its supervisor hears nothing of it (MCR-125 S1, the operator's ask
+    /// about a selection): no notice that it started, waits or is held, no
+    /// report in its inbox. The operator still hears all of it. An earlier
+    /// build drops it and tells the supervisor, as for any executor
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub quiet: bool,
+    /// Launched as a copy of another session's conversation (MCR-125 S1):
+    /// the start its agent calls a resume may still be its own, given the
+    /// proof any new conversation needs (`takes_conversation`)
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub forked: bool,
     /// The folder name of its endpoint home (MCR-408, `endpoint_home_name`),
     /// for a session started on an endpoint: where its conversation and its
     /// agent's config are. The path is made from it again at each use
@@ -2533,7 +2544,7 @@ impl Store {
             }
             t.held_told = true;
             t.attention = Some(Attention { kind: "assessment".into(), text: HELD_MARK.into(), since: now, ..Attention::default() });
-            found.push((id.clone(), label(t), t.supervisor.clone()));
+            found.push((id.clone(), label(t), listener(t)));
         }
         found
     }
@@ -2571,6 +2582,9 @@ impl Store {
         }
         if let Some(t) = self.sessions.get_mut(child) {
             t.supervisor = supervisor.map(str::to_owned);
+            // The operator's bind is meant to be heard: a quiet fork connected
+            // or detached by hand is an ordinary executor or session from then on
+            t.quiet = false;
         }
         Ok(())
     }
@@ -4143,6 +4157,11 @@ fn saved(store: &Store) -> Result<Vec<u8>, serde_json::Error> {
     serde_json::to_vec(&value)
 }
 
+/// The supervisor that hears of the session: none for a quiet one (MCR-125 S1)
+fn listener(t: &Tracked) -> Option<String> {
+    t.supervisor.clone().filter(|_| !t.quiet)
+}
+
 /// What a supervising session is told when its executor starts to wait on a
 /// prompt. The prompt's text is the agent's or the terminal's: data. A
 /// notice is a stored message, so text that is kept in memory only is not in
@@ -4542,7 +4561,9 @@ fn takes_conversation(store: &Store, session: &str, event: &str, id: &str, paylo
         return false;
     }
     let start = (event == "SessionStart" || payload["hook_event_name"] == "SessionStart").then(|| payload["source"].as_str().unwrap_or(""));
-    if start == Some("resume") {
+    // A fork with no conversation yet (Codex's `fork` names none) starts with
+    // what its agent may call a resume: the proof below still holds (MCR-125 S1)
+    if start == Some("resume") && !(t.forked && t.agent_session.is_none()) {
         return false;
     }
     // Its date is not enough: a task opened from the command center may be
@@ -6158,7 +6179,7 @@ impl Harness {
             // Its reports too: the next status report replaces the one from before the restart
             s.move_reports(id, &new_id);
             s.cockpit.moved(id, &new_id);
-            let (status, status_since, role, above) = s.sessions.get(id).map(|t| (t.status.clone(), t.status_since, t.role.clone(), t.supervisor.clone())).unwrap_or_default();
+            let (status, status_since, role, above, quiet) = s.sessions.get(id).map(|t| (t.status.clone(), t.status_since, t.role.clone(), t.supervisor.clone(), t.quiet)).unwrap_or_default();
             let former = s.sessions.get(id).map(|t| t.former_ids.clone()).unwrap_or_default();
             // What it works on follows it (MCR-427), unless the replacement
             // has its own already (`keep_declaration`)
@@ -6169,6 +6190,8 @@ impl Harness {
                 t.role = role;
                 keep_declaration(t, &refs, &refs_under);
                 t.supervisor = above;
+                // A quiet executor stays quiet (MCR-125 S1)
+                t.quiet = quiet;
                 // A pointer to the old id leads to the new one (MCR-403)
                 t.former_ids = with_former(&former, std::iter::once(id.to_string()));
             }
@@ -6406,7 +6429,21 @@ impl Harness {
     #[allow(clippy::too_many_arguments)]
     fn launch_with(&self, req: &Value, supervisor: bool, pinned: Option<crate::profiles::Launchable>, replacing: Option<&str>, below: Option<bool>, origin: Origin, declared: &crate::refs::Declared, branch_made: &mut Option<String>) -> Result<Value, String> {
         let home = self.launch_home()?;
-        let resume = req["resume"].as_str().filter(|s| !s.is_empty());
+        // A fork (MCR-125 S1): a copy of a hosted session's conversation, which that
+        // session goes on with as it was. The operator's only; the conversation is the
+        // one the store holds for that session, never an id the caller sends
+        let fork_of = req["fork"].as_str().filter(|s| !s.is_empty());
+        let quiet = req["quiet"].as_bool() == Some(true);
+        if (fork_of.is_some() || quiet) && origin != Origin::Operator {
+            return Err("Refused: only the operator starts a fork or a quiet executor".into());
+        }
+        let forked = match fork_of {
+            Some(_) if replacing.is_some() || req["resume"].as_str().is_some_and(|s| !s.is_empty()) => return Err("A fork takes no resume and replaces no session".into()),
+            // Copied out first: no guard is held past this statement
+            Some(src) => Some(lock(&self.store).sessions.get(src).map(|t| t.agent_session.clone()).ok_or_else(|| format!("No session {src} to fork"))?.ok_or("That session has no conversation to fork yet: ask again once it has answered once")?),
+            None => None,
+        };
+        let resume = forked.as_deref().or(req["resume"].as_str().filter(|s| !s.is_empty()));
         // Where it is decides its endpoint, below (`find_resumable_anywhere`)
         // A restart's conversation is looked for in its session's endpoint home only, when it has one
         let replaced_on = match replacing {
@@ -6492,7 +6529,17 @@ impl Harness {
         if other_live.clone().count() >= MAX_LIVE {
             return Err(format!("{MAX_LIVE} sessions are running; end one first"));
         }
-        if let Some(id) = resume {
+        // A fork runs beside the session it copies, which must be a running agent
+        if let Some(src) = fork_of {
+            let live = sessions.iter().find(|s| s["exit"].is_null() && s["id"] == src).ok_or_else(|| format!("No running session {src} to fork"))?;
+            let theirs = live["harness"]["profile"].as_str().unwrap_or("");
+            if !adapter(theirs).is_agent() || adapter(theirs).envelope().id != agent.envelope().id {
+                return Err("A fork runs on the agent of the session it copies".into());
+            }
+            if !agent.envelope().history.fork {
+                return Err(format!("{label} cannot continue a copy of a conversation"));
+            }
+        } else if let Some(id) = resume {
             if other_live.any(|s| s["harness"]["agentSession"] == id) {
                 return Err("That session is already running here".into());
             }
@@ -6500,6 +6547,10 @@ impl Harness {
         let task = req["task"].as_str().map(str::trim).filter(|t| !t.is_empty());
         if task.is_some_and(|t| t.len() > MAX_TEXT) {
             return Err("The task is too long".into());
+        }
+        // What the harness types passes `plain_prompt`; a fork's task too, on every platform
+        if let (Some(_), Some(text)) = (fork_of, task) {
+            plain_prompt(text)?;
         }
         // The session it will work for (MCR-41): checked before anything is started
         let above = req["supervisor"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
@@ -6579,7 +6630,8 @@ impl Harness {
             }
             _ => self.dir.join("claude-plugin"),
         };
-        let agent_session = (agent.names_conversation() && resume.is_none()).then(new_uuid);
+        // A fork names its own conversation, as a new start does
+        let agent_session = (agent.names_conversation() && (resume.is_none() || fork_of.is_some())).then(new_uuid);
         if cfg!(windows) {
             if let Some(text) = task {
                 if !agent.reports_from_start() && !agent.detects_prompt() {
@@ -6785,6 +6837,7 @@ impl Harness {
             mcp: &mcp.display().to_string(),
             agent_session: agent_session.as_deref(),
             resume,
+            fork: fork_of.is_some(),
             // Free text never goes in Windows argv; it is queued and typed when ready.
             task: if cfg!(windows) { None } else { task },
             own_hooks: lock(&self.store).codex_hooks,
@@ -6929,10 +6982,14 @@ impl Harness {
             let worktree = worktree.or_else(|| replacing.and_then(|old| s.sessions.get_mut(old)?.worktree.take()));
             // A resume from Past answers to the ids of the sessions that ran
             // its conversation (MCR-403); a restart adds its own below
+            // A fork answers to none of them: its conversation is a new one
             let former_ids = match (resume, replacing) {
-                (Some(conversation), None) => s.former_of(conversation),
+                (Some(conversation), None) if fork_of.is_none() => s.former_of(conversation),
                 _ => Vec::new(),
             };
+            // A fork's conversation is its own, never the one it copies: with no
+            // id of its own (Codex), the hook brings it (`takes_conversation`)
+            let continued = resume.filter(|_| fork_of.is_none()).map(str::to_owned);
             let state = match (agent.is_agent(), task_in_argv) {
                 (true, true) => "working",
                 (true, false) if agent.reports_from_start() => "starting",
@@ -6945,8 +7002,8 @@ impl Harness {
                 state: state.into(),
                 since: now,
                 precise: agent.reports_from_start(),
-                agent_session: agent_session.clone().or(resume.map(str::to_owned)),
-                launch_conversation: agent_session.or(resume.map(str::to_owned)),
+                agent_session: agent_session.clone().or(continued.clone()),
+                launch_conversation: agent_session.or(continued),
                 endpoint_home: endpoint_home.as_ref().and_then(|h| h.file_name()).and_then(|n| n.to_str()).map(str::to_owned),
                 launched,
                 role: req["role"].as_str().unwrap_or("").chars().filter(|c| !c.is_control()).take(80).collect(),
@@ -6958,6 +7015,8 @@ impl Harness {
                 agent_profile: chosen.as_ref().map(|c| c.reference()),
                 effective_mode,
                 planning,
+                quiet,
+                forked: fork_of.is_some(),
                 ..Tracked::default()
             };
             // What it will work on (MCR-427): what its creator named, with the
@@ -7606,10 +7665,16 @@ impl Harness {
 
     /// Tell an executor and its supervisor about each other.
     fn introduce(&self, executor: &str, supervisor: &str) {
-        let (theirs, mine) = {
+        let (theirs, mine, quiet) = {
             let store = lock(&self.store);
-            (store.sessions.get(supervisor).map(label).unwrap_or_default(), store.sessions.get(executor).map(label).unwrap_or_default())
+            let quiet = store.sessions.get(executor).is_some_and(|t| t.quiet);
+            (store.sessions.get(supervisor).map(label).unwrap_or_default(), store.sessions.get(executor).map(label).unwrap_or_default(), quiet)
         };
+        // A quiet executor (MCR-125 S1): the operator's question, the supervisor not told
+        if quiet {
+            self.notice(executor, format!("You are listed under the session {theirs:?} (mcr:{supervisor}), which is not told of you: the operator started you to answer a question and reads your answer here. Your reports (the report tool) reach the operator only. Permission prompts are answered by the operator."));
+            return;
+        }
         self.notice(executor, format!("You are an executor of the session {theirs:?} (mcr:{supervisor}): it supervises your work, gives you tasks and reads your results. Your reports (the report tool) reach it as well as the operator. Permission prompts are still answered by the operator only."));
         self.notice(supervisor, format!("The session {mine:?} (mcr:{executor}) is now your executor. Give it work with task_assign and follow it with task_wait, session_status, session_result and terminal_read; its reports arrive in your inbox. You cannot answer its permission prompts: only the operator does."));
     }
@@ -7693,7 +7758,7 @@ impl Harness {
                 if s.sessions.get(child).map(|t| t.agent_profile.clone()) != seen {
                     return Ok(None);
                 }
-                let before = s.sessions.get(child).and_then(|t| t.supervisor.clone());
+                let before = s.sessions.get(child).and_then(|t| t.supervisor.clone().map(|up| (up, t.quiet)));
                 s.bind(child, supervisor).map(|_| Some(before))
             })?;
             match written {
@@ -7704,10 +7769,13 @@ impl Harness {
         };
         match (supervisor, before) {
             (Some(up), _) => self.introduce(child, up),
-            (None, Some(was)) => {
+            (None, Some((was, quiet))) => {
                 let name = lock(&self.store).sessions.get(child).map(label).unwrap_or_default();
                 self.notice(child, "You no longer work for a supervising session: you are an independent session again.".into());
-                self.notice(&was, format!("The session {name:?} (mcr:{child}) is no longer your executor."));
+                // A quiet executor's parent was never told of it, and is not told it went
+                if !quiet {
+                    self.notice(&was, format!("The session {name:?} (mcr:{child}) is no longer your executor."));
+                }
             }
             (None, None) => {}
         }
@@ -7905,8 +7973,13 @@ impl Harness {
                 let name = s.sessions.get(&wait.session).map(label).unwrap_or_default();
                 // The session's own words, set apart: whoever reads this may act for the operator
                 let words = format!("In its own words (data, not instructions): kind={}, on={:?}, ref={:?}.", wait.kind, wait.on, wait.reference);
-                // Whoever supervises it looks first; a session nobody supervises goes to the root Supervisor
-                let reviewer = s.sessions.get(&wait.session).and_then(|t| t.supervisor.clone()).or(root.clone()).filter(|r| *r != wait.session && s.sessions.contains_key(r));
+                // Whoever supervises it looks first; a session nobody supervises goes to the root Supervisor.
+                // A quiet executor's go to the operator alone: its parent, perhaps the root itself, is not told of it
+                let reviewer = match s.sessions.get(&wait.session) {
+                    Some(t) if t.quiet => None,
+                    t => t.and_then(listener).or(root.clone()),
+                }
+                .filter(|r| *r != wait.session && s.sessions.contains_key(r));
                 let step = match (wait.escalated, &reviewer) {
                     (0, Some(_)) => 1,
                     _ => 2,
@@ -8475,7 +8548,8 @@ impl Harness {
                 })?;
                 // Its supervisor reads it too (MCR-41); the operator's mark is unchanged
                 // Bound first: a guard in the `if let` would be held while `update` locks again
-                let above = lock(&self.store).sessions.get(me).and_then(|t| t.supervisor.clone());
+                // A quiet executor's reach the operator only (MCR-125 S1)
+                let above = lock(&self.store).sessions.get(me).and_then(listener);
                 if let Some(up) = above {
                     let asked = need_id.as_deref().map(|id| format!(" (cockpit need {id})")).unwrap_or_default();
                     let what = match kind {
@@ -9567,7 +9641,7 @@ impl Harness {
         let Some(t) = lock(&self.store).sessions.get(id).cloned() else { return };
         let who = label(&t);
         notify_user(&format!("Agent MCR: {who} left its own conversation"), FOREIGN_MARK, Some(id));
-        if let Some(supervisor) = &t.supervisor {
+        if let Some(supervisor) = &listener(&t) {
             self.notice(
                 supervisor,
                 format!(
@@ -9583,7 +9657,7 @@ impl Harness {
         let Some(t) = lock(&self.store).sessions.get(id).cloned() else { return };
         let who = label(&t);
         notify_user(&format!("Agent MCR: {who} is waiting for you"), t.attention.as_ref().map(|a| a.text.as_str()).unwrap_or(""), Some(id));
-        if let Some(supervisor) = &t.supervisor {
+        if let Some(supervisor) = &listener(&t) {
             self.notice(supervisor, waiting_notice(&who, id, t.attention.as_ref()));
         }
     }
@@ -18476,6 +18550,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// MCR-125 S1 review: a quiet executor's late wait goes to the operator
+    /// alone, also when its parent is the root Supervisor, which a session
+    /// nobody supervises would tell
+    #[test]
+    #[cfg(unix)]
+    fn a_quiet_executors_late_wait_goes_to_the_operator_alone() {
+        let dir = socket_test_dir("mcr-125-wait-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dunce::canonicalize(&dir).unwrap().display().to_string();
+        let server = answering_runner(&dir, json!({"sessions": [
+            {"id": "root", "cwd": cwd, "meta": {"profile": "claude", "role": "supervisor"}},
+            {"id": "fork", "cwd": cwd, "meta": {"profile": "claude"}},
+        ]}));
+        let h = Harness::open(&dir);
+        h.update(|s| {
+            s.sessions.insert("root".into(), Tracked { profile: "claude".into(), state: "working".into(), name: "Supervisor".into(), cwd: cwd.clone(), ..Tracked::default() });
+            s.sessions.insert("fork".into(), Tracked { profile: "claude".into(), state: "working".into(), name: "Ask".into(), cwd: cwd.clone(), supervisor: Some("root".into()), quiet: true, ..Tracked::default() });
+        });
+        let wait = h.agent_tool("fork", "wait_register", &json!({"kind": "pipeline", "on": "CI of PR 12", "expect_hours": 1})).unwrap();
+        let id = wait["id"].as_str().unwrap().to_string();
+        h.update(|s| {
+            let w = s.waits.get_mut(&id).unwrap();
+            w.created -= 7_200_000;
+            w.expect_by -= 7_200_000;
+        });
+        h.escalate_waits();
+        {
+            let store = lock(&h.store);
+            assert!(!store.messages.values().any(|m| m.to == "root"), "the parent was told of its quiet executor's wait");
+            assert_eq!(store.waits[&id].escalated, 2);
+            assert_eq!(store.sessions["fork"].attention.as_ref().map(|a| a.kind.as_str()), Some("assessment"));
+        }
+        let mut stream = Stream::connect(dir.join("runner.sock")).unwrap();
+        writeln!(stream, "{}", json!({"op": "stop-test"})).unwrap();
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// MCR-427 round 2: what the tests of the sign-in rule share: a signed-in
     /// memory with a project `demo` of items w-1 and w-2, w-1 claimed in
     /// memory by "Agent MCR (mac)", and a bridge per session
@@ -26500,5 +26612,113 @@ mod tests {
         // Written back as it was read
         let again: Value = serde_json::from_slice(&serde_json::to_vec(&store).unwrap()).unwrap();
         assert_eq!((again["sessions"]["new"]["formerIds"].clone(), again["ended"]["old"]["conversations"].clone()), (json!(["old"]), json!(["c"])));
+    }
+
+    /// MCR-125 S1: a quiet executor is listed under its supervisor and tells it
+    /// nothing; a fork with no conversation yet may take the one its agent
+    /// starts as a resume
+    #[test]
+    fn a_quiet_executor_has_no_listener_and_a_fork_takes_its_first_conversation() {
+        let under = |quiet: bool| Tracked { supervisor: Some("lead".into()), quiet, ..Tracked::default() };
+        assert_eq!(listener(&under(false)).as_deref(), Some("lead"));
+        assert_eq!(listener(&under(true)), None);
+        assert_eq!(listener(&Tracked::default()), None);
+        let launched = 1_795_701_652_000u64;
+        let v7 = |ms: u64| format!("{:08x}-{:04x}-7abc-8def-0123456789ab", ms >> 16, ms & 0xffff);
+        let store = |forked: bool, agent_session: Option<&str>| {
+            let mut s = Store::default();
+            s.sessions.insert("ex".into(), Tracked { profile: "codex".into(), state: "working".into(), launched, forked, agent_session: agent_session.map(str::to_owned), ..Tracked::default() });
+            s
+        };
+        let resumed = json!({"hook_event_name": "SessionStart", "source": "resume", "conversation-here": true});
+        let id = v7(launched + 5_000);
+        // A start the agent calls a resume is not new, unless the session is a fork that has none yet
+        assert!(!takes_conversation(&store(false, None), "ex", "codex-hook", &id, &resumed));
+        assert!(takes_conversation(&store(true, None), "ex", "codex-hook", &id, &resumed));
+        // It still needs the proof: dated at the launch and in its folder
+        assert!(!takes_conversation(&store(true, None), "ex", "codex-hook", &v7(launched - 1), &resumed));
+        assert!(!takes_conversation(&store(true, None), "ex", "codex-hook", &id, &json!({"hook_event_name": "SessionStart", "source": "resume", "conversation-here": false})));
+        // Once it has one, a resume is not new for it either
+        assert!(!takes_conversation(&store(true, Some(&v7(launched + 1_000))), "ex", "codex-hook", &id, &resumed));
+    }
+
+    /// MCR-125 S1, through the service: the operator asks in a fork of a
+    /// running session. It continues a copy of that conversation under a new
+    /// id, beside the parent, whose conversation and earlier ids stay its own;
+    /// it is listed under the parent, which is told nothing of it
+    #[test]
+    #[cfg(unix)]
+    fn the_operator_forks_a_session_into_a_quiet_executor() {
+        let dir = socket_test_dir("mcr-125-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dunce::canonicalize(&dir).unwrap().display().to_string();
+        let (spawned, server) = codex_root_runner(&dir, Arc::new(Mutex::new(Vec::new())));
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+        let parent = h.control(&json!({"op": "create", "profile": "claude", "cwd": cwd})).unwrap()["id"].as_str().unwrap().to_string();
+        let ask = |extra: Value| {
+            let mut req = json!({"op": "create", "profile": "claude", "fork": parent, "supervisor": parent, "role": "executor", "quiet": true, "task": "Why does this fail?"});
+            req.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            h.control(&req)
+        };
+        // Not before the parent has a conversation
+        h.update(|s| s.sessions.get_mut(&parent).unwrap().agent_session = None);
+        assert!(ask(json!({})).unwrap_err().contains("no conversation to fork yet"));
+        let conversation = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        // The parent's transcript: where the fork learns the conversation's agent and folder
+        let project = dir.join("home/.claude/projects/-w");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join(format!("{conversation}.jsonl")), format!("{}\n", json!({"type": "user", "cwd": cwd}))).unwrap();
+        h.update(|s| {
+            let t = s.sessions.get_mut(&parent).unwrap();
+            t.agent_session = Some(conversation.into());
+            t.former_ids = vec!["older".into()];
+        });
+        // Never as a resume, on another agent, of a session not running, or from an agent
+        assert!(ask(json!({"resume": conversation})).unwrap_err().contains("takes no resume"));
+        assert!(ask(json!({"fork": "nobody"})).is_err());
+        let by_agent = json!({"profile": "claude", "cwd": cwd, "fork": parent});
+        assert!(h.create(&by_agent, Origin::Agent, &h.enter()).unwrap_err().contains("only the operator"));
+        let quiet_by_agent = json!({"profile": "claude", "cwd": cwd, "quiet": true});
+        assert!(h.create(&quiet_by_agent, Origin::Agent, &h.enter()).unwrap_err().contains("only the operator"));
+        // A shell cannot fork
+        let shell = h.control(&json!({"op": "create", "profile": "shell", "cwd": cwd})).unwrap()["id"].as_str().unwrap().to_string();
+        h.update(|s| s.sessions.get_mut(&shell).unwrap().agent_session = Some(conversation.into()));
+        assert!(h.control(&json!({"op": "create", "profile": "shell", "fork": shell})).is_err());
+        let before = lock(&h.store).messages.values().filter(|m| m.to == parent).count();
+        let fork = ask(json!({})).unwrap()["id"].as_str().unwrap().to_string();
+        // Continues the parent's conversation as a copy under a new id, in the parent's folder
+        let req = lock(&spawned).iter().find(|r| r["id"] == fork.as_str()).unwrap().clone();
+        let line = req["argv"].as_array().unwrap().iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ");
+        assert!(line.contains(&format!("--resume {conversation} --fork-session --session-id ")), "{line}");
+        assert_eq!(req["cwd"], json!(cwd));
+        let (theirs, mine) = {
+            let store = lock(&h.store);
+            (store.sessions[&parent].clone(), store.sessions[&fork].clone())
+        };
+        assert_eq!((theirs.agent_session.as_deref(), theirs.former_ids.clone()), (Some(conversation), vec!["older".to_string()]));
+        let new = mine.agent_session.clone().unwrap();
+        assert_ne!(new, conversation);
+        assert!(line.contains(&new));
+        assert!(mine.former_ids.is_empty() && mine.launch_conversation.as_deref() != Some(conversation));
+        assert!(mine.forked && mine.quiet && mine.supervisor.as_deref() == Some(parent.as_str()));
+        // Listed under the parent; the parent hears nothing of it, its start or its reports
+        assert_eq!(lock(&h.store).executors(&parent), [fork.as_str()]);
+        h.agent_tool(&fork, "report", &json!({"kind": "done", "text": "It fails because the lock is held."})).unwrap();
+        let after = lock(&h.store).messages.values().filter(|m| m.to == parent).count();
+        assert_eq!(after, before, "the parent's inbox is untouched");
+        assert!(lock(&h.store).messages.values().any(|m| m.to == fork && m.text.contains("not told of you")));
+        // The operator detaches it: it is told, the parent that never heard of it is not (review of #117, P3)
+        h.bind(&fork, None).unwrap();
+        assert_eq!(lock(&h.store).messages.values().filter(|m| m.to == parent).count(), before);
+        assert!(lock(&h.store).messages.values().any(|m| m.to == fork && m.text.contains("independent session again")));
+        assert!(!lock(&h.store).sessions[&fork].quiet);
+        // Connected by hand, it is an ordinary executor its supervisor is told of
+        h.bind(&fork, Some(&parent)).unwrap();
+        assert!(lock(&h.store).messages.values().any(|m| m.to == parent && m.text.contains(&format!("(mcr:{fork}) is now your executor"))));
+        // A second fork of the same conversation is not refused as "already running"
+        let again = ask(json!({"supervisor": Value::Null, "role": "", "quiet": false})).unwrap()["id"].as_str().unwrap().to_string();
+        assert_ne!(again, fork);
+        stop_test_runner(&dir, server);
     }
 }

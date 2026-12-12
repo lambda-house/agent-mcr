@@ -24,6 +24,14 @@
 - An open note shows its type, its description, when it changed and which session wrote it. A `[[name]]` link in a note opens the note it names; a name with no note stays text.
 - A description with quotation marks inside it no longer shows backslashes.
 
+### Ask about a selection (Beta)
+
+- Select lines in an agent's terminal, right-click and choose **Ask in a sub-session…** (or press Cmd+Shift+C), then type your question. A new session answers it in a pane beside the one you asked in.
+- By default the answer comes from a copy of that session's conversation, so it already knows what the lines are about; the session itself goes on as it was. Claude Code, Codex and Qwen Code can be copied. For another agent, or if you choose, a new session answers with only the lines you selected.
+- The new session is listed under the one you asked in, which is not told of it: its reports reach you only. A Claude Code session starts in plan mode, because a copy works in the same folder; Codex and Qwen Code have no plan mode and start in their usual mode. You can turn both off in the dialog.
+- **Copy as task** is still there, beside Ask. Text that looks like a token or a key is refused, as before.
+- It is a Beta feature: Settings → Features shows it as **Ask about a selection**.
+
 ## Agent MCR 0.4.1 (2026-12-11)
 
 0.4.0 was never published: its release was stopped before any build went out. 0.4.1 holds everything 0.4.0 was to bring, and what came after.

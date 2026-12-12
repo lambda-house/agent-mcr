@@ -67,6 +67,7 @@ pub const PROGRAM_STATUS: &str = "program-status";
 pub const OUTSIDE_AGENTS: &str = "outside-agents";
 pub const DELIVERING_LEAD: &str = "delivering-lead";
 pub const REFERENCE_LINKS: &str = "reference-links";
+pub const ASK_IN_SESSION: &str = "ask-in-session";
 
 /// Every feature that is not offered to everyone. A stable feature has no
 /// entry: it is always on. Keep docs/FEATURES.md in step.
@@ -130,6 +131,12 @@ pub const FEATURES: &[Feature] = &[
         channel: Channel::Beta,
         label: "Links for tickets and pull requests",
         summary: "A ticket key, a pull or merge request number and a commit hash in a terminal open in your browser, once Settings → Links names your Jira site and each folder's repository.",
+    },
+    Feature {
+        id: ASK_IN_SESSION,
+        channel: Channel::Beta,
+        label: "Ask about a selection",
+        summary: "Select lines in an agent's terminal and ask about them: a copy of its conversation, or a new session, answers in a pane beside it.",
     },
 ];
 

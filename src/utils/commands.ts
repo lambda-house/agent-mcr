@@ -123,11 +123,11 @@ export function buildMenu(): MenuItem[] {
       label: 'Edit',
       items: [
         onDocuments(doc.editDocument),
-        // MCR-125 v0: the passage selected in the terminal that last had the keyboard,
-        // with the operator's instruction, as a task text on the clipboard
+        // MCR-125: the passage selected in the terminal that last had the keyboard, with the
+        // operator's question, asked in a session of its own (S1, an agent's) or copied as a task
         {
           id: 'edit.copyAsTask',
-          label: 'Copy Terminal Selection as Task…',
+          label: 'Ask About Terminal Selection…',
           // macOS only: elsewhere Ctrl+Shift+C is the terminal's copy
           shortcut: PLATFORM === 'macos' ? { ...TASK_SHORTCUT } : undefined,
           enabled: () => terminalTask.current?.hasSelection() ?? false,

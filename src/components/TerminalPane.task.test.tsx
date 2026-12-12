@@ -85,3 +85,20 @@ it('says so when the selection is only frame, and answers the menu command only 
   show(false);
   expect(terminalTask.current?.hasSelection()).toBe(false);
 });
+
+it('offers Ask in a sub-session for an agent\'s session, which opens the dialog in its Ask mode (MCR-125 S1)', () => {
+  const asked = vi.fn();
+  act(() => root.render(<TerminalPane id="ab12cd34ef56" name="Gap finder" active ask={{ agent: 'claude', agents: [{ id: 'claude', label: 'Claude Code', fork: true }], onAsked: asked }}/>));
+  fake.selection = 'error: lock held';
+  rightClick();
+  expect([...document.querySelectorAll('[role="menu"] [role="menuitem"]')].map(b => b.textContent)).toEqual(['Copy', 'Ask in a sub-session…', 'Copy as task…']);
+  act(() => item('Ask in a sub-session…').click());
+  expect(document.querySelector('h2')?.textContent).toBe('Ask about this selection');
+  expect(document.querySelector('.tc-excerpt')?.textContent).toBe('error: lock held');
+  // Copy as task opens the dialog that only copies
+  act(() => [...document.querySelectorAll('button')].find(b => b.textContent === 'Cancel')!.click());
+  rightClick();
+  act(() => item('Copy as task…').click());
+  expect(document.querySelector('h2')?.textContent).toBe('Copy as task');
+  expect(document.querySelector('.tc-options')).toBeNull();
+});
