@@ -102,6 +102,46 @@ export interface RolesRead { text?: string; saved: boolean; error?: string; unre
  */
 export const SESSIONS_MOVED = 'harness-sessions-moved';
 export interface HostedExit { code: number; signal: string | null; at: number }
+/**
+ * A new session on a branch, in a worktree the harness makes (MCR-233). Both are what the person typed: the
+ * backend checks them, and takes the repository from the folder it checked, never from the page
+ */
+export interface OnBranch { branch: string; base?: string }
+/** What the New agent dialog asks for a branch and a base as typed: nothing while no branch is named, no base when none is given */
+export function branchRequest(branch: string, base: string): OnBranch | undefined {
+  const name = branch.trim();
+  if (!name) return undefined;
+  const from = base.trim();
+  return from ? { branch: name, base: from } : { branch: name };
+}
+/** What became of a session's managed worktree when Close session closed it (`Harness::close_worktree`, through `end_worktree`) */
+export interface WorktreeEnd { status: 'removed' | 'kept'; path: string; bytesFreed: number; reason?: string }
+/**
+ * What `harness_forget` answers (MCR-233). `worktree`: the session was closed with Close session and had a managed
+ * worktree, checked before it was forgotten. `checkout`: the session was NOT forgotten, because it holds that managed
+ * worktree and the forget was no Close session; it stays in the list as ended
+ */
+export type Forgotten = { worktree?: WorktreeEnd; checkout?: string } | null | void;
+/** The line Live shows when a closed session's worktree stayed; nothing when it was removed, which Reports records */
+export function keptWorktreeNote(forgotten: Forgotten): string {
+  const end = forgotten ? forgotten.worktree : undefined;
+  if (end?.status !== 'kept') return '';
+  return `The session is closed and its worktree ${end.path} is kept: ${end.reason || 'it could not be checked'}. Git keeps its branch. Reports has the same note.`;
+}
+/** The managed worktree an ended session was left in the list for, when a forget that was no Close session met it; else nothing */
+export function heldCheckout(forgotten: Forgotten): string {
+  return (forgotten ? forgotten.checkout : undefined) || '';
+}
+/** The line Live shows when a session that ended on its own stays listed for its worktree */
+export function heldCheckoutNote(forgotten: Forgotten): string {
+  const path = heldCheckout(forgotten);
+  return path ? `The session ended and stays in the list, because it holds the worktree ${path}. Close session (its row's menu) checks the worktree and removes it when nothing in it would be lost.` : '';
+}
+/** What Settings → Harnesses says of the ended sessions its forget left: they hold a checkout, which only Close session in Live checks */
+export function heldCheckoutsNote(count: number): string {
+  if (count <= 0) return '';
+  return count > 1 ? `${count} ended sessions were not forgotten, because each holds a checkout: close them in Live.` : '1 ended session was not forgotten, because it holds a checkout: close it in Live.';
+}
 /** Why a session needs the person: a prompt only they may answer, or a notification. */
 /** `assessment` and `report` come from the agent's own `report` tool: it needs the person, or finished a piece of work. */
 export interface Attention { kind: 'permission' | 'assessment' | 'notification'; text: string; since: number; report?: 'needs_human' | 'done';
@@ -135,6 +175,8 @@ export interface Tracked {
   draft?: boolean;
   /** The session it works for (id): that one gives it tasks and reads its results */
   supervisor?: string | null;
+  /** The worktree the harness made for it and still holds (MCR-204, MCR-233); absent when it has none */
+  worktree?: { path: string };
   /** What it works on, as whoever assigned its work named it, at its creation or with a task (MCR-427): `<project>/w-<N>` or `jira:<KEY>`, checked by the service; absent when none */
   refs?: string[];
 }
@@ -193,8 +235,9 @@ export interface Hosted {
 /** How long an ended session stays in Live without an open report. */
 export const ENDED_ROW_GRACE_MS = 0;
 
+/** An ended session that holds a managed worktree stays too (MCR-233): only Close session on its row checks the checkout and forgets it */
 export function showHostedRow(h: Hosted, now: number, graceMs = ENDED_ROW_GRACE_MS): boolean {
-  return !h.exit || !!h.harness?.attention?.report || (graceMs > 0 && now - h.exit.at < graceMs);
+  return !h.exit || !!h.harness?.attention?.report || !!h.harness?.worktree || (graceMs > 0 && now - h.exit.at < graceMs);
 }
 
 /** Something outside a session that it waits for (its `wait_register` tool). */
@@ -813,7 +856,8 @@ export const harnessApi = {
   /** `supervisor`: the session the new one works for, as its executor */
   /** `plan`: start in plan mode or not, where the agent can; left out, the service decides (MCR-318) */
   /** `agent`: the agent a role's retry expects; the service refuses the start if the role now resolves to another (review r15) */
-  spawn: (profile: string, cwd: string, cols: number, rows: number, resume?: string, supervisor?: string, plan?: boolean, agent?: string) => invoke<Hosted>('harness_spawn', { profile, cwd, cols, rows, resume, supervisor: supervisor ?? null, ...(plan === undefined ? {} : { plan }), ...(agent ? { agent } : {}) }),
+  /** `onBranch`: the session works on a branch, in a worktree the harness makes from the Git checkout `cwd` is (MCR-233) */
+  spawn: (profile: string, cwd: string, cols: number, rows: number, resume?: string, supervisor?: string, plan?: boolean, agent?: string, onBranch?: OnBranch) => invoke<Hosted>('harness_spawn', { profile, cwd, cols, rows, resume, supervisor: supervisor ?? null, ...(plan === undefined ? {} : { plan }), ...(agent ? { agent } : {}), ...(onBranch ? { branch: onBranch.branch, ...(onBranch.base ? { base: onBranch.base } : {}) } : {}) }),
   /** Connect a session to a supervising one (asked in a native dialog; null when the person said no), or detach it */
   bind: (id: string, supervisor: string | null) => invoke<Hosted | null>('harness_bind', { id, supervisor }),
   /** The hosted supervisor session: the running one, or a new one */
@@ -863,7 +907,12 @@ export const harnessApi = {
   /** The person looked at a session's notification */
   ack: (id: string, since?: number) => invoke<void>('harness_ack', { id, since }),
   signal: (id: string, signal: 'INT' | 'TERM' | 'HUP' | 'KILL') => invoke<void>('harness_signal', { id, signal }),
-  forget: (id: string) => invoke<void>('harness_forget', { id }),
+  /**
+   * Forgets an ended session. `close` is Live's Close session and nothing else (MCR-233): only then is a managed
+   * worktree checked, and removed or kept (`worktree` in the answer). Without it a session that holds one is not
+   * forgotten: the answer names its `checkout`
+   */
+  forget: (id: string, close?: boolean) => invoke<Forgotten>('harness_forget', close ? { id, close: true } : { id }),
   resize: (id: string, cols: number, rows: number) => invoke<void>('terminal_resize', { id, cols, rows }),
   /**
    * A view of a session's output. `start` comes first, with the offset of the
@@ -1417,7 +1466,8 @@ export interface ShownSection extends DirSection { hiddenEarlier: number }
 
 /**
  * Which folders the Live list shows and which go into "Hidden folders", with
- * the reason. A folder with a running session or an open report always shows.
+ * the reason. A folder with a running session, an open report or an ended session that holds a managed worktree
+ * (MCR-233: its row is where Close session is, which Settings points to) always shows.
  * Hiding changes what is shown only: no session ends and no transcript is touched.
  */
 export function folderVisibility(sections: DirSection[], prefs: LiveListPrefs): { shown: ShownSection[]; hidden: { section: ShownSection; reason: HiddenReason }[] } {
@@ -1428,7 +1478,7 @@ export function folderVisibility(sections: DirSection[], prefs: LiveListPrefs): 
     const earlier = d.earlier.filter(r => !hiddenSessions.has(r.id));
     const section: ShownSection = { ...d, earlier, hiddenEarlier: d.earlier.length - earlier.length };
     const reason = ((): HiddenReason | null => {
-      if (d.sessions.some(h => !h.exit || h.harness?.attention?.report)) return null;
+      if (d.sessions.some(h => !h.exit || h.harness?.attention?.report || h.harness?.worktree)) return null;
       if (prefs.hiddenFolders.includes(d.path)) return 'hidden';
       // Added by the person, or shown again by them: the automatic rule is theirs to overrule
       if (prefs.hideNoise && !d.pinned && !prefs.shownFolders.includes(d.path)) {
