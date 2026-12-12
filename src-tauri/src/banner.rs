@@ -367,10 +367,13 @@ pub fn ask() {
     platform::ask();
 }
 
+/// The characters of a banner's text that `post` keeps; the rest is cut.
+pub const TEXT_MAX: usize = 200;
+
 /// Post a banner; `session` is the one a click on it opens.
 pub fn post(title: &str, text: &str, session: Option<&str>) {
     let id = identifier(session, &crate::runner::random_id());
-    platform::post(title, &text.chars().take(200).collect::<String>(), session, &id);
+    platform::post(title, &text.chars().take(TEXT_MAX).collect::<String>(), session, &id);
 }
 
 /// What only macOS has: the notification centre and its delegate, and the
