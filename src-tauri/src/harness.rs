@@ -5638,9 +5638,11 @@ impl Harness {
         // this is not this list's to forget (MCR-322)
         let known: BTreeSet<String> = lock(&self.store).sessions.keys().cloned().collect();
         let mut list = self.runner(json!({"op": "list"}))?;
+        // A reply without the list is no list: forgetting by it would forget
+        // every record at once (MCR-476)
         let infos = match list["sessions"].take() {
             Value::Array(infos) => infos,
-            _ => Vec::new(),
+            _ => return Err("The runner did not return its session list".into()),
         };
         let ids: BTreeSet<&str> = infos.iter().filter_map(|i| i["id"].as_str()).collect();
         // A session being restarted keeps its record while the runner has none
@@ -17832,8 +17834,15 @@ mod tests {
     /// nothing else but its hello, until `stop-test`
     #[cfg(unix)]
     fn listing_runner(dir: &Path, cwd: &str, ids: &[&str]) -> std::thread::JoinHandle<()> {
-        let listener = Listener::bind(dir.join("runner.sock")).unwrap();
         let listed: Vec<Value> = ids.iter().map(|id| json!({"id": id, "cwd": cwd, "meta": {"profile": "claude"}})).collect();
+        answering_runner(dir, json!({"sessions": listed}))
+    }
+
+    /// A runner that answers `list` with `list` as it is, and nothing else
+    /// but its hello, until `stop-test`
+    #[cfg(unix)]
+    fn answering_runner(dir: &Path, list: Value) -> std::thread::JoinHandle<()> {
+        let listener = Listener::bind(dir.join("runner.sock")).unwrap();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
@@ -17843,13 +17852,45 @@ mod tests {
                 let out = match req["op"].as_str().unwrap() {
                     "stop-test" => break,
                     "hello" => json!({"protocol": runner::PROTOCOL}),
-                    "list" => json!({"sessions": listed}),
+                    "list" => list.clone(),
                     "snapshot" => json!({"ok": true, "len": 0}),
                     _ => json!({}),
                 };
                 writeln!(stream, "{out}").unwrap();
             }
         })
+    }
+
+    /// MCR-476: a `list` reply without a `sessions` array is no list. The
+    /// call fails and no record is forgotten or ended; before, it was read
+    /// as an empty list and every record went at once
+    #[test]
+    #[cfg(unix)]
+    fn a_list_reply_without_sessions_forgets_no_record() {
+        let dir = socket_test_dir("mcr-476-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dunce::canonicalize(&dir).unwrap().display().to_string();
+        let server = answering_runner(&dir, json!({"ok": true}));
+        let h = Harness::open(&dir);
+        h.update(|s| {
+            for id in ["a", "b"] {
+                s.sessions.insert(id.into(), Tracked { profile: "claude".into(), state: "working".into(), name: format!("worker {id}"), cwd: cwd.clone(), ..Tracked::default() });
+            }
+        });
+        let listed = h.runner_sessions();
+        {
+            let store = lock(&h.store);
+            for id in ["a", "b"] {
+                let t = store.sessions.get(id).unwrap_or_else(|| panic!("{id} was forgotten"));
+                assert_eq!((t.state.as_str(), t.name.clone()), ("working", format!("worker {id}")), "{id}");
+            }
+        }
+        let err = listed.unwrap_err();
+        assert!(err.contains("session list"), "{err}");
+        let mut stream = Stream::connect(dir.join("runner.sock")).unwrap();
+        writeln!(stream, "{}", json!({"op": "stop-test"})).unwrap();
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// MCR-427 round 2: what the tests of the sign-in rule share: a signed-in
