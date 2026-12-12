@@ -80,6 +80,32 @@ const OPEN_QUESTIONS_KEPT: usize = MAX_MESSAGES / 2;
 const MAX_MESSAGE_TEXT: usize = 20_000;
 /// Messages one session may send per ten minutes: stops two agents answering each other forever
 const MAX_SENT: usize = 40;
+/// The window of `MAX_SENT` and `MAX_PAIR`: ten minutes
+const SENT_WINDOW_MS: u64 = 600_000;
+/// Messages two sessions may send each other with `send_message`, `ask` and
+/// `reply` per `SENT_WINDOW_MS`, both directions together (MCR-296): a pair
+/// that answers each other is refused at half of it each, well before
+/// either reaches `MAX_SENT`. The arithmetic is in `docs/ARCHITECTURE.md`
+const MAX_PAIR: usize = 24;
+/// Replies one chain of `reply` may hold after the message it starts from
+/// (MCR-296): the reply that would be one more is refused
+const MAX_HOPS: u32 = 8;
+/// The stable reasons of the two refusals (MCR-296), at the start of the
+/// tool's error as `Refused (<reason>)`
+const PAIR_LIMIT: &str = "pair_limit";
+const HOP_LIMIT: &str = "hop_limit";
+/// The text of the operator's banner when a message from `me` to `to` was
+/// refused as a possible loop (MCR-296), for each reason. Ids only, never
+/// a name an agent wrote; well under `banner::TEXT_MAX` with the service's
+/// ids, so nothing of it is cut.
+fn loop_banner(why: &str, me: &str, to: &str) -> String {
+    if why == HOP_LIMIT {
+        format!("Reply from mcr:{me} to mcr:{to} refused ({HOP_LIMIT}): over {MAX_HOPS} replies in one chain, a possible loop. A new message still goes through.")
+    } else {
+        format!("Messages between mcr:{me} and mcr:{to} are refused ({PAIR_LIMIT}): {MAX_PAIR} sent in ten minutes, a possible loop. Look at both.")
+    }
+}
+
 /// What an `mcr` bridge tells the service, in a line of its own, when the
 /// agent's client cancelled a call that the service had not answered through
 /// that bridge yet (MCR-300): `params.requestId` names the call. The
@@ -1939,6 +1965,14 @@ pub struct Message {
     pub expects_reply: bool,
     pub answered: bool,
     pub in_reply_to: Option<String>,
+    /// Set on what a session sent with `send_message`, `ask` or `reply`, and
+    /// only there (MCR-296): how many replies lead from it back to the message
+    /// its chain starts from, 0 for that one. `MAX_PAIR` counts these
+    /// messages, and `MAX_HOPS` bounds the number. `None` on what the harness,
+    /// a report, a finished task or Slack puts into an inbox. Kept in the
+    /// file with the message, so it outlives a restart of the service
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hops: Option<u32>,
     /// It came from the Slack connector: the channel, the sender and the thread, or the post it is about
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slack: Option<Value>,
@@ -5000,6 +5034,11 @@ pub struct Harness {
     launch_os: Option<&'static str>,
     /// Cockpit entries whose publisher was told that they are behind (`tell_outdated`)
     outdated_told: Mutex<BTreeSet<ToldOutdated>>,
+    /// The pairs of sessions refused as a possible loop that the operator was
+    /// told of by a banner, unordered, with the time (MCR-296): one banner per
+    /// pair per `SENT_WINDOW_MS`. In memory only: after a restart of the
+    /// service a pair can be told of once more
+    loop_told: Mutex<BTreeMap<(String, String), u64>>,
     dir: PathBuf,
     /// The state file could not be read and could not be kept aside: this
     /// run writes no store (MCR-99)
@@ -5365,7 +5404,7 @@ impl Harness {
         // The run's part of the sign-in (MCR-427): made here, so that no
         // bridge thread waits for it at its first work call
         crate::work::identity(0);
-        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] pauses: Mutex::new(BTreeMap::new()), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] after_ancestry: Mutex::new(None), #[cfg(test)] after_spawn: Mutex::new(None), #[cfg(test)] bind_step: Mutex::new(None), #[cfg(test)] bind_connect: Mutex::new(None), #[cfg(test)] folder_probe: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), observed: Default::default(), roles_known: crate::roles::known_vault(), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), proof_marks: Mutex::new(BTreeMap::new()), #[cfg(test)] shown_stale: Mutex::new(BTreeSet::new()), #[cfg(test)] shown_mark: Mutex::new(BTreeMap::new()), #[cfg(test)] moved_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] timed_out_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
+        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] pauses: Mutex::new(BTreeMap::new()), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] after_ancestry: Mutex::new(None), #[cfg(test)] after_spawn: Mutex::new(None), #[cfg(test)] bind_step: Mutex::new(None), #[cfg(test)] bind_connect: Mutex::new(None), #[cfg(test)] folder_probe: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), loop_told: Mutex::new(BTreeMap::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), observed: Default::default(), roles_known: crate::roles::known_vault(), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), proof_marks: Mutex::new(BTreeMap::new()), #[cfg(test)] shown_stale: Mutex::new(BTreeSet::new()), #[cfg(test)] shown_mark: Mutex::new(BTreeMap::new()), #[cfg(test)] moved_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] timed_out_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
         // What the first update is compared with (MCR-330): the store as read
         // and set up above, serialised as it would be written, so an update
         // that changes nothing after a start is no change. Before anything
@@ -7961,24 +8000,46 @@ impl Harness {
         }
     }
 
-    fn send(&self, me: &str, to: &str, text: &str, expects_reply: bool, in_reply_to: Option<String>) -> Result<Value, String> {
+    /// Store a message from `me` to the peer `to` (`send_message`, `ask`,
+    /// `reply`). `hops` is its place in a chain of replies (MCR-296): 0 for
+    /// a message that answers none, else one more than the message it
+    /// answers. Refused, with nothing stored, past `MAX_SENT` for the
+    /// session, `MAX_PAIR` for the two sessions or `MAX_HOPS` for the chain.
+    fn send(&self, me: &str, to: &str, text: &str, expects_reply: bool, in_reply_to: Option<String>, hops: u32) -> Result<Value, String> {
         let text = text.trim();
         if text.is_empty() || text.len() > MAX_MESSAGE_TEXT {
             return Err(format!("The message is empty or longer than {MAX_MESSAGE_TEXT} bytes"));
         }
         let to = self.peer(me, to)?;
-        let message = self.update(|s| {
-            let since = now_ms().saturating_sub(600_000);
+        // A refusal says why, and the reason when it was a possible loop
+        let sent = self.update(|s| {
+            let since = now_ms().saturating_sub(SENT_WINDOW_MS);
             if s.messages.values().filter(|m| m.from == me && m.created >= since).count() >= MAX_SENT {
-                return Err(format!("Refused: this session sent {MAX_SENT} messages in ten minutes. Stop and report to the operator."));
+                return Err((format!("Refused: this session sent {MAX_SENT} messages in ten minutes. Stop and report to the operator."), None));
+            }
+            let pair = s.messages.values().filter(|m| m.hops.is_some() && m.created >= since && ((m.from == me && m.to == to) || (m.from == to && m.to == me))).count();
+            if pair >= MAX_PAIR {
+                return Err((format!("Refused ({PAIR_LIMIT}): this session and mcr:{to} sent each other {pair} messages in ten minutes, at most {MAX_PAIR}, which looks like two sessions answering each other in a loop. Nothing was sent. Stop messaging that session; if the work needs it, report to the operator (report with kind needs_human)."), Some(PAIR_LIMIT)));
+            }
+            if hops > MAX_HOPS {
+                return Err((format!("Refused ({HOP_LIMIT}): this would be reply {hops} in one chain of replies, at most {MAX_HOPS}, which looks like two sessions answering each other in a loop. Nothing was sent. If you have something new to say, send it as a new message; if the two of you go round in circles, stop and report to the operator (report with kind needs_human)."), Some(HOP_LIMIT)));
             }
             if let Some(id) = &in_reply_to {
                 if let Some(asked) = s.messages.get_mut(id) {
                     asked.answered = true;
                 }
             }
-            Ok(s.post(Message { from: me.into(), to: to.clone(), text: text.into(), expects_reply, in_reply_to, ..Message::default() }))
-        })?;
+            Ok(s.post(Message { from: me.into(), to: to.clone(), text: text.into(), expects_reply, in_reply_to, hops: Some(hops), ..Message::default() }))
+        });
+        let message = match sent {
+            Ok(message) => message,
+            Err((why, a_loop)) => {
+                if let Some(reason) = a_loop {
+                    self.tell_loop(me, &to, reason);
+                }
+                return Err(why);
+            }
+        };
         self.nudge(&to);
         Ok(json!({
             "message": message.id, "to": { "id": to, "name": message.to_name },
@@ -7988,6 +8049,32 @@ impl Harness {
                 "Stored. The peer is told when it is idle."
             },
         }))
+    }
+
+    /// Tell the operator that a message `me` sent to `to` was refused as a
+    /// possible loop (MCR-296): a banner, once per pair per `SENT_WINDOW_MS`.
+    /// No mark: the session's next tool call would take it away
+    /// (`drop_prompt`), and a mark of the harness's own would stand in front
+    /// of the one the agent raises when it reports, as the refusal tells it
+    /// to. Nothing is typed and nobody is woken.
+    fn tell_loop(&self, me: &str, to: &str, why: &str) {
+        let now = now_ms();
+        let pair = if me < to { (me.to_string(), to.to_string()) } else { (to.to_string(), me.to_string()) };
+        {
+            let mut told = lock(&self.loop_told);
+            told.retain(|_, at| now.saturating_sub(*at) < SENT_WINDOW_MS);
+            if told.contains_key(&pair) {
+                return;
+            }
+            told.insert(pair, now);
+        }
+        let (from_name, to_name) = {
+            let store = lock(&self.store);
+            // A session the service does not track is named by its id
+            let name = |id: &str| store.sessions.get(id).map(label).unwrap_or_else(|| id.to_string());
+            (name(me), name(to))
+        };
+        notify_user(&format!("Agent MCR: {from_name} and {to_name} may be in a loop"), &loop_banner(why, me, to), Some(me));
     }
 
     /// A message as `read_inbox` shows it.
@@ -8477,7 +8564,7 @@ impl Harness {
                 })?;
                 json!({ "removed": id })
             }
-            "send_message" => self.send(me, text("to")?, text("text")?, false, None)?,
+            "send_message" => self.send(me, text("to")?, text("text")?, false, None, 0)?,
             "ask" => {
                 // With wait, the answer comes back in this call (MCR-291)
                 let wait = match &args["wait"] {
@@ -8488,7 +8575,7 @@ impl Harness {
                 if !wait && !args["timeout_seconds"].is_null() {
                     return Err("timeout_seconds goes with wait: true; nothing was sent".into());
                 }
-                let sent = self.send(me, text("to")?, text("question")?, true, None)?;
+                let sent = self.send(me, text("to")?, text("question")?, true, None, 0)?;
                 if wait {
                     let asked = sent["message"].as_str().unwrap_or_default();
                     let mut out = self.await_reply(me, asked, Self::wait_seconds(args), taken)?;
@@ -8507,7 +8594,9 @@ impl Harness {
                 if asked.from.is_empty() {
                     return Err("That is a notice from the harness; there is nobody to reply to".into());
                 }
-                self.send(me, &asked.from, text("text")?, false, Some(asked.id))?
+                // One more than the message it answers (MCR-296); a report or a finished task counts as 0
+                let hops = asked.hops.unwrap_or(0).saturating_add(1);
+                self.send(me, &asked.from, text("text")?, false, Some(asked.id), hops)?
             }
             "read_inbox" => {
                 if args["all"].as_bool().unwrap_or(false) {
@@ -16278,7 +16367,13 @@ mod tests {
     /// A runner that lists the live sessions `a` and `b`, for the MCR-291 tests
     /// that send through the tools. Unix sockets, as every test runner here.
     fn two_peers_runner(dir: &Path) -> std::thread::JoinHandle<()> {
+        peers_runner(dir, &["a", "b"])
+    }
+
+    /// A runner that lists the live sessions `ids`, all Claude in /tmp.
+    fn peers_runner(dir: &Path, ids: &[&str]) -> std::thread::JoinHandle<()> {
         let listener = Listener::bind(dir.join("runner.sock")).unwrap();
+        let listed: Vec<Value> = ids.iter().map(|id| json!({"id": id, "cwd": "/tmp", "meta": {"profile": "claude"}})).collect();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
@@ -16288,10 +16383,7 @@ mod tests {
                 let out = match req["op"].as_str().unwrap() {
                     "stop-test" => break,
                     "hello" => json!({"protocol": runner::PROTOCOL}),
-                    "list" => json!({"sessions": [
-                        {"id": "a", "cwd": "/tmp", "meta": {"profile": "claude"}},
-                        {"id": "b", "cwd": "/tmp", "meta": {"profile": "claude"}}
-                    ]}),
+                    "list" => json!({"sessions": listed}),
                     "snapshot" => json!({"ok": true, "len": 0}),
                     "write" => json!({}),
                     other => panic!("unexpected runner call {other}"),
@@ -16320,6 +16412,208 @@ mod tests {
         writeln!(stream, "{}", json!({"op": "stop-test"})).unwrap();
         server.join().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The service of the MCR-296 tests: the sessions `ids`, all at work.
+    fn peers(ids: &[&str]) -> (PathBuf, std::thread::JoinHandle<()>, Harness) {
+        let dir = socket_test_dir("mcr296-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let server = peers_runner(&dir, ids);
+        let h = Harness::open(&dir);
+        h.update(|s| {
+            for id in ids {
+                s.sessions.insert((*id).into(), Tracked { name: id.to_uppercase(), profile: "claude".into(), state: "working".into(), ..Tracked::default() });
+            }
+        });
+        (dir, server, h)
+    }
+
+    /// Every stored message `minutes` older, as if that time had passed. A
+    /// burst can stamp a few milliseconds ahead of the clock (`post`), so a
+    /// test that leaves a window ages by a minute more.
+    fn age_messages(h: &Harness, minutes: u64) {
+        h.update(|s| s.messages.values_mut().for_each(|m| m.created = m.created.saturating_sub(minutes * 60_000)));
+    }
+
+    fn banners() -> Vec<String> {
+        NOTIFIED.with(|n| n.borrow_mut().drain(..).collect())
+    }
+
+    /// MCR-296 Done when 1 and 3: two agents that answer each other with
+    /// fresh messages are refused at `MAX_PAIR`, with the typed reason, when
+    /// each has sent half of it, far below `MAX_SENT`. The refused message is
+    /// not stored and is not called stored; the operator gets one banner for
+    /// the pair in the window, whichever side is refused. A third session
+    /// still reaches both, and the pair talks again once the window passed.
+    #[test]
+    fn two_agents_that_ping_pong_are_refused_before_the_session_limit() {
+        const { assert!(MAX_PAIR / 2 < MAX_SENT) };
+        let (dir, server, h) = peers(&["a", "b", "c"]);
+        banners();
+        for round in 0..MAX_PAIR / 2 {
+            h.agent_tool("a", "send_message", &json!({"to": "b", "text": format!("ping {round}")})).unwrap();
+            h.agent_tool("b", "send_message", &json!({"to": "a", "text": format!("pong {round}")})).unwrap();
+        }
+        let stored = lock(&h.store).messages.len();
+        let refused = h.agent_tool("a", "send_message", &json!({"to": "b", "text": "ping again"})).unwrap_err();
+        assert!(refused.starts_with(&format!("Refused ({PAIR_LIMIT}):")) && refused.contains("mcr:b") && !refused.contains("Stored"), "{refused}");
+        // The other side, and an ask, are refused as well; nothing was stored
+        let refused = h.agent_tool("b", "ask", &json!({"to": "a", "question": "pong?"})).unwrap_err();
+        assert!(refused.starts_with(&format!("Refused ({PAIR_LIMIT}):")), "{refused}");
+        assert_eq!(lock(&h.store).messages.len(), stored);
+        assert!(lock(&h.store).messages.values().all(|m| m.text != "ping again" && m.text != "pong?"));
+        // Each side sent far fewer than its own limit
+        let sent = |id: &str| lock(&h.store).messages.values().filter(|m| m.from == id).count();
+        assert_eq!((sent("a"), sent("b")), (MAX_PAIR / 2, MAX_PAIR / 2));
+        // One banner for the pair, naming both by id; no mark on either session
+        let told = banners();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0], loop_banner(PAIR_LIMIT, "a", "b"));
+        assert!(lock(&h.store).sessions.values().all(|t| t.attention.is_none()));
+        // Only that pair: a third session reaches both
+        h.agent_tool("c", "send_message", &json!({"to": "a", "text": "from c"})).unwrap();
+        h.agent_tool("a", "send_message", &json!({"to": "c", "text": "to c"})).unwrap();
+        // After the window the pair talks again
+        age_messages(&h, 11);
+        h.agent_tool("a", "send_message", &json!({"to": "b", "text": "later"})).unwrap();
+        assert!(banners().is_empty());
+        stop_two_peers(dir, server);
+    }
+
+    /// MCR-296 Done when 2 and 3: a chain of replies is refused past
+    /// `MAX_HOPS`, long before the pair limit, and the count is kept on the
+    /// stored message: after a restart of the service, the reply to the last
+    /// message of the chain is still refused. A fresh message starts at 0.
+    #[test]
+    fn a_chain_of_replies_is_refused_past_the_hop_limit_also_after_a_restart() {
+        const { assert!((MAX_HOPS as usize) + 2 < MAX_PAIR) };
+        let (dir, server, h) = peers(&["a", "b"]);
+        banners();
+        let mut last = h.agent_tool("a", "ask", &json!({"to": "b", "question": "start?"})).unwrap()["message"].as_str().unwrap().to_string();
+        assert_eq!(lock(&h.store).messages[&last].hops, Some(0));
+        let mut sender = "b";
+        for hop in 1..=MAX_HOPS {
+            last = h.agent_tool(sender, "reply", &json!({"message": last, "text": format!("hop {hop}")})).unwrap()["message"].as_str().unwrap().to_string();
+            assert_eq!(lock(&h.store).messages[&last].hops, Some(hop));
+            sender = if sender == "a" { "b" } else { "a" };
+        }
+        // Kept in the file with the message
+        let file: Value = serde_json::from_slice(&std::fs::read(dir.join(STATE_FILE)).unwrap()).unwrap();
+        assert_eq!(file["messages"][&last]["hops"], json!(MAX_HOPS));
+        drop(h);
+        let h = Harness::open(&dir);
+        assert_eq!(lock(&h.store).messages[&last].hops, Some(MAX_HOPS));
+        let refused = h.agent_tool(sender, "reply", &json!({"message": last, "text": "one more"})).unwrap_err();
+        assert!(refused.starts_with(&format!("Refused ({HOP_LIMIT}):")) && !refused.contains("Stored"), "{refused}");
+        assert!(lock(&h.store).messages.values().all(|m| m.text != "one more"));
+        // The question it answers stays as it was
+        assert!(!lock(&h.store).messages[&last].answered);
+        let told = banners();
+        assert_eq!(told, [loop_banner(HOP_LIMIT, sender, if sender == "a" { "b" } else { "a" })]);
+        // A fresh message is not part of the chain
+        let fresh = h.agent_tool(sender, "send_message", &json!({"to": if sender == "a" { "b" } else { "a" }, "text": "new topic"})).unwrap()["message"].as_str().unwrap().to_string();
+        assert_eq!(lock(&h.store).messages[&fresh].hops, Some(0));
+        stop_two_peers(dir, server);
+    }
+
+    /// MCR-296 round 2: each reason's banner text fits what a banner shows
+    /// (`banner::TEXT_MAX`) whole, with room, for session ids as the
+    /// service makes them (12 characters) and as long as a UUID; it names
+    /// both ids and its reason, and only the pair's says the pair is held.
+    #[test]
+    fn the_loop_banner_fits_the_banner_for_each_reason() {
+        let id = runner::random_id()[..12].to_string();
+        let long = "x".repeat(36);
+        for why in [PAIR_LIMIT, HOP_LIMIT] {
+            let text = loop_banner(why, &id, &id);
+            assert!(text.chars().count() <= crate::banner::TEXT_MAX - 40, "{} chars: {text}", text.chars().count());
+            let text = loop_banner(why, &long, &long);
+            assert!(text.chars().count() <= crate::banner::TEXT_MAX, "{} chars: {text}", text.chars().count());
+            assert!(text.contains(why) && text.matches(&format!("mcr:{long}")).count() == 2, "{text}");
+        }
+        assert!(loop_banner(HOP_LIMIT, "a", "b").contains("A new message still goes through"));
+        assert!(!loop_banner(PAIR_LIMIT, "a", "b").contains("A new message"));
+    }
+
+    /// MCR-296 round 2: a session that spreads its messages over several
+    /// peers, none of them past `MAX_PAIR`, is still refused at `MAX_SENT`
+    /// with the old text, and that is no loop: no banner.
+    #[test]
+    fn the_session_limit_still_refuses_with_its_old_text_and_no_banner() {
+        let (dir, server, h) = peers(&["a", "b", "c", "d"]);
+        banners();
+        for i in 0..MAX_SENT {
+            let to = if i % 2 == 0 { "b" } else { "c" };
+            h.agent_tool("a", "send_message", &json!({"to": to, "text": format!("note {i}")})).unwrap();
+        }
+        let refused = h.agent_tool("a", "send_message", &json!({"to": "d", "text": "one more"})).unwrap_err();
+        assert_eq!(refused, format!("Refused: this session sent {MAX_SENT} messages in ten minutes. Stop and report to the operator."));
+        assert!(banners().is_empty());
+        stop_two_peers(dir, server);
+    }
+
+    /// MCR-296 Done when 4: a lead with five executors asks each one, gets
+    /// the answers, follows up and gets the answers again, while each
+    /// executor's reports and finished tasks (no peer messages, so not
+    /// counted) fill its inbox. A review of four rounds in ten minutes, each
+    /// a request, findings, a fix and a verdict in one chain, goes through.
+    /// Nothing is refused and the operator is told nothing.
+    #[test]
+    fn a_lead_with_executors_and_a_review_of_a_few_rounds_are_not_refused() {
+        let (dir, server, h) = peers(&["lead", "e1", "e2", "e3", "e4", "e5", "author", "reviewer"]);
+        banners();
+        let executors = ["e1", "e2", "e3", "e4", "e5"];
+        // What the harness posts between a lead and its executors is no peer message
+        h.update(|s| {
+            for e in executors {
+                for i in 0..MAX_PAIR {
+                    s.post(Message { from: e.into(), to: "lead".into(), text: format!("Your executor reports a piece of work done:\n{i}"), ..Message::default() });
+                }
+            }
+        });
+        for round in 0..2 {
+            let asked: Vec<String> = executors.iter().map(|e| h.agent_tool("lead", "ask", &json!({"to": e, "question": format!("status {round}?")})).unwrap()["message"].as_str().unwrap().to_string()).collect();
+            for (e, q) in executors.iter().zip(&asked) {
+                h.agent_tool(e, "reply", &json!({"message": q, "text": "on track"})).unwrap();
+            }
+            for e in executors {
+                h.agent_tool("lead", "send_message", &json!({"to": e, "text": "carry on"})).unwrap();
+            }
+        }
+        for round in 0..4 {
+            let asked = h.agent_tool("author", "ask", &json!({"to": "reviewer", "question": format!("review round {round}?")})).unwrap()["message"].as_str().unwrap().to_string();
+            let findings = h.agent_tool("reviewer", "reply", &json!({"message": asked, "text": "two findings"})).unwrap()["message"].as_str().unwrap().to_string();
+            let fixed = h.agent_tool("author", "reply", &json!({"message": findings, "text": "fixed"})).unwrap()["message"].as_str().unwrap().to_string();
+            h.agent_tool("reviewer", "reply", &json!({"message": fixed, "text": "approve"})).unwrap();
+        }
+        assert!(banners().is_empty());
+        assert!(lock(&h.store).sessions.values().all(|t| t.attention.is_none()));
+        stop_two_peers(dir, server);
+    }
+
+    /// MCR-296 Done when 4: a release lead sends one peer a short status
+    /// every minute for an hour, and the peer acknowledges every fifth one;
+    /// two bursts of twenty in a minute go through as well. No window holds
+    /// `MAX_PAIR` of them, so nothing is refused.
+    #[test]
+    fn a_release_lead_with_many_status_messages_over_an_hour_is_not_refused() {
+        let (dir, server, h) = peers(&["release", "watcher"]);
+        banners();
+        for minute in 0..60 {
+            let sent = h.agent_tool("release", "send_message", &json!({"to": "watcher", "text": format!("minute {minute}: green")})).unwrap()["message"].as_str().unwrap().to_string();
+            if minute % 5 == 0 {
+                h.agent_tool("watcher", "reply", &json!({"message": sent, "text": "seen"})).unwrap();
+            }
+            age_messages(&h, 1);
+        }
+        for _ in 0..2 {
+            age_messages(&h, 11);
+            for i in 0..20 {
+                h.agent_tool("release", "send_message", &json!({"to": "watcher", "text": format!("step {i} done")})).unwrap();
+            }
+        }
+        assert!(banners().is_empty());
+        stop_two_peers(dir, server);
     }
 
     /// MCR-291 Done when 1 and 3: `ask` with wait returns the reply to its own
