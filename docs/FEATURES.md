@@ -35,7 +35,7 @@ Some features change what the service does: memory, Slack, Codex hooks, program 
 | Update history | The changelog in Settings → About; what changed after an update; a newer version's notes before updating | next | Notes come from the tap's local checkout, with no request of the app's own. |
 | Welcome card and install panel | First run: agents found, background question, notifications, features preset, first session | 0.2.1, 0.2.3 | |
 | Past (journal) and session access | Find and continue earlier conversations, behind one grant | 0.2.0 | Qwen Code and OpenCode coverage in 0.3.0. |
-| Changes, Documents | Read-only Git work tree and agent documents beside a session | 0.2.0, 0.2.1 | Work-tree picker in 0.3.0. |
+| Changes, Memory | Read-only Git work tree, and the memory notes and agent documents, beside a session | 0.2.0, 0.2.1 | Work-tree picker in 0.3.0. The Memory pane was "Documents" until MCR-462: memory first, by type, also in a work tree. |
 | Usage (Claude Code, Codex) | Cost estimate, models, tools, context | 0.2.0 (MCR-149), 0.3.0 | |
 | Notifications, banner hold | macOS banners; a click opens the session and holds input | 0.2.0, 0.2.1 | macOS only. |
 | Unsent-line hold, Shift+Enter | Nothing is typed over your unsent line | 0.2.0, 0.3.0 | |

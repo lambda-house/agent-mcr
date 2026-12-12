@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { disableAgentWorkspace, enableAgentWorkspace, getAgentWorkspace } from '../utils/tauri';
 
-// Reading agent documents can be turned on from a session's Documents pane and
+// Reading agent documents can be turned on from a session's Memory pane and
 // from Settings, behind the backend's native dialog; Settings → Session access
 // is where it is turned off. No window draws the old agent documents pane, so
 // this is the grant's only off switch: these tests fail if it goes.
@@ -59,7 +59,7 @@ describe('Settings → Session access', () => {
     const { agents } = await import('../agents');
     const { refreshAgents } = await import('@lambda-house/agents');
     const { reader } = await import('../readerHost');
-    // A scan under way (an agent writes files while the Documents pane is open), its answer held
+    // A scan under way (an agent writes files while the Memory pane is open), its answer held
     let release!: (answer: Awaited<ReturnType<typeof getAgentWorkspace>>) => void;
     vi.mocked(getAgentWorkspace).mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
     const late = refreshAgents(agents, reader);

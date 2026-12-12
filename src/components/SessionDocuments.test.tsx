@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createReaderStore, ReaderProvider, type Reader } from '@lambda-house/reader';
 import type { AgentEntry } from '@lambda-house/agents';
 import SessionDocuments, { DocumentsPane } from './SessionDocuments';
+import type { SessionDoc } from '../utils/sessionDocs';
 import { agents, useAgentsShown } from '../agents';
 import { changesApi } from '../utils/changes';
 import { enableAgentWorkspace } from '../utils/tauri';
@@ -83,7 +84,8 @@ describe('A session’s agent documents', () => {
   it('in the home folder lists the agents’ own as theirs, and no project below it as the folder’s', async () => {
     agents.store.setState({ entries: [...ENTRIES, entry('/home/me/.claude/projects/-home-me/memory/MEMORY.md', { kind: 'memory', title: 'Home memory', scope: 'user', folder: '/home/me' })] });
     await render(<SessionDocuments folder="/home/me" active/>); await flush();
-    expect(titles('This folder')).toEqual(['Home memory']);
+    expect(titles('Memory')).toEqual(['Index (MEMORY.md)']);
+    expect(titles('This folder')).toEqual([]);
     expect(titles('The agents’ own')).toEqual(['My CLAUDE.md']);
     expect(host.textContent).toContain('This folder holds your home folder');
   });
@@ -101,6 +103,8 @@ describe('A session’s agent documents', () => {
     await render(<SessionDocuments folder="/work/empty" active/>); await flush();
     expect(titles('This folder')).toEqual([]);
     expect(host.textContent).toContain('No agent documents in this folder');
+    expect(titles('Memory')).toEqual([]);
+    expect(host.querySelector('[role="group"][aria-label="Memory"]')?.textContent).toContain('No memory notes for this folder yet');
   });
 
   it('asks before reading them, through the backend’s own question, and says where it is turned off', async () => {
@@ -154,9 +158,134 @@ describe('A session’s agent documents', () => {
     FILES['/work/repo/docs/PLAN.md'] = '# The plan\n\nStep one.\n';
   });
 
+  // MCR-462: memory first, as Claude Code keeps it
+  describe('memory', () => {
+    const dir = '/home/me/.claude/projects/-work-repo/memory';
+    const note = (name: string, extra: Partial<SessionDoc> = {}): SessionDoc => entry(`${dir}/${name}.md`, { kind: 'memory', title: name, scope: 'user', group: '~/work/repo', ...extra });
+    const NOTES = [
+      note('links-not-hashes', { memoryType: 'feedback', description: 'Write keys as links', modified: 3, unread: true }),
+      note('MEMORY', { modified: 9 }),
+      note('one-list', { memoryType: 'reference', description: 'Jira "To Do" often means built', modified: 5 }),
+      note('fresh-validator', { memoryType: 'feedback', description: 'A new validator each round', modified: 7 }),
+    ];
+    const text = (body: string, type = 'feedback') => `---\nname: n\ndescription: "d"\nmetadata:\n  type: ${type}\n  originSessionId: c23eeac3-eb29-4bc9-a9ae-efe95dde4229\n---\n\n${body}\n`;
+    beforeEach(() => {
+      Object.assign(FILES, {
+        [`${dir}/MEMORY.md`]: '- [Links, not hashes](links-not-hashes.md) — keys as links\n- [One list](one-list.md) — the one list\n',
+        [`${dir}/links-not-hashes.md`]: text('Write links. See [[one-list]] and [[not-written-yet]], not `[[one-list]]`.'),
+        [`${dir}/one-list.md`]: text('MCR-417 holds every check.', 'reference'),
+      });
+      agents.store.setState({ entries: [...ENTRIES, ...NOTES] });
+    });
+    const memory = () => host.querySelector('[role="group"][aria-label="Memory"]')!;
+
+    it('comes first: the index, then the notes by type, newest first, each with what it is about; the folder’s other documents follow', async () => {
+      await render(<SessionDocuments folder="/work/repo" active/>); await flush();
+      expect([...host.querySelectorAll('[role="group"]')].map(g => g.getAttribute('aria-label'))).toEqual(['Memory', 'This folder', 'The agents’ own']);
+      expect(titles('Memory')).toEqual(['Index (MEMORY.md)', 'fresh-validator', 'links-not-hashes', 'one-list']);
+      expect([...memory().querySelectorAll('section h4')].map(h => h.textContent)).toEqual(['Feedback · 1 new · 2', 'Reference · 1']);
+      expect(memory().querySelector('section h4')?.getAttribute('title')).toContain('How you want the agent to work');
+      expect([...memory().querySelectorAll('.hs-docs-description')].map(p => p.textContent)).toEqual(['Given to every session of this project: one line per note.', 'A new validator each round', 'Write keys as links', 'Jira "To Do" often means built']);
+      // One memory folder, the session's own: nothing to say about whose it is
+      expect(memory().querySelector('.hs-stats-note')).toBeNull();
+      // Memory is not listed a second time among the folder's documents
+      expect(titles('This folder')).toEqual(['CLAUDE.md', 'Plan', 'ship']);
+      expect([...host.querySelectorAll('[aria-label="This folder"] section h4')].map(h => h.textContent)).toEqual(['Instructions · 1', 'Plans · 1 new · 1', 'Skills · 1 new · 1']);
+    });
+
+    it('of the main work tree is listed in a work tree the backend names, and says whose it is', async () => {
+      agents.store.setState({ entries: [...ENTRIES, ...NOTES.map(n => ({ ...n, sharedWith: ['/work/repo/wt/fix'] }))] });
+      await render(<SessionDocuments folder="/work/repo/wt/fix" active/>); await flush();
+      expect(titles('Memory')).toEqual(['Index (MEMORY.md)', 'fresh-validator', 'links-not-hashes', 'one-list']);
+      expect(memory().querySelector('.hs-stats-note')?.textContent).toBe('Claude Code keeps one memory for a repository: these are the notes of its main work tree, ~/work/repo.');
+      expect(titles('This folder')).toEqual([]);
+      // A work tree the backend did not name lists none
+      await render(<SessionDocuments folder="/work/repo/wt/other" active/>); await flush();
+      expect(titles('Memory')).toEqual([]);
+    });
+
+    it('shows a note with its type, what it is about and the session that wrote it, and opens the notes it names', async () => {
+      await render(<SessionDocuments folder="/work/repo" active/>); await flush();
+      await open('links-not-hashes');
+      const about = host.querySelector('.hs-docs-about')!;
+      expect(about.querySelector('.hs-docs-type')?.textContent).toBe('Feedback');
+      expect(about.textContent).toContain('Write keys as links');
+      expect(about.textContent).toContain('written by session c23eeac3');
+      expect(about.querySelector('code')?.getAttribute('title')).toBe('c23eeac3-eb29-4bc9-a9ae-efe95dde4229');
+      // The frontmatter is not text; a name with no note and a name in code stay as written
+      const body = host.querySelector('.markdown-body')!;
+      expect(body.textContent).not.toContain('originSessionId');
+      expect([...body.querySelectorAll('a')].map(a => a.textContent)).toEqual(['one-list']);
+      expect(body.textContent).toContain('[[not-written-yet]]');
+      expect(body.querySelector('code')?.textContent).toBe('[[one-list]]');
+      await click('one-list');
+      expect(reader.host.readFile).toHaveBeenCalledWith(`${dir}/one-list.md`);
+      expect(host.querySelector('.hs-docs-view strong')?.textContent).toBe('one-list');
+      expect(host.querySelector('.hs-docs-type')?.textContent).toBe('Reference');
+      expect(host.querySelector('.markdown-body')?.textContent).toContain('MCR-417 holds every check.');
+    });
+
+    it('a note whose file did not change since it was read shows no change, though its names became links', async () => {
+      // The copy saved at the last read is the file as it was on disk
+      const saved: Record<string, string> = { ...FILES };
+      const markRead = vi.fn(async () => {});
+      reader.host.changes = { useIsTracked: () => true, readSnapshot: vi.fn(async (path: string) => ({ content: saved[path], readAt: 1 })), markRead };
+      const notice = () => host.querySelector('.changes-notice');
+      await render(<SessionDocuments folder="/work/repo" active/>); await flush();
+      await open('links-not-hashes'); await flush();
+      expect([...host.querySelectorAll('.markdown-body a')].map(a => a.textContent)).toEqual(['one-list']);
+      expect(notice()).toBeNull();
+      expect(markRead).not.toHaveBeenCalled();
+      // A line the agent changed since then still shows
+      saved[`${dir}/links-not-hashes.md`] = text('Write links. See [[one-list]].');
+      await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Back to the agent documents"]')!.click());
+      await open('links-not-hashes'); await flush();
+      expect(notice()?.textContent).toContain('1 place changed since you');
+    });
+
+    // Review 19499 (P1): a new list from the store made a new changes host, and the reader
+    // took each one as leaving the note: it marked the open note read and lost its marks
+    it('an open note stays unread and keeps its change marks while the list is updated', async () => {
+      const saved: Record<string, string> = { ...FILES, [`${dir}/links-not-hashes.md`]: text('Write links. See [[one-list]].') };
+      const markRead = vi.fn(async () => {});
+      reader.host.changes = { useIsTracked: () => true, readSnapshot: vi.fn(async (path: string) => ({ content: saved[path], readAt: 1 })), markRead };
+      await render(<SessionDocuments folder="/work/repo" active/>); await flush();
+      await open('links-not-hashes'); await flush();
+      expect(host.querySelector('.changes-notice')?.textContent).toContain('1 place changed since you');
+      // The watcher lists again: new entry objects, the same files
+      for (const modified of [4, 5, 6]) {
+        await act(async () => agents.store.setState({ entries: [...ENTRIES, ...NOTES.map(n => ({ ...n, modified: n.path.endsWith('one-list.md') ? modified : n.modified }))] }));
+        await flush();
+      }
+      expect(markRead).not.toHaveBeenCalled();
+      expect(host.querySelector('.changes-notice')?.textContent).toContain('1 place changed since you');
+      // Leaving it still counts as reading it, once
+      await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Back to the agent documents"]')!.click());
+      expect(markRead).toHaveBeenCalledTimes(1);
+      expect(markRead).toHaveBeenCalledWith([`${dir}/links-not-hashes.md`]);
+    });
+
+    it('shows the index as what it is, and its lines open their notes', async () => {
+      await render(<SessionDocuments folder="/work/repo" active/>); await flush();
+      await open('Index (MEMORY.md)');
+      expect(host.querySelector('.hs-docs-view strong')?.textContent).toBe('Index (MEMORY.md)');
+      expect(host.querySelector('.hs-docs-about')?.textContent).toBe('Given to every session of this project: one line per note.');
+      expect(host.querySelector('.hs-docs-type')).toBeNull();
+      await click('Links, not hashes');
+      expect(host.querySelector('.hs-docs-view strong')?.textContent).toBe('links-not-hashes');
+    });
+
+    it('a document that is no memory says nothing above its text', async () => {
+      await render(<SessionDocuments folder="/work/repo" active/>); await flush();
+      await open('CLAUDE.md');
+      expect(host.querySelector('.hs-docs-about')).toBeNull();
+    });
+  });
+
   it('is a pane of its own beside Changes, which reads no git', async () => {
     await render(<DocumentsPane folder="/work/repo" active/>); await flush();
-    expect(host.querySelector('aside')?.getAttribute('aria-label')).toBe('Session documents');
+    expect(host.querySelector('aside')?.getAttribute('aria-label')).toBe('Session memory and documents');
+    expect(host.querySelector('.hs-changes-head strong')?.textContent).toBe('Memory');
     expect(titles('This folder')).toEqual(['CLAUDE.md', 'Plan', 'ship']);
     // No Git/Documents switch: the pane is the documents alone
     expect([...host.querySelectorAll('button')].map(b => b.textContent)).not.toContain('Git');
