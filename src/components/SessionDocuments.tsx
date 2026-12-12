@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, ArrowLeft, Bot, Brain, RotateCw } from 'lucide-react';
 import { Button } from '@lambda-house/ui';
 import { enableAgents, refreshAgents, useAgents, type AgentEntry, type AgentKind } from '@lambda-house/agents';
@@ -228,15 +228,23 @@ function DocumentView({ entry, folder, listed, open, back }: {
   const text = useMemo(() => content !== null && entry.kind === 'memory' ? noteLinks(content, entry, listed) : content, [content, entry, listed]);
   // The reader shows what changed since the last read by comparing its text with the copy saved
   // then, which is the file as it was: that copy gets the same links, so only the file's changes show
+  // The viewer keeps one `changes` host for as long as the same note is open: the reader counts
+  // a new host as leaving the document and marks it read, so a host made anew at each store
+  // update (a new `entry` or `listed`) marked an open note read over and over and lost its
+  // change marks. The links use the entry and list as they are when the copy is read.
+  const latest = useRef({ entry, listed });
+  latest.current = { entry, listed };
+  const memory = entry.kind === 'memory';
   const viewer = useMemo((): Reader => {
     const changes = reader.host.changes;
-    if (entry.kind !== 'memory' || !changes) return reader;
+    if (!memory || !changes) return reader;
     const readSnapshot = async (path: string) => {
       const snapshot = await changes.readSnapshot(path);
-      return snapshot && path === entry.path ? { ...snapshot, content: noteLinks(snapshot.content, entry, listed) } : snapshot;
+      const { entry: shown, listed: notes } = latest.current;
+      return snapshot && path === shown.path ? { ...snapshot, content: noteLinks(snapshot.content, shown, notes) } : snapshot;
     };
     return { ...reader, host: { ...reader.host, changes: { ...changes, readSnapshot } } };
-  }, [reader, entry, listed]);
+  }, [reader, memory, entry.path]);
 
   return <div className="hs-docs-view">
     <header className="hs-changes-head">

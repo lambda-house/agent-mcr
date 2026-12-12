@@ -243,6 +243,28 @@ describe('A session’s agent documents', () => {
       expect(notice()?.textContent).toContain('1 place changed since you');
     });
 
+    // Review 19499 (P1): a new list from the store made a new changes host, and the reader
+    // took each one as leaving the note: it marked the open note read and lost its marks
+    it('an open note stays unread and keeps its change marks while the list is updated', async () => {
+      const saved: Record<string, string> = { ...FILES, [`${dir}/links-not-hashes.md`]: text('Write links. See [[one-list]].') };
+      const markRead = vi.fn(async () => {});
+      reader.host.changes = { useIsTracked: () => true, readSnapshot: vi.fn(async (path: string) => ({ content: saved[path], readAt: 1 })), markRead };
+      await render(<SessionDocuments folder="/work/repo" active/>); await flush();
+      await open('links-not-hashes'); await flush();
+      expect(host.querySelector('.changes-notice')?.textContent).toContain('1 place changed since you');
+      // The watcher lists again: new entry objects, the same files
+      for (const modified of [4, 5, 6]) {
+        await act(async () => agents.store.setState({ entries: [...ENTRIES, ...NOTES.map(n => ({ ...n, modified: n.path.endsWith('one-list.md') ? modified : n.modified }))] }));
+        await flush();
+      }
+      expect(markRead).not.toHaveBeenCalled();
+      expect(host.querySelector('.changes-notice')?.textContent).toContain('1 place changed since you');
+      // Leaving it still counts as reading it, once
+      await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Back to the agent documents"]')!.click());
+      expect(markRead).toHaveBeenCalledTimes(1);
+      expect(markRead).toHaveBeenCalledWith([`${dir}/links-not-hashes.md`]);
+    });
+
     it('shows the index as what it is, and its lines open their notes', async () => {
       await render(<SessionDocuments folder="/work/repo" active/>); await flush();
       await open('Index (MEMORY.md)');
