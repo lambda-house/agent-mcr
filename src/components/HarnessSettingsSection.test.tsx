@@ -155,6 +155,33 @@ it('forgets already-ended sessions without open reports and leaves failures avai
   expect(cleanup()).toBeUndefined();
 });
 
+// MCR-233: Settings never closes a session. One that holds a managed worktree is left, counted and explained
+it('leaves an ended session that holds a checkout, and says how many and why', async () => {
+  const plain: Hosted = { id: 'plain', pid: 10, argv: [], cwd: '/work/old', started: 1, cols: 80, rows: 24,
+    title: '', lastOutput: 2, exit: { code: 0, signal: null, at: 3 }, meta: {} };
+  const holding = { ...plain, id: 'holding', cwd: '/work/wt/lane' };
+  vi.mocked(harnessApi.list).mockResolvedValue([plain, holding]);
+  vi.mocked(harnessApi.forget).mockImplementation(async id => {
+    if (id === 'holding') return { checkout: '/work/wt/lane' };
+    vi.mocked(harnessApi.list).mockResolvedValue([holding]);
+  });
+  await act(async () => root.render(<HarnessSettingsSection/>)); await flush();
+  const cleanup = () => [...host.querySelectorAll('button')].find(b => b.textContent?.startsWith('Forget ended sessions'));
+  const note = '1 ended session was not forgotten, because it holds a checkout: close it in Live.';
+  expect(cleanup()?.textContent).toBe('Forget ended sessions · 2');
+  expect(host.textContent).not.toContain(note);
+  await act(async () => cleanup()!.click()); await flush();
+  // The forget carries the id alone: no close goes out from Settings
+  expect(vi.mocked(harnessApi.forget).mock.calls).toEqual([['plain'], ['holding']]);
+  expect(host.textContent).toContain(note);
+  expect(host.querySelector('[role="alert"]')).toBeNull();
+  // Nothing is left to forget here, and the session is not asked again
+  expect(cleanup()?.textContent).toBe('Forget ended sessions · 0');
+  expect(cleanup()?.disabled).toBe(true);
+  await act(async () => cleanup()!.click()); await flush();
+  expect(harnessApi.forget).toHaveBeenCalledTimes(2);
+});
+
 it('shows background processes and stops all of them from Settings', async () => {
   vi.mocked(harnessApi.background).mockResolvedValue({
     consent: 'allowed',

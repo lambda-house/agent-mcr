@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### A session on its own branch (Beta)
+
+- **New agent** can start a session on a branch. Tick **Work on a branch, in a worktree of its own**, name the branch, and give the base of a new branch, or leave the base empty to start from what the folder has checked out. Agent MCR makes the Git worktree in a `wt` folder beside the repository and starts the session there. A branch that exists is checked out as it is. Before, only a supervising agent could ask for a worktree.
+- The folder you choose must be the top folder of a Git checkout, and a new branch needs Git 2.52 or later. When the worktree cannot be made, the dialog says why, stays open, and no session starts.
+- When a start fails after Agent MCR made the new branch, the checkout is undone and the branch stays. The refusal now says so, and how to reuse or delete the branch.
+- **Changed behaviour:** **Close session** in the Live list now checks the worktree Agent MCR made for that session, whether you or an agent started it. A clean checkout whose commits are merged into its base or pushed is removed, with its `target`, `node_modules` and `dist`. A checkout with changes, unpushed commits or other files is kept, and the Live list and Reports say why. Git keeps the branch either way. When the worktree cannot be checked (the runner does not answer, another running session works in it, its folder cannot be read, Git does not start, or the check runs out of time), the session is not closed: it stays in the list, and you can close it again. Before, a session you closed left its worktree behind, and nothing in Agent MCR removed it later.
+- In the app only **Close session** does this. A session that ends by itself, or that you quit from its terminal, stays in the Live list as ended while it holds a worktree; **Close session** in its row's menu closes it. **Forget ended sessions** in Settings → Harnesses leaves such sessions and says how many.
+- Two repositories in one parent folder share one `wt` folder. A branch name used in both is refused for the second ("Worktree path already exists").
+- It is offered with roles and supervision (Beta), for Claude Code, Codex and Qwen Code. A terminal, OpenCode and Antigravity get no worktree.
+- Not in this version: a setting for where worktrees go and how they are named.
+
 ### Memory beside a session
 
 - The **Documents** button of a session's pane is now **Memory**. The pane opens on the memory notes Claude Code keeps for the session's folder: the index (`MEMORY.md`) first, then the notes by type (feedback, project, reference, user), the newest first. The folder's CLAUDE.md, AGENTS.md, rules, plans and skills follow, as before.
@@ -126,6 +137,7 @@
 ### Fixes
 
 - A session Agent MCR starts is no longer left without its record: an executor from `executor_create`, a session started or resumed in the app, the new session of a restart, and the sessions resumed after a runner restart. A list of sessions asked for just before the start could take the record away. The session then ran with no supervisor, role or state: an executor's lead could not follow, task or end it, its own reports were refused, and a restarted lead could lose its executors (MCR-322).
+- An answer from the runner without its session list no longer makes the harness forget every session's record at once (supervisor, profile, tasks, role): the harness asks again at its next look instead (MCR-476).
 
 ### Known issues
 

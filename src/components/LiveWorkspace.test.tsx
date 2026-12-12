@@ -11,6 +11,7 @@ import { createPlugin, pluginRegistry, type LiveControllerContext } from '../plu
 import { useSessionsView } from '../sessionsView';
 import { sessionApi } from '../utils/sessions';
 import { useStore } from '../store';
+import { useFeatures } from '../utils/features';
 import { DEFAULT_LIVE_LIST } from '../utils/harness';
 import { liveNav } from '../utils/liveNav';
 import { hostedDetail } from './SessionRow';
@@ -790,7 +791,8 @@ describe('Live workspace', () => {
     expect(harnessApi.forget).not.toHaveBeenCalled();
     vi.mocked(harnessApi.list).mockResolvedValue([shell, { ...fresh, exit: { code: 0, signal: 'HUP', at: 4 } }]);
     await act(async () => window.dispatchEvent(new Event('focus'))); await flush();
-    expect(harnessApi.forget).toHaveBeenCalledExactlyOnceWith('r2');
+    // The close, and only it, asks for the worktree check (MCR-233)
+    expect(harnessApi.forget).toHaveBeenCalledExactlyOnceWith('r2', true);
     expect(host.querySelector('[data-terminal="r2"]')).toBeNull();
     expect(rows().map(r => r.querySelector('strong')?.textContent?.trim())).toEqual(['Shell']);
   });
@@ -828,22 +830,24 @@ describe('Live workspace', () => {
     });
     await action('Mark report as seen');
     expect(harnessApi.ack).toHaveBeenLastCalledWith('r1', 6);
-    expect(harnessApi.forget).toHaveBeenCalledExactlyOnceWith('r1');
+    expect(harnessApi.forget).toHaveBeenCalledExactlyOnceWith('r1', true);
     expect(host.querySelector('[data-terminal="r1"]')).toBeNull();
     expect(rows()).toHaveLength(0);
   });
 
   it('finishes Close when the process exits before HUP reaches it', async () => {
-    vi.mocked(harnessApi.signal).mockRejectedValue('The session has ended');
+    // The runner refuses the HUP because the session ended: its list says so, and the close goes on, with the worktree check
+    vi.mocked(harnessApi.signal).mockImplementation(async () => {
+      vi.mocked(harnessApi.list).mockResolvedValue([{ ...running, exit: ended.exit }]);
+      throw 'The session has ended';
+    });
     vi.mocked(harnessApi.forget).mockResolvedValue();
     await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
     await act(async () => button('Actions for Fixing tests').click());
     const close = [...host.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(b => b.textContent?.includes('Close session'))!;
     await act(async () => close.click()); await flush();
-    expect(harnessApi.forget).not.toHaveBeenCalled();
-    vi.mocked(harnessApi.list).mockResolvedValue([{ ...running, exit: ended.exit }]);
     await act(async () => window.dispatchEvent(new Event('focus'))); await flush();
-    expect(harnessApi.forget).toHaveBeenCalledExactlyOnceWith('r1');
+    expect(harnessApi.forget).toHaveBeenCalledExactlyOnceWith('r1', true);
   });
 
   // Review r17: a bare Supervisor of an earlier build restarts into its role on another agent, with a new conversation
@@ -1199,6 +1203,184 @@ describe('Live workspace', () => {
       await act(async () => inDialog('Start Codex').click()); await flush();
       expect(harnessApi.spawn).toHaveBeenLastCalledWith('codex', '/Users/me/new', 120, 32);
     } finally { pluginRegistry.unregister('mcr-318-dialog'); }
+  });
+
+  it('offers a branch of its own in the New agent dialog for a new agent session, and sends what was typed (MCR-233)', async () => {
+    let controller: LiveControllerContext | undefined;
+    pluginRegistry.register(createPlugin({ id: 'mcr-233-dialog', name: 'Dialog', setup(api) { api.overrideComponent('live:sidebar', ctx => { controller = ctx.controller; return ctx.defaultRender(); }); } }));
+    try {
+      vi.mocked(harnessApi.list).mockResolvedValue([]);
+      vi.mocked(harnessApi.spawn).mockResolvedValue({ ...running, cwd: '/Users/me/wt/feature%2Fnew' });
+      await act(async () => root.render(<LiveWorkspace active recentDirectories={['/Users/me/new']}/>)); await flush();
+      const inDialog = (text: string) => [...document.querySelectorAll('button')].find(b => b.textContent?.trim() === text) as HTMLButtonElement;
+      const check = () => [...document.querySelectorAll('label')].find(l => l.textContent?.startsWith('Work on a branch'))?.querySelector('input') as HTMLInputElement | undefined;
+      const field = (label: string) => document.querySelector(`input[aria-label="${label}"]`) as HTMLInputElement | null;
+      const type = (element: HTMLInputElement, value: string) => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(element, value);
+        element.dispatchEvent(new Event('input', { bubbles: true }));
+      };
+      const harness = (label: string) => [...document.querySelectorAll('[role="radio"]')].find(b => b.textContent === label) as HTMLButtonElement;
+      // The dialog's own line: the list's error line is behind it, and goes with the next poll
+      const refusal = () => [...document.querySelectorAll('[role="alert"]')].find(a => !host.contains(a))?.textContent;
+      const open = async () => { await act(async () => controller!.sidebarState!.openNewAgentInDir('/Users/me/new')); await flush(); };
+      await open();
+      // Off until asked, and then nothing starts before a branch is named
+      expect(check()?.checked).toBe(false);
+      expect(field('Branch')).toBeNull();
+      await act(async () => check()!.click());
+      expect(inDialog('Start Claude Code').disabled).toBe(true);
+      await act(async () => type(field('Branch')!, '   '));
+      expect(inDialog('Start Claude Code').disabled).toBe(true);
+      await act(async () => type(field('Branch')!, ' feature/new '));
+      expect(inDialog('Start Claude Code').disabled).toBe(false);
+      await act(async () => inDialog('Start Claude Code').click()); await flush();
+      // The folder as chosen, the branch as typed, no base and no repository: the backend settles those
+      expect(harnessApi.spawn).toHaveBeenLastCalledWith('claude', '/Users/me/new', 120, 32, undefined, undefined, undefined, undefined, { branch: 'feature/new' });
+      expect(field('Branch')).toBeNull();
+      // The next dialog does not ask for it again by itself; a base goes as typed
+      await open();
+      expect(check()?.checked).toBe(false);
+      await act(async () => check()!.click());
+      expect(field('Branch')!.value).toBe('');
+      await act(async () => type(field('Branch')!, 'lane'));
+      await act(async () => type(field('Base of a new branch')!, ' origin/main'));
+      await act(async () => inDialog('Start Claude Code').click()); await flush();
+      expect(harnessApi.spawn).toHaveBeenLastCalledWith('claude', '/Users/me/new', 120, 32, undefined, undefined, undefined, undefined, { branch: 'lane', base: 'origin/main' });
+      // A refusal is said in the dialog, which stays open with what was typed, until the request changes
+      vi.mocked(harnessApi.spawn).mockRejectedValue('Invalid worktree branch name');
+      await open();
+      await act(async () => check()!.click());
+      await act(async () => type(field('Branch')!, 'a..b'));
+      expect(refusal()).toBeUndefined();
+      await act(async () => inDialog('Start Claude Code').click()); await flush();
+      expect(refusal()).toBe('Invalid worktree branch name');
+      expect(field('Branch')!.value).toBe('a..b');
+      // It outlasts a read of the list, which clears the list's own error line
+      await act(async () => window.dispatchEvent(new Event('focus'))); await flush();
+      expect(refusal()).toBe('Invalid worktree branch name');
+      await act(async () => type(field('Branch')!, 'ab'));
+      expect(refusal()).toBeUndefined();
+      // A terminal gets no worktree: it is not offered one, and none is asked for it
+      vi.mocked(harnessApi.spawn).mockResolvedValue({ ...running, cwd: '/Users/me/new' });
+      await act(async () => harness('Terminal').click());
+      expect(check()).toBeUndefined();
+      expect(field('Branch')).toBeNull();
+      await act(async () => inDialog('Start Terminal').click()); await flush();
+      expect(harnessApi.spawn).toHaveBeenLastCalledWith('shell', '/Users/me/new', 120, 32);
+      // Offered with roles and supervision (Beta): off, the dialog is as before
+      await open();
+      await act(async () => harness('Claude').click());
+      expect(check()).toBeDefined();
+      await act(async () => useFeatures.setState({ status: { preset: 'stable', chosen: true, features: [{ id: 'supervision', channel: 'beta', label: 'Roles and supervision', summary: '', on: false, inUse: false, own: null }] } }));
+      expect(check()).toBeUndefined();
+      await act(async () => inDialog('Start Claude Code').click()); await flush();
+      expect(harnessApi.spawn).toHaveBeenLastCalledWith('claude', '/Users/me/new', 120, 32);
+    } finally { pluginRegistry.unregister('mcr-233-dialog'); useFeatures.setState({ status: null }); }
+  });
+
+  it('says in the list that a closed session\'s managed worktree stayed, and why; a removed one needs no line (MCR-233)', async () => {
+    vi.mocked(harnessApi.signal).mockResolvedValue();
+    const other: Hosted = { ...running, id: 'r3', title: 'Third session' };
+    vi.mocked(harnessApi.list).mockResolvedValue([running, other]);
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    const close = async (h: Hosted, rest: Hosted[]) => {
+      await act(async () => button(`Actions for ${h.title}`).click());
+      await act(async () => ([...host.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(b => b.textContent?.includes('Close session'))!).click()); await flush();
+      vi.mocked(harnessApi.list).mockResolvedValue([{ ...h, exit: ended.exit }, ...rest]);
+      await act(async () => window.dispatchEvent(new Event('focus'))); await flush();
+      vi.mocked(harnessApi.list).mockResolvedValue(rest);
+      await act(async () => window.dispatchEvent(new Event('focus'))); await flush();
+    };
+    const note = () => host.querySelector('.hs-error[role="status"]')?.textContent;
+    vi.mocked(harnessApi.forget).mockResolvedValue({ worktree: { status: 'kept', path: '/work/wt/lane', bytesFreed: 0, reason: 'the worktree has uncommitted or untracked changes' } });
+    await close(running, [other]);
+    expect(harnessApi.forget).toHaveBeenCalledExactlyOnceWith('r1', true);
+    // It stays through the reads of the list that followed
+    expect(note()).toBe('The session is closed and its worktree /work/wt/lane is kept: the worktree has uncommitted or untracked changes. Git keeps its branch. Reports has the same note.');
+    // The next session chosen takes it away
+    await act(async () => rows().find(r => r.textContent?.includes('Third session'))!.querySelector('button')!.click());
+    expect(note()).toBeUndefined();
+    vi.mocked(harnessApi.forget).mockResolvedValue({ worktree: { status: 'removed', path: '/work/wt/third', bytesFreed: 4096 } });
+    await close(other, []);
+    expect(harnessApi.forget).toHaveBeenLastCalledWith('r3', true);
+    expect(note()).toBeUndefined();
+  });
+
+  // MCR-233 review, P2: only Close session removes a checkout. A session that ended on its own keeps its worktree and its row
+  it('leaves a session that quit from its terminal listed while it holds a worktree, and closes it from its ended row', async () => {
+    const holds = (h: Hosted): Hosted => ({ ...h, harness: { name: '', profile: 'claude', state: h.exit ? 'exited' : 'idle', since: 1, precise: true, agentSession: null, lastMessage: null, attention: null, worktree: { path: '/work/wt/lane' } } });
+    const gone = holds({ ...running, exit: { code: 0, signal: null, at: 4 } });
+    vi.mocked(harnessApi.list).mockResolvedValue([holds(running)]);
+    vi.mocked(harnessApi.forget).mockResolvedValue({ checkout: '/work/wt/lane' });
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    await act(async () => (host.querySelector('.hs-item') as HTMLButtonElement).click()); await flush();
+    const note = () => host.querySelector('.hs-error[role="status"]')?.textContent;
+    const item = (text: string) => [...host.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(b => b.textContent?.includes(text));
+    // The agent exits after keys typed in its terminal: the forget that follows is no close
+    vi.mocked(harnessApi.list).mockResolvedValue([gone]);
+    await act(async () => button('quit r1').click()); await flush();
+    expect(harnessApi.forget).toHaveBeenCalledExactlyOnceWith('r1');
+    expect(harnessApi.signal).not.toHaveBeenCalled();
+    expect(host.querySelector('[data-terminal="r1"]')).toBeNull();
+    // It was not forgotten: the row stays as ended, and the line says why
+    expect(rows().map(r => r.querySelector('strong')?.textContent?.trim())).toEqual(['Fixing tests']);
+    expect(note()).toBe('The session ended and stays in the list, because it holds the worktree /work/wt/lane. Close session (its row\'s menu) checks the worktree and removes it when nothing in it would be lost.');
+    // Reads of the list ask nothing again
+    await act(async () => window.dispatchEvent(new Event('focus'))); await flush();
+    expect(harnessApi.forget).toHaveBeenCalledTimes(1);
+
+    // Close session on the ended row: nothing to hang up, the forget is the close. One that could not be checked stays, to close again,
+    // and no plugin hears of a close
+    const emitted = vi.spyOn(pluginRegistry, 'emitEvent');
+    const closedEvents = () => emitted.mock.calls.filter(([name]) => name === 'session:closed');
+    vi.mocked(harnessApi.forget).mockRejectedValueOnce('Not closed: the worktree /work/wt/lane was not checked, because the runner no longer lists the session. The session stays in the list: close it again');
+    await act(async () => button('Actions for Fixing tests').click());
+    await act(async () => item('Close session')!.click()); await flush();
+    expect(harnessApi.signal).not.toHaveBeenCalled();
+    expect(harnessApi.forget).toHaveBeenLastCalledWith('r1', true);
+    await act(async () => window.dispatchEvent(new Event('focus'))); await flush();
+    expect(note()).toBe('Not closed: the worktree /work/wt/lane was not checked, because the runner no longer lists the session. The session stays in the list: close it again');
+    expect(rows()).toHaveLength(1);
+    expect(harnessApi.forget).toHaveBeenCalledTimes(2);
+    expect(closedEvents()).toEqual([]);
+
+    vi.mocked(harnessApi.forget).mockImplementationOnce(async () => {
+      vi.mocked(harnessApi.list).mockResolvedValue([]);
+      return { worktree: { status: 'removed', path: '/work/wt/lane', bytesFreed: 4096 } };
+    });
+    await act(async () => button('Actions for Fixing tests').click());
+    await act(async () => item('Close session')!.click()); await flush();
+    expect(harnessApi.forget).toHaveBeenLastCalledWith('r1', true);
+    expect(harnessApi.forget).toHaveBeenCalledTimes(3);
+    expect(harnessApi.signal).not.toHaveBeenCalled();
+    expect(rows()).toHaveLength(0);
+    // The close that went through is told, once
+    expect(closedEvents()).toEqual([['session:closed', { id: 'r1' }]]);
+  });
+
+  it('makes a Close session whose hang-up failed no close: the forget after the exit does not ask for the worktree check (MCR-233)', async () => {
+    const holds = (h: Hosted): Hosted => ({ ...h, harness: { name: '', profile: 'claude', state: h.exit ? 'exited' : 'idle', since: 1, precise: true, agentSession: null, lastMessage: null, attention: null, worktree: { path: '/work/wt/lane' } } });
+    vi.mocked(harnessApi.list).mockResolvedValue([holds(running)]);
+    vi.mocked(harnessApi.signal).mockRejectedValueOnce('Runner: no such session');
+    vi.mocked(harnessApi.forget).mockResolvedValue({ checkout: '/work/wt/lane' });
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    await act(async () => button('Actions for Fixing tests').click());
+    await act(async () => ([...host.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(b => b.textContent?.includes('Close session'))!).click()); await flush();
+    expect(harnessApi.signal).toHaveBeenCalledExactlyOnceWith('r1', 'HUP');
+    // The agent then exits on its own: its forget is no close
+    vi.mocked(harnessApi.list).mockResolvedValue([holds({ ...running, exit: { code: 0, signal: null, at: 4 } })]);
+    await act(async () => window.dispatchEvent(new Event('focus'))); await flush();
+    expect(harnessApi.forget).toHaveBeenCalledExactlyOnceWith('r1');
+  });
+
+  it('offers no Close session on an ended row that holds no worktree', async () => {
+    const reported = withReport({ ...running, exit: ended.exit }, 'done', 'Read the report');
+    vi.mocked(harnessApi.list).mockResolvedValue([reported]);
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    await act(async () => button('Actions for Fixing tests').click());
+    const labels = [...host.querySelectorAll('[role="menuitem"]')].map(b => b.textContent?.trim());
+    expect(labels).toContain('Mark report as seen');
+    expect(labels).not.toContain('Close session');
   });
 
   it.each(['claude', 'codex', 'antigravity', 'pi', 'opencode', 'shell'])('adds a project folder and starts %s inside it', async profile => {
