@@ -235,12 +235,7 @@ describe('Session usage pane', () => {
     expect(host.querySelector('.hs-stats-toggle')?.textContent).toBe('Show fewer tools');
   });
 
-  it('shows what the last terminal attach got and the app counters, also for a shell (MCR-155)', async () => {
-    vi.mocked(harnessApi.appCounters).mockResolvedValue({
-      liveList: { full: 3, unchanged: 40, fullBytes: 3 * 1024 },
-      attach: { fresh: 1, since: 2, fellBack: 0, replayBytes: 100, replayUnknown: 0 },
-      index: null,
-    });
+  it('shows what the last terminal attach got, also for a shell, and leaves the app counters to the top bar (MCR-155, MCR-495)', async () => {
     await act(async () => root.render(<SessionStats session={hosted('shell', null)} active/>)); await flush();
     expect(host.textContent).toContain('Not attached in this window yet.');
     // The pane attaches while the panel is open: the line follows
@@ -248,18 +243,9 @@ describe('Session usage pane', () => {
     await act(async () => { counter.start(4096, 12, 0); attachCounts.publish('h1', counter); counter.data(12, 1); attachCounts.changed(); });
     const text = host.textContent ?? '';
     expect(text).toContain('#1 · since · since 4096 → from 4096 · replay 12 B');
-    expect(text).toContain('Live list, full3 · 3 KB');
-    expect(text).toContain('unchanged40');
-    expect(text).toContain('Attaches1 · 2 · 0');
     // The line rounds; its tooltip has the exact bytes
     expect(host.querySelector('[title^="since 4096"]')?.getAttribute('title')).toBe('since 4096, from 4096, replay 12 bytes of 12 the runner said');
-  });
-
-  it('reads no app counters while the window is hidden (review 18311)', async () => {
-    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
-    try {
-      await act(async () => root.render(<SessionStats session={hosted('shell', null)} active/>)); await flush();
-      expect(harnessApi.appCounters).not.toHaveBeenCalled();
-    } finally { hidden.mockRestore(); }
+    expect(text).not.toContain('Live list');
+    expect(harnessApi.appCounters).not.toHaveBeenCalled();
   });
 });

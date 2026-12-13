@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { normalizeLiveList } from '../store';
-import { agentProfileLabel, agentProfileTitle, canRestart, endedLinks, sessionResolver, canUnlockStore, DEFAULT_LIVE_LIST, folderVisibility, temporaryFolder, type DirSection, gist, heldNote, hostedLabel, hostedState, pastedImage, needLinks, pointerMatcher, pointerSpans, programHint, runningFor, secretStoreName, sessionLinks, sessionReference, sessionSummary, stateMark, shellQuote, showHostedRow, type Hosted, relationRows, executorsBelow, branchRequest, keptWorktreeNote, heldCheckout, heldCheckoutNote, heldCheckoutsNote, supervisorChoices, reportGroups, type Report, directorySections, pathBelow, subfolderTag, type Resumable, unframe, frameStart, frameReplay } from './harness';
+import { agentProfileLabel, agentProfileTitle, launchProfile, canRestart, endedLinks, sessionResolver, canUnlockStore, DEFAULT_LIVE_LIST, folderVisibility, temporaryFolder, type DirSection, gist, heldNote, hostedLabel, hostedState, pastedImage, needLinks, pointerMatcher, pointerSpans, programHint, runningFor, secretStoreName, sessionLinks, sessionReference, sessionSummary, stateMark, shellQuote, showHostedRow, type Hosted, relationRows, executorsBelow, branchRequest, keptWorktreeNote, heldCheckout, heldCheckoutNote, heldCheckoutsNote, supervisorChoices, reportGroups, type Report, directorySections, pathBelow, subfolderTag, type Resumable, unframe, frameStart, frameReplay } from './harness';
 
 const hosted = (over: Partial<Hosted> = {}): Hosted => ({ id: 'a', pid: 1, argv: ['/bin/zsh', '-l', '-i', '-c', 'exec codex'], cwd: '/w', started: 0, cols: 80, rows: 24, title: '', lastOutput: 0, exit: null, meta: {}, ...over });
 
@@ -570,6 +570,39 @@ describe('programHint (MCR-115)', () => {
     expect(programHint(hosted())).toBeNull();
     expect(programHint(hosted({ program: {} }))).toBeNull();
     expect(programHint(hosted({ program: { records: [{ state: 'done', at: now }] }, exit: { code: 0, signal: null, at: now } }))).toBeNull();
+  });
+});
+
+describe('launchProfile (MCR-495)', () => {
+  const tracked = (over: object) => hosted({ meta: { profile: 'codex' }, harness: { name: '', profile: 'codex', state: 'idle', since: 1_000, precise: true, agentSession: null, attention: null, lastMessage: null, ...over } as Hosted['harness'] });
+  const reviewer = { id: 'reviewer@codex', version: 3, role: 'reviewer', adapter: 'codex', summary: 'Reviews', label: 'Reviewer', model: 'gpt-5.5', effort: 'high' };
+
+  it('names the launch profile by its display name, with the model and effort roles.yaml gives it', () => {
+    const p = launchProfile(tracked({ agentProfile: { id: 'reviewer@codex', version: 3, role: 'reviewer' } }), [reviewer]);
+    expect(p).toEqual({ name: 'Reviewer', id: 'reviewer@codex', agent: 'codex', model: 'gpt-5.5', effort: 'high', changed: false, lowered: false });
+  });
+
+  it('falls back to the saved profile id when there is no display name or no such profile now', () => {
+    expect(launchProfile(tracked({ agentProfile: { id: 'reviewer@codex', version: 3 } }), [{ ...reviewer, label: ' ' }]).name).toBe('reviewer@codex');
+    expect(launchProfile(tracked({ agentProfile: { id: 'reviewer@codex', version: 3 } }), [{ ...reviewer, label: undefined }]).name).toBe('reviewer@codex');
+    // Removed from roles.yaml, or no status yet: the id, and no model or effort to show
+    for (const choices of [[], undefined]) {
+      const p = launchProfile(tracked({ agentProfile: { id: 'reviewer@codex', version: 3 } }), choices);
+      expect(p).toMatchObject({ name: 'reviewer@codex', id: 'reviewer@codex', agent: 'codex', model: '', effort: '', changed: false });
+    }
+  });
+
+  it('leaves out the model and effort of a profile changed since the launch', () => {
+    const p = launchProfile(tracked({ agentProfile: { id: 'reviewer@codex', version: 2, lowered: true } }), [reviewer]);
+    expect(p).toMatchObject({ name: 'Reviewer', model: '', effort: '', changed: true, lowered: true });
+    // An older service says no version: what roles.yaml holds now
+    expect(launchProfile(tracked({ agentProfile: { id: 'reviewer@codex' } }), [reviewer])).toMatchObject({ model: 'gpt-5.5', changed: false });
+  });
+
+  it('names the agent of a session started without a profile, also before the first reply', () => {
+    expect(launchProfile(tracked({ agentProfile: null }), [reviewer])).toMatchObject({ name: 'Codex', id: 'codex', agent: 'codex', model: '', effort: '' });
+    expect(launchProfile(hosted({ meta: { profile: 'claude' } }), undefined).name).toBe('Claude Code');
+    expect(launchProfile(hosted({ meta: { profile: 'unknown-agent' } }), undefined).name).toBe('unknown-agent');
   });
 });
 

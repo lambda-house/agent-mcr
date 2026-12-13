@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { cacheState, compact, contextWindow, isIndexedAgent, sessionApi, usageSource, type Session, type Usage } from '../utils/sessions';
-import { harnessApi, runningFor, type AppCounters, type Hosted } from '../utils/harness';
+import { runningFor, type Hosted } from '../utils/harness';
 import { attachCounts, attachLine, attachTitle, type AttachCount } from '../utils/attachCount';
 import { estimatedCost } from '../utils/sessionCost';
 import { averageContext, contextParts, LARGE_CONTEXT, startGroups, totalBytes, unusedServers, unusedSkills, type PartRow } from '../utils/contextParts';
@@ -44,45 +44,20 @@ const sameCount = (a: AttachCount | null, b: AttachCount | null) =>
   a === b || (!!a && !!b && (Object.keys(a) as (keyof AttachCount)[]).every(k => a[k] === b[k]));
 
 /**
- * The debug lines of MCR-155: what this session's last terminal attach got
- * (`utils/attachCount.ts`), and the app process's own counts. Numbers only,
- * read in this window; nothing is sent anywhere. The app's counts are read
- * only while `active`: the Live view shown and the pane body on screen.
+ * The debug line of MCR-155: what this session's last terminal attach got
+ * (`utils/attachCount.ts`), read in this window. The app's own counts are in
+ * the All session stats popover of the top bar since MCR-495.
  */
-export function TerminalCounts({ id, active }: { id: string; active: boolean }) {
+export function TerminalCounts({ id }: { id: string }) {
   const [count, setCount] = useState<AttachCount | null>(() => attachCounts.get(id));
-  const [app, setApp] = useState<AppCounters | null>(null);
-  // The last answer as text: an equal one sets nothing
-  const shown = useRef('');
   useEffect(() => {
     const read = () => { const next = attachCounts.get(id); setCount(held => sameCount(held, next) ? held : next); };
     read();
     return attachCounts.subscribe(read);
   }, [id]);
-  useEffect(() => {
-    if (!active) return;
-    let live = true;
-    const load = () => {
-      if (document.hidden) return;
-      harnessApi.appCounters().then(c => {
-        const text = JSON.stringify(c);
-        if (!live || text === shown.current) return;
-        shown.current = text;
-        setApp(c);
-      }).catch(() => {});
-    };
-    load();
-    const timer = setInterval(load, 10_000);
-    return () => { live = false; clearInterval(timer); };
-  }, [active]);
   return <section className="hs-stats-debug">
     <h4 title="What the terminal got when this pane last attached in this window: fresh (the whole scrollback), since (only what it missed) or fell back (the runner no longer held where it left off), and the replay bytes before live output">Terminal attach</h4>
     <p className="hs-stats-note" title={count ? attachTitle(count) : undefined}>{count ? `#${count.n} · ${attachLine(count)}` : 'Not attached in this window yet.'}</p>
-    {app && <dl>
-      <dt title="Live list polls of this app: the full list sent, and its bytes">Live list, full</dt><dd>{app.liveList.full} · {size(app.liveList.fullBytes)}</dd>
-      <dt title="Live list polls answered unchanged">unchanged</dt><dd>{app.liveList.unchanged}</dd>
-      <dt title="Terminal attaches of this app, all sessions: fresh, since, fell back">Attaches</dt><dd>{app.attach.fresh} · {app.attach.since} · {app.attach.fellBack}</dd>
-    </dl>}
   </section>;
 }
 
@@ -90,14 +65,12 @@ export function TerminalCounts({ id, active }: { id: string; active: boolean }) 
  * What the selected session spent and what fills its context, read from its
  * transcript (OpenCode's: its session database) by the Sessions index (so it needs the Sessions grant and is one
  * model response behind). Tool output is shown in bytes: transcripts record
- * no tokens per tool.
+ * no tokens per tool. The Usage part of the Profile pane (`SessionProfile`, MCR-495).
  */
-export default function SessionStats({ session, active, onScreen = true, all }: {
+export default function SessionStats({ session, active, all }: {
   session: Hosted; active: boolean;
   /** Every running session with the Live list's figures, for the table of all of them (MCR-47) */
   all?: AllSessions;
-  /** The pane body is on screen with some size (review 18379): the app's counts are read only then */
-  onScreen?: boolean;
 }) {
   const provider = session.harness?.profile || session.meta.profile || '';
   const id = session.harness?.agentSession || '';
@@ -269,5 +242,5 @@ export default function SessionStats({ session, active, onScreen = true, all }: 
     </>;
   };
 
-  return <aside className="hs-stats" aria-label="Session usage">{all && <SessionsUsage all={all} current={session.id}/>}{body()}<TerminalCounts id={session.id} active={active && onScreen}/></aside>;
+  return <div className="hs-usage" role="region" aria-label="Session usage">{all && <SessionsUsage all={all} current={session.id}/>}{body()}<TerminalCounts id={session.id}/></div>;
 }

@@ -157,8 +157,11 @@ export interface Tracked {
   since: number; precise: boolean; agentSession: string | null;
   /** The ids it had before a restart or a resume from Past (MCR-403): a pointer to one leads here */
   formerIds?: string[];
-  /** The agent profile it was launched with (MCR-126); absent for a bare launch */
-  agentProfile?: { id: string } | null;
+  /**
+   * The agent profile it was launched with (MCR-126; `profiles::ProfileRef`), set by the harness at launch;
+   * absent for a bare launch. `version` and `role` are absent from an older service
+   */
+  agentProfile?: { id: string; version?: number; role?: string; lowered?: boolean } | null;
   /** It started in plan mode, or last reported that mode (MCR-318); absent when not */
   planning?: boolean;
   /** The agent has reported through a hook: with `precise`, the state is the hooks' word */
@@ -282,6 +285,46 @@ export const DELIVERS_WITHOUT_ASKING = 'Pushes branches and merges pull requests
 /** A profile's name in a start menu: its label from roles.yaml, else its id */
 export function agentProfileLabel(p: AgentProfileChoice): string {
   return p.label?.trim() || p.id;
+}
+
+/** What the Profile pane shows of the profile a session was launched with (MCR-495) */
+export interface LaunchProfile {
+  /** The profile's label from roles.yaml, else the saved profile id; a bare launch: its agent's name */
+  name: string;
+  /** The saved profile id (`role@variant`), or the agent's for a bare launch */
+  id: string;
+  /** The agent it runs (the adapter) */
+  agent: string;
+  /** The role file's model and effort for it; empty when not known */
+  model: string; effort: string;
+  /** The role file now holds another version than the one launched: its model and effort are not shown */
+  changed: boolean;
+  /** The text launched was lowered to its creator's (L6) */
+  lowered: boolean;
+}
+
+/**
+ * The profile a session was launched with, read before its first reply: the harness records the
+ * saved id at launch (`agentProfile`), and the start menu's profiles (`choices`) give its label,
+ * model and effort. Without a matching choice the saved id is the name; a version other than the
+ * launched one says nothing of the launch, so its model and effort are left out.
+ */
+export function launchProfile(h: Hosted, choices: AgentProfileChoice[] | undefined): LaunchProfile {
+  const agent = h.harness?.profile || h.meta.profile || '';
+  const saved = h.harness?.agentProfile;
+  if (!saved?.id) return { name: agentInfo(agent)?.label ?? agent, id: agent, agent, model: '', effort: '', changed: false, lowered: false };
+  const choice = choices?.find(c => c.id === saved.id);
+  const changed = !!choice && saved.version !== undefined && choice.version !== saved.version;
+  const known = choice && !changed;
+  return {
+    name: choice ? agentProfileLabel(choice) : saved.id,
+    id: saved.id,
+    agent: choice?.adapter || agent,
+    model: (known && choice.model) || '',
+    effort: (known && choice.effort) || '',
+    changed,
+    lowered: !!saved.lowered,
+  };
 }
 
 /** The tooltip of a profile in a start menu: what it is, how it runs, and whether it delivers without asking */

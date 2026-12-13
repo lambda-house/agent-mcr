@@ -10,6 +10,7 @@ import { journal } from '../journal';
 import { liveNav } from './liveNav';
 import { terminalTask, TASK_SHORTCUT } from './terminalTask';
 import { PLATFORM } from './platform';
+import { documentWindowPath } from './documentWindow';
 
 // The app's commands in one place: the main menu shows them (MainMenu.tsx)
 // and the keyboard handler in App.tsx runs them, so a command, its place in
@@ -100,6 +101,14 @@ export function buildMenu(): MenuItem[] {
           checked: (s) => panelShown(s, 'contents'),
           run: () => state().toggleTocVisible(),
         }),
+        // The app-wide counters, from the chart button left of Settings (MCR-495); a memory window has no Live list
+        {
+          id: 'view.allSessionStats',
+          label: 'All Session Stats',
+          checked: (s) => s.allStatsOpen,
+          enabled: () => !documentWindowPath,
+          run: () => { if (!documentWindowPath) state().setAllStatsOpen(!state().allStatsOpen); },
+        },
         win.pinStatusBar,
         'separator',
         onDocuments(doc.splitRight),

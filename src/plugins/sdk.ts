@@ -138,6 +138,7 @@ export interface ComponentOverrideMap {
     leafId: string;
     multiPane: boolean;
     isFocused: boolean;
+    /** The Profile pane beside the terminal (MCR-495; it was Usage, and keeps the names): the launch profile, then Usage */
     statsOpen: boolean;
     toggleStats: () => void;
     /** The Changes pane beside the terminal (MCR-176) */

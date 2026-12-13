@@ -1,0 +1,55 @@
+import { describe, expect, it } from 'vitest';
+import { readSidePane, saveSidePane, saveUsageOpen } from './sidePane';
+
+/** A localStorage stand-in holding `values` */
+const store = (values: Record<string, string> = {}) => {
+  const held = new Map(Object.entries(values));
+  return { getItem: (k: string) => held.get(k) ?? null, setItem: (k: string, v: string) => { held.set(k, v); }, held };
+};
+
+describe('the pane beside the terminal, as kept (MCR-495)', () => {
+  it('opens Profile with Usage unfolded for a viewer who had the Usage pane open', () => {
+    expect(readSidePane(store({ 'hs-side': 'usage' }))).toEqual({ side: 'profile', usageOpen: true });
+    // Usage was what they had open, whatever the fold says
+    expect(readSidePane(store({ 'hs-side': 'usage', 'hs-usage': '0' }))).toEqual({ side: 'profile', usageOpen: true });
+  });
+
+  it('reads the key from when Usage was the only pane', () => {
+    expect(readSidePane(store({ 'hs-stats': '1' }))).toEqual({ side: 'profile', usageOpen: true });
+    expect(readSidePane(store({ 'hs-stats': '0' }))).toEqual({ side: '', usageOpen: true });
+    // The newer key wins
+    expect(readSidePane(store({ 'hs-side': '', 'hs-stats': '1' })).side).toBe('');
+  });
+
+  it('opens Memory for the Documents tab of the older Changes pane', () => {
+    expect(readSidePane(store({ 'hs-side': 'changes', 'hs-changes-tab': 'documents' })).side).toBe('documents');
+    expect(readSidePane(store({ 'hs-side': 'changes', 'hs-changes-tab': 'changes' })).side).toBe('changes');
+  });
+
+  it('keeps the current values, and the fold of Usage', () => {
+    for (const side of ['profile', 'changes', 'documents', ''] as const) expect(readSidePane(store({ 'hs-side': side })).side).toBe(side);
+    expect(readSidePane(store({ 'hs-side': 'profile', 'hs-usage': '0' }))).toEqual({ side: 'profile', usageOpen: false });
+    expect(readSidePane(store({ 'hs-side': 'profile', 'hs-usage': '1' }))).toEqual({ side: 'profile', usageOpen: true });
+  });
+
+  it('opens nothing for nothing kept or a value it does not know', () => {
+    expect(readSidePane(store())).toEqual({ side: '', usageOpen: true });
+    expect(readSidePane(store({ 'hs-side': 'later' }))).toEqual({ side: '', usageOpen: true });
+  });
+
+  it('writes the new values, and reads them back', () => {
+    const s = store({ 'hs-side': 'usage' });
+    saveSidePane(s, 'profile');
+    saveUsageOpen(s, false);
+    expect(s.held.get('hs-side')).toBe('profile');
+    expect(s.held.get('hs-usage')).toBe('0');
+    expect(readSidePane(s)).toEqual({ side: 'profile', usageOpen: false });
+    saveUsageOpen(s, true);
+    expect(readSidePane(s).usageOpen).toBe(true);
+  });
+
+  it('keeps going when the storage refuses a write', () => {
+    const full = { getItem: () => null, setItem: () => { throw new Error('quota'); } };
+    expect(() => { saveSidePane(full, 'changes'); saveUsageOpen(full, false); }).not.toThrow();
+  });
+});

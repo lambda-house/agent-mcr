@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
-// The Usage pane in the workspace, unmocked (review 18379): its app counters are
-// read only while the pane body is on screen with some size, as its terminal is.
+// The Profile pane in the workspace, unmocked (MCR-495): Usage below the profile, and no
+// app counters, which the top bar's All session stats reads (review 18379 was about them here).
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -46,7 +46,7 @@ beforeEach(() => {
     disconnect() { if (this.target) this.unobserve(this.target); }
     takeRecords() { return []; }
   });
-  localStorage.removeItem('hs-side'); localStorage.removeItem('hs-stats');
+  for (const key of ['hs-side', 'hs-stats', 'hs-usage']) localStorage.removeItem(key);
   useSessionsLayout.getState().reset('live');
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   host = document.createElement('div'); document.body.appendChild(host); root = createRoot(host);
@@ -67,30 +67,27 @@ beforeEach(() => {
 });
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
-it('reads no app counters while the Usage pane body is clipped to no height, and again when it returns (review 18379)', async () => {
+it('opens Profile with Usage, which reads no app counters: they are the top bar\'s since MCR-495 (review 18379)', async () => {
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
   await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>));
   await act(async () => [...host.querySelectorAll('.hs-dir > ul > li')].find(r => r.textContent?.includes('Fixing tests'))!.querySelector('button')!.click());
-  const usage = [...host.querySelectorAll('.hs-pane-title .hs-pane-tools button')].find(b => b.textContent?.includes('Usage')) as HTMLButtonElement;
-  await act(async () => usage.click());
+  const profile = [...host.querySelectorAll('.hs-pane-title .hs-pane-tools button')].find(b => b.textContent?.includes('Profile')) as HTMLButtonElement;
+  expect([...host.querySelectorAll('.hs-pane-title .hs-pane-tools button')].some(b => b.textContent === 'Usage')).toBe(false);
+  await act(async () => profile.click());
   await act(async () => { await Promise.resolve(); });
-  expect(host.querySelector('[aria-label="Session usage"]')).not.toBeNull();
+  expect(host.querySelector('[aria-label="Session profile"] [aria-label="Session usage"]')).not.toBeNull();
+  expect(host.querySelector('[aria-label="Session profile"] .hs-profile-name')?.textContent).toBe('Claude Code');
+  expect(host.textContent).toContain('Not attached in this window yet.');
   expect(host.querySelector('[data-terminal="r1"]')).not.toBeNull();
-  expect(harnessApi.appCounters).toHaveBeenCalled();
-
-  // The focused pane's body squeezed to no height in a visible window: its terminal goes, and so do the reads
-  slotHeight = 0;
-  await act(async () => { resizes.forEach(notify => notify()); });
-  expect(host.querySelector('[data-terminal="r1"]')).toBeNull();
-  vi.mocked(harnessApi.appCounters).mockClear();
   await act(async () => { await vi.advanceTimersByTimeAsync(20_000); });
   expect(harnessApi.appCounters).not.toHaveBeenCalled();
 
-  // Back on screen: read at once, then every 10 s
+  // The focused pane's body squeezed to no height in a visible window: its terminal goes, and comes back
+  slotHeight = 0;
+  await act(async () => { resizes.forEach(notify => notify()); });
+  expect(host.querySelector('[data-terminal="r1"]')).toBeNull();
   slotHeight = 400;
   await act(async () => { resizes.forEach(notify => notify()); intersections.forEach(notify => notify()); });
   expect(host.querySelector('[data-terminal="r1"]')).not.toBeNull();
-  expect(harnessApi.appCounters).toHaveBeenCalledTimes(1);
-  await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
-  expect(harnessApi.appCounters).toHaveBeenCalledTimes(2);
+  expect(harnessApi.appCounters).not.toHaveBeenCalled();
 });

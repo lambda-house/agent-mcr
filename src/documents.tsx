@@ -16,6 +16,7 @@ import { slackPanes } from './components/SlackView';
 import { emptyPane } from './components/PanesView';
 import { PANES_VIEWS } from './sessionsLayout';
 import { appSettingsTabs } from './components/SettingsTabs';
+import AllSessionStats from './components/AllSessionStats';
 
 // Agent MCR's own part of the window, as a plugin: the Sessions surface and
 // its views (Live, Past: the journal, Integrations), the panels of Board and
@@ -84,6 +85,8 @@ export const documentsPlugin: Plugin = {
       api.contribute('workbench:surface', { id: 'documents', label: 'Documents', icon: <FileText size={13} />, keepMounted: false, order: 10, render: () => <Documents /> });
     } else {
       api.contribute('workbench:surface', { id: 'sessions', label: 'Sessions', icon: <Activity size={13} />, order: 20, render: () => <Sessions /> });
+      // The app-wide counters, left of Settings on every view (MCR-495)
+      api.contribute('workbench:window-tool', { id: 'all-session-stats', order: 10, render: () => <AllSessionStats /> });
       for (const view of sessionViews) api.contribute('workbench:view', view);
       // Live shows any panel, Board's too; Integrations Slack's. Both have the empty pane that asks for one
       for (const view of PANES_VIEWS) {

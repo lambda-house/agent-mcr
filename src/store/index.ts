@@ -58,6 +58,8 @@ export interface AppState {
   settingsOpen: boolean;
   /** The command palette is showing. Not persisted. */
   paletteOpen: boolean;
+  /** The All session stats popover of the top bar is showing (MCR-495). Not persisted. */
+  allStatsOpen: boolean;
 
   // Find in document
 
@@ -76,6 +78,7 @@ export interface AppState {
   setStatusBarPinned: (pinned: boolean) => void;
   setSettingsOpen: (open: boolean) => void;
   setPaletteOpen: (open: boolean) => void;
+  setAllStatsOpen: (open: boolean) => void;
   setLiveList: (change: (prefs: LiveListPrefs) => LiveListPrefs) => void;
 
   // Appearance
@@ -136,6 +139,7 @@ export const useStore = create<AppState>()(
       // Modal state
       settingsOpen: false,
       paletteOpen: false,
+      allStatsOpen: false,
 
       
       // ============================================================
@@ -165,6 +169,7 @@ export const useStore = create<AppState>()(
       setSurface: (surface) => set({ surface }),
       setSettingsOpen: (open) => set({ settingsOpen: open }),
       setPaletteOpen: (open) => set({ paletteOpen: open }),
+      setAllStatsOpen: (open) => set({ allStatsOpen: open }),
 
 
       setLiveList: (change) => set((state) => ({ liveList: change(state.liveList) })),

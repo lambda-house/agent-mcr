@@ -1,12 +1,13 @@
 import { basename as base, isAbsolutePath } from '../utils/paths';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, ArrowRight, BarChart3, BellRing, Brain, Check, ChevronDown, ChevronRight, Copy, CornerDownRight, Eye, EyeOff, Folder, FolderOpen, FolderPlus, GitCompare, History, Link2, ListTree, MoreHorizontal, Network, Palette, Play, Plus, Radar, RotateCw, Search, SquareDashed, Terminal, Unlink, X } from 'lucide-react';
+import { ArrowLeft, ArrowRight, BellRing, Brain, Check, ChevronDown, ChevronRight, Copy, CornerDownRight, Eye, EyeOff, Folder, FolderOpen, FolderPlus, GitCompare, History, IdCard, Link2, ListTree, MoreHorizontal, Network, Palette, Play, Plus, Radar, RotateCw, Search, SquareDashed, Terminal, Unlink, X } from 'lucide-react';
 import { Button, Dialog, Menu, keepSame } from '@lambda-house/ui';
 import { LayoutView, Pane, PaneMenu, PaneTitle, ShellTools, closeLeaf, findLeaf, leaves as leavesOf, splitLeaf, usePaneTypes, type Layout, type LayoutNode, type PaneContext, type PaneRef, type PaneType } from '@lambda-house/workbench';
 import TerminalPane, { keep } from './TerminalPane';
 import type { AskSetup } from './TaskCopyDialog';
 import AgentMark from './AgentMark';
-import SessionStats from './SessionStats';
+import SessionProfile from './SessionProfile';
+import { readSidePane, saveSidePane, saveUsageOpen, type SidePane } from '../utils/sidePane';
 import ChangesPane from './ChangesPane';
 import { DocumentsPane } from './SessionDocuments';
 import CockpitPanel, { SessionBoard, useCockpit } from './CockpitPanel';
@@ -76,7 +77,6 @@ const rowUsesClock = (h: Hosted, session?: Session) => {
 };
 
 /** The pane beside a terminal */
-type SidePane = '' | 'usage' | 'changes' | 'documents';
 
 interface Action { label: string; icon: React.ReactNode; run: () => void; title?: string; disabled?: boolean }
 /** An agent's name in a menu, with its channel when it is not stable (features.rs: a badge, never a switch) */
@@ -279,7 +279,8 @@ function useOnScreen(ref: React.RefObject<HTMLElement | null>, watching: boolean
 
 /**
  * A session pane's body: the terminal attaches only while the body is on screen with some size.
- * The panes beside it are told the same, so they read nothing while it is clipped (review 18379).
+ * The panes beside it are told the same, so they can read nothing while it is clipped (review 18379;
+ * the Usage pane's app counters did, until they moved to the top bar in MCR-495).
  */
 function PaneBody({ watching, terminal, children }: { watching: boolean; terminal: () => React.ReactNode; children: (onScreen: boolean) => React.ReactNode }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -426,24 +427,19 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     setColouring('');
     setLiveList(p => { const colours = colourSession(p.colours, h, colour); return colours === p.colours ? p : { ...p, colours }; });
   };
-  // The pane beside the terminal, usage, changes (MCR-176) or documents, or none: this viewer's preference.
-  // 'hs-stats' is the older key, from when usage was the only one; 'hs-changes-tab' is from when
-  // the documents were a tab of the Changes pane.
-  const [side, setSide] = useState<SidePane>(() => {
-    try {
-      const kept = localStorage.getItem('hs-side');
-      if (kept === 'changes' && localStorage.getItem('hs-changes-tab') === 'documents') return 'documents';
-      if (kept === 'usage' || kept === 'changes' || kept === 'documents' || kept === '') return kept;
-      return localStorage.getItem('hs-stats') === '1' ? 'usage' : '';
-    } catch { return ''; }
-  });
+  // The pane beside the terminal, profile (with usage, MCR-495), changes (MCR-176) or documents, or none,
+  // and whether Usage is unfolded in the profile: this viewer's preference. `readSidePane` reads the older values.
+  const [kept] = useState(() => { try { return readSidePane(localStorage); } catch { return { side: '' as SidePane, usageOpen: true }; } });
+  const [side, setSide] = useState<SidePane>(kept.side);
+  const [usageOpen, setUsageOpen] = useState(kept.usageOpen);
   const toggleSide = (pane: Exclude<SidePane, ''>) => setSide(open => {
     const next = open === pane ? '' : pane;
-    try { localStorage.setItem('hs-side', next); } catch { /* not kept */ }
+    try { saveSidePane(localStorage, next); } catch { /* not kept */ }
     return next;
   });
-  const stats = side === 'usage';
-  const toggleStats = () => toggleSide('usage');
+  const openUsage = (open: boolean) => { setUsageOpen(open); try { saveUsageOpen(localStorage, open); } catch { /* not kept */ } };
+  const stats = side === 'profile';
+  const toggleStats = () => toggleSide('profile');
   const toggleChanges = () => toggleSide('changes');
   const toggleDocuments = () => toggleSide('documents');
   // Sessions to forget after exit and any report acknowledgement. The value says whether the pane was cleared.
@@ -1691,7 +1687,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                     <div className="hs-pane-tools">
                       <Button variant="ghost" size="xs" icon={<GitCompare size={13}/>} aria-pressed={side === 'changes'} title="This session's git work tree: branch, commits, uncommitted work and diffs (read only)" onClick={toggleChanges}>Changes</Button>
                       <Button variant="ghost" size="xs" icon={<Brain size={13}/>} aria-pressed={side === 'documents'} title="The memory notes of this session's folder, then its CLAUDE.md, AGENTS.md, rules, plans and skills" onClick={toggleDocuments}>Memory</Button>
-                      <Button variant="ghost" size="xs" icon={<BarChart3 size={13}/>} aria-pressed={stats} title="Tokens, context size, tools and skills of this session" onClick={toggleStats}>Usage</Button>
+                      <Button variant="ghost" size="xs" icon={<IdCard size={13}/>} aria-pressed={stats} title="The profile this session was started with, and its usage: tokens, context size, tools and skills" onClick={toggleStats}>Profile</Button>
                       {paneTools?.({ leafId: node.id, multiPane, controller })}
                       <PaneMenu/>
                     </div>
@@ -1729,8 +1725,8 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                       const selectedPane = selected === h.id && focusedItem?.kind === 'session' && focusedItem.id === h.id;
                       return <TerminalPane key={h.id} id={h.id} name={sessionLabel(h)} active={active} newLineOnShiftEnter={newLineOnShiftEnter(h)} focusOnMount={selectedPane && !(cardKeeps && isSupervisor(h))} onQuit={() => quit(h)} isSession={isSession} onSession={follow} onEnded={followEnded} needs={needsOf(h.id)} onNeed={followNeed} references={referencesOf(h.cwd)} focusAt={selectedPane && linked?.id === h.id ? linked.at : undefined} onFocused={() => setLinked(l => l?.id === h.id ? null : l)} ask={askSetup(h)}/>;
                     }}>
-                      {onScreen => <>
-                        {!parked && stats && isFocused && <SessionStats session={h} active={active} onScreen={onScreen} all={{ hosted, data: metrics, label: sessionLabel, onSession: select }}/>}
+                      {() => <>
+                        {!parked && stats && isFocused && <SessionProfile session={h} active={active} profiles={status?.agentProfiles} usageOpen={usageOpen} onUsageOpen={openUsage} all={{ hosted, data: metrics, label: sessionLabel, onSession: select }}/>}
                         {!parked && side === 'changes' && isFocused && <ChangesPane session={h} active={active} hint={indexedSession(h, metrics)?.cwd}/>}
                         {!parked && side === 'documents' && isFocused && <DocumentsPane folder={h.cwd} active={active}/>}
                       </>}
