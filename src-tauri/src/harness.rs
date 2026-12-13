@@ -2330,7 +2330,7 @@ struct Asked {
 
 /// This program's path, as it stands in the hook commands Codex is given.
 fn this_program() -> String {
-    std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default()
+    crate::peer::current_exe().map(|p| p.display().to_string()).unwrap_or_default()
 }
 
 /// The state of a session whose process ended. Kept in the store, so that
@@ -6596,7 +6596,7 @@ impl Harness {
             }
         }
         let assigner = req["by"].as_str().unwrap_or("").to_string();
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?.display().to_string();
+        let exe = crate::peer::current_exe().map_err(|e| e.to_string())?.display().to_string();
         // Asked once for the launch: the files and the command line agree (MCR-246)
         let memory = self.memory.on();
         for (name, content) in agent.files(&exe, supervisor, memory) {
@@ -6791,7 +6791,7 @@ impl Harness {
         // this program, the session's temporary folder. One that is not
         // would name another path there (review of 603d5fd)
         if let Some(own) = &endpoint_home {
-            let program = std::env::current_exe().map_err(|e| e.to_string())?;
+            let program = crate::peer::current_exe().map_err(|e| e.to_string())?;
             let paths = [("Agent MCR's config folder", Some(self.dir.as_path())), ("the endpoint home", Some(own.as_path())), ("Agent MCR's program", Some(program.as_path())), ("the session's temporary folder", tmp.as_ref().map(|made| made.path.as_path()))];
             if let Some((what, path)) = paths.iter().find_map(|(what, path)| path.filter(|p| p.to_str().is_none()).map(|p| (what, p))) {
                 return Err(format!("{what} ({}) has a name that is not text, so this session is not started on an endpoint. Start it without an endpoint", path.display()));
@@ -7625,7 +7625,7 @@ impl Harness {
         let how = if tools {
             format!("Read it with the read_inbox tool of the {AGENT_SERVER} MCP server. If it asks something, answer with the reply tool")
         } else {
-            let exe = std::env::current_exe().map(|p| sh(&p.display().to_string())).unwrap_or_else(|_| "agent-mcr".into());
+            let exe = crate::peer::current_exe().map(|p| sh(&p.display().to_string())).unwrap_or_else(|_| "agent-mcr".into());
             format!(
                 "This session has no {AGENT_SERVER} tools loaded, so read it with this shell command: {exe} --harness-tool read_inbox . \
                  If it asks something, answer with: {exe} --harness-tool reply '{{\"message\":\"<id>\",\"text\":\"<your answer>\"}}'"
@@ -9739,7 +9739,7 @@ impl Harness {
                 "version": crate::upgrade::version(),
                 // Which program file it runs: the app restarts another build (MCR-251 S3)
                 "build": crate::upgrade::build(),
-                "exe": std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(),
+                "exe": crate::peer::current_exe().map(|p| p.display().to_string()).unwrap_or_default(),
                 // Every launch carries the ladder's guards (MCR-407): what the
                 // gate of every client of this build asks (`launch_gate`)
                 "ladder": crate::agents::envelope::LADDER,
@@ -10503,7 +10503,7 @@ impl Harness {
                     (_, Caller::Outside) if peer.is_this_program() => self.control_at(&req, &under),
                     _ => Err(format!(
                         "Refused: only the Agent MCR app manages sessions, and only the copy that started this service ({}). After switching builds or moving the app, restart the background units",
-                        std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default()
+                        crate::peer::current_exe().map(|p| p.display().to_string()).unwrap_or_default()
                     )),
                 }
             };
@@ -13097,7 +13097,7 @@ mod tests {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             use portable_pty::{native_pty_system, CommandBuilder, PtySize};
-            let exe = std::env::current_exe().unwrap();
+            let exe = crate::peer::current_exe().unwrap();
             let find_probe = || {
                 let mut candidates = Vec::new();
                 if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
@@ -19435,7 +19435,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             return;
         }
-        let out = std::process::Command::new(std::env::current_exe().unwrap()).args([NAME, "--exact", "--test-threads=1"]).env(FRESH, "1").output().unwrap();
+        let out = std::process::Command::new(crate::peer::current_exe().unwrap()).args([NAME, "--exact", "--test-threads=1"]).env(FRESH, "1").output().unwrap();
         let said = String::from_utf8_lossy(&out.stdout);
         assert!(out.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
     }
@@ -20313,7 +20313,7 @@ mod tests {
         // The client in a process of its own, with the same home as the
         // service: its own lookup finds the conversation there, where an
         // earlier client added the `agent` the schema refuses (review round 7, P2-6)
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
+        let child = std::process::Command::new(crate::peer::current_exe().unwrap())
             .args(["--exact", "harness::tests::supervisor_resume_client_child", "--nocapture", "--test-threads=1"])
             .env("HOME", &home)
             .env("AGENT_MCR_HARNESS", &path)

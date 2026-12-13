@@ -23,6 +23,8 @@ pub enum Fault {
 /// its leader exited with success
 #[derive(Debug)]
 pub struct Ran {
+    // Read only by codex_sockets, a macOS module
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub success: bool,
     pub out: String,
 }

@@ -977,7 +977,7 @@ impl Runner {
                 "version": crate::upgrade::version(),
                 // Which program file it runs (MCR-251 S3): another build of the same version differs
                 "build": crate::upgrade::build(),
-                "exe": std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(),
+                "exe": crate::peer::current_exe().map(|p| p.display().to_string()).unwrap_or_default(),
             })),
             "spawn" => {
                 let spawn: SpawnRequest = serde_json::from_value(req.clone()).map_err(|e| e.to_string())?;
@@ -1560,7 +1560,7 @@ pub fn unit_is_ours(socket: &Path, unit: &Unit, pid: Option<i32>) -> bool {
     }
     #[cfg(target_os = "macos")]
     {
-        let (Ok(exe), Some(plist)) = (std::env::current_exe(), plist_path(unit)) else { return false };
+        let (Ok(exe), Some(plist)) = (crate::peer::current_exe(), plist_path(unit)) else { return false };
         let content = launch_agent_plist(unit, &exe, &socket.with_extension("log"));
         // SAFETY: getuid has no preconditions
         let service = format!("gui/{}/{}", unsafe { libc::getuid() }, unit.label);
@@ -1810,7 +1810,7 @@ pub fn launch_agent_plist(unit: &Unit, exe: &Path, log: &Path) -> String {
 
 #[cfg(target_os = "macos")]
 fn start(socket: &Path, unit: &Unit) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = crate::peer::current_exe().map_err(|e| e.to_string())?;
     let log = socket.with_extension("log");
     let home = dirs::home_dir().ok_or("Home directory unavailable")?;
     let agents = home.join("Library/LaunchAgents");
@@ -1843,7 +1843,7 @@ fn start(socket: &Path, unit: &Unit) -> Result<(), String> {
 #[cfg(all(unix, not(target_os = "macos")))]
 fn start(socket: &Path, unit: &Unit) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = crate::peer::current_exe().map_err(|e| e.to_string())?;
     if let Some(dir) = socket.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
@@ -1871,7 +1871,7 @@ fn start(socket: &Path, unit: &Unit) -> Result<(), String> {
         CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS,
     };
     let _ = unit.label;
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = crate::peer::current_exe().map_err(|e| e.to_string())?;
     if let Some(dir) = socket.parent() {
         ipc::private_dir(dir)?;
     }
@@ -2800,7 +2800,7 @@ mod tests {
     fn an_ended_session_gives_back_every_descriptor() {
         const PROBE: &str = "AMCR_FD_PROBE";
         if std::env::var_os(PROBE).is_none() {
-            let out = std::process::Command::new(std::env::current_exe().unwrap())
+            let out = std::process::Command::new(crate::peer::current_exe().unwrap())
                 .args(["runner::tests::an_ended_session_gives_back_every_descriptor", "--exact", "--test-threads=1", "--nocapture"])
                 .env(PROBE, "1")
                 .output()

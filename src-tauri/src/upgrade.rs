@@ -22,7 +22,7 @@ static BUILD: OnceLock<Option<String>> = OnceLock::new();
 /// another stamp; a copy of the same file too, which costs one needless
 /// restart and nothing else.
 pub fn build() -> Option<String> {
-    BUILD.get_or_init(|| std::env::current_exe().ok().and_then(|exe| stamp_of(&exe))).clone()
+    BUILD.get_or_init(|| crate::peer::current_exe().ok().and_then(|exe| stamp_of(&exe))).clone()
 }
 
 pub fn stamp_of(path: &Path) -> Option<String> {
@@ -167,7 +167,7 @@ impl Units for Real<'_> {
         crate::runner::Client::connect_with_timeout(&socket, std::time::Duration::from_secs(3)).and_then(|mut c| c.call(json!({"op": "hello"}))).ok()
     }
     fn service_facts(&self, hello: &Value) -> Facts {
-        let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+        let exe = crate::peer::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
         let socket = crate::harness::socket(self.dir);
         let pid = hello["pid"].as_i64().map(|p| p as i32);
         Facts {

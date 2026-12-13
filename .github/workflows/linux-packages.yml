@@ -1,0 +1,88 @@
+name: Linux packages
+
+# Builds the .deb from a pull request's head and smoke-tests
+# it with packaging/linux/build-and-smoke.sh, the very script the release
+# workflow's build-linux job runs on a tag, so a mistake there shows here and
+# not in the middle of a release. It runs on a pull request that touches the
+# release workflow, this file, packaging, VERSION or the version scripts,
+# the Tauri configuration, or an input that decides the package, and by hand
+# (workflow_dispatch). Source code is not in the list: ci.yml's check job
+# builds and tests the frontend and the Rust code on Linux on every pull
+# request.
+#
+# It never publishes, attests or touches the tap: its token can only read the
+# repository, it uses no secret and no environment, and its only output is a
+# workflow artifact kept 3 days. `pull_request`, never `pull_request_target`:
+# a pull request from a fork runs with that read-only token and no secret.
+#
+# Every action is pinned by full commit SHA, its release in the comment, as
+# in release.yml.
+on:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .github/workflows/linux-packages.yml
+      - packaging/**
+      - VERSION
+      - scripts/release-version.sh
+      - scripts/release-version.mjs
+      - src-tauri/tauri*.json
+      # They pin @tauri-apps/cli, whose deb bundler makes the package, and the build script tauri.conf.json's beforeBuildCommand runs
+      - package.json
+      - package-lock.json
+      # The Linux dependencies, and the build script
+      - src-tauri/Cargo.toml
+      - src-tauri/Cargo.lock
+      - src-tauri/build.rs
+      # The icons go into the package
+      - src-tauri/icons/**
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: linux-packages-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  packages:
+    # The runner release.yml builds on: standard, free in a public
+    # repository; never a larger, billed one
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The pull request's head, not GitHub's merge of it into main
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      # No caches, as in release.yml (review 17714 P3-2)
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: lts/*
+          package-manager-cache: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master of 2026-11-15
+        with:
+          toolchain: stable
+
+      - run: npm ci
+
+      # The version is the one VERSION says
+      - name: Build the .deb and smoke-test it
+        run: packaging/linux/build-and-smoke.sh --out out
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-packages
+          path: out/
+          if-no-files-found: error
+          retention-days: 3

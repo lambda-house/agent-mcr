@@ -1840,7 +1840,7 @@ pub mod tests {
     #[test]
     fn the_plain_git_control_ignores_inherited_git_variables() {
         let elsewhere = tempfile::tempdir().unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let output = std::process::Command::new(crate::peer::current_exe().unwrap())
             .args([
                 "--exact",
                 "worktrees::tests::a_hook_registered_in_configuration_runs_at_no_lifecycle_step",

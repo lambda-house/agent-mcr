@@ -1,17 +1,17 @@
 name: Release
 
-# A tag vYYYYMM.DD.N builds the macOS preview and the Windows
-# installer (MCR-278) and, once the owner approves it in the GitHub
+# A tag vYYYYMM.DD.N builds the macOS preview, the Windows
+# installer (MCR-278) and the Linux .deb and, once the owner approves it in the GitHub
 # environment `release`, signs the macOS app with the Developer ID, has Apple
-# notarize it (MCR-9), publishes its disk image and the installer as one
-# GitHub pre-release and updates the cask in lambda-house/homebrew-tap
+# notarize it (MCR-9), publishes its disk image, the installer and the .deb
+# as one GitHub pre-release and updates the cask in lambda-house/homebrew-tap
 # (MCR-251; design in Jira MCR-251 comments 17701, 17705 and 17707, review
 # 17714). Nothing here runs on a branch push or a pull request.
 #
 # The tag alone decides nothing: `check` refuses to go on unless `release`
 # exists with a required reviewer and accepts tags v* only (GitHub would
-# otherwise create it, unprotected, at the publish job's first use), neither
-# build holds a write token or a certificate, `publish` needs both builds (a
+# otherwise create it, unprotected, at the publish job's first use), no build
+# holds a write token or a certificate, `publish` needs every build (a
 # failed one publishes nothing), and `publish`, which holds the write token,
 # the OIDC token and that environment's secrets (the Developer ID
 # certificate, the notary key and the tap's deploy key), waits for the
@@ -182,10 +182,71 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # The .deb, unsigned, for x86_64. No AppImage: the runner and the harness
+  # service know the app by its program path, which an AppImage changes at
+  # each start, and Tauri would fetch linuxdeploy unpinned (review of PR #121)
+  build-linux:
+    needs: check
+    # The oldest standard runner Tauri's WebKitGTK 4.1 builds on: what is
+    # built against its glibc (2.35) also runs on later ones. Free in a
+    # public repository; never a larger, billed one (17707)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    # It compiles third-party code (npm, cargo): no write token, no OIDC, no secret
+    permissions:
+      contents: read
+    # The .deb's checksum, as this job itself says it: `publish` compares the
+    # artifact with it
+    outputs:
+      sha256: ${{ steps.sums.outputs.sha256 }}
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      # No caches, as in `build` (review 17714 P3-2)
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: lts/*
+          package-manager-cache: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master of 2026-11-15
+        with:
+          toolchain: stable
+
+      - run: npm ci
+
+      # The same script .github/workflows/linux-packages.yml runs on pull
+      # requests: it builds the .deb, names it, writes SHA256SUMS, checks it,
+      # then installs it with apt in a fresh Ubuntu 22.04 container pinned by
+      # digest, checks that every library it links is found, and removes it.
+      # The app is never started.
+      - name: Build the .deb and smoke-test it
+        run: packaging/linux/build-and-smoke.sh --version "${TAG#v}" --out out
+
+      - name: Say the .deb's checksum as this job's output
+        id: sums
+        run: echo "sha256=$(cut -d ' ' -f 1 out/SHA256SUMS)" >> "$GITHUB_OUTPUT"
+
+      # Kept as long as the disk image: the same 7 days (review 17716 P3-4)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-linux
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
-    # Both builds or nothing: a failed or cancelled one skips this job, and
-    # the artifact check below wants both files
-    needs: [build, build-windows]
+    # Every build or nothing: a failed or cancelled one skips this job, and
+    # the artifact checks below want all of them
+    needs: [build, build-windows, build-linux]
     # macOS, because codesign, notarytool and stapler exist nowhere else
     # (MCR-9). The standard arm64 runner, never a larger, billed one (17707)
     runs-on: macos-26
@@ -257,15 +318,25 @@ jobs:
             *) other "it is a draft that was never published, or the tag has more than one release" ;;
           esac
           dmg="Agent-MCR_${version}_universal.dmg" setup="Agent-MCR_${version}_x64-setup.exe"
+          deb="Agent-MCR_${version}_amd64.deb"
+          # Exactly these files and no other: a file uploaded beside them
+          # would be neither in the list nor checked (review of PR #121, P2-3)
+          if ! assets=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.assets[].name'); then
+            echo "::error::Could not ask GitHub for the files of the release $TAG. Re-run this job."
+            exit 1
+          fi
+          want=$(printf '%s\n' "$dmg" "$setup" "$deb" SHA256SUMS | LC_ALL=C sort)
+          [ "$(LC_ALL=C sort <<<"$assets")" = "$want" ] || other "it holds other files than $dmg, $setup, $deb and SHA256SUMS"
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir out \
-            --pattern "$dmg" --pattern "$setup" --pattern SHA256SUMS || other "it does not hold $dmg, $setup and SHA256SUMS"
-          # The whole list, byte for byte, as this job writes it: the two
+            --pattern "$dmg" --pattern "$setup" --pattern "$deb" --pattern SHA256SUMS ||
+            other "it does not hold $dmg, $setup, $deb and SHA256SUMS"
+          # The whole list, byte for byte, as this job writes it: the three
           # names in this order and nothing else. `shasum --check` alone
           # would pass a list cut off after its first line (review 17981, 4)
-          (cd out && shasum -a 256 -- "$dmg" "$setup" | cmp -s - SHA256SUMS) || other "its SHA256SUMS is not the list of $dmg and $setup, or its files are not the ones the list names"
+          (cd out && shasum -a 256 -- "$dmg" "$setup" "$deb" | cmp -s - SHA256SUMS) || other "its SHA256SUMS is not the list of $dmg, $setup and $deb, or its files are not the ones the list names"
           # The list is attested too, so the names its checksums stand under
           # are this workflow's, not only the files' bytes
-          for file in "$dmg" "$setup" SHA256SUMS; do
+          for file in "$dmg" "$setup" "$deb" SHA256SUMS; do
             gh attestation verify "out/$file" --repo "$GITHUB_REPOSITORY" \
               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
               --source-ref "refs/tags/$TAG" --source-digest "$GITHUB_SHA" > /dev/null || other "this workflow did not attest its $file at this tag's commit"
@@ -285,14 +356,21 @@ jobs:
           name: release-windows
           path: builds/windows
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.release.outputs.published != 'true'
+        with:
+          name: release-linux
+          path: builds/linux
+
       # Each artifact holds its one file and a SHA256SUMS of one line naming
       # it, with the checksum its build job gave as its output: an artifact
       # another job of this run put in its place is refused (review of 0bc296d, 5)
-      - name: The artifacts are the app and the installer their SHA256SUMS name, and nothing else
+      - name: The artifacts are the app, the installer and the .deb their SHA256SUMS name, and nothing else
         if: steps.release.outputs.published != 'true'
         env:
           MACOS_SHA256: ${{ needs.build.outputs.sha256 }}
           WINDOWS_SHA256: ${{ needs.build-windows.outputs.sha256 }}
+          LINUX_SHA256: ${{ needs.build-linux.outputs.sha256 }}
         run: |
           version=${TAG#v}
           expect() {
@@ -318,6 +396,7 @@ jobs:
           }
           expect builds/macos "Agent-MCR_${version}_universal.app.tar" "$MACOS_SHA256"
           expect builds/windows "Agent-MCR_${version}_x64-setup.exe" "$WINDOWS_SHA256"
+          expect builds/linux "Agent-MCR_${version}_amd64.deb" "$LINUX_SHA256"
 
           # The archive holds the app and nothing beside it. tar refuses `..`
           # and a path through a link by itself; the app has no links at all
@@ -404,14 +483,16 @@ jobs:
             fi
           done
 
-      # The release gets both files and one SHA256SUMS, macOS first
-      - name: Put the disk image and the installer together
+      # The release gets the three files and one SHA256SUMS: macOS, Windows,
+      # then the .deb
+      - name: Put the disk image, the installer and the .deb together
         if: steps.release.outputs.published != 'true'
         run: |
           version=${TAG#v}
           mkdir out
-          mv "signed/Agent-MCR_${version}_universal.dmg" "builds/windows/Agent-MCR_${version}_x64-setup.exe" out/
-          cat signed/SHA256SUMS builds/windows/SHA256SUMS > out/SHA256SUMS
+          mv "signed/Agent-MCR_${version}_universal.dmg" "builds/windows/Agent-MCR_${version}_x64-setup.exe" \
+            "builds/linux/Agent-MCR_${version}_amd64.deb" out/
+          cat signed/SHA256SUMS builds/windows/SHA256SUMS builds/linux/SHA256SUMS > out/SHA256SUMS
           cd out || exit 1
           shasum -a 256 --check --strict SHA256SUMS
 
@@ -421,6 +502,7 @@ jobs:
           subject-path: |
             out/Agent-MCR_*_universal.dmg
             out/Agent-MCR_*_x64-setup.exe
+            out/Agent-MCR_*_amd64.deb
             out/SHA256SUMS
 
       - name: Publish the pre-release
@@ -432,7 +514,7 @@ jobs:
           # This version's section of the changelog leads the notes; a tag without one fails here
           src/packaging/release/changelog-section.sh "$version" src/CHANGELOG.md > section.md
           cat > notes.md <<EOF
-          Agent MCR $version is a preview for Macs with Apple silicon and macOS 26 or later, and for 64-bit Windows 10 (1903 or later) and Windows 11.
+          Agent MCR $version is a preview for Macs with Apple silicon and macOS 26 or later, for 64-bit Windows 10 (1903 or later) and Windows 11, and for 64-bit Linux (x86_64) with glibc 2.35 or later, such as Ubuntu 22.04 and Debian 12.
 
           ## What changed in $version
 
@@ -458,11 +540,17 @@ jobs:
 
           The Windows build is an earlier preview than the macOS one. The release workflow installs and uninstalls it silently on GitHub's Windows runner, but this build has not been validated on a real Windows machine.
 
-          ## Both
+          ## Linux (preview)
+
+          On Debian, Ubuntu and their derivatives, download \`Agent-MCR_${version}_amd64.deb\` below and install it with \`sudo apt install ./Agent-MCR_${version}_amd64.deb\`; apt brings WebKitGTK and GTK if they are missing. It does not update itself: install the next release's .deb the same way. The vault keeps its secrets in the desktop's Secret Service, such as GNOME Keyring, which must be running.
+
+          The Linux build is an earlier preview than the macOS one. The release workflow installs the .deb in a clean Ubuntu 22.04 container and removes it again, but this build has not been validated on a Linux desktop.
+
+          ## All
 
           Agent MCR runs Claude Code or Codex, which you install on their own.
 
-          \`SHA256SUMS\` lists both files' checksums (on Windows, \`Get-FileHash Agent-MCR_${version}_x64-setup.exe\` in PowerShell shows the installer's), and \`gh attestation verify <file> --repo lambda-house/agent-mcr --signer-workflow lambda-house/agent-mcr/.github/workflows/release.yml\` checks that this repository's release workflow built it. What changed is in [CHANGELOG.md](https://github.com/lambda-house/agent-mcr/blob/v${version}/CHANGELOG.md).
+          \`SHA256SUMS\` lists every file's checksum (on Linux, \`sha256sum --check --ignore-missing SHA256SUMS\` checks the ones you downloaded; on Windows, \`Get-FileHash Agent-MCR_${version}_x64-setup.exe\` in PowerShell shows the installer's), and \`gh attestation verify <file> --repo lambda-house/agent-mcr --signer-workflow lambda-house/agent-mcr/.github/workflows/release.yml\` checks that this repository's release workflow built it. What changed is in [CHANGELOG.md](https://github.com/lambda-house/agent-mcr/blob/v${version}/CHANGELOG.md).
           EOF
           gh release create "$TAG" out/* --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
             --title "Agent MCR $version (preview)" --notes-file notes.md

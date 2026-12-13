@@ -172,6 +172,8 @@ mod tests {
             ("release.yml", include_str!("../../.github/workflows/release.yml")),
             ("windows-installer.yml", include_str!("../../.github/workflows/windows-installer.yml")),
             ("build-and-smoke.ps1", include_str!("../../packaging/windows/build-and-smoke.ps1")),
+            ("linux-packages.yml", include_str!("../../.github/workflows/linux-packages.yml")),
+            ("build-and-smoke.sh", include_str!("../../packaging/linux/build-and-smoke.sh")),
             ("package.json", include_str!("../../package.json")),
             ("rebuild.sh", include_str!("../../scripts/rebuild.sh")),
         ] {

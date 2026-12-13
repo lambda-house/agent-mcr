@@ -185,7 +185,7 @@ pub fn install_for(latest: &str, installed: &str) -> &'static crate::agent_insta
 /// Homebrew replaced this app's program file since it started: another
 /// file at its path, there whole (a missing one is not yet replaced)
 pub fn replaced() -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
+    let Ok(exe) = crate::peer::current_exe() else { return false };
     match (crate::upgrade::stamp_of(&exe), crate::upgrade::build()) {
         (Some(now), Some(started)) => now != started,
         _ => false,

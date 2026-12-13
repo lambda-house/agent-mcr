@@ -277,7 +277,7 @@ pub async fn harness_status() -> Result<Value, String> {
         let hello = runner::ensure(&socket()?)?;
         let service_info = harness::ensure(&config_dir()?)?;
         let home = dirs::home_dir().map(|h| h.display().to_string()).unwrap_or_default();
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?.display().to_string();
+        let exe = crate::peer::current_exe().map_err(|e| e.to_string())?.display().to_string();
         // What the user runs once to give an outside agent the supervisor tools
         let supervisor = format!("claude mcp add --scope user agent-mcr-supervisor -- '{}' --supervise", exe.replace('\'', "'\\''"));
         let settings = service(json!({"op": "settings"}))?;

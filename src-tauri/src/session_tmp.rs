@@ -160,7 +160,7 @@ mod at {
     pub fn private(st: &libc::stat) -> bool {
         // SAFETY: geteuid has no preconditions
         let me = unsafe { libc::geteuid() };
-        st.st_mode & libc::S_IFMT == libc::S_IFDIR && st.st_uid == me && st.st_mode as u32 & 0o077 == 0
+        st.st_mode & libc::S_IFMT == libc::S_IFDIR && st.st_uid == me && st.st_mode & 0o077 == 0
     }
 
     /// The sessions' root, opened without following a link and checked

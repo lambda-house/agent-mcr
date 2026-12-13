@@ -10,7 +10,7 @@ pub struct AnalysisState(pub Arc<Service>);
 #[tauri::command]
 pub fn analysis_access(state: State<'_, AnalysisState>) -> Value {
     let mut status = state.0.status();
-    status["executable"] = serde_json::json!(std::env::current_exe().ok());
+    status["executable"] = serde_json::json!(crate::peer::current_exe().ok());
     status
 }
 #[tauri::command]

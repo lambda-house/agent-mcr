@@ -394,7 +394,7 @@ mod platform {
 
     /// The notification centre raises an exception in a process outside an app bundle
     fn bundled() -> bool {
-        std::env::current_exe().ok().is_some_and(|p| p.to_string_lossy().contains(".app/Contents/MacOS/"))
+        crate::peer::current_exe().ok().is_some_and(|p| p.to_string_lossy().contains(".app/Contents/MacOS/"))
     }
 
     pub struct Ivars {

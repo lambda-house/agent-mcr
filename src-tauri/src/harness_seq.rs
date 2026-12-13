@@ -1864,7 +1864,7 @@ mod tests {
         use std::process::{Command, Stdio};
         let d = crate::ipc::test_socket_dir(&format!("mcr-own-{}", crate::runner::random_id()));
         std::fs::create_dir_all(&d).unwrap();
-        let child = || Command::new(std::env::current_exe().unwrap()).args(["--exact", "harness::seq::tests::owner_child_process", "--nocapture", "--test-threads=1"]).env("MCR_SEQ_OWNER_DIR", &d).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        let child = || Command::new(crate::peer::current_exe().unwrap()).args(["--exact", "harness::seq::tests::owner_child_process", "--nocapture", "--test-threads=1"]).env("MCR_SEQ_OWNER_DIR", &d).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
         let read_until = |c: &mut std::process::Child| {
             let out = c.stdout.take().unwrap();
             BufReader::new(out).lines().map_while(Result::ok).find_map(|l| l.find("MCR-SEQ").map(|at| l[at..].to_string())).unwrap_or_default()
