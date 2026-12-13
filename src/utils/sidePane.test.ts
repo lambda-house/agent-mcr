@@ -10,8 +10,8 @@ const store = (values: Record<string, string> = {}) => {
 describe('the pane beside the terminal, as kept (MCR-495)', () => {
   it('opens Profile with Usage unfolded for a viewer who had the Usage pane open', () => {
     expect(readSidePane(store({ 'hs-side': 'usage' }))).toEqual({ side: 'profile', usageOpen: true });
-    // Usage was what they had open, whatever the fold says
-    expect(readSidePane(store({ 'hs-side': 'usage', 'hs-usage': '0' }))).toEqual({ side: 'profile', usageOpen: true });
+    // A fold kept beside it (only a build of MCR-495 before the move wrote one) is the viewer's (review P2)
+    expect(readSidePane(store({ 'hs-side': 'usage', 'hs-usage': '0' }))).toEqual({ side: 'profile', usageOpen: false });
   });
 
   it('reads the key from when Usage was the only pane', () => {
@@ -22,7 +22,8 @@ describe('the pane beside the terminal, as kept (MCR-495)', () => {
   });
 
   it('moves an earlier value once, so a later fold of Usage outlives a reload (review P2)', () => {
-    for (const before of [{ 'hs-side': 'usage' }, { 'hs-stats': '1' }, { 'hs-side': 'usage', 'hs-stats': '1', 'hs-usage': '0' }]) {
+    const earlier: Record<string, string>[] = [{ 'hs-side': 'usage' }, { 'hs-stats': '1' }, { 'hs-side': 'usage', 'hs-stats': '1' }];
+    for (const before of earlier) {
       const s = store(before);
       expect(readSidePane(s)).toEqual({ side: 'profile', usageOpen: true });
       expect(Object.fromEntries(s.held)).toEqual({ 'hs-side': 'profile', 'hs-usage': '1' });
@@ -33,6 +34,10 @@ describe('the pane beside the terminal, as kept (MCR-495)', () => {
       saveSidePane(s, '');
       expect(readSidePane(s)).toEqual({ side: '', usageOpen: false });
     }
+    // A fold a build of MCR-495 kept beside the earlier value is the viewer's, and stays
+    const foldedBefore = store({ 'hs-side': 'usage', 'hs-stats': '1', 'hs-usage': '0' });
+    expect(readSidePane(foldedBefore)).toEqual({ side: 'profile', usageOpen: false });
+    expect(Object.fromEntries(foldedBefore.held)).toEqual({ 'hs-side': 'profile', 'hs-usage': '0' });
     const docs = store({ 'hs-side': 'changes', 'hs-changes-tab': 'documents', 'hs-usage': '0' });
     expect(readSidePane(docs)).toEqual({ side: 'documents', usageOpen: false });
     expect(Object.fromEntries(docs.held)).toEqual({ 'hs-side': 'documents', 'hs-usage': '0' });
@@ -74,7 +79,7 @@ describe('the pane beside the terminal, as kept (MCR-495)', () => {
     const full = { getItem: () => null, setItem: () => { throw new Error('quota'); }, removeItem: () => { throw new Error('quota'); } };
     expect(() => { saveSidePane(full, 'changes'); saveUsageOpen(full, false); }).not.toThrow();
     // An earlier value is still read when the move cannot be written
-    const refusing = { ...store({ 'hs-side': 'usage', 'hs-usage': '0' }), setItem: () => { throw new Error('quota'); } };
+    const refusing = { ...store({ 'hs-side': 'usage' }), setItem: () => { throw new Error('quota'); } };
     expect(readSidePane(refusing)).toEqual({ side: 'profile', usageOpen: true });
   });
 });

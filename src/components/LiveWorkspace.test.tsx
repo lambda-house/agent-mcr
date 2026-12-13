@@ -1929,7 +1929,6 @@ describe('the pane beside the terminal (MCR-176)', () => {
 
   it('opens Profile with Usage unfolded for a viewer who had the Usage pane open, and keeps the fold (MCR-495)', async () => {
     localStorage.setItem('hs-side', 'usage');
-    localStorage.setItem('hs-usage', '0');
     vi.mocked(harnessApi.list).mockResolvedValue([running]);
     await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>));
     await act(async () => rows().find(r => r.textContent?.includes('Fixing tests'))!.querySelector('button')!.click());

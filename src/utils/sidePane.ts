@@ -28,20 +28,22 @@ function legacy(storage: Storage): { side: SidePane; usageOpen?: true } | null {
 /**
  * The pane to open and whether Usage is unfolded in it. An earlier build's values are moved once (review P2):
  * `usage` (the Usage pane before MCR-495) and `hs-stats` at '1' (from when Usage was the only pane) open
- * Profile with Usage unfolded, a `changes` with `hs-changes-tab` at `documents` (from when the documents were
+ * Profile with Usage unfolded (unless `hs-usage` already says folded), a `changes` with `hs-changes-tab` at `documents` (from when the documents were
  * a tab of the Changes pane) opens Memory. The current keys are written and the old ones removed, so a later
  * fold of Usage is what the next start reads. A storage that refuses keeps the move for this window only
  */
 export function readSidePane(storage: Storage): { side: SidePane; usageOpen: boolean } {
   const moved = legacy(storage);
   if (moved) {
+    // A fold kept already (a build of MCR-495 before this move) is the viewer's choice and stays
+    const folded = storage.getItem(USAGE_OPEN_KEY) === '0';
     try {
       storage.setItem(SIDE_KEY, moved.side);
-      if (moved.usageOpen) storage.setItem(USAGE_OPEN_KEY, '1');
+      if (moved.usageOpen && !folded) storage.setItem(USAGE_OPEN_KEY, '1');
       storage.removeItem(LEGACY_STATS_KEY);
       storage.removeItem(LEGACY_CHANGES_TAB_KEY);
     } catch { /* not kept */ }
-    return { side: moved.side, usageOpen: moved.usageOpen ?? storage.getItem(USAGE_OPEN_KEY) !== '0' };
+    return { side: moved.side, usageOpen: !folded };
   }
   const usageOpen = storage.getItem(USAGE_OPEN_KEY) !== '0';
   const kept = storage.getItem(SIDE_KEY);
