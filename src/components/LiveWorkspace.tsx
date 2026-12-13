@@ -440,11 +440,13 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const stats = side === 'profile';
   // A pane's buttons say what that pane shows: the side pane opens beside the focused pane only, so in a split
   // only that one is pressed (review P3). A press moves the focus to its pane before the click lands, so the click
-  // goes by what was pressed at the press: on the other pane it opens there, not closes. A key's click has no press
+  // goes by what was pressed at the press: on the other pane it opens there, not closes. A key's click has no press.
+  // The layout takes the focus in a capture `pointerdown` on the pane (LayoutView), so the press is read in React's
+  // capture phase, which runs at the root, before that listener and its re-render
   const pressedAtDown = useRef<boolean | null>(null);
   const sideButton = (pane: Exclude<SidePane, ''>, open: boolean) => ({
     'aria-pressed': open,
-    onMouseDown: () => { pressedAtDown.current = open; },
+    onPointerDownCapture: () => { pressedAtDown.current = open; },
     onClick: (e: ReactMouseEvent) => {
       const was = e.detail > 0 && pressedAtDown.current !== null ? pressedAtDown.current : open;
       pressedAtDown.current = null;

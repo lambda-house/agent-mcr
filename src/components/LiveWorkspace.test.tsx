@@ -2004,8 +2004,9 @@ describe('panes on the workbench layout', () => {
     const titles = () => [...host.querySelectorAll<HTMLElement>('.hs-pane-title:not(.hs-pane-title--empty)')];
     const tool = (pane: number, name: string) => [...titles()[pane].querySelectorAll<HTMLButtonElement>('.hs-pane-tools button')].find(b => b.textContent === name)!;
     const pressed = (name: string) => titles().map((_, i) => tool(i, name).getAttribute('aria-pressed'));
-    // A press as the mouse makes it: down (which focuses that pane), then the click
+    // A press as the mouse makes it: pointerdown (on which the layout focuses that pane), mousedown, then the click
     const press = async (pane: number, name: string) => {
+      await act(async () => { tool(pane, name).dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); });
       await act(async () => { tool(pane, name).dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); });
       await act(async () => { tool(pane, name).dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 })); });
       await flush();
