@@ -1,5 +1,5 @@
 import { basename as base, isAbsolutePath } from '../utils/paths';
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
 import { ArrowLeft, ArrowRight, BellRing, Brain, Check, ChevronDown, ChevronRight, Copy, CornerDownRight, Eye, EyeOff, Folder, FolderOpen, FolderPlus, GitCompare, History, IdCard, Link2, ListTree, MoreHorizontal, Network, Palette, Play, Plus, Radar, RotateCw, Search, SquareDashed, Terminal, Unlink, X } from 'lucide-react';
 import { Button, Dialog, Menu, keepSame } from '@lambda-house/ui';
 import { LayoutView, Pane, PaneMenu, PaneTitle, ShellTools, closeLeaf, findLeaf, leaves as leavesOf, splitLeaf, usePaneTypes, type Layout, type LayoutNode, type PaneContext, type PaneRef, type PaneType } from '@lambda-house/workbench';
@@ -432,16 +432,25 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const [kept] = useState(() => { try { return readSidePane(localStorage); } catch { return { side: '' as SidePane, usageOpen: true }; } });
   const [side, setSide] = useState<SidePane>(kept.side);
   const [usageOpen, setUsageOpen] = useState(kept.usageOpen);
-  const toggleSide = (pane: Exclude<SidePane, ''>) => setSide(open => {
-    const next = open === pane ? '' : pane;
+  const showSide = (next: SidePane) => {
+    setSide(next);
     try { saveSidePane(localStorage, next); } catch { /* not kept */ }
-    return next;
-  });
+  };
   const openUsage = (open: boolean) => { setUsageOpen(open); try { saveUsageOpen(localStorage, open); } catch { /* not kept */ } };
   const stats = side === 'profile';
-  const toggleStats = () => toggleSide('profile');
-  const toggleChanges = () => toggleSide('changes');
-  const toggleDocuments = () => toggleSide('documents');
+  // A pane's buttons say what that pane shows: the side pane opens beside the focused pane only, so in a split
+  // only that one is pressed (review P3). A press moves the focus to its pane before the click lands, so the click
+  // goes by what was pressed at the press: on the other pane it opens there, not closes. A key's click has no press
+  const pressedAtDown = useRef<boolean | null>(null);
+  const sideButton = (pane: Exclude<SidePane, ''>, open: boolean) => ({
+    'aria-pressed': open,
+    onMouseDown: () => { pressedAtDown.current = open; },
+    onClick: (e: ReactMouseEvent) => {
+      const was = e.detail > 0 && pressedAtDown.current !== null ? pressedAtDown.current : open;
+      pressedAtDown.current = null;
+      showSide(was ? '' : pane);
+    },
+  });
   // Sessions to forget after exit and any report acknowledgement. The value says whether the pane was cleared.
   const closing = useRef(new Map<string, boolean>());
   // Of those, the ones the person closed with Close session: only their forget checks a managed worktree (MCR-233)
@@ -1685,9 +1694,9 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                     <span title={h.cwd}>{h.cwd}</span>
                     <ProgramLine hosted={h} compact/>
                     <div className="hs-pane-tools">
-                      <Button variant="ghost" size="xs" icon={<GitCompare size={13}/>} aria-pressed={side === 'changes'} title="This session's git work tree: branch, commits, uncommitted work and diffs (read only)" onClick={toggleChanges}>Changes</Button>
-                      <Button variant="ghost" size="xs" icon={<Brain size={13}/>} aria-pressed={side === 'documents'} title="The memory notes of this session's folder, then its CLAUDE.md, AGENTS.md, rules, plans and skills" onClick={toggleDocuments}>Memory</Button>
-                      <Button variant="ghost" size="xs" icon={<IdCard size={13}/>} aria-pressed={stats} title="The profile this session was started with, and its usage: tokens, context size, tools and skills" onClick={toggleStats}>Profile</Button>
+                      <Button variant="ghost" size="xs" icon={<GitCompare size={13}/>} {...sideButton('changes', side === 'changes' && isFocused)} title="This session's git work tree: branch, commits, uncommitted work and diffs (read only)">Changes</Button>
+                      <Button variant="ghost" size="xs" icon={<Brain size={13}/>} {...sideButton('documents', side === 'documents' && isFocused)} title="The memory notes of this session's folder, then its CLAUDE.md, AGENTS.md, rules, plans and skills">Memory</Button>
+                      <Button variant="ghost" size="xs" icon={<IdCard size={13}/>} {...sideButton('profile', stats && isFocused)} title="The profile this session was started with, and its usage: tokens, context size, tools and skills">Profile</Button>
                       {paneTools?.({ leafId: node.id, multiPane, controller })}
                       <PaneMenu/>
                     </div>
@@ -1710,7 +1719,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                 return (
                   <>
                     {!parked && (sessionHeaderOverride
-                      ? sessionHeaderOverride({ session: h, leafId: node.id, multiPane, isFocused, statsOpen: stats, toggleStats, changesOpen: side === 'changes', toggleChanges, documentsOpen: side === 'documents', toggleDocuments, controller, defaultRender: defaultHeader })
+                      ? sessionHeaderOverride({ session: h, leafId: node.id, multiPane, isFocused, statsOpen: stats && isFocused, toggleStats: () => showSide(stats && isFocused ? '' : 'profile'), changesOpen: side === 'changes' && isFocused, toggleChanges: () => showSide(side === 'changes' && isFocused ? '' : 'changes'), documentsOpen: side === 'documents' && isFocused, toggleDocuments: () => showSide(side === 'documents' && isFocused ? '' : 'documents'), controller, defaultRender: defaultHeader })
                       : defaultHeader())}
                     {/* The cockpit sits over the Supervisor's own terminal; a session's board over its own */}
                     {installStrip}
@@ -1726,7 +1735,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                       return <TerminalPane key={h.id} id={h.id} name={sessionLabel(h)} active={active} newLineOnShiftEnter={newLineOnShiftEnter(h)} focusOnMount={selectedPane && !(cardKeeps && isSupervisor(h))} onQuit={() => quit(h)} isSession={isSession} onSession={follow} onEnded={followEnded} needs={needsOf(h.id)} onNeed={followNeed} references={referencesOf(h.cwd)} focusAt={selectedPane && linked?.id === h.id ? linked.at : undefined} onFocused={() => setLinked(l => l?.id === h.id ? null : l)} ask={askSetup(h)}/>;
                     }}>
                       {() => <>
-                        {!parked && stats && isFocused && <SessionProfile session={h} active={active} profiles={status?.agentProfiles} usageOpen={usageOpen} onUsageOpen={openUsage} all={{ hosted, data: metrics, label: sessionLabel, onSession: select }}/>}
+                        {!parked && stats && isFocused && <SessionProfile session={h} active={active} usageOpen={usageOpen} onUsageOpen={openUsage} all={{ hosted, data: metrics, label: sessionLabel, onSession: select }}/>}
                         {!parked && side === 'changes' && isFocused && <ChangesPane session={h} active={active} hint={indexedSession(h, metrics)?.cwd}/>}
                         {!parked && side === 'documents' && isFocused && <DocumentsPane folder={h.cwd} active={active}/>}
                       </>}

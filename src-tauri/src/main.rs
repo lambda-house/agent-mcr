@@ -1381,6 +1381,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             harness_commands::harness_status,
+            harness_commands::harness_launch_profile,
             harness_commands::harness_agents,
             harness_commands::harness_agents_installed,
             harness_commands::features_status,

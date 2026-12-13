@@ -10,22 +10,43 @@ export const SIDE_KEY = 'hs-side';
 /** '0' while Usage is folded in the Profile pane; anything else, or nothing, is open */
 export const USAGE_OPEN_KEY = 'hs-usage';
 
-type Storage = Pick<globalThis.Storage, 'getItem' | 'setItem'>;
+type Storage = Pick<globalThis.Storage, 'getItem' | 'setItem' | 'removeItem'>;
 
-/**
- * The pane to open and whether Usage is unfolded in it. Older values stay
- * readable: `usage` (the Usage pane before MCR-495) opens Profile with Usage
- * open; `hs-stats` is the key from when Usage was the only pane; a `changes`
- * with `hs-changes-tab` at `documents` is from when the documents were a tab
- * of the Changes pane.
- */
-export function readSidePane(storage: Storage): { side: SidePane; usageOpen: boolean } {
-  const usageOpen = storage.getItem(USAGE_OPEN_KEY) !== '0';
+/** Keys of earlier builds, read once by `readSidePane` and then removed */
+const LEGACY_STATS_KEY = 'hs-stats';
+const LEGACY_CHANGES_TAB_KEY = 'hs-changes-tab';
+
+/** What an earlier build kept, as the current values; null when nothing of it is there */
+function legacy(storage: Storage): { side: SidePane; usageOpen?: true } | null {
   const kept = storage.getItem(SIDE_KEY);
   if (kept === 'usage') return { side: 'profile', usageOpen: true };
-  if (kept === 'changes' && storage.getItem('hs-changes-tab') === 'documents') return { side: 'documents', usageOpen };
+  if (kept === 'changes' && storage.getItem(LEGACY_CHANGES_TAB_KEY) === 'documents') return { side: 'documents' };
+  if (kept === null && storage.getItem(LEGACY_STATS_KEY) !== null) return storage.getItem(LEGACY_STATS_KEY) === '1' ? { side: 'profile', usageOpen: true } : { side: '' };
+  return null;
+}
+
+/**
+ * The pane to open and whether Usage is unfolded in it. An earlier build's values are moved once (review P2):
+ * `usage` (the Usage pane before MCR-495) and `hs-stats` at '1' (from when Usage was the only pane) open
+ * Profile with Usage unfolded, a `changes` with `hs-changes-tab` at `documents` (from when the documents were
+ * a tab of the Changes pane) opens Memory. The current keys are written and the old ones removed, so a later
+ * fold of Usage is what the next start reads. A storage that refuses keeps the move for this window only
+ */
+export function readSidePane(storage: Storage): { side: SidePane; usageOpen: boolean } {
+  const moved = legacy(storage);
+  if (moved) {
+    try {
+      storage.setItem(SIDE_KEY, moved.side);
+      if (moved.usageOpen) storage.setItem(USAGE_OPEN_KEY, '1');
+      storage.removeItem(LEGACY_STATS_KEY);
+      storage.removeItem(LEGACY_CHANGES_TAB_KEY);
+    } catch { /* not kept */ }
+    return { side: moved.side, usageOpen: moved.usageOpen ?? storage.getItem(USAGE_OPEN_KEY) !== '0' };
+  }
+  const usageOpen = storage.getItem(USAGE_OPEN_KEY) !== '0';
+  const kept = storage.getItem(SIDE_KEY);
   if (kept === 'profile' || kept === 'changes' || kept === 'documents' || kept === '') return { side: kept, usageOpen };
-  return storage.getItem('hs-stats') === '1' ? { side: 'profile', usageOpen: true } : { side: '', usageOpen };
+  return { side: '', usageOpen };
 }
 
 /** Keep the open pane; a storage that refuses keeps it for this window only */

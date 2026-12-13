@@ -831,6 +831,32 @@ fn read_list(drafts: &Mutex<BTreeMap<String, Draft>>) -> Result<Value, String> {
     Ok(list)
 }
 
+/// The profile a session was launched with, as pinned at its launch (MCR-495,
+/// the Profile pane): the page names the session only; its profile record
+/// comes from the service, and its label, agent, model and effort from the
+/// pin that record names, whose bytes must match its digest. Null: launched
+/// without a profile. An error: no pin of that launch can be read (the
+/// roles file's entry now may be another text, so it is never shown instead)
+#[tauri::command]
+pub async fn harness_launch_profile(id: String) -> Result<Value, String> {
+    blocking(move || {
+        let list = service(json!({"op": "sessions"}))?;
+        launch_profile(&config_dir()?, &list, &id)
+    })
+    .await
+}
+
+fn launch_profile(dir: &std::path::Path, list: &Value, id: &str) -> Result<Value, String> {
+    let row = list["sessions"].as_array().into_iter().flatten().find(|s| s["id"] == id).ok_or("No such session")?;
+    let saved = &row["harness"]["agentProfile"];
+    if saved.is_null() {
+        return Ok(Value::Null);
+    }
+    let r: crate::profiles::ProfileRef = serde_json::from_value(saved.clone()).map_err(|_| "The session's profile record cannot be read".to_string())?;
+    let p = crate::profiles::pinned(dir, &r)?.profile;
+    Ok(json!({ "id": p.id, "version": p.version, "label": p.label, "adapter": p.adapter, "model": p.inference.model, "effort": p.inference.effort }))
+}
+
 #[tauri::command]
 pub async fn harness_list_since(stamp: Option<String>, state: State<'_, HarnessState>) -> Result<Value, String> {
     let drafts = state.drafts.clone();
@@ -1948,6 +1974,34 @@ pub fn terminal_save_image(request: Request<'_>) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MCR-495 review P1: the Profile pane shows the launched text, read from
+    /// its pin, never the roles file's entry now, which keeps version 1 when
+    /// edited; the Supervisor is shown like any role
+    #[test]
+    fn the_launch_profile_is_the_pinned_text_not_the_roles_file_now() {
+        let dir = std::env::temp_dir().join(format!("mcr-launch-profile-{}", crate::runner::random_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let launched = crate::profiles::supervisor(&dir).unwrap();
+        assert_eq!(launched.profile.inference.model.as_deref(), Some("opus"));
+        crate::profiles::pin(&dir, &launched).unwrap();
+        let r = launched.reference();
+        let list = |saved: Value| json!({ "sessions": [{ "id": "s1", "harness": { "agentProfile": saved } }, { "id": "bare", "harness": {} }] });
+        let rows = list(serde_json::to_value(&r).unwrap());
+        // The roles file changes the Supervisor's model after the launch: same id, same version
+        std::fs::write(dir.join(crate::roles::FILE), crate::roles::SEED.replacen("model: opus", "model: sonnet", 1)).unwrap();
+        let now = crate::profiles::supervisor(&dir).unwrap();
+        assert_eq!((now.profile.inference.model.as_deref(), now.profile.version), (Some("sonnet"), r.version));
+        let shown = launch_profile(&dir, &rows, "s1").unwrap();
+        assert_eq!(shown, json!({ "id": r.id, "version": r.version, "label": "Supervisor", "adapter": "claude", "model": "opus", "effort": "high" }));
+        // A bare launch has none; an unknown session, a pin that is gone or changed: an error, never the file's entry
+        assert_eq!(launch_profile(&dir, &rows, "bare").unwrap(), Value::Null);
+        assert!(launch_profile(&dir, &rows, "nope").is_err());
+        let changed = crate::profiles::ProfileRef { digest: crate::profiles::digest(b"other"), ..r.clone() };
+        assert!(launch_profile(&dir, &list(serde_json::to_value(&changed).unwrap()), "s1").is_err());
+        assert!(launch_profile(&dir, &list(json!({ "id": 7 })), "s1").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// MCR-233: a start on a branch names the folder the command checked as
     /// the repository, and gives the service no folder to start in. The

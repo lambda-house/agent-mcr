@@ -61,6 +61,32 @@ describe('All session stats (MCR-495)', () => {
     expect(popover()).toBeNull();
   });
 
+  it('takes the focus once mounted, and closes on Escape while a terminal had the focus (review P2)', async () => {
+    // A terminal stand-in: xterm stops the keys it handles, Escape among them
+    const terminal = document.createElement('textarea');
+    const heard = vi.fn((e: KeyboardEvent) => e.stopPropagation());
+    terminal.addEventListener('keydown', heard);
+    document.body.appendChild(terminal);
+    try {
+      await act(async () => root.render(<AllSessionStats/>));
+      terminal.focus();
+      expect(document.activeElement).toBe(terminal);
+      // Opened as the View menu opens it: through the store, with the focus still in the terminal
+      await act(async () => useStore.getState().setAllStatsOpen(true)); await flush();
+      expect(popover()).not.toBeNull();
+      expect(document.activeElement).toBe(popover());
+      // Escape where the terminal still has the keys: the popover closes, and the terminal never sees it
+      terminal.focus();
+      await act(async () => { terminal.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); });
+      expect(popover()).toBeNull();
+      expect(useStore.getState().allStatsOpen).toBe(false);
+      expect(heard).not.toHaveBeenCalled();
+      // Closed, the terminal has its Escape again
+      await act(async () => { terminal.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); });
+      expect(heard).toHaveBeenCalledTimes(1);
+    } finally { terminal.remove(); }
+  });
+
   it('opens from the View menu as well', async () => {
     await act(async () => root.render(<AllSessionStats/>));
     const view = buildMenu().find(item => typeof item === 'object' && 'items' in item && item.label === 'View');

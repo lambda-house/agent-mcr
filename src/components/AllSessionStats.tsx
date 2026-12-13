@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { BarChart3 } from 'lucide-react';
 import { harnessApi, type AppCounters } from '../utils/harness';
@@ -65,13 +65,22 @@ export function AppCountersList({ active }: { active: boolean }) {
  * The chart button left of Settings in the top bar, on every view of the
  * main window, and the popover it opens: the app-wide counters that the
  * Usage pane showed before MCR-495. Open or closed is the store's
- * (`allStatsOpen`), so the View menu's command opens it too.
+ * (`allStatsOpen`), so the View menu's command opens it too. The popover takes
+ * the focus when it is mounted, which is a render after it opens (it waits for
+ * its place); Escape is heard before the page's own handlers, so a terminal
+ * that had the focus (xterm stops it) neither keeps it open nor receives it
+ * (review P2).
  */
 export default function AllSessionStats() {
   const open = useStore(s => s.allStatsOpen);
   const setOpen = useStore(s => s.setAllStatsOpen);
   const button = useRef<HTMLButtonElement>(null);
-  const popover = useRef<HTMLDivElement>(null);
+  const popover = useRef<HTMLDivElement | null>(null);
+  // The focus goes to the popover as it mounts, not when `open` turns true: then it is not there yet
+  const mounted = useCallback((el: HTMLDivElement | null) => {
+    popover.current = el;
+    el?.focus();
+  }, []);
   const [at, setAt] = useState<{ top: number; right: number } | null>(null);
 
   useLayoutEffect(() => {
@@ -87,7 +96,6 @@ export default function AllSessionStats() {
 
   useEffect(() => {
     if (!open) return;
-    popover.current?.focus();
     const away = (e: MouseEvent) => {
       const target = e.target as Node | null;
       if (target && (popover.current?.contains(target) || button.current?.contains(target))) return;
@@ -96,12 +104,14 @@ export default function AllSessionStats() {
     const key = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       e.preventDefault();
+      e.stopPropagation();
       setOpen(false);
       button.current?.focus();
     };
     document.addEventListener('mousedown', away);
-    document.addEventListener('keydown', key);
-    return () => { document.removeEventListener('mousedown', away); document.removeEventListener('keydown', key); };
+    // Captured: heard before the terminal's own handler, which stops an Escape
+    document.addEventListener('keydown', key, true);
+    return () => { document.removeEventListener('mousedown', away); document.removeEventListener('keydown', key, true); };
   }, [open, setOpen]);
 
   return <>
@@ -110,7 +120,7 @@ export default function AllSessionStats() {
       <BarChart3 size={16}/>
     </button>
     {open && at && createPortal(
-      <div ref={popover} className="hs-stats hs-allstats" role="dialog" aria-label={ALL_SESSION_STATS} tabIndex={-1} style={{ top: at.top, right: at.right }}>
+      <div ref={mounted} className="hs-stats hs-allstats" role="dialog" aria-label={ALL_SESSION_STATS} tabIndex={-1} style={{ top: at.top, right: at.right }}>
         <AppCountersList active={open}/>
       </div>,
       document.body,

@@ -10,7 +10,7 @@ import { resetMemoryConnection } from '../memoryConnection';
 import { sessionApi } from '../utils/sessions';
 import { useSessionsLayout } from '../sessionsLayout';
 
-vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { status: vi.fn(), list: vi.fn(), listSince: vi.fn(), resumable: vi.fn(), ack: vi.fn(), appCounters: vi.fn() }, memoryApi: { status: vi.fn() } }));
+vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { status: vi.fn(), list: vi.fn(), listSince: vi.fn(), resumable: vi.fn(), ack: vi.fn(), appCounters: vi.fn(), launchProfile: vi.fn() }, memoryApi: { status: vi.fn() } }));
 vi.mock('../utils/tauri', () => ({ isTauri: () => true, pickDirectory: vi.fn(), getAppVersion: vi.fn(async () => null), openExternal: vi.fn() }));
 vi.mock('../utils/sessions', async importOriginal => { const real = await importOriginal<typeof import('../utils/sessions')>(); return { ...real, sessionApi: { ...real.sessionApi, access: vi.fn(), stats: vi.fn() } }; });
 // Terminals need a real canvas: a stand-in that says whether it is mounted

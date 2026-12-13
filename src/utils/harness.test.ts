@@ -575,32 +575,28 @@ describe('programHint (MCR-115)', () => {
 
 describe('launchProfile (MCR-495)', () => {
   const tracked = (over: object) => hosted({ meta: { profile: 'codex' }, harness: { name: '', profile: 'codex', state: 'idle', since: 1_000, precise: true, agentSession: null, attention: null, lastMessage: null, ...over } as Hosted['harness'] });
-  const reviewer = { id: 'reviewer@codex', version: 3, role: 'reviewer', adapter: 'codex', summary: 'Reviews', label: 'Reviewer', model: 'gpt-5.5', effort: 'high' };
+  const saved = { id: 'reviewer@codex', version: 1, role: 'reviewer', digest: 'a'.repeat(64) };
+  const pin = { id: 'reviewer@codex', version: 1, label: 'Reviewer', adapter: 'codex', model: 'gpt-5.5', effort: 'high' };
 
-  it('names the launch profile by its display name, with the model and effort roles.yaml gives it', () => {
-    const p = launchProfile(tracked({ agentProfile: { id: 'reviewer@codex', version: 3, role: 'reviewer' } }), [reviewer]);
-    expect(p).toEqual({ name: 'Reviewer', id: 'reviewer@codex', agent: 'codex', model: 'gpt-5.5', effort: 'high', changed: false, lowered: false });
+  it('names the launch profile by the label, model and effort of the copy pinned at its launch', () => {
+    expect(launchProfile(tracked({ agentProfile: saved }), pin)).toEqual({ name: 'Reviewer', id: 'reviewer@codex', agent: 'codex', model: 'gpt-5.5', effort: 'high', unknown: false, lowered: false });
+    // The pin sets no model or effort: the agent's own default, nothing invented
+    expect(launchProfile(tracked({ agentProfile: saved }), { ...pin, model: null, effort: undefined })).toMatchObject({ model: '', effort: '', unknown: false });
+    // No label: the saved id
+    expect(launchProfile(tracked({ agentProfile: saved }), { ...pin, label: ' ' }).name).toBe('reviewer@codex');
+    // Lowered at launch: what the pin says, which is what ran
+    expect(launchProfile(tracked({ agentProfile: { ...saved, lowered: true } }), pin)).toMatchObject({ model: 'gpt-5.5', lowered: true });
   });
 
-  it('falls back to the saved profile id when there is no display name or no such profile now', () => {
-    expect(launchProfile(tracked({ agentProfile: { id: 'reviewer@codex', version: 3 } }), [{ ...reviewer, label: ' ' }]).name).toBe('reviewer@codex');
-    expect(launchProfile(tracked({ agentProfile: { id: 'reviewer@codex', version: 3 } }), [{ ...reviewer, label: undefined }]).name).toBe('reviewer@codex');
-    // Removed from roles.yaml, or no status yet: the id, and no model or effort to show
-    for (const choices of [[], undefined]) {
-      const p = launchProfile(tracked({ agentProfile: { id: 'reviewer@codex', version: 3 } }), choices);
-      expect(p).toMatchObject({ name: 'reviewer@codex', id: 'reviewer@codex', agent: 'codex', model: '', effort: '', changed: false });
-    }
-  });
-
-  it('leaves out the model and effort of a profile changed since the launch', () => {
-    const p = launchProfile(tracked({ agentProfile: { id: 'reviewer@codex', version: 2, lowered: true } }), [reviewer]);
-    expect(p).toMatchObject({ name: 'Reviewer', model: '', effort: '', changed: true, lowered: true });
-    // An older service says no version: what roles.yaml holds now
-    expect(launchProfile(tracked({ agentProfile: { id: 'reviewer@codex' } }), [reviewer])).toMatchObject({ model: 'gpt-5.5', changed: false });
+  it('shows only the saved id and the session\'s own agent while the pin is read, or when it cannot be (review P1)', () => {
+    expect(launchProfile(tracked({ agentProfile: saved }), undefined)).toEqual({ name: 'reviewer@codex', id: 'reviewer@codex', agent: 'codex', model: '', effort: '', unknown: false, lowered: false });
+    expect(launchProfile(tracked({ agentProfile: saved }), new Error('The pinned copy of reviewer@codex v1 was changed'))).toEqual({ name: 'reviewer@codex', id: 'reviewer@codex', agent: 'codex', model: '', effort: '', unknown: true, lowered: false });
+    // A pin of another profile is never taken for this one
+    expect(launchProfile(tracked({ agentProfile: saved }), { ...pin, id: 'lead@lead', adapter: 'claude' })).toMatchObject({ name: 'reviewer@codex', agent: 'codex', model: '', unknown: true });
   });
 
   it('names the agent of a session started without a profile, also before the first reply', () => {
-    expect(launchProfile(tracked({ agentProfile: null }), [reviewer])).toMatchObject({ name: 'Codex', id: 'codex', agent: 'codex', model: '', effort: '' });
+    expect(launchProfile(tracked({ agentProfile: null }), null)).toMatchObject({ name: 'Codex', id: 'codex', agent: 'codex', model: '', effort: '' });
     expect(launchProfile(hosted({ meta: { profile: 'claude' } }), undefined).name).toBe('Claude Code');
     expect(launchProfile(hosted({ meta: { profile: 'unknown-agent' } }), undefined).name).toBe('unknown-agent');
   });

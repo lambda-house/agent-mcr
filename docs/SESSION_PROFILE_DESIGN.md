@@ -23,9 +23,9 @@ Session toolbar           Changes   Documents   Profile
 
 ## Profile pane
 
-- Show the profile used to launch the focused session. Use its display name when available and fall back to the saved profile ID. Show the configured model and effort when known. Profile details are read-only and available before the first reply.
-- Keep the existing per-session metrics and last terminal attach under **Usage**, including the current loading and session-access messages. In split view, the pane follows the focused session.
-- If Usage was open previously, restore Profile with Usage expanded.
+- Show the profile used to launch the focused session, as pinned at launch (the copy whose digest the session record holds), never as `roles.yaml` holds it now. Use its display name when available and fall back to the saved profile ID. Show the model and effort the pinned copy sets. If the pinned copy cannot be read, say the profile may have changed since launch and show no model or effort. Profile details are read-only and available before the first reply. Supervisor sessions show their profile too.
+- Keep the existing per-session metrics and last terminal attach under **Usage**, including the current loading and session-access messages. In split view, the pane follows the focused session, and only that pane's Profile button shows pressed.
+- If Usage was open previously, restore Profile with Usage expanded once; the earlier setting is then replaced, so a later fold is kept.
 
 ## All session stats
 

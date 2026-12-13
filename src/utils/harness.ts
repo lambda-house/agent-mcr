@@ -161,7 +161,7 @@ export interface Tracked {
    * The agent profile it was launched with (MCR-126; `profiles::ProfileRef`), set by the harness at launch;
    * absent for a bare launch. `version` and `role` are absent from an older service
    */
-  agentProfile?: { id: string; version?: number; role?: string; lowered?: boolean } | null;
+  agentProfile?: { id: string; version?: number; role?: string; digest?: string; lowered?: boolean } | null;
   /** It started in plan mode, or last reported that mode (MCR-318); absent when not */
   planning?: boolean;
   /** The agent has reported through a hook: with `precise`, the state is the hooks' word */
@@ -287,42 +287,46 @@ export function agentProfileLabel(p: AgentProfileChoice): string {
   return p.label?.trim() || p.id;
 }
 
+/**
+ * The profile a session was launched with, as its pin holds it (`harness_launch_profile`, MCR-495): the
+ * text launched, checked against the digest the harness recorded at launch. Null: launched without one
+ */
+export interface PinnedProfile { id: string; version: number; label?: string; adapter: string; model?: string | null; effort?: string | null }
+
 /** What the Profile pane shows of the profile a session was launched with (MCR-495) */
 export interface LaunchProfile {
-  /** The profile's label from roles.yaml, else the saved profile id; a bare launch: its agent's name */
+  /** The pinned profile's label, else the saved profile id; a bare launch: its agent's name */
   name: string;
   /** The saved profile id (`role@variant`), or the agent's for a bare launch */
   id: string;
-  /** The agent it runs (the adapter) */
+  /** The agent it runs: the pin's adapter, else the session's own */
   agent: string;
-  /** The role file's model and effort for it; empty when not known */
+  /** The model and effort it was launched with; empty when the pin does not set them or is not read */
   model: string; effort: string;
-  /** The role file now holds another version than the one launched: its model and effort are not shown */
-  changed: boolean;
+  /** No pin of the launch could be read: the profile changed or went since, and only the saved id is known */
+  unknown: boolean;
   /** The text launched was lowered to its creator's (L6) */
   lowered: boolean;
 }
 
 /**
- * The profile a session was launched with, read before its first reply: the harness records the
- * saved id at launch (`agentProfile`), and the start menu's profiles (`choices`) give its label,
- * model and effort. Without a matching choice the saved id is the name; a version other than the
- * launched one says nothing of the launch, so its model and effort are left out.
+ * The profile a session was launched with, read before its first reply. The harness records the saved id and
+ * the digest of the text launched (`agentProfile`); its label, model and effort come only from that pin
+ * (`pinned`: undefined while it is read, an Error when it cannot be). roles.yaml now is never asked: an edited
+ * role keeps its id and version 1, so it could say what the session does not run (review P1)
  */
-export function launchProfile(h: Hosted, choices: AgentProfileChoice[] | undefined): LaunchProfile {
+export function launchProfile(h: Hosted, pinned: PinnedProfile | null | Error | undefined): LaunchProfile {
   const agent = h.harness?.profile || h.meta.profile || '';
   const saved = h.harness?.agentProfile;
-  if (!saved?.id) return { name: agentInfo(agent)?.label ?? agent, id: agent, agent, model: '', effort: '', changed: false, lowered: false };
-  const choice = choices?.find(c => c.id === saved.id);
-  const changed = !!choice && saved.version !== undefined && choice.version !== saved.version;
-  const known = choice && !changed;
+  if (!saved?.id) return { name: agentInfo(agent)?.label ?? agent, id: agent, agent, model: '', effort: '', unknown: false, lowered: false };
+  const pin = pinned && !(pinned instanceof Error) && pinned.id === saved.id ? pinned : undefined;
   return {
-    name: choice ? agentProfileLabel(choice) : saved.id,
+    name: pin?.label?.trim() || saved.id,
     id: saved.id,
-    agent: choice?.adapter || agent,
-    model: (known && choice.model) || '',
-    effort: (known && choice.effort) || '',
-    changed,
+    agent: pin?.adapter || agent,
+    model: pin?.model || '',
+    effort: pin?.effort || '',
+    unknown: pinned instanceof Error || (!!pinned && !pin),
     lowered: !!saved.lowered,
   };
 }
@@ -836,6 +840,8 @@ export const vaultApi = {
 };
 
 export const harnessApi = {
+  /** The profile a session was launched with, from its pin (MCR-495); null: launched without one. Refused when no pin is readable */
+  launchProfile: (id: string) => invoke<PinnedProfile | null>('harness_launch_profile', { id }),
   status: async () => {
     const status = await invoke<HarnessStatus>('harness_status');
     setAgents(status?.agents);
