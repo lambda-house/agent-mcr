@@ -4,6 +4,10 @@
 
 - The session toolbar's Usage button is now Profile: its pane shows the profile the session was launched with (name, model and effort), with the session's Usage below it, and an open Usage pane comes back as Profile with Usage unfolded. The app-wide Live list and terminal attach counters moved to a new All session stats button left of Settings in the top bar (MCR-495).
 
+## Agent MCR 202612.13.1 (2026-12-13)
+
+The first release with a Linux package, beside the macOS disk image and the Windows installer.
+
 ### Linux (preview)
 
 - Each release now also carries a .deb for 64-bit Linux (x86_64), built on Ubuntu 22.04, so it runs there and on later Debian and Ubuntu releases, such as Debian 12. Install it with `sudo apt install ./Agent-MCR_<version>_amd64.deb`; it does not update itself. The release workflow installs it in a clean Ubuntu 22.04 container and removes it again; the Linux build has not yet been validated on a Linux desktop.
