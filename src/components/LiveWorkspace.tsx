@@ -441,12 +441,22 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   // A pane's buttons say what that pane shows: the side pane opens beside the focused pane only, so in a split
   // only that one is pressed (review P3). A press moves the focus to its pane before the click lands, so the click
   // goes by what was pressed at the press: on the other pane it opens there, not closes. A key's click has no press.
-  // The layout takes the focus in a capture `pointerdown` on the pane (LayoutView), so the press is read in React's
-  // capture phase, which runs at the root, before that listener and its re-render
+  // The layout takes the focus in a capture `pointerdown` on the pane's leaf (LayoutView), and a pane's content is a
+  // portal inside that leaf, so React sees the press only after the leaf's listener and its re-render (in a browser
+  // React renders between the two listeners). The press is read from the DOM in a capture listener on the window,
+  // which runs before any listener below it
   const pressedAtDown = useRef<boolean | null>(null);
+  useEffect(() => {
+    const read = (e: PointerEvent) => {
+      const button = e.target instanceof Element ? e.target.closest('[data-side-pane]') : null;
+      pressedAtDown.current = button ? button.getAttribute('aria-pressed') === 'true' : null;
+    };
+    window.addEventListener('pointerdown', read, true);
+    return () => window.removeEventListener('pointerdown', read, true);
+  }, []);
   const sideButton = (pane: Exclude<SidePane, ''>, open: boolean) => ({
     'aria-pressed': open,
-    onPointerDownCapture: () => { pressedAtDown.current = open; },
+    'data-side-pane': pane,
     onClick: (e: ReactMouseEvent) => {
       const was = e.detail > 0 && pressedAtDown.current !== null ? pressedAtDown.current : open;
       pressedAtDown.current = null;

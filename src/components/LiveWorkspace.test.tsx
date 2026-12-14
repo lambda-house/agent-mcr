@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { act } from 'react';
+import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { agents } from '../utils/agents';
@@ -2004,7 +2005,10 @@ describe('panes on the workbench layout', () => {
     const titles = () => [...host.querySelectorAll<HTMLElement>('.hs-pane-title:not(.hs-pane-title--empty)')];
     const tool = (pane: number, name: string) => [...titles()[pane].querySelectorAll<HTMLButtonElement>('.hs-pane-tools button')].find(b => b.textContent === name)!;
     const pressed = (name: string) => titles().map((_, i) => tool(i, name).getAttribute('aria-pressed'));
-    // A press as the mouse makes it: pointerdown (on which the layout focuses that pane), mousedown, then the click
+    // A press as the mouse makes it: pointerdown (on which the layout focuses that pane), mousedown, then the click.
+    // A browser lets React render between the leaf's focus listener and the pane's content (a portal inside the leaf):
+    // a capture listener after the layout's own does that render here, as happy-dom runs no task between listeners
+    for (const leaf of host.querySelectorAll('.wb-leaf')) leaf.addEventListener('pointerdown', () => flushSync(() => {}), true);
     const press = async (pane: number, name: string) => {
       await act(async () => { tool(pane, name).dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); });
       await act(async () => { tool(pane, name).dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); });
