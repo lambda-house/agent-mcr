@@ -1000,8 +1000,10 @@ fn list_since_sized(mut list: Value, held: Option<&str>) -> Result<(Value, Optio
     use sha2::{Digest, Sha256};
     let mut sessions = list["sessions"].take();
     for row in sessions.as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut) {
-        // Terminal traffic changes this timestamp without changing anything the Live view shows.
-        row.remove("lastOutput");
+        // Terminal traffic and typing change these without changing anything the Live view shows.
+        for field in ["lastOutput", "outputBytes", "inputMark", "inputPending", "viewInputs", "viewQuiet"] {
+            row.remove(field);
+        }
     }
     let bytes = serde_json::to_vec(&sessions).map_err(|e| e.to_string())?;
     let stamp: String = Sha256::digest(&bytes).iter().take(16).map(|b| format!("{b:02x}")).collect();
@@ -2435,6 +2437,12 @@ mod tests {
         let stamp = initial["stamp"].as_str();
         assert_eq!(initial["sessions"], json!([{"id": "a", "harness": {"state": "working"}}]));
         assert!(list_since(list(2, "working"), stamp).unwrap()["sessions"].is_null());
+        // Nor does what the runner counts of output and typing (MCR-170)
+        let mut typed = list(2, "working");
+        for field in ["outputBytes", "inputMark", "inputPending", "viewInputs", "viewQuiet"] {
+            typed["sessions"][0][field] = json!(7);
+        }
+        assert!(list_since(typed, stamp).unwrap()["sessions"].is_null());
         assert_eq!(list_since(list(3, "idle"), stamp).unwrap()["sessions"][0]["harness"]["state"], "idle");
         assert_eq!(list_since(json!({"sessions": []}), stamp).unwrap()["sessions"], json!([]));
     }

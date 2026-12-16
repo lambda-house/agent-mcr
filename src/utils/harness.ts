@@ -188,7 +188,7 @@ export interface Tracked {
   draft?: boolean;
   /** When `draft` last changed, by the service's clock: names one hold to `clearDraft` */
   typed?: number;
-  /** That line is the harness's own text, typed but not sent because a permission prompt opened (MCR-339) */
+  /** That line is the harness's own text, typed but not sent: a prompt opened or a key came (MCR-339, MCR-170) */
   unsent?: { what: string; at: number };
   /** The session it works for (id): that one gives it tasks and reads its results */
   supervisor?: string | null;
@@ -1591,7 +1591,7 @@ export function shortPath(path: string): string {
  * a line there that is not sent, and the harness keeps out of it (MCR-85).
  * The harness's own unsent text (MCR-339) is said whether something waits or not. */
 export function heldNote(h: Hosted): string {
-  if (h.harness?.unsent && !h.exit) return 'held: text was typed here but not sent, a permission prompt opened; look at the input box';
+  if (h.harness?.unsent && !h.exit) return 'held: text was typed here but not sent, a prompt opened or a key was pressed here; look at the input box';
   return h.harness?.draft && !h.exit && (h.unread || h.openTasks) ? 'held: you have an unsent line here' : '';
 }
 
