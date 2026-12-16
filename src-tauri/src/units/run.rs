@@ -135,6 +135,7 @@ pub enum Refused {
     NotNewHead,
     Ended,
     NotEnded,
+    BlankReport,
 }
 
 /// The evidence the gate judges by
@@ -176,7 +177,11 @@ impl Run {
             return Err(Refused::OutOfOrder { expected });
         }
         match (&record.event, self.phase()) {
-            (Event::Evaluated { .. }, Phase::Evaluation(_)) => {}
+            (Event::Evaluated { report, .. }, Phase::Evaluation(_)) => {
+                if report.trim().is_empty() {
+                    return Err(Refused::BlankReport);
+                }
+            }
             (_, Phase::Evaluation(_) | Phase::Closed(_)) => return Err(Refused::Ended),
             (Event::Evaluated { .. }, _) => return Err(Refused::NotEnded),
             (Event::Cancelled { .. }, _) => {}
@@ -894,8 +899,28 @@ mod tests {
         for late in [ci('a', Failed).into(), deployed('e', Failed).into(), cancelled()] {
             assert_eq!(run.refuse(late), Refused::Ended);
         }
-        run.add(evaluated());
+        for report in ["", " \n"] {
+            let blank = Event::Evaluated { by: session("evaluator"), report: report.into() };
+            assert_eq!(run.refuse(blank), Refused::BlankReport);
+        }
+        assert_eq!(run.add(evaluated()), Phase::Closed(End::Completed));
         assert_eq!(run.refuse(evaluated()), Refused::Ended);
+    }
+
+    #[test]
+    fn a_promotion_before_the_test_arrives_changes_nothing() {
+        let mut run = merged_run();
+        run.add(deployed('e', Passed));
+        for outcome in [Pending, Passed, Failed] {
+            let promotion = Evidence::Deployed(Deployment {
+                environment: "prod".into(),
+                commit: commit('e'),
+                outcome,
+            });
+            assert_eq!(run.refuse(promotion), blocked(Blocker::DeploymentMismatch));
+        }
+        let mut run = Run::resume(run.id.clone(), run.records().to_vec()).unwrap();
+        assert_eq!(run.add(tested('a', 'e', Passed)), Phase::Evaluation(End::Completed));
     }
 
     #[test]
@@ -1182,6 +1207,10 @@ mod tests {
         run.add(ci('d', Passed));
         run.add(merged('d', 'e'));
         assert_eq!(run.add(deployed('e', Failed)), Phase::Engineering);
+        // The last round accepted `d`, and may not carry it a second time
+        for work in [opened('d'), pushed('d'), checked('d')] {
+            assert_eq!(run.refuse(work), Refused::NotNewHead);
+        }
         run.push('f');
         assert_eq!(run.add(opened('f')), Phase::Escalated(USED_UP));
         assert_eq!(run.refuse(started('f')), Refused::Gate(Gate::Escalate(USED_UP)));
