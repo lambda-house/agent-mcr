@@ -1,4 +1,7 @@
-import { memo, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type SyntheticEvent } from 'react';
+import { createContext, memo, useContext, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type SyntheticEvent } from 'react';
+import { createPortal } from 'react-dom';
+import { MessagesSquare, SquareTerminal, TriangleAlert } from 'lucide-react';
+import { Button } from '@lambda-house/ui';
 import MarkdownIt from 'markdown-it';
 import { parseMarkdown } from '@lambda-house/reader';
 import { ConversationComposer, type ConversationDrafts } from './ConversationComposer';
@@ -399,6 +402,23 @@ function ConversationBinding({ identity, places, reading, references, validated,
   </div></div>;
 }
 
+// The place in a pane's title for its session's view switch. The session is
+// mounted only while its pane is on screen, so the switch is the session's and
+// is drawn from there into the title.
+const SwitchPlace = createContext<{ place: HTMLElement | null; setPlace: (el: HTMLElement | null) => void }>({ place: null, setPlace: () => {} });
+
+/** Around a pane's title and its LiveSession */
+export function ViewSwitchScope({ children }: { children: ReactNode }) {
+  const [place, setPlace] = useState<HTMLElement | null>(null);
+  const value = useMemo(() => ({ place, setPlace }), [place]);
+  return <SwitchPlace.Provider value={value}>{children}</SwitchPlace.Provider>;
+}
+
+/** Where the title shows the switch. A title without one (a plugin's own) leaves it above the terminal */
+export function ViewSwitchPlace() {
+  return <div className="hs-view-switch-place" ref={useContext(SwitchPlace).setPlace}/>;
+}
+
 export function LiveSession({ session, granted, linked, places, references = null, drafts, focusTerminal, children }: {
   session: Hosted; granted: boolean; linked: boolean; places: ReadingPlaces; drafts?: ConversationDrafts;
   /** The short forms of the session's folder that are links (MCR-455), the same as its terminal gets */
@@ -410,6 +430,7 @@ export function LiveSession({ session, granted, linked, places, references = nul
   const [reviewing, review] = useState(false);
   const [verified, verify] = useState(false);
   const switchButton = useRef<HTMLButtonElement>(null);
+  const { place } = useContext(SwitchPlace);
   const key = identity && JSON.stringify(identity);
   const terminalHost = useRef<HTMLDivElement>(null);
   const [selected, select] = useState<string | null>(null);
@@ -446,17 +467,20 @@ export function LiveSession({ session, granted, linked, places, references = nul
     focusTerminal();
   }
 
+  const viewSwitch = identity && <div className="hs-view-switch" role="group" aria-label="Session view">
+    {/* In the title only its icon shows (conversation.css): the words would push the name and the ⋯ menu out */}
+    {error && <span role="status" title="Transcript unavailable"><TriangleAlert size={14} aria-hidden="true"/><span>Transcript unavailable</span></span>}
+    <Button variant="ghost" size="xs" icon={<SquareTerminal size={14}/>} aria-label="Terminal" title="Terminal" aria-pressed={!reading} onClick={terminal}/>
+    <Button ref={switchButton} variant="ghost" size="xs" icon={<MessagesSquare size={14}/>} aria-label="Conversation" title="Conversation: the session's messages, to read" aria-pressed={reading} onClick={e => {
+      e.currentTarget.focus();
+      setError(false);
+      review(needsTerminal);
+      select(key);
+    }}/>
+  </div>;
+
   return <div className="hs-live-session">
-    {identity && <div className="hs-view-switch" role="group" aria-label="Session view">
-      <button type="button" aria-pressed={!reading} onClick={terminal}>Terminal</button>
-      <button ref={switchButton} type="button" aria-pressed={reading} onClick={e => {
-        e.currentTarget.focus();
-        setError(false);
-        review(needsTerminal);
-        select(key);
-      }}>Conversation</button>
-      {error && <span role="status">Transcript unavailable</span>}
-    </div>}
+    {place ? createPortal(viewSwitch, place) : viewSwitch}
     <div className="hs-live-content">
       <div className="hs-live-terminal" ref={terminalHost} inert={reading}>{children(reading)}</div>
       {composing && !hidden && <ConversationBinding key={key} identity={identity} places={places} reading={reading} references={references}
