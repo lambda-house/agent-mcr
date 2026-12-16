@@ -1740,7 +1740,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                   <SessionTitle>
                     <span className={`hs-dot ${hostedState(h)}`} aria-label={STATE_LABEL[hostedState(h)]}/>
                     <AgentMark profile={h.harness?.profile || h.meta.profile || ''}/>
-                    <strong>{sessionLabel(h)}</strong>
+                    <strong title={sessionLabel(h)}>{sessionLabel(h)}</strong>
                     <span title={h.cwd}>{h.cwd}</span>
                     <ProgramLine hosted={h} compact/>
                     <div className="hs-pane-tools">

@@ -2216,6 +2216,7 @@ describe('panes on the workbench layout', () => {
       const narrow = async (px: number) => { width = px; await act(async () => resizes.forEach(notify => notify())); return titles()[0].classList.contains('narrow'); };
       expect(titles()[0].classList.contains('narrow')).toBe(false);
       expect(await narrow(560)).toBe(true);
+      expect(titles()[0].querySelector('strong')?.title).toBe('First chat');
       for (const name of ['Changes', 'Memory', 'Profile']) {
         const tool = titles()[0].querySelector<HTMLButtonElement>(`button[aria-label="${name}"]`)!;
         expect(tool.title.startsWith(`${name}: `)).toBe(true);
