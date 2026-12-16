@@ -2759,14 +2759,18 @@ impl Store {
         }
     }
 
-    /// Its withdrawal. `codex_auto_review` of the sessions below stays: it
-    /// says what they run with, and they lose the right to pass it on by the
-    /// chain above them (`delegates_review`)
+    /// Its withdrawal, from every session below too, running or ended: the
+    /// chain above them says no only as long as this row is there, and the
+    /// Supervisor can have it forgotten. `codex_auto_review` of those stays: it
+    /// says what they run with
     fn withdraw_review(&mut self, id: &str, root: bool) -> Result<(), String> {
         match self.review_step(id, root, false) {
             ReviewStep::Held => {
-                let t = self.sessions.get_mut(id).ok_or_else(|| format!("No session {id}"))?;
-                (t.review_ceiling_allows, t.delegates_auto_review) = (false, false);
+                for id in self.below(id).into_iter().chain([id.to_owned()]) {
+                    if let Some(t) = self.sessions.get_mut(&id) {
+                        (t.review_ceiling_allows, t.delegates_auto_review) = (false, false);
+                    }
+                }
                 Ok(())
             }
             ReviewStep::Refused(why) => Err(why),
@@ -2776,7 +2780,22 @@ impl Store {
 
     /// The running sessions below `id` that Codex's own reviewer answers for
     fn reviewed_below(&self, id: &str) -> Vec<(String, String)> {
-        self.sessions.iter().filter(|(below, t)| t.codex_auto_review && t.state != ENDED && self.under(id, below)).map(|(below, t)| (below.clone(), label(t))).collect()
+        self.below(id).into_iter().filter_map(|id| self.sessions.get(&id).filter(|t| t.codex_auto_review && t.state != ENDED).map(|t| (id.clone(), label(t)))).collect()
+    }
+
+    /// Every session below `id`, running or ended. Unlike `chain` without a
+    /// limit on the depth: a bind does not count what is below an ended session
+    fn below(&self, id: &str) -> BTreeSet<String> {
+        let mut found = BTreeSet::new();
+        let mut next = vec![id.to_owned()];
+        while let Some(up) = next.pop() {
+            for (below, _) in self.sessions.iter().filter(|(_, t)| t.supervisor.as_ref() == Some(&up)) {
+                if below != id && found.insert(below.clone()) {
+                    next.push(below.clone());
+                }
+            }
+        }
+        found
     }
 
     /// What the cockpit joins with the published text at every read, and
@@ -7730,10 +7749,12 @@ impl Harness {
                 Err("started under an implementer, or with a role this version does not know")
             } else if let Some(why) = &above_refuses {
                 Err(why.as_str())
+            } else if !codex_review_ceiling_allows && replacing.is_some_and(|id| lock(&self.store).sessions.get(id).is_some_and(|t| t.codex_auto_review)) {
+                Err("its right to automatic review was withdrawn, or a later launch of its conversation had none: start a new session instead")
             } else if !codex_review_ceiling_allows && replacing.is_some() {
                 Err("a restart keeps the operator review it ran with: start a new session instead")
             } else if !codex_review_ceiling_allows {
-                Err("no record that its conversation last ran with automatic review")
+                Err("no record that its conversation may have automatic review")
             } else if !launch.codex_review_cwd_supported(self.launch_os()) {
                 Err("Codex cannot pin the reviewer to this folder")
             } else if !launch.codex_could_auto_review() {
@@ -32646,10 +32667,10 @@ mod tests {
         assert_eq!(t.mark(&lead), "open");
         assert!(t.asks(&t.executor(&lead, "codex")));
         // It runs on with its reviewer, and passes it to nobody
-        assert!(t.row(&reviewed).codex_auto_review && t.row(&reviewed).delegates_auto_review);
+        assert!(t.row(&reviewed).codex_auto_review && !t.row(&reviewed).delegates_auto_review);
         let below = t.executor(&reviewed, "codex");
         assert!(t.asks(&below));
-        assert!(t.mode(&below).contains(&format!("mcr:{lead} may not pass on")), "{}", t.mode(&below));
+        assert!(t.mode(&below).contains(&format!("mcr:{reviewed} may not pass on")), "{}", t.mode(&below));
         assert!(t.asks(&t.restart(&reviewed)), "its restart has the operator again");
         // `bind` refuses as before
         let refused = t.h.control(&json!({"op": "bind", "id": free, "supervisor": lead})).unwrap_err();
@@ -32662,6 +32683,113 @@ mod tests {
         t.ends(&lead);
         t.past(&lead);
         let lead = t.start("claude", json!({"resume": conversation}));
+        assert!(!t.row(&lead).delegates_auto_review && !t.row(&lead).review_ceiling_allows);
+        t.stop();
+    }
+
+    /// MCR-548 review round 2: a withdrawal holds for every session below,
+    /// at any depth, also when the lead's row goes, which an agent can bring about
+    #[test]
+    #[cfg(unix)]
+    fn a_withdrawal_holds_below_when_the_row_of_the_lead_goes() {
+        for reopened in [false, true] {
+            let mut t = UnderRoot::new("mcr-548-gone-");
+            let lead = t.older_claude();
+            t.grant(&lead).unwrap();
+            let near = t.executor(&lead, "codex");
+            let mid = t.executor(&lead, "claude");
+            let deep = t.executor(&mid, "codex");
+            let deeper = t.executor(&deep, "codex");
+            let closed = t.executor(&lead, "codex");
+            let own = t.start("codex", json!({}));
+            for id in [&near, &deep, &deeper, &closed, &own] {
+                assert!(t.auto(id) && t.row(id).delegates_auto_review);
+            }
+            assert!(t.row(&mid).delegates_auto_review);
+            let conversation = "0b5c1d2e-0000-4000-a000-000000000548";
+            t.converses(&closed, conversation);
+            t.ends(&closed);
+
+            let asked = t.h.control(&json!({"op": "review_withdraw", "id": lead, "dryRun": true})).unwrap();
+            let named: BTreeSet<&str> = asked["reviewed"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
+            assert_eq!(named, BTreeSet::from([near.as_str(), &deep, &deeper]), "the ended one runs with no reviewer");
+            t.withdraw(&lead).unwrap();
+            for id in [&near, &mid, &deep, &deeper, &closed] {
+                let row = t.row(id);
+                assert!(!row.review_ceiling_allows && !row.delegates_auto_review, "{id}");
+                assert_eq!(row.codex_auto_review, *id != mid, "it says what the process was started with");
+            }
+            assert!(t.row(&own).review_ceiling_allows && t.row(&own).delegates_auto_review, "not below the lead");
+
+            if reopened {
+                let mut h = Harness::open(&t.dir);
+                h.launch_home = Some(t.home.clone());
+                h.launch_os = Some("linux");
+                t.h = h;
+            }
+            t.h.tool("session_end", &json!({"session": lead})).unwrap();
+            t.h.tool("session_forget", &json!({"session": lead})).unwrap();
+            t.mark(&near);
+            assert!(!lock(&t.h.store).sessions.contains_key(&lead));
+            assert!(t.row(&near).supervisor.is_none() && t.row(&mid).supervisor.is_none());
+
+            for id in [&near, &mid, &deep, &deeper] {
+                assert!(t.asks(&t.executor(id, "codex")), "a new executor, reopened: {reopened}");
+            }
+            for id in [&deeper, &deep, &near] {
+                let again = t.restart(id);
+                assert!(t.asks(&again), "a restart, reopened: {reopened}");
+                assert!(t.asks(&t.executor(&again, "codex")));
+            }
+            let mid = t.restart(&mid);
+            assert!(!t.row(&mid).delegates_auto_review && !t.row(&mid).review_ceiling_allows);
+            assert!(t.asks(&t.start("codex", json!({"resume": conversation}))), "a resume of one that had ended");
+            t.stop();
+        }
+    }
+
+    /// MCR-548 review round 2: a new grant is for the executors started after
+    /// it. Those from before the withdrawal stay without, and their restart says why
+    #[test]
+    #[cfg(unix)]
+    fn a_new_grant_after_a_withdrawal_is_for_new_executors() {
+        let t = UnderRoot::new("mcr-548-again-");
+        let lead = t.older_claude();
+        t.grant(&lead).unwrap();
+        let before = t.executor(&lead, "codex");
+        t.withdraw(&lead).unwrap();
+        t.grant(&lead).unwrap();
+        let after = t.executor(&lead, "codex");
+        assert!(t.auto(&after) && t.auto(&t.executor(&after, "codex")));
+        assert!(t.asks(&t.executor(&before, "codex")));
+        let before = t.restart(&before);
+        assert!(t.asks(&before));
+        let lost = "its right to automatic review was withdrawn, or a later launch of its conversation had none";
+        assert!(t.mode(&before).contains(lost), "{}", t.mode(&before));
+        // From here on it did run with the operator's review
+        let before = t.restart(&before);
+        assert!(t.mode(&before).contains("a restart keeps the operator review it ran with"), "{}", t.mode(&before));
+        t.stop();
+    }
+
+    /// MCR-548 review round 2: whether the profile delivers is read before the
+    /// write, so the write refuses when the record names another profile by then
+    #[test]
+    #[cfg(unix)]
+    fn a_grant_is_refused_when_the_profile_changed_under_it() {
+        let t = UnderRoot::new("mcr-548-profile-");
+        let delivering = t.row(&t.start("lead@delivers-claude", json!({}))).agent_profile;
+        assert!(delivering.is_some());
+        let lead = t.older_claude();
+        let asked = t.h.control(&json!({"op": "review_grant", "id": lead, "dryRun": true})).unwrap();
+        let changed = lead.clone();
+        // The step's connect to the runner comes between the two
+        *lock(&t.h.bind_connect) = Some(Arc::new(move |h: &Harness, socket: &Path, deadline: Instant| {
+            h.update(|s| s.sessions.get_mut(&changed).unwrap().agent_profile = delivering.clone());
+            ipc::connect_by(socket, deadline).map_err(|e| e.to_string())
+        }));
+        let told = t.h.control(&json!({"op": "review_grant", "id": lead, "unknown": asked["unknown"]}));
+        assert!(told.as_ref().is_err_and(|e| e.contains("that session's record changed")), "{told:?}");
         assert!(!t.row(&lead).delegates_auto_review && !t.row(&lead).review_ceiling_allows);
         t.stop();
     }

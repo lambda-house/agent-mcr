@@ -88,9 +88,9 @@ The exception to D6 (owner, 15 Dec 2026): an eligible session's sandbox escalati
 - Each launch records it (`delegates_auto_review`). New executors and restarts check the whole chain above.
 - The root Supervisor may, by the executor's own role. A lead that delivers may not.
 - Resume, fork and restart go by the conversation's last recorded launch; a refusal outlives its record. No record: no grant.
-- A bind of a running reviewed session below a lower ceiling is refused: it keeps its reviewer.
-- The operator can give it to a running Claude session, or take it back, in the app (MCR-548, `Store::review_step`), but not where a record shows that an implementer ran the conversation (`review_bar`). The dialog names an unknown past.
-- Known limit: that is lost when nothing of the conversation is listed, or when it ran between two `/new` of one session.
+- A running reviewed session is not bound below a lower ceiling: it keeps its reviewer.
+- The operator can give it to a running Claude session in the app (MCR-548, `Store::review_step`). A withdrawal also takes it from listed sessions below: that row can go. No grant if a record shows an implementer ran the conversation (`review_bar`). The dialog names an unknown past.
+- Known limit: that is lost when nothing of the conversation is listed, or it ran between two `/new` of one session.
 
 ## A Codex session's own `TMPDIR` (`session_tmp.rs`, MCR-243)
 

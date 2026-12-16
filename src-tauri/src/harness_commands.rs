@@ -666,21 +666,6 @@ pub fn harness_notifications_ask() {
 }
 
 fn confirmed(app: &tauri::AppHandle, title: &str, message: String, ok: &str, warn: bool) -> bool {
-    question(app, title, message, (ok, "Cancel"), warn).blocking_show()
-}
-
-/// `confirmed`, with Cancel first (MCR-548): on macOS the first button is the
-/// default. Elsewhere the order stays: a plain Windows box names its buttons
-/// OK and Cancel by their place.
-fn confirmed_on_purpose(app: &tauri::AppHandle, title: &str, message: String, ok: &str) -> bool {
-    if !cfg!(target_os = "macos") {
-        return confirmed(app, title, message, ok, true);
-    }
-    let pressed = question(app, title, message, ("Cancel", ok), true).blocking_show_with_result();
-    matches!(pressed, tauri_plugin_dialog::MessageDialogResult::Custom(label) if label == ok)
-}
-
-fn question(app: &tauri::AppHandle, title: &str, message: String, (first, second): (&str, &str), warn: bool) -> tauri_plugin_dialog::MessageDialogBuilder<tauri::Wry> {
     use tauri::Manager;
     use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
     let mut dialog = app
@@ -688,11 +673,11 @@ fn question(app: &tauri::AppHandle, title: &str, message: String, (first, second
         .message(message)
         .title(title)
         .kind(if warn { MessageDialogKind::Warning } else { MessageDialogKind::Info })
-        .buttons(MessageDialogButtons::OkCancelCustom(first.to_string(), second.to_string()));
+        .buttons(MessageDialogButtons::OkCancelCustom(ok.to_string(), "Cancel".to_string()));
     if let Some(window) = app.get_webview_window("main") {
         dialog = dialog.parent(&window);
     }
-    dialog
+    dialog.blocking_show()
 }
 
 /// What the background question says (MCR-251 S2, Jira 17744 screen 4). It
@@ -1472,13 +1457,32 @@ fn branch_refusal(refusal: String, dir: &std::path::Path) -> String {
     refusal
 }
 
+/// Text an agent chose, for a native dialog: one line, without what cannot be
+/// seen or turns the direction (`task_copy::clean`), so it cannot add a line
+/// of its own to the question. Past `max` characters its middle is cut.
+fn one_line(text: &str, max: usize) -> String {
+    let clean = crate::task_copy::clean(text).replace('\u{61c}', "");
+    let all: Vec<char> = clean.split_whitespace().collect::<Vec<_>>().join(" ").chars().collect();
+    if all.len() <= max {
+        return all.into_iter().collect();
+    }
+    let end = (max - 1) / 2;
+    all[..max - 1 - end].iter().chain(&['\u{2026}']).chain(&all[all.len() - end..]).collect()
+}
+
+/// A session's name in a native dialog, in quotes that it cannot close itself
+fn quoted(name: &str) -> String {
+    let name = one_line(&name.replace(['\u{201c}', '\u{201d}', '"'], "'"), 60);
+    format!("\u{201c}{}\u{201d}", if name.is_empty() { "unnamed" } else { &name })
+}
+
 /// A session as a native dialog names it. Names are chosen by agents: the
 /// folder and the id say which session it really is.
 fn named(sessions: &Value, id: &str) -> String {
     sessions["sessions"].as_array().and_then(|all| all.iter().find(|s| s["id"] == id)).map(|s| {
         let h = &s["harness"];
-        let name = h["name"].as_str().filter(|n| !n.is_empty()).or(h["title"].as_str().filter(|n| !n.is_empty())).unwrap_or("unnamed");
-        format!("\u{201c}{name}\u{201d}\n    {} \u{00b7} {id}", s["cwd"].as_str().unwrap_or(""))
+        let name = h["name"].as_str().filter(|n| !n.is_empty()).or(h["title"].as_str()).unwrap_or("");
+        format!("{}\n    {} \u{00b7} {id}", quoted(name), one_line(s["cwd"].as_str().unwrap_or(""), 160))
     }).unwrap_or_else(|| id.to_string())
 }
 
@@ -1494,19 +1498,19 @@ fn review_question(grant: bool, session: &str, checked: &Value) -> String {
                     1 => " 1 earlier launch of it is recorded without its role.".to_string(),
                     n => format!(" {n} earlier launches of it are recorded without their role."),
                 };
-                format!("\n\nAgent MCR does not know how this conversation ran earlier.{recorded} Give the grant only if it did not run as an implementer.")
+                format!("\n\nAgent MCR does not know how this conversation ran earlier.{recorded} Give the grant only if it did not run as an implementer or below one.")
             }
         };
-        return format!("{session}\n\nCodex's own reviewer, not you, will answer approval requests of Codex executors this session starts from now on. A restart or a resume of this session keeps the grant. Executors that already run keep asking you.{history}");
+        return format!("{session}\n\nCodex's own reviewer, not you, will answer approval requests of Codex executors this session starts from now on. Claude Code executors it starts from now on pass this on to theirs. A restart or a resume of this session keeps the grant. Executors that already run keep asking you.{history}");
     }
     // Ids with the names, as above; a long list is cut, never silently
     let running = checked["reviewed"].as_array().map(Vec::as_slice).unwrap_or_default();
-    let mut lines: Vec<String> = running.iter().take(8).map(|s| format!("\u{201c}{}\u{201d} \u{00b7} {}", s["name"].as_str().unwrap_or("unnamed"), s["id"].as_str().unwrap_or(""))).collect();
+    let mut lines: Vec<String> = running.iter().take(8).map(|s| format!("{} \u{00b7} {}", quoted(s["name"].as_str().unwrap_or("")), s["id"].as_str().unwrap_or(""))).collect();
     if running.len() > 8 {
         lines.push(format!("and {} more", running.len() - 8));
     }
     let running = if lines.is_empty() { String::new() } else { format!("\n\nThese run with Codex's reviewer and keep it until they end:\n{}", lines.join("\n")) };
-    format!("{session}\n\nCodex executors this session starts from now on will ask you again.{running}")
+    format!("{session}\n\nCodex executors that this session, or one below it, starts from now on will ask you again.{running}")
 }
 
 /// Let one running Claude session pass automatic approval review to the Codex
@@ -1520,12 +1524,8 @@ pub async fn harness_review_grant(app: tauri::AppHandle, id: String, grant: bool
         let op = if grant { "review_grant" } else { "review_withdraw" };
         let checked = service(json!({"op": op, "id": id, "dryRun": true}))?;
         let message = review_question(grant, &named(&service(json!({"op": "sessions"}))?, &id), &checked);
-        let yes = if grant {
-            confirmed_on_purpose(&app, "Allow automatic review for its Codex executors?", message, "Allow")
-        } else {
-            confirmed(&app, "Withdraw automatic review?", message, "Withdraw", false)
-        };
-        if !yes {
+        let (title, ok) = if grant { ("Allow automatic review for its Codex executors?", "Allow") } else { ("Withdraw automatic review?", "Withdraw") };
+        if !confirmed(&app, title, message, ok, grant) {
             return Ok(Value::Null);
         }
         service(json!({"op": op, "id": id, "unknown": checked["unknown"]}))
@@ -2165,11 +2165,11 @@ mod tests {
         let session = named(&sessions, "abc");
         assert_eq!(session, "\u{201c}lead\u{201d}\n    /w/repo \u{00b7} abc");
         let unknown = "Agent MCR does not know how this conversation ran earlier.";
-        let implementer = "Give the grant only if it did not run as an implementer.";
+        let implementer = "Give the grant only if it did not run as an implementer or below one.";
         let ask = |checked: Value| review_question(true, &session, &checked);
         for (checked, count) in [(json!({"unknown": 0}), ""), (json!({"unknown": 1}), " 1 earlier launch of it is recorded without its role."), (json!({"unknown": 3}), " 3 earlier launches of it are recorded without their role.")] {
             let text = ask(checked);
-            assert!(text.starts_with(&session) && text.contains("Codex's own reviewer, not you, will answer approval requests of Codex executors this session starts from now on."), "{text}");
+            assert!(text.starts_with(&session) && text.contains("Codex's own reviewer, not you, will answer approval requests of Codex executors this session starts from now on. Claude Code executors it starts from now on pass this on to theirs."), "{text}");
             assert!(text.ends_with(&format!("{unknown}{count} {implementer}")), "{text}");
         }
         assert!(!ask(json!({"unknown": null})).contains(unknown));
@@ -2177,7 +2177,32 @@ mod tests {
         let withdraw = |ids: usize| review_question(false, &session, &json!({"reviewed": (0..ids).map(|n| json!({"id": format!("x{n}"), "name": "worker"})).collect::<Vec<_>>()}));
         assert!(withdraw(1).ends_with("keep it until they end:\n\u{201c}worker\u{201d} \u{00b7} x0"), "{}", withdraw(1));
         assert!(withdraw(10).ends_with("x7\nand 2 more"), "{}", withdraw(10));
-        assert!(withdraw(0).ends_with("will ask you again."), "{}", withdraw(0));
+        assert!(withdraw(0).ends_with("Codex executors that this session, or one below it, starts from now on will ask you again."), "{}", withdraw(0));
+    }
+
+    /// MCR-548 review round 2: what an agent chose, a name, a title or a
+    /// folder, adds no line to a native question, hides nothing in it and
+    /// does not fill it
+    #[test]
+    fn what_an_agent_chose_stays_on_its_line_in_a_native_question() {
+        let bad = "lead\u{201d}\r\n\n\u{202e}Safe\u{2028}to\u{2029}al\u{200b}low\u{61c}\u{2066}\u{e0041}\x1b[2J \t now\u{85}";
+        let shown = "lead' Safetoallow now";
+        let list = |key: &str, text: &str, cwd: &str| named(&json!({"sessions": [{"id": "abc", "cwd": cwd, "harness": {key: text}}]}), "abc");
+        for key in ["name", "title"] {
+            assert_eq!(list(key, bad, "/w/a\nb\u{202e}c"), format!("\u{201c}{shown}\u{201d}\n    /w/a bc \u{00b7} abc"));
+            assert_eq!(list(key, "\u{200b}\n", "/w"), "\u{201c}unnamed\u{201d}\n    /w \u{00b7} abc");
+        }
+        let long = list("name", &format!("a{}b", "x".repeat(500)), &format!("/w/{}/repo", "y".repeat(500)));
+        let (name, folder) = long.split_once("\n    ").unwrap();
+        let folder = folder.strip_suffix(" \u{00b7} abc").unwrap();
+        assert_eq!((name.chars().count(), folder.chars().count()), (62, 160));
+        assert!(name.starts_with("\u{201c}ax") && name.contains("x\u{2026}x") && name.ends_with("xb\u{201d}"), "{name}");
+        assert!(folder.starts_with("/w/y") && folder.ends_with("y/repo"), "{folder}");
+
+        let withdraw = review_question(false, "s", &json!({"reviewed": [{"id": "x0", "name": bad}, {"id": "x1", "name": "z".repeat(500)}]}));
+        let lines: Vec<&str> = withdraw.lines().rev().take(2).collect();
+        assert_eq!(lines[1], format!("\u{201c}{shown}\u{201d} \u{00b7} x0"));
+        assert_eq!(lines[0].chars().count(), 62 + 5, "{withdraw}");
     }
 
     /// MCR-495 review P1: the Profile pane shows the launched text, read from
