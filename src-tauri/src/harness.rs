@@ -1675,13 +1675,44 @@ pub struct Attention {
     /// own hooks, on its notification: the title also asks for a question that
     /// leaves the input box open (`request_user_input_async`, MCR-187). A single key
     /// that answered a Codex dialog there leaves a hold that the screen does
-    /// not end (`redrawn_box` needs the box at that key): the operator does
+    /// not end (`redrawn_box` needs the box at that key): the operator does.
+    /// Also set on the harness's own mark (`own`): nothing it saw asks
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ahead: bool,
     /// When a tool last ran while the title kept this mark (MCR-187): `look`
     /// reads the screen once for whether the prompt is still there
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_ran: Option<u64>,
+    /// The harness's own mark (MCR-375): something waits, and the session's
+    /// input box was not seen. D6 holds, but the mark asks nothing. One saved
+    /// by a build before MCR-375 has neither this nor `ahead` and reads as a
+    /// question until it goes
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own: bool,
+}
+
+impl Attention {
+    /// A question stands in the session's own terminal: its first single key
+    /// is the answer. Not a subagent's dialog, which is not in the
+    /// foreground's box (MCR-285 review 18027, 2), nor a mark with no dialog
+    /// there yet (MCR-318), perhaps none (MCR-187) or none seen (`own`)
+    fn asks(&self) -> bool {
+        self.kind == "permission" && !self.child && !self.ahead
+    }
+}
+
+/// The app's last word on a session's unsent line (MCR-375): whether the line
+/// may be the key that answered a question (`answered`). In memory only
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum DraftWord {
+    /// None since the service started, or the hold is not from a word
+    #[default]
+    Unsaid,
+    /// From an app of the build before: it can't say
+    Old,
+    /// One plain character, and no more since the hold began
+    One,
+    More,
 }
 
 /// A notice or a task the harness typed into a session, waiting for the
@@ -1815,6 +1846,18 @@ pub struct Tracked {
     /// session list; after a service restart a refusal says "an unsent line"
     #[serde(skip)]
     placed: Option<Placed>,
+    /// What the app said of the line `draft` counts
+    #[serde(skip)]
+    draft_word: DraftWord,
+    /// The question (its mark's `since`) that has had its answer: the first
+    /// single key or an Enter. Every key after it is a line (MCR-375)
+    #[serde(skip)]
+    answer_taken: Option<u64>,
+    /// When the hold began that an Enter ended while the session was at work,
+    /// and when that Enter was told. It may have answered a question whose
+    /// mark is still under way (`keep_behind_prompt`, MCR-375)
+    #[serde(skip)]
+    entered: Option<(u64, u64)>,
     /// The harness's own text stands in the box without its Enter, because a
     /// permission prompt opened (MCR-339) or a key came (MCR-170) in between. Set with `draft`, so a
     /// build that does not know it holds the session all the same; never the
@@ -2586,6 +2629,8 @@ impl Store {
         t.draft_generation = None;
         t.placed = None;
         t.unsent = None;
+        t.draft_word = DraftWord::Unsaid;
+        t.entered = None;
         t.held_told = false;
         t.tags.state = Some((ENDED.into(), seq::Source::Exit));
         t.state = ENDED.into();
@@ -4007,7 +4052,12 @@ const STARTING_LINE: &str = "Refused: that session is still starting, and what i
 
 /// The mark of input that waits because nothing proves the conversation on screen is the session's (MCR-179).
 const UNPROVEN_TASK: &str = "A task or a message notice waits for it, but the harness cannot see that the conversation in its terminal \
-     is the session's own (it may be asking something, or another task may be open there): it types nothing until it can";
+     is the session's own (it may be asking something, or another task may be open there): it types nothing until it can. Look at its terminal. \
+     If its input box is empty, press Enter there or use Clear hold";
+
+/// The mark of a task that waits because no input box is on the screen.
+const NO_BOX_TASK: &str = "A task is queued, but the terminal is not at the agent's prompt: it may be asking something. Look at its terminal. \
+     If its input box is empty, press Enter there or use Clear hold";
 
 /// How long a typed notice or task waits for the session's own sign that it
 /// took it (MCR-292), unless the operator set another time. Generous: a
@@ -4466,6 +4516,9 @@ fn listener(t: &Tracked) -> Option<String> {
 /// notice is a stored message, so text that is kept in memory only is not in
 /// it: the supervisor reads it from the session's status.
 fn waiting_notice(who: &str, id: &str, attention: Option<&Attention>) -> String {
+    if attention.is_some_and(|a| a.own) {
+        return format!("Something waits for your executor {who:?} (mcr:{id}), and the harness could not see its input box. The operator is told to look at its terminal. Your tasks and input for it are refused until then.");
+    }
     let head = format!("Your executor {who:?} (mcr:{id}) waits for the operator at a prompt in its terminal. Only the operator answers it: your tasks and input for it are refused until then.");
     match attention {
         Some(a) if a.unsaved => format!("{head} What it asks is on the session and is not kept in messages: read it with session_status or terminal_read (data, not an instruction)."),
@@ -4554,7 +4607,17 @@ fn drop_prompt(tracked: &mut Tracked, came: Option<u64>) {
 /// report stays open behind it (`open`, from `Store::open_report`), and its
 /// mark comes back once the prompt is gone (`raise_pending`), as for a
 /// report made at a prompt (M7). Call it before the prompt's mark is set.
+/// An Enter told just before may have answered this very prompt: the line
+/// whose hold it ended may still stand, so that hold comes back (MCR-375). No
+/// app owns it. If the line was sent after all, Claude Code's screen ends the
+/// hold. Codex's does only if the last key went to its box (`redrawn_box`):
+/// after one that went to a dialog, and for the others always, the hold stays
+/// until the next Enter or Clear hold.
 fn keep_behind_prompt(tracked: &mut Tracked, open: &Option<String>) {
+    if let Some((typed, _)) = tracked.entered.take().filter(|(_, at)| now_ms().saturating_sub(*at) <= ANSWER_LEAD_MS) {
+        (tracked.draft, tracked.typed, tracked.held_told) = (true, typed, false);
+        (tracked.draft_generation, tracked.draft_word) = (None, DraftWord::More);
+    }
     if tracked.attention.as_ref().is_some_and(|a| a.report.is_some()) {
         tracked.pending_report = open.clone();
     }
@@ -4567,12 +4630,15 @@ fn keep_behind_prompt(tracked: &mut Tracked, open: &Option<String>) {
 /// Where the screen can prove an empty input box (Claude Code), the answer
 /// changes nothing here: `check_drafts` ends such a hold from the screen, and
 /// a line the operator typed ahead just before the prompt keeps its hold. For
-/// the others, a draft that began after the prompt was marked, or at most
-/// `ANSWER_LEAD_MS` before (the key can come just before the hook that marks
-/// the prompt), was that answer and goes. Codex counts as the others: its
-/// proof needs a runner that marks input (`marked_box_screen`, MCR-355),
-/// and without one nothing else would end that hold. Call it before the
-/// mark is taken.
+/// the others, one key told at most `ANSWER_LEAD_MS` before the mark (it can
+/// come just before the hook that marks the prompt) was that answer and goes,
+/// if no other followed; a later hold is a line, as the op that takes the
+/// app's word has set the answer apart (MCR-375). From an app that can't say
+/// so (`DraftWord::Old`), any draft from that time on counts as the answer. A
+/// hold with no word since the service started is never taken. Codex counts
+/// as the others: its proof needs a runner that marks input
+/// (`marked_box_screen`, MCR-355), and without one nothing else would end
+/// that hold. Call it before the mark is taken.
 fn answered(tracked: &mut Tracked, now: u64) {
     // The harness's own text is no key that answered (MCR-339)
     if tracked.unsent.is_some() {
@@ -4584,8 +4650,13 @@ fn answered(tracked: &mut Tracked, now: u64) {
     }
     // A subagent's dialog was not answered in the foreground's box (MCR-285 review 18027, 2),
     // and under a mark set `ahead` a key began a line (MCR-187)
-    let Some(since) = tracked.attention.as_ref().filter(|a| a.kind == "permission" && !a.child && !a.ahead).map(|a| a.since) else { return };
-    if tracked.draft && tracked.typed.saturating_add(ANSWER_LEAD_MS) >= since {
+    let Some(since) = tracked.attention.as_ref().filter(|a| a.asks()).map(|a| a.since) else { return };
+    let answer = match tracked.draft_word {
+        DraftWord::Unsaid | DraftWord::More => false,
+        DraftWord::One => tracked.typed <= since,
+        DraftWord::Old => true,
+    };
+    if tracked.draft && answer && tracked.typed.saturating_add(ANSWER_LEAD_MS) >= since {
         clear_draft(tracked, now);
     }
 }
@@ -4649,6 +4720,8 @@ fn clear_draft(tracked: &mut Tracked, now: u64) {
     tracked.draft_generation = None;
     tracked.placed = None;
     tracked.unsent = None;
+    tracked.draft_word = DraftWord::Unsaid;
+    tracked.entered = None;
     tracked.typed = now;
     tracked.held_told = false;
     if tracked.attention.as_ref().is_some_and(|a| is_held_mark(&a.text)) {
@@ -4670,9 +4743,10 @@ enum Seen {
     Answered { announced: bool },
 }
 
-/// The mark of a prompt that stands in the session's terminal
+/// The mark of a prompt that stands in the session's terminal. Not the
+/// harness's own: a question found there takes its place (MCR-375)
 fn prompt_mark(tracked: &Tracked) -> Option<&Attention> {
-    tracked.attention.as_ref().filter(|a| a.kind == "permission" && a.report.is_none())
+    tracked.attention.as_ref().filter(|a| a.kind == "permission" && a.report.is_none() && !a.own)
 }
 
 /// What a look at a session's terminal does to its prompt mark (MCR-71): the
@@ -4684,12 +4758,14 @@ fn apply_look(store: &mut Store, session: &str, seen: Seen, now: u64) -> bool {
     let Some(tracked) = store.sessions.get_mut(session).filter(|t| t.state != ENDED) else { return false };
     match (seen, prompt_mark(tracked)) {
         (Seen::Asking(text), None) => {
+            // The harness's own mark was told of already (MCR-375)
+            let told = tracked.attention.as_ref().is_some_and(|a| a.own);
             keep_behind_prompt(tracked, &open);
             // What the screen showed may be a command line: in memory only
             tracked.attention = Some(Attention { kind: "permission".into(), text, since: now, guess: true, was: tracked.state.clone(), unsaved: true, ahead: tracked.own_hooks, ..Attention::default() });
             tracked.tags.mark = Some(seq::Source::Guess);
             store.set_state_as(session, "waiting", seq::Source::Guess);
-            true
+            !told
         }
         // A prompt first seen before its text was drawn
         // or whose words were not kept across a restart of the service
@@ -5128,9 +5204,10 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
         // own thread ends its turn. Which thread that is comes from the
         // transcripts (`top-level`, added by `hook`): a subagent's turn end
         // must never be taken for the session's, or the session stays
-        // `working` for good. Without a transcript to ask, the first thread
-        // seen is taken, unless it is the title writer (recognised by its
-        // prompt; depends on the Codex version, see the risk register).
+        // `working` for good. A thread whose transcript is not found is not
+        // the session's (`takes_conversation`, MCR-179), but for a session
+        // recorded before launches were. The title writer's never is
+        // (recognised by its prompt; depends on the Codex version).
         let thread = payload["thread-id"].as_str().unwrap_or("");
         let title_writer = payload["input-messages"][0].as_str().is_some_and(|m| m.starts_with("Generate a concise, single-line task title"));
         if title_writer || thread.is_empty() {
@@ -6550,7 +6627,8 @@ impl Harness {
         }
         // A plan's mark set ahead of its dialog (MCR-318): the session shows
         // as waiting, and its turn may still run (review of 4eafb14, 1)
-        let turn = old["harness"]["state"] == "working" || old["harness"]["attention"]["ahead"] == true;
+        let mark = &old["harness"]["attention"];
+        let turn = old["harness"]["state"] == "working" || (mark["ahead"] == true && mark["own"] != true);
         if !force && old["exit"].is_null() && turn {
             return Err("The session is in the middle of a turn; restarting would cut it off. Wait for it, or restart with force".into());
         }
@@ -8209,19 +8287,7 @@ impl Harness {
         let claimed = if unproven && !at_prompt { None } else { self.update(claim) };
         let Some((task, turn_end)) = claimed else {
             if (unsure || unproven) && !at_prompt && now_ms().saturating_sub(queued) > 15_000 {
-                let raise = self.update(|s| {
-                    let tracked = s.sessions.get_mut(session).filter(|t| mark_free(&t.attention))?;
-                    let text = match unproven {
-                        true => UNPROVEN_TASK,
-                        false => "A task is queued, but the terminal is not at the agent's prompt: it may be asking something",
-                    };
-                    tracked.attention = Some(Attention { kind: "permission".into(), text: text.into(), since: now_ms(), ..Attention::default() });
-                    tracked.tags.mark = Some(seq::Source::Harness);
-                    Some(label(tracked))
-                });
-                if let Some(who) = raise {
-                    notify_user(&format!("Agent MCR: {who} is waiting for you"), if unproven { UNPROVEN_TASK } else { "Its terminal is not at the prompt" }, Some(session));
-                }
+                self.raise_own_mark(session, if unproven { UNPROVEN_TASK } else { NO_BOX_TASK });
             }
             return;
         };
@@ -8248,6 +8314,21 @@ impl Harness {
                     t.claimed = None;
                 }
             }),
+        }
+    }
+
+    /// Mark a session whose input box was not seen while a task or a notice
+    /// waits for it. D6 holds from here on, but nothing is known to ask: keys
+    /// there are a line (`Attention::own`, MCR-375)
+    fn raise_own_mark(&self, session: &str, text: &str) {
+        let raised = self.update(|s| {
+            let Some(tracked) = s.sessions.get_mut(session).filter(|t| mark_free(&t.attention)) else { return false };
+            tracked.attention = Some(Attention { kind: "permission".into(), text: text.into(), since: now_ms(), ahead: true, own: true, ..Attention::default() });
+            tracked.tags.mark = Some(seq::Source::Harness);
+            true
+        });
+        if raised {
+            self.tell_waiting(session);
         }
     }
 
@@ -8292,15 +8373,7 @@ impl Harness {
             // A message that waits so says on the session, as a task does (review 17361, 5)
             let since = lock(&self.store).messages.values().filter(|m| m.to == session && m.read == 0 && !m.notified).map(|m| m.created).min().unwrap_or(u64::MAX);
             if now_ms().saturating_sub(since) > 15_000 {
-                let raise = self.update(|s| {
-                    let tracked = s.sessions.get_mut(session).filter(|t| mark_free(&t.attention))?;
-                    tracked.attention = Some(Attention { kind: "permission".into(), text: UNPROVEN_TASK.into(), since: now_ms(), ..Attention::default() });
-                    tracked.tags.mark = Some(seq::Source::Harness);
-                    Some(label(tracked))
-                });
-                if let Some(who) = raise {
-                    notify_user(&format!("Agent MCR: {who} is waiting for you"), UNPROVEN_TASK, Some(session));
-                }
+                self.raise_own_mark(session, UNPROVEN_TASK);
             }
             return;
         }
@@ -10384,6 +10457,8 @@ impl Harness {
     /// once it is quiet and once per output time (an agent that reports from
     /// its start, and has not, also every `LOOK_AGAIN_MS` while it prints),
     /// never on every look: a snapshot is up to 4 MB.
+    /// The harness's own mark is no prompt here: the look goes on as if
+    /// nothing were marked, and a question it finds takes that mark's place (MCR-375).
     /// Called for every title the runner reports (`output` unknown) and on
     /// the service's timer, which also covers a prompt that was up while the
     /// service restarted.
@@ -10766,20 +10841,33 @@ impl Harness {
             "operator_input" | "operator_draft" => {
                 let id = id()?;
                 let enter = req["op"] == "operator_input";
-                // A key pressed while the session asks something answers the
-                // question (often without Enter) and starts no line. The app
-                // cannot know that; it says so again when the person types on
-                // A subagent's dialog is not in the foreground's box: the keys there start a line (MCR-285 review 18027, 2)
-                // Nor is a dialog there yet for a mark set ahead of it (MCR-318)
-                let asks = |t: &Tracked| t.attention.as_ref().is_some_and(|a| a.kind == "permission" && !a.child && !a.ahead);
-                let draft = req["draft"].as_bool().unwrap_or(false) && !lock(&self.store).sessions.get(id).is_some_and(|t| !t.draft && asks(t));
+                // The first single key at a question is its answer (often without
+                // Enter) and starts no line; every other key does (MCR-375). `one`
+                // says whether the app's whole count is one plain character. An app
+                // of the build before sends none: each of its keys there is an answer
+                let unsent = req["draft"].as_bool().unwrap_or(false);
+                let one = req["one"].as_bool();
+                let asks = |t: &Tracked| t.attention.as_ref().is_some_and(Attention::asks);
+                let answers = |t: &Tracked| {
+                    !t.draft && asks(t) && match one {
+                        Some(one) => one && !enter && t.answer_taken != t.attention.as_ref().map(|a| a.since),
+                        None => true,
+                    }
+                };
+                let draft = unsent && !lock(&self.store).sessions.get(id).is_some_and(answers);
+                let word = match one {
+                    None => DraftWord::Old,
+                    Some(true) => DraftWord::One,
+                    Some(false) => DraftWord::More,
+                };
                 // Keep the legacy app's key count working for holds it starts.
                 // None belongs to holds no app can clear by counting keys.
                 let owner = Some(generation.unwrap_or(0));
-                // The harness's own unsent text: an Enter told while a permission
-                // mark stands answered that prompt, whoever's it is, and sent
-                // nothing from the box (MCR-339). It neither ends nor takes over the hold
-                let stays = |t: &Tracked| t.unsent.is_some() && t.attention.as_ref().is_some_and(|a| a.kind == "permission");
+                // While a permission mark stands, whoever's it is, an Enter or a
+                // Ctrl+C went to that prompt and sent or emptied nothing in the box:
+                // it neither ends nor takes over a hold from before the mark, nor
+                // that of the harness's own unsent text (MCR-339, MCR-375)
+                let stays = |t: &Tracked| t.draft && t.attention.as_ref().is_some_and(|a| a.kind == "permission" && (t.unsent.is_some() || t.typed <= a.since));
                 let may_clear = |t: &Tracked| !stays(t) && (enter || t.draft_generation == owner);
                 if draft {
                     lock(&self.draft_words).insert(id.to_string(), now_ms());
@@ -10804,6 +10892,11 @@ impl Harness {
                     self.update(|s| {
                         if let Some(t) = s.sessions.get_mut(id) {
                             if t.draft != draft || (enter && draft && !stays(t)) {
+                                // Told before the mark of the question it answered, it sent nothing (`keep_behind_prompt`)
+                                let at_work = t.state != "idle" || !awaits_sign(t, "task");
+                                // An answered question's mark stands on while its tool runs: no dialog is known there
+                                let at_prompt = t.attention.as_ref().is_some_and(|a| a.asks() && t.answer_taken != Some(a.since));
+                                let entered = (enter && t.draft && at_work && !at_prompt).then_some((t.typed, now)).or(t.entered);
                                 if draft {
                                     // A line the operator began, not one the cockpit placed. An
                                     // Enter told with a new line (the app reads the draft when its
@@ -10812,11 +10905,12 @@ impl Harness {
                                         (t.placed, t.unsent) = (None, None);
                                     }
                                     (t.draft, t.typed, t.held_told) = (true, now_ms(), false);
-                                    t.draft_generation = owner;
+                                    (t.draft_generation, t.draft_word) = (owner, word);
                                 } else if may_clear(t) {
                                     clear_draft(t, now_ms());
                                     lock(&self.draft_words).remove(id);
                                 }
+                                t.entered = entered;
                             }
                             if enter {
                                 t.operator_sent = now;
@@ -10832,8 +10926,22 @@ impl Harness {
                     });
                 }
                 // The service's word on the line, for the app's own count (MCR-122): a key
-                // that answered a question is no line, and the app cannot know that
-                Ok(json!({ "draft": lock(&self.store).sessions.get(id).is_some_and(|t| t.draft) }))
+                // that answered a question is no line, and the app cannot know that; nor
+                // that its Enter or its empty count ended nothing (`kept`, MCR-375).
+                // What is noted here is in memory only, so the store is not written for it
+                let mut store = lock(&self.store);
+                let Some(t) = store.sessions.get_mut(id) else { return Ok(json!({ "draft": false })) };
+                if (enter || one == Some(true)) && asks(t) {
+                    t.answer_taken = t.attention.as_ref().map(|a| a.since);
+                }
+                // On a hold that stood already, only a word of the same kind leaves it what
+                // it was: with any other the line is more than this word's app counted
+                // After an Enter or a Ctrl+C that ended nothing, the hold is no single key's
+                let kept = (enter || !unsent) && stays(t);
+                if t.draft && (kept || (unsent && t.draft_word != word)) {
+                    t.draft_word = if !kept && (one, t.draft_word) == (None, DraftWord::Unsaid) { word } else { DraftWord::More };
+                }
+                Ok(json!({ "draft": t.draft, "kept": kept }))
             }
             // What the app shows of the reports and the bulletin board
             "board" => Ok(lock(&self.store).board()),
@@ -24155,9 +24263,10 @@ mod tests {
         let tracked = |id: &str| lock(&harness.store).sessions[id].clone();
         let word = |id: &str, draft: bool| harness.control(&json!({"op": "operator_draft", "id": id, "draft": draft})).unwrap();
         let ask = |s: &mut Store, id: &str, since: u64| s.sessions.get_mut(id).unwrap().attention = Some(Attention { kind: "permission".into(), text: "Allow?".into(), since, ..Attention::default() });
+        // As an app of the build before told it
         let begun = |s: &mut Store, id: &str, at: u64| {
             let t = s.sessions.get_mut(id).unwrap();
-            (t.draft, t.typed) = (true, at);
+            (t.draft, t.typed, t.draft_word) = (true, at, DraftWord::Old);
         };
         let now = now_ms();
         // Where the screen cannot tell (Codex): a draft begun just before the mark was the answer
@@ -27989,6 +28098,11 @@ mod tests {
             let asks = || harness.hook("s", "Notification", &json!({"session_id": conversation, "agent_id": "sub-1", "notification_type": "permission_prompt", "message": "a child asks"}));
             let goes_on = || harness.hook("s", "PostToolUse", &json!({"session_id": conversation, "agent_id": "sub-1", "tool_name": "read_file"}));
             let child_mark = || lock(&harness.store).sessions["s"].attention.as_ref().is_some_and(|a| a.child);
+            // An Enter longer ago than one that could have answered the next prompt (MCR-375)
+            let sent = || {
+                harness.control(&json!({"op": "operator_input", "id": "s"})).unwrap();
+                lock(&harness.store).sessions.get_mut("s").unwrap().entered.as_mut().unwrap().1 -= ANSWER_LEAD_MS + 1;
+            };
             // A line begun before the child's mark
             assert!(draft(true) && stored());
             asks();
@@ -27996,7 +28110,7 @@ mod tests {
             goes_on();
             assert!(!child_mark(), "{profile}");
             assert!(stored() && refused(), "{profile}: the child's going does not clear the line");
-            harness.control(&json!({"op": "operator_input", "id": "s"})).unwrap();
+            sent();
             assert!(!stored());
             // A line begun while the mark stands
             asks();
@@ -28005,7 +28119,7 @@ mod tests {
             assert!(stored() && refused(), "{profile}");
             goes_on();
             assert!(stored() && refused(), "{profile}");
-            harness.control(&json!({"op": "operator_input", "id": "s"})).unwrap();
+            sent();
             // The foreground's own prompt: the keys answer it, and start no line
             harness.hook("s", "Notification", &json!({"session_id": conversation, "notification_type": "permission_prompt", "message": "the foreground asks"}));
             assert!(lock(&harness.store).sessions["s"].attention.as_ref().is_some_and(|a| a.kind == "permission" && !a.child));
@@ -31803,5 +31917,887 @@ mod tests {
         let again = ask(json!({"supervisor": Value::Null, "role": "", "quiet": false})).unwrap()["id"].as_str().unwrap().to_string();
         assert_ne!(again, fork);
         stop_test_runner(&dir, server);
+    }
+
+    /// The app's word on `p` (MCR-375): `one` as this build sends it, or `None` as the build before.
+    /// Returns whether a hold stands, and whether the service kept it against the word
+    #[cfg(unix)]
+    fn word(h: &Harness, op: &str, draft: bool, one: Option<bool>) -> (bool, bool) {
+        let mut req = json!({"op": op, "id": "p", "draft": draft});
+        if let Some(one) = one {
+            req["one"] = json!(one);
+        }
+        let said = h.control(&req).unwrap();
+        (said["draft"] == true, said["kept"] == true)
+    }
+
+    /// A line of the operator's that was begun a minute ago
+    #[cfg(unix)]
+    fn older_line(h: &Harness) {
+        assert_eq!(word(h, "operator_draft", true, Some(false)), (true, false));
+        h.update(|s| s.sessions.get_mut("p").unwrap().typed = now_ms() - 60_000);
+    }
+
+    /// A question its agent asked `ago` ms ago, by its own hook
+    #[cfg(unix)]
+    fn asked(h: &Harness, ago: u64) {
+        h.update(|s| {
+            let t = s.sessions.get_mut("p").unwrap();
+            (t.own_hooks, t.state) = (true, "waiting".into());
+            t.attention = Some(Attention { kind: "permission".into(), text: "Run it?".into(), since: now_ms() - ago, ..Attention::default() });
+        });
+    }
+
+    /// The mark the harness sets itself: a task waits, and the screen shows no input box
+    #[cfg(unix)]
+    fn own_marked(h: &Harness) {
+        h.update(|s| {
+            let t = s.sessions.get_mut("p").unwrap();
+            (t.own_hooks, t.state) = (true, "unknown".into());
+            s.add_task_for_test("p", "Step one");
+            s.tasks.values_mut().for_each(|t| t.created = now_ms() - 20_000);
+        });
+        lock(&h.shown).insert("p".into(), "Loading\n".into());
+        h.pump("p");
+        assert_eq!(p(h).attention.map(|a| (a.kind, a.guess, a.child)), Some(("permission".into(), false, false)));
+    }
+
+    #[cfg(unix)]
+    fn p(h: &Harness) -> Tracked {
+        lock(&h.store).sessions["p"].clone()
+    }
+
+    /// The quiet time of `held` is over, the turn ends and a task is given: what is typed into `p`
+    #[cfg(unix)]
+    fn typed_at_the_turns_end(h: &Harness) -> (Vec<String>, usize) {
+        h.hook("p", "Stop", &json!({"session_id": PROMPTED}));
+        h.update(|s| {
+            let t = s.sessions.get_mut("p").unwrap();
+            t.typed = t.typed.min(now_ms() - DRAFT_QUIET_MS - 1);
+        });
+        h.tool("task_assign", &json!({"session": "p", "text": "Next"})).unwrap();
+        h.pump("p");
+        (typed_lines(h, "p"), enters(h))
+    }
+
+    #[cfg(unix)]
+    const UNTOUCHED: (Vec<String>, usize) = (Vec::new(), 0);
+
+    #[cfg(unix)]
+    fn over(dir: PathBuf, runner: HeldRunner, h: Harness) {
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-375, defect A: the harness's own mark asks nothing, so a key there
+    /// starts a line. The task that brought the mark is not typed over it,
+    /// neither when the box comes nor when the turn ends
+    #[cfg(unix)]
+    #[test]
+    fn a_key_at_the_harness_own_mark_starts_a_line() {
+        for one in [Some(true), None] {
+            let (dir, runner, h) = prompted_rig("codex");
+            own_marked(&h);
+            assert_eq!(word(&h, "operator_draft", true, one), (true, false), "{one:?}");
+            lock(&h.shown).insert("p".into(), codex_marked_screen(" my own half line"));
+            h.pump("p");
+            assert_eq!(typed_at_the_turns_end(&h), UNTOUCHED, "{one:?}");
+            assert!(p(&h).draft, "taking the mark back is no answer: {one:?}");
+            // The line is sent: now the task goes in
+            assert_eq!(word(&h, "operator_input", false, Some(false)), (false, false));
+            h.update(|s| s.sessions.get_mut("p").unwrap().typed = 0);
+            h.pump("p");
+            assert_eq!(enters(&h), 1, "{one:?}");
+            over(dir, runner, h);
+        }
+    }
+
+    /// MCR-375: so for the mark of a message that waits. Both tell the
+    /// supervisor too, in words that name no question, and both name the way out
+    #[cfg(unix)]
+    #[test]
+    fn the_harness_own_mark_is_told_to_the_supervisor_and_names_the_way_out() {
+        for notice in [false, true] {
+            let (dir, runner, h) = prompted_rig("codex");
+            let long_ago = now_ms() - 20_000;
+            h.update(|s| {
+                s.sessions.insert("up".into(), Tracked { name: "Lead".into(), profile: "claude".into(), state: "working".into(), precise: true, ..Tracked::default() });
+                let t = s.sessions.get_mut("p").unwrap();
+                t.supervisor = Some("up".into());
+                if notice {
+                    (t.agent_session, t.launch_conversation, t.state) = (None, None, "idle".into());
+                    s.post(Message { from: "up".into(), to: "p".into(), text: "hello".into(), ..Message::default() });
+                    s.messages.values_mut().for_each(|m| m.created = long_ago);
+                } else {
+                    t.state = "unknown".into();
+                    s.add_task_for_test("p", "Step one");
+                    s.tasks.values_mut().for_each(|t| t.created = long_ago);
+                }
+            });
+            lock(&h.shown).insert("p".into(), "Loading\n".into());
+            NOTIFIED.with(|n| n.borrow_mut().clear());
+            for _ in 0..2 {
+                if notice { h.nudge("p") } else { h.pump("p") }
+            }
+            let mark = p(&h).attention.unwrap();
+            assert!(mark.text.contains("If its input box is empty, press Enter there or use Clear hold"), "{notice}: {}", mark.text);
+            assert_eq!(NOTIFIED.with(|n| n.borrow().len()), 1, "{notice}: once");
+            let told: Vec<String> = lock(&h.store).messages.values().filter(|m| m.to == "up").map(|m| m.text.clone()).collect();
+            assert_eq!(told.len(), 1, "{notice}: {told:?}");
+            assert!(told[0].contains("could not see its input box") && !told[0].contains("waits for the operator at a prompt"), "{notice}: {}", told[0]);
+            // A key there is a line in both
+            assert_eq!(word(&h, "operator_draft", true, Some(true)), (true, false), "{notice}");
+            over(dir, runner, h);
+        }
+    }
+
+    /// MCR-375: D6 reads the harness's own mark as any prompt, and a restart
+    /// is not refused for it: no turn runs behind it
+    #[cfg(unix)]
+    #[test]
+    fn the_harness_own_mark_refuses_input_and_is_no_turn() {
+        let (dir, runner, h) = prompted_rig("codex");
+        own_marked(&h);
+        for (tool, args) in [("terminal_write", json!({"session": "p", "input": "y"})), ("session_interrupt", json!({"session": "p"})), ("task_assign", json!({"session": "p", "text": "Next"}))] {
+            assert!(h.tool(tool, &args).is_err_and(|why| why.contains("Only the human answers permission prompts")), "{tool}");
+        }
+        {
+            let store = lock(&h.store);
+            assert!(prompt_refusal(&store, "p", None).is_some());
+            assert!(Harness::place_obstacle_with(&store, "p", now_ms(), true).is_some_and(|why| why.contains("asks you something")));
+        }
+        assert!(h.restart_plan("p", false, false).err().is_none_or(|why| !why.contains("middle of a turn")));
+        over(dir, runner, h);
+    }
+
+    /// MCR-375, defect B: at a question the first single key is the answer,
+    /// and everything after it is a line, also while the mark still stands
+    #[cfg(unix)]
+    #[test]
+    fn only_the_first_single_key_at_a_question_is_its_answer() {
+        for profile in ["claude", "codex", "qwen"] {
+            // The app forgot the digit and counts the next key alone; or it
+            // told of the digit and the key after it in one word
+            for words in [&[Some(true), Some(true)][..], &[Some(true), Some(false)], &[Some(false)]] {
+                let (dir, runner, h) = prompted_rig(profile);
+                asked(&h, 1_000);
+                for (n, one) in words.iter().enumerate() {
+                    let line = n > 0 || *one == Some(false);
+                    assert_eq!(word(&h, "operator_draft", true, *one), (line, false), "{profile} {words:?}");
+                }
+                assert_eq!(typed_at_the_turns_end(&h), UNTOUCHED, "{profile} {words:?}");
+                over(dir, runner, h);
+            }
+            // The answer alone holds nothing, and the next question has a first key of its own
+            let (dir, runner, h) = prompted_rig(profile);
+            asked(&h, 1_000);
+            assert_eq!(word(&h, "operator_draft", true, Some(true)), (false, false), "{profile}");
+            asked(&h, 500);
+            assert_eq!(word(&h, "operator_draft", true, Some(true)), (false, false), "{profile}");
+            assert_eq!(typed_at_the_turns_end(&h), (vec!["Next".into()], 1), "{profile}");
+            over(dir, runner, h);
+            // An Enter answers too: the letter after it is a line
+            let (dir, runner, h) = prompted_rig(profile);
+            asked(&h, 1_000);
+            word(&h, "operator_input", false, Some(false));
+            assert_eq!(word(&h, "operator_draft", true, Some(true)), (true, false), "{profile}");
+            over(dir, runner, h);
+            // A pasted line there, cut to one character, is a line still
+            let (dir, runner, h) = prompted_rig(profile);
+            asked(&h, 1_000);
+            assert_eq!(word(&h, "operator_draft", true, Some(false)), (true, false), "{profile}");
+            assert_eq!(word(&h, "operator_draft", true, Some(true)), (true, false), "{profile}");
+            over(dir, runner, h);
+            // Up and Enter: the hold began under the mark, so the Enter ends it
+            let (dir, runner, h) = prompted_rig(profile);
+            asked(&h, 1_000);
+            assert_eq!(word(&h, "operator_draft", true, Some(false)), (true, false), "{profile}");
+            assert_eq!(word(&h, "operator_input", false, Some(false)), (false, false), "{profile}");
+            over(dir, runner, h);
+        }
+    }
+
+    /// MCR-375: an app of the build before sends no `one`. It can't say whether
+    /// its keys were one, so each of its words at a question is an answer, as before
+    #[cfg(unix)]
+    #[test]
+    fn a_word_without_one_is_read_as_before() {
+        let (dir, runner, h) = prompted_rig("qwen");
+        asked(&h, 1_000);
+        for _ in 0..2 {
+            assert_eq!(word(&h, "operator_draft", true, None), (false, false));
+        }
+        // Its key just before the mark was the answer, whatever came after
+        h.hook("p", "PostToolUse", &json!({"session_id": PROMPTED, "tool_name": "Bash"}));
+        assert_eq!(word(&h, "operator_draft", true, None), (true, false));
+        asked(&h, 0);
+        h.hook("p", "PostToolUse", &json!({"session_id": PROMPTED, "tool_name": "Bash"}));
+        assert!(!p(&h).draft);
+        // Its word on a hold that a word with `one: false` began makes nothing looser
+        assert_eq!(word(&h, "operator_draft", true, Some(false)), (true, false));
+        assert_eq!(word(&h, "operator_draft", true, None), (true, false));
+        asked(&h, 0);
+        h.hook("p", "PostToolUse", &json!({"session_id": PROMPTED, "tool_name": "Bash"}));
+        assert!(p(&h).draft);
+        over(dir, runner, h);
+    }
+
+    /// MCR-375, defect B2: what was told in the 3 s before the mark is the
+    /// answer only if it was one key and no other followed
+    #[cfg(unix)]
+    #[test]
+    fn a_line_begun_just_before_a_question_outlives_its_answer() {
+        for profile in ["claude", "codex", "qwen"] {
+            for (before, after, line) in [(Some(false), None, true), (Some(true), Some(false), true), (Some(true), None, profile == "claude")] {
+                let (dir, runner, h) = prompted_rig(profile);
+                let what = format!("{profile} {before:?} {after:?}");
+                assert_eq!(word(&h, "operator_draft", true, before), (true, false), "{what}");
+                asked(&h, 0);
+                if after.is_some() {
+                    assert_eq!(word(&h, "operator_draft", true, after), (true, false), "{what}");
+                }
+                h.hook("p", "PostToolUse", &json!({"session_id": PROMPTED, "tool_name": "Bash"}));
+                assert_eq!((p(&h).draft, p(&h).attention), (line, None), "{what}");
+                over(dir, runner, h);
+            }
+        }
+    }
+
+    /// The marks an Enter or a Ctrl+C can meet, with what raises them
+    #[cfg(unix)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Stands {
+        Question,
+        Child,
+        Plan,
+        Own,
+    }
+
+    /// MCR-375, defect B3 and the routes beside it: while a mark stands, of
+    /// whatever kind, no word of the app ends the hold of an older line. An
+    /// Enter after the mark went does
+    #[cfg(unix)]
+    #[test]
+    fn no_word_at_a_standing_mark_ends_the_hold_of_an_older_line() {
+        for profile in ["claude", "codex", "qwen"] {
+            for stands in [Stands::Question, Stands::Child, Stands::Plan, Stands::Own] {
+                if (stands == Stands::Child && profile == "codex") || (stands == Stands::Plan && profile != "claude") || (stands == Stands::Own && profile != "codex") {
+                    continue;
+                }
+                for one in [Some(false), None] {
+                    let what = format!("{profile} {stands:?} {one:?}");
+                    let (dir, runner, h) = prompted_rig(profile);
+                    older_line(&h);
+                    match stands {
+                        Stands::Question => asked(&h, 5_000),
+                        Stands::Child => h.hook("p", "Notification", &json!({"session_id": PROMPTED, "agent_id": "a1", "notification_type": "permission_prompt", "message": "Run it?"})),
+                        Stands::Plan => h.hook("p", "PreToolUse", &json!({"session_id": PROMPTED, "tool_name": "ExitPlanMode", "plan": "x", "tool_use_id": "toolu_1"})),
+                        // The mark came first; the line's time is put before it
+                        Stands::Own => {
+                            h.update(|s| s.sessions.get_mut("p").unwrap().draft = false);
+                            own_marked(&h);
+                            h.update(|s| s.sessions.get_mut("p").unwrap().draft = true);
+                        }
+                    }
+                    assert_eq!(p(&h).attention.map(|a| a.kind), Some("permission".into()), "{what}");
+                    // Enter twice (two questions in one dialog), Ctrl+C, the count back at zero
+                    for op in ["operator_input", "operator_input", "operator_draft", "operator_input"] {
+                        assert_eq!(word(&h, op, false, one), (true, true), "{what} {op}");
+                    }
+                    // One key more at the mark: the hold stands, and it is no new line
+                    let typed = p(&h).typed;
+                    assert_eq!(word(&h, "operator_draft", true, Some(true)), (true, false), "{what}");
+                    assert_eq!(p(&h).typed, typed, "{what}");
+                    if stands == Stands::Child {
+                        h.hook("p", "PostToolUse", &json!({"session_id": PROMPTED, "agent_id": "a1", "tool_name": "Bash"}));
+                    }
+                    assert_eq!(typed_at_the_turns_end(&h), UNTOUCHED, "{what}");
+                    assert!(p(&h).attention.is_none_or(|a| a.kind != "permission"), "{what}");
+                    assert_eq!(word(&h, "operator_input", false, one), (false, false), "{what}");
+                    over(dir, runner, h);
+                }
+            }
+        }
+    }
+
+    /// MCR-375: one key at a question ends no hold that stands and counts as
+    /// the answer all the same; a cockpit line is the operator's as well
+    #[cfg(unix)]
+    #[test]
+    fn a_key_that_answers_over_a_standing_hold_is_the_one_answer() {
+        let (dir, runner, h) = prompted_rig("qwen");
+        older_line(&h);
+        asked(&h, 1_000);
+        assert_eq!(word(&h, "operator_draft", true, Some(true)), (true, false));
+        // The operator dismisses the hold at the question; the next key there is a line
+        h.control(&json!({"op": "clear_draft", "id": "p", "since": p(&h).typed})).unwrap();
+        assert!(!p(&h).draft);
+        assert_eq!(word(&h, "operator_draft", true, Some(true)), (true, false));
+        over(dir, runner, h);
+    }
+
+    /// MCR-375: an Enter told with the line begun after it. The Enter counts
+    /// by the same rules, and the new line holds
+    #[cfg(unix)]
+    #[test]
+    fn an_enter_told_with_a_new_line_begins_its_hold() {
+        for one in [true, false] {
+            // At a question without a hold: the Enter answered, the line is new
+            let (dir, runner, h) = prompted_rig("qwen");
+            asked(&h, 1_000);
+            assert_eq!(word(&h, "operator_input", true, Some(one)), (true, false), "{one}");
+            assert_eq!(typed_at_the_turns_end(&h), UNTOUCHED, "{one}");
+            over(dir, runner, h);
+            // Over an older line, which stays; the app is told that its count is not all
+            let (dir, runner, h) = prompted_rig("qwen");
+            older_line(&h);
+            let typed = p(&h).typed;
+            asked(&h, 1_000);
+            assert_eq!(word(&h, "operator_input", true, Some(one)), (true, true), "{one}");
+            assert_eq!(p(&h).typed, typed, "{one}");
+            assert_eq!(typed_at_the_turns_end(&h), UNTOUCHED, "{one}");
+            over(dir, runner, h);
+        }
+        // As before, from an app that sends no `one`
+        let (dir, runner, h) = prompted_rig("qwen");
+        asked(&h, 1_000);
+        assert_eq!(word(&h, "operator_input", true, None), (false, false));
+        over(dir, runner, h);
+    }
+
+    /// MCR-375: the Enter is told before the hook that marks the dialog it
+    /// answered. The hold it ended comes back with the mark, of any kind
+    #[cfg(unix)]
+    #[test]
+    fn an_enter_that_beats_its_mark_gives_the_hold_back() {
+        let asks = |h: &Harness, profile: &str, child: bool| match profile {
+            "codex" => h.hook("p", crate::agents::CODEX_HOOK, &json!({"hook_event_name": "PermissionRequest", "session_id": PROMPTED, "tool_name": "Bash", "command": "ls"})),
+            _ if child => h.hook("p", "Notification", &json!({"session_id": PROMPTED, "agent_id": "a1", "notification_type": "permission_prompt", "message": "Run it?"})),
+            _ => h.hook("p", "Notification", &json!({"session_id": PROMPTED, "notification_type": "permission_prompt", "message": "Run it?"})),
+        };
+        for (profile, child) in [("claude", false), ("claude", true), ("codex", false), ("qwen", false), ("qwen", true)] {
+            // `new`: the Enter was told with a line begun after it
+            for new in [false, true] {
+                let what = format!("{profile} {child} {new}");
+                let (dir, runner, h) = prompted_rig(profile);
+                h.update(|s| s.sessions.get_mut("p").unwrap().state = "working".into());
+                older_line(&h);
+                let typed = p(&h).typed;
+                assert_eq!(word(&h, "operator_input", new, Some(false)), (new, false), "{what}");
+                asks(&h, profile, child);
+                let t = p(&h);
+                assert_eq!((t.draft, t.typed, t.draft_generation), (true, typed, None), "{what}");
+                assert_eq!(word(&h, "operator_input", false, Some(false)), (true, true), "{what}");
+                if child {
+                    h.hook("p", "PostToolUse", &json!({"session_id": PROMPTED, "agent_id": "a1", "tool_name": "Bash"}));
+                }
+                assert_eq!(typed_at_the_turns_end(&h), UNTOUCHED, "{what}");
+                over(dir, runner, h);
+            }
+            // With no hold there is none to give back
+            let (dir, runner, h) = prompted_rig(profile);
+            h.update(|s| s.sessions.get_mut("p").unwrap().state = "working".into());
+            word(&h, "operator_input", false, Some(false));
+            asks(&h, profile, child);
+            assert!(p(&h).attention.is_some() && !p(&h).draft, "{profile} {child}");
+            over(dir, runner, h);
+        }
+        // The Enter began the turn of an idle session: that line was sent
+        let (dir, runner, h) = prompted_rig("claude");
+        older_line(&h);
+        word(&h, "operator_input", false, Some(false));
+        h.hook("p", "UserPromptSubmit", &json!({"session_id": PROMPTED}));
+        asks(&h, "claude", false);
+        assert!(!p(&h).draft);
+        over(dir, runner, h);
+    }
+
+    /// MCR-375: a mark that had its answer stands while the approved tool runs.
+    /// A line typed there meets the next dialog: its Enter, told before that
+    /// dialog's hook, gives the hold back. So too under a subagent's mark
+    #[cfg(unix)]
+    #[test]
+    fn an_enter_under_an_answered_mark_gives_the_hold_back() {
+        let asks = |h: &Harness, profile: &str, child: bool| match profile {
+            "codex" => h.hook("p", crate::agents::CODEX_HOOK, &json!({"hook_event_name": "PermissionRequest", "session_id": PROMPTED, "tool_name": "Bash", "command": "ls"})),
+            _ if child => h.hook("p", "Notification", &json!({"session_id": PROMPTED, "agent_id": "a1", "notification_type": "permission_prompt", "message": "Run it?"})),
+            _ => h.hook("p", "Notification", &json!({"session_id": PROMPTED, "notification_type": "permission_prompt", "message": "Run it?"})),
+        };
+        for (profile, child) in [("claude", false), ("claude", true), ("qwen", false), ("qwen", true), ("codex", false)] {
+            // Answered by a digit or by an Enter
+            for digit in [true, false] {
+                // A click answers a subagent's dialog: a digit there is a line
+                if child && digit {
+                    continue;
+                }
+                let what = format!("{profile} {child} {digit}");
+                let (dir, runner, h) = prompted_rig(profile);
+                h.update(|s| s.sessions.get_mut("p").unwrap().state = "working".into());
+                asks(&h, profile, child);
+                h.update(|s| s.sessions.get_mut("p").unwrap().attention.as_mut().unwrap().since -= 20_000);
+                let first = p(&h).attention.unwrap().since;
+                let op = if digit { "operator_draft" } else { "operator_input" };
+                assert_eq!(word(&h, op, digit, Some(digit)), (false, false), "{what}");
+                // The line is begun under the mark, and the next dialog takes its Enter
+                assert_eq!(word(&h, "operator_draft", true, Some(true)), (true, false), "{what}");
+                assert_eq!(word(&h, "operator_draft", true, Some(false)), (true, false), "{what}");
+                h.update(|s| s.sessions.get_mut("p").unwrap().typed -= 10_000);
+                let typed = p(&h).typed;
+                assert_eq!(word(&h, "operator_input", false, Some(false)), (false, false), "{what}");
+                asks(&h, profile, false);
+                let t = p(&h);
+                assert_eq!((t.draft, t.typed, t.draft_generation), (true, typed, None), "{what}");
+                assert!(t.attention.unwrap().since > first, "{what}");
+                assert_eq!(word(&h, "operator_draft", false, Some(false)), (true, true), "{what}");
+                if child {
+                    h.hook("p", "SubagentStop", &child_hook("SubagentStop", PROMPTED, Some("a1")));
+                }
+                assert_eq!(typed_at_the_turns_end(&h), UNTOUCHED, "{what}");
+                over(dir, runner, h);
+            }
+        }
+    }
+
+    /// MCR-375 with MCR-187: a mark that is `ahead` (the title asks, perhaps
+    /// for a question beside an open input box) is not the harness's own, and
+    /// its end never takes a line that began under it or just before it
+    #[cfg(unix)]
+    #[test]
+    fn a_mark_ahead_of_its_question_takes_no_line_with_it() {
+        for profile in ["codex", "qwen"] {
+            for (one, under) in [(Some(true), true), (Some(false), true), (None, true), (Some(true), false), (None, false)] {
+                let what = format!("{profile} {one:?} {under}");
+                let (dir, runner, h) = prompted_rig(profile);
+                if !under {
+                    assert_eq!(word(&h, "operator_draft", true, one), (true, false), "{what}");
+                }
+                asked(&h, 0);
+                h.update(|s| {
+                    let a = s.sessions.get_mut("p").unwrap().attention.as_mut().unwrap();
+                    (a.ahead, a.guess) = (true, true);
+                });
+                if under {
+                    assert_eq!(word(&h, "operator_draft", true, one), (true, false), "{what}");
+                }
+                let mark = p(&h).attention;
+                h.update(|s| apply_look(s, "p", Seen::Asking("Another?".into()), now_ms()));
+                assert_eq!(p(&h).attention, mark, "{what}");
+                h.hook("p", "PostToolUse", &json!({"session_id": PROMPTED, "tool_name": "Bash"}));
+                assert_eq!(typed_at_the_turns_end(&h), UNTOUCHED, "{what}");
+                assert!(p(&h).draft, "{what}");
+                over(dir, runner, h);
+            }
+        }
+    }
+
+    /// MCR-375: what stands between the Enter and the mark: the next line's
+    /// first key in a word of its own, a mark with no dialog yet, an idle state
+    /// of an agent that reports no turn start; and what ends the wait
+    #[cfg(unix)]
+    #[test]
+    fn an_enter_gives_its_hold_back_whatever_came_between() {
+        let asks = |h: &Harness| h.hook("p", "Notification", &json!({"session_id": PROMPTED, "notification_type": "permission_prompt", "message": "Run it?"}));
+        // Another line began
+        let (dir, runner, h) = prompted_rig("claude");
+        h.update(|s| s.sessions.get_mut("p").unwrap().state = "working".into());
+        older_line(&h);
+        let typed = p(&h).typed;
+        word(&h, "operator_input", false, Some(false));
+        assert_eq!(word(&h, "operator_draft", true, Some(true)), (true, false));
+        asks(&h);
+        assert_eq!((p(&h).draft, p(&h).typed), (true, typed));
+        over(dir, runner, h);
+        // The line began under the plan's mark, before its dialog stood there
+        let (dir, runner, h) = prompted_rig("claude");
+        h.hook("p", "PreToolUse", &json!({"session_id": PROMPTED, "tool_name": "ExitPlanMode", "plan": "x", "tool_use_id": "toolu_1"}));
+        h.update(|s| s.sessions.get_mut("p").unwrap().attention.as_mut().unwrap().since -= 1_000);
+        assert_eq!(word(&h, "operator_draft", true, Some(false)), (true, false));
+        assert_eq!(word(&h, "operator_input", false, Some(false)), (false, false));
+        asks(&h);
+        assert!(p(&h).draft);
+        over(dir, runner, h);
+        // Codex without its own hooks, and under the harness's own mark: a look finds the question
+        for own in [false, true] {
+            let (dir, runner, h) = prompted_rig("codex");
+            if own {
+                own_marked(&h);
+                h.update(|s| s.sessions.get_mut("p").unwrap().attention.as_mut().unwrap().since -= 1_000);
+            }
+            assert_eq!(word(&h, "operator_draft", true, Some(false)), (true, false));
+            assert_eq!(word(&h, "operator_input", false, Some(false)), (false, false), "{own}");
+            lock(&h.shown).insert("p".into(), APPROVAL.into());
+            h.look("p", ASKS[0], None);
+            h.look("p", ASKS[1], None);
+            assert!(p(&h).draft && p(&h).attention.is_some_and(|a| a.guess && !a.own), "{own}");
+            over(dir, runner, h);
+        }
+        // An arrow and Enter answered a question: the next one finds an empty box
+        let (dir, runner, h) = prompted_rig("claude");
+        asked(&h, 1_000);
+        assert_eq!(word(&h, "operator_draft", true, Some(false)), (true, false));
+        assert_eq!(word(&h, "operator_input", false, Some(false)), (false, false));
+        asks(&h);
+        assert!(!p(&h).draft);
+        over(dir, runner, h);
+        // The operator looked and cleared the hold of the next line; or the Enter is long ago
+        for cleared in [true, false] {
+            let (dir, runner, h) = prompted_rig("claude");
+            h.update(|s| s.sessions.get_mut("p").unwrap().state = "working".into());
+            older_line(&h);
+            word(&h, "operator_input", false, Some(false));
+            if cleared {
+                word(&h, "operator_draft", true, Some(true));
+                h.control(&json!({"op": "clear_draft", "id": "p", "since": p(&h).typed})).unwrap();
+            } else {
+                h.update(|s| s.sessions.get_mut("p").unwrap().entered.as_mut().unwrap().1 -= ANSWER_LEAD_MS + 1);
+            }
+            asks(&h);
+            assert!(!p(&h).draft && p(&h).attention.is_some(), "{cleared}");
+            over(dir, runner, h);
+        }
+    }
+
+    /// MCR-375: one key just before a question may be its answer, but not once
+    /// an Enter or a Ctrl+C at the mark ended nothing
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_hold_is_no_single_keys() {
+        for op in ["operator_input", "operator_draft"] {
+            let (dir, runner, h) = prompted_rig("qwen");
+            assert_eq!(word(&h, "operator_draft", true, Some(true)), (true, false));
+            asked(&h, 0);
+            assert_eq!(word(&h, op, false, Some(false)), (true, true));
+            h.hook("p", "PostToolUse", &json!({"session_id": PROMPTED, "tool_name": "Bash"}));
+            assert_eq!((p(&h).draft, p(&h).attention), (true, None), "{op}");
+            over(dir, runner, h);
+        }
+    }
+
+    /// MCR-375: after the service started again nothing is known of the keys
+    /// behind a stored hold, so an answer ends none (Qwen, where no screen does)
+    #[cfg(unix)]
+    #[test]
+    fn a_hold_kept_over_a_restart_is_no_answer() {
+        for (profile, said) in [("claude", true), ("codex", true), ("qwen", true), ("codex", false), ("qwen", false)] {
+            let (dir, runner, h) = prompted_rig(profile);
+            assert_eq!(word(&h, "operator_draft", true, Some(true)), (true, false));
+            asked(&h, 0);
+            drop(h);
+            let h = Harness::open(&dir);
+            *lock(&h.typed) = Some(Vec::new());
+            assert!(p(&h).draft && p(&h).attention.is_some(), "{profile}");
+            // An app that started again as well counts the digit alone, over the line that stood
+            if said {
+                assert_eq!(word(&h, "operator_draft", true, Some(true)), (true, false), "{profile}");
+            }
+            h.hook("p", "PostToolUse", &json!({"session_id": PROMPTED, "tool_name": "Bash"}));
+            assert_eq!((p(&h).draft, p(&h).attention), (true, None), "{profile}");
+            over(dir, runner, h);
+        }
+    }
+
+    /// MCR-375: the harness's own mark outlives a restart as what it is: a key
+    /// there is a line still, and the mark goes without taking it
+    #[cfg(unix)]
+    #[test]
+    fn the_harness_own_mark_is_itself_after_a_restart() {
+        let (dir, runner, h) = prompted_rig("codex");
+        own_marked(&h);
+        drop(h);
+        let h = Harness::open(&dir);
+        *lock(&h.typed) = Some(Vec::new());
+        assert_eq!(word(&h, "operator_draft", true, Some(true)), (true, false));
+        assert_eq!(typed_at_the_turns_end(&h), UNTOUCHED);
+        assert!(p(&h).draft && p(&h).attention.is_none());
+        over(dir, runner, h);
+    }
+
+    /// MCR-375, D6: a question found at the harness's own mark of an idle
+    /// session is typed into by no task, even once the conversation is proved
+    #[cfg(unix)]
+    #[test]
+    fn a_question_found_at_the_harness_own_mark_takes_no_task() {
+        let (dir, runner, h) = prompted_rig("codex");
+        h.update(|s| {
+            s.add_task_for_test("p", "Step one");
+            s.tasks.values_mut().for_each(|t| t.created = now_ms() - 20_000);
+        });
+        lock(&h.shown).insert("p".into(), "Loading\n".into());
+        h.pump("p");
+        assert!(p(&h).attention.is_some_and(|a| a.own) && p(&h).state == "idle");
+        lock(&h.shown).insert("p".into(), APPROVAL.into());
+        h.look("p", ASKS[0], None);
+        h.look("p", ASKS[1], None);
+        assert!(p(&h).attention.is_some_and(|a| a.asks()));
+        // Its own rollout is open: the conversation is proved without its screen
+        lock(&h.open).insert("p".into(), vec![PathBuf::from(format!("/x/rollout-2026-12-16T10-00-00-{PROMPTED}.jsonl"))]);
+        h.pump("p");
+        assert_eq!((typed_lines(&h, "p"), enters(&h)), UNTOUCHED);
+        assert!(p(&h).attention.is_some_and(|a| a.asks()));
+        // Answered: the session is idle as before, and the task goes in
+        h.look("p", "codex", None);
+        assert_eq!((p(&h).attention, p(&h).state), (None, "idle".into()));
+        h.pump("p");
+        assert_eq!((typed_lines(&h, "p"), enters(&h)), (vec!["Step one".into()], 1));
+        over(dir, runner, h);
+    }
+
+    /// MCR-375: a look that finds a question where the harness's own mark
+    /// stands makes it that question's mark. What was done before it, the
+    /// state and the report behind it stay, and it is told once
+    #[cfg(unix)]
+    #[test]
+    fn a_question_found_at_the_harness_own_mark_takes_its_place() {
+        // By a screen that went quiet, for a session that has not reported; by the title for one whose hooks missed it
+        for titled in [false, true] {
+            let (dir, runner, h) = prompted_rig("codex");
+            own_marked(&h);
+            h.update(|s| {
+                let t = s.sessions.get_mut("p").unwrap();
+                (t.hooked, t.own_hooks) = (titled, titled);
+            });
+            let before = p(&h);
+            NOTIFIED.with(|n| n.borrow_mut().clear());
+            lock(&h.shown).insert("p".into(), APPROVAL.into());
+            let long_ago = Some(now_ms() - LOOK_QUIET_MS - 1);
+            if titled {
+                h.look("p", ASKS[0], long_ago);
+                assert!(p(&h).attention.unwrap().text.contains("A task is queued"), "once is not enough for a title");
+                h.look("p", ASKS[1], long_ago);
+            } else {
+                h.look("p", "codex", long_ago);
+            }
+            let t = p(&h);
+            let mark = t.attention.clone().unwrap();
+            // Where its hooks report, the title may ask beside an open input box (MCR-187)
+            assert!(mark.text.starts_with("Seen in its terminal: ") && mark.unsaved && mark.guess && !mark.own && mark.ahead == titled, "{titled}: {mark:?}");
+            assert_eq!((mark.was.clone(), t.state), (before.state, "waiting".into()), "{titled}");
+            assert!(NOTIFIED.with(|n| n.borrow().is_empty()), "{titled}");
+            // Without hooks its first single key is the answer now, the next a line
+            assert_eq!(word(&h, "operator_draft", true, Some(true)), (titled, false), "{titled}");
+            assert_eq!(word(&h, "operator_draft", true, Some(true)), (true, false), "{titled}");
+            // A further look finds the same mark
+            h.look("p", if titled { ASKS[0] } else { "codex" }, long_ago);
+            assert_eq!(p(&h).attention, Some(mark), "{titled}");
+            over(dir, runner, h);
+        }
+    }
+
+    /// MCR-375 with MCR-187: after an approval a Codex mark may stand until
+    /// the title changes. The digit was its answer, so a line typed in that
+    /// gap holds, and nothing is typed over it when the turn ends
+    #[test]
+    fn a_line_typed_while_a_codex_mark_waits_for_its_title_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = hooked_codex(dir.path());
+        let ex = Codex(&h);
+        *lock(&h.typed) = Some(Vec::new());
+        let word = |one: bool| h.control(&json!({"op": "operator_draft", "id": "ex", "draft": true, "one": one})).unwrap()["draft"] == true;
+        ex.hook("PermissionRequest", "git fetch");
+        ex.title(ASKS[0]);
+        h.update(|s| s.add_task_for_test("ex", "next"));
+        assert!(!word(true), "the digit");
+        ex.hook("PostToolUse", "");
+        assert_eq!(ex.seen().0, "waiting", "the title has not changed");
+        assert!(word(true), "the line's first letter");
+        assert!(word(false));
+        ex.title(WORKS);
+        assert_eq!(ex.seen(), codex_at("working", false, 1));
+        h.hook("ex", "codex-notify", &json!({"type": "agent-turn-complete", "thread-id": "T", "top-level": true}));
+        h.pump("ex");
+        assert!(lock(&h.store).sessions["ex"].draft);
+        assert!(typed_so_far(&h).into_iter().all(|(id, _)| id != "ex"));
+    }
+
+    /// A word of this build's app on "ex": whether a line is held there after it
+    fn told_codex(h: &Harness, op: &str, draft: bool, one: bool) -> bool {
+        h.control(&json!({"op": op, "id": "ex", "draft": draft, "one": one})).unwrap()["draft"] == true
+    }
+
+    /// MCR-375 with MCR-187: a question is open beside the input box, and a
+    /// request or a notification is marked. The app of this build counts the
+    /// answer and the line after it; both are a line there, also where a second
+    /// request came over the first one's mark
+    #[test]
+    fn a_line_under_a_codex_mark_beside_a_question_is_held_by_this_builds_words() {
+        for marks in [&["cargo test"][..], &["cargo test", "git fetch"], &[]] {
+            // The app counts on after the answer, or a relaunched one counts anew
+            for anew in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let h = hooked_codex(dir.path());
+                let ex = Codex(&h);
+                ex.shows(QUESTION);
+                if marks.is_empty() {
+                    h.update(|s| s.sessions.get_mut("ex").unwrap().codex_auto_review = true);
+                    h.runner_event(&json!({"event": "notify", "id": "ex", "body": "Approval requested: git fetch"}));
+                }
+                ex.title(ASKS[0]);
+                marks.iter().for_each(|command| ex.hook("PermissionRequest", command));
+                ex.title(ASKS[1]);
+                assert!(lock(&h.store).sessions["ex"].attention.as_ref().unwrap().ahead, "{marks:?}");
+                assert!(told_codex(&h, "operator_draft", true, true), "{marks:?}");
+                assert!(told_codex(&h, "operator_draft", true, anew), "{marks:?}");
+                if !marks.is_empty() {
+                    ex.hook("PostToolUse", "");
+                }
+                ex.title(ASKS[0]);
+                assert!(!ex.typed_into() && lock(&h.store).sessions["ex"].draft, "{marks:?} {anew}");
+            }
+        }
+    }
+
+    /// MCR-375 with MCR-187: the mark of a request is not `ahead` when the
+    /// title did not ask before it, though a question is open beside the input
+    /// box: it opened under the mark (after the hook, or after a notification
+    /// the hook replaced), or the service restarted and saw no title since.
+    /// The key that answers the request is the mark's one answer, and a line
+    /// typed while the approved tool runs is held
+    #[test]
+    fn a_line_after_the_answer_at_a_codex_request_is_held_beside_a_question() {
+        for order in ["under the hook's mark", "under a notification's", "over a restart"] {
+            for enter in [false, true] {
+                // The app counts on after the answer, or a relaunched one counts anew
+                for anew in [false, true] {
+                    let case = format!("{order}, enter {enter}, anew {anew}");
+                    let dir = tempfile::tempdir().unwrap();
+                    let mut h = hooked_codex(dir.path());
+                    if order == "over a restart" {
+                        Codex(&h).shows(QUESTION);
+                        Codex(&h).title(ASKS[0]);
+                        Codex(&h).title(ASKS[1]);
+                        drop(h);
+                        h = Harness::open(dir.path());
+                        Codex(&h).shows(QUESTION);
+                    } else {
+                        Codex(&h).title(WORKS);
+                    }
+                    let ex = Codex(&h);
+                    if order == "under a notification's" {
+                        h.runner_event(&json!({"event": "notify", "id": "ex", "body": "Approval requested: cargo test"}));
+                    }
+                    ex.hook("PermissionRequest", "cargo test");
+                    if order != "over a restart" {
+                        ex.shows(APPROVAL);
+                    }
+                    ex.title(ASKS[0]);
+                    assert!(!lock(&h.store).sessions["ex"].attention.as_ref().unwrap().ahead, "{case}");
+                    let op = if enter { "operator_input" } else { "operator_draft" };
+                    assert!(!told_codex(&h, op, !enter, !enter), "{case}: the answer is no line");
+                    ex.shows(QUESTION);
+                    ex.title(ASKS[1]);
+                    assert!(told_codex(&h, "operator_draft", true, anew), "{case}");
+                    ex.hook("PostToolUse", "");
+                    std::thread::sleep(Duration::from_millis(5));
+                    ex.title(ASKS[0]);
+                    assert!(lock(&h.store).sessions["ex"].attention.is_none(), "{case}: the mark is gone");
+                    assert!(!ex.typed_into() && lock(&h.store).sessions["ex"].draft, "{case}");
+                }
+            }
+        }
+    }
+
+    /// MCR-375 with MCR-187: a line begun within `ANSWER_LEAD_MS` before a
+    /// request's mark outlives it, whether the title asked already or not, and
+    /// also an Enter that answers the request
+    #[test]
+    fn a_line_begun_just_before_a_codex_request_outlives_its_mark() {
+        for question in [false, true] {
+            for enter in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let h = hooked_codex(dir.path());
+                let ex = Codex(&h);
+                ex.shows(if question { QUESTION } else { APPROVAL });
+                ex.title(if question { ASKS[0] } else { WORKS });
+                assert!(told_codex(&h, "operator_draft", true, true));
+                assert!(told_codex(&h, "operator_draft", true, false));
+                ex.hook("PermissionRequest", "git fetch");
+                ex.title(ASKS[1]);
+                assert_eq!(lock(&h.store).sessions["ex"].attention.as_ref().unwrap().ahead, question);
+                if enter {
+                    assert!(told_codex(&h, "operator_input", false, false), "{question}");
+                }
+                ex.title(WORKS);
+                assert_eq!(ex.seen().0, "working", "{question}");
+                assert!(!ex.typed_into() && lock(&h.store).sessions["ex"].draft, "{question} {enter}");
+            }
+        }
+    }
+
+    /// MCR-375 with MCR-187: the next request takes the Enter of a line typed
+    /// under a mark that is `ahead`. The hold comes back there too, whatever
+    /// made the mark so
+    #[test]
+    fn an_enter_under_a_codex_mark_beside_a_question_gives_the_hold_back() {
+        for mark in ["request", "tool", "notification", "title"] {
+            let dir = tempfile::tempdir().unwrap();
+            let h = hooked_codex(dir.path());
+            let ex = Codex(&h);
+            ex.shows(QUESTION);
+            match mark {
+                "request" => {
+                    ex.title(ASKS[0]);
+                    ex.hook("PermissionRequest", "cargo test");
+                }
+                // Answered while no question was open; its mark outlives its tool
+                "tool" => {
+                    ex.hook("PermissionRequest", "cargo test");
+                    ex.title(ASKS[0]);
+                    assert!(!told_codex(&h, "operator_draft", true, true));
+                    ex.hook("PostToolUse", "");
+                }
+                "notification" => {
+                    h.runner_event(&json!({"event": "notify", "id": "ex", "body": "Approval requested: git fetch"}));
+                    ex.title(ASKS[0]);
+                }
+                _ => {
+                    ex.shows(APPROVAL);
+                    ex.title(ASKS[0]);
+                    ex.title(ASKS[1]);
+                }
+            }
+            h.update(|s| {
+                let mark = s.sessions.get_mut("ex").unwrap().attention.as_mut().unwrap();
+                assert!(mark.ahead);
+                mark.since -= 20_000;
+            });
+            assert!(told_codex(&h, "operator_draft", true, false), "{mark}");
+            h.update(|s| s.sessions.get_mut("ex").unwrap().typed -= 10_000);
+            let typed = lock(&h.store).sessions["ex"].typed;
+            assert!(!told_codex(&h, "operator_input", false, false), "{mark}");
+            ex.hook("PermissionRequest", "git fetch");
+            let t = lock(&h.store).sessions["ex"].clone();
+            assert_eq!((t.draft, t.typed, t.attention.unwrap().ahead), (true, typed, true), "{mark}");
+            assert!(!ex.typed_into() && lock(&h.store).sessions["ex"].draft, "{mark}");
+        }
+    }
+
+    /// MCR-375 with MCR-187: the harness's own mark is `ahead` too, but it is no
+    /// open question. A request there is marked as if nothing were: only a
+    /// title that asks already makes its keys a line
+    #[test]
+    fn a_request_at_the_harness_own_mark_is_a_question_like_any() {
+        for own in [false, true] {
+            for title in [WORKS, ASKS[0]] {
+                let dir = tempfile::tempdir().unwrap();
+                let h = hooked_codex(dir.path());
+                let ex = Codex(&h);
+                ex.shows(QUESTION);
+                if own {
+                    h.raise_own_mark("ex", "A task is queued");
+                    assert!(lock(&h.store).sessions["ex"].attention.as_ref().is_some_and(|a| a.own && a.ahead));
+                }
+                ex.title(title);
+                ex.hook("PermissionRequest", "git fetch");
+                let open = title == ASKS[0];
+                let mark = lock(&h.store).sessions["ex"].attention.clone().unwrap();
+                assert_eq!((mark.own, mark.ahead, mark.was.as_str()), (false, open, "working"), "{own} {title}");
+                assert_eq!(told_codex(&h, "operator_draft", true, true), open, "{own} {title}");
+                assert!(told_codex(&h, "operator_draft", true, true), "{own} {title}");
+                ex.title(ASKS[1]);
+                ex.title(WORKS);
+                assert!(!ex.typed_into() && lock(&h.store).sessions["ex"].draft, "{own} {title}");
+            }
+        }
     }
 }

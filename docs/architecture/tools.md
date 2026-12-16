@@ -4,7 +4,7 @@
 
 - Every hosted agent that takes MCP gets the `mcr` server (`agent-mcr --harness-mcp`, `agent_tools`/`agent_tool` in `harness.rs`): peers, messages, reports, notes, executors, the cockpit, Slack. The Supervisor also has the `supervisor` server (`supervise`). An agent without MCP uses the same tools as a command, `agent-mcr --harness-tool <name> [json]` (`tool_cli`).
 - The app draws the sessions (`LiveWorkspace.tsx`), their terminals (`TerminalPane.tsx`) and one side pane: Changes, Memory or Profile. Memory shows a session's documents; the agent documents pane itself is in [frontend.md](frontend.md#frontend-src).
-- Hooks, holds and the store: [harness-service.md](harness-service.md). Executors and waits: [supervisors.md](supervisors.md). Endpoints: [inference.md](inference.md). Qwen Code's tools and subagents: [qwen.md](qwen.md).
+- Hooks and the store: [harness-service.md](harness-service.md). Holds: [typing-holds.md](typing-holds.md). Executors and waits: [supervisors.md](supervisors.md). Endpoints: [inference.md](inference.md). Qwen Code's tools and subagents: [qwen.md](qwen.md).
 
 ## Tools between sessions, the Live list and terminals
 
