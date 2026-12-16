@@ -42,7 +42,7 @@ describe('the join with the session list', () => {
       .toEqual(['waiting for you', '2 open tasks', '1 unread', 'held: you have an unsent line there', 'waits for CI run 7 (late)']);
     expect(liveFacts(hosted[0])).toEqual(['working']);
     expect(liveFacts({ ...hosted[0], harness: { ...hosted[0].harness!, state: 'waiting', draft: true, unsent: { what: 'input', at: 1 } } }))
-      .toEqual(['waiting for you', 'held: text was typed there but not sent, a permission prompt opened']);
+      .toEqual(['waiting for you', 'held: text was typed there but not sent, a prompt opened or a key was pressed there']);
   });
 
   it('names a session that ended or is gone without a way to open it', () => {

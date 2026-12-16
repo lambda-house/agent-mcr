@@ -20,6 +20,7 @@
 - Ending an executor now waits up to 5 seconds for its agent to leave, as a restart does. Claude Code often needs about 3 and the wait was 2, so its worktree was left unchecked and its row stayed in Live (MCR-525).
 - A session that was closed or ended by its supervisor no longer shows as "Failed · exited with 129" in Live on macOS and Linux: it shows as ended. A crash still shows as failed (MCR-525).
 - Close session no longer says that a worktree "is kept" when its folder is not there. If Git still lists that worktree, Live says so: it may be on a disk that is away (MCR-525).
+- A task, a notice or a cockpit click is no longer typed over a line you just began, and a task's Enter no longer sends a key you pressed in the same moment: the text already typed then stays in the box, unsent. This needs a restart of the runner, which ends every session; until then only part of it works (MCR-170, MCR-374).
 
 ### Codex approval review under an auto-mode root
 
