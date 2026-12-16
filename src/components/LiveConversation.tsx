@@ -1,6 +1,6 @@
 import { createContext, memo, useContext, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type SyntheticEvent } from 'react';
 import { createPortal } from 'react-dom';
-import { MessagesSquare, SquareTerminal } from 'lucide-react';
+import { MessagesSquare, SquareTerminal, TriangleAlert } from 'lucide-react';
 import { Button } from '@lambda-house/ui';
 import MarkdownIt from 'markdown-it';
 import { parseMarkdown } from '@lambda-house/reader';
@@ -468,7 +468,8 @@ export function LiveSession({ session, granted, linked, places, references = nul
   }
 
   const viewSwitch = identity && <div className="hs-view-switch" role="group" aria-label="Session view">
-    {error && <span role="status">Transcript unavailable</span>}
+    {/* In the title only its icon shows (conversation.css): the words would push the name and the ⋯ menu out */}
+    {error && <span role="status" title="Transcript unavailable"><TriangleAlert size={14} aria-hidden="true"/><span>Transcript unavailable</span></span>}
     <Button variant="ghost" size="xs" icon={<SquareTerminal size={14}/>} aria-label="Terminal" title="Terminal" aria-pressed={!reading} onClick={terminal}/>
     <Button ref={switchButton} variant="ghost" size="xs" icon={<MessagesSquare size={14}/>} aria-label="Conversation" title="Conversation: the session's messages, to read" aria-pressed={reading} onClick={e => {
       e.currentTarget.focus();

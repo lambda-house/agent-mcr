@@ -26,6 +26,9 @@
   color: var(--text);
   background: var(--selected);
 }
+.hs-view-switch > span { display: inline-flex; align-items: center; gap: 5px; }
+.hs-view-switch-place .hs-view-switch > span { padding: 0 4px; color: var(--warn); }
+.hs-view-switch-place .hs-view-switch > span > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .hs-view-switch > span, .hs-conversation small { font-size: var(--fs-12); color: var(--text-muted); padding: 3px 8px; }
 .hs-conversation { background: var(--canvas); overflow: hidden; }
 .hs-conversation .hs-handoff { color: var(--warn); border-bottom: 1px solid var(--line); }

@@ -148,13 +148,17 @@
 .hs-pane-title { flex: 0 0 auto; display: flex; align-items: center; gap: 7px; height: 40px; padding: 0 12px; border-bottom: 1px solid var(--line); background: var(--surface-1); font-size: 12px; min-width: 0; }
 .hs-pane-title .hs-dot { margin-top: 0; }
 .hs-pane-title > .hs-mark { flex: none; }
-/* In a narrow pane the folder gives way first, then the name: the tools stay within reach */
-.hs-pane-title strong { font-weight: 600; white-space: nowrap; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.hs-pane-title > span[title], .hs-pane-title > span:not(.hs-dot) { min-width: 0; flex-shrink: 1000; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* In a narrow pane the tools show only their icons (SessionTitle), the folder gives way, then what the program reports, then the name, down to a few letters: the tools stay within reach */
+.hs-pane-title strong { font-weight: 600; white-space: nowrap; }
+.hs-pane-title > strong { min-width: 6ch; overflow: hidden; text-overflow: ellipsis; }
+.hs-pane-title.narrow .hs-tool-label { display: none; }
+/* Only the room the name leaves: shrinking beside it, the folder would cost the name a fraction of a pixel, and so its last letters */
+.hs-pane-title > span[title], .hs-pane-title > span:not(.hs-dot, .hs-empty-dot) { min-width: 0; flex: 1 1 0; max-width: max-content; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hs-pane-tools { margin-left: auto; flex: 0 0 auto; display: flex; align-items: center; gap: 4px; }
 .hs-pane[hidden] { display: none; }
 .hs-pane-empty { flex: 1; min-height: 0; overflow: auto; display: flex; align-items: center; justify-content: center; padding: 24px; }
-.hs-pane-title--empty strong { color: var(--text-muted); font-weight: 500; }
+/* Not clipped: it holds the type button, whose focus ring is drawn outside it */
+.hs-pane-title--empty > strong { overflow: visible; color: var(--text-muted); font-weight: 500; }
 .hs-empty-dot { width: 7px; height: 7px; border-radius: 50%; border: 1.5px dashed var(--text-faint); flex-shrink: 0; }
 .hs-empty-card { width: min(460px, 100%); display: flex; flex-direction: column; gap: 14px; padding: 18px; border-radius: 14px; border: 1px solid var(--line); background: var(--surface-1); box-shadow: var(--shadow-sm); }
 .hs-empty-head { display: flex; align-items: center; gap: 12px; }
@@ -437,7 +441,8 @@ textarea.hs-local-ids { resize: vertical; line-height: 1.4; }
 .hs-program-bar > span { display: block; height: 100%; background: color-mix(in srgb, var(--text-muted) 70%, var(--text)); }
 /* The hooks say otherwise: theirs is the state; the program's word is struck through, not hidden */
 .hs-program.disagrees .hs-program-text { text-decoration: line-through; text-decoration-color: color-mix(in srgb, var(--text-muted) 60%, transparent); }
-.hs-pane-title > .hs-program.compact { display: inline-flex; align-items: center; gap: 5px; flex: 0 1 auto; max-width: 45%; font-style: italic; }
+/* It gives way before the session's name: a shrink this large leaves the name whole */
+.hs-pane-title > .hs-program.compact { display: inline-flex; align-items: center; gap: 5px; flex: 0 99999 auto; max-width: 45%; font-style: italic; }
 .hs-pane-title > .hs-program.compact > .hs-program-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* Prompt cache. Warm: the next message is cheap, the row glows like an ember
