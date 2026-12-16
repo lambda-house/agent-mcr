@@ -2753,7 +2753,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_views_key_is_seen_by_a_write_or_lands_after_it() {
-        let (master, mut slave) = raw_terminal();
+        let (master, slave) = raw_terminal();
         let runner = Arc::new(Runner::default());
         let session = Arc::new(bare_session(master));
         lock(&runner.sessions).insert("bare".into(), session.clone());
@@ -2773,7 +2773,7 @@ mod tests {
             // The key waits for the lock the test holds, and the write behind it or before it
             let held = lock(&session.writer);
             keys.write_all(b"h").unwrap();
-            until("the key did not come in", &mut || pending(1));
+            until("the key before the write did not come in", &mut || pending(1));
             assert_eq!(lock(&session.info).view_inputs, 1, "counted before it has the lock");
             let ours = scope.spawn(|| write("a task", 0));
             until("the write did not come in", &mut || pending(2));
@@ -2781,9 +2781,9 @@ mod tests {
             assert_eq!(ours.join().unwrap().unwrap_err(), INPUT_MOVED);
         });
         let mut typed = Vec::new();
-        let mut read = |typed: &mut Vec<u8>| {
+        let read = |typed: &mut Vec<u8>| {
             let mut buf = [0u8; 65536];
-            while let Ok(n @ 1..) = slave.read(&mut buf) {
+            while let Ok(n @ 1..) = (&slave).read(&mut buf) {
                 typed.extend_from_slice(&buf[..n]);
             }
         };
@@ -2798,12 +2798,13 @@ mod tests {
         typed.clear();
         std::thread::scope(|scope| {
             let ours = scope.spawn(|| write(&text, 1));
-            until("the write did not begin", &mut || {
-                read(&mut typed);
-                !typed.is_empty()
-            });
+            // One byte, and the rest waits for room until the key is seen. Reading until nothing
+            // is left can take the whole text on Linux, and the write is over before the key (MCR-550)
+            let mut first = [0u8; 1];
+            until("the write did not begin", &mut || matches!((&slave).read(&mut first), Ok(1)));
+            typed.extend_from_slice(&first);
             keys.write_all(b"h").unwrap();
-            until("the key did not come in", &mut || pending(2));
+            until("the key during the write did not come in", &mut || pending(2));
             until("not all of it went in", &mut || {
                 read(&mut typed);
                 pending(0)
@@ -3206,7 +3207,16 @@ mod tests {
         control
             .call(json!({"op": "spawn", "id": "cmd", "argv": ["cmd.exe", "/k"], "cwd": cwd, "cols": 80, "rows": 24}))
             .unwrap();
-        let (mut out, _w) = open_stream(&socket, json!({"op": "attach", "id": "cmd"})).unwrap();
+        // No read here may wait for good (MCR-450: it once hung for over 5 minutes). The handshake
+        // has no time limit of its own, so it runs on a thread; `read_until` sees its deadline only
+        // when a read returns.
+        let (opened, stream) = std::sync::mpsc::channel();
+        let attached = socket.clone();
+        std::thread::spawn(move || {
+            let _ = opened.send(open_stream(&attached, json!({"op": "attach", "id": "cmd"})));
+        });
+        let (mut out, _w) = stream.recv_timeout(Duration::from_secs(10)).expect("the runner did not answer the attach").unwrap();
+        out.get_ref().set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         control.call(json!({"op": "write", "id": "cmd", "data": "echo typed by the service\r\n"})).unwrap();
         read_until(&mut out, "typed by the service");
         control.call(json!({"op": "resize", "id": "cmd", "cols": 120, "rows": 40})).unwrap();
@@ -3215,7 +3225,6 @@ mod tests {
         control.call(json!({"op": "write", "id": "cmd", "data": "powershell -NoProfile -Command \"$p = Start-Process -PassThru -WindowStyle Hidden powershell '-NoProfile -Command Start-Sleep 120'; Write-Output ('PID' + '=' + $p.Id)\"\r\n"})).unwrap();
         // ConPTY can put the line after escape sequences on the same row, so look
         // for PID= anywhere, and take the number only once a non-digit ends it.
-        out.get_ref().set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         let mut seen = Vec::new();
         let mut buf = [0u8; 4096];
         // PowerShell's cold start alone took more than 10 s on a slow GitHub machine (MCR-450).
