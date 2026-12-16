@@ -221,11 +221,16 @@ impl Definition {
         let read = |text: &str| serde_yaml::from_str::<Self>(text).map_err(|e| without_value(&e.to_string()).replace("unknown anchor", "a YAML alias is not allowed"));
         let definition = read(text)?;
         // An anchor nobody uses is dropped without an error, and so would be prose that looks like
-        // one. An escape could make up for it in the count, so a copy for this check alone has the
-        // escapes of `'` in their place: each `&` read from that one was written as itself
-        let unescaped = [(r"\x26", r"\x27"), (r"\u0026", r"\u0027"), (r"\U00000026", r"\U00000027")].iter().fold(text.to_string(), |t, (from, to)| t.replace(from, to));
+        // one. An escape could make up for it in the count, so where the text has one, a copy for
+        // this check alone gets the escapes of `'` instead: an `&` read from it was written as itself
+        let escapes = [(r"\x26", r"\x27"), (r"\u0026", r"\u0027"), (r"\U00000026", r"\U00000027")];
         let written = text.matches('&').count();
-        if definition.ampersands() != written || read(&unescaped)?.ampersands() != written {
+        let mut arrived = definition.ampersands() == written;
+        if arrived && escapes.iter().any(|(escape, _)| text.contains(escape)) {
+            let copy = escapes.iter().fold(text.to_string(), |t, (from, to)| t.replace(from, to));
+            arrived = read(&copy)?.ampersands() == written;
+        }
+        if !arrived {
             return Err("an `&` is an anchor, an escape or in a comment; it may only be written as itself in the label, the summary and the skills".into());
         }
         definition.check()?;
