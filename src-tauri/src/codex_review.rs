@@ -102,6 +102,14 @@ pub(super) fn feature(row: &Value) -> Result<(), &'static str> {
     }
 }
 
+/// The check's line, for the login shell: it enters the folder with the same
+/// words as the session it is for
+#[cfg(unix)]
+pub(crate) fn line(exe: &str, dir: &Path) -> Result<crate::agents::Line, &'static str> {
+    let words = format!("{} {}", crate::agents::sh(exe), crate::codex_review_policy::FLAG);
+    Ok(crate::agents::in_folder(dir.to_str().ok_or(UNAVAILABLE)?, &words))
+}
+
 #[cfg(unix)]
 fn run(
     exe: &str,
@@ -110,13 +118,7 @@ fn run(
     tmpdir: Option<&str>,
     until: Instant,
 ) -> Result<(), &'static str> {
-    let command = format!(
-        "{}{} {}",
-        crate::agents::in_folder(dir.to_str().ok_or(UNAVAILABLE)?, ""),
-        crate::agents::sh(exe),
-        crate::codex_review_policy::FLAG
-    );
-    let argv = crate::harness::session_argv(command, tmpdir);
+    let argv = crate::harness::session_argv(line(exe, dir)?, tmpdir);
     let ran =
         crate::bounded::run(&argv, Some(dir), env, until, MAX_OUTPUT).map_err(|_| UNAVAILABLE)?;
     verdict(ran.success, &ran.out)

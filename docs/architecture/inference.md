@@ -52,7 +52,7 @@ Agent MCR never sends the person's credentials to an endpoint by itself: no key,
 - `HOME` stays the person's, for the commands the agent runs.
 
 **The folder that was checked**
-- The session runs in an interactive login shell whose files may change folder or define a `cd` of their own. The line goes back into the checked folder right before the agent starts, and a clean `/bin/sh` starts the agent only if `/bin/pwd -P` is that folder (`in_folder`, `IN_FOLDER`). Otherwise nothing runs.
+- The session runs in an interactive login shell whose files may change folder or define a `cd` of their own. The line goes back into the checked folder right before the agent starts, and a clean `/bin/sh` starts the agent only if `/bin/pwd -P` is that folder (`launch_line`, `IN_FOLDER`). Otherwise nothing runs.
 - Codex gets `--cd`, or a resume goes back to the folder its conversation remembers. OpenCode always opens a session in the folder it stored, so an endpoint line never continues one; a resume there (MCR-410) must first compare the stored folder in its database.
 - Every path that goes into the line must be text without loss (`to_str`), or it would name another path there. If one is not, the launch is refused.
 

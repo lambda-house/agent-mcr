@@ -96,7 +96,7 @@ Codex's sandbox may write the folder that `TMPDIR` names (codex-cli 0.174). That
 
 **Rules**
 - `Adapter::private_tmpdir` alone decides which agent gets one: every Codex launch, the root Supervisor included, but no agent install.
-- Set `TMPDIR` in the line too, after the shell's startup files (`session_argv`), for the session and every check line: a startup file that sets its own would win otherwise. `&&` starts nothing when the export fails.
+- Set `TMPDIR` in the line too (`session_argv`), for the session and every check line, as the last step before `exec`, after the startup files and the folder change: one that sets its own (a zsh `chpwd` hook) would win otherwise. `&&` starts nothing when a step fails.
 - The root is below `C`, never `T`. Codex resolves the path when it starts, so whoever can rename a folder above it could point the write grant elsewhere; every Codex started outside Agent MCR can write `T`.
 - The folder is made new, 0700, through a checked handle. Right before the spawn its path must still lead to it (`Made::still_named`), else the launch is refused.
 - Keep the path short, in the `/var/folders/…` spelling. A Unix socket's path has at most 103 bytes, which leaves 36 for a name below `TMPDIR` (28 for a tool that writes `/private/var`).
@@ -106,7 +106,7 @@ Codex's sandbox may write the folder that `TMPDIR` names (codex-cli 0.174). That
 
 **Known limits**
 - A writable root added by a profile or the operator that covers the cache folder opens every session's folder, and the path the next session's `TMPDIR` names.
-- The fallback check, the review check, and auto-reviewed and endpoint sessions enter their folder after that export, so a zsh `chpwd` hook that sets `TMPDIR` wins there (MCR-387).
+- A bash `DEBUG` trap in a startup file runs before `exec` too, and can still set `TMPDIR`.
 - A session started before this build keeps `T` until it restarts.
 - A tool that asks macOS for its temporary folder (`confstr`) and ignores `TMPDIR` can be refused its writes: under the socket profile the answer is still `T`.
 - A startup file that redefines `export` or `exec`, or aliases `codex`, is the operator's own code and isn't covered.
