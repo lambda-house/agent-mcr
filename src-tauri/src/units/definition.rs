@@ -1,23 +1,32 @@
 //! The unit definition (MCR-501): one portable YAML file that says which
 //! roles work together on an issue, what each is told and what it asks to be
-//! allowed. `spec` is what a `units.<name>` entry of `roles.yaml` will hold
-//! (design D19); the file wraps one such entry with its name and version.
+//! allowed. `spec` is meant as the value of a `units.<name>` entry in
+//! `roles.yaml`; the file wraps one with its name and version. No such map
+//! exists yet. The design that proposes it (D19, unsigned, MCR-482) lists a
+//! planner, builders and validators; `members` and `relations` here replace
+//! those, so D19 has to change before this is wired.
 //!
 //! A definition only asks. Whether it was approved, for which repository and
 //! by whom is kept by each installation and has no field here, and neither
 //! has a command or a credential. What no unit may do (force push, a direct
 //! write to main, release, deploy) has no word in `Action`, so a file cannot
 //! ask for it.
+//!
+//! An error says where the fault is and never repeats what the file holds
+//! there: it may be a pasted token or text that hides itself.
 
 use crate::secret_shape::looks_secret;
 use indexmap::IndexMap;
-use serde::{Deserialize, Serialize};
+use serde::de::{Error, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
-use std::fmt::Debug;
+use std::marker::PhantomData;
 
 /// The unit the app ships
 pub const FEATURE_DELIVERY: &str = include_str!("feature-delivery.yaml");
 
+/// The role every installation has, with the harness's own tools: never a member
+const SUPERVISOR: &str = "supervisor";
 const MAX_FILE: usize = 256 * 1024;
 const MAX_MEMBERS: usize = 16;
 const MAX_SESSIONS: u32 = 12;
@@ -95,9 +104,11 @@ pub struct UnitSpec {
     pub summary: String,
     pub agent: Agent,
     pub inputs: Vec<Input>,
+    #[serde(deserialize_with = "by_name")]
     pub members: IndexMap<String, Member>,
     pub relations: Vec<Relation>,
     pub delivery: Delivery,
+    #[serde(deserialize_with = "by_name")]
     pub skills: IndexMap<String, Skill>,
 }
 
@@ -198,9 +209,7 @@ impl Definition {
         if text.len() > MAX_FILE {
             return Err(format!("larger than {} KB", MAX_FILE / 1024));
         }
-        // Read as a plain value first: only that refuses a key given twice in `members` or `skills`
-        serde_yaml::from_str::<serde_yaml::Value>(text).map_err(|e| e.to_string())?;
-        let definition: Self = serde_yaml::from_str(text).map_err(|e| e.to_string())?;
+        let definition: Self = serde_yaml::from_str(text).map_err(|e| without_value(&e.to_string()))?;
         definition.check()?;
         Ok(definition)
     }
@@ -223,7 +232,10 @@ impl UnitSpec {
     fn check(&self) -> Result<(), String> {
         line(&self.label, 60).map_err(|e| format!("label: {e}"))?;
         line(&self.summary, 200).map_err(|e| format!("summary: {e}"))?;
-        unique(&self.inputs).map_err(|e| format!("inputs: {e}"))?;
+        unique("inputs", &self.inputs)?;
+        for (map, ids) in [("members", self.members.keys().collect::<Vec<_>>()), ("skills", self.skills.keys().collect())] {
+            ids.iter().try_for_each(|id| name(id)).map_err(|e| format!("{map}: a name is {e}"))?;
+        }
         if !(1..=MAX_ROUNDS).contains(&self.delivery.max_rounds) {
             return Err(format!("delivery.max_rounds: 1 to {MAX_ROUNDS}"));
         }
@@ -234,7 +246,7 @@ impl UnitSpec {
         let parts = self.parts()?;
         for (id, member) in &self.members {
             let part = *parts.get(id.as_str()).ok_or_else(|| format!("members.{id}: no relation gives it a part"))?;
-            self.check_member(id, member, part).map_err(|e| format!("members.{id}.{e}"))?;
+            self.check_member(member, part).map_err(|e| format!("members.{id}.{e}"))?;
         }
         self.check_needs()
     }
@@ -245,7 +257,6 @@ impl UnitSpec {
         }
         for (id, skill) in &self.skills {
             let at = |e: String| format!("skills.{id}.{e}");
-            name(id).map_err(|e| at(format!("name: {e}")))?;
             line(&skill.description, 200).map_err(|e| at(format!("description: {e}")))?;
             let text = &skill.text;
             if text.trim().is_empty() || text.len() > MAX_SKILL_TEXT || !text.lines().all(|l| shown(&l.replace('\t', " "))) {
@@ -265,23 +276,26 @@ impl UnitSpec {
     /// observes. Nobody has two parts, so nobody reviews their own work
     fn parts(&self) -> Result<BTreeMap<&str, Part>, String> {
         let kinds: Vec<RelationType> = self.relations.iter().map(|r| r.kind).collect();
-        unique(&kinds).map_err(|e| format!("relations: {e}"))?;
+        unique("relations", &kinds)?;
         let mut parts = BTreeMap::new();
         let mut give = |id, part| match parts.insert(id, part) {
             Some(other) if other != part => Err(format!("relations: {id} cannot be both {other:?} and {part:?}")),
             _ => Ok(()),
         };
-        for relation in &self.relations {
-            let at = |e: String| format!("relations.{}: {e}", word(&relation.kind));
-            if relation.to.is_empty() {
-                return Err(at("`to` names nobody".into()));
+        for (i, relation) in self.relations.iter().enumerate() {
+            let at = format!("relations[{i}]");
+            if !self.members.contains_key(&relation.from) {
+                return Err(format!("{at}.from: not a member"));
             }
-            unique(&relation.to).map_err(at)?;
-            if let Some(id) = std::iter::once(&relation.from).chain(&relation.to).find(|id| !self.members.contains_key(*id)) {
-                return Err(at(format!("{id:?} is not a member")));
+            if relation.to.is_empty() {
+                return Err(format!("{at}.to: names nobody"));
+            }
+            unique(&format!("{at}.to"), &relation.to)?;
+            if let Some(n) = relation.to.iter().position(|id| !self.members.contains_key(id)) {
+                return Err(format!("{at}.to[{n}]: not a member"));
             }
             if relation.to.contains(&relation.from) {
-                return Err(at(format!("{} is on both sides", relation.from)));
+                return Err(format!("{at}: {} is on both sides", relation.from));
             }
             match relation.kind {
                 RelationType::Directs => {
@@ -301,14 +315,16 @@ impl UnitSpec {
         }
         let reviewed = |id: &str| self.relations.iter().any(|r| r.kind == RelationType::Reviews && r.to.iter().any(|to| to == id));
         match parts.iter().find(|(id, part)| **part == Part::Builder && !reviewed(id)) {
-            Some((id, _)) => Err(format!("relations.reviews: nobody reviews {id}")),
+            Some((id, _)) => Err(format!("relations: nobody reviews {id}")),
             None => Ok(parts),
         }
     }
 
-    fn check_member(&self, id: &str, member: &Member, part: Part) -> Result<(), String> {
-        name(id).map_err(|e| format!("name: {e}"))?;
+    fn check_member(&self, member: &Member, part: Part) -> Result<(), String> {
         name(&member.role).map_err(|e| format!("role: {e}"))?;
+        if member.role == SUPERVISOR {
+            return Err("role: the Supervisor is not a member of a unit".into());
+        }
         if member.activation != part.activation() {
             return Err(format!("activation: {} for the {part:?}", word(&part.activation())));
         }
@@ -316,15 +332,20 @@ impl UnitSpec {
         if !(1..=most).contains(&member.max_sessions) {
             return Err(format!("max_sessions: 1 to {most} for the {part:?}"));
         }
-        unique(&member.skills).map_err(|e| format!("skills: {e}"))?;
-        if let Some(skill) = member.skills.iter().find(|s| !self.skills.contains_key(*s)) {
-            return Err(format!("skills: {skill:?} is not a skill of this unit"));
+        unique("skills", &member.skills)?;
+        if let Some(i) = member.skills.iter().position(|s| !self.skills.contains_key(s)) {
+            return Err(format!("skills[{i}]: not a skill of this unit"));
         }
-        unique(&member.requests).map_err(|e| format!("requests: {e}"))?;
-        match member.requests.iter().find(|a| a.part().is_some_and(|p| p != part)) {
-            Some(action) => Err(format!("requests: {} is not for the {part:?}", word(action))),
-            None => Ok(()),
+        unique("requests", &member.requests)?;
+        if let Some(action) = member.requests.iter().find(|a| a.part().is_some_and(|p| p != part)) {
+            return Err(format!("requests: {} is not for the {part:?}", word(action)));
         }
+        // `push_after` is about the commit this member pushes, so it runs both itself
+        let asks = |action| member.requests.contains(&action);
+        if asks(Action::PushBranch) && !(asks(Action::Build) && asks(Action::Test)) {
+            return Err("requests: push-branch needs build and test".into());
+        }
+        Ok(())
     }
 
     /// What the scope, the requests and the terms depend on
@@ -333,6 +354,9 @@ impl UnitSpec {
         if !asks(Action::PostVerdict) {
             return Err("delivery.bar: no member asks for post-verdict".into());
         }
+        if self.delivery.followups == Followups::File && !asks(Action::FileFollowup) {
+            return Err("delivery.followups: no member asks for file-followup".into());
+        }
         let deployed = self.delivery.complete_after == CompleteAfter::DeployedTests;
         if deployed && !asks(Action::TestCiEnvironment) {
             return Err("delivery.complete_after: no member asks for test-ci-environment".into());
@@ -340,7 +364,7 @@ impl UnitSpec {
         let needed = [
             (Input::Issue, true),
             (Input::Repository, true),
-            (Input::Base, asks(Action::MergePr)),
+            (Input::Base, asks(Action::OpenPr) || asks(Action::MergePr)),
             (Input::LocalBuild, asks(Action::PushBranch)),
             (Input::CiEnvironment, asks(Action::TestCiEnvironment)),
         ];
@@ -351,19 +375,21 @@ impl UnitSpec {
     }
 
     /// Every member whose role this installation lacks or cannot use, for the
-    /// preview before an import; empty when all fit
+    /// preview before an import; empty when all fit. An error when the unit
+    /// itself is at fault
     pub fn check_roles<'a>(&self, find: impl Fn(&str) -> Option<LocalRole<'a>>) -> Result<Vec<String>, String> {
+        self.check()?;
         let parts = self.parts()?;
         let fault = |id: &str, member: &Member| {
             let Some(role) = find(&member.role) else { return Some("there is no such role".to_string()) };
             if role.agent != word(&self.agent) {
-                return Some(format!("runs on {}, the unit on {}", role.agent, word(&self.agent)));
+                return Some(format!("does not run on {}", word(&self.agent)));
             }
             let (fits, needs) = match parts.get(id)? {
                 Part::Director => (role.rules == Some("lead"), "the rules of a lead"),
                 Part::Builder => (role.rules == Some("implementer"), "the rules of an implementer"),
                 Part::Reviewer => (role.rules == Some("validator") && role.scratch_worktree, "the rules of a validator and a scratch worktree"),
-                Part::Observer => (!matches!(role.rules, Some("supervisor" | "lead" | "implementer" | "validator")), "a role that neither builds, reviews nor leads"),
+                Part::Observer => (!matches!(role.rules, Some("lead" | "implementer" | "validator")), "a role that neither builds, reviews nor leads"),
             };
             (!fits).then(|| format!("the member needs {needs}"))
         };
@@ -371,10 +397,46 @@ impl UnitSpec {
     }
 }
 
-/// The rule of `roles::role_name`
+/// A map of the file by its names. They are read as text before they are
+/// compared, so `1` and `"1"` are one name; and each is checked before its
+/// entry is read, because serde puts it into the path of an error there
+fn by_name<'de, D: Deserializer<'de>, T: Deserialize<'de>>(from: D) -> Result<IndexMap<String, T>, D::Error> {
+    struct ByName<T>(PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for ByName<T> {
+        type Value = IndexMap<String, T>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("entries by name")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Self::Value, A::Error> {
+            let mut map = IndexMap::new();
+            while let Some(id) = entries.next_key::<String>()? {
+                name(&id).map_err(|e| A::Error::custom(format!("a name is {e}")))?;
+                if map.contains_key(&id) {
+                    return Err(A::Error::custom(format!("{id} is given twice")));
+                }
+                map.insert(id, entries.next_value()?);
+            }
+            Ok(map)
+        }
+    }
+    from.deserialize_map(ByName(PhantomData))
+}
+
+/// serde's message without the value it quotes from the file: that starts at
+/// the first quote and ends at the last ", expected", which serde wrote
+fn without_value(error: &str) -> String {
+    match (error.find(['`', '"']), error.rfind(", expected ")) {
+        (Some(from), Some(to)) if from < to => format!("{}(not shown){}", &error[..from], &error[to..]),
+        _ => error.to_string(),
+    }
+}
+
+/// The rule of `roles::role_name`, and no credential
 fn name(s: &str) -> Result<(), String> {
     let plain = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
-    if s.len() <= 40 && s.starts_with(plain) && s.chars().all(|c| plain(c) || c == '-') {
+    if s.len() <= 40 && s.starts_with(plain) && s.chars().all(|c| plain(c) || c == '-') && !looks_secret(s) {
         return Ok(());
     }
     Err("lower-case letters, digits and '-', at most 40".into())
@@ -396,14 +458,14 @@ fn shown(s: &str) -> bool {
     !s.chars().any(|c| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'))
 }
 
-fn unique<T: PartialEq + Serialize>(items: &[T]) -> Result<(), String> {
-    match items.iter().enumerate().find(|(i, item)| items[..*i].contains(item)) {
-        Some((_, twice)) => Err(format!("{} is given twice", word(twice))),
+fn unique<T: PartialEq>(at: &str, items: &[T]) -> Result<(), String> {
+    match (1..items.len()).find(|&i| items[..i].contains(&items[i])) {
+        Some(i) => Err(format!("{at}[{i}]: given twice")),
         None => Ok(()),
     }
 }
 
-/// A value as the file writes it
+/// One of the format's own words, as the file writes it
 fn word<T: Serialize>(value: &T) -> String {
     serde_yaml::to_string(value).unwrap_or_default().trim_end().to_string()
 }
@@ -433,8 +495,8 @@ mod tests {
             ("agent-mcr/v1alpha1", "agent-mcr/v2", "unknown variant"),
             ("kind: Unit", "kind: Team", "unknown variant"),
             ("  agent: claude", "  agent: codex", "unknown variant"),
-            ("  agent: claude", "  agent: claude\n  approved: true", "unknown field `approved`"),
-            ("      role: lead", "      role: lead\n      command: make", "unknown field `command`"),
+            ("  agent: claude", "  agent: claude\n  approved: true", "spec: unknown field (not shown), expected one of"),
+            ("      role: lead", "      role: lead\n      command: make", "spec.members.supervisor: unknown field"),
             ("    max_rounds: 4", "    #", "missing field `max_rounds`"),
             ("    max_rounds: 4", "    max_rounds: 0", "delivery.max_rounds"),
             ("    max_rounds: 4", "    max_rounds: 31", "delivery.max_rounds"),
@@ -449,21 +511,31 @@ mod tests {
     #[test]
     fn nothing_is_given_twice() {
         refused(&[
-            ("    evaluator:\n", "    engineer:\n", "duplicate entry"),
-            ("merge-pr]", "merge-pr, merge-pr]", "merge-pr is given twice"),
-            ("inputs: [issue,", "inputs: [issue, issue,", "issue is given twice"),
-            ("type: observes", "type: reviews", "reviews is given twice"),
-            ("to: [engineer]", "to: [engineer, engineer]", "engineer is given twice"),
+            ("    evaluator:\n", "    engineer:\n", "spec.members: engineer is given twice"),
+            ("    evaluate:\n", "    verify:\n", "spec.skills: verify is given twice"),
+            ("merge-pr]", "merge-pr, merge-pr]", "members.supervisor.requests[7]: given twice"),
+            ("inputs: [issue,", "inputs: [issue, issue,", "inputs[1]: given twice"),
+            ("type: observes", "type: reviews", "relations[2]: given twice"),
+            ("to: [engineer]", "to: [engineer, engineer]", "relations[0].to[1]: given twice"),
         ]);
+        // Two spellings of one name
+        for (plain, quoted) in [("1", "\"1\""), ("true", "'true'")] {
+            let members = with("    evaluator:\n", &format!("    {plain}: &same\n      role: a\n      activation: run-end\n      max_sessions: 1\n      skills: []\n      requests: []\n    {quoted}: *same\n    evaluator:\n"));
+            let skills = with("    evaluate:\n", &format!("    {plain}: {{ description: a, text: a }}\n    {quoted}: {{ description: a, text: a }}\n    evaluate:\n"));
+            for (error, at) in [(members.unwrap_err(), "members"), (skills.unwrap_err(), "skills")] {
+                assert!(error.contains(&format!("spec.{at}: {plain} is given twice")), "{error}");
+            }
+        }
     }
 
     #[test]
     fn names_and_references_resolve() {
         refused(&[
-            ("to: [engineer]", "to: [builder]", "\"builder\" is not a member"),
+            ("to: [engineer]", "to: [builder]", "relations[0].to[0]: not a member"),
             ("skills: [supervise]", "skills: [main-line]", "skills.supervise: no member uses it"),
-            ("skills: [supervise]", "skills: [supervise, main-line]", "\"main-line\" is not a skill"),
+            ("skills: [supervise]", "skills: [supervise, main-line]", "members.supervisor.skills[1]: not a skill"),
             ("      role: implementer", "      role: implementer@claude", "members.engineer.role"),
+            ("      role: evaluator-claude", "      role: supervisor", "members.evaluator.role: the Supervisor"),
         ]);
     }
 
@@ -489,10 +561,53 @@ mod tests {
     fn the_terms_have_what_they_depend_on() {
         refused(&[
             ("local-build, ", "", "inputs: local-build is missing"),
+            (" base,", "", "inputs: base is missing"),
+            ("build, test, read-ci", "build, read-ci", "members.engineer.requests: push-branch needs"),
+            ("build, test, read-ci", "test, read-ci", "members.engineer.requests: push-branch needs"),
+            ("file-followup, ", "", "delivery.followups: no member"),
             (", ci-environment]", "]", "inputs: ci-environment is missing"),
             ("test-ci-environment, ", "", "no member asks for test-ci-environment"),
             (", post-verdict]", "]", "no member asks for post-verdict"),
         ]);
+    }
+
+    /// A pull request needs its base even where nobody asks to merge
+    #[test]
+    fn opening_a_pull_request_needs_the_base() {
+        let mut unit = with("file-followup, merge-pr]", "file-followup]").unwrap();
+        unit.spec.inputs.retain(|i| *i != Input::Base);
+        assert_eq!(unit.to_yaml().unwrap_err(), "spec.inputs: base is missing");
+    }
+
+    #[test]
+    fn an_error_says_where_and_never_what() {
+        let token = ["gh", "p_", "AbCdEfGhIjKlMnOpQrStUvWxYz"].concat();
+        // It also tries to pass for the end of serde's own quote
+        let bad = format!("\"{token}\\u202e\\u0007`, expected `\\\"\"");
+        for (from, to, at) in [
+            ("apiVersion: agent-mcr/v1alpha1", "apiVersion: BAD", "apiVersion: unknown variant (not shown), expected"),
+            ("  agent: claude", "  agent: BAD", "spec.agent: unknown variant (not shown), expected `claude` at line"),
+            ("  agent: claude", "  agent: claude\n  BAD: 1", "spec: unknown field (not shown), expected one of"),
+            ("merge-pr]", "BAD]", "spec.members.supervisor.requests[6]: unknown variant"),
+            ("max_rounds: 4", "max_rounds: BAD", "spec.delivery.max_rounds: invalid type"),
+            ("    evaluator:\n", "    BAD:\n", "spec.members: a name is lower-case"),
+            ("    evaluate:\n", "    BAD:\n", "spec.skills: a name is lower-case"),
+            ("role: evaluator-claude", "role: BAD", "spec.members.evaluator.role: lower-case"),
+            ("skills: [supervise]", "skills: [supervise, BAD]", "spec.members.supervisor.skills[1]: not a skill"),
+            ("{ from: supervisor", "{ from: BAD", "spec.relations[0].from: not a member"),
+            ("to: [engineer]", "to: [engineer, BAD]", "spec.relations[0].to[1]: not a member"),
+            ("to: [engineer]", "to: [BAD, BAD]", "spec.relations[0].to[1]: given twice"),
+            ("  name: feature-delivery", "  name: BAD", "metadata.name: lower-case"),
+            ("  label: Feature delivery", "  label: BAD", "spec.label: one line"),
+        ] {
+            let error = with(from, &to.replace("BAD", &bad)).expect_err(to);
+            assert!(error.contains(at), "{to:?}: {error:?}");
+            assert!(!error.contains("gh") && shown(&error), "{to:?}: {error:?}");
+        }
+        // A token that has the form of a name
+        let name = ["gl", "pat-", "abcdefghij0123456789"].concat();
+        let error = with("    evaluator:\n", &format!("    {name}:\n")).unwrap_err();
+        assert!(error.contains("spec.members: a name") && !error.contains(&name), "{error}");
     }
 
     #[test]

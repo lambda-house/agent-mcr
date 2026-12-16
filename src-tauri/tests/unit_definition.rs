@@ -62,5 +62,9 @@ fn roles_are_looked_up_in_the_local_file() {
     unit.members["engineer"].role = "implementer-codex".into();
     let faults = unit.check_roles(find).unwrap();
     assert_eq!(faults.len(), 3, "{faults:?}");
-    assert!(faults[0].contains("runs on codex") && faults[1].contains("rules of a validator") && faults[2].contains("neither builds"), "{faults:?}");
+    assert!(faults[0].contains("does not run on claude") && faults[1].contains("rules of a validator") && faults[2].contains("neither builds"), "{faults:?}");
+
+    // The seed gives the Supervisor no `rules`, as a plain role has none
+    unit.members["evaluator"].role = "supervisor".into();
+    assert!(unit.check_roles(find).unwrap_err().contains("members.evaluator.role: the Supervisor"));
 }
