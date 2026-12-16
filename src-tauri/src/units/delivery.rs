@@ -75,11 +75,11 @@ pub struct Assignment {
     pub base: String,
     pub engineer: Session,
     pub supervisor: Session,
-    /// Review rounds that may end unresolved, the first one included, before a
-    /// person decides: the unit's own value. The count runs over the whole
-    /// delivery: a new head, its new validator or a corrective pull request
-    /// does not start it again.
-    pub max_unresolved_rounds: usize,
+    /// Review rounds before a person decides, the first one included: the
+    /// unit's own value. Every round counts, also one that passed and whose
+    /// head was replaced. The count runs over the whole delivery: a new head,
+    /// its new validator or a corrective pull request does not start it again.
+    pub max_rounds: usize,
     pub required_ci: BTreeSet<String>,
     /// The first environment CI deploys a merge to
     pub first_environment: String,
@@ -228,7 +228,7 @@ pub enum Blocker {
 pub enum Gate {
     Allowed,
     Blocked(Vec<Blocker>),
-    /// `max_unresolved_rounds` is reached: a person decides how to go on
+    /// `max_rounds` are used and the step needs another: a person decides
     Escalate,
 }
 
@@ -261,11 +261,34 @@ impl From<Vec<Blocker>> for Gate {
 struct Reviews<'a> {
     latest: Option<&'a Round>,
     open: BTreeMap<&'a str, Severity>,
-    /// As many rounds ended unresolved as the assignment allows
-    exhausted: bool,
+    count: usize,
+    max: usize,
 }
 
 impl Reviews<'_> {
+    /// What the latest round, the only one that may be under way, has not ended
+    fn pending(&self) -> Vec<Blocker> {
+        let Some(round) = self.latest else { return Vec::new() };
+        let mut found = Vec::new();
+        if round.review == Outcome::Pending {
+            found.push(Blocker::ReviewNotPassed(Outcome::Pending));
+        }
+        if round.validation == Outcome::Pending {
+            found.push(Blocker::ValidationNotPassed(Outcome::Pending));
+        }
+        found
+    }
+
+    /// No round is left: the last one ended, or there is one too many
+    fn used_up(&self) -> bool {
+        self.count > self.max || (self.count == self.max && self.pending().is_empty())
+    }
+
+    /// Whether the rounds accept `head`. One past the limit accepts nothing.
+    fn accept(&self, head: &Commit) -> bool {
+        self.count <= self.max && self.blockers(head).is_empty()
+    }
+
     /// Why the latest round does not accept `head`
     fn blockers(&self, head: &Commit) -> Vec<Blocker> {
         let Some(round) = self.latest else { return vec![Blocker::NotReviewed] };
@@ -305,21 +328,14 @@ impl Delivery {
     /// `validator` starts another round on the pull request's head
     pub fn may_start_round(&self, validator: &Session) -> Gate {
         let reviews = match self.reviews() {
-            Ok(reviews) if reviews.exhausted => return Gate::Escalate,
+            Ok(reviews) if reviews.used_up() => return Gate::Escalate,
             Ok(reviews) => reviews,
             Err(blocker) => return Gate::Blocked(vec![blocker]),
         };
-        let mut found = Vec::new();
-        if let Some(round) = reviews.latest {
-            if round.review == Outcome::Pending {
-                found.push(Blocker::ReviewNotPassed(Outcome::Pending));
-            }
-            if round.validation == Outcome::Pending {
-                found.push(Blocker::ValidationNotPassed(Outcome::Pending));
-            }
-        }
+        let mut found = reviews.pending();
         match self.open_pull_request() {
             Ok(pr) => {
+                found.extend(self.target(pr));
                 found.extend(self.validators(Some((validator, &pr.head))));
                 found.extend(self.local_check(&pr.head));
             }
@@ -331,13 +347,14 @@ impl Delivery {
     /// The supervisor merges the pull request at its present head
     pub fn may_merge(&self, actor: &Session) -> Gate {
         let reviews = match self.reviews() {
-            Ok(reviews) if reviews.exhausted => return Gate::Escalate,
             Ok(reviews) => reviews,
             Err(blocker) => return Gate::Blocked(vec![blocker]),
         };
         let mut found = self.authority(Action::Merge, actor, &self.assignment.supervisor);
         found.extend(self.validators(None));
         match self.open_pull_request() {
+            // The last round may still carry the merge
+            Ok(pr) if reviews.used_up() && !reviews.accept(&pr.head) => return Gate::Escalate,
             Ok(pr) => {
                 found.extend(self.target(pr));
                 found.extend(self.local_check(&pr.head));
@@ -356,7 +373,7 @@ impl Delivery {
         let Some(merge) = &self.merge else { return Completion::Open(vec![Blocker::NotMerged]) };
         let mut found = self.validators(None);
         match self.reviews() {
-            Ok(reviews) if !reviews.exhausted && reviews.blockers(&merge.head).is_empty() => {}
+            Ok(reviews) if reviews.accept(&merge.head) => {}
             Ok(_) => found.push(Blocker::MergedHeadNotAccepted),
             Err(blocker) => found.push(blocker),
         }
@@ -495,8 +512,12 @@ impl Delivery {
         if !rounds.keys().copied().eq(1..=rounds.len()) {
             return Err(Blocker::RoundsInconsistent);
         }
-        let mut reviews = Reviews { latest: None, open: BTreeMap::new(), exhausted: false };
-        let mut unresolved = 0;
+        let mut reviews = Reviews {
+            latest: None,
+            open: BTreeMap::new(),
+            count: rounds.len(),
+            max: self.assignment.max_rounds,
+        };
         for round in rounds.into_values() {
             for (id, finding) in &round.findings {
                 match finding {
@@ -505,12 +526,7 @@ impl Delivery {
                 };
             }
             reviews.latest = Some(round);
-            let ended = round.review != Outcome::Pending && round.validation != Outcome::Pending;
-            if ended && !reviews.blockers(&round.commit).is_empty() {
-                unresolved += 1;
-            }
         }
-        reviews.exhausted = unresolved >= self.assignment.max_unresolved_rounds;
         Ok(reviews)
     }
 
@@ -591,7 +607,7 @@ mod tests {
                 base: "main".into(),
                 engineer: session("engineer"),
                 supervisor: session("supervisor"),
-                max_unresolved_rounds: 4,
+                max_rounds: 4,
                 required_ci: ["check".to_owned()].into(),
                 first_environment: "dev".into(),
             },
@@ -743,6 +759,7 @@ mod tests {
         let wrong = [Blocker::WrongRepository, Blocker::WrongBranch, Blocker::WrongBase];
         assert_eq!(d.may_open_pull_request(&session("engineer"), &pr), blocked(&wrong));
         d.pull_request = Some(pr);
+        assert_eq!(start_round(&d), blocked(&wrong));
         assert_eq!(merge(&d), blocked(&wrong));
 
         let mut on_base = ready();
@@ -875,33 +892,66 @@ mod tests {
         assert_eq!(merge(&none), blocked(&[Blocker::NoRequiredCi]));
     }
 
+    /// `count` rounds, each on another head by another validator
+    fn rounds_before_a(count: usize, outcome: Outcome) -> Vec<Round> {
+        let heads = ['b', 'c', 'd', 'e', 'f', '0', '1', '2'].into_iter().zip(1..=count);
+        heads.map(|(head, number)| round(number, head, outcome, &[])).collect()
+    }
+
     #[test]
-    fn a_person_decides_when_the_assigned_number_of_rounds_ended_unresolved() {
+    fn a_person_decides_when_the_rounds_are_used_up() {
         // The pilot's limit and the default of other units
-        for limit in [4, 8] {
+        for max in [4, 8] {
             let mut d = ready();
-            d.assignment.max_unresolved_rounds = limit;
-            // Each on another head by another validator: the count runs on
-            let heads = ['b', 'c', 'd', 'e', 'f', '0', '1'].into_iter().zip(1..limit);
-            d.rounds = heads.map(|(head, number)| round(number, head, Failed, &[])).collect();
+            d.assignment.max_rounds = max;
+            d.rounds = rounds_before_a(max - 1, Failed);
             // The same report again is the same round
             d.rounds.push(d.rounds[0].clone());
-            assert_eq!(start_round(&d), Gate::Allowed, "{limit}");
+            assert_eq!(start_round(&d), Gate::Allowed, "{max}");
 
-            // A last round that passes is in time
+            // The last round may carry the merge, but there is none after it
             let last = d.rounds.len();
-            d.rounds.push(round(limit, 'a', Passed, &[]));
-            assert_eq!(merge(&d), Gate::Allowed, "{limit}");
+            d.rounds.push(round(max, 'a', Pending, &[]));
+            let pending = blocked(&[Blocker::ValidationNotPassed(Pending)]);
+            assert_eq!(start_round(&d), pending, "{max}");
+            assert_eq!(merge(&d), pending, "{max}");
+            d.rounds[last] = round(max, 'a', Passed, &[]);
+            assert_eq!(merge(&d), Gate::Allowed, "{max}");
+            assert_eq!(start_round(&d), Gate::Escalate, "{max}");
 
-            // After one that does not a person decides, and a later pass does not undo that
-            d.rounds[last] = round(limit, 'a', Failed, &[]);
-            assert_eq!(start_round(&d), Gate::Escalate, "{limit}");
-            assert_eq!(merge(&d), Gate::Escalate, "{limit}");
-            d.rounds.push(round(limit + 1, 'a', Passed, &[]));
-            assert_eq!(merge(&d), Gate::Escalate, "{limit}");
-            let merged =
-                Delivery { assignment: d.assignment, rounds: d.rounds, ..delivered() };
-            assert_eq!(merged.completion(), open(Blocker::MergedHeadNotAccepted), "{limit}");
+            d.rounds[last] = round(max, 'a', Failed, &[]);
+            assert_eq!(merge(&d), Gate::Escalate, "{max}");
+            assert_eq!(start_round(&d), Gate::Escalate, "{max}");
+        }
+    }
+
+    #[test]
+    fn every_round_counts_whatever_became_of_it() {
+        // A first round that passed, or never ended, before its head was replaced
+        for first in [Passed, Pending] {
+            let mut d = ready();
+            d.rounds = rounds_before_a(4, Failed);
+            d.rounds[0].validation = first;
+            assert_eq!(start_round(&d), Gate::Escalate, "{first:?}");
+            assert_eq!(merge(&d), Gate::Escalate, "{first:?}");
+        }
+        // Four passes, and then a new head
+        let mut d = ready();
+        d.rounds = rounds_before_a(4, Passed);
+        assert_eq!(start_round(&d), Gate::Escalate);
+        assert_eq!(merge(&d), Gate::Escalate);
+    }
+
+    #[test]
+    fn a_round_past_the_limit_accepts_nothing() {
+        for outcome in [Passed, Failed, Pending] {
+            let mut d = ready();
+            d.rounds = rounds_before_a(4, outcome);
+            d.rounds.push(round(5, 'a', Passed, &[]));
+            assert_eq!(start_round(&d), Gate::Escalate, "{outcome:?}");
+            assert_eq!(merge(&d), Gate::Escalate, "{outcome:?}");
+            let merged = Delivery { rounds: d.rounds, ..delivered() };
+            assert_eq!(merged.completion(), open(Blocker::MergedHeadNotAccepted), "{outcome:?}");
         }
     }
 
