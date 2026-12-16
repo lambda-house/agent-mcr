@@ -26,7 +26,7 @@ Related: [sequence-numbers.md](sequence-numbers.md) (the order of changes, when 
 - Off by default. `harness_codex_hooks` turns them on after a native dialog (owner, 18 Nov 2026), never an MCP tool.
 - No `Stop` hook: `notify` reports the turn end and needs no trust, and a second one would clear a report as if answered.
 - `SessionStart` gives the conversation id and nothing else: it doesn't make the session idle, so no task is typed on it.
-- With its own hooks (`Tracked.own_hooks`), `look` raises a mark only if the title asks at two looks with none up: a report can be lost, a title stale. It takes one back: a refused request has no hook. While the title asks, `PostToolUse` takes none: it can be a parallel tool's (MCR-187). A session under `codex_auto_review` drops `PermissionRequest` and is still read (MCR-518, [auto-mode.md](auto-mode.md)).
+- With `Tracked.own_hooks` a report can be lost; the title also asks for questions that block nothing: `look` marks if it asks twice and the screen has a known prompt. The mark goes with the title (a refusal has no hook) or if none shows after `PostToolUse`. Keys there are a line (`ahead`, MCR-187). `codex_auto_review` drops `PermissionRequest`; the title alone marks (MCR-518, [auto-mode.md](auto-mode.md)).
 
 ## The operator's unsent line: `held` and drafts
 
