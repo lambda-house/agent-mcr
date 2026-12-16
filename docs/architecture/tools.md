@@ -123,7 +123,7 @@
 ### The Changes pane (MCR-176)
 
 **Rules**
-- The page names a session, never a path. The folder it sends is a hint that only selects: `changes::place` takes it only when git names a tree that the session's own repository registers, because a `.git` file anywhere can name any common directory.
+- The page names a session, never a path. The folder it sends is a hint that only selects: `changes::place` takes it only when git names a tree registered by the session's own repository, or a registered one below the session folder, because a `.git` file anywhere can name any common directory.
 - Git runs as the operator in a folder an agent can write. Call only subcommands that `git::run` guards, and no `%G` in a format: a repository's config can run programs (module docs of `changes.rs` and `git.rs`).
 - Work trees are read from files (`changes::trees`), not with `git worktree list`: `git::run` confines that on Unix only.
 
@@ -148,7 +148,7 @@ MCP Tasks for `ask` and `listen`, groups (D9: peers are all sessions), `declare_
 - A review round is a request, findings, a fix and a verdict: 4 messages, at hops 0 to 3. Six rounds fit into ten minutes; two or three are usual. A status every minute is 10.
 
 **Rules**
-- A refusal says that nothing was sent and never says "Stored".
+- A refusal never says "Stored"; all but `MAX_SENT`'s say nothing was sent.
 - Exempt from pair and hops (`Message.hops` is `None`): harness notices, reports, finished tasks, Slack. The outside Supervisor's tools send no message; a hosted Supervisor that uses `send_message` is a peer like any other. `MAX_SENT` counts every message a session sends.
 - A session's restart moves its messages, so the pair keeps its count.
 - The operator gets a banner (`tell_loop`), and the session no mark: its next tool call would take it away, and it would stand before the `needs_human` report that the refusal asks for. Whether to add one is still the owner's choice.

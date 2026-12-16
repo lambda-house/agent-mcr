@@ -228,7 +228,7 @@ Fail closed (review of MCR-407, round 1):
 
 What still applies under any rung: the person's own config (Claude's `~/.claude/settings.json` allow rules, Codex's `config.toml`, OpenCode's own patterns for keys the block does not name), and a command-line flag wins over a config file where both set the same thing (`CEILING_NOTE`). Deny rules are best-effort; the boundaries are branch protection, read-only credentials and the operator's prompts.
 
-Qwen Code (MCR-285) is a third adapter with Claude Code's column: `qwen --session-id <uuid> --mcp-config <file>`, the same five hooks (passed in a file named by `QWEN_CODE_SYSTEM_DEFAULTS_PATH`, because it has no `--settings` flag), `qwen --resume <id>`, Ctrl-C to stop a running turn. Its wake-up is the fixed notice typed when idle. Its details are in `docs/architecture/qwen.md`, "Qwen Code (MCR-285)".
+Qwen Code (MCR-285) is a third adapter with Claude Code's column: `qwen --session-id <uuid> --mcp-config <file>`, the same five hooks (passed in a file named by `QWEN_CODE_SYSTEM_DEFAULTS_PATH`, because it has no `--settings` flag), `qwen --resume <id>`, Ctrl-C to stop a running turn. Its wake-up is the fixed notice typed when idle. Its details are in `docs/architecture/qwen.md`.
 
 ### MCP surfaces
 

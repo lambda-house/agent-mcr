@@ -505,7 +505,8 @@ pub(crate) fn exec_words(l: &Launch, set: &[(&'static str, String)]) -> Result<S
 }
 
 /// What starts the program once its folder is entered (`in_folder`): only
-/// when the process is in the checked folder (`$0`)
+/// when the process is in the checked folder (`$0`). Claude Code too is held
+/// to it: it changes no folder of its own on a resume
 #[cfg(any(unix, test))]
 const IN_FOLDER: &str = "case \"$(/bin/pwd -P)\" in \"$0\") exec \"$@\" ;; esac; echo \"Agent MCR: not started, as the session is not in the folder that was checked\" >&2; exit 1";
 

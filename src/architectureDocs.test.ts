@@ -12,8 +12,8 @@ const DIR = 'docs/architecture';
 
 // Bytes per file. A limit only goes down: lower it when you cut a file.
 const LIMITS: Record<string, number> = {
-  'agent-contract.md': 38_400,
-  'antigravity.md': 21_504,
+  'agent-contract.md': 13_312,
+  'antigravity.md': 9_984,
   'auto-mode.md': 24_320,
   'backend.md': 5_376,
   'banner-hold.md': 8_960,
@@ -24,12 +24,12 @@ const LIMITS: Record<string, number> = {
   'features.md': 9_472,
   'frontend.md': 34_048,
   'harness-service.md': 9_216,
-  'inference.md': 27_392,
+  'inference.md': 11_776,
   'memory.md': 21_504,
-  'opencode.md': 4_864,
-  'plan-first.md': 16_640,
+  'opencode.md': 3_840,
+  'plan-first.md': 7_424,
   'profiles.md': 18_688,
-  'qwen.md': 31_232,
+  'qwen.md': 10_240,
   'reference-links.md': 11_776,
   'runner.md': 18_432,
   'sequence-numbers.md': 13_568,
