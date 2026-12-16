@@ -5020,8 +5020,9 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
                     None if tracked.state == "waiting" => "working".into(),
                     None => tracked.state.clone(),
                 };
-                // A title that asks with nothing marked: a question is open beside the input box (MCR-187)
-                let ahead = payload["title-asks"] == true && prompt_mark(tracked).is_none();
+                // A title that asks with nothing marked: a question is open beside
+                // the input box (MCR-187). A second request there changes nothing of that
+                let ahead = payload["title-asks"] == true && prompt_mark(tracked).is_none_or(|a| a.ahead);
                 tracked.precise = true;
                 keep_behind_prompt(tracked, &open);
                 tracked.attention = Some(Attention { kind: "permission".into(), text: asks, since: now_ms(), was, unsaved: true, ahead, ..Attention::default() });
@@ -25584,27 +25585,33 @@ mod tests {
     }
 
     /// MCR-187: the request's own tool runs for long, and the question beside
-    /// it keeps title and mark. A line begun meanwhile is the operator's.
+    /// it keeps title and mark. A line begun meanwhile is the operator's, also
+    /// where a second request came over the mark of the first.
     #[test]
     fn a_line_typed_while_a_codex_tool_runs_beside_a_question_is_held() {
-        let dir = tempfile::tempdir().unwrap();
-        let h = hooked_codex(dir.path());
-        let ex = Codex(&h);
-        ex.shows(QUESTION);
-        ex.title(ASKS[0]);
-        ex.hook("PermissionRequest", "cargo test");
-        ex.title(ASKS[1]);
-        ex.key(); // y
-        assert!(ex.key(), "a line");
-        ex.hook("PostToolUse", "");
-        ex.title(ASKS[0]);
-        assert!(!ex.typed_into() && lock(&h.store).sessions["ex"].draft);
-        // With no question open, the key that answers is still no line
-        let h = hooked_codex(tempfile::tempdir().unwrap().path());
-        Codex(&h).title(WORKS);
-        Codex(&h).hook("PermissionRequest", "cargo test");
-        Codex(&h).title(ASKS[0]);
-        assert!(!Codex(&h).key());
+        for requests in [&["cargo test"][..], &["cargo test", "git fetch"]] {
+            let dir = tempfile::tempdir().unwrap();
+            let h = hooked_codex(dir.path());
+            let ex = Codex(&h);
+            ex.shows(QUESTION);
+            ex.title(ASKS[0]);
+            requests.iter().for_each(|command| ex.hook("PermissionRequest", command));
+            ex.title(ASKS[1]);
+            ex.key(); // y
+            ex.key(); // a line
+            ex.hook("PostToolUse", "");
+            ex.title(ASKS[0]);
+            assert!(!ex.typed_into() && lock(&h.store).sessions["ex"].draft, "{requests:?}");
+            // With no question open, the key that answers is still no line
+            let dir = tempfile::tempdir().unwrap();
+            let h = hooked_codex(dir.path());
+            Codex(&h).title(WORKS);
+            for command in requests {
+                Codex(&h).hook("PermissionRequest", command);
+                Codex(&h).title(ASKS[0]);
+            }
+            assert!(!Codex(&h).key(), "{requests:?}");
+        }
     }
 
     /// MCR-187: so where Codex's own notification marks before its title,

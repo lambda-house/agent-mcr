@@ -18,15 +18,15 @@ Related: [sequence-numbers.md](sequence-numbers.md) (the order of changes, when 
 
 **Reading the terminal (`look`, MCR-71)**
 - `look` is for what no hook reports: Codex's `notify` says nothing of an approval request, and nothing before the first turn ends.
-- A mark is taken back only when that mark made the session wait, and the session returns to `Attention.was`, not blindly to `working`: an idle one would never get its queued tasks.
+- A mark is taken back only when it made the session wait, and the session returns to `Attention.was`, not blindly to `working`: an idle one would never get queued tasks.
 - What Codex announced itself is taken back by the title only when it asked at the look before, under that mark (`titled`). Else it proves nothing, and D6 must hold.
-- Rejected: `tui.notification_condition` always. It announces every turn end too.
+- Rejected: `tui.notification_condition` always. It tells turn ends too.
 
 **Codex's own hooks (MCR-74)**
 - Off by default. `harness_codex_hooks` turns them on after a native dialog (owner, 18 Nov 2026); no MCP tool may set it.
-- No `Stop` hook: `notify` reports the turn end without trust; a second one would clear a report as if answered.
+- No `Stop` hook: `notify` reports the turn end without trust; a second would clear a report as if answered.
 - `SessionStart` gives only the conversation id: it makes no session idle; no task is typed on it.
-- With `Tracked.own_hooks` a report can be lost; the title also asks for questions that block nothing: `look` marks if it asks twice and the screen has a known prompt. It goes with the title (a refusal has no hook) or if none shows after `PostToolUse`. Keys are a line, no answer (`ahead`, MCR-187), under a mark from the title or a notification, one kept over a tool, or a hook's set while the title asked unmarked. `codex_auto_review` drops `PermissionRequest`; the title alone marks (MCR-518, [auto-mode.md](auto-mode.md)).
+- With `Tracked.own_hooks` a report can be lost; the title also asks for questions that block nothing: `look` marks if it asks twice and the screen has a known prompt. It goes with the title (a refusal has no hook) or if none shows after `PostToolUse`. A key is a line, no answer (`ahead`, MCR-187), under a mark from the title or a notification, one kept over a tool, or a hook's set while the title asked, unmarked or over such a mark. `codex_auto_review` drops `PermissionRequest`; the title alone marks (MCR-518, [auto-mode.md](auto-mode.md)).
 
 ## The operator's unsent line: `held` and drafts
 
