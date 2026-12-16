@@ -3211,13 +3211,15 @@ mod tests {
         read_until(&mut out, "typed by the service");
         control.call(json!({"op": "resize", "id": "cmd", "cols": 120, "rows": 40})).unwrap();
         // Spawn a descendant process inside the job; wait for a complete PID=<digits> line so cmd echo cannot match.
-        control.call(json!({"op": "write", "id": "cmd", "data": "powershell -NoProfile -Command \"$p = Start-Process -PassThru -WindowStyle Hidden powershell '-NoProfile -Command Start-Sleep 30'; Write-Output ('PID' + '=' + $p.Id)\"\r\n"})).unwrap();
+        // It sleeps longer than every wait below together (60 + 10 + 5 s), so it never ends by itself before the test does.
+        control.call(json!({"op": "write", "id": "cmd", "data": "powershell -NoProfile -Command \"$p = Start-Process -PassThru -WindowStyle Hidden powershell '-NoProfile -Command Start-Sleep 120'; Write-Output ('PID' + '=' + $p.Id)\"\r\n"})).unwrap();
         // ConPTY can put the line after escape sequences on the same row, so look
         // for PID= anywhere, and take the number only once a non-digit ends it.
         out.get_ref().set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         let mut seen = Vec::new();
         let mut buf = [0u8; 4096];
-        let deadline = Instant::now() + Duration::from_secs(10);
+        // PowerShell's cold start alone took more than 10 s on a slow GitHub machine (MCR-450).
+        let deadline = Instant::now() + Duration::from_secs(60);
         let desc_pid: u32 = loop {
             if let Some(pid) = pid_line(&String::from_utf8_lossy(&seen)) {
                 break pid;
@@ -3238,6 +3240,8 @@ mod tests {
         };
         assert!(!desc_proc.is_null(), "could not open descendant process {desc_pid}");
         assert!(control.call(json!({"op": "forget", "id": "cmd"})).is_err(), "a running session can't be forgotten");
+        let before_term = unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(desc_proc, 0) };
+        assert_eq!(before_term, windows_sys::Win32::Foundation::WAIT_TIMEOUT, "descendant process {desc_pid} ended before TERM");
         control.call(json!({"op": "signal", "id": "cmd", "signal": "TERM"})).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
