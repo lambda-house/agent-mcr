@@ -1914,6 +1914,8 @@ pub struct Tracked {
     pub agent_profile: Option<crate::profiles::ProfileRef>,
     /// The supervision ceiling of this launch. A restart can recheck Codex
     /// capability only within that ceiling. Older or missing records grant nothing.
+    /// Taken back when a later launch of its conversation had no grant and its
+    /// record goes (`remember_ended`)
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub review_ceiling_allows: bool,
     /// Its launch may pass automatic review to an executor under a root.
@@ -2363,6 +2365,21 @@ struct Ended {
     at: u64,
 }
 
+impl Tracked {
+    /// The conversations it is known to have run, each once: its own, and the
+    /// one it was launched with
+    fn conversations(&self) -> Vec<String> {
+        let mut all: Vec<String> = self.agent_session.iter().chain(&self.launch_conversation).cloned().collect();
+        all.dedup();
+        all
+    }
+}
+
+/// Whether two sessions ran a conversation in common
+fn share(a: &[String], b: &[String]) -> bool {
+    a.iter().any(|c| b.contains(c))
+}
+
 /// `ids` with `more` after them, each once, the newest `MAX_FORMER_IDS`
 fn with_former(ids: &[String], more: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut all: Vec<String> = ids.to_vec();
@@ -2555,16 +2572,26 @@ impl Store {
         if above.is_some_and(|parent| !self.delegates_review(parent)) {
             return false;
         }
-        if let Some(old) = replacing {
-            return self.sessions.get(old).is_some_and(|old| old.review_ceiling_allows && old.supervisor.as_deref().is_none_or(|up| self.delegates_review(up)));
+        if let Some(id) = replacing {
+            let Some(old) = self.sessions.get(id) else { return false };
+            // Its own ceiling, and that of a later launch of its conversation elsewhere (MCR-519)
+            return old.review_ceiling_allows
+                && old.supervisor.as_deref().is_none_or(|up| self.delegates_review(up))
+                && self.newest_review(&old.profile, &old.conversations(), Some(id)).is_none_or(|(at, allows)| allows || at < old.launched);
         }
         let Some(conversation) = resume else { return true };
-        let tracked = self.sessions.values()
-            .filter(|t| t.profile == profile && (t.agent_session.as_deref() == Some(conversation) || t.launch_conversation.as_deref() == Some(conversation)))
-            .map(|t| (t.launched, self.can_resume_review(t)));
-        let ended = self.ended.values().filter(|e| e.profile == profile && e.conversations.iter().any(|c| c == conversation)).map(|e| (e.review_launch.unwrap_or(0), e.resume_auto_review));
-        // Newest known run. At equal times prefer the restrictive answer.
-        tracked.chain(ended).max_by_key(|(at, allows)| (*at, !allows)).is_some_and(|(_, allows)| allows)
+        self.newest_review(profile, &[conversation.to_owned()], None).is_some_and(|(_, allows)| allows)
+    }
+
+    /// The newest known launch, but for the session `but`, that ran one of
+    /// `conversations` on this agent, and whether it may hand on automatic
+    /// review. At equal times the restrictive answer.
+    fn newest_review(&self, profile: &str, conversations: &[String], but: Option<&str>) -> Option<(u64, bool)> {
+        let tracked = self.sessions.iter()
+            .filter(|(id, t)| but != Some(id.as_str()) && t.profile == profile && share(&t.conversations(), conversations))
+            .map(|(_, t)| (t.launched, self.can_resume_review(t)));
+        let ended = self.ended.values().filter(|e| e.profile == profile && share(&e.conversations, conversations)).map(|e| (e.review_launch.unwrap_or(0), e.resume_auto_review));
+        tracked.chain(ended).max_by_key(|(at, allows)| (*at, !allows))
     }
 
     /// What the cockpit joins with the published text at every read, and
@@ -2715,23 +2742,27 @@ impl Store {
     /// (MCR-403), and let go of the oldest past `MAX_ENDED` and `ENDED_DAYS`
     fn remember_ended(&mut self, id: &str, now: u64) {
         let Some(t) = self.sessions.get(id) else { return };
-        let conversations: Vec<String> = t.agent_session.iter().chain(t.launch_conversation.iter()).fold(Vec::new(), |mut all, c| {
-            if !all.contains(c) {
-                all.push(c.clone());
-            }
-            all
-        });
-        let mut ended = Ended { conversations, former_ids: t.former_ids.clone(), at: now, ..Ended::default() };
+        let mut ended = Ended { conversations: t.conversations(), former_ids: t.former_ids.clone(), at: now, ..Ended::default() };
         if !ended.conversations.is_empty() && adapter(&t.profile).envelope().surface.uses_auto_root() {
             ended.resume_auto_review = self.can_resume_review(t);
             ended.review_launch = (t.launched > 0).then_some(t.launched);
             ended.profile = t.profile.clone();
         }
         self.ended.remove(id);
+        // An older session still listed outlives this record, so it loses its
+        // grant here (MCR-519). `codex_auto_review` stays: it says what the
+        // process runs with, and `bind` refuses by it. Before the loop below,
+        // which also takes the grant of a record that is only out of date
+        if !ended.resume_auto_review && !ended.profile.is_empty() {
+            let launch = ended.review_launch.unwrap_or(0);
+            for t in self.sessions.iter_mut().filter(|(other, t)| *other != id && t.profile == ended.profile && t.launched <= launch && share(&t.conversations(), &ended.conversations)).map(|(_, t)| t) {
+                t.review_ceiling_allows = false;
+            }
+        }
         // Records go by when they were forgotten, so one of an earlier launch
         // can outlive the newest: only the newest launch of a conversation
         // may grant, and at equal times both must (`review_ceiling_allows`)
-        for other in self.ended.values_mut().filter(|e| e.profile == ended.profile && e.conversations.iter().any(|c| ended.conversations.contains(c))) {
+        for other in self.ended.values_mut().filter(|e| e.profile == ended.profile && share(&e.conversations, &ended.conversations)) {
             let both = other.resume_auto_review && ended.resume_auto_review;
             let order = other.review_launch.cmp(&ended.review_launch);
             other.resume_auto_review &= order.is_gt() || order.is_eq() && both;
@@ -31300,6 +31331,116 @@ mod tests {
         assert!(resume(&store));
     }
 
+    /// A Codex session that ran `conversation`, with automatic review or with the operator's
+    fn reviewed_run(conversation: &str, launched: u64, auto: bool) -> Tracked {
+        Tracked {
+            profile: "codex".into(), state: ENDED.into(), agent_session: Some(conversation.into()), launch_conversation: Some(conversation.into()), launched,
+            review_ceiling_allows: auto, delegates_auto_review: auto, codex_auto_review: auto, ..Default::default()
+        }
+    }
+
+    /// MCR-519, 1: an older session that is still listed grants its restart
+    /// nothing once its conversation ran elsewhere without a grant
+    #[test]
+    fn a_restart_goes_by_the_newest_launch_of_its_conversation() {
+        let restart = |store: &Store| store.review_ceiling_allows("codex", None, Some("old"), Some("k"));
+        let with = |other: Tracked| {
+            let mut store = Store::default();
+            store.sessions.insert("old".into(), reviewed_run("k", 5, true));
+            store.sessions.insert("other".into(), other);
+            store
+        };
+        // Later, or at the same time: refused while that run is listed, and from its ended record alone
+        for launched in [6, 5] {
+            let mut store = with(reviewed_run("k", launched, false));
+            assert!(!restart(&store), "listed, {launched}");
+            store.remember_ended("other", 9);
+            store.sessions.remove("other");
+            store.sessions.insert("old".into(), reviewed_run("k", 5, true));
+            assert!(!restart(&store), "ended, {launched}");
+        }
+        // It moved on to another conversation there, or is known by its launch alone
+        for other in [Some("k2"), None] {
+            assert!(!restart(&with(Tracked { agent_session: other.map(str::to_owned), ..reviewed_run("k", 6, false) })), "{other:?}");
+        }
+        // Its own answer stays: alone, after an earlier run, a later one with a
+        // grant, one of another conversation, or another agent's
+        let mut alone = with(Tracked::default());
+        alone.sessions.remove("other");
+        assert!(restart(&alone));
+        for other in [reviewed_run("k", 4, false), reviewed_run("k", 6, true), reviewed_run("k2", 6, false), Tracked { profile: "claude".into(), ..reviewed_run("k", 6, false) }] {
+            let what = format!("{} {:?} {}", other.profile, other.agent_session, other.launched);
+            let mut store = with(other);
+            assert!(restart(&store), "{what}");
+            store.remember_ended("other", 9);
+            store.sessions.remove("other");
+            assert!(restart(&store), "{what}, ended");
+        }
+        // A check that failed at its own launch may be asked again, as before
+        let mut store = with(reviewed_run("k", 4, true));
+        store.sessions.insert("old".into(), Tracked { review_ceiling_allows: true, ..reviewed_run("k", 5, false) });
+        assert!(restart(&store));
+        // A later run with a grant lifts neither its ceiling nor its supervisor's
+        let mut store = with(reviewed_run("k", 6, true));
+        store.sessions.insert("old".into(), reviewed_run("k", 5, false));
+        assert!(!restart(&store));
+        store.sessions.insert("old".into(), Tracked { supervisor: Some("up".into()), ..reviewed_run("k", 5, true) });
+        store.sessions.insert("up".into(), reviewed_run("u", 1, false));
+        assert!(!restart(&store));
+    }
+
+    /// MCR-519, 2: the record of the newest launch may be dropped (30 days,
+    /// 500 records) while an older session of the conversation is still listed
+    #[test]
+    fn a_dropped_record_brings_no_automatic_review_back() {
+        // Whether a bare resume and a restart of `old` have it, once no ended record is left
+        let dropped = |old: Tracked, others: Vec<Tracked>| {
+            let mut store = Store::default();
+            store.sessions.insert("old".into(), old);
+            for (n, other) in others.into_iter().enumerate() {
+                let id = format!("other{n}");
+                store.sessions.insert(id.clone(), other);
+                store.remember_ended(&id, 9);
+                store.sessions.remove(&id);
+            }
+            store.ended.clear();
+            // Read back from disk, as after a restart of the service
+            let (store, lost) = read_store(&serde_json::to_vec(&store).unwrap()).unwrap();
+            assert!(lost.is_empty());
+            assert!(store.sessions["old"].codex_auto_review, "what the process runs with is a fact");
+            [store.review_ceiling_allows("codex", None, None, Some("k")), store.review_ceiling_allows("codex", None, Some("old"), Some("k"))]
+        };
+        for launched in [6, 5] {
+            assert_eq!(dropped(reviewed_run("k", 5, true), vec![reviewed_run("k", launched, false)]), [false, false], "{launched}");
+        }
+        // Either knows the conversation by its launch alone
+        let moved = |launched, auto| Tracked { agent_session: Some(format!("k{launched}")), ..reviewed_run("k", launched, auto) };
+        assert_eq!(dropped(moved(5, true), vec![reviewed_run("k", 6, false)]), [false, false]);
+        assert_eq!(dropped(reviewed_run("k", 5, true), vec![moved(6, false)]), [false, false]);
+        // An earlier run, a later one with a grant, another conversation's and another agent's take nothing
+        for other in [reviewed_run("k", 4, false), reviewed_run("k", 6, true), reviewed_run("k2", 6, false), Tracked { profile: "claude".into(), ..reviewed_run("k", 6, false) }] {
+            let what = format!("{} {:?} {}", other.profile, other.agent_session, other.launched);
+            assert_eq!(dropped(reviewed_run("k", 5, true), vec![other]), [true, true], "{what}");
+        }
+        // Nor does a run with a grant that a later one with a grant outdated first
+        assert_eq!(dropped(reviewed_run("k", 5, true), vec![reviewed_run("k", 7, true), reviewed_run("k", 6, true)]), [true, true]);
+    }
+
+    /// What `remember_ended` takes from an older session that still runs is
+    /// what it may hand on: its process keeps its reviewer, so it is still
+    /// refused below a supervisor that may not pass one on
+    #[test]
+    fn a_running_session_that_lost_its_grant_keeps_its_bind_guard() {
+        let mut store = Store::default();
+        store.sessions.insert("old".into(), Tracked { state: "idle".into(), agent_session: Some("k2".into()), ..reviewed_run("k", 5, true) });
+        store.sessions.insert("later".into(), reviewed_run("k", 6, false));
+        store.sessions.insert("lead".into(), Tracked { state: "idle".into(), ..reviewed_run("l", 1, false) });
+        store.remember_ended("later", 9);
+        let old = &store.sessions["old"];
+        assert_eq!((old.review_ceiling_allows, old.delegates_auto_review, old.codex_auto_review), (false, true, true));
+        assert!(store.bind("old", Some("lead")).unwrap_err().contains("automatic approval review"));
+    }
+
     /// MCR-125 S1 with the review ceiling, through the service: a Codex fork
     /// goes no further than the newest run of the conversation it copies,
     /// listed under it or not, and a conversation with no known run that may
@@ -31706,6 +31847,45 @@ mod tests {
         assert!(t.auto(&lead) && !t.row(&lead).delegates_auto_review);
         assert!(t.auto(&t.restart(&lead)));
         t.stop();
+    }
+
+    /// MCR-519, through the service, in the issue's steps: a validator's
+    /// session stays listed while its conversation runs on as an implementer's
+    #[test]
+    #[cfg(unix)]
+    fn a_conversation_an_implementer_ran_gets_no_automatic_review_from_an_older_session() {
+        for forgotten in [false, true] {
+            let t = UnderRoot::new("mcr-519-");
+            let ends = |id: &str| {
+                t.h.runner(json!({"op": "signal", "id": id, "signal": "HUP"})).unwrap();
+                t.h.update(|s| s.end(id));
+            };
+            let conversation = "9d4b8c32-6e5f-4a71-8cbd-2e3f4a5b6c7d";
+            let a = t.start("validator@codex", json!({}));
+            t.converses(&a, conversation);
+            ends(&a);
+            // An ordinary restart of an ended session keeps it
+            let a = t.restart(&a);
+            assert!(t.auto(&a));
+            ends(&a);
+            let implementer = t.start("implementer@codex", json!({"resume": conversation}));
+            assert!(t.asks(&implementer));
+            ends(&implementer);
+            if forgotten {
+                t.past(&implementer);
+                t.h.update(|s| s.ended.clear());
+                let bare = t.start("codex", json!({"resume": conversation}));
+                assert!(t.asks(&bare), "resumed after the record was dropped");
+                ends(&bare);
+                t.past(&bare);
+                t.h.update(|s| s.ended.clear());
+            }
+            let a = t.restart(&a);
+            assert!(t.asks(&a), "restarted, forgotten: {forgotten}");
+            ends(&a);
+            assert!(t.asks(&t.start("codex", json!({"resume": conversation}))), "resumed after it, forgotten: {forgotten}");
+            t.stop();
+        }
     }
 
     /// D6 (MCR-518), the second half: a Claude implementer runs no reviewer of
