@@ -134,10 +134,11 @@ pub struct AppState {
 // Security: Access List
 // ============================================================
 
-/// Folders and files the user opened: picked in the folder or file dialog,
-/// dropped on the window, or passed on the command line ("Open with"). Every
-/// file command checks its path against this list, and the list is persisted
-/// so a restored session keeps working.
+/// Folders and files the user opened: picked in the folder dialog, or a link
+/// or memory they opened. Nothing is granted for a dropped file, a path on
+/// the command line or a file the system hands over. Every file command
+/// checks its path against this list, and the list is persisted so a restored
+/// session keeps working.
 ///
 /// Paths are only ever added from Rust, as a result of a user action. The
 /// webview can't add a path by naming it, so a script injected into a document
@@ -310,7 +311,7 @@ impl AccessState {
         self.access.lock().map(|access| access.can_list(dir)).unwrap_or(false)
     }
 
-    /// Grant user-chosen paths (dialog, drop, command line) and save the list.
+    /// Grant paths the user chose (see `Access`) and save the list.
     fn grant<P: AsRef<Path>>(&self, paths: impl IntoIterator<Item = P>) {
         let Ok(mut access) = self.access.lock() else { return };
         let mut changed = false;

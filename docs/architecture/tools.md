@@ -152,7 +152,7 @@ MCP Tasks for `ask` and `listen`, groups (D9: peers are all sessions), `declare_
 - Exempt from pair and hops (`Message.hops` is `None`): harness notices, reports, finished tasks, Slack. The outside Supervisor's tools send no message; a hosted Supervisor that uses `send_message` is a peer like any other. `MAX_SENT` counts every message a session sends.
 - A session's restart moves its messages, so the pair keeps its count.
 - The operator gets a banner (`tell_loop`), and the session no mark: its next tool call would take it away, and it would stand before the `needs_human` report that the refusal asks for. Whether to add one is still the owner's choice.
-- `hops` needed no higher `STORE_SCHEMA`: an earlier build drops it, which weakens the limit for one window and misreads nothing. The limits have no feature flag because they change no surface.
+- `hops` needed no higher `STORE_SCHEMA`: an earlier build only drops it; the pair limit weakens for one window, a reply chain's count restarts for good. No feature flag: no surface changes.
 
 **Known limits**
 - A rate limit misses what is slower than its rate: a loop of fresh messages, one every 25 s or slower, is never refused, and a faster one goes on at 24 per window. The hop count doesn't see fresh messages.

@@ -192,9 +192,9 @@ pub const TABLE: &[Install] = &[
 
 /// Agent MCR's own update through Homebrew (MCR-401), offered by the app
 /// when `update::check` finds a newer cask, and run like an install: on the
-/// person's click, in a terminal they watch. The window quits after it
-/// starts, Homebrew replaces the app (the cask quits it too), and `open`
-/// starts the new one. Not an agent, so not in `TABLE`
+/// person's click, in a terminal they watch. The window stays open and starts
+/// again once Homebrew replaced the app (`UpdateRun.tsx`); if the cask quit
+/// it, `open` starts the new one. Not an agent, so not in `TABLE`
 pub const UPDATE: Install = Install {
     id: "agent-mcr-update",
     agent: "agent-mcr",

@@ -21,7 +21,7 @@ A flag decides what the app **offers**: menus, tabs, rows and defaults. It never
 
 Some features change what the service does: memory, Slack, Codex hooks, program status and outside agents. Each of them keeps its own native confirmation. A feature that is **in use** (its own settings have it on) stays on under any preset, and cannot be switched off from Settings → Features.
 
-**Agents are never flags.** The owner's agent-contract decision of 10 Dec 2026 is that every installed agent is offered. An agent carries a channel for its badge only, from `features::agent_channel`, and from the adapter's envelope once MCR-405 gives it one.
+**Agents are never flags.** The owner's agent-contract decision of 10 Dec 2026 is that every installed agent is offered. An agent carries a channel for its badge only, which `features::agent_channel` reads from its adapter's envelope.
 
 ## Stable: the MVP
 

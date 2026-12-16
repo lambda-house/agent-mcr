@@ -291,7 +291,7 @@
 .hs-diff-hidden { color: var(--warn); font-style: italic; }
 .hs-diff-note { color: var(--text-muted); font-style: italic; }
 
-/* The Documents pane beside Changes: the agent documents of the session's folder, one shown at a
+/* The Memory pane beside Changes: the agent documents of the session's folder, one shown at a
    time, scrolling in its own column (SessionDocuments.tsx). It takes the Changes pane's layout */
 .hs-docs-list button.unread .hs-stats-name { font-weight: 600; }
 .hs-docs-dot { width: 6px; height: 6px; margin: 0 4px; border-radius: 50%; align-self: center; }

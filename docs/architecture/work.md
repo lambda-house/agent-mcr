@@ -80,4 +80,4 @@ The runner hosts some sessions the service never registered, because the spawn's
 
 ## The agents' guide
 
-`PEER_GUIDE` (`harness.rs`, "Work items in memory") and `ROLE_COMMON` (`profiles.rs`) tell agents how to claim, comment and close. They say to leave out `command_id` and `corrects` unless the item is controller-managed: memory sends a comment with either down a path that needs a principal Agent MCR's grant doesn't have, and refuses it (MCR-211). The fix is memory's (MEM-777); the sentence goes when that is done.
+`PEER_GUIDE` (`harness.rs`, "Work items in memory") tells agents how to claim, comment and close, and `ROLE_COMMON` (`profiles.rs`) points to it. `PEER_GUIDE` says to leave out `command_id` and `corrects` unless the item is controller-managed: memory sends a comment with either down a path that needs a principal Agent MCR's grant doesn't have, and refuses it (MCR-211). The fix is memory's (MEM-777); the sentence goes when that is done.
