@@ -12,6 +12,11 @@
 //! write to main, release, deploy) has no word in `Action`, so a file cannot
 //! ask for it.
 //!
+//! The file is YAML without anchors and aliases, one document of at most
+//! `MAX_FILE` bytes, so what is read is never larger than what was sent.
+//! Skill text may hold any `&` and `*`; only a label, summary, description or
+//! skill text that starts with `&` is refused, as it looks like an anchor.
+//!
 //! An error says where the fault is and never repeats what the file holds
 //! there: it may be a pasted token or text that hides itself.
 
@@ -28,6 +33,9 @@ pub const FEATURE_DELIVERY: &str = include_str!("feature-delivery.yaml");
 /// The role every installation has, with the harness's own tools: never a member
 const SUPERVISOR: &str = "supervisor";
 const MAX_FILE: usize = 256 * 1024;
+/// Stands for `&` while the YAML is read (`Definition::parse`); a private-use
+/// character, which no text needs
+const AMPERSAND: char = '\u{e000}';
 const MAX_MEMBERS: usize = 16;
 const MAX_SESSIONS: u32 = 12;
 const MAX_ROUNDS: u32 = 30;
@@ -209,7 +217,14 @@ impl Definition {
         if text.len() > MAX_FILE {
             return Err(format!("larger than {} KB", MAX_FILE / 1024));
         }
-        let definition: Self = serde_yaml::from_str(text).map_err(|e| without_value(&e.to_string()))?;
+        if text.contains(AMPERSAND) {
+            return Err("holds the character U+E000, which is not allowed".into());
+        }
+        // serde_yaml cannot turn aliases off, and one long value named many times fills the
+        // memory. Without an `&` there is no anchor, and it refuses an alias that has none
+        let unanchored = text.replace('&', &AMPERSAND.to_string());
+        let mut definition: Self = serde_yaml::from_str(&unanchored).map_err(|e| without_value(&e.to_string()).replace("unknown anchor", "a YAML alias is not allowed"))?;
+        definition.spec.restore_ampersands()?;
         definition.check()?;
         Ok(definition)
     }
@@ -229,6 +244,19 @@ impl Definition {
 }
 
 impl UnitSpec {
+    /// In the free text only: a name or a word of the format has no `&`, so
+    /// the checks refuse one there
+    fn restore_ampersands(&mut self) -> Result<(), String> {
+        let skills = self.skills.iter_mut().flat_map(|(id, s)| [(format!("skills.{id}.description"), &mut s.description), (format!("skills.{id}.text"), &mut s.text)]);
+        for (at, text) in [("label".to_string(), &mut self.label), ("summary".to_string(), &mut self.summary)].into_iter().chain(skills) {
+            if text.starts_with([AMPERSAND, '&']) {
+                return Err(format!("spec.{at}: starts with `&`; a YAML anchor is not allowed"));
+            }
+            *text = text.replace(AMPERSAND, "&");
+        }
+        Ok(())
+    }
+
     fn check(&self) -> Result<(), String> {
         line(&self.label, 60).map_err(|e| format!("label: {e}"))?;
         line(&self.summary, 200).map_err(|e| format!("summary: {e}"))?;
@@ -365,8 +393,8 @@ impl UnitSpec {
             (Input::Issue, true),
             (Input::Repository, true),
             (Input::Base, asks(Action::OpenPr) || asks(Action::MergePr)),
-            (Input::LocalBuild, asks(Action::PushBranch)),
-            (Input::CiEnvironment, asks(Action::TestCiEnvironment)),
+            (Input::LocalBuild, asks(Action::Build) || asks(Action::Test)), // a push needs both
+            (Input::CiEnvironment, asks(Action::InspectDeployment) || asks(Action::TestCiEnvironment)),
         ];
         match needed.iter().find(|(input, needed)| *needed && !self.inputs.contains(input)) {
             Some((input, _)) => Err(format!("inputs: {} is missing", word(input))),
@@ -519,8 +547,9 @@ mod tests {
             ("to: [engineer]", "to: [engineer, engineer]", "relations[0].to[1]: given twice"),
         ]);
         // Two spellings of one name
+        let entry = "{ role: a, activation: run-end, max_sessions: 1, skills: [], requests: [] }";
         for (plain, quoted) in [("1", "\"1\""), ("true", "'true'")] {
-            let members = with("    evaluator:\n", &format!("    {plain}: &same\n      role: a\n      activation: run-end\n      max_sessions: 1\n      skills: []\n      requests: []\n    {quoted}: *same\n    evaluator:\n"));
+            let members = with("    evaluator:\n", &format!("    {plain}: {entry}\n    {quoted}: {entry}\n    evaluator:\n"));
             let skills = with("    evaluate:\n", &format!("    {plain}: {{ description: a, text: a }}\n    {quoted}: {{ description: a, text: a }}\n    evaluate:\n"));
             for (error, at) in [(members.unwrap_err(), "members"), (skills.unwrap_err(), "skills")] {
                 assert!(error.contains(&format!("spec.{at}: {plain} is given twice")), "{error}");
@@ -571,12 +600,54 @@ mod tests {
         ]);
     }
 
-    /// A pull request needs its base even where nobody asks to merge
+    /// An input is needed by each action that uses it, not only by the last step
     #[test]
-    fn opening_a_pull_request_needs_the_base() {
-        let mut unit = with("file-followup, merge-pr]", "file-followup]").unwrap();
-        unit.spec.inputs.retain(|i| *i != Input::Base);
-        assert_eq!(unit.to_yaml().unwrap_err(), "spec.inputs: base is missing");
+    fn each_action_needs_its_input() {
+        use Action::*;
+        for (member, kept, input, missing) in [
+            ("engineer", OpenPr, Input::Base, "base"),
+            ("engineer", Build, Input::LocalBuild, "local-build"),
+            ("engineer", Test, Input::LocalBuild, "local-build"),
+            ("supervisor", InspectDeployment, Input::CiEnvironment, "ci-environment"),
+        ] {
+            let mut unit = with("complete_after: deployed-tests", "complete_after: merge").unwrap();
+            for m in unit.spec.members.values_mut() {
+                m.requests.retain(|a| matches!(a, FileFollowup | PostVerdict));
+            }
+            unit.spec.members[member].requests.push(kept);
+            unit.to_yaml().unwrap();
+            unit.spec.inputs.retain(|i| *i != input);
+            assert_eq!(unit.to_yaml().unwrap_err(), format!("spec.inputs: {missing} is missing"), "{kept:?}");
+        }
+    }
+
+    #[test]
+    fn anchors_and_aliases_are_refused() {
+        refused(&[
+            ("skills: [supervise]", "skills: [*name]", "a YAML alias is not allowed"),
+            ("  label: Feature delivery", "  label: &name Feature delivery", "spec.label: starts with `&`"),
+            ("      description: Direct", "      description: &name Direct", "spec.skills.supervise.description: starts with `&`"),
+            ("  agent: claude", "  agent: &name claude", "spec.agent"),
+            ("    max_rounds: 4", "    max_rounds: &name 4", "spec.delivery.max_rounds"),
+            ("  label: Feature delivery", "  label: Feature \u{e000} delivery", "U+E000"),
+            ("  relations:\n", "  <<: *name\n  relations:\n", "spec: unknown field"),
+            // Written as an escape: what is read here could not be exported
+            ("  label: Feature delivery", "  label: \"\\x26 Feature\"", "spec.label: starts with `&`"),
+        ]);
+        // Both together, also where a quote would hide the alias once the anchor is gone
+        for label in ["&a Feature\n  summary: *a\n  #", "&a \" , \"\n  summary: *a\n  #"] {
+            assert!(with("  label: Feature delivery\n  summary:", &format!("  label: {label}")).is_err(), "{label}");
+        }
+    }
+
+    #[test]
+    fn prose_keeps_its_ampersands_and_stars() {
+        let prose = "Run `build && test`, R&D & docs.\n        * Take &str, not *const u8; **never** &a *a\n        ";
+        let unit = with("Clarify scope", &format!("{prose}Clarify scope")).unwrap();
+        let text = &unit.spec.skills["supervise"].text;
+        assert!(text.starts_with("Run `build && test`, R&D & docs.\n* Take &str, not *const u8; **never** &a *a\nClarify scope"), "{text}");
+        assert_eq!(Definition::parse(&unit.to_yaml().unwrap()).unwrap(), unit);
+        assert_eq!(with("  label: Feature delivery", "  label: Build & deliver").unwrap().spec.label, "Build & deliver");
     }
 
     #[test]
