@@ -21,6 +21,20 @@ fn the_shipped_unit_is_the_agreed_pilot() {
 }
 
 #[test]
+fn workers_share_reading_and_wait_guidance_and_only_the_evaluator_posts_the_report() {
+    let spec = Definition::parse(FEATURE_DELIVERY).unwrap().spec;
+    let users = |skill: &str| {
+        spec.members.iter().filter(|(_, m)| m.skills.iter().any(|id| id == skill))
+            .map(|(name, _)| name.as_str()).collect::<Vec<_>>()
+    };
+    assert_eq!(users("focused-work"), ["engineer", "validator"]);
+    assert_eq!(users("evaluate"), ["evaluator"]);
+    let evaluator = &spec.members["evaluator"];
+    assert_eq!(evaluator.activation, definition::Activation::RunEnd);
+    assert_eq!(evaluator.requests, [Action::ReadUsage, Action::ReadRunOutcomes, Action::PostEvaluation]);
+}
+
+#[test]
 fn an_export_reads_back_the_same() {
     let unit = Definition::parse(FEATURE_DELIVERY).unwrap();
     let text = unit.to_yaml().unwrap();

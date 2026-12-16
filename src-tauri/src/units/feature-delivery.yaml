@@ -21,13 +21,13 @@ spec:
       role: implementer
       activation: on-demand       # the supervisor starts one to three
       max_sessions: 3
-      skills: [implement]
+      skills: [implement, focused-work]
       requests: [edit-worktree, build, test, read-ci, push-branch, open-pr, update-pr]
     validator:
       role: validator-claude
       activation: harness         # never started by the sessions it reviews
       max_sessions: 1             # at once; each new head has a new session
-      skills: [verify]
+      skills: [verify, focused-work]
       requests: [read-diff, read-ci, run-checks, inspect-deployment, test-ci-environment, post-verdict]
     evaluator:
       role: evaluator-claude
@@ -60,9 +60,16 @@ spec:
       description: Direct one issue from scope to a tested deployment
       text: |
         Clarify scope and acceptance criteria, then assign full-stack work.
+        Split work likely to exceed about 40 turns into testable assignments.
+        Check context before assigning more work. At a second compaction,
+        plan a handoff for remaining engineering work at a safe checkpoint.
+        Preserve the head, evidence, open questions and next action.
         Route every change through a pull request.
-        Ask for a review of each new head. Hand the new validator the earlier
-        findings and the commit that fixes each one.
+        For documentation alone, batch edits into one branch review.
+        Collect slow check results before requesting independent review.
+        Ask the harness for one fresh validator session per new PR head.
+        Send the requirements, check results, earlier findings and fixing commits.
+        Count all review rounds across sessions, including the first.
         Return every P1 and P2 finding for a fix.
         File and link an issue for every P3 that remains.
         Before the merge, check that the verdict and CI are for the current head.
@@ -70,6 +77,18 @@ spec:
         the open findings, the fixes tried and the decision needed.
         Close the issue only after the deployed build passed its tests.
         Report the commit, the follow-ups and the test results.
+    focused-work:
+      description: Keep context for decisions and hand off long waits
+      text: |
+        Search for relevant lines first. Read about 150 lines at a time.
+        Start diffs with --stat, then inspect one file at a time. Reuse
+        previous excerpts of unchanged files. Expand as needed for coverage.
+        Use the project's queue or background runner when available.
+        For long checks, arrange a completion notice and register the wait
+        with a reference and expected end. Yield once a wake-up is arranged.
+        Avoid sleep loops and repeated log dumps. On return, clear the wait,
+        verify the result and share the status, commit and evidence location.
+        If blocked, tell the supervisor what is missing.
     implement:
       description: Build, test and push one assigned branch
       text: |
@@ -94,8 +113,18 @@ spec:
     evaluate:
       description: Report on the run after it ended
       text: |
-        Read the usage and the outcomes of the run; change nothing.
-        Break down the available costs by session and task.
-        Keep estimates and missing data apart from what was measured.
-        Assess the models, effort, skills, tools and context used.
-        Post one evaluation report.
+        Post one read-only evaluation of the run with these sections.
+        Outcome — cite issue, PR, verified deployment or last completed step,
+        review rounds, rework and outstanding findings.
+        Usage — list each session once, including your own observed usage.
+        Give role, task, model, effort, results, input-equivalent tokens,
+        peak context and compactions where recorded. Attribute costs to tasks
+        only where supported. Separate charges, estimates and unknowns.
+        Keep shared usage unallocated. Never sum parent and child totals twice.
+        Context — cite evidence of waiting, repeated reads, large tool output,
+        cache expiries and handoffs. Distinguish useful checks from repetition.
+        Causes overlap. Do not add their estimates or infer cost from mentions.
+        Recommendation — assess model, effort, skills and tools against quality.
+        Propose one change to test on comparable tasks, with a success measure
+        and a quality check, or explain what evidence is missing.
+        Leave profiles, permissions and delivery decisions unchanged.
