@@ -153,7 +153,12 @@ it("links the short forms of a session's own folder in its Conversation view, an
   try {
     await act(async () => root.render(<LiveWorkspace active recentDirectories={[]} sessionAccess/>)); await flush();
     await act(async () => rows()[0].querySelector('button')!.click()); await flush();
-    await act(async () => byText('Conversation').click()); await flush();
+    // The switch is two icons in the pane's title, not a row above the terminal
+    const view = (name: string) => host.querySelector<HTMLButtonElement>(`.hs-pane-title .hs-pane-tools [aria-label="Session view"] button[aria-label="${name}"]`)!;
+    expect(host.querySelectorAll('[aria-label="Session view"]')).toHaveLength(1);
+    expect([view('Terminal').getAttribute('aria-pressed'), view('Conversation').getAttribute('aria-pressed')]).toEqual(['true', 'false']);
+    await act(async () => view('Conversation').click()); await flush();
+    expect([view('Terminal').getAttribute('aria-pressed'), view('Conversation').getAttribute('aria-pressed')]).toEqual(['false', 'true']);
     const link = () => host.querySelector<HTMLElement>('.hs-feed a');
     expect([link()?.textContent, link()?.title]).toEqual(['#88', 'https://github.test/o/repo/issues/88']);
     await act(async () => useReferenceLinks.getState().loaded({ settings: setting('https://github.test/o/moved') }));

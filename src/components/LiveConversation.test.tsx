@@ -52,7 +52,7 @@ function show(changes: Partial<Tracked> = {}, granted = true, linked = false) {
   </LiveSession>));
 }
 const click = async (label: string) => {
-  const button = [...host.querySelectorAll('button')].find(el => el.textContent?.includes(label));
+  const button = [...host.querySelectorAll('button')].find(el => el.textContent?.includes(label) || el.getAttribute('aria-label') === label);
   expect(button, label).toBeDefined();
   await act(async () => button!.click());
 };

@@ -4,7 +4,7 @@ import { ArrowLeft, ArrowRight, BellRing, Brain, Check, ChevronDown, ChevronRigh
 import { Button, Dialog, Menu, keepSame } from '@lambda-house/ui';
 import { LayoutView, Pane, PaneMenu, PaneTitle, ShellTools, closeLeaf, findLeaf, leaves as leavesOf, splitLeaf, usePaneTypes, type Layout, type LayoutNode, type PaneContext, type PaneRef, type PaneType } from '@lambda-house/workbench';
 import type { ConversationDrafts } from './ConversationComposer';
-import { LiveSession, type ReadingPlaces } from './LiveConversation';
+import { LiveSession, ViewSwitchPlace, ViewSwitchScope, type ReadingPlaces } from './LiveConversation';
 import TerminalPane, { keep } from './TerminalPane';
 import type { AskSetup } from './TaskCopyDialog';
 import AgentMark from './AgentMark';
@@ -1724,6 +1724,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                     <span title={h.cwd}>{h.cwd}</span>
                     <ProgramLine hosted={h} compact/>
                     <div className="hs-pane-tools">
+                      <ViewSwitchPlace/>
                       <Button variant="ghost" size="xs" icon={<GitCompare size={13}/>} {...sideButton('changes', side === 'changes' && isFocused)} title="This session's git work tree: branch, commits, uncommitted work and diffs (read only)">Changes</Button>
                       <Button variant="ghost" size="xs" icon={<Brain size={13}/>} {...sideButton('documents', side === 'documents' && isFocused)} title="The memory notes of this session's folder, then its CLAUDE.md, AGENTS.md, rules, plans and skills">Memory</Button>
                       <Button variant="ghost" size="xs" icon={<IdCard size={13}/>} {...sideButton('profile', stats && isFocused)} title="The profile this session was started with, and its usage: tokens, context size, tools and skills">Profile</Button>
@@ -1747,7 +1748,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                     onInstall={id => void runInstall(id, again)} onStart={launchable(again) ? () => startAgain(again) : undefined} onStartAnyway={launchable(again) ? () => startAgain(again, false) : undefined}/>
                   : null;
                 return (
-                  <>
+                  <ViewSwitchScope>
                     {!parked && (sessionHeaderOverride
                       ? sessionHeaderOverride({ session: h, leafId: node.id, multiPane, isFocused, statsOpen: stats && isFocused, toggleStats: () => showSide(stats && isFocused ? '' : 'profile'), changesOpen: side === 'changes' && isFocused, toggleChanges: () => showSide(side === 'changes' && isFocused ? '' : 'changes'), documentsOpen: side === 'documents' && isFocused, toggleDocuments: () => showSide(side === 'documents' && isFocused ? '' : 'documents'), controller, defaultRender: defaultHeader })
                       : defaultHeader())}
@@ -1773,7 +1774,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                         {!parked && side === 'documents' && isFocused && <DocumentsPane folder={h.cwd} active={active}/>}
                       </>}
                     </PaneBody>
-                  </>
+                  </ViewSwitchScope>
                 );
               })() : pluginPane && node.item ? (
                 <>

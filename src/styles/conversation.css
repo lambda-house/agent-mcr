@@ -8,16 +8,11 @@
 }
 .hs-live-terminal, .hs-conversation { position: absolute; inset: 0; display: flex; flex-direction: column; }
 .hs-live-terminal[inert] { visibility: hidden; }
-.hs-view-switch {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  padding: 3px 8px;
-  border-bottom: 1px solid var(--line);
-  overflow-x: auto;
-  flex: none;
-}
-.hs-view-switch button, .hs-conversation button {
+/* In the pane's title, before its tools; a row of its own only under a title without a place for it */
+.hs-view-switch { display: flex; align-items: center; gap: 2px; flex: none; }
+.hs-live-session > .hs-view-switch { padding: 3px 8px; border-bottom: 1px solid var(--line); }
+.hs-view-switch-place:not(:empty) { padding-right: 6px; margin-right: 2px; border-right: 1px solid var(--line); }
+.hs-conversation button {
   background: transparent;
   cursor: pointer;
   text-align: left;
@@ -27,11 +22,11 @@
   border-radius: 5px;
   padding: 4px 8px;
 }
-.hs-view-switch button:hover, .hs-conversation button:hover, .hs-view-switch [aria-pressed=true] {
+.hs-conversation button:hover {
   color: var(--text);
   background: var(--selected);
 }
-.hs-view-switch span, .hs-conversation small { font-size: var(--fs-12); color: var(--text-muted); padding: 3px 8px; }
+.hs-view-switch > span, .hs-conversation small { font-size: var(--fs-12); color: var(--text-muted); padding: 3px 8px; }
 .hs-conversation { background: var(--canvas); overflow: hidden; }
 .hs-conversation .hs-handoff { color: var(--warn); border-bottom: 1px solid var(--line); }
 .hs-handoff span { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
