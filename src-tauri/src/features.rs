@@ -606,6 +606,6 @@ mod tests {
         }
         assert_eq!(agent_channel("claude"), Channel::Stable);
         assert_eq!(agent_channel("qwen"), Channel::Beta);
-        assert_eq!(agent_channel("antigravity"), Channel::Alpha);
+        assert_eq!(agent_channel("antigravity"), Channel::Beta);
     }
 }

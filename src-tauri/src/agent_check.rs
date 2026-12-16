@@ -996,8 +996,7 @@ mod tests {
         }
 
         /// MCR-320: Antigravity is found by its program `agy`, never by a
-        /// file named as its id. An optional harness's program is found and
-        /// not run: no version, also where the others' are asked (review, 2)
+        /// file named as its id, and its version is read when found
         #[test]
         fn antigravity_is_found_as_agy() {
             let dir = tempfile::tempdir().unwrap();
@@ -1013,8 +1012,8 @@ mod tests {
             script_file(&bin, "claude", "echo '2.1.326 (Claude Code)'");
             let check = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_secs(4), Some(Duration::from_secs(3)));
             assert!(check.ready("antigravity"));
-            assert_eq!((ids(&check)[0], ids(&check)[3]), (("claude", true, Some("2.1.326")), ("antigravity", true, None)));
-            assert!(!ran.exists(), "agy was run by the check");
+            assert_eq!((ids(&check)[0], ids(&check)[3]), (("claude", true, Some("2.1.326")), ("antigravity", true, Some("1.5.25"))));
+            assert!(ran.exists(), "agy --version was run by the check");
             assert_eq!(check.agents[3].path.as_deref(), Some(bin.join("agy").display().to_string().as_str()));
         }
 

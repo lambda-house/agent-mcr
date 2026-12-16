@@ -195,8 +195,10 @@ describe('Session usage pane', () => {
     expect(host.textContent).toContain('No conversation yet');
     await act(async () => root.render(<SessionStats session={hosted('shell', null)} active/>)); await flush();
     expect(host.textContent).toContain('A shell has no usage');
+    await act(async () => root.render(<SessionStats session={hosted('pi', null)} active/>)); await flush();
+    expect(host.textContent).toContain('Usage is not read for Pi sessions yet.');
     await act(async () => root.render(<SessionStats session={hosted('antigravity', null)} active/>)); await flush();
-    expect(host.textContent).toContain('Usage is not read for Antigravity sessions yet.');
+    expect(host.textContent).toContain('No conversation yet');
     // An OpenCode session is read once its plugin named the conversation
     await act(async () => root.render(<SessionStats session={hosted('opencode', null)} active/>)); await flush();
     expect(host.textContent).toContain('No conversation yet');

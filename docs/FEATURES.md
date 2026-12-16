@@ -52,7 +52,7 @@ Every agent is on (MCR-406): an installed one is offered, and Settings → Agent
 | Claude Code, Codex, Terminal | none (stable) | |
 | Qwen Code | Beta | A live run with the real `qwen` is still owed (MCR-286). Open: MCR-303 and MCR-312. Not a Supervisor. |
 | OpenCode | Beta | Usage has no cost or context limit, and there is no restart. |
-| Antigravity | Experimental | Read from the screen only, with no hooks, MCP or tasks; starts in `accept-edits`. Slices 5–6 are unmerged (MCR-319). |
+| Antigravity | Beta | Active `agent-mcr` plugin (`agy-hook`), MCP (`mcp(agent-mcr_mcr/*)`), tasks/supervision, screen prompts, History/Usage indexing, and `--settings` config-folder guard (`MCR-319`, `MCR-460`); live end-to-end plugin run in the app pending. |
 | Pi | Experimental | A terminal (MCR-406): hosted, with no tasks, roles or supervisor seat. |
 
 ## Beta
@@ -85,7 +85,6 @@ Every agent is on (MCR-406): an installed one is offered, and Settings → Agent
 
 ## Built but dormant, or not built
 
-- Antigravity plugin slices 2–4: on main but dormant. Slices 5–6 are on branch `mcr-319-plugin-tree`.
 - herdr communication (epic MCR-290):
   - Built: `ask` with wait (MCR-291) and the not-taken mark (MCR-292).
   - Storage only: MCR-293.

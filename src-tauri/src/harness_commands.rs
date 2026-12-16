@@ -583,9 +583,33 @@ pub async fn harness_background() -> Result<Value, String> {
 /// The welcome card's "On this Mac" line (MCR-251 S2): which agents a
 /// session could start, from the login shell as a session runs it. Asked by
 /// the app before the background processes run; reads no project folder.
+fn antigravity_plugin_status() -> Option<Value> {
+    let home = dirs::home_dir()?;
+    let exe = crate::peer::current_exe().ok()?.display().to_string();
+    let cfg = config_dir().ok()?;
+    let staged = crate::agent_plugin::staged(&cfg);
+    let installed = crate::agent_plugin::installed(&home);
+    let state = crate::agent_plugin::state(&home, &exe);
+    let install_command = crate::agent_plugin::install_line(&staged).unwrap_or_default();
+    Some(json!({
+        "state": state,
+        "installCommand": install_command,
+        "uninstallCommand": crate::agent_plugin::uninstall_line(),
+        "installedPath": installed.display().to_string(),
+        "stagedPath": staged.display().to_string(),
+    }))
+}
+
 #[tauri::command]
-pub async fn harness_agent_check() -> Result<crate::agent_check::Check, String> {
-    blocking(|| Ok(crate::agent_check::check())).await
+pub async fn harness_agent_check() -> Result<Value, String> {
+    blocking(|| {
+        let mut check = serde_json::to_value(crate::agent_check::check()).map_err(|e| e.to_string())?;
+        if let Some(plugin) = antigravity_plugin_status() {
+            check["antigravityPlugin"] = plugin;
+        }
+        Ok(check)
+    })
+    .await
 }
 
 /// Whether an agent of `agent_check::AGENTS` may start (MCR-281): asked by the
@@ -1341,7 +1365,9 @@ pub async fn harness_spawn(
     // terminal; the service checks it again and the table gives what runs
     let install = install.filter(|i| !i.is_empty());
     if let Some(id) = &install {
-        crate::agent_install::runnable(id, crate::agent_install::System::here())?;
+        if id != crate::agent_plugin::INSTALL_ID {
+            crate::agent_install::runnable(id, crate::agent_install::System::here())?;
+        }
         if !crate::agents::known_adapter(&profile).is_some_and(crate::agents::Facts::is_shell) || resume.as_deref().is_some_and(|r| !r.is_empty()) || supervisor.as_deref().is_some_and(|s| !s.is_empty()) {
             return Err("An install runs in a plain terminal of its own".into());
         }
@@ -1362,6 +1388,11 @@ pub async fn harness_spawn(
         })
         .await;
     }
+    let cwd = if install.is_some() && cwd.is_empty() {
+        dirs::home_dir().ok_or("Home directory unavailable")?.display().to_string()
+    } else {
+        cwd
+    };
     let dir = dunce::canonicalize(&cwd).map_err(|e| format!("{cwd}: {e}"))?;
     if !dir.is_dir() {
         return Err(format!("Not a folder: {cwd}"));

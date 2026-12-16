@@ -757,24 +757,27 @@ describe('Live workspace', () => {
     } finally { vi.useRealTimers(); }
   });
 
-  it('an Antigravity session takes no executor and is offered as nobody\'s supervisor (MCR-320 review, 4)', async () => {
-    // The install check knows Antigravity; the sessions that take executors are the start menu's
-    const agy: Hosted = { ...running, id: 'a1', started: 3, title: 'Agy work', argv: ['/bin/zsh', '-l', '-i', '-c', 'exec agy --mode auto'], meta: { label: 'Antigravity', profile: 'antigravity' } };
-    vi.mocked(harnessApi.list).mockResolvedValue([agy, running]);
+  it('an Antigravity session takes executors and restarts, while a terminal like Pi does not (MCR-319 / MCR-320)', async () => {
+    const agy: Hosted = { ...running, id: 'a1', started: 3, title: 'Agy work', argv: ['/bin/zsh', '-l', '-i', '-c', 'exec agy --mode accept-edits'], meta: { label: 'Antigravity', profile: 'antigravity' } };
+    const pi: Hosted = { ...running, id: 'p1', started: 2, title: 'Pi term', argv: ['/bin/zsh', '-l', '-i', '-c', 'exec pi'], meta: { label: 'Pi', profile: 'pi' } };
+    vi.mocked(harnessApi.list).mockResolvedValue([agy, pi, running]);
     await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
     const items = () => [...host.querySelectorAll('[role="menuitem"]')].map(b => b.textContent?.trim());
     const options = (label: string) => [...host.querySelectorAll(`form[aria-label="Connect ${label} to a supervisor"] option`)].map(o => o.textContent);
     await act(async () => button('Actions for Agy work').click());
+    expect(items()).toEqual(['New executor (Claude Code) · Beta', 'New executor (Codex) · Beta', 'New executor (Antigravity) · Beta', 'Connect to supervisor…', 'Colour…', 'Copy reference', 'Restart (reload settings)', 'Close session']);
+    await act(async () => button('Actions for Agy work').click());
+    // Pi takes no executor and is offered as nobody's supervisor
+    await act(async () => button('Actions for Pi term').click());
     expect(items()).toEqual(['Connect to supervisor…', 'Colour…', 'Copy reference', 'Close session']);
-    // It may work for a tracked agent
     await act(async () => ([...host.querySelectorAll('[role="menuitem"]')].find(b => b.textContent?.includes('Connect to supervisor')) as HTMLButtonElement).click()); await flush();
-    expect(options('Agy work')).toEqual(['Works for…', 'Fixing tests']);
+    expect(options('Pi term')).toEqual(['Works for…', 'Agy work', 'Fixing tests']);
     await act(async () => byText('Cancel').click()); await flush();
-    // The tracked one is not offered it
+    // Fixing tests may pick Agy work, not Pi
     await act(async () => button('Actions for Fixing tests').click());
-    expect(items()).toContain('New executor (Claude Code) · Beta');
+    expect(items()).toContain('New executor (Antigravity) · Beta');
     await act(async () => ([...host.querySelectorAll('[role="menuitem"]')].find(b => b.textContent?.includes('Connect to supervisor')) as HTMLButtonElement).click()); await flush();
-    expect(options('Fixing tests')).toEqual(['No other agent session is running']);
+    expect(options('Fixing tests')).toEqual(['Works for…', 'Agy work']);
   });
 
   it('has one action menu per row: copy a reference, restart, or close the session for good', async () => {
@@ -789,7 +792,7 @@ describe('Live workspace', () => {
     expect(host.querySelector('[role="menu"]')).toBeNull();
     const item = (text: string) => [...host.querySelectorAll('[role="menuitem"]')].find(b => b.textContent?.includes(text)) as HTMLButtonElement;
     await act(async () => button('Actions for Fixing tests').click());
-    expect([...host.querySelectorAll('[role="menuitem"]')].map(b => b.textContent?.trim())).toEqual(['New executor (Claude Code) · Beta', 'New executor (Codex) · Beta', 'Connect to supervisor…', 'Colour…', 'Copy reference', 'Restart (reload settings)', 'Close session']);
+    expect([...host.querySelectorAll('[role="menuitem"]')].map(b => b.textContent?.trim())).toEqual(['New executor (Claude Code) · Beta', 'New executor (Codex) · Beta', 'New executor (Antigravity) · Beta', 'Connect to supervisor…', 'Colour…', 'Copy reference', 'Restart (reload settings)', 'Close session']);
     await act(async () => item('Copy reference').click()); await flush();
     // A pointer, not a paragraph: the id the mcr tools take, and the name for the reader
     expect(copy.mock.calls[0][0]).toBe("mcr:r1 'Fixing tests'");

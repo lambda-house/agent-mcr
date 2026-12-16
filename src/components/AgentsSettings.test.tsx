@@ -3,11 +3,11 @@ import { StrictMode, act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgentsSettings, GAP_TEXT, agentFacts } from './AgentsSettings';
-import { harnessApi, type AgentCheck, type AgentFound } from '../utils/harness';
+import { ANTIGRAVITY_PLUGIN_INSTALL, harnessApi, type AgentCheck, type AgentFound } from '../utils/harness';
 import { BEST_EFFORT_GUARD, agentInfo, agents } from '../utils/agents';
 import { openExternal } from '../utils/tauri';
 
-vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { agentCheck: vi.fn() } }));
+vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { agentCheck: vi.fn(), install: vi.fn() } }));
 vi.mock('../utils/tauri', () => ({ openExternal: vi.fn() }));
 
 const found = (id: string, version: string | null = null): AgentFound => ({ id, path: `/usr/local/bin/${id}`, function: false, version });
@@ -165,5 +165,25 @@ describe('Settings → Agents (MCR-406)', () => {
     await act(async () => resolve({ ...answer([]), checked: 'timeout' })); await flush();
     expect(host.textContent).toContain('Could not check');
     expect(host.textContent).not.toContain('Not installed');
+  });
+
+  it('shows Antigravity plugin status and lets the operator install or update it', async () => {
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue({
+      ...answer([found('antigravity', '1.5.32')]),
+      antigravityPlugin: {
+        state: 'absent',
+        installCommand: "agy plugin install '/cfg/antigravity-plugin/agent-mcr'",
+        uninstallCommand: 'agy plugin uninstall agent-mcr',
+        installedPath: '/Users/me/.gemini/config/plugins/agent-mcr',
+        stagedPath: '/cfg/antigravity-plugin/agent-mcr',
+      },
+    });
+    vi.mocked(harnessApi.install).mockResolvedValue({} as never);
+    await act(async () => root.render(<AgentsSettings/>)); await flush();
+    expect(host.textContent).toContain('Installed 1.5.32');
+    expect(host.textContent).toContain('Plugin not installed');
+    const btn = [...host.querySelectorAll('button')].find(b => b.textContent === 'Install plugin')!;
+    await act(async () => btn.click()); await flush();
+    expect(harnessApi.install).toHaveBeenCalledWith(ANTIGRAVITY_PLUGIN_INSTALL, '', 100, 24);
   });
 });

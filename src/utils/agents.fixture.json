@@ -154,21 +154,16 @@
   {
     "bareMode": "accept-edits",
     "canSupervise": false,
-    "channel": "alpha",
+    "channel": "beta",
     "fork": false,
-    "gaps": [
-      "turns",
-      "conversation",
-      "mcp",
-      "history"
-    ],
-    "guard": "none",
-    "history": "none",
+    "gaps": [],
+    "guard": "denyRules",
+    "history": "jsonl",
     "id": "antigravity",
     "inference": [],
     "installDocs": "https://antigravity.google/docs/getting-started/",
     "installed": null,
-    "isAgent": false,
+    "isAgent": true,
     "kind": "agent",
     "label": "Antigravity",
     "ladder": [
@@ -185,7 +180,7 @@
         "word": "auto"
       }
     ],
-    "level": "C1",
+    "level": "C3",
     "program": "agy",
     "resume": true,
     "rungs": [
@@ -193,7 +188,7 @@
       "accept-edits",
       "auto"
     ],
-    "takesTasks": false,
+    "takesTasks": true,
     "version": null
   },
   {
