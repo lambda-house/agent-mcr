@@ -23,7 +23,7 @@ const LIMITS: Record<string, number> = {
   'context.md': 6_400,
   'features.md': 9_472,
   'frontend.md': 34_048,
-  'harness-service.md': 39_424,
+  'harness-service.md': 13_824,
   'inference.md': 27_392,
   'memory.md': 21_504,
   'opencode.md': 4_864,
@@ -32,12 +32,12 @@ const LIMITS: Record<string, number> = {
   'qwen.md': 31_232,
   'reference-links.md': 11_776,
   'runner.md': 18_432,
-  'sequence-numbers.md': 49_152,
+  'sequence-numbers.md': 13_568,
   'session-analysis.md': 6_912,
   'sessions-workspace.md': 18_688,
   'slack.md': 2_816,
   'supervisors.md': 37_120,
-  'tools.md': 66_560,
+  'tools.md': 15_872,
   'work.md': 21_760,
 };
 

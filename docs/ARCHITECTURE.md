@@ -4,7 +4,7 @@ This index and the files in `docs/architecture/` are for what the code cannot sa
 
 How to use it: read the index, then only the file for the code you touch. A change updates that file, in the same pull request, only when it changes a decision, a rule or a known limit; an ordinary fix adds nothing. Where a change makes a sentence false, delete the sentence, or correct it if it states a rule. A test holds each file to a size limit. Edge cases belong in tests, and history in commits and Jira. The overview for newcomers is `ARCHITECTURE.md` at the root; the harness design and its signed decisions are `docs/AGENT_HARNESS_DESIGN.md`.
 
-Some sections are one long paragraph from the old file (the harness service, the tools between sessions, profiles, Codex sockets, memory). Search them for the type, function or ticket you are changing; the two longest carry a list of their topics.
+Some sections are one long paragraph from the old file (profiles, Codex sockets, memory). Search them for the type, function or ticket you are changing.
 
 ## Architecture
 
@@ -17,18 +17,18 @@ Some sections are one long paragraph from the old file (the harness service, the
 ### Agent harness (docs/AGENT_HARNESS_DESIGN.md)
 
 - [runner.md](architecture/runner.md): Background units, the runner and its protocol; Socket callers (`peer.rs`); Program status (`program.rs`, OSC 7501)
-- [consent.md](architecture/consent.md): Background consent and upgrades; The welcome card
+- [consent.md](architecture/consent.md): Background consent and upgrades; The welcome card; the agent check and install panel (`agent_check.rs`, `agent_install.rs`, MCR-281); the in-app update (`update.rs`, MCR-401)
 - [features.md](architecture/features.md): Feature channels (`features.rs`); Update history
-- [harness-service.md](architecture/harness-service.md): The harness service (`harness.rs`): hooks, looks, drafts; A session's conversation; The state file and session ends (MCR-99, MCR-75); Unsent lines across app relaunches
-- [auto-mode.md](architecture/auto-mode.md): Auto-mode roots (MCR-152, MCR-162): `auto-mode.json`, Codex approval review under a root
+- [harness-service.md](architecture/harness-service.md): The harness service (`harness.rs`): hooks and reading the terminal; the operator's unsent line (`held`, drafts); the proof of Codex's empty box (MCR-355); a session's conversation (MCR-179); the state file and session ends (MCR-99, MCR-75); facts about the agents
+- [auto-mode.md](architecture/auto-mode.md): Auto-mode roots (MCR-152, MCR-162): `auto-mode.json`, Codex approval review under a root; Codex sockets (`codex_sockets.rs`)
 - [plan-first.md](architecture/plan-first.md): Plan first (MCR-318): who starts in plan mode, the plan on the Board
 - [agent-contract.md](architecture/agent-contract.md): The agent contract (`envelope.rs`, MCR-404): what each agent declares, the permission ladder, what a launch checks, deadlines of connects
 - [inference.md](architecture/inference.md): Inference endpoints (`inference.rs`, MCR-408): `inference.json`, isolated launches, the config home
 - [qwen.md](architecture/qwen.md): Qwen Code (MCR-285): the third agent adapter
 - [antigravity.md](architecture/antigravity.md): Antigravity (MCR-319): `agy`, its hooks and its screens
 - [opencode.md](architecture/opencode.md): OpenCode's conversation and usage: its plugin, what its hook carries, where the figures come from
-- [tools.md](architecture/tools.md): Tools between sessions, the Live list and terminals; Message loops: pair limit and hop count (MCR-296); Supervision overview and history (MCR-72)
-- [sequence-numbers.md](architecture/sequence-numbers.md): State sequence numbers (MCR-293, `harness_seq.rs`): scope, fields, durability, the consumer, invariants, as built
+- [tools.md](architecture/tools.md): Tools between sessions (`mcr`): callers, reports and notes, `ask` and `listen`, agent adapters and typing; the Live list and terminals; the Profile and Changes panes; Supervision overview (MCR-72); Message loops: pair limit and hop count (MCR-296)
+- [sequence-numbers.md](architecture/sequence-numbers.md): State sequence numbers (MCR-293, `harness_seq.rs`): entries and sources, durability, the consumer's rules, invariants, what is not covered (N1 to N21)
 - [context.md](architecture/context.md): Context figures (MCR-149, `transcript_stats.rs`)
 - [profiles.md](architecture/profiles.md): Agent profiles (MCR-126): roles in `roles.yaml` (MCR-400), launch by profile
 - [cockpit.md](architecture/cockpit.md): Cockpit (`cockpit.rs`, MCR-94 to MCR-97, MCR-103, MCR-124); Copy as task (MCR-125)
@@ -48,7 +48,7 @@ Moved from `CLAUDE.md` (MCR-268, round 5). The stack and `upstream` are in Proje
 
 ## Project Overview
 
-Agent MCR (Agent Mission Control Room) is a local harness for coding-agent sessions, built on MDViewer. The harness architecture, its signed decisions and the delivery sequence are in `docs/AGENT_HARNESS_DESIGN.md`. Read it before changing harness code. `upstream` is `lambda-house/mdviewer-mj`; viewer fixes are merged from there, and the shared frontend packages in `packages/` come from there by `git subtree` (see "Shared packages" below).
+Agent MCR (Agent Mission Control Room) is a local harness for coding-agent sessions, built on MDViewer. The harness architecture, its signed decisions and the delivery sequence are in `docs/AGENT_HARNESS_DESIGN.md`. Read it before changing harness code. `upstream` is `lambda-house/mdviewer-mj`; viewer fixes are merged from there, and the shared frontend packages in `packages/` come from there by `git subtree` (see [Shared packages](architecture/frontend.md#shared-packages-packages)).
 
 The main window (Tauri 2.0, React 19, TypeScript) is one surface, Sessions, with three views in the top bar: Live (hosted terminals), Past (the Journal: search in the index of past sessions; view id `history`) and Integrations (Slack's panels for now, Preview; view id `slack`). There is no Documents/Sessions switch and no Board view (Board's panels still open in Live's panes). The agents' Markdown (instructions, rules, memory, plans, skills, agents and commands) is shown per session: the Documents pane beside a session's terminal (its own button, next to Changes) has the documents of that session's folder and the folders below it, then the agents' own (under `~/.claude`, `~/.codex`, `~/.gemini`), rendered by the reader (Shiki, Mermaid, "changed since you read it"), read only. Reading them is a grant turned on there or in Settings → Session access, and turned off in Settings → Session access. The main window opens no document: the document commands do nothing there, and the reader's saved tabs stay saved, unopened. A memory reader window is still the Documents surface with its one document. The general file tree, text search across folders, history, saved workspaces, Open File/Folder, drag and drop and "Open with" are removed: do not bring them back.
 

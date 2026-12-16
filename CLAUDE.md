@@ -2,7 +2,7 @@
 
 Agent MCR hosts coding-agent sessions on the owner's Mac. Decisions, rules, limits: read `docs/ARCHITECTURE.md` (the index), then your module's file; edit that file. Harness design, signed decisions and delivery sequence: `docs/AGENT_HARNESS_DESIGN.md`; read it before changing harness code.
 
-**Keep this file short: a test fails above 8,192 bytes.** No design detail here. `docs/ARCHITECTURE.md` changes, in the code's PR, only when a decision, a rule or a known limit does; an ordinary fix adds nothing (MCR-509). It says what code can't: why, what must hold, what failed. Edge cases and review history stay in tests, commits and Jira. Delete or correct a sentence your change made false; a review reports one only if it would mislead someone.
+**Keep this file short: a test fails above 8,192 bytes.** No design detail here. A module's file changes, in the code's PR, only when a decision, a rule or a known limit does; an ordinary fix adds nothing (MCR-509). It says what code can't: why, what must hold, what failed. Edge cases and review history stay in tests, commits and Jira. Delete or correct a sentence your change made false; a review reports one only if it would mislead someone.
 
 ## Build and gate
 
