@@ -8,7 +8,10 @@
 //! a new head can lead out of an escalation when the gate lets it.
 //!
 //! Records are only ever added. The gate sees the latest evidence, so a
-//! correction replaces the failed merge there, but its records stay.
+//! correction replaces the failed merge there, but its records stay. What would
+//! displace evidence it has nothing to do with is refused: after a merge, a
+//! check or a follow-up of its head, and a deployment or a test that is not of
+//! that merge, in the first environment, by its validator.
 //! The same records give the same run again, which is how one is resumed.
 //!
 //! Beside what `delivery` leaves to its caller, the caller must establish:
@@ -24,7 +27,7 @@
 
 use super::delivery::{
     Assignment, Blocker, CiRun, Commit, Completion, Delegation, Delivery, DeliveryTest, Deployment,
-    Escalation, Gate, LocalCheck, Merge, Outcome, PullRequest, Round, Session,
+    Escalation, Failure, Finding, Gate, LocalCheck, Merge, Outcome, PullRequest, Round, Session,
 };
 use std::collections::BTreeMap;
 
@@ -125,8 +128,11 @@ pub enum Refused {
     NotPushed,
     /// Not the round under way, or it takes back what that round reported
     RoundMismatch,
-    /// New work would replace the evidence of a merge that did not fail
+    /// It would change what a merge was allowed on, or is new work while that
+    /// merge has not failed
     MergeStands,
+    /// A correction needs a commit that was not reviewed or merged before
+    NotNewHead,
     Ended,
     NotEnded,
 }
@@ -137,6 +143,8 @@ struct Progress {
     delivery: Delivery,
     /// What the assigned branch holds
     pushed: Option<Commit>,
+    /// The heads and merges before the latest correction, which may not use them
+    spent: Vec<Commit>,
 }
 
 #[derive(Clone, Debug)]
@@ -219,6 +227,12 @@ fn allowed(gate: Gate) -> Result<(), Refused> {
     }
 }
 
+/// Refuses evidence for what the gate holds against it, and not for what the
+/// delivery still waits for
+fn fits(found: Vec<Blocker>, unfit: fn(&Blocker) -> bool) -> Result<(), Refused> {
+    allowed(found.into_iter().filter(unfit).collect::<Vec<_>>().into())
+}
+
 impl Progress {
     fn new(assignment: Assignment, delegation: Delegation) -> Result<Self, Refused> {
         let delivery = Delivery {
@@ -239,18 +253,24 @@ impl Progress {
             Completion::Open(found) if found != [Blocker::NotMerged] => {
                 Err(Refused::Gate(Gate::Blocked(found)))
             }
-            _ => Ok(Self { delivery, pushed: None }),
+            _ => Ok(Self { delivery, pushed: None, spent: Vec::new() }),
         }
     }
 
     fn with(mut self, evidence: Evidence) -> Result<Self, Refused> {
         match evidence {
             Evidence::Checked(check) => {
-                self.begin_work()?;
+                self.begin_work(&check.commit)?;
+                let commit = check.commit.clone();
                 self.delivery.local_check = Some(check);
+                let Assignment { engineer, repository, branch, .. } = &self.delivery.assignment;
+                let push = self.delivery.may_push(engineer, repository, branch, &commit);
+                if let Gate::Blocked(found) = push {
+                    fits(found, |blocker| *blocker == Blocker::LocalCheckByOther)?;
+                }
             }
             Evidence::Pushed { by, repository, branch, commit } => {
-                self.begin_work()?;
+                self.begin_work(&commit)?;
                 allowed(self.delivery.may_push(&by, &repository, &branch, &commit))?;
                 if let Some(pr) = self.delivery.pull_request.as_mut().filter(|pr| pr.open) {
                     pr.head = commit.clone();
@@ -258,7 +278,7 @@ impl Progress {
                 self.pushed = Some(commit);
             }
             Evidence::PullRequestOpened { by, pull_request } => {
-                self.begin_work()?;
+                self.begin_work(&pull_request.head)?;
                 allowed(self.delivery.may_open_pull_request(&by, &pull_request))?;
                 if self.pushed.as_ref() != Some(&pull_request.head) {
                     return Err(Refused::NotPushed);
@@ -283,38 +303,81 @@ impl Progress {
                 let round = round.filter(|round| continues(round, &report));
                 *round.ok_or(Refused::RoundMismatch)? = report;
             }
+            Evidence::Ci(_) | Evidence::FollowUpFiled { .. } if self.delivery.merge.is_some() => {
+                return Err(Refused::MergeStands);
+            }
             Evidence::Ci(run) => self.delivery.ci.push(run),
             Evidence::FollowUpFiled { finding, issue } => {
                 self.delivery.follow_ups.insert(finding, issue);
             }
             Evidence::Merged(merge) => {
                 allowed(self.delivery.may_merge(&merge.by))?;
-                // The gate judged the pull request's head, and no other
+                // The gate judged the pull request's head, and no other. With the
+                // commit of a failed merge its old deployment would count again.
+                let fresh = !self.spent.contains(&merge.commit);
                 let judged = self.delivery.pull_request.as_mut();
-                let Some(pr) = judged.filter(|pr| pr.head == merge.head) else {
+                let Some(pr) = judged.filter(|pr| fresh && pr.head == merge.head) else {
                     return Err(Refused::Gate(Gate::Blocked(vec![Blocker::MergeNotAccepted])));
                 };
                 pr.open = false;
                 self.delivery.merge = Some(merge);
             }
-            Evidence::Deployed(deployment) => self.delivery.deployment = Some(deployment),
-            Evidence::Tested(test) => self.delivery.delivery_test = Some(test),
+            Evidence::Deployed(deployment) => {
+                self.delivery.deployment = Some(deployment);
+                if let Completion::Open(found) = self.completion_if_none_lost() {
+                    fits(found, |blocker| {
+                        matches!(blocker, Blocker::NotMerged | Blocker::DeploymentMismatch)
+                    })?;
+                }
+            }
+            Evidence::Tested(test) => {
+                self.delivery.delivery_test = Some(test);
+                match self.completion_if_none_lost() {
+                    Completion::Open(found) => fits(found, |blocker| {
+                        matches!(
+                            blocker,
+                            Blocker::NotMerged
+                                | Blocker::NotDeployed
+                                | Blocker::DeploymentMismatch
+                                | Blocker::DeploymentPending
+                                | Blocker::TestByOther
+                                | Blocker::TestMismatch
+                        )
+                    })?,
+                    // The gate did not look at the test: there was nothing to test
+                    Completion::CorrectivePullRequest(Failure::Deployment) => {
+                        return Err(Refused::Gate(Gate::Blocked(vec![Blocker::NotDeployed])));
+                    }
+                    _ => {}
+                }
+            }
             Evidence::ValidatorLost(session) => self.delivery.lost_validators.push(session),
         }
         Ok(self)
     }
 
-    /// The engineer works on a head. After a merge that is a correction, and the
+    /// The engineer works on `head`. After a merge that is a correction, and the
     /// merge it corrects is no longer the one to judge. Its deployment and test
     /// name its commit, so they count for no other.
-    fn begin_work(&mut self) -> Result<(), Refused> {
-        if self.delivery.merge.is_some() {
+    fn begin_work(&mut self, head: &Commit) -> Result<(), Refused> {
+        if let Some(merge) = &self.delivery.merge {
             if !matches!(self.delivery.completion(), Completion::CorrectivePullRequest(_)) {
                 return Err(Refused::MergeStands);
             }
+            self.spent.push(merge.commit.clone());
+            self.spent.extend(self.delivery.rounds.iter().map(|round| round.commit.clone()));
             self.delivery.merge = None;
         }
+        if self.spent.contains(head) {
+            return Err(Refused::NotNewHead);
+        }
         Ok(())
+    }
+
+    /// The loss of the validator would hide what the gate holds against a
+    /// deployment or a test
+    fn completion_if_none_lost(&self) -> Completion {
+        Delivery { lost_validators: Vec::new(), ..self.delivery.clone() }.completion()
     }
 
     fn phase(&self) -> Phase {
@@ -336,12 +399,18 @@ impl Progress {
 /// Whether `report` carries the round under way on and keeps all it said so far
 fn continues(round: &Round, report: &Round) -> bool {
     let kept = |was: Outcome, now: Outcome| was == Outcome::Pending || was == now;
+    // A finding may turn out graver than it looked, never smaller
+    let kept_open = |(id, was): (&String, &Finding)| match (was, report.findings.get(id)) {
+        (Finding::Open(was), Some(Finding::Open(now))) => now <= was,
+        (Finding::Resolved, now) => now.is_some(),
+        _ => false,
+    };
     (round.review == Outcome::Pending || round.validation == Outcome::Pending)
         && (round.number, &round.session, &round.commit)
             == (report.number, &report.session, &report.commit)
         && kept(round.review, report.review)
         && kept(round.validation, report.validation)
-        && round.findings.iter().all(|(id, finding)| report.findings.get(id) == Some(finding))
+        && round.findings.iter().all(kept_open)
 }
 
 /// Whose turn it is while the merge gate gives these blockers
@@ -379,7 +448,7 @@ fn before_merge(blockers: &[Blocker]) -> Phase {
 
 #[cfg(test)]
 mod tests {
-    use super::super::delivery::{Action, Failure, Finding, Grantor, Severity, Step};
+    use super::super::delivery::{Action, Grantor, Severity, Step};
     use super::*;
     use Outcome::{Failed, Passed, Pending};
 
@@ -693,9 +762,9 @@ mod tests {
 
         run.add(ci('b', Passed));
         run.add(merged('b', 'e'));
-        assert_eq!(run.add(deployed('d', Failed)), Phase::DeployedValidation);
+        assert_eq!(run.refuse(deployed('d', Failed)), blocked(Blocker::DeploymentMismatch));
         run.add(deployed('e', Passed));
-        assert_eq!(run.add(tested('a', 'e', Passed)), Phase::DeployedValidation);
+        assert_eq!(run.refuse(tested('a', 'e', Passed)), blocked(Blocker::TestByOther));
         assert_eq!(run.add(tested('b', 'e', Passed)), Phase::Evaluation(End::Completed));
     }
 
@@ -779,7 +848,8 @@ mod tests {
         let mut run = merged_run();
         assert_eq!(run.add(gone()), escalated);
         run.add(deployed('e', Passed));
-        assert_eq!(run.add(tested('b', 'e', Passed)), escalated);
+        assert_eq!(run.refuse(tested('b', 'e', Passed)), blocked(Blocker::TestByOther));
+        assert_eq!(run.phase(), escalated);
         assert_eq!(run.refuse(checked('b')), Refused::MergeStands);
         assert_eq!(run.add(cancelled()), Phase::Evaluation(End::Cancelled));
 
@@ -924,17 +994,12 @@ mod tests {
             run.add(ci('b', Passed));
             assert_eq!(run.refuse(merged('b', 'f')), blocked(Blocker::ReviewStale));
             run.review(2, 'b', Passed);
-            // A late success of the failed merge completes nothing, nor does its
-            // failure count against the correction
-            let completion = |run: &Run| run.delivery().unwrap().completion();
-            let mut late = run.clone();
-            late.add(deployed('e', Passed));
-            assert_eq!(late.add(tested('a', 'e', Passed)), Phase::Merge);
-            for run in [&mut late, &mut run] {
-                assert_eq!(run.add(merged('b', 'f')), Phase::DeployedValidation);
-                let other = Completion::Open(vec![Blocker::DeploymentMismatch]);
-                assert_eq!(completion(run), other);
-            }
+            // A late result of the failed merge has nothing to count for
+            assert_eq!(run.refuse(deployed('e', Passed)), blocked(Blocker::NotMerged));
+            assert_eq!(run.add(merged('b', 'f')), Phase::DeployedValidation);
+            let other = || blocked(Blocker::DeploymentMismatch);
+            assert_eq!(run.refuse(deployed('e', Passed)), other());
+            assert_eq!(run.refuse(tested('b', 'f', Passed)), other());
             run.add(deployed('f', Passed));
             assert_eq!(run.add(tested('b', 'f', Passed)), Phase::Evaluation(End::Completed));
 
@@ -942,6 +1007,160 @@ mod tests {
             let kept = &run.records()[..failed.len()];
             assert_eq!(format!("{kept:?}"), format!("{failed:?}"));
         }
+    }
+
+    #[test]
+    fn evidence_that_is_not_of_the_merge_displaces_no_failure() {
+        let elsewhere = |evidence| match evidence {
+            Evidence::Deployed(d) => {
+                Evidence::Deployed(Deployment { environment: "prod".into(), ..d })
+            }
+            Evidence::Tested(t) => {
+                Evidence::Tested(DeliveryTest { environment: "prod".into(), ..t })
+            }
+            other => other,
+        };
+        for failure in [Failure::Deployment, Failure::DeliveryTest] {
+            for gone in [false, true] {
+                let mut run = merged_run();
+                if gone {
+                    run.add(Evidence::ValidatorLost(validator('a')));
+                }
+                if failure == Failure::Deployment {
+                    run.add(deployed('e', Failed));
+                    let refused = run.refuse(tested('a', 'e', Passed));
+                    assert_eq!(refused, blocked(Blocker::NotDeployed));
+                } else {
+                    run.add(deployed('e', Passed));
+                    run.add(tested('a', 'e', Failed));
+                    for (test, why) in [
+                        (tested('b', 'e', Passed), Blocker::TestByOther),
+                        (tested('a', 'd', Passed), Blocker::TestMismatch),
+                        (elsewhere(tested('a', 'e', Passed)), Blocker::TestMismatch),
+                    ] {
+                        assert_eq!(run.refuse(test), blocked(why));
+                    }
+                }
+                for deployment in [deployed('d', Passed), elsewhere(deployed('e', Passed))] {
+                    assert_eq!(run.refuse(deployment), blocked(Blocker::DeploymentMismatch));
+                }
+
+                // The failure is still there after a restart, and is corrected
+                let mut again = Run::resume(run.id.clone(), run.records().to_vec()).unwrap();
+                assert_eq!(text(&again), text(&run));
+                let completion = again.delivery().unwrap().completion();
+                assert_eq!(completion, Completion::CorrectivePullRequest(failure));
+                again.push('b');
+                assert_eq!(again.add(opened('b')), Phase::Review);
+                again.review(2, 'b', Passed);
+                again.add(ci('b', Passed));
+                again.add(merged('b', 'f'));
+                again.add(deployed('f', Passed));
+                let end = Phase::Evaluation(End::Completed);
+                assert_eq!(again.add(tested('b', 'f', Passed)), end);
+                let replayed = Run::resume(again.id.clone(), again.records().to_vec()).unwrap();
+                assert_eq!(text(&replayed), text(&again));
+            }
+        }
+    }
+
+    #[test]
+    fn a_test_follows_the_deployment_it_is_of() {
+        let mut run = proposed();
+        assert_eq!(run.refuse(tested('a', 'e', Passed)), blocked(Blocker::NotMerged));
+        let mut run = merged_run();
+        assert_eq!(run.refuse(tested('a', 'e', Passed)), blocked(Blocker::NotDeployed));
+        run.add(deployed('e', Pending));
+        assert_eq!(run.refuse(tested('a', 'e', Passed)), blocked(Blocker::DeploymentPending));
+        run.add(deployed('e', Passed));
+        assert_eq!(run.add(tested('a', 'e', Pending)), Phase::DeployedValidation);
+        assert_eq!(run.add(tested('a', 'e', Passed)), Phase::Evaluation(End::Completed));
+    }
+
+    #[test]
+    fn what_a_merge_was_allowed_on_does_not_change_after_it() {
+        let follow_up = || Evidence::FollowUpFiled { finding: "F1".into(), issue: String::new() };
+        let mut run = proposed();
+        run.add(started('a'));
+        run.add(round(1, 'a', (Passed, Passed), &[("F1", Finding::Open(Severity::P3))]));
+        run.add(Evidence::FollowUpFiled { finding: "F1".into(), issue: "MCR-580".into() });
+        run.add(ci('a', Passed));
+        run.add(merged('a', 'e'));
+        for late in [ci('a', Failed), ci('a', Pending), ci('b', Passed), follow_up()] {
+            assert_eq!(run.refuse(late), Refused::MergeStands);
+        }
+        let mut run = Run::resume(run.id.clone(), run.records().to_vec()).unwrap();
+        run.add(deployed('e', Failed));
+        assert_eq!(run.refuse(ci('a', Failed)), Refused::MergeStands);
+        run.add(deployed('e', Passed));
+        assert_eq!(run.add(tested('a', 'e', Passed)), Phase::Evaluation(End::Completed));
+    }
+
+    #[test]
+    fn a_correction_needs_a_head_nobody_reviewed_or_merged() {
+        let mut run = proposed();
+        run.review(1, 'a', Failed);
+        run.push('b');
+        run.review(2, 'b', Passed);
+        run.add(ci('b', Passed));
+        run.add(merged('b', 'e'));
+        run.add(deployed('e', Failed));
+        let all_refused = |run: &mut Run| {
+            for old in ['a', 'b', 'e'] {
+                for work in [checked(old), pushed(old), opened(old)] {
+                    assert_eq!(run.refuse(work), Refused::NotNewHead);
+                }
+            }
+        };
+        all_refused(&mut run);
+        // Nor once the correction has begun, or after a restart
+        run.add(checked('c'));
+        all_refused(&mut run);
+        let mut run = Run::resume(run.id.clone(), run.records().to_vec()).unwrap();
+        all_refused(&mut run);
+
+        run.add(pushed('c'));
+        run.add(opened('c'));
+        run.add(ci('c', Passed));
+        assert_eq!(run.refuse(merged('c', 'f')), blocked(Blocker::ReviewStale));
+        run.review(3, 'c', Passed);
+        assert_eq!(run.refuse(merged('c', 'e')), blocked(Blocker::MergeNotAccepted));
+        assert_eq!(run.add(merged('c', 'f')), Phase::DeployedValidation);
+    }
+
+    #[test]
+    fn only_the_engineers_check_counts_and_starts_a_correction() {
+        let by_other = |head| {
+            let Evidence::Checked(check) = checked(head) else { panic!() };
+            Evidence::Checked(LocalCheck { session: session("another"), ..check })
+        };
+        let mut run = proposed();
+        assert_eq!(run.refuse(by_other('a')), blocked(Blocker::LocalCheckByOther));
+        let mut run_after = merged_run();
+        run_after.add(deployed('e', Failed));
+        assert_eq!(run_after.refuse(by_other('b')), blocked(Blocker::LocalCheckByOther));
+        // The merge may still turn out to work
+        assert_eq!(run_after.add(deployed('e', Passed)), Phase::DeployedValidation);
+    }
+
+    #[test]
+    fn a_finding_may_become_graver_during_its_round() {
+        use Severity::{P1, P2, P3};
+        let report = |finding| round(1, 'a', (Passed, Pending), &[("F1", finding)]);
+        let mut run = proposed();
+        run.add(started('a'));
+        run.add(report(Finding::Resolved));
+        run.add(report(Finding::Open(P3)));
+        assert_eq!(run.refuse(report(Finding::Resolved)), Refused::RoundMismatch);
+        run.add(report(Finding::Open(P2)));
+        run.add(report(Finding::Open(P1)));
+        for smaller in [Finding::Open(P2), Finding::Open(P3), Finding::Resolved] {
+            assert_eq!(run.refuse(report(smaller)), Refused::RoundMismatch);
+        }
+        assert_eq!(run.refuse(round(1, 'a', (Passed, Passed), &[])), Refused::RoundMismatch);
+        let mut run = Run::resume(run.id.clone(), run.records().to_vec()).unwrap();
+        let last = round(1, 'a', (Passed, Passed), &[("F1", Finding::Open(P1))]);
+        assert_eq!(run.add(last), Phase::Engineering);
     }
 
     #[test]
