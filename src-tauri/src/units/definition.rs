@@ -15,7 +15,8 @@
 //! The file is YAML without anchors and aliases, one document of at most
 //! `MAX_FILE` bytes, so what is read is never larger than what was sent.
 //! An `&` may stand only in the label, the summary and the skills, written as
-//! itself: not in a comment, not as an escape. And `&name` and `*name` with the
+//! itself: not in a comment, not as an escape in a double-quoted value (the
+//! same characters in other text are only text). And `&name` and `*name` with the
 //! same name may not both be in a file, prose included: that is how an alias
 //! is written. Both are refused, never changed.
 //!
@@ -217,15 +218,24 @@ impl Definition {
             return Err(format!("larger than {} KB", MAX_FILE / 1024));
         }
         no_alias(text)?;
-        let definition: Self = serde_yaml::from_str(text).map_err(|e| without_value(&e.to_string()).replace("unknown anchor", "a YAML alias is not allowed"))?;
-        // An anchor nobody uses is dropped without an error, and so would be prose that looks like one
-        let spec = &definition.spec;
-        let prose = [&spec.label, &spec.summary].into_iter().chain(spec.skills.values().flat_map(|s| [&s.description, &s.text]));
-        if prose.map(|t| t.matches('&').count()).sum::<usize>() != text.matches('&').count() {
+        let read = |text: &str| serde_yaml::from_str::<Self>(text).map_err(|e| without_value(&e.to_string()).replace("unknown anchor", "a YAML alias is not allowed"));
+        let definition = read(text)?;
+        // An anchor nobody uses is dropped without an error, and so would be prose that looks like
+        // one. An escape could make up for it in the count, so a copy for this check alone has the
+        // escapes of `'` in their place: each `&` read from that one was written as itself
+        let unescaped = [(r"\x26", r"\x27"), (r"\u0026", r"\u0027"), (r"\U00000026", r"\U00000027")].iter().fold(text.to_string(), |t, (from, to)| t.replace(from, to));
+        let written = text.matches('&').count();
+        if definition.ampersands() != written || read(&unescaped)?.ampersands() != written {
             return Err("an `&` is an anchor, an escape or in a comment; it may only be written as itself in the label, the summary and the skills".into());
         }
         definition.check()?;
         Ok(definition)
+    }
+
+    /// In the only places that may hold one
+    fn ampersands(&self) -> usize {
+        let skills = self.spec.skills.values().flat_map(|s| [&s.description, &s.text]);
+        [&self.spec.label, &self.spec.summary].into_iter().chain(skills).map(|t| t.matches('&').count()).sum()
     }
 
     /// The text to export, the same for the same definition. It is read back
@@ -641,6 +651,37 @@ mod tests {
             ("  label: Feature delivery", "  label: Feature delivery # R&D", stray),
             ("  label: Feature delivery", "  label: \"Feature \\x26 delivery\"", stray),
         ]);
+    }
+
+    /// MCR-572: one `&` from an escape made up for one that was dropped
+    #[test]
+    fn an_escape_does_not_hide_a_dropped_ampersand() {
+        for escape in ["\\x26", "\\u0026", "\\U00000026"] {
+            for label in [
+                format!("\"Feature {escape} delivery\" # R&D"),
+                format!("&name \"Feature {escape} delivery\""),
+                // The first part reads as the escape's own text, so counting that would not do
+                format!("\"\\x5c{} {escape}\" # R&D", &escape[1..]),
+            ] {
+                let error = with("  label: Feature delivery", &format!("  label: {label}")).expect_err(&label);
+                assert!(error.contains("an `&` is an anchor"), "{label}: {error}");
+            }
+        }
+    }
+
+    /// Only a double-quoted value has escapes; elsewhere these are plain text
+    #[test]
+    fn the_text_of_an_escape_is_prose() {
+        let prose = r"Write \x26, \u0026 or \U00000026 for & in R&D.";
+        let unit = with("Clarify scope", &format!("{prose} Clarify scope")).unwrap();
+        assert!(unit.spec.skills["supervise"].text.starts_with(prose));
+        assert_eq!(Definition::parse(&unit.to_yaml().unwrap()).unwrap(), unit);
+
+        for written in [prose.to_string(), format!("'{prose}'"), format!("\"{}\"", prose.replace('\\', r"\\"))] {
+            let unit = with("      description: Direct", &format!("      description: {written} #")).unwrap();
+            assert_eq!(unit.spec.skills["supervise"].description, prose);
+            assert_eq!(Definition::parse(&unit.to_yaml().unwrap()).unwrap(), unit);
+        }
     }
 
     #[test]
