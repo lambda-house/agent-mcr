@@ -419,14 +419,19 @@ export function ViewSwitchPlace() {
   return <div className="hs-view-switch-place" ref={useContext(SwitchPlace).setPlace}/>;
 }
 
-export function LiveSession({ session, granted, linked, places, references = null, drafts, focusTerminal, children }: {
+export function LiveSession({ session, granted, offered = true, linked, places, references = null, drafts, focusTerminal, children }: {
   session: Hosted; granted: boolean; linked: boolean; places: ReadingPlaces; drafts?: ConversationDrafts;
+  /** The Conversation view's feature (MCR-567). Off: no switch, and the pane shows its terminal */
+  offered?: boolean;
   /** The short forms of the session's folder that are links (MCR-455), the same as its terminal gets */
   references?: ReferenceMatcher | null;
   focusTerminal: () => void; children: (reading: boolean) => ReactNode;
 }) {
   const localDrafts = useRef<ConversationDrafts>(new Map());
-  const identity = session.exit || session.harness?.state === 'exited' ? null : conversationOf(session, granted);
+  const known = session.exit || session.harness?.state === 'exited' ? null : conversationOf(session, granted);
+  const identity = offered ? known : null;
+  // The draft stays in the map for when the view comes back; with the view off nothing else would say so
+  const draftKept = !offered && !!known && !!drafts?.has(JSON.stringify(known));
   const [reviewing, review] = useState(false);
   const [verified, verify] = useState(false);
   const switchButton = useRef<HTMLButtonElement>(null);
@@ -486,6 +491,7 @@ export function LiveSession({ session, granted, linked, places, references = nul
       {composing && !hidden && <ConversationBinding key={key} identity={identity} places={places} reading={reading} references={references}
         validated={() => verify(true)} unavailable={() => { select(null); setError(true); }}/>}
     </div>
+    {draftKept && <p className="hs-draft-kept" role="status">The Conversation view is off. Your draft is kept while this window is open: switch the view on in Settings → Features to see it.</p>}
     {composing && prompt && <button type="button" className="hs-handoff" onClick={terminal} title={prompt}>
       <strong>{attention?.kind === 'permission' ? 'Permission requested' : 'Needs attention'} · Open Terminal</strong>
       <span>{prompt}</span>

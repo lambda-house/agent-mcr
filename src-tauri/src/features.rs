@@ -68,6 +68,7 @@ pub const OUTSIDE_AGENTS: &str = "outside-agents";
 pub const DELIVERING_LEAD: &str = "delivering-lead";
 pub const REFERENCE_LINKS: &str = "reference-links";
 pub const ASK_IN_SESSION: &str = "ask-in-session";
+pub const CONVERSATION_VIEW: &str = "conversation-view";
 
 /// Every feature that is not offered to everyone. A stable feature has no
 /// entry: it is always on. Keep docs/FEATURES.md in step.
@@ -137,6 +138,12 @@ pub const FEATURES: &[Feature] = &[
         channel: Channel::Beta,
         label: "Ask about a selection",
         summary: "Select lines in an agent's terminal and ask about them: a copy of its conversation, or a new session, answers in a pane beside it.",
+    },
+    Feature {
+        id: CONVERSATION_VIEW,
+        channel: Channel::Beta,
+        label: "Conversation view",
+        summary: "A session's pane can show its messages in place of its terminal, with a draft to write beside them.",
     },
 ];
 
@@ -393,6 +400,7 @@ mod tests {
         assert!(!resolve(&beta, &[], MEMORY));
         assert!(resolve(&alpha, &[], SUPERVISION));
         assert!(resolve(&alpha, &[], MEMORY));
+        assert_eq!([&stable, &beta, &alpha].map(|c| resolve(c, &[], CONVERSATION_VIEW)), [false, true, true]);
         // Stable and unknown ids are always on
         assert!(resolve(&stable, &[], "live"));
     }

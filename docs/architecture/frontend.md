@@ -33,7 +33,7 @@ The alias `@/*` is `src/*`, set in both `tsconfig.json` and `vite.config.ts`.
 - The terminal is the default and the truth. Behind the reader it keeps its size and its output, and is inert. Attention and waiting state come only from the harness: a prompt that exists only in the terminal can be absent from the transcript. A prompt or an unsent line shows the terminal, also while a first read is pending.
 - Each page is checked against the hosted id, provider, conversation id and revision. A changed binding, a foreign marker, a lost grant or a failed read removes the feed and closes the editor; a document that was hidden needs a fresh check.
 - The editor never writes to the terminal, adds Enter, retries, or clears its text. The operator copies the draft and pastes it. Direct sending was rejected: even a fresh idle hook can't rule out a prompt that only the terminal shows or one that appears before the write, and `terminal_input` has no atomic check for it.
-- Drafts are in the workspace's memory only, by hosted id, provider and conversation id. They never enter the harness or the hold notices, and closing the workspace loses them.
+- Drafts are in the workspace's memory only, by hosted id, provider and conversation id. They never enter the harness or the hold notices, and closing the workspace loses them. Switching the view's Beta flag off keeps them, and the pane says so.
 - Never infer a successful exit from a preview or an arbitrary reply. A failure stays visible when its call is collapsed or on an earlier page.
 
 **What a message may put into the page** (MCR-506). Raw HTML is off; media, controls and every class, id or data attribute that its text sets are removed.

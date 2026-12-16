@@ -426,6 +426,8 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const planFirstOn = useFeature(FEATURE.planFirst);
   /** Ask in a sub-session (MCR-125 S1): offered only while its feature is on */
   const askOn = useFeature(FEATURE.askInSession);
+  /** The Conversation view (MCR-567): off, every session's pane shows its terminal and no switch */
+  const conversationOn = useFeature(FEATURE.conversationView);
   /** The plan answer for a start without the dialog: none (the agent's own default) while plan first is on, else not in plan */
   const quickPlan = (profile: string) => !planFirstOn && status?.profiles.find(p => p.id === profile)?.planFirst ? false : undefined;
   const [copied, setCopied] = useState(false);
@@ -1783,7 +1785,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                       // Only the selected, focused pane takes the keyboard on mount, or a link's focus;
                       // never from the card a need link opened over the Supervisor's terminal
                       const selectedPane = selected === h.id && focusedItem?.kind === 'session' && focusedItem.id === h.id;
-                      return <LiveSession key={h.id} session={h} granted={sessionAccess} places={readingPlaces.current} drafts={conversationDrafts.current} references={referencesOf(h.cwd)}
+                      return <LiveSession key={h.id} session={h} granted={sessionAccess} offered={conversationOn} places={readingPlaces.current} drafts={conversationDrafts.current} references={referencesOf(h.cwd)}
                         linked={selectedPane && linked?.id === h.id} focusTerminal={() => setLinked({ id: h.id, at: Date.now() })}>
                         {reading => <TerminalPane id={h.id} name={sessionLabel(h)} active={active} newLineOnShiftEnter={newLineOnShiftEnter(h)} focusOnMount={!reading && selectedPane && !(cardKeeps && isSupervisor(h))} onQuit={() => quit(h)} isSession={isSession} onSession={follow} onEnded={followEnded} needs={needsOf(h.id)} onNeed={followNeed} references={referencesOf(h.cwd)} focusAt={selectedPane && linked?.id === h.id ? linked.at : undefined} onFocused={() => setLinked(l => l?.id === h.id ? null : l)} ask={askSetup(h)}/>}
                       </LiveSession>;

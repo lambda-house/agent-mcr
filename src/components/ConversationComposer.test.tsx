@@ -34,9 +34,9 @@ afterEach(() => {
   expect(read.mock.calls.every(([command]) => command === 'live_conversation')).toBe(true);
 });
 
-function show(changes: Partial<Tracked> = {}, id = 'one', granted = true, linked = false) {
+function show(changes: Partial<Tracked> = {}, id = 'one', granted = true, linked = false, offered = true) {
   const session = { id, harness: { profile: 'codex', state: 'idle', agentSession: 'a', ...changes } } as Hosted;
-  act(() => root.render(<LiveSession key={id} session={session} granted={granted} linked={linked}
+  act(() => root.render(<LiveSession key={id} session={session} granted={granted} linked={linked} offered={offered}
     focusTerminal={focus} places={places} drafts={drafts}>
     {() => <textarea className="pty" defaultValue="already typed"/>}
   </LiveSession>));
@@ -110,6 +110,48 @@ it('keeps multiline paste, Enter and repeated handoff local', async () => {
   expect(focus).toHaveBeenCalledOnce();
   await open();
   expect(editor().value).toBe('/clear\nsecond line\n');
+});
+
+const offer = (offered: boolean) => show({}, 'one', true, false, offered);
+
+it('goes back to the terminal when the view is switched off while open, and keeps its draft with a notice (MCR-567)', async () => {
+  const notice = () => host.querySelector('.hs-draft-kept');
+  const views = () => host.querySelector('[aria-label="Session view"]');
+  offer(false);
+  expect([views(), notice()]).toEqual([null, null]);
+  const terminal = pty();
+  offer(true);
+  expect(views()).not.toBeNull();
+  // Open, with nothing written: back to the terminal, and nothing to tell
+  await open();
+  expect(terminal.closest('[inert]')).not.toBeNull();
+  offer(false);
+  expect([views(), notice(), editor(), host.querySelector('.hs-conversation')]).toEqual([null, null, null, null]);
+  expect(terminal.closest('[inert]')).toBeNull();
+  // Switched on again: the switch is back, the terminal stays until asked
+  offer(true);
+  expect(terminal.closest('[inert]')).toBeNull();
+  await open();
+  type('not sent yet');
+  expect(notice()).toBeNull();
+  offer(false);
+  expect([views(), editor()]).toEqual([null, null]);
+  expect(notice()!.textContent).toBe('The Conversation view is off. Your draft is kept while this window is open: switch the view on in Settings → Features to see it.');
+  // The same terminal, its line as it was, and no keyboard taken to it
+  expect(pty()).toBe(terminal);
+  expect(terminal.closest('[inert]')).toBeNull();
+  expect(terminal.value).toBe('already typed');
+  expect(document.activeElement).not.toBe(terminal);
+  expect(focus).not.toHaveBeenCalled();
+  // Another session has no draft; without the grant the draft is not spoken of
+  show({}, 'two', true, false, false);
+  expect(notice()).toBeNull();
+  show({}, 'one', false, false, false);
+  expect(notice()).toBeNull();
+  offer(true);
+  expect(notice()).toBeNull();
+  await open();
+  expect(editor().value).toBe('not sent yet');
 });
 
 it('isolates drafts across resume, /clear, switch, provider, foreign, revoke, exit and links', async () => {

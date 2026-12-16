@@ -20,6 +20,7 @@ export const FEATURE = {
   deliveringLead: 'delivering-lead',
   referenceLinks: 'reference-links',
   askInSession: 'ask-in-session',
+  conversationView: 'conversation-view',
 } as const;
 export type FeatureId = typeof FEATURE[keyof typeof FEATURE];
 
@@ -49,7 +50,7 @@ export const FEATURES_CHANGED = 'features-changed';
 export const CHANNEL_LABEL: Record<Channel, string> = { stable: 'Stable', beta: 'Beta', alpha: 'Experimental' };
 export const PRESET_SUMMARY: Record<Channel, string> = {
   stable: 'What is ready for everyone: agent sessions, Live, Past, Changes, Documents, Usage and the tools sessions use to talk to each other.',
-  beta: 'Also roles and supervision (Supervisor, Cockpit, executors), plan first by default, links for tickets and pull requests, and asking about a selection in a sub-session. Working, still being checked.',
+  beta: 'Also roles and supervision (Supervisor, Cockpit, executors), plan first by default, links for tickets and pull requests, asking about a selection in a sub-session, and the Conversation view. Working, still being checked.',
   alpha: 'Also memory, Slack, the local model server, Codex hooks, program status queries, outside supervisors and delivering leads. Early: expect rough edges.',
 };
 
