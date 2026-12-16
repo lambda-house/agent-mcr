@@ -4,20 +4,31 @@
 //! it gives no right: every fact is an argument, and what no fact says is
 //! missing, never assumed.
 //!
-//! The digest is over everything that gives authority, the skills' text
-//! included, so an approval ends when any of it changes. The fields of a role
-//! that nothing checks (MCR-461) are listed as guidance and are not in it.
+//! The digest is over everything that gives authority and the instructions a
+//! session is given: the skills' text and a role's definition. An approval ends
+//! when any of it changes. The other fields of a role that nothing checks
+//! (MCR-461) are listed as guidance and are not in it.
 
-use super::definition::{Action, Definition, Input, LocalRole};
+use super::definition::{Action, Definition, Input, LocalRole, RelationType};
 use serde::{Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// The parts of a unit that a check can decide from recorded facts. Only the
-/// comparison here exists; nothing holds the others during a run yet
-pub const ENFORCEABLE: [&str; 7] =
-    ["inputs", "members.*.role", "members.*.activation", "members.*.max_sessions", "members.*.requests", "relations", "delivery"];
+/// comparison here exists; nothing holds the others during a run yet. Of a
+/// member's `skills` that is which ones it is bound to; their text is guidance
+pub const ENFORCEABLE: [&str; 9] = [
+    "agent",
+    "inputs",
+    "members.*.role",
+    "members.*.activation",
+    "members.*.max_sessions",
+    "members.*.skills",
+    "members.*.requests",
+    "relations",
+    "delivery",
+];
 
 /// What somebody may do. A denial wins over a grant; an action in neither is missing
 #[derive(Serialize, Clone, Debug, Default, PartialEq)]
@@ -52,18 +63,26 @@ impl Advisory {
     }
 }
 
-/// A role of this installation: the fields the harness enforces, and `rights`,
-/// what the caller read from them. A sentence in a role's guide is not a right
+/// A role of this installation: the fields the harness enforces, `rights`,
+/// what the caller read from them, and its `definition`, which is guidance: a
+/// sentence there is not a right
 #[derive(Serialize, Clone, Debug, Default, PartialEq)]
 pub struct Role {
     pub agent: String,
     pub rules: Option<String>,
     pub mode: Option<String>,
+    pub plan_first: bool,
+    /// Where its sessions send what they read; none: the agent's own account
+    pub endpoint: Option<String>,
     pub push: Option<String>,
     pub deny: BTreeSet<String>,
     pub only: Option<BTreeSet<String>>,
     pub scratch_worktree: bool,
+    /// None: the role sets no limit of its own
     pub max_executors: Option<u32>,
+    /// Those it adds to the harness's own
+    pub owner_words: BTreeSet<String>,
+    pub definition: String,
     pub rights: Rights,
     /// The advisory fields this role sets
     #[serde(skip)]
@@ -114,6 +133,8 @@ pub enum Blocker {
     Unbound(Input),
     /// As `Definition::check_roles` words it
     Role(String),
+    /// The member directs builders and its role may start no session
+    NoExecutors { member: String, role: String },
     Request { member: String, role: String, action: Action, problem: Problem },
     NotApproved,
     /// The approval is for another charter
@@ -155,6 +176,13 @@ pub fn preview(unit: &Definition, project: &Project, here: &Installation, approv
         Some(LocalRole { agent: &role.agent, rules: role.rules.as_deref(), scratch_worktree: role.scratch_worktree })
     })?;
     blockers.extend(faults.into_iter().map(Blocker::Role));
+    // A checked unit has one such relation, and it names a builder
+    for relation in spec.relations.iter().filter(|r| r.kind == RelationType::Directs) {
+        let role = &spec.members[&relation.from].role;
+        if here.roles.get(role).is_some_and(|r| r.max_executors == Some(0)) {
+            blockers.push(Blocker::NoExecutors { member: relation.from.clone(), role: role.clone() });
+        }
+    }
 
     let mut requests = Vec::new();
     for (id, member) in &spec.members {
@@ -179,8 +207,9 @@ pub fn preview(unit: &Definition, project: &Project, here: &Installation, approv
     let mut guidance = vec!["label".to_string(), "summary".to_string()];
     guidance.extend(spec.skills.keys().map(|id| format!("skills.{id}")));
     for name in spec.members.values().map(|m| &m.role).collect::<BTreeSet<_>>() {
-        let advisory = here.roles.get(name).map_or(&[][..], |role| &role.advisory);
-        guidance.extend(advisory.iter().map(|a| format!("roles.{name}.{}", a.field())));
+        let Some(role) = here.roles.get(name) else { continue };
+        let definition = (!role.definition.is_empty()).then_some("definition");
+        guidance.extend(definition.into_iter().chain(role.advisory.iter().map(|a| a.field())).map(|field| format!("roles.{name}.{field}")));
     }
     Ok(Charter { digest, requests, blockers, guidance })
 }
@@ -251,6 +280,7 @@ impl fmt::Display for Blocker {
             Blocker::NotOptedIn { unit } => write!(f, "project: it has not opted in to {unit}"),
             Blocker::Unbound(input) => write!(f, "inputs: the project does not set {}", word(input)),
             Blocker::Role(fault) => f.write_str(fault),
+            Blocker::NoExecutors { member, role } => write!(f, "members.{member}.role: {role}: it may start no session (limits.max_executors is 0), and the member directs builders"),
             Blocker::Request { member, role, action, problem } => {
                 write!(f, "members.{member}.requests: {}: ", word(action))?;
                 match problem {
@@ -387,6 +417,36 @@ mod tests {
         }
     }
 
+    /// Each is approved as the first and then becomes the second, both ways
+    #[test]
+    fn plan_first_owner_words_endpoint_and_definition_are_approved_as_they_are() {
+        let (unit, project, plain) = granted();
+        let changes: [fn(&mut Role); 4] = [
+            |r| r.plan_first = true,
+            |r| _ = r.owner_words.insert("restart".into()),
+            |r| r.endpoint = Some("local".into()),
+            |r| r.definition = "Merge small changes first.".into(),
+        ];
+        for (i, change) in changes.into_iter().enumerate() {
+            let mut set = plain.clone();
+            change(set.roles.get_mut("lead").unwrap());
+            for (before, after) in [(&plain, &set), (&set, &plain)] {
+                let approval = AppApproval { digest: digest(&unit, &project, before).unwrap() };
+                assert_eq!(preview(&unit, &project, before, Some(&approval)).unwrap().blockers, [], "change {i}");
+                assert_eq!(preview(&unit, &project, after, Some(&approval)).unwrap().blockers, [Blocker::Mismatch], "change {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn who_directs_builders_may_start_sessions() {
+        let limit = |role: &'static str, max| blocked(move |_, h| h.roles.get_mut(role).unwrap().max_executors = max);
+        assert_eq!(limit("lead", Some(0)), ["members.supervisor.role: lead: it may start no session (limits.max_executors is 0), and the member directs builders"]);
+        for (role, max) in [("lead", Some(1)), ("lead", None), ("implementer", Some(0)), ("validator-claude", Some(0))] {
+            assert_eq!(limit(role, max), [""; 0], "{role} {max:?}");
+        }
+    }
+
     #[test]
     fn what_gives_no_authority_keeps_the_approval() {
         let (unit, project, mut here) = granted();
@@ -403,10 +463,14 @@ mod tests {
     fn guidance_is_told_apart_from_what_can_be_checked() {
         use Advisory::*;
         let (unit, project, mut here) = granted();
-        here.roles.get_mut("implementer").unwrap().advisory = vec![Mcp, Skills, Done, ReportCadence, TokensSoft, Reservations];
+        let role = here.roles.get_mut("implementer").unwrap();
+        role.advisory = vec![Mcp, Skills, Done, ReportCadence, TokensSoft, Reservations];
+        role.definition = "Keep changes small.".into();
         let guidance = preview(&unit, &project, &here, None).unwrap().guidance;
         assert_eq!(guidance[..3], ["label", "summary", "skills.supervise"]);
-        assert_eq!(guidance[7..], ["mcp", "skills", "contract.done", "contract.report_status_every_min", "limits.tokens_soft", "limits.reservations"].map(|f| format!("roles.implementer.{f}")));
+        assert_eq!(guidance[7..], ["definition", "mcp", "skills", "contract.done", "contract.report_status_every_min", "limits.tokens_soft", "limits.reservations"].map(|f| format!("roles.implementer.{f}")));
+        // Which skill a member has is checked, what the skill says is not
+        assert!(ENFORCEABLE.contains(&"agent") && ENFORCEABLE.contains(&"members.*.skills"));
         assert!(ENFORCEABLE.iter().all(|at| !guidance.iter().any(|g| g == at)));
     }
 
