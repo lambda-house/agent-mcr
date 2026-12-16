@@ -9,6 +9,8 @@
 //! - that a `Session` is the process that acted, and that a validator has that
 //!   role and is outside the lineage of the engineer and the supervisor (here:
 //!   only that it is neither of them);
+//! - that a validator it calls lost is gone for good, and that each round is
+//!   recorded when it starts: the loss of a validator without one is not seen;
 //! - that a person gave the delegation, and not an agent saying so;
 //! - that commits, checks, deployments and test results are what git, CI and
 //!   the environment report now, and that no review round was left out at the
@@ -208,6 +210,9 @@ pub struct Delivery {
     pub merge: Option<Merge>,
     pub deployment: Option<Deployment>,
     pub delivery_test: Option<DeliveryTest>,
+    /// Validators whose session is known to be gone for good. One that is only
+    /// silent or slow is not lost. What it recorded before it went still counts.
+    pub lost_validators: Vec<Session>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -232,6 +237,8 @@ pub enum Blocker {
     ValidatorNotFresh,
     /// Two sessions validated one head
     HeadHasOtherValidator,
+    /// The session that is to start the round is gone
+    ValidatorGone,
     /// Two records of one round differ, or a round before the last is missing
     /// or did not end
     RoundsInconsistent,
@@ -259,8 +266,24 @@ pub enum Blocker {
 pub enum Gate {
     Allowed,
     Blocked(Vec<Blocker>),
-    /// `max_rounds` are used and the step needs another: a person decides
-    Escalate,
+    /// Waiting does not help: a person decides
+    Escalate(Escalation),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Escalation {
+    /// `max_rounds` are used and the step needs another
+    RoundsUsedUp,
+    /// The only session that may do `missing` for `head` is gone
+    ValidatorLost { head: Commit, validator: Session, missing: Step },
+}
+
+/// What a validator does for its head, in this order
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Review,
+    Validation,
+    DeliveryTest,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -276,6 +299,8 @@ pub enum Completion {
     /// The merge is on the base branch and does not work: a new pull request,
     /// through every gate again
     CorrectivePullRequest(Failure),
+    /// Still open, and waiting does not help: a person decides
+    Escalate(Escalation),
 }
 
 impl From<Vec<Blocker>> for Gate {
@@ -378,13 +403,24 @@ impl Delivery {
             return Gate::Blocked(invalid);
         }
         let reviews = match self.reviews() {
-            Ok(reviews) if reviews.used_up() => return Gate::Escalate,
             Ok(reviews) => reviews,
             Err(blocker) => return Gate::Blocked(vec![blocker]),
         };
+        if let Some(lost) = self.lost_in_round(&reviews) {
+            return Gate::Escalate(lost);
+        }
+        if reviews.used_up() {
+            return Gate::Escalate(Escalation::RoundsUsedUp);
+        }
         let mut found = reviews.pending();
         match self.open_pull_request() {
             Ok(pr) => {
+                if let Some(lost) = self.lost(&pr.head, Step::Review) {
+                    return Gate::Escalate(lost);
+                }
+                if self.lost_validators.contains(validator) {
+                    found.push(Blocker::ValidatorGone);
+                }
                 found.extend(self.target(pr));
                 found.extend(self.validators(Some((validator, &pr.head))));
                 found.extend(self.local_check(&pr.head));
@@ -400,10 +436,19 @@ impl Delivery {
         if !invalid.is_empty() {
             return Gate::Blocked(invalid);
         }
-        match self.open_pull_request() {
-            Ok(pr) => self.merge_of(pr, actor),
-            Err(blocker) => Gate::Blocked(vec![blocker]),
-        }
+        let pr = match self.open_pull_request() {
+            Ok(pr) => pr,
+            Err(blocker) => return Gate::Blocked(vec![blocker]),
+        };
+        let lost = self.reviews().ok().and_then(|reviews| {
+            if reviews.accept(&pr.head) {
+                // Merged now, the head could not be tested where it is deployed
+                self.lost(&pr.head, Step::DeliveryTest)
+            } else {
+                self.lost_in_round(&reviews)
+            }
+        });
+        lost.map_or_else(|| self.merge_of(pr, actor), Gate::Escalate)
     }
 
     /// Whether the evidence allows `actor` the merge of `pr` at its head, asked
@@ -412,7 +457,7 @@ impl Delivery {
         let reviews = match self.reviews() {
             // The last round may still carry the merge
             Ok(reviews) if reviews.used_up() && !reviews.accept(&pr.head) => {
-                return Gate::Escalate;
+                return Gate::Escalate(Escalation::RoundsUsedUp);
             }
             Ok(reviews) => reviews,
             Err(blocker) => return Gate::Blocked(vec![blocker]),
@@ -440,13 +485,18 @@ impl Delivery {
         let mut found = match merged.map(|pr| self.merge_of(pr, &merge.by)) {
             Some(Gate::Allowed) => Vec::new(),
             Some(Gate::Blocked(blockers)) => blockers,
-            Some(Gate::Escalate) | None => vec![Blocker::MergeNotAccepted],
+            Some(Gate::Escalate(_)) | None => vec![Blocker::MergeNotAccepted],
         };
         match self.after_merge(merge) {
             Ok(None) if found.is_empty() => return Completion::Complete,
             Ok(None) => {}
             Ok(Some(failure)) => return Completion::CorrectivePullRequest(failure),
-            Err(blocker) => found.push(blocker),
+            Err(blocker) => {
+                if let Some(lost) = self.lost(&merge.head, Step::DeliveryTest) {
+                    return Completion::Escalate(lost);
+                }
+                found.push(blocker);
+            }
         }
         Completion::Open(found)
     }
@@ -563,6 +613,32 @@ impl Delivery {
         found
     }
 
+    /// The validator of `head`, if it is gone, with what its last round there
+    /// did not end, or else the step that comes `next`
+    fn lost(&self, head: &Commit, next: Step) -> Option<Escalation> {
+        let rounds = self.rounds.iter().filter(|round| round.commit == *head);
+        let round = rounds.max_by_key(|round| round.number)?;
+        let missing = if round.review == Outcome::Pending {
+            Step::Review
+        } else if round.validation == Outcome::Pending {
+            Step::Validation
+        } else {
+            next
+        };
+        self.lost_validators.contains(&round.session).then(|| Escalation::ValidatorLost {
+            head: head.clone(),
+            validator: round.session.clone(),
+            missing,
+        })
+    }
+
+    /// A round under way whose validator is gone, on whatever head. It stops the
+    /// delivery until it is recorded as failed.
+    fn lost_in_round(&self, reviews: &Reviews) -> Option<Escalation> {
+        let round = reviews.latest.filter(|_| !reviews.pending().is_empty())?;
+        self.lost(&round.commit, Step::Review)
+    }
+
     fn reviews(&self) -> Result<Reviews<'_>, Blocker> {
         let mut rounds = BTreeMap::new();
         for round in &self.rounds {
@@ -625,6 +701,8 @@ mod tests {
     use super::*;
     use Outcome::{Failed, Passed, Pending};
 
+    const USED_UP: Gate = Gate::Escalate(Escalation::RoundsUsedUp);
+
     /// A commit id made of one digit
     fn commit(digit: char) -> Commit {
         Commit::parse(&digit.to_string().repeat(40)).unwrap()
@@ -644,6 +722,11 @@ mod tests {
 
     fn open(blocker: Blocker) -> Completion {
         Completion::Open(vec![blocker])
+    }
+
+    /// The validator of `head` is gone
+    fn lost(head: char, missing: Step) -> Escalation {
+        Escalation::ValidatorLost { head: commit(head), validator: validator(head), missing }
     }
 
     /// By the one validator of that head
@@ -702,6 +785,7 @@ mod tests {
             merge: None,
             deployment: None,
             delivery_test: None,
+            lost_validators: Vec::new(),
         }
     }
 
@@ -982,7 +1066,7 @@ mod tests {
 
             // And a minor one may turn out to be grave
             d.rounds.push(round(4, 'a', Passed, &[("f1", Finding::Open(severity))]));
-            assert_eq!(merge(&d), Gate::Escalate);
+            assert_eq!(merge(&d), USED_UP);
             d.assignment.max_rounds = 8;
             assert_eq!(merge(&d), blocked(&[Blocker::FindingOpen("f1".into())]));
         }
@@ -1039,11 +1123,11 @@ mod tests {
             assert_eq!(merge(&d), pending, "{max}");
             d.rounds[last] = round(max, 'a', Passed, &[]);
             assert_eq!(merge(&d), Gate::Allowed, "{max}");
-            assert_eq!(start_round(&d), Gate::Escalate, "{max}");
+            assert_eq!(start_round(&d), USED_UP, "{max}");
 
             d.rounds[last] = round(max, 'a', Failed, &[]);
-            assert_eq!(merge(&d), Gate::Escalate, "{max}");
-            assert_eq!(start_round(&d), Gate::Escalate, "{max}");
+            assert_eq!(merge(&d), USED_UP, "{max}");
+            assert_eq!(start_round(&d), USED_UP, "{max}");
         }
     }
 
@@ -1053,12 +1137,12 @@ mod tests {
         let mut d = ready();
         d.rounds = rounds_before_a(4, Failed);
         d.rounds[0].validation = Passed;
-        assert_eq!(start_round(&d), Gate::Escalate);
-        assert_eq!(merge(&d), Gate::Escalate);
+        assert_eq!(start_round(&d), USED_UP);
+        assert_eq!(merge(&d), USED_UP);
         // Four passes, and then a new head
         d.rounds = rounds_before_a(4, Passed);
-        assert_eq!(start_round(&d), Gate::Escalate);
-        assert_eq!(merge(&d), Gate::Escalate);
+        assert_eq!(start_round(&d), USED_UP);
+        assert_eq!(merge(&d), USED_UP);
     }
 
     #[test]
@@ -1067,8 +1151,8 @@ mod tests {
             let mut d = ready();
             d.rounds = rounds_before_a(4, outcome);
             d.rounds.push(round(5, 'a', Passed, &[]));
-            assert_eq!(start_round(&d), Gate::Escalate, "{outcome:?}");
-            assert_eq!(merge(&d), Gate::Escalate, "{outcome:?}");
+            assert_eq!(start_round(&d), USED_UP, "{outcome:?}");
+            assert_eq!(merge(&d), USED_UP, "{outcome:?}");
             let merged = Delivery { rounds: d.rounds, ..delivered() };
             assert_eq!(merged.completion(), open(Blocker::MergeNotAccepted), "{outcome:?}");
         }
@@ -1197,5 +1281,127 @@ mod tests {
             outcome: Passed,
         });
         assert_eq!(d.completion(), Completion::Complete);
+    }
+
+    #[test]
+    fn a_validator_lost_during_its_round_needs_a_person() {
+        for (review, validation, missing) in [
+            (Pending, Pending, Step::Review),
+            (Passed, Pending, Step::Validation),
+            (Failed, Pending, Step::Validation),
+            (Pending, Passed, Step::Review),
+        ] {
+            let mut d = ready();
+            d.rounds[0].review = review;
+            d.rounds[0].validation = validation;
+            // Under way: no reason to leave the normal wait
+            assert!(matches!(start_round(&d), Gate::Blocked(_)));
+            assert!(matches!(merge(&d), Gate::Blocked(_)));
+
+            d.lost_validators.push(validator('a'));
+            let escalate = Gate::Escalate(lost('a', missing));
+            assert_eq!(start_round(&d), escalate);
+            assert_eq!(d.may_start_round(&session("another")), escalate);
+            assert_eq!(merge(&d), escalate);
+
+            // A new head does not end the round, nor does the last one allowed
+            d.pull_request.as_mut().unwrap().head = commit('b');
+            d.assignment.max_rounds = 1;
+            assert_eq!(d.may_start_round(&validator('b')), escalate);
+            assert_eq!(merge(&d), escalate);
+        }
+    }
+
+    #[test]
+    fn a_lost_validator_is_not_replaced_on_its_head() {
+        for outcome in [Passed, Failed] {
+            let mut d = ready();
+            d.rounds = vec![round(1, 'a', outcome, &[])];
+            d.lost_validators.push(validator('a'));
+            let escalate = Gate::Escalate(lost('a', Step::Review));
+            assert_eq!(start_round(&d), escalate);
+            assert_eq!(d.may_start_round(&session("another")), escalate);
+
+            // Also when a round of another session got into the record
+            d.rounds.push(Round { session: session("another"), ..round(2, 'a', Passed, &[]) });
+            assert_eq!(merge(&d), blocked(&[Blocker::HeadHasOtherValidator]));
+        }
+    }
+
+    #[test]
+    fn a_validator_lost_on_an_earlier_head_does_not_stop_the_next_one() {
+        let mut d = ready();
+        d.lost_validators.push(validator('b'));
+        // Its round was given up
+        let given_up = Round { review: Failed, ..round(1, 'b', Failed, &[]) };
+        d.rounds = vec![given_up];
+        assert_eq!(start_round(&d), Gate::Allowed);
+        d.rounds.push(round(2, 'a', Passed, &[]));
+        assert_eq!(merge(&d), Gate::Allowed);
+        let Delivery { rounds, lost_validators, .. } = d;
+        let merged = Delivery { rounds, lost_validators, ..delivered() };
+        assert_eq!(merged.completion(), Completion::Complete);
+    }
+
+    #[test]
+    fn a_session_that_is_gone_starts_no_round() {
+        let mut d = ready();
+        d.rounds.clear();
+        d.lost_validators.push(validator('a'));
+        assert_eq!(start_round(&d), blocked(&[Blocker::ValidatorGone]));
+        assert_eq!(d.may_start_round(&session("another")), Gate::Allowed);
+    }
+
+    #[test]
+    fn a_validator_lost_before_the_merge_cannot_test_it() {
+        let mut d = ready();
+        d.lost_validators.push(validator('a'));
+        assert_eq!(merge(&d), Gate::Escalate(lost('a', Step::DeliveryTest)));
+        // Known now, whatever else is still missing
+        d.ci.clear();
+        assert_eq!(merge(&d), Gate::Escalate(lost('a', Step::DeliveryTest)));
+
+        // A refused head gets a new commit and validator: nothing is stuck
+        d = ready();
+        d.lost_validators.push(validator('a'));
+        d.rounds = vec![round(1, 'a', Failed, &[])];
+        assert_eq!(merge(&d), blocked(&[Blocker::ValidationNotPassed(Failed)]));
+        // A push of that new commit neither
+        assert_eq!(push(&d), Gate::Allowed);
+    }
+
+    #[test]
+    fn a_validator_lost_before_its_delivery_test_needs_a_person() {
+        type Change = fn(&mut Delivery);
+        let cases: [(Change, Blocker); 6] = [
+            (|d| d.deployment = None, Blocker::NotDeployed),
+            (|d| d.deployment.as_mut().unwrap().outcome = Pending, Blocker::DeploymentPending),
+            (|d| d.delivery_test = None, Blocker::NotTested),
+            (|d| d.delivery_test.as_mut().unwrap().outcome = Pending, Blocker::TestPending),
+            // Evidence of another commit or by another session is none
+            (|d| d.delivery_test.as_mut().unwrap().commit = commit('f'), Blocker::TestMismatch),
+            (|d| d.delivery_test.as_mut().unwrap().session = validator('b'), Blocker::TestByOther),
+        ];
+        for (change, waiting) in cases {
+            let mut d = delivered();
+            change(&mut d);
+            assert_eq!(d.completion(), open(waiting));
+            d.lost_validators.push(validator('a'));
+            let escalate = Completion::Escalate(lost('a', Step::DeliveryTest));
+            assert_eq!(d.completion(), escalate);
+        }
+    }
+
+    #[test]
+    fn what_a_lost_validator_finished_stands() {
+        let mut d = delivered();
+        d.lost_validators.push(validator('a'));
+        assert_eq!(d.completion(), Completion::Complete);
+        // Its failed test, and a failed deployment, which needs no test
+        d.delivery_test.as_mut().unwrap().outcome = Failed;
+        assert_eq!(d.completion(), Completion::CorrectivePullRequest(Failure::DeliveryTest));
+        d.delivery_test = None;
+        d.deployment.as_mut().unwrap().outcome = Failed;
+        assert_eq!(d.completion(), Completion::CorrectivePullRequest(Failure::Deployment));
     }
 }
