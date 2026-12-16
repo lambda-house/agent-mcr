@@ -15,6 +15,7 @@ import { MAX_KEPT, TerminalKeep } from '../utils/terminalKeep';
 import { disableOutputScrollbarReveal, tryWebgl } from '../utils/terminalRenderer';
 import { isBannerRefusal, isHeldRefusal, madeByTerminal, useBannerHold } from '../utils/bannerHold';
 import { attachCounts, type AttachCounter } from '../utils/attachCount';
+import { TERMINAL_FONT_FALLBACK, terminalFontFamily, useTerminalFont, whenFontLoads, type TerminalFont } from '../utils/terminalFont';
 
 /** How long the pane's size must stay the same before the terminal is fitted to it. */
 export const RESIZE_SETTLE_MS = 200;
@@ -41,6 +42,20 @@ function theme(element: HTMLElement) {
     cursor: v('--accent', '#4fc1ff'),
     selectionBackground: v('--selected', '#094771'),
   };
+}
+
+function applyFont(t: Terminal, { family, size }: TerminalFont) {
+  t.options.fontFamily = terminalFontFamily(family);
+  t.options.fontSize = size;
+}
+
+/** Terminals that were not mounted when their web font finished loading: measured again when shown. */
+const unmeasured = new WeakSet<Terminal>();
+
+/** The current font set again by way of the fallback: xterm measures cells only when an option changes. */
+function remeasure(t: Terminal) {
+  t.options.fontFamily = TERMINAL_FONT_FALLBACK;
+  applyFont(t, useTerminalFont.getState());
 }
 
 /** Hidden terminals kept with what they showed (MCR-139); see utils/terminalKeep.ts */
@@ -171,6 +186,13 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
   const term = useRef<Terminal | null>(null);
   const fit = useRef<FitAddon | null>(null);
   const resend = useRef<() => void>(() => {});
+  const refitSoon = useRef<() => void>(() => {});
+  // A web font set before it loaded (the app's own JetBrains Mono) left xterm with the fallback's cells
+  const measureOnLoad = (t: Terminal, font: TerminalFont) => whenFontLoads(font.family, font.size, () => {
+    // Kept, it is measured when shown, whatever the setting is then: it may come back to this font
+    if (term.current !== t) unmeasured.add(t);
+    else if (useTerminalFont.getState().family === font.family) { remeasure(t); refitSoon.current(); }
+  });
   const [ended, setEnded] = useState(false);
   // A kept terminal the runner could not go on with is let go, and the pane mounts a new one (review 17088)
   const [fresh, setFresh] = useState(0);
@@ -237,12 +259,17 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
     if (kept) {
       ({ term: t, fit: f } = kept.term);
       if (t.element) element.appendChild(t.element);
+      // Made before the font setting last changed, it takes the current one before it is fitted
+      const font = useTerminalFont.getState();
+      if (unmeasured.delete(t)) remeasure(t); else applyFont(t, font);
+      measureOnLoad(t, font);
     } else {
+      const font = useTerminalFont.getState();
       t = new Terminal({
         allowProposedApi: true,
         cursorBlink: true,
-        fontFamily: '"SF Mono", Menlo, Monaco, monospace',
-        fontSize: 13,
+        fontFamily: terminalFontFamily(font.family),
+        fontSize: font.size,
         scrollback: 10000,
         macOptionIsMeta: true,
         theme: theme(element),
@@ -253,6 +280,7 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
       t.unicode.activeVersion = '11';
       t.open(element);
       disableOutputScrollbarReveal(t);
+      measureOnLoad(t, font);
     }
     if (refocus.current) {
       refocus.current = false;
@@ -645,6 +673,25 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
     // with VITE_TERMINAL_WEBGL=1.
     if (active && term.current && import.meta.env.VITE_TERMINAL_WEBGL === '1') return tryWebgl(term.current);
   }, [active, id, fresh]);
+
+  useEffect(() => {
+    // A new font changes the cells' size, so the terminal is fitted again; once the setting has
+    // settled, as for a pane resize, so that a size stepped through several values is one window change for the agent
+    let settle: ReturnType<typeof setTimeout> | undefined;
+    refitSoon.current = () => {
+      clearTimeout(settle);
+      settle = setTimeout(() => { try { fit.current?.fit(); } catch { /* hidden */ } }, RESIZE_SETTLE_MS);
+    };
+    const unsubscribe = useTerminalFont.subscribe((font, prev) => {
+      if (font.family === prev.family && font.size === prev.size) return;
+      const t = term.current;
+      if (!t) return;
+      applyFont(t, font);
+      measureOnLoad(t, font);
+      refitSoon.current();
+    });
+    return () => { clearTimeout(settle); refitSoon.current = () => {}; unsubscribe(); };
+  }, []);
 
   // A session that started or ended, or a need opened or closed, changes which pointers are links
   useEffect(() => { pointers.current(); }, [isSession, needs]);

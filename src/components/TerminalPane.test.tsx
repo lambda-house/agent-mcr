@@ -2,10 +2,11 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import TerminalPane, { keep } from './TerminalPane';
+import TerminalPane, { keep, RESIZE_SETTLE_MS } from './TerminalPane';
 import { harnessApi } from '../utils/harness';
 import { openExternal } from '../utils/tauri';
 import { referenceMatcher } from '../utils/terminalLinks';
+import { TERMINAL_FONT_FALLBACK, useTerminalFont } from '../utils/terminalFont';
 
 type Link = { range: { start: { x: number; y: number }; end: { x: number; y: number } }; text: string; activate: (e: MouseEvent, text: string) => void; hover?: (e: MouseEvent, text: string) => void; leave?: (e: MouseEvent, text: string) => void };
 type Provider = { provideLinks: (y: number, done: (links: Link[] | undefined) => void) => void };
@@ -18,7 +19,11 @@ const screen = vi.hoisted(() => ({
   decorations: [] as Decoration[], render: (() => {}) as (start: number, end: number) => void, switchBuffer: () => {},
   resized: [] as ((size: { cols: number; rows: number }) => void)[], cellReads: 0, alternate: false, selected: false,
   // What the pane set on the terminal: the handler of OSC 8 hyperlinks
-  options: {} as { linkHandler?: { activate: (e: MouseEvent, uri: string, range: Link['range']) => void } },
+  options: {} as { linkHandler?: { activate: (e: MouseEvent, uri: string, range: Link['range']) => void }; fontFamily?: string; fontSize?: number },
+  // What each terminal was made with, and how often a terminal was fitted
+  created: [] as Record<string, unknown>[], fits: 0,
+  // The font size each fit saw; whether a fit that changes the size tells the terminal's resize listeners
+  fitFonts: [] as (number | undefined)[], fitResizes: false,
   setRevealOnScroll: vi.fn(),
   keyHandler: null as ((e: KeyboardEvent) => boolean) | null, inputs: [] as [string, boolean | undefined][],
   // MCR-139: terminals made, what each was written and how often it started over; the size a laid-out pane fits to
@@ -47,7 +52,7 @@ vi.mock('@xterm/xterm', () => ({
       return { onRender(f: (e: HTMLElement) => void) { f(element); }, dispose() { d.disposed = true; } };
     }
     made = screen.made++;
-    constructor() { screen.written[this.made] = []; screen.resets[this.made] = 0; }
+    constructor(options?: Record<string, unknown>) { screen.written[this.made] = []; screen.resets[this.made] = 0; screen.created[this.made] = options ?? {}; }
     loadAddon(addon: { activate?: (t: unknown) => void }) { addon.activate?.(this); }
     open() {} paste() {} dispose() {} refresh() {}
     write(data: Uint8Array | string, parsed?: () => void) { const text = typeof data === 'string' ? data : new TextDecoder().decode(data); if (text) screen.written[this.made].push(text); parsed?.(); }
@@ -65,7 +70,13 @@ vi.mock('@xterm/addon-fit', () => ({ FitAddon: class {
   t: { cols: number; rows: number } | null = null;
   activate(t: { cols: number; rows: number }) { this.t = t; }
   // A pane that is laid out gives its size; a hidden one none (the fit fails and the terminal keeps 80×24)
-  fit() { if (this.t && screen.fitted) Object.assign(this.t, screen.fitted); }
+  fit() {
+    screen.fits++; screen.fitFonts.push(screen.options.fontSize);
+    if (!this.t || !screen.fitted) return;
+    const changed = this.t.cols !== screen.fitted.cols || this.t.rows !== screen.fitted.rows;
+    Object.assign(this.t, screen.fitted);
+    if (changed && screen.fitResizes) screen.resized.forEach(f => f({ ...screen.fitted! }));
+  }
 } }));
 vi.mock('@xterm/addon-unicode11', () => ({ Unicode11Addon: class {} }));
 vi.mock('@xterm/xterm/css/xterm.css', () => ({}));
@@ -82,7 +93,7 @@ beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   if (!('ResizeObserver' in globalThis)) Object.assign(globalThis, { ResizeObserver: class { observe() {} disconnect() {} } });
   keep.retain(new Set()); screen.fitted = null;
-  screen.lines = []; screen.wrapped = new Set(); screen.provider = null; screen.focused = 0; screen.providers = 0; screen.decorations = []; screen.resized = []; screen.cellReads = 0; screen.alternate = false; screen.selected = false; screen.options = {};
+  screen.lines = []; screen.wrapped = new Set(); screen.provider = null; screen.focused = 0; screen.providers = 0; screen.decorations = []; screen.resized = []; screen.cellReads = 0; screen.alternate = false; screen.selected = false; screen.options = {}; screen.fitFonts = []; screen.fitResizes = false;
   vi.mocked(openExternal).mockClear();
   host = document.createElement('div'); document.body.appendChild(host); root = createRoot(host);
 });
@@ -599,5 +610,131 @@ describe('references in a terminal (MCR-455)', () => {
     screen.lines = [cells('MCR-417 #88 be6884b')];
     act(() => screen.render(0, 0));
     expect(screen.decorations.filter(d => !d.disposed)).toEqual([]);
+  });
+});
+
+describe('the terminal font (Settings → Terminal)', () => {
+  beforeEach(() => { useTerminalFont.getState().reset(); });
+  afterEach(() => { vi.useRealTimers(); useTerminalFont.getState().reset(); });
+
+  it('makes a terminal in the font of the setting', async () => {
+    useTerminalFont.getState().setFont({ family: 'Fira Code', size: 16 });
+    const made = screen.made;
+    await act(async () => root.render(<TerminalPane id="font-new" active/>));
+    expect(screen.created[made]).toMatchObject({ fontFamily: `"Fira Code", ${TERMINAL_FONT_FALLBACK}`, fontSize: 16 });
+  });
+
+  it('gives a shown terminal each change at once, and fits it once when the setting has settled', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    await act(async () => root.render(<TerminalPane id="font-live" active={false}/>));
+    const fits = screen.fits;
+    act(() => {
+      useTerminalFont.getState().setFont({ size: 14 });
+      useTerminalFont.getState().setFont({ size: 15 });
+      useTerminalFont.getState().setFont({ family: 'Hack' });
+    });
+    expect(screen.options).toMatchObject({ fontFamily: `"Hack", ${TERMINAL_FONT_FALLBACK}`, fontSize: 15 });
+    act(() => { vi.advanceTimersByTime(RESIZE_SETTLE_MS - 1); });
+    expect(screen.fits).toBe(fits);
+    act(() => { vi.advanceTimersByTime(1); });
+    expect(screen.fits).toBe(fits + 1);
+    // The same setting again changes nothing and fits nothing
+    act(() => { useTerminalFont.getState().setFont({ size: 15 }); vi.advanceTimersByTime(RESIZE_SETTLE_MS); });
+    expect(screen.fits).toBe(fits + 1);
+  });
+
+  it('gives a kept terminal the font set while it was hidden, before it is fitted', async () => {
+    const made = screen.made;
+    await act(async () => root.render(<TerminalPane id="font-kept" active/>));
+    await act(async () => root.render(<div/>));
+    useTerminalFont.getState().setFont({ family: 'Fira Code', size: 20 });
+    expect(screen.options.fontSize).toBeUndefined();
+    const fitted = screen.fitFonts.length;
+    await act(async () => root.render(<TerminalPane id="font-kept" active/>));
+    expect(screen.made).toBe(made + 1);
+    expect(screen.options).toMatchObject({ fontFamily: `"Fira Code", ${TERMINAL_FONT_FALLBACK}`, fontSize: 20 });
+    // The fit that comes with the mount already measures in the new font
+    expect(screen.fitFonts[fitted]).toBe(20);
+  });
+
+  it('tells the agent the size the new font gives, once the setting has settled', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    await act(async () => root.render(<TerminalPane id="font-size" active={false}/>));
+    vi.mocked(harnessApi.resize).mockClear();
+    screen.fitResizes = true; screen.fitted = { cols: 100, rows: 30 };
+    act(() => { useTerminalFont.getState().setFont({ size: 11 }); });
+    expect(vi.mocked(harnessApi.resize)).not.toHaveBeenCalled();
+    act(() => { vi.advanceTimersByTime(RESIZE_SETTLE_MS); });
+    expect(vi.mocked(harnessApi.resize).mock.calls).toEqual([['font-size', 100, 30]]);
+  });
+
+  it('stops following the setting when it unmounts', async () => {
+    const subscribe = useTerminalFont.subscribe;
+    const unsubscribed = vi.fn();
+    const spy = vi.spyOn(useTerminalFont, 'subscribe').mockImplementation(listener => { const off = subscribe(listener); return () => { unsubscribed(); off(); }; });
+    try {
+      await act(async () => root.render(<TerminalPane id="font-gone" active={false}/>));
+      expect(unsubscribed).not.toHaveBeenCalled();
+      await act(async () => root.render(<div/>));
+      expect(unsubscribed).toHaveBeenCalledTimes(1);
+    } finally { spy.mockRestore(); }
+  });
+
+  describe('a web font the app bundles (JetBrains Mono)', () => {
+    let loaded: () => void = () => {};
+    let writes: unknown[] = [];
+    beforeEach(() => {
+      const face = { family: 'JetBrains Mono', status: 'unloaded' };
+      Object.defineProperty(document, 'fonts', { configurable: true, value: {
+        forEach: (f: (face: { family: string; status: string }) => void) => f(face),
+        check: () => true,
+        // Only the regular face is asked to load here; the bold one never comes
+        load: (font: string) => new Promise(resolve => { if (!font.startsWith('bold')) loaded = () => { face.status = 'loaded'; resolve([face]); }; }),
+      } });
+      // Every family set on the terminal, in order
+      writes = [];
+      screen.options = new Proxy({}, { set(o: Record<string, unknown>, key: string, value: unknown) { if (key === 'fontFamily') writes.push(value); o[key] = value; return true; } });
+      useTerminalFont.getState().setFont({ family: 'JetBrains Mono' });
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    });
+    afterEach(() => { Reflect.deleteProperty(document, 'fonts'); });
+    const list = `"JetBrains Mono", ${TERMINAL_FONT_FALLBACK}`;
+
+    it('measures a shown terminal again when the font has loaded, and fits it', async () => {
+      await act(async () => root.render(<TerminalPane id="font-web" active={false}/>));
+      const fits = screen.fits;
+      expect(writes).toEqual([]);
+      await act(async () => { loaded(); });
+      expect(writes).toEqual([TERMINAL_FONT_FALLBACK, list]);
+      act(() => { vi.advanceTimersByTime(RESIZE_SETTLE_MS); });
+      expect(screen.fits).toBe(fits + 1);
+    });
+
+    it('measures a terminal kept while the font loaded when it is shown again', async () => {
+      await act(async () => root.render(<TerminalPane id="font-web-kept" active={false}/>));
+      await act(async () => root.render(<div/>));
+      await act(async () => { loaded(); });
+      expect(writes).toEqual([]);
+      await act(async () => root.render(<TerminalPane id="font-web-kept" active={false}/>));
+      expect(writes).toEqual([TERMINAL_FONT_FALLBACK, list]);
+    });
+
+    it('measures a kept terminal on its next mount though the setting moved away and back while the font loaded', async () => {
+      await act(async () => root.render(<TerminalPane id="font-web-back" active={false}/>));
+      await act(async () => root.render(<div/>));
+      useTerminalFont.getState().setFont({ family: 'Menlo' });
+      await act(async () => { loaded(); });
+      useTerminalFont.getState().setFont({ family: 'JetBrains Mono' });
+      await act(async () => root.render(<TerminalPane id="font-web-back" active={false}/>));
+      expect(writes).toEqual([TERMINAL_FONT_FALLBACK, list]);
+    });
+
+    it('does nothing when the font loads after the setting moved on', async () => {
+      await act(async () => root.render(<TerminalPane id="font-web-moved" active={false}/>));
+      act(() => { useTerminalFont.getState().setFont({ family: 'Menlo' }); });
+      writes = [];
+      await act(async () => { loaded(); });
+      expect(writes).toEqual([]);
+    });
   });
 });

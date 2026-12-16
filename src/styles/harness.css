@@ -398,6 +398,9 @@ input.hs-local-field { height: 24px; }
 textarea.hs-local-ids { resize: vertical; line-height: 1.4; }
 .hs-local-actions { display: flex; gap: 6px; }
 .hs-local-error { color: var(--danger); }
+.hs-local-warning { color: var(--warn); }
+.hs-font-size { width: 8ch; }
+.hs-font-preview { margin: var(--sp-1) 0 var(--sp-3); padding: var(--sp-2) var(--sp-3); border: 1px solid var(--line); border-radius: var(--r-md); background: var(--canvas); color: var(--text); line-height: 1.3; white-space: pre; overflow-x: auto; }
 .hs-background { padding: 8px 10px; border-top: 1px solid var(--line); background: var(--surface-2); font-size: 11px; line-height: 1.4; }
 .hs-background p { margin: 0 0 6px; color: var(--text-muted); }
 .hs-background dl { margin: 0; display: flex; flex-direction: column; gap: 6px; }

@@ -114,6 +114,20 @@ export async function openInExplorer(path: string): Promise<void> {
   return invoke('open_in_explorer', { path });
 }
 
+let fontScan: Promise<string[]> | null = null;
+
+/**
+ * The monospaced font families installed on this computer (`fonts.rs`); none
+ * outside the app. One scan at a time: while one runs, a caller shares it, so
+ * a font folder that hangs (a network volume) holds one thread, not one per
+ * opening of Settings. A finished scan is not kept: the next call reads anew.
+ */
+export async function installedMonospaceFonts(): Promise<string[]> {
+  if (!isTauri()) return [];
+  fontScan ??= invoke<string[]>('terminal_fonts').finally(() => { fontScan = null; });
+  return fontScan;
+}
+
 /** The public release label; null outside the app. */
 export async function getAppVersion(): Promise<string | null> {
   return isTauri() ? releaseVersion.trim() : null;

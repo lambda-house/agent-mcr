@@ -37,6 +37,7 @@ const LIMITS: Record<string, number> = {
   'sessions-workspace.md': 18_688,
   'slack.md': 2_816,
   'supervisors.md': 37_120,
+  'terminal-font.md': 2_816,
   'tools.md': 15_872,
   'work.md': 21_760,
 };

@@ -36,6 +36,8 @@ libc = "0.2"
 vt100 = "0.18.1"
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 tungstenite = { version = "0.30.0", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+fontdb = "0.24.0"
+ttf-parser = "0.25.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

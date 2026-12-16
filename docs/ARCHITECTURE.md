@@ -10,6 +10,7 @@ Some sections are one long paragraph from the old file (profiles, Codex sockets,
 
 - [build.md](architecture/build.md): The commands; the signed, notarized and release builds; the profiling build
 - [frontend.md](architecture/frontend.md): Frontend (`src/`): stores, components, commands, Markdown processing; Shared packages (`packages/`); Path Alias
+- [terminal-font.md](architecture/terminal-font.md): Terminal font and size (`terminalFont.ts`, `fonts.rs`): the list, how a font is measured, known limits
 - [backend.md](architecture/backend.md): Backend (`src-tauri/`): the Tauri commands, the allowlist of paths
 - [sessions-workspace.md](architecture/sessions-workspace.md): Sessions workspace: the main window's views, the Journal (Past), panes
 - [session-analysis.md](architecture/session-analysis.md): Session analysis MCP: index scans, transcript identity, the query layer, the grant and the bridge
@@ -43,7 +44,7 @@ Some sections are one long paragraph from the old file (profiles, Codex sockets,
 
 Moved from `CLAUDE.md` (MCR-268, round 5). The stack and `upstream` are in Project Overview.
 
-- `src-tauri/src/`: `main.rs` (commands, access), `runner.rs` (PTYs), `harness.rs` (service), `agents.rs` (adapters), `profiles.rs`, `cockpit.rs`, `memory.rs`, `work.rs` (the Work pane's reads), `refs.rs` (the ref grammar), `observed.rs` (the passthrough's record of work calls), `slack.rs`, `banner.rs`.
+- `src-tauri/src/`: `main.rs` (commands, access), `runner.rs` (PTYs), `harness.rs` (service), `agents.rs` (adapters), `profiles.rs`, `cockpit.rs`, `memory.rs`, `work.rs` (the Work pane's reads), `fonts.rs` (the installed monospaced fonts), `refs.rs` (the ref grammar), `observed.rs` (the passthrough's record of work calls), `slack.rs`, `banner.rs`.
 - `src/`: `components/` (`LiveWorkspace`, `TerminalPane`), `utils/harness.ts` (IPC), `utils/commands.ts` (every command and shortcut; `run` safe when `enabled` is false).
 
 ## Project Overview

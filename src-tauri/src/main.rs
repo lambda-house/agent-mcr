@@ -68,6 +68,7 @@ mod session_memory;
 mod sessions;
 mod transcript_stats;
 mod transcripts;
+mod fonts;
 
 // ============================================================
 // Types
@@ -834,6 +835,13 @@ async fn follow_local_link(
     }
 }
 
+/// The monospaced font families installed on this computer, for the terminal font setting.
+/// Reading every font file's header takes a moment: not on the async runtime's threads.
+#[tauri::command]
+async fn terminal_fonts() -> Vec<String> {
+    tauri::async_runtime::spawn_blocking(fonts::installed_monospace).await.unwrap_or_default()
+}
+
 /// Open a web or mail link from a document in the default browser / mail app.
 #[tauri::command]
 async fn open_external(url: String, app: AppHandle) -> Result<(), AppError> {
@@ -1387,6 +1395,7 @@ fn main() {
             serve_local_image(&ctx.app_handle().state::<AccessState>(), request.uri().path())
         })
         .invoke_handler(tauri::generate_handler![
+            terminal_fonts,
             harness_commands::harness_status,
             harness_commands::harness_launch_profile,
             harness_commands::harness_agents,
