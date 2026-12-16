@@ -20,7 +20,8 @@ Some sections are one long paragraph from the old file (profiles, Codex sockets,
 - [runner.md](architecture/runner.md): Background units, the runner and its protocol; Socket callers (`peer.rs`); Program status (`program.rs`, OSC 7501)
 - [consent.md](architecture/consent.md): Background consent and upgrades; The welcome card; the agent check and install panel (`agent_check.rs`, `agent_install.rs`, MCR-281); the in-app update (`update.rs`, MCR-401)
 - [features.md](architecture/features.md): Feature channels (`features.rs`); Update history
-- [harness-service.md](architecture/harness-service.md): The harness service (`harness.rs`): hooks and reading the terminal; the operator's unsent line (`held`, drafts); the proof of Codex's empty box (MCR-355); a session's conversation (MCR-179); the state file and session ends (MCR-99, MCR-75); facts about the agents
+- [harness-service.md](architecture/harness-service.md): The harness service (`harness.rs`): hooks and reading the terminal; a session's conversation (MCR-179); the state file and session ends (MCR-99, MCR-75); facts about the agents
+- [typing-holds.md](architecture/typing-holds.md): When nothing is typed into a session: the operator's unsent line (`held`, drafts); which key answers a question (MCR-375); the proof of Codex's empty box (MCR-355)
 - [auto-mode.md](architecture/auto-mode.md): Auto-mode roots (MCR-152, MCR-162): `auto-mode.json`, Codex approval review under a root; Codex sockets (`codex_sockets.rs`)
 - [plan-first.md](architecture/plan-first.md): Plan first (MCR-318): who starts in plan mode, the plan on the Board
 - [agent-contract.md](architecture/agent-contract.md): The agent contract (`envelope.rs`, MCR-404): what each agent declares, the permission ladder, what a launch checks, deadlines of connects

@@ -4583,8 +4583,10 @@ fn drop_prompt(tracked: &mut Tracked, came: Option<u64>) {
 /// report made at a prompt (M7). Call it before the prompt's mark is set.
 /// An Enter told just before may have answered this very prompt: the line
 /// whose hold it ended may still stand, so that hold comes back (MCR-375). No
-/// app owns it. If the line was sent after all, the screen ends the hold
-/// (Claude Code, Codex), else the next Enter or Clear hold.
+/// app owns it. If the line was sent after all, Claude Code's screen ends the
+/// hold. Codex's does only if the last key went to its box (`redrawn_box`):
+/// after one that went to a dialog, and for the others always, the hold stays
+/// until the next Enter or Clear hold.
 fn keep_behind_prompt(tracked: &mut Tracked, open: &Option<String>) {
     if let Some((typed, _)) = tracked.entered.take().filter(|(_, at)| now_ms().saturating_sub(*at) <= ANSWER_LEAD_MS) {
         (tracked.draft, tracked.typed, tracked.held_told) = (true, typed, false);
@@ -10779,7 +10781,8 @@ impl Harness {
                             if t.draft != draft || (enter && draft && !stays(t)) {
                                 // Told before the mark of the question it answered, it sent nothing (`keep_behind_prompt`)
                                 let at_work = t.state != "idle" || !awaits_sign(t, "task");
-                                let at_prompt = t.attention.as_ref().is_some_and(|a| a.kind == "permission" && !a.ahead);
+                                // An answered question's mark stands on while its tool runs: no dialog is known there
+                                let at_prompt = t.attention.as_ref().is_some_and(|a| a.asks() && t.answer_taken != Some(a.since));
                                 let entered = (enter && t.draft && at_work && !at_prompt).then_some((t.typed, now)).or(t.entered);
                                 if draft {
                                     // A line the operator began, not one the cockpit placed. An
@@ -31439,6 +31442,52 @@ mod tests {
         asks(&h, "claude", false);
         assert!(!p(&h).draft);
         over(dir, runner, h);
+    }
+
+    /// MCR-375: a mark that had its answer stands while the approved tool runs.
+    /// A line typed there meets the next dialog: its Enter, told before that
+    /// dialog's hook, gives the hold back. So too under a subagent's mark
+    #[cfg(unix)]
+    #[test]
+    fn an_enter_under_an_answered_mark_gives_the_hold_back() {
+        let asks = |h: &Harness, profile: &str, child: bool| match profile {
+            "codex" => h.hook("p", crate::agents::CODEX_HOOK, &json!({"hook_event_name": "PermissionRequest", "session_id": PROMPTED, "tool_name": "Bash", "command": "ls"})),
+            _ if child => h.hook("p", "Notification", &json!({"session_id": PROMPTED, "agent_id": "a1", "notification_type": "permission_prompt", "message": "Run it?"})),
+            _ => h.hook("p", "Notification", &json!({"session_id": PROMPTED, "notification_type": "permission_prompt", "message": "Run it?"})),
+        };
+        for (profile, child) in [("claude", false), ("claude", true), ("qwen", false), ("qwen", true), ("codex", false)] {
+            // Answered by a digit or by an Enter
+            for digit in [true, false] {
+                // A click answers a subagent's dialog: a digit there is a line
+                if child && digit {
+                    continue;
+                }
+                let what = format!("{profile} {child} {digit}");
+                let (dir, runner, h) = prompted_rig(profile);
+                h.update(|s| s.sessions.get_mut("p").unwrap().state = "working".into());
+                asks(&h, profile, child);
+                h.update(|s| s.sessions.get_mut("p").unwrap().attention.as_mut().unwrap().since -= 20_000);
+                let first = p(&h).attention.unwrap().since;
+                let op = if digit { "operator_draft" } else { "operator_input" };
+                assert_eq!(word(&h, op, digit, Some(digit)), (false, false), "{what}");
+                // The line is begun under the mark, and the next dialog takes its Enter
+                assert_eq!(word(&h, "operator_draft", true, Some(true)), (true, false), "{what}");
+                assert_eq!(word(&h, "operator_draft", true, Some(false)), (true, false), "{what}");
+                h.update(|s| s.sessions.get_mut("p").unwrap().typed -= 10_000);
+                let typed = p(&h).typed;
+                assert_eq!(word(&h, "operator_input", false, Some(false)), (false, false), "{what}");
+                asks(&h, profile, false);
+                let t = p(&h);
+                assert_eq!((t.draft, t.typed, t.draft_generation), (true, typed, None), "{what}");
+                assert!(t.attention.unwrap().since > first, "{what}");
+                assert_eq!(word(&h, "operator_draft", false, Some(false)), (true, true), "{what}");
+                if child {
+                    h.hook("p", "SubagentStop", &child_hook("SubagentStop", PROMPTED, Some("a1")));
+                }
+                assert_eq!(typed_at_the_turns_end(&h), UNTOUCHED, "{what}");
+                over(dir, runner, h);
+            }
+        }
     }
 
     /// MCR-375 with MCR-187: a mark that is `ahead` (the title asks, perhaps
