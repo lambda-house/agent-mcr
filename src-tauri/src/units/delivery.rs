@@ -85,6 +85,28 @@ pub struct Assignment {
     pub first_environment: String,
 }
 
+impl Assignment {
+    /// The fields no delivery can be judged by. Every gate asks this first.
+    fn invalid(&self) -> Vec<Blocker> {
+        let blank = |text: &str| text.trim().is_empty();
+        let ci = &self.required_ci;
+        let fields = [
+            ("repository", blank(&self.repository)),
+            ("issue", blank(&self.issue)),
+            // Work reaches the base branch by a merge, never by a push
+            ("branch", blank(&self.branch) || self.branch == self.base),
+            ("base", blank(&self.base)),
+            ("engineer", blank(&self.engineer.0)),
+            ("supervisor", blank(&self.supervisor.0) || self.supervisor == self.engineer),
+            ("max_rounds", self.max_rounds == 0),
+            ("required_ci", ci.is_empty() || ci.iter().any(|name| blank(name))),
+            ("first_environment", blank(&self.first_environment)),
+        ];
+        let invalid = fields.into_iter().filter(|(_, invalid)| *invalid);
+        invalid.map(|(field, _)| Blocker::AssignmentInvalid(field)).collect()
+    }
+}
+
 /// The engineer's own run of the build and the tests
 #[derive(Clone, Debug)]
 pub struct LocalCheck {
@@ -103,7 +125,8 @@ pub struct PullRequest {
     pub open: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The gravest first
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {
     P1,
     P2,
@@ -118,7 +141,9 @@ pub enum Finding {
 
 /// One review round: one session reviews and validates one head. `number` is
 /// its identity: the same record given twice is one round, and two different
-/// records with one number are refused.
+/// records with one number are refused. A round ends before the next one
+/// starts: one that was given up, as when its validator died, is recorded as
+/// failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Round {
     pub number: usize,
@@ -128,8 +153,9 @@ pub struct Round {
     pub review: Outcome,
     /// Running the change
     pub validation: Outcome,
-    /// By finding id, the same in every round. A finding stays open until a
-    /// later round resolves it: a round that does not name it changes nothing.
+    /// By finding id, the same in every round. A finding stays open, at the
+    /// gravest severity it was given, until a later round resolves it: a round
+    /// that does not name it or calls it minor settles nothing.
     pub findings: BTreeMap<String, Finding>,
 }
 
@@ -142,6 +168,7 @@ pub struct CiRun {
 
 #[derive(Clone, Debug)]
 pub struct Merge {
+    pub by: Session,
     /// The pull request's head that was merged
     pub head: Commit,
     /// The commit the merge made on the base branch
@@ -164,8 +191,9 @@ pub struct DeliveryTest {
     pub outcome: Outcome,
 }
 
-/// An assignment with the evidence so far. A corrective pull request keeps the
-/// rounds and replaces the rest as it is made again.
+/// An assignment with the evidence so far. The evidence a merge was allowed on
+/// stays as it was: `completion` judges the merge by it again. A corrective pull
+/// request keeps the rounds and replaces the rest as it is made again.
 #[derive(Clone, Debug)]
 pub struct Delivery {
     pub assignment: Assignment,
@@ -184,6 +212,8 @@ pub struct Delivery {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Blocker {
+    /// The assignment's field that is blank or contradicts another
+    AssignmentInvalid(&'static str),
     NoDelegation,
     NotDelegatedByHuman,
     OutsideDelegation,
@@ -203,6 +233,7 @@ pub enum Blocker {
     /// Two sessions validated one head
     HeadHasOtherValidator,
     /// Two records of one round differ, or a round before the last is missing
+    /// or did not end
     RoundsInconsistent,
     NotReviewed,
     ReviewStale,
@@ -210,11 +241,11 @@ pub enum Blocker {
     ValidationNotPassed(Outcome),
     FindingOpen(String),
     FollowUpMissing(String),
-    NoRequiredCi,
     CiMissing(String),
     CiNotPassed(String, Outcome),
     NotMerged,
-    MergedHeadNotAccepted,
+    /// The merge gate does not allow what was merged
+    MergeNotAccepted,
     NotDeployed,
     DeploymentMismatch,
     DeploymentPending,
@@ -309,9 +340,20 @@ impl Reviews<'_> {
 }
 
 impl Delivery {
-    /// The engineer pushes `commit` to `branch`
-    pub fn may_push(&self, actor: &Session, branch: &str, commit: &Commit) -> Gate {
+    /// The engineer pushes `commit` to `branch` of `repository`
+    pub fn may_push(
+        &self,
+        actor: &Session,
+        repository: &str,
+        branch: &str,
+        commit: &Commit,
+    ) -> Gate {
+        let invalid = self.assignment.invalid();
+        if !invalid.is_empty() {
+            return Gate::Blocked(invalid);
+        }
         let mut found = self.authority(Action::Push, actor, &self.assignment.engineer);
+        found.extend(self.repository(repository));
         found.extend(self.branch(branch));
         found.extend(self.local_check(commit));
         found.into()
@@ -319,6 +361,10 @@ impl Delivery {
 
     /// The engineer opens `proposed`, whose head is what the pushed branch holds
     pub fn may_open_pull_request(&self, actor: &Session, proposed: &PullRequest) -> Gate {
+        let invalid = self.assignment.invalid();
+        if !invalid.is_empty() {
+            return Gate::Blocked(invalid);
+        }
         let mut found = self.authority(Action::OpenPullRequest, actor, &self.assignment.engineer);
         found.extend(self.target(proposed));
         found.extend(self.local_check(&proposed.head));
@@ -327,6 +373,10 @@ impl Delivery {
 
     /// `validator` starts another round on the pull request's head
     pub fn may_start_round(&self, validator: &Session) -> Gate {
+        let invalid = self.assignment.invalid();
+        if !invalid.is_empty() {
+            return Gate::Blocked(invalid);
+        }
         let reviews = match self.reviews() {
             Ok(reviews) if reviews.used_up() => return Gate::Escalate,
             Ok(reviews) => reviews,
@@ -346,37 +396,52 @@ impl Delivery {
 
     /// The supervisor merges the pull request at its present head
     pub fn may_merge(&self, actor: &Session) -> Gate {
+        let invalid = self.assignment.invalid();
+        if !invalid.is_empty() {
+            return Gate::Blocked(invalid);
+        }
+        match self.open_pull_request() {
+            Ok(pr) => self.merge_of(pr, actor),
+            Err(blocker) => Gate::Blocked(vec![blocker]),
+        }
+    }
+
+    /// Whether the evidence allows `actor` the merge of `pr` at its head, asked
+    /// before the merge and again of a merge that was made
+    fn merge_of(&self, pr: &PullRequest, actor: &Session) -> Gate {
         let reviews = match self.reviews() {
+            // The last round may still carry the merge
+            Ok(reviews) if reviews.used_up() && !reviews.accept(&pr.head) => {
+                return Gate::Escalate;
+            }
             Ok(reviews) => reviews,
             Err(blocker) => return Gate::Blocked(vec![blocker]),
         };
         let mut found = self.authority(Action::Merge, actor, &self.assignment.supervisor);
         found.extend(self.validators(None));
-        match self.open_pull_request() {
-            // The last round may still carry the merge
-            Ok(pr) if reviews.used_up() && !reviews.accept(&pr.head) => return Gate::Escalate,
-            Ok(pr) => {
-                found.extend(self.target(pr));
-                found.extend(self.local_check(&pr.head));
-                found.extend(reviews.blockers(&pr.head));
-                found.extend(self.follow_ups(&reviews));
-                found.extend(self.ci(&pr.head));
-            }
-            Err(blocker) => found.push(blocker),
-        }
+        found.extend(self.target(pr));
+        found.extend(self.local_check(&pr.head));
+        found.extend(reviews.blockers(&pr.head));
+        found.extend(self.follow_ups(&reviews));
+        found.extend(self.ci(&pr.head));
         found.into()
     }
 
-    /// Whether the delivery is finished: the merge runs in the first
-    /// environment, and the session that validated its head tested it there
+    /// Whether the delivery is finished: the merge is one the gate allows, it
+    /// runs in the first environment, and the session that validated its head
+    /// tested it there
     pub fn completion(&self) -> Completion {
-        let Some(merge) = &self.merge else { return Completion::Open(vec![Blocker::NotMerged]) };
-        let mut found = self.validators(None);
-        match self.reviews() {
-            Ok(reviews) if reviews.accept(&merge.head) => {}
-            Ok(_) => found.push(Blocker::MergedHeadNotAccepted),
-            Err(blocker) => found.push(blocker),
+        let invalid = self.assignment.invalid();
+        if !invalid.is_empty() {
+            return Completion::Open(invalid);
         }
+        let Some(merge) = &self.merge else { return Completion::Open(vec![Blocker::NotMerged]) };
+        let merged = self.pull_request.as_ref().filter(|pr| pr.head == merge.head);
+        let mut found = match merged.map(|pr| self.merge_of(pr, &merge.by)) {
+            Some(Gate::Allowed) => Vec::new(),
+            Some(Gate::Blocked(blockers)) => blockers,
+            Some(Gate::Escalate) | None => vec![Blocker::MergeNotAccepted],
+        };
         match self.after_merge(merge) {
             Ok(None) if found.is_empty() => return Completion::Complete,
             Ok(None) => {}
@@ -439,22 +504,18 @@ impl Delivery {
         found
     }
 
-    /// The base branch is never the assigned one: work reaches it by a merge
+    fn repository(&self, repository: &str) -> Option<Blocker> {
+        (repository != self.assignment.repository).then_some(Blocker::WrongRepository)
+    }
+
     fn branch(&self, branch: &str) -> Option<Blocker> {
-        let assigned = branch == self.assignment.branch && branch != self.assignment.base;
-        (!assigned).then_some(Blocker::WrongBranch)
+        (branch != self.assignment.branch).then_some(Blocker::WrongBranch)
     }
 
     fn target(&self, pr: &PullRequest) -> Vec<Blocker> {
-        let mut found = Vec::new();
-        if pr.repository != self.assignment.repository {
-            found.push(Blocker::WrongRepository);
-        }
-        found.extend(self.branch(&pr.branch));
-        if pr.base != self.assignment.base {
-            found.push(Blocker::WrongBase);
-        }
-        found
+        let base = (pr.base != self.assignment.base).then_some(Blocker::WrongBase);
+        let found = [self.repository(&pr.repository), self.branch(&pr.branch), base];
+        found.into_iter().flatten().collect()
     }
 
     fn local_check(&self, commit: &Commit) -> Option<Blocker> {
@@ -519,11 +580,19 @@ impl Delivery {
             max: self.assignment.max_rounds,
         };
         for round in rounds.into_values() {
+            if !reviews.pending().is_empty() {
+                return Err(Blocker::RoundsInconsistent);
+            }
             for (id, finding) in &round.findings {
                 match finding {
-                    Finding::Open(severity) => reviews.open.insert(id, *severity),
-                    Finding::Resolved => reviews.open.remove(id.as_str()),
-                };
+                    Finding::Open(severity) => {
+                        let gravest = reviews.open.entry(id).or_insert(*severity);
+                        *gravest = (*gravest).min(*severity);
+                    }
+                    Finding::Resolved => {
+                        reviews.open.remove(id.as_str());
+                    }
+                }
             }
             reviews.latest = Some(round);
         }
@@ -539,9 +608,6 @@ impl Delivery {
     }
 
     fn ci(&self, head: &Commit) -> Vec<Blocker> {
-        if self.assignment.required_ci.is_empty() {
-            return vec![Blocker::NoRequiredCi];
-        }
         let state = |name: &String| {
             let run = self.ci.iter().rev().find(|run| run.name == *name && run.commit == *head);
             match run.map(|run| run.outcome) {
@@ -643,7 +709,11 @@ mod tests {
     fn delivered() -> Delivery {
         let mut d = ready();
         d.pull_request.as_mut().unwrap().open = false;
-        d.merge = Some(Merge { head: commit('a'), commit: commit('e') });
+        d.merge = Some(Merge {
+            by: session("supervisor"),
+            head: commit('a'),
+            commit: commit('e'),
+        });
         d.deployment =
             Some(Deployment { environment: "dev".into(), commit: commit('e'), outcome: Passed });
         d.delivery_test = Some(DeliveryTest {
@@ -656,7 +726,7 @@ mod tests {
     }
 
     fn push(d: &Delivery) -> Gate {
-        d.may_push(&session("engineer"), "mcr-482", &commit('a'))
+        d.may_push(&session("engineer"), "lambda-house/agent-mcr", "mcr-482", &commit('a'))
     }
 
     fn start_round(d: &Delivery) -> Gate {
@@ -721,7 +791,8 @@ mod tests {
         let d = ready();
         let pr = d.pull_request.clone().unwrap();
         let wrong = blocked(&[Blocker::WrongActor]);
-        assert_eq!(d.may_push(&session("supervisor"), "mcr-482", &commit('a')), wrong);
+        let repository = "lambda-house/agent-mcr";
+        assert_eq!(d.may_push(&session("supervisor"), repository, "mcr-482", &commit('a')), wrong);
         assert_eq!(d.may_open_pull_request(&session("supervisor"), &pr), wrong);
         assert_eq!(d.may_merge(&session("engineer")), wrong);
         assert_eq!(d.may_merge(&validator('a')), wrong);
@@ -749,8 +820,11 @@ mod tests {
     #[test]
     fn work_goes_to_the_assigned_branch_and_base_only() {
         let mut d = ready();
-        let wrong_branch = blocked(&[Blocker::WrongBranch]);
-        assert_eq!(d.may_push(&session("engineer"), "main", &commit('a')), wrong_branch);
+        let push_to = |repository, branch| {
+            ready().may_push(&session("engineer"), repository, branch, &commit('a'))
+        };
+        assert_eq!(push_to("lambda-house/agent-mcr", "main"), blocked(&[Blocker::WrongBranch]));
+        assert_eq!(push_to("other/repo", "mcr-482"), blocked(&[Blocker::WrongRepository]));
 
         let mut pr = d.pull_request.clone().unwrap();
         pr.repository = "other/repo".into();
@@ -761,10 +835,38 @@ mod tests {
         d.pull_request = Some(pr);
         assert_eq!(start_round(&d), blocked(&wrong));
         assert_eq!(merge(&d), blocked(&wrong));
+    }
 
-        let mut on_base = ready();
-        on_base.assignment.branch = "main".into();
-        assert_eq!(on_base.may_push(&session("engineer"), "main", &commit('a')), wrong_branch);
+    #[test]
+    fn an_assignment_that_makes_no_sense_passes_no_gate() {
+        type Change = fn(&mut Assignment);
+        let cases: [(&'static str, Change); 13] = [
+            ("repository", |a| a.repository.clear()),
+            ("issue", |a| a.issue = " ".into()),
+            ("branch", |a| a.branch.clear()),
+            ("branch", |a| a.branch = a.base.clone()),
+            ("base", |a| a.base.clear()),
+            ("engineer", |a| a.engineer = session("")),
+            ("supervisor", |a| a.supervisor = session(" ")),
+            ("supervisor", |a| a.supervisor = a.engineer.clone()),
+            ("max_rounds", |a| a.max_rounds = 0),
+            ("required_ci", |a| a.required_ci.clear()),
+            ("required_ci", |a| a.required_ci = ["check".into(), " ".into()].into()),
+            ("first_environment", |a| a.first_environment.clear()),
+            ("first_environment", |a| a.first_environment = "\t".into()),
+        ];
+        for (field, change) in cases {
+            let mut d = ready();
+            change(&mut d.assignment);
+            let pr = d.pull_request.clone().unwrap();
+            let invalid = blocked(&[Blocker::AssignmentInvalid(field)]);
+            assert_eq!(push(&d), invalid);
+            assert_eq!(d.may_open_pull_request(&session("engineer"), &pr), invalid);
+            assert_eq!(start_round(&d), invalid);
+            assert_eq!(merge(&d), invalid);
+            let merged = Delivery { assignment: d.assignment, ..delivered() };
+            assert_eq!(merged.completion(), open(Blocker::AssignmentInvalid(field)));
+        }
     }
 
     #[test]
@@ -863,6 +965,30 @@ mod tests {
     }
 
     #[test]
+    fn a_p1_or_p2_called_minor_later_is_still_open() {
+        let p3 = Finding::Open(Severity::P3);
+        for severity in [Severity::P1, Severity::P2] {
+            let mut d = ready();
+            d.follow_ups.insert("f1".into(), "MCR-600".into());
+            d.rounds = vec![
+                round(1, 'b', Passed, &[("f1", Finding::Open(severity))]),
+                round(2, 'a', Passed, &[("f1", p3)]),
+            ];
+            assert_eq!(merge(&d), blocked(&[Blocker::FindingOpen("f1".into())]));
+            // Once resolved, the same id may come back as a minor one
+            d.rounds[1].findings.insert("f1".into(), Finding::Resolved);
+            d.rounds.push(round(3, 'a', Passed, &[("f1", p3)]));
+            assert_eq!(merge(&d), Gate::Allowed);
+
+            // And a minor one may turn out to be grave
+            d.rounds.push(round(4, 'a', Passed, &[("f1", Finding::Open(severity))]));
+            assert_eq!(merge(&d), Gate::Escalate);
+            d.assignment.max_rounds = 8;
+            assert_eq!(merge(&d), blocked(&[Blocker::FindingOpen("f1".into())]));
+        }
+    }
+
+    #[test]
     fn each_open_p3_needs_its_issue() {
         let mut d = ready();
         let p3 = Finding::Open(Severity::P3);
@@ -886,10 +1012,6 @@ mod tests {
         assert_eq!(with(vec![run('a', Pending)]), not_passed(Pending));
         assert_eq!(with(vec![run('a', Passed), run('a', Failed)]), not_passed(Failed));
         assert_eq!(with(vec![run('a', Failed), run('a', Passed)]), Gate::Allowed);
-
-        let mut none = ready();
-        none.assignment.required_ci.clear();
-        assert_eq!(merge(&none), blocked(&[Blocker::NoRequiredCi]));
     }
 
     /// `count` rounds, each on another head by another validator
@@ -927,16 +1049,13 @@ mod tests {
 
     #[test]
     fn every_round_counts_whatever_became_of_it() {
-        // A first round that passed, or never ended, before its head was replaced
-        for first in [Passed, Pending] {
-            let mut d = ready();
-            d.rounds = rounds_before_a(4, Failed);
-            d.rounds[0].validation = first;
-            assert_eq!(start_round(&d), Gate::Escalate, "{first:?}");
-            assert_eq!(merge(&d), Gate::Escalate, "{first:?}");
-        }
-        // Four passes, and then a new head
+        // A first round that passed, before its head was replaced
         let mut d = ready();
+        d.rounds = rounds_before_a(4, Failed);
+        d.rounds[0].validation = Passed;
+        assert_eq!(start_round(&d), Gate::Escalate);
+        assert_eq!(merge(&d), Gate::Escalate);
+        // Four passes, and then a new head
         d.rounds = rounds_before_a(4, Passed);
         assert_eq!(start_round(&d), Gate::Escalate);
         assert_eq!(merge(&d), Gate::Escalate);
@@ -944,14 +1063,14 @@ mod tests {
 
     #[test]
     fn a_round_past_the_limit_accepts_nothing() {
-        for outcome in [Passed, Failed, Pending] {
+        for outcome in [Passed, Failed] {
             let mut d = ready();
             d.rounds = rounds_before_a(4, outcome);
             d.rounds.push(round(5, 'a', Passed, &[]));
             assert_eq!(start_round(&d), Gate::Escalate, "{outcome:?}");
             assert_eq!(merge(&d), Gate::Escalate, "{outcome:?}");
             let merged = Delivery { rounds: d.rounds, ..delivered() };
-            assert_eq!(merged.completion(), open(Blocker::MergedHeadNotAccepted), "{outcome:?}");
+            assert_eq!(merged.completion(), open(Blocker::MergeNotAccepted), "{outcome:?}");
         }
     }
 
@@ -963,6 +1082,14 @@ mod tests {
         assert_eq!(merge(&d), inconsistent);
         assert_eq!(start_round(&d), inconsistent);
         d.rounds = vec![round(1, 'b', Failed, &[]), round(3, 'a', Passed, &[])];
+        assert_eq!(merge(&d), inconsistent);
+        // The first round did not end, in its review or in its validation
+        d.rounds = vec![round(1, 'b', Pending, &[]), round(2, 'a', Passed, &[])];
+        assert_eq!(merge(&d), inconsistent);
+        assert_eq!(start_round(&d), inconsistent);
+        d.rounds[0].validation = Failed;
+        assert_eq!(merge(&d), Gate::Allowed);
+        d.rounds[0].review = Pending;
         assert_eq!(merge(&d), inconsistent);
     }
 
@@ -1000,8 +1127,32 @@ mod tests {
         assert_eq!(with(|d| test(d).session = session("engineer")), open(Blocker::TestByOther));
         assert_eq!(
             with(|d| d.merge.as_mut().unwrap().head = commit('b')),
-            Completion::Open(vec![Blocker::MergedHeadNotAccepted, Blocker::TestByOther])
+            Completion::Open(vec![Blocker::MergeNotAccepted, Blocker::TestByOther])
         );
+    }
+
+    #[test]
+    fn a_merge_the_gate_would_refuse_completes_nothing() {
+        let with = |change: fn(&mut Delivery)| {
+            let mut d = delivered();
+            change(&mut d);
+            d.completion()
+        };
+        let ci = |outcome| open(Blocker::CiNotPassed("check".into(), outcome));
+        assert_eq!(with(|d| d.ci[0].outcome = Failed), ci(Failed));
+        assert_eq!(with(|d| d.ci[0].outcome = Pending), ci(Pending));
+        assert_eq!(with(|d| d.ci.clear()), open(Blocker::CiMissing("check".into())));
+        assert_eq!(with(|d| d.local_check = None), open(Blocker::NoLocalCheck));
+        assert_eq!(with(|d| d.delegation = None), open(Blocker::NoDelegation));
+        assert_eq!(with(|d| d.pull_request = None), open(Blocker::MergeNotAccepted));
+        assert_eq!(
+            with(|d| d.merge.as_mut().unwrap().by = session("engineer")),
+            open(Blocker::WrongActor)
+        );
+        let p3 = |d: &mut Delivery| {
+            d.rounds[0].findings.insert("f1".into(), Finding::Open(Severity::P3));
+        };
+        assert_eq!(with(p3), open(Blocker::FollowUpMissing("f1".into())));
     }
 
     #[test]
@@ -1033,7 +1184,9 @@ mod tests {
         d.rounds.push(round(2, 'b', Passed, &[]));
         d.ci.push(CiRun { name: "check".into(), commit: commit('b'), outcome: Passed });
         assert_eq!(merge(&d), Gate::Allowed);
-        d.merge = Some(Merge { head: commit('b'), commit: commit('f') });
+        let merged = d.merge.as_mut().unwrap();
+        merged.head = commit('b');
+        merged.commit = commit('f');
         assert_eq!(d.completion(), open(Blocker::DeploymentMismatch));
         d.deployment.as_mut().unwrap().commit = commit('f');
         assert_eq!(d.completion(), open(Blocker::TestByOther));
