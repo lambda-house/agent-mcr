@@ -75,7 +75,7 @@ On macOS a workspace-write session under a root runs in the permission profile `
 
 ## Codex: approval review under a root (`codex_review.rs`, MCR-518)
 
-The exception to D6 (owner, 15 Dec 2026): for an eligible session Codex's own reviewer answers sandbox escalations and tool approvals (`approvals_reviewer='auto_review'`). It applies on every system. The harness itself never answers a prompt, and a denial goes back to Codex.
+The exception to D6 (owner, 15 Dec 2026): for an eligible session Codex's own reviewer answers sandbox escalations and tool approvals (`approvals_reviewer='auto_review'`). It applies on every system. The harness never answers a prompt; a denial goes back to Codex.
 
 **Rules**
 - Eligible is a workspace-write session under a root (`Launch::codex_could_auto_review`). Never: the root Supervisor; an implementer and everything below one (`ProfileRef::allows_auto_review`; a role this build can't read counts as one); a custom inference endpoint, whose reviewer nobody verified; an executor below a delivering lead, since Codex can't enforce the delivery denies; a session whose sandbox check failed without showing the network off.
@@ -87,7 +87,7 @@ The exception to D6 (owner, 15 Dec 2026): for an eligible session Codex's own re
 **Who may pass it on**
 - Each launch records whether its executors may get automatic review (`delegates_auto_review`). A new executor and every restart check the whole chain above (`delegates_review`).
 - The root Supervisor may pass it on, by the executor's own role. A lead that delivers may not.
-- Resume and fork go by the latest recorded launch of that conversation. No record means the operator reviews.
+- Resume, fork and restart go by their conversation's last recorded launch; a refusal outlives its record. No record: the operator reviews.
 - A bind that would put a running auto-reviewed session below a lower ceiling is refused: the process keeps its reviewer.
 
 ## A Codex session's own `TMPDIR` (`session_tmp.rs`, MCR-243)

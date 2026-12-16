@@ -26,7 +26,7 @@
 ### Codex approval review under an auto-mode root
 
 - In a configured auto-mode root such as `~/work`, eligible Codex sessions start with automatic approval review. Codex can review a request to read a remote Git ref on your behalf. The workspace sandbox and its network rules still apply. The session row in Live shows its launch mode and the reason when the harness requests operator review.
-- Implementers, and every session below one, always ask you. Read-only sessions, the root Supervisor, custom inference endpoints and executors with a lower permission ceiling explicitly request operator review. So does a project with a Codex config of its own that you have not trusted in Codex. Managed Codex policy has the final say. A new launch or restart checks the installed Codex CLI and its managed settings. An existing terminal keeps the permissions it started with. Start a fresh session to opt in when an older session has no recorded approval ceiling.
+- Codex implementers, and every Codex session below an implementer, always ask you. Read-only sessions, the root Supervisor, custom inference endpoints and executors with a lower permission ceiling explicitly request operator review. So does a project with a Codex config of its own that you have not trusted in Codex. Managed Codex policy has the final say. A new launch or restart checks the installed Codex CLI and its managed settings. An existing terminal keeps the permissions it started with. Start a fresh session to opt in when an older session has no recorded approval ceiling.
 
 ### Links for tickets and pull requests: the cockpit and the Board (Beta)
 
