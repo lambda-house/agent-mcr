@@ -89,6 +89,8 @@ struct Draft {
     /// Something happened that the count cannot follow (a paste, a recalled
     /// line, a word deleted): unsent until Enter or Ctrl+C
     unknown: bool,
+    /// The last key typed a `\`: an Enter now breaks the line in Claude Code and Qwen Code
+    backslash: bool,
     /// Earlier lines stepped back to with Up from an empty box and not yet
     /// stepped forward again with Down
     recalled: usize,
@@ -110,6 +112,32 @@ impl Draft {
         self.unknown || self.chars > 0 || self.recalled > 0
     }
 
+    /// Exactly one plain character, as a key that answers a question is (MCR-375)
+    fn one(&self) -> bool {
+        !self.unknown && self.recalled == 0 && self.chars == 1
+    }
+
+    /// One chunk the person typed. Returns whether the service is told of the
+    /// line now: at an Enter, when a line begins or ends, when the one key a
+    /// question could have taken gets company (MCR-375), and every `DRAFT_RETELL`
+    fn typed(&mut self, data: &str) -> bool {
+        let (was, one, last) = (self.unsent(), self.one(), self.last_key);
+        self.key(data);
+        // Nobody typed a report; and no two keys have the same time (`settle`)
+        self.last_key = if Self::report(data) { last } else { runner::now_ms().max(last + 1) };
+        let unsent = self.unsent();
+        let tell = data == "\r" || was != unsent || (unsent && ((one && !self.one()) || self.told.is_none_or(|at| at.elapsed() >= DRAFT_RETELL)));
+        if unsent && tell {
+            self.told = Some(std::time::Instant::now());
+        }
+        tell
+    }
+
+    /// What the service is told of a session's line, if there is one
+    fn word(draft: Option<&Draft>, op: &str, id: &str) -> Value {
+        json!({"op": op, "id": id, "draft": draft.is_some_and(Draft::unsent), "one": draft.is_some_and(Draft::one)})
+    }
+
     /// What xterm sends by itself and nobody typed: focus and mouse reports,
     /// and its answers to the agent's questions (`banner::report_kind`, the
     /// one place that tells them from keys).
@@ -119,13 +147,16 @@ impl Draft {
 
     /// One chunk as xterm sends it: a key, a key's escape sequence or a paste.
     fn key(&mut self, data: &str) {
-        // Enter sends the line; Ctrl+C empties the box in Claude Code and Codex
+        if Self::report(data) {
+            // Nobody typed it
+            return;
+        }
+        let breaks = std::mem::replace(&mut self.backslash, data.trim_end_matches("\x1b[201~").ends_with('\\'));
+        // Enter sends the line, or breaks it after a `\`; Ctrl+C empties the box in Claude Code and Codex
         if data == "\r" || data == "\x03" {
-            *self = Draft { told: self.told, retrying: self.retrying, ..Draft::default() };
+            *self = Draft { told: self.told, retrying: self.retrying, unknown: breaks && data == "\r", ..Draft::default() };
         } else if let Some(pasted) = data.strip_prefix("\x1b[200~") {
             self.unknown |= pasted != "\x1b[201~";
-        } else if Self::report(data) {
-            // Nobody typed it
         } else if data.starts_with('\x1b') {
             // Up recalls an earlier line into an empty box and Down steps
             // forward again, to the empty box after as many (xterm also sends
@@ -161,20 +192,37 @@ impl Draft {
 /// said "unsent" and the service keeps no draft, the keys answered a question
 /// the session asked (a digit at a permission menu): the app forgets its
 /// count, or it would tell the same line again at the next key and hold every
-/// message and task until Enter. Keys typed while the call was under way are
-/// forgotten with it; the next key is told anew. A service of an earlier
-/// build answers without `draft`, and nothing changes.
-fn settle(drafts: &mut BTreeMap<String, Draft>, id: &str, told_unsent: bool, answer: &serde_json::Value) {
-    if told_unsent && answer["draft"] == false {
+/// message and task until Enter. A key typed while the call was under way
+/// (the last key is not `last_key` any more) is no part of that answer, and
+/// the count stays (MCR-375). `kept`: the word ended nothing, because the line
+/// stands behind a question (MCR-375): what is in the box is unknown here until
+/// the next Enter. A service of an earlier build answers without these, and
+/// nothing changes.
+fn settle(drafts: &mut BTreeMap<String, Draft>, id: &str, told_unsent: bool, last_key: u64, answer: &Value) {
+    if answer["kept"] == true {
+        drafts.entry(id.into()).or_default().unknown = true;
+    } else if told_unsent && answer["draft"] == false && drafts.get(id).is_some_and(|draft| draft.last_key == last_key) {
         drafts.remove(id);
     }
+}
+
+/// Tell the service of a session's line as it is now, and take its answer.
+/// Returns whether that line was unsent, with the service's error if it gave none.
+fn tell_line(drafts: &Mutex<BTreeMap<String, Draft>>, op: &str, id: &str, call: impl Fn(Value) -> Result<Value, String>) -> Result<(), bool> {
+    let (word, last_key) = drafts.lock().map_or((Draft::word(None, op, id), 0), |drafts| (Draft::word(drafts.get(id), op, id), drafts.get(id).map_or(0, |draft| draft.last_key)));
+    let unsent = word["draft"] == true;
+    let answer = call(word).map_err(|_| unsent)?;
+    if let Ok(mut drafts) = drafts.lock() {
+        settle(&mut drafts, id, unsent, last_key, &answer);
+    }
+    Ok(())
 }
 
 /// After a word about an unsent line did not reach the service (it restarts
 /// at every rebuild): say it again every `pause` while the line is unsent,
 /// until a call succeeds or `tries` are used up. Without it a first key told
 /// to nobody, followed by a pause, would leave no hold.
-fn retell(drafts: std::sync::Arc<Mutex<BTreeMap<String, Draft>>>, id: String, pause: std::time::Duration, tries: usize, call: impl Fn(&str) -> bool + Send + 'static) {
+fn retell(drafts: std::sync::Arc<Mutex<BTreeMap<String, Draft>>>, id: String, pause: std::time::Duration, tries: usize, call: impl Fn(Value) -> Result<Value, String> + Send + 'static) {
     let begun = drafts.lock().is_ok_and(|mut drafts| drafts.get_mut(&id).is_some_and(|draft| draft.unsent() && !std::mem::replace(&mut draft.retrying, true)));
     if !begun {
         return;
@@ -183,7 +231,7 @@ fn retell(drafts: std::sync::Arc<Mutex<BTreeMap<String, Draft>>>, id: String, pa
         for _ in 0..tries {
             std::thread::sleep(pause);
             let unsent = drafts.lock().is_ok_and(|drafts| drafts.get(&id).is_some_and(Draft::unsent));
-            if !unsent || call(&id) {
+            if !unsent || tell_line(&drafts, "operator_draft", &id, &call).is_ok() {
                 break;
             }
         }
@@ -1956,15 +2004,9 @@ pub fn terminal_input(view: u64, data: String, state: State<'_, HarnessState>) -
     let enter = data == "\r";
     let tell = state.drafts.lock().is_ok_and(|mut drafts| {
         let draft = drafts.entry(id.clone()).or_default();
-        let was = draft.unsent();
-        draft.key(&data);
-        draft.last_key = runner::now_ms();
-        let unsent = draft.unsent();
-        let tell = enter || was != unsent || (unsent && draft.told.is_none_or(|at| at.elapsed() >= DRAFT_RETELL));
-        if !unsent {
+        let tell = draft.typed(&data);
+        if !draft.unsent() {
             drafts.remove(&id);
-        } else if tell {
-            draft.told = Some(std::time::Instant::now());
         }
         tell
     });
@@ -1974,17 +2016,10 @@ pub fn terminal_input(view: u64, data: String, state: State<'_, HarnessState>) -
         // calls, so a late call tells the latest
         let drafts = state.drafts.clone();
         state.told.tell(id, enter, move |id, enter| {
-            let draft = drafts.lock().is_ok_and(|drafts| drafts.get(id).is_some_and(Draft::unsent));
             // Two ops: a service of the build before takes every `operator_input` for an Enter
             let op = if enter { "operator_input" } else { "operator_draft" };
-            match service(json!({"op": op, "id": id, "draft": draft})) {
-                Ok(answer) => {
-                    if let Ok(mut drafts) = drafts.lock() {
-                        settle(&mut drafts, id, draft, &answer);
-                    }
-                }
-                Err(_) if draft => retell(drafts.clone(), id.to_string(), std::time::Duration::from_secs(2), 30, |id| service(json!({"op": "operator_draft", "id": id, "draft": true})).is_ok()),
-                Err(_) => {}
+            if tell_line(&drafts, op, id, service) == Err(true) {
+                retell(drafts.clone(), id.to_string(), std::time::Duration::from_secs(2), 30, service);
             }
         });
     }
@@ -2550,18 +2585,98 @@ mod tests {
         drafts.entry("s".into()).or_default().key("2");
         assert!(drafts["s"].unsent());
         // An older service answers nothing about the line: the count stays
-        settle(&mut drafts, "s", true, &json!({}));
+        settle(&mut drafts, "s", true, 0, &json!({}));
         assert!(drafts.contains_key("s"));
         // The service keeps a draft: so does the app
-        settle(&mut drafts, "s", true, &json!({"draft": true}));
+        settle(&mut drafts, "s", true, 0, &json!({"draft": true}));
         assert!(drafts.contains_key("s"));
         // The service keeps none (the session asks): the app forgets the key, so it is not told again
-        settle(&mut drafts, "s", true, &json!({"draft": false}));
+        settle(&mut drafts, "s", true, 0, &json!({"draft": false}));
         assert!(!drafts.contains_key("s"));
         // A word the app sent about an empty box changes nothing here
         drafts.entry("t".into()).or_default().key("x");
-        settle(&mut drafts, "t", false, &json!({"draft": false}));
+        settle(&mut drafts, "t", false, 0, &json!({"draft": false}));
         assert!(drafts.contains_key("t"));
+    }
+
+    /// MCR-375: the digit's word is under way and the person types on. The
+    /// service's answer is about the digit; the key after it is a line
+    #[test]
+    fn a_key_typed_while_the_answer_is_under_way_is_not_forgotten() {
+        let drafts: Mutex<BTreeMap<String, Draft>> = Default::default();
+        let key = |data: &str, at: u64| {
+            let mut drafts = drafts.lock().unwrap();
+            let draft = drafts.entry("s".into()).or_default();
+            let tell = draft.typed(data);
+            draft.last_key = at;
+            tell
+        };
+        assert!(key("2", 1));
+        let said = tell_line(&drafts, "operator_draft", "s", |word| {
+            assert_eq!(word, json!({"op": "operator_draft", "id": "s", "draft": true, "one": true}));
+            // The second key is told at once, not a `DRAFT_RETELL` later
+            assert!(key("h", 2));
+            Ok(json!({"draft": false}))
+        });
+        assert_eq!(said, Ok(()));
+        assert!(drafts.lock().unwrap()["s"].unsent());
+        tell_line(&drafts, "operator_draft", "s", |word| {
+            assert_eq!((&word["draft"], &word["one"]), (&json!(true), &json!(false)));
+            Ok(json!({"draft": true}))
+        }).unwrap();
+        // With no key since, the answer takes the count; a focus report is no key
+        drafts.lock().unwrap().clear();
+        key("2", 3);
+        tell_line(&drafts, "operator_draft", "s", |_| {
+            drafts.lock().unwrap().get_mut("s").unwrap().typed("\x1b[I");
+            Ok(json!({"draft": false}))
+        }).unwrap();
+        assert!(drafts.lock().unwrap().is_empty());
+        // Two keys within one millisecond are two
+        let mut draft = Draft { last_key: runner::now_ms() + 60_000, ..Draft::default() };
+        let times = ["2", "h", "\r", "x"].map(|key| {
+            draft.typed(key);
+            draft.last_key
+        });
+        assert!(times.windows(2).all(|two| two[0] < two[1]));
+    }
+
+    /// MCR-375: the Enter or the Ctrl+C answered a question and the service
+    /// keeps an older line: the app's count starts as unknown, so Backspaces
+    /// never count it to zero, and the next Enter is told
+    #[test]
+    fn a_hold_the_service_keeps_is_unknown_to_the_count() {
+        for op in ["operator_input", "operator_draft"] {
+            let drafts: Mutex<BTreeMap<String, Draft>> = Default::default();
+            tell_line(&drafts, op, "s", |word| {
+                assert_eq!((&word["draft"], &word["one"]), (&json!(false), &json!(false)));
+                Ok(json!({"draft": true, "kept": true}))
+            }).unwrap();
+            let mut drafts = drafts.lock().unwrap();
+            let draft = drafts.get_mut("s").unwrap();
+            assert!(draft.unsent() && !draft.one());
+            assert!(draft.typed("h") && draft.unsent());
+            draft.typed("\x7f");
+            assert!(draft.unsent());
+            assert!(draft.typed("\r") && !draft.unsent());
+        }
+    }
+
+    /// MCR-375: what counts as the one key that may answer a question, and
+    /// that the service hears when it is no longer one
+    #[test]
+    fn one_key_is_one_plain_character() {
+        let after = |keys: &[&str]| {
+            let mut draft = Draft::default();
+            keys.iter().for_each(|key| draft.key(key));
+            draft.one()
+        };
+        assert!(after(&["2"]) && after(&["h", "i", "\x7f"]) && after(&["\u{43f}"]) && after(&["2", "\x1b[I"]));
+        for keys in [&[][..], &["h", "i"], &["hi"], &["\x1b[A"], &["\x1b[200~2\x1b[201~"], &["\x1b[A", "2"], &["2", "\x1b[D"], &["2", "\r"], &["\n"]] {
+            assert!(!after(keys), "{keys:?}");
+        }
+        let mut draft = Draft::default();
+        assert_eq!(["2", "h", "i", "\x7f", "\x7f", "\x7f", "\r"].map(|key| draft.typed(key)), [true, true, false, false, false, true, true]);
     }
 
     #[test]
@@ -2594,6 +2709,13 @@ mod tests {
         assert!(after(&["h", "i", "\n"]));
         assert!(after(&["\n"]));
         assert!(!after(&["h", "\n", "i", "\r"]));
+        // An Enter right after a `\` breaks the line in Claude Code and Qwen Code (MCR-375)
+        assert!(after(&["h", "\\", "\r"]));
+        assert!(after(&["h", "\\", "\x1b[I", "\r"]));
+        assert!(after(&["\x1b[200~h\\\x1b[201~", "\r"]));
+        assert!(!after(&["h", "\\", "\r", "i", "\r"]));
+        assert!(!after(&["h", "\\", "i", "\r"]));
+        assert!(!after(&["h", "\\", "\x03"]));
         // Keys that are not text start nothing: arrows aside, focus and mouse reports, Tab, Ctrl+U, Escape
         for key in ["\x1b[D", "\x1b[C", "\x1b[B", "\x1b[I", "\x1b[O", "\x1b[<0;10;5M", "\t", "\x15", "\x1b", "\x04"] {
             assert!(!after(&[key]), "{key:?}");
@@ -2644,16 +2766,26 @@ mod tests {
         line("a");
         let calls = std::sync::Arc::new(AtomicUsize::new(0));
         let counted = calls.clone();
-        retell(drafts.clone(), "a".into(), pause, 30, move |_| counted.fetch_add(1, Ordering::SeqCst) + 1 >= 3);
+        retell(drafts.clone(), "a".into(), pause, 30, move |_| if counted.fetch_add(1, Ordering::SeqCst) + 1 >= 3 { Ok(json!({"draft": true})) } else { Err("away".into()) });
         // One thread per session
         retell(drafts.clone(), "a".into(), pause, 30, |_| panic!("a second thread"));
         wait(&|| idle("a"));
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+        // It says whether the line is one key, and the answer counts (MCR-375): a question took the key
+        line("q");
+        let one = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = one.clone();
+        retell(drafts.clone(), "q".into(), pause, 30, move |word| {
+            seen.fetch_add(usize::from(word["one"] == true), Ordering::SeqCst);
+            Ok(json!({"draft": false}))
+        });
+        wait(&|| idle("q"));
+        assert_eq!((one.load(Ordering::SeqCst), drafts.lock().unwrap().contains_key("q")), (1, false));
         // The line was sent meanwhile: nothing more to say
         line("b");
         let calls = std::sync::Arc::new(AtomicUsize::new(0));
         let counted = calls.clone();
-        retell(drafts.clone(), "b".into(), std::time::Duration::from_millis(50), 30, move |_| counted.fetch_add(1, Ordering::SeqCst) > 100);
+        retell(drafts.clone(), "b".into(), std::time::Duration::from_millis(50), 30, move |_| { counted.fetch_add(1, Ordering::SeqCst); Err("away".into()) });
         drafts.lock().unwrap().get_mut("b").unwrap().key("\r");
         assert!(drafts.lock().unwrap()["b"].retrying, "Enter keeps the thread known");
         wait(&|| idle("b"));
@@ -2662,7 +2794,7 @@ mod tests {
         line("c");
         let calls = std::sync::Arc::new(AtomicUsize::new(0));
         let counted = calls.clone();
-        retell(drafts.clone(), "c".into(), pause, 4, move |_| counted.fetch_add(1, Ordering::SeqCst) > 100);
+        retell(drafts.clone(), "c".into(), pause, 4, move |_| { counted.fetch_add(1, Ordering::SeqCst); Err("away".into()) });
         wait(&|| idle("c"));
         assert_eq!(calls.load(Ordering::SeqCst), 4);
         retell(drafts.clone(), "nobody".into(), pause, 4, |_| panic!("no line"));
