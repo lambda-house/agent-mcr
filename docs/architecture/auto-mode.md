@@ -75,20 +75,22 @@ On macOS a workspace-write session under a root runs in the permission profile `
 
 ## Codex: approval review under a root (`codex_review.rs`, MCR-518)
 
-The exception to D6 (owner, 15 Dec 2026): for an eligible session Codex's own reviewer answers sandbox escalations and tool approvals (`approvals_reviewer='auto_review'`). It applies on every system. The harness never answers a prompt; a denial goes back to Codex.
+The exception to D6 (owner, 15 Dec 2026): an eligible session's sandbox escalations and tool approvals go to Codex's own reviewer (`approvals_reviewer='auto_review'`), on every system. The harness never answers; a denial goes back to Codex.
 
 **Rules**
-- Eligible is a workspace-write session under a root (`Launch::codex_could_auto_review`). Never: the root Supervisor; an implementer and everything below one (`ProfileRef::allows_auto_review`; a role this build can't read counts as one); a custom inference endpoint, whose reviewer nobody verified; an executor below a delivering lead, since Codex can't enforce the delivery denies; a session whose sandbox check failed without showing the network off.
-- Every other Codex launch pins `approvals_reviewer='user'`: the person's config could otherwise select the reviewer outside a root or above an executor's ceiling.
-- Before a launch, and before a restart stops the old session, a helper asks Codex for its effective config in that folder, within 2 s (`codex_review::check`). No model turn runs, and only a fixed verdict leaves the helper.
-- The operator reviews when the project supplies a reviewer policy, there is a custom provider, Codex's review feature is off, management restricts the review, cmd.exe can't pass the folder, or the helper fails or is late. So too with any Codex config of a project not trusted yet: the operator can trust it in the started session, and Codex then loads it.
-- Codex calls its permission hook before it chooses who reviews (0.177.3). So under automatic review that hook doesn't mark a session as waiting; the terminal's approval signal does.
+- Eligible is a workspace-write session under a root (`Launch::codex_could_auto_review`). Never: the root Supervisor; an implementer and all below one (`ProfileRef::allows_auto_review`; a role this build can't read counts as one); a custom inference endpoint, its reviewer unverified; an executor below a delivering lead, since Codex can't enforce the delivery denies; a session whose sandbox check failed without showing the network off.
+- Every other Codex launch pins `approvals_reviewer='user'`: the person's config could select the reviewer.
+- Before a launch, and before a restart stops the old session, a helper asks Codex for its effective config there, within 2 s (`codex_review::check`): no model turn, and only a fixed verdict leaves it.
+- The operator reviews on a project's reviewer policy, a custom provider, the review feature off, a managed restriction, a folder cmd.exe can't pass, a failed or late helper, or any Codex config of an untrusted project: the operator can trust it in the session.
+- Codex calls its permission hook before it chooses who reviews (0.177.3), so only the terminal's approval signal marks a reviewed session as waiting.
 
 **Who may pass it on**
-- Each launch records whether its executors may get automatic review (`delegates_auto_review`). A new executor and every restart check the whole chain above (`delegates_review`).
-- The root Supervisor may pass it on, by the executor's own role. A lead that delivers may not.
-- Resume, fork and restart go by their conversation's last recorded launch; a refusal outlives its record. No record: the operator reviews.
-- A bind that would put a running auto-reviewed session below a lower ceiling is refused: the process keeps its reviewer.
+- Each launch records it (`delegates_auto_review`). New executors and restarts check the whole chain above.
+- The root Supervisor may, by the executor's own role. A lead that delivers may not.
+- Resume, fork and restart go by the conversation's last recorded launch; a refusal outlives its record. No record: no grant.
+- A bind of a running reviewed session below a lower ceiling is refused: it keeps its reviewer.
+- The operator can give it to a running Claude session, or take it back, in the app (MCR-548, `Store::review_step`), but not where a record shows that an implementer ran the conversation (`review_bar`). The dialog names an unknown past.
+- Known limit: that is lost when nothing of the conversation is listed, or when it ran between two `/new` of one session.
 
 ## A Codex session's own `TMPDIR` (`session_tmp.rs`, MCR-243)
 
