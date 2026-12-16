@@ -590,10 +590,10 @@ textarea.hs-local-ids { resize: vertical; line-height: 1.4; }
 .hs-feature-off { padding: 12px; font-size: 12px; line-height: 1.45; color: var(--text-muted); }
 .hs-feature-off strong { color: var(--text); }
 /* The update history (CHANGELOG.md, and a newer version's notes from the tap) */
-.hs-history { flex: 1 0 100%; max-height: 420px; overflow: auto; margin-top: 4px; padding: 0 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface-1); }
-.hs-history-release h4 { margin: 10px 0 2px; font-size: 13px; }
-.hs-history-release h4 small { color: var(--text-muted); font-weight: 400; }
-.hs-history-release .markdown-body { font-size: 12px; }
+.hs-update-history { flex: 1 0 100%; max-height: 420px; overflow: auto; margin-top: 4px; padding: 0 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface-1); }
+.hs-update-history-release h4 { margin: 10px 0 2px; font-size: 13px; }
+.hs-update-history-release h4 small { color: var(--text-muted); font-weight: 400; }
+.hs-update-history-release .markdown-body { font-size: 12px; }
 .hs-slack-warning { margin: 4px 0 6px; padding: 6px 8px; border: 1px solid var(--warn); border-radius: 6px; color: var(--text); font-size: 11px; line-height: 1.45; }
 .hs-slack-warning b { font-weight: 600; }
 
