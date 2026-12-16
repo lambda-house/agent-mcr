@@ -118,8 +118,9 @@ pub fn report_kind(data: &str) -> Option<Report> {
 /// program. Stricter than `report_kind`, which is given one chunk of xterm's:
 /// a piece of a stream can hold a report and a key, or a report's start, and
 /// whatever is not matched to its last byte is a key. A report cut in two is
-/// then one too, and costs a wait, never a line. `CSI 1;2 R` counts as a
-/// report though Shift+F3 sends it: that key puts nothing into a line
+/// then one too: it costs a wait or, between a text and its Enter, that Enter
+/// (the text stays unsent, the task fails), never a line. `CSI 1;2 R` counts as
+/// a report though Shift+F3 sends it: that key puts nothing into a line
 pub fn only_reports(mut bytes: &[u8]) -> bool {
     if bytes.is_empty() {
         return false;

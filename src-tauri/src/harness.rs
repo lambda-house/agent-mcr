@@ -3955,8 +3955,9 @@ const LOOK_LINES: usize = 40;
 /// for a prompt: a prompt waits, a turn that runs keeps printing.
 const LOOK_QUIET_MS: u64 = 2_000;
 
-/// What `submit` answers when the operator has an unsent line in the box.
-const HELD_LINE: &str = "Refused: the operator has an unsent line in that session's input box";
+/// What `submit` answers when the operator has an unsent line in the box, or
+/// pressed a key there so lately that they may be at one (`keys_so_far`).
+const HELD_LINE: &str = "Refused: the operator has an unsent line in that session's input box, or pressed a key there a moment ago";
 
 /// Why nothing is typed where the runner did not say when the last key came
 /// (`keys_so_far`): that is never taken for "no key" (MCR-170).
@@ -7684,9 +7685,12 @@ impl Harness {
                     self.update(|s| {
                         let Some(t) = s.sessions.get_mut(session).filter(|t| t.state != ENDED) else { return };
                         unsent(t, now_ms());
-                        // That key was the operator's own Enter, and a turn took the text since: it goes on
-                        let taken = armed.is_some_and(|(what, since)| !t.awaits.iter().any(|a| a.what == what && a.since == since));
-                        t.claimed = if taken { claimed.map(|_| Claimed::Turn) } else { claimed };
+                        // Only a claim taken above is put back: another's stays, as there
+                        if own {
+                            // That key was the operator's own Enter, and a turn took the text since: it goes on
+                            let taken = armed.is_some_and(|(what, since)| !t.awaits.iter().any(|a| a.what == what && a.since == since));
+                            t.claimed = if taken { claimed.map(|_| Claimed::Turn) } else { claimed };
+                        }
                     });
                     Err(NOT_SENT.into())
                 }
@@ -21374,6 +21378,90 @@ mod tests {
         assert_eq!(tasks_of(&h)["Step one"], ("failed".into(), Some(NOT_SENT.into())));
         let t = lock(&h.store).sessions["p"].clone();
         assert_eq!((t.state.as_str(), t.draft, t.claimed), ("working", true, None), "{t:?}");
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-170: as above, but the turn began before the harness armed its
+    /// Enter: nothing was awaited yet, and the claim it put back is the turn's
+    #[cfg(unix)]
+    #[test]
+    fn a_turn_begun_before_the_enter_was_armed_goes_on() {
+        let (dir, runner, h) = counted_rig("claude", 4);
+        let (text, typed) = runner.hold("write");
+        std::thread::scope(|scope| {
+            let typed = typed;
+            let typing = scope.spawn(|| h.tool("task_assign", &json!({"session": "p", "text": "Step one"})).unwrap());
+            text.recv_timeout(crate::memory::tests::HEARD).unwrap();
+            h.hook("p", "UserPromptSubmit", &json!({"session_id": PROMPTED}));
+            let (enter, go) = runner.hold("write");
+            typed.send(()).unwrap();
+            enter.recv_timeout(crate::memory::tests::HEARD).unwrap();
+            *runner.view.lock().unwrap() = Some((5, 0));
+            go.send(()).unwrap();
+            typing.join().unwrap();
+        });
+        assert_eq!(taken(&runner), (vec!["Step one".into()], 0));
+        let t = lock(&h.store).sessions["p"].clone();
+        assert_eq!((t.state.as_str(), t.draft, t.claimed), ("working", true, None), "{t:?}");
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-170: what the Supervisor types is refused its Enter. The claim of a
+    /// task that waits behind it, which the operator's Enter made a turn, stays
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_terminal_write_keeps_anothers_claim() {
+        let (dir, runner, h) = counted_rig("claude", 4);
+        let (asked, go) = runner.hold_after("write", 1);
+        std::thread::scope(|scope| {
+            let go = go;
+            let typing = scope.spawn(|| h.tool("terminal_write", &json!({"session": "p", "input": "/compact", "submit": true})).map(|_| ()));
+            asked.recv_timeout(crate::memory::tests::HEARD).unwrap();
+            // `pump` claimed a task and waits for the writer's lock
+            h.update(|s| {
+                s.add_task_for_test("p", "Step one");
+                s.next("p", false).unwrap();
+                s.claim("p");
+            });
+            // The operator's own Enter sends the text: a turn begins
+            *runner.view.lock().unwrap() = Some((5, 0));
+            h.hook("p", "UserPromptSubmit", &json!({"session_id": PROMPTED}));
+            assert_eq!(lock(&h.store).sessions["p"].claimed, Some(Claimed::Turn));
+            go.send(()).unwrap();
+            assert_eq!(typing.join().unwrap().err().as_deref(), Some(NOT_SENT));
+        });
+        let claimed = lock(&h.store).sessions["p"].claimed;
+        // `pump` gets the writer now, is refused at the fresh key, and puts the task back
+        h.update(|s| s.requeue("p"));
+        let state = lock(&h.store).sessions["p"].state.clone();
+        assert_eq!((claimed, state.as_str()), (Some(Claimed::Turn), "working"));
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-170: the runner's list fails between `pump`'s look and the write's
+    /// own: nothing was typed, and the task goes back into the queue
+    #[cfg(unix)]
+    #[test]
+    fn a_list_that_fails_at_the_write_puts_the_task_back() {
+        let (dir, runner, h) = counted_rig("claude", 4);
+        h.update(|s| s.add_task_for_test("p", "Step one"));
+        let writer = h.writer("p");
+        std::thread::scope(|scope| {
+            let typing = lock(&writer);
+            let pumped = scope.spawn(|| h.pump("p"));
+            until_at_the_writer(&writer);
+            *runner.fails.lock().unwrap() = "list";
+            drop(typing);
+            pumped.join().unwrap();
+        });
+        assert_eq!(taken(&runner), (vec![], 0));
+        assert_eq!((only_task(&h).0.as_str(), lock(&h.store).sessions["p"].state.as_str()), ("queued", "idle"));
         drop(h);
         drop(runner);
         let _ = std::fs::remove_dir_all(&dir);
