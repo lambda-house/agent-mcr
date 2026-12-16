@@ -1955,8 +1955,8 @@ impl Cockpit {
                 named.insert(id.as_str());
                 actions.push(json!({
                     "id": format!("held:{id}"), "kind": "held_line", "derived": "held", "where": { "session": id }, "since": since,
-                    "title": format!("The harness's text for {who} was typed but not sent: a permission prompt opened"),
-                    "detail": "Answer the prompt, then look at the input box: press Enter there to send the text, or delete it and press Enter in the empty box. Messages and tasks wait until then. Clear hold, here or in the session's row menu, ends the hold too, once the box is empty.",
+                    "title": format!("The harness's text for {who} was typed but not sent: a prompt opened or a key was pressed there"),
+                    "detail": "Answer the prompt if there is one, then look at the input box: press Enter there to send the text, or delete it and press Enter in the empty box. Messages and tasks wait until then. Clear hold, here or in the session's row menu, ends the hold too, once the box is empty.",
                 }));
             } else if let Some(since) = fact.held.filter(|_| facts.root.as_deref() != Some(id.as_str())) {
                 live.insert("held".into(), json!(since));
