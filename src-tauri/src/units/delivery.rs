@@ -17,6 +17,9 @@
 //!   end of the list;
 //! - that the base has not moved since CI ran, when the checks must hold for
 //!   the result of the merge and not for the head alone;
+//! - that a branch is a short name `git check-ref-format --branch` accepts, with
+//!   no remote before it (`origin/main` is read as a branch of that name), and
+//!   that a push then goes to `refs/heads/<name>` in full;
 //! - that a follow-up names an issue that exists.
 //!
 //! Each new head gets a fresh validator session (owner, 16 Dec 2026). It knows
@@ -73,6 +76,9 @@ pub struct Delegation {
 pub struct Assignment {
     pub repository: String,
     pub issue: String,
+    /// This and every other branch here by its short name, `main` and not
+    /// `refs/heads/main`: names are compared as text, so another spelling
+    /// matches nothing.
     pub branch: String,
     pub base: String,
     pub engineer: Session,
@@ -91,13 +97,16 @@ impl Assignment {
     /// The fields no delivery can be judged by. Every gate asks this first.
     fn invalid(&self) -> Vec<Blocker> {
         let blank = |text: &str| text.trim().is_empty();
+        // Git takes both for a branch name, and reads `heads/main` as `main`
+        let long = |branch: &str| branch.starts_with("refs/") || branch.starts_with("heads/");
+        let no_branch = |branch: &str| blank(branch) || long(branch);
         let ci = &self.required_ci;
         let fields = [
             ("repository", blank(&self.repository)),
             ("issue", blank(&self.issue)),
             // Work reaches the base branch by a merge, never by a push
-            ("branch", blank(&self.branch) || self.branch == self.base),
-            ("base", blank(&self.base)),
+            ("branch", no_branch(&self.branch) || self.branch == self.base),
+            ("base", no_branch(&self.base)),
             ("engineer", blank(&self.engineer.0)),
             ("supervisor", blank(&self.supervisor.0) || self.supervisor == self.engineer),
             ("max_rounds", self.max_rounds == 0),
@@ -217,7 +226,8 @@ pub struct Delivery {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Blocker {
-    /// The assignment's field that is blank or contradicts another
+    /// The assignment's field that is blank, contradicts another or is a branch
+    /// not given by its short name
     AssignmentInvalid(&'static str),
     NoDelegation,
     NotDelegatedByHuman,
@@ -950,6 +960,72 @@ mod tests {
             assert_eq!(merge(&d), invalid);
             let merged = Delivery { assignment: d.assignment, ..delivered() };
             assert_eq!(merged.completion(), open(Blocker::AssignmentInvalid(field)));
+        }
+    }
+
+    #[test]
+    fn an_assigned_branch_has_one_spelling() {
+        let field = Blocker::AssignmentInvalid;
+        for (branch, base, invalid) in [
+            // The base under another name is still the base
+            ("refs/heads/main", "main", vec![field("branch")]),
+            ("heads/main", "main", vec![field("branch")]),
+            ("main", "refs/heads/main", vec![field("base")]),
+            ("main", "heads/main", vec![field("base")]),
+            ("refs/heads/main", "refs/heads/main", vec![field("branch"), field("base")]),
+            // And another branch is named the same way
+            ("refs/heads/feature/foo", "main", vec![field("branch")]),
+            ("refs/remotes/origin/foo", "main", vec![field("branch")]),
+        ] {
+            let mut d = ready();
+            d.assignment.branch = branch.into();
+            d.assignment.base = base.into();
+            let pr = d.pull_request.as_mut().unwrap();
+            pr.branch = branch.into();
+            pr.base = base.into();
+            let pr = pr.clone();
+            let engineer = session("engineer");
+            let invalid = blocked(&invalid);
+            let push = d.may_push(&engineer, "lambda-house/agent-mcr", branch, &commit('a'));
+            assert_eq!(push, invalid, "{branch} to {base}");
+            assert_eq!(d.may_open_pull_request(&engineer, &pr), invalid, "{branch} to {base}");
+            assert_eq!(start_round(&d), invalid, "{branch} to {base}");
+            assert_eq!(merge(&d), invalid, "{branch} to {base}");
+        }
+    }
+
+    #[test]
+    fn a_push_or_pull_request_names_its_branches_as_the_assignment_does() {
+        let engineer = session("engineer");
+        let repository = "lambda-house/agent-mcr";
+        // `refs` and `heads` only count where Git reads them, at the start
+        for name in ["feature/foo", "feature/refs/heads/foo", "headstart/foo"] {
+            let mut d = ready();
+            d.assignment.branch = name.into();
+            d.pull_request.as_mut().unwrap().branch = name.into();
+            let pr = d.pull_request.clone().unwrap();
+            assert_eq!(d.may_push(&engineer, repository, name, &commit('a')), Gate::Allowed);
+            assert_eq!(d.may_open_pull_request(&engineer, &pr), Gate::Allowed);
+            assert_eq!(start_round(&d), Gate::Allowed);
+            assert_eq!(merge(&d), Gate::Allowed);
+
+            for prefix in ["refs/heads/", "heads/"] {
+                for pushed in [name, "main"] {
+                    let alias = format!("{prefix}{pushed}");
+                    let push = d.may_push(&engineer, repository, &alias, &commit('a'));
+                    assert_eq!(push, blocked(&[Blocker::WrongBranch]));
+                }
+                let alias = PullRequest {
+                    branch: format!("{prefix}{name}"),
+                    base: format!("{prefix}main"),
+                    ..pr.clone()
+                };
+                let wrong = blocked(&[Blocker::WrongBranch, Blocker::WrongBase]);
+                assert_eq!(d.may_open_pull_request(&engineer, &alias), wrong);
+                let d = Delivery { pull_request: Some(alias), ..d.clone() };
+                assert_eq!(start_round(&d), wrong);
+                assert_eq!(merge(&d), wrong);
+            }
         }
     }
 
