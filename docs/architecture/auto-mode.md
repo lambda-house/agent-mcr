@@ -87,7 +87,7 @@ The exception to D6 (owner, 15 Dec 2026): for an eligible session Codex's own re
 **Who may pass it on**
 - Each launch records whether its executors may get automatic review (`delegates_auto_review`). A new executor and every restart check the whole chain above (`delegates_review`).
 - The root Supervisor may pass it on, by the executor's own role. A lead that delivers may not.
-- Resume, fork and restart go by the conversation's latest recorded launch, also once its record is gone. No record: the operator reviews.
+- Resume, fork and restart go by their conversation's last recorded launch; a refusal outlives its record. No record: the operator reviews.
 - A bind that would put a running auto-reviewed session below a lower ceiling is refused: the process keeps its reviewer.
 
 ## A Codex session's own `TMPDIR` (`session_tmp.rs`, MCR-243)

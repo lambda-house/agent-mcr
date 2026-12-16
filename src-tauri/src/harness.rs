@@ -1914,8 +1914,8 @@ pub struct Tracked {
     pub agent_profile: Option<crate::profiles::ProfileRef>,
     /// The supervision ceiling of this launch. A restart can recheck Codex
     /// capability only within that ceiling. Older or missing records grant nothing.
-    /// Taken back when a later launch of its conversation had no grant and its
-    /// record goes (`remember_ended`)
+    /// Taken back once a later launch of one of its conversations that had no
+    /// grant leaves the list, or its record is dropped (`take_older_grants`)
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub review_ceiling_allows: bool,
     /// Its launch may pass automatic review to an executor under a root.
@@ -2574,23 +2574,27 @@ impl Store {
         }
         if let Some(id) = replacing {
             let Some(old) = self.sessions.get(id) else { return false };
-            // Its own ceiling, and that of a later launch of its conversation elsewhere (MCR-519)
+            // Its own ceiling, and that of a later launch elsewhere of the
+            // conversation it resumes; not of another one its row knows, which
+            // a later launch may have run with another answer (MCR-519). A
+            // restart that resumes none starts afresh
             return old.review_ceiling_allows
                 && old.supervisor.as_deref().is_none_or(|up| self.delegates_review(up))
-                && self.newest_review(&old.profile, &old.conversations(), Some(id)).is_none_or(|(at, allows)| allows || at < old.launched);
+                && resume.and_then(|conversation| self.newest_review(profile, conversation, Some(id))).is_none_or(|(at, allows)| allows || at < old.launched);
         }
         let Some(conversation) = resume else { return true };
-        self.newest_review(profile, &[conversation.to_owned()], None).is_some_and(|(_, allows)| allows)
+        self.newest_review(profile, conversation, None).is_some_and(|(_, allows)| allows)
     }
 
-    /// The newest known launch, but for the session `but`, that ran one of
-    /// `conversations` on this agent, and whether it may hand on automatic
+    /// The newest known launch, but for the session `but`, that ran
+    /// `conversation` on this agent, and whether it may hand on automatic
     /// review. At equal times the restrictive answer.
-    fn newest_review(&self, profile: &str, conversations: &[String], but: Option<&str>) -> Option<(u64, bool)> {
+    fn newest_review(&self, profile: &str, conversation: &str, but: Option<&str>) -> Option<(u64, bool)> {
+        let ran = |all: &[String]| all.iter().any(|c| c == conversation);
         let tracked = self.sessions.iter()
-            .filter(|(id, t)| but != Some(id.as_str()) && t.profile == profile && share(&t.conversations(), conversations))
+            .filter(|(id, t)| but != Some(id.as_str()) && t.profile == profile && ran(&t.conversations()))
             .map(|(_, t)| (t.launched, self.can_resume_review(t)));
-        let ended = self.ended.values().filter(|e| e.profile == profile && share(&e.conversations, conversations)).map(|e| (e.review_launch.unwrap_or(0), e.resume_auto_review));
+        let ended = self.ended.values().filter(|e| e.profile == profile && ran(&e.conversations)).map(|e| (e.review_launch.unwrap_or(0), e.resume_auto_review));
         tracked.chain(ended).max_by_key(|(at, allows)| (*at, !allows))
     }
 
@@ -2749,15 +2753,9 @@ impl Store {
             ended.profile = t.profile.clone();
         }
         self.ended.remove(id);
-        // An older session still listed outlives this record, so it loses its
-        // grant here (MCR-519). `codex_auto_review` stays: it says what the
-        // process runs with, and `bind` refuses by it. Before the loop below,
-        // which also takes the grant of a record that is only out of date
-        if !ended.resume_auto_review && !ended.profile.is_empty() {
-            let launch = ended.review_launch.unwrap_or(0);
-            for t in self.sessions.iter_mut().filter(|(other, t)| *other != id && t.profile == ended.profile && t.launched <= launch && share(&t.conversations(), &ended.conversations)).map(|(_, t)| t) {
-                t.review_ceiling_allows = false;
-            }
+        // Before the loop below, which also takes the grant of a record that is only out of date
+        if !ended.resume_auto_review {
+            self.take_older_grants(&ended, &ended.conversations);
         }
         // Records go by when they were forgotten, so one of an earlier launch
         // can outlive the newest: only the newest launch of a conversation
@@ -2770,10 +2768,43 @@ impl Store {
         }
         self.ended.insert(id.to_string(), ended);
         let oldest = now.saturating_sub(ENDED_DAYS * 86_400_000);
-        self.ended.retain(|_, e| e.at >= oldest);
+        let aged: Vec<String> = self.ended.iter().filter(|(_, e)| e.at < oldest).map(|(k, _)| k.clone()).collect();
+        for id in aged {
+            self.drop_ended(&id);
+        }
         while self.ended.len() > MAX_ENDED {
             let Some(first) = self.ended.iter().min_by_key(|(_, e)| e.at).map(|(k, _)| k.clone()) else { break };
-            self.ended.remove(&first);
+            self.drop_ended(&first);
+        }
+    }
+
+    /// Let go of a record. One without a grant that an earlier build wrote took
+    /// nothing from the sessions still listed, so it does now (MCR-519). Where
+    /// a later launch with a grant decides, this one is only out of date and takes nothing
+    fn drop_ended(&mut self, id: &str) {
+        let Some(gone) = self.ended.remove(id) else { return };
+        if gone.resume_auto_review {
+            return;
+        }
+        let launch = gone.review_launch.unwrap_or(0);
+        let decides = |c: &&String| self.newest_review(&gone.profile, c, None).is_none_or(|(at, allows)| !allows || at <= launch);
+        let conversations: Vec<String> = gone.conversations.iter().filter(decides).cloned().collect();
+        self.take_older_grants(&gone, &conversations);
+    }
+
+    /// Take the ceiling of every listed session that ran one of `conversations`
+    /// on the agent of `gone`, a launch without a grant, and is no newer: it
+    /// may outlive that record (MCR-519). A row has one ceiling, so it is lost
+    /// for its other conversation too. `codex_auto_review` stays: it says what
+    /// the process runs with, and `bind` refuses by it
+    fn take_older_grants(&mut self, gone: &Ended, conversations: &[String]) {
+        // No agent: a record of no conversation, or of an agent with no automatic review
+        if gone.profile.is_empty() {
+            return;
+        }
+        let launch = gone.review_launch.unwrap_or(0);
+        for t in self.sessions.values_mut().filter(|t| t.profile == gone.profile && t.launched <= launch && share(&t.conversations(), conversations)) {
+            t.review_ceiling_allows = false;
         }
     }
 
@@ -31426,6 +31457,50 @@ mod tests {
         assert_eq!(dropped(reviewed_run("k", 5, true), vec![reviewed_run("k", 7, true), reviewed_run("k", 6, true)]), [true, true]);
     }
 
+    /// MCR-519: a record that an earlier build wrote took nothing from the
+    /// older session when it was made, so it does when it is dropped, by age or by count
+    #[test]
+    fn a_dropped_record_of_an_earlier_build_takes_the_grant_with_it() {
+        let day = 86_400_000;
+        let now = 100 * day;
+        let record = |conversation: &str, launched, auto| Ended {
+            profile: "codex".into(), conversations: vec![conversation.into()], review_launch: Some(launched), resume_auto_review: auto, ..Ended::default()
+        };
+        // What a bare resume and a restart of `old` have with `records` there, and once the first of them is dropped
+        let dropped = |by_count: bool, old: Tracked, records: Vec<Ended>| {
+            let mut store = Store::default();
+            store.sessions.insert("old".into(), old);
+            store.sessions.insert("x".into(), reviewed_run("kx", 9, true));
+            for (n, e) in records.into_iter().enumerate() {
+                // The first is the one that goes: too old, or the oldest of one too many
+                let age = if n > 0 { 0 } else if by_count { 1 } else { ENDED_DAYS + 1 };
+                store.ended.insert(format!("r{n}"), Ended { at: now - age * day, ..e });
+            }
+            for n in store.ended.len()..if by_count { MAX_ENDED } else { 0 } {
+                store.ended.insert(format!("e{n}"), Ended { at: now, ..Ended::default() });
+            }
+            let has = |store: &Store| [store.review_ceiling_allows("codex", None, None, Some("k")), store.review_ceiling_allows("codex", None, Some("old"), Some("k"))];
+            let there = has(&store);
+            store.remember_ended("x", now);
+            assert!(!store.ended.contains_key("r0") && store.ended.contains_key("x"));
+            assert!(store.sessions["old"].codex_auto_review, "what the process runs with is a fact");
+            (there, has(&store))
+        };
+        let old = || reviewed_run("k", 5, true);
+        for by_count in [false, true] {
+            for launched in [6, 5] {
+                assert_eq!(dropped(by_count, old(), vec![record("k", launched, false)]), ([false, false], [false, false]), "{by_count} {launched}");
+            }
+            // An earlier run's, one with a grant, another conversation's and another agent's take nothing
+            for e in [record("k", 4, false), record("k", 6, true), record("k2", 6, false), Ended { profile: "claude".into(), ..record("k", 6, false) }] {
+                let what = format!("{by_count} {} {:?} {:?}", e.profile, e.conversations, e.review_launch);
+                assert_eq!(dropped(by_count, old(), vec![e]), ([true, true], [true, true]), "{what}");
+            }
+            // Nor does one that is only out of date: the newest run has a grant
+            assert_eq!(dropped(by_count, old(), vec![record("k", 6, false), record("k", 7, true)]), ([true, true], [true, true]), "{by_count}");
+        }
+    }
+
     /// What `remember_ended` takes from an older session that still runs is
     /// what it may hand on: its process keeps its reviewer, so it is still
     /// refused below a supervisor that may not pass one on
@@ -31884,6 +31959,86 @@ mod tests {
             assert!(t.asks(&a), "restarted, forgotten: {forgotten}");
             ends(&a);
             assert!(t.asks(&t.start("codex", json!({"resume": conversation}))), "resumed after it, forgotten: {forgotten}");
+            t.stop();
+        }
+    }
+
+    /// MCR-519: a session that went on from k0 to k with `/new` knows both. Its
+    /// restart resumes k, so a later launch of k0 neither grants nor refuses it
+    #[test]
+    #[cfg(unix)]
+    fn a_restart_asks_only_about_the_conversation_it_resumes() {
+        for refused_on_k in [true, false] {
+            let t = UnderRoot::new("mcr-519-two-");
+            // Each launch later than the one before, by the clock that orders them
+            let ends = |id: &str| {
+                t.h.runner(json!({"op": "signal", "id": id, "signal": "HUP"})).unwrap();
+                t.h.update(|s| s.end(id));
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            let k0 = "9d4b8c32-6e5f-4a71-8cbd-2e3f4a5b6c7d";
+            let first = t.start("codex", json!({}));
+            t.converses(&first, k0);
+            ends(&first);
+            let a = t.start("codex", json!({"resume": k0}));
+            assert!(t.auto(&a));
+            std::thread::sleep(Duration::from_millis(5));
+            let began = format!("{:012x}", now_ms());
+            let k = format!("{}-{}-7a1b-8e2f-5a6b7c8d9e0f", &began[..8], &began[8..]);
+            t.h.update(|s| apply_hook(s, &a, "codex-notify", &json!({"type": "agent-turn-complete", "thread-id": k, "top-level": true, "conversation-here": true})));
+            let row = t.row(&a);
+            assert_eq!((row.agent_session.as_deref(), row.launch_conversation.as_deref()), (Some(k.as_str()), Some(k0)));
+            ends(&a);
+            t.converses(&a, &k);
+            let implementer = t.start("implementer@codex", json!({"resume": if refused_on_k { &k } else { k0 }}));
+            assert!(t.asks(&implementer));
+            ends(&implementer);
+            if refused_on_k {
+                let later = t.start("codex", json!({"resume": k0}));
+                assert!(t.auto(&later));
+                ends(&later);
+            }
+            let a = t.restart(&a);
+            let line = session_line(lock(&t.spawned).iter().find(|r| r["id"] == a.as_str()).unwrap());
+            assert!(line.contains(&k) && !line.contains(k0), "{line}");
+            assert_eq!(t.auto(&a), !refused_on_k, "refused on k: {refused_on_k}");
+            t.stop();
+        }
+    }
+
+    /// MCR-519: a session whose conversation can't be resumed restarts afresh,
+    /// so a refusal on that conversation is not asked, and none comes with it
+    #[test]
+    #[cfg(unix)]
+    fn a_fresh_restart_carries_no_conversation() {
+        // Its row knows the conversation by its launch alone, or the transcript is gone
+        for launch_only in [true, false] {
+            let t = UnderRoot::new("mcr-519-fresh-");
+            let ends = |id: &str| {
+                t.h.runner(json!({"op": "signal", "id": id, "signal": "HUP"})).unwrap();
+                t.h.update(|s| s.end(id));
+            };
+            let k = "9d4b8c32-6e5f-4a71-8cbd-2e3f4a5b6c7d";
+            let a = t.start("codex", json!({}));
+            t.converses(&a, k);
+            ends(&a);
+            let implementer = t.start("implementer@codex", json!({"resume": k}));
+            assert!(t.asks(&implementer));
+            ends(&implementer);
+            if launch_only {
+                t.h.update(|s| {
+                    let row = s.sessions.get_mut(&a).unwrap();
+                    row.launch_conversation = row.agent_session.take();
+                });
+            } else {
+                std::fs::remove_dir_all(t.home.join(".codex/sessions")).unwrap();
+            }
+            let a = t.restart(&a);
+            let line = session_line(lock(&t.spawned).iter().find(|r| r["id"] == a.as_str()).unwrap());
+            assert!(!line.contains(k) && !line.contains("resume"), "{line}");
+            let row = t.row(&a);
+            assert_eq!((row.agent_session.as_deref(), row.launch_conversation.as_deref()), (None, None));
+            assert!(t.auto(&a), "launch only: {launch_only}");
             t.stop();
         }
     }
