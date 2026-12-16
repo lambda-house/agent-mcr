@@ -1,10 +1,10 @@
 import { basename as base, isAbsolutePath } from '../utils/paths';
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 import { ArrowLeft, ArrowRight, BellRing, Brain, Check, ChevronDown, ChevronRight, Copy, CornerDownRight, Eraser, Eye, EyeOff, Folder, FolderOpen, FolderPlus, GitCompare, History, IdCard, Link2, ListTree, MoreHorizontal, Network, Palette, Play, Plus, Radar, RotateCw, Search, SquareDashed, Terminal, Unlink, X } from 'lucide-react';
 import { Button, Dialog, Menu, keepSame } from '@lambda-house/ui';
 import { LayoutView, Pane, PaneMenu, PaneTitle, ShellTools, closeLeaf, findLeaf, leaves as leavesOf, splitLeaf, usePaneTypes, type Layout, type LayoutNode, type PaneContext, type PaneRef, type PaneType } from '@lambda-house/workbench';
 import type { ConversationDrafts } from './ConversationComposer';
-import { LiveSession, type ReadingPlaces } from './LiveConversation';
+import { LiveSession, ViewSwitchPlace, ViewSwitchScope, type ReadingPlaces } from './LiveConversation';
 import TerminalPane, { keep } from './TerminalPane';
 import type { AskSetup } from './TaskCopyDialog';
 import AgentMark from './AgentMark';
@@ -68,6 +68,26 @@ const isAgent = (h: Hosted) => !h.exit && knownAgents().some(a => a.takesTasks &
 /** Shift+Enter types a new line rather than sending (PR #77): the agents whose input box was checked to take it */
 const NEW_LINE_ON_SHIFT_ENTER: readonly string[] = ['claude', 'codex', 'qwen'];
 const newLineOnShiftEnter = (h: Hosted) => !h.exit && NEW_LINE_ON_SHIFT_ENTER.includes(h.harness?.profile || h.meta.profile || '');
+/** A session title this wide or narrower shows Changes, Memory and Profile as icons */
+const NARROW_TITLE = 560;
+/**
+ * A session pane's title. It measures itself rather than be a CSS container: in an engine that gives a
+ * container layout containment, the ⋯ menu's `position: fixed` would count from the title.
+ */
+function SessionTitle({ children }: { children: ReactNode }) {
+  const header = useRef<HTMLElement>(null);
+  const [narrow, setNarrow] = useState(false);
+  useLayoutEffect(() => {
+    const el = header.current!;
+    // No width: not laid out (a hidden pane), so nothing to decide yet
+    const measure = () => { if (el.offsetWidth) setNarrow(el.offsetWidth <= NARROW_TITLE); };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+  return <header ref={header} className={`hs-pane-title ${narrow ? 'narrow' : ''}`}>{children}</header>;
+}
 const EMPTY_TITLES: Record<string, string> = {};
 /** A failed read of the earlier sessions is tried once more after this long (MCR-251 S4) */
 export const EARLIER_RETRY_MS = 3000;
@@ -1717,20 +1737,21 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
               {missingHere}
               {h ? (() => {
                 const defaultHeader = () => (
-                  <header className="hs-pane-title">
+                  <SessionTitle>
                     <span className={`hs-dot ${hostedState(h)}`} aria-label={STATE_LABEL[hostedState(h)]}/>
                     <AgentMark profile={h.harness?.profile || h.meta.profile || ''}/>
-                    <strong>{sessionLabel(h)}</strong>
+                    <strong title={sessionLabel(h)}>{sessionLabel(h)}</strong>
                     <span title={h.cwd}>{h.cwd}</span>
                     <ProgramLine hosted={h} compact/>
                     <div className="hs-pane-tools">
-                      <Button variant="ghost" size="xs" icon={<GitCompare size={13}/>} {...sideButton('changes', side === 'changes' && isFocused)} title="This session's git work tree: branch, commits, uncommitted work and diffs (read only)">Changes</Button>
-                      <Button variant="ghost" size="xs" icon={<Brain size={13}/>} {...sideButton('documents', side === 'documents' && isFocused)} title="The memory notes of this session's folder, then its CLAUDE.md, AGENTS.md, rules, plans and skills">Memory</Button>
-                      <Button variant="ghost" size="xs" icon={<IdCard size={13}/>} {...sideButton('profile', stats && isFocused)} title="The profile this session was started with, and its usage: tokens, context size, tools and skills">Profile</Button>
+                      <ViewSwitchPlace/>
+                      <Button variant="ghost" size="xs" icon={<GitCompare size={13}/>} {...sideButton('changes', side === 'changes' && isFocused)} aria-label="Changes" title="Changes: this session's git work tree, with its branch, commits, uncommitted work and diffs (read only)"><span className="hs-tool-label">Changes</span></Button>
+                      <Button variant="ghost" size="xs" icon={<Brain size={13}/>} {...sideButton('documents', side === 'documents' && isFocused)} aria-label="Memory" title="Memory: the notes of this session's folder, then its CLAUDE.md, AGENTS.md, rules, plans and skills"><span className="hs-tool-label">Memory</span></Button>
+                      <Button variant="ghost" size="xs" icon={<IdCard size={13}/>} {...sideButton('profile', stats && isFocused)} aria-label="Profile" title="Profile: what this session was started with, and its usage: tokens, context size, tools and skills"><span className="hs-tool-label">Profile</span></Button>
                       {paneTools?.({ leafId: node.id, multiPane, controller })}
                       <PaneMenu/>
                     </div>
-                  </header>
+                  </SessionTitle>
                 );
                 // An install's own terminal (MCR-281): what it does, then the start it was for
                 const target = h.meta.install ? installFor[h.id] : undefined;
@@ -1747,7 +1768,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                     onInstall={id => void runInstall(id, again)} onStart={launchable(again) ? () => startAgain(again) : undefined} onStartAnyway={launchable(again) ? () => startAgain(again, false) : undefined}/>
                   : null;
                 return (
-                  <>
+                  <ViewSwitchScope>
                     {!parked && (sessionHeaderOverride
                       ? sessionHeaderOverride({ session: h, leafId: node.id, multiPane, isFocused, statsOpen: stats && isFocused, toggleStats: () => showSide(stats && isFocused ? '' : 'profile'), changesOpen: side === 'changes' && isFocused, toggleChanges: () => showSide(side === 'changes' && isFocused ? '' : 'changes'), documentsOpen: side === 'documents' && isFocused, toggleDocuments: () => showSide(side === 'documents' && isFocused ? '' : 'documents'), controller, defaultRender: defaultHeader })
                       : defaultHeader())}
@@ -1773,7 +1794,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                         {!parked && side === 'documents' && isFocused && <DocumentsPane folder={h.cwd} active={active}/>}
                       </>}
                     </PaneBody>
-                  </>
+                  </ViewSwitchScope>
                 );
               })() : pluginPane && node.item ? (
                 <>

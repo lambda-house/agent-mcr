@@ -153,7 +153,12 @@ it("links the short forms of a session's own folder in its Conversation view, an
   try {
     await act(async () => root.render(<LiveWorkspace active recentDirectories={[]} sessionAccess/>)); await flush();
     await act(async () => rows()[0].querySelector('button')!.click()); await flush();
-    await act(async () => byText('Conversation').click()); await flush();
+    // The switch is two icons in the pane's title, not a row above the terminal
+    const view = (name: string) => host.querySelector<HTMLButtonElement>(`.hs-pane-title .hs-pane-tools [aria-label="Session view"] button[aria-label="${name}"]`)!;
+    expect(host.querySelectorAll('[aria-label="Session view"]')).toHaveLength(1);
+    expect([view('Terminal').getAttribute('aria-pressed'), view('Conversation').getAttribute('aria-pressed')]).toEqual(['true', 'false']);
+    await act(async () => view('Conversation').click()); await flush();
+    expect([view('Terminal').getAttribute('aria-pressed'), view('Conversation').getAttribute('aria-pressed')]).toEqual(['false', 'true']);
     const link = () => host.querySelector<HTMLElement>('.hs-feed a');
     expect([link()?.textContent, link()?.title]).toEqual(['#88', 'https://github.test/o/repo/issues/88']);
     await act(async () => useReferenceLinks.getState().loaded({ settings: setting('https://github.test/o/moved') }));
@@ -2120,6 +2125,107 @@ describe('panes on the workbench layout', () => {
     await press(1, 'Changes');
     expect(pressed('Changes')).toEqual(['false', 'false']);
     expect(localStorage.getItem('hs-side')).toBe('');
+  });
+
+  describe('the Terminal and Conversation switch in a title (MCR-530)', () => {
+    const chat = (id: string, title: string, started: number): Hosted => {
+      const h = { ...running, id, title, started };
+      return { ...h, harness: { ...withReport(h, 'done', '').harness!, agentSession: `c-${id}`, attention: null } };
+    };
+    const titles = () => [...host.querySelectorAll<HTMLElement>('.hs-pane-title:not(.hs-pane-title--empty)')];
+    const SWITCH = '[aria-label="Session view"]';
+    const view = (within: Element, name: string) => within.querySelector<HTMLButtonElement>(`${SWITCH} button[aria-label="${name}"]`)!;
+    const open = async (...sessions: Hosted[]) => {
+      vi.mocked(harnessApi.list).mockResolvedValue(sessions);
+      await act(async () => root.render(<LiveWorkspace active recentDirectories={[]} sessionAccess/>)); await flush();
+      for (const h of sessions) { await act(async () => row(h.title).click()); await flush(); }
+    };
+    let readable = true;
+    beforeEach(() => {
+      readable = true;
+      mockIPC((command, args) => {
+        if (command !== 'live_conversation' || !readable) throw new Error(command);
+        const { sessionId, provider, id } = args as Record<string, string>;
+        return { sessionId, provider, id, revision: 'r', reset: true, hasOlder: false, hasNewer: false, events: [{ seq: 1, at: '', kind: 'assistant', text: `Said in ${id}`, tool: null, truncated: false, fact: null }] };
+      });
+    });
+    afterEach(() => clearMocks());
+
+    it('is each pane\'s own with two panes: a click acts on the session of its title', async () => {
+      await open(chat('r1', 'First chat', 2), chat('r2', 'Second chat', 3));
+      await act(async () => button('Two columns').click()); await flush();
+      expect(titles()).toHaveLength(2);
+      expect(titles().map(t => t.querySelectorAll(SWITCH).length)).toEqual([1, 1]);
+      expect(host.querySelectorAll(SWITCH)).toHaveLength(2);
+      const reading = () => titles().map(t => view(t, 'Conversation').getAttribute('aria-pressed'));
+      const feeds = () => titles().map(t => t.closest('.hs-pane')!.querySelector('.hs-feed')?.textContent ?? '');
+      const ids = shown();
+      await act(async () => view(titles()[1], 'Conversation').click()); await flush();
+      expect(reading()).toEqual(['false', 'true']);
+      expect(feeds()[0]).toBe('');
+      expect(feeds()[1]).toContain(`Said in c-${ids[1]}`);
+      await act(async () => view(titles()[0], 'Conversation').click()); await flush();
+      expect(reading()).toEqual(['true', 'true']);
+      expect(feeds()[0]).toContain(`Said in c-${ids[0]}`);
+      await act(async () => view(titles()[1], 'Terminal').click()); await flush();
+      expect(reading()).toEqual(['true', 'false']);
+    });
+
+    it('is a row above the terminal under a plugin\'s own title, and moves to the title without mounting the terminal again', async () => {
+      const own = createPlugin({ id: 'mcr-530-own', name: 'Own title', setup(api) { api.overrideComponent('live:session-header', () => <header data-own-title/>); } });
+      const wraps = createPlugin({ id: 'mcr-530-wraps', name: 'Wrapped title', setup(api) { api.overrideComponent('live:session-header', ({ defaultRender }) => <div data-wrapped-title>{defaultRender()}</div>); } });
+      try {
+        pluginRegistry.register(own);
+        await open(chat('r1', 'First chat', 2));
+        expect(host.querySelector('[data-own-title]')).not.toBeNull();
+        expect(host.querySelectorAll(SWITCH)).toHaveLength(1);
+        expect(host.querySelector(`.hs-live-session > ${SWITCH}`)).not.toBeNull();
+        const terminal = host.querySelector('[data-terminal="r1"]');
+        const before = [mounts.length, unmounts.length];
+        // The place appears: Agent MCR's own title, then one a plugin draws around it
+        for (const title of ['.hs-pane > .hs-pane-title', '[data-wrapped-title] > .hs-pane-title']) {
+          await act(async () => { pluginRegistry.unregister('mcr-530-own'); if (title.startsWith('[')) pluginRegistry.register(wraps); }); await flush();
+          expect(host.querySelectorAll(SWITCH)).toHaveLength(1);
+          expect(host.querySelector(`${title} ${SWITCH}`)).not.toBeNull();
+          expect(host.querySelector('[data-terminal="r1"]')).toBe(terminal);
+          expect([mounts.length, unmounts.length]).toEqual(before);
+        }
+        // And goes again
+        await act(async () => { pluginRegistry.unregister('mcr-530-wraps'); pluginRegistry.register(own); }); await flush();
+        expect(host.querySelector(`.hs-live-session > ${SWITCH}`)).not.toBeNull();
+        expect(host.querySelector('[data-terminal="r1"]')).toBe(terminal);
+        expect([mounts.length, unmounts.length]).toEqual(before);
+      } finally {
+        await act(async () => { pluginRegistry.unregister('mcr-530-own'); pluginRegistry.unregister('mcr-530-wraps'); });
+      }
+    });
+
+    it('says in the title that a transcript cannot be read, by an icon that has the words', async () => {
+      readable = false;
+      await open(chat('r1', 'First chat', 2));
+      await act(async () => view(titles()[0], 'Conversation').click()); await flush();
+      const status = titles()[0].querySelector<HTMLElement>(`${SWITCH} [role="status"]`)!;
+      expect([status.title, status.textContent]).toEqual(['Transcript unavailable', 'Transcript unavailable']);
+      expect(status.querySelector('svg')).not.toBeNull();
+    });
+
+    it('shows the side panes\' buttons as icons in a narrow title, each still named', async () => {
+      let width = 900;
+      vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockImplementation(() => width);
+      await open(chat('r1', 'First chat', 2));
+      const narrow = async (px: number) => { width = px; await act(async () => resizes.forEach(notify => notify())); return titles()[0].classList.contains('narrow'); };
+      expect(titles()[0].classList.contains('narrow')).toBe(false);
+      expect(await narrow(560)).toBe(true);
+      expect(titles()[0].querySelector('strong')?.title).toBe('First chat');
+      for (const name of ['Changes', 'Memory', 'Profile']) {
+        const tool = titles()[0].querySelector<HTMLButtonElement>(`button[aria-label="${name}"]`)!;
+        expect(tool.title.startsWith(`${name}: `)).toBe(true);
+        expect(tool.querySelector('.hs-tool-label')?.textContent).toBe(name);
+      }
+      // Not laid out: it stays as it was
+      expect(await narrow(0)).toBe(true);
+      expect(await narrow(561)).toBe(false);
+    });
   });
 
   it('opens the session asked about a selection beside the one asked in, only an agent\'s offering it (MCR-125 S1)', async () => {

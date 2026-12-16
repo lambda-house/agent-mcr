@@ -44,7 +44,7 @@ function show(changes: Partial<Tracked> = {}, id = 'one', granted = true, linked
 const editor = () => host.querySelector<HTMLTextAreaElement>('.hs-composer textarea')!;
 const pty = () => host.querySelector<HTMLTextAreaElement>('.pty')!;
 function click(label: string) {
-  const button = [...host.querySelectorAll('button')].find(el => el.textContent === label)!;
+  const button = [...host.querySelectorAll('button')].find(el => (el.getAttribute('aria-label') ?? el.textContent) === label)!;
   act(() => button.click());
 }
 async function open() {

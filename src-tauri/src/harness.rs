@@ -1301,14 +1301,28 @@ fn row_marked(screen: &vt100::Screen, row: u16, cols: u16) -> String {
 }
 
 fn screen_text_with(bytes: &[u8], rows: u16, cols: u16, lines: usize, marked: bool) -> String {
+    // A proof reads what is on screen now, never history: an empty frame
+    // scrolled away proves nothing about the box (MCR-355 review r1, P2)
+    text_of(terminal(bytes, rows, cols).screen_mut(), rows, cols, lines, marked, !marked)
+}
+
+/// What `screen_text` gives, and the same of the visible rows alone, for a
+/// check that asks what is on screen now (`Harness::screen_now`, MCR-309)
+fn screen_text_now(bytes: &[u8], rows: u16, cols: u16, lines: usize) -> [String; 2] {
+    let mut parser = terminal(bytes, rows, cols);
+    [true, false].map(|history| text_of(parser.screen_mut(), rows, cols, lines, false, history))
+}
+
+fn terminal(bytes: &[u8], rows: u16, cols: u16) -> vt100::Parser {
     let size = |n: u16| core::num::NonZeroU16::new(n.max(1)).unwrap_or(core::num::NonZeroU16::MIN);
     let mut parser = vt100::Parser::new(size(rows), size(cols), 5000);
     parser.process(bytes);
-    let screen = parser.screen_mut();
+    parser
+}
+
+fn text_of(screen: &mut vt100::Screen, rows: u16, cols: u16, lines: usize, marked: bool, history: bool) -> String {
     let mut text: Vec<String> = Vec::new();
-    // A proof reads what is on screen now, never history: an empty frame
-    // scrolled away proves nothing about the box (MCR-355 review r1, P2)
-    let top = if marked { 0 } else {
+    let top = if !history { 0 } else {
         screen.set_scrollback(usize::MAX);
         screen.scrollback()
     };
@@ -7835,11 +7849,11 @@ impl Harness {
     /// else whether it is there with text in it, from one read of the screen.
     fn input_box(&self, session: &str) -> BoxSeen {
         let profile = lock(&self.store).sessions.get(session).map(|t| t.profile.clone()).unwrap_or_default();
-        let Some(text) = self.screen(session) else { return BoxSeen::NotFound };
+        let Ok(now) = self.screen_now(session, LOOK_LINES) else { return BoxSeen::NotFound };
         let agent = adapter(&profile);
-        if agent.input_box(&text) {
+        if now.iter().all(|text| agent.input_box(text)) {
             BoxSeen::Ready
-        } else if agent.input_box_with_text(&text) {
+        } else if now.iter().all(|text| agent.input_box_with_text(text)) {
             BoxSeen::WithText
         } else {
             BoxSeen::NotFound
@@ -8065,7 +8079,7 @@ impl Harness {
     /// read, which says neither (MCR-362).
     fn at_prompt(&self, session: &str) -> Option<bool> {
         let profile = lock(&self.store).sessions.get(session).map(|t| t.profile.clone()).unwrap_or_default();
-        self.screen_read(session, 14).ok().map(|text| adapter(&profile).at_prompt(&text))
+        self.screen_now(session, 14).ok().map(|now| now.iter().all(|text| adapter(&profile).at_prompt(text)))
     }
 
     /// Deliver the next queued task if the session is ready for one.
@@ -10138,51 +10152,55 @@ impl Harness {
         }
     }
 
-    /// The last lines of a session's screen.
-    fn screen(&self, id: &str) -> Option<String> {
-        self.screen_lines(id, LOOK_LINES)
-    }
-
-    fn screen_lines(&self, id: &str, lines: usize) -> Option<String> {
-        self.screen_read(id, lines).ok()
-    }
-
-    /// `screen_lines`, keeping a failed read apart from a screen: a caller
-    /// that would take "nothing found" as an answer asks this (MCR-362).
+    /// The last lines of a session's screen, history included. A failed read
+    /// is kept apart from a screen: a caller that would take "nothing found"
+    /// as an answer asks for it (MCR-362).
     fn screen_read(&self, id: &str, lines: usize) -> Result<String, String> {
         #[cfg(test)]
-        {
-            let during = lock(&self.on_screen).take();
-            if let Some(during) = during {
-                during(self);
-            }
-        }
-        #[cfg(test)]
-        if let Some(text) = lock(&self.shown).get(id) {
-            return Ok(text.clone());
+        if let Some(text) = self.test_screen(id) {
+            return Ok(text);
         }
         self.read_terminal(id, lines)
     }
 
+    /// What a check that something is on screen now must hold on (MCR-309):
+    /// `screen_read`'s text and the visible rows alone, from one snapshot.
+    /// Both, always: a box in the history has scrolled out of view, and what
+    /// the history refuses (`qwen_box_text` takes its widest line) stays refused.
+    fn screen_now(&self, id: &str, lines: usize) -> Result<[String; 2], String> {
+        #[cfg(test)]
+        if let Some(text) = self.test_screen(id) {
+            return Ok([text.clone(), text]);
+        }
+        let (bytes, rows, cols) = self.sized_snapshot(id)?;
+        Ok(screen_text_now(&bytes, rows, cols, lines))
+    }
+
+    /// A test's screen (`shown`), after what it lets happen during the read
+    #[cfg(test)]
+    fn test_screen(&self, id: &str) -> Option<String> {
+        let during = lock(&self.on_screen).take();
+        if let Some(during) = during {
+            during(self);
+        }
+        lock(&self.shown).get(id).cloned()
+    }
+
     /// The screen an empty input box is proved on (`Adapter::empty_input_box`).
     /// For an agent that draws its placeholder faint (`Signals::faint_placeholder`,
-    /// MCR-355): `marked_box_screen`, else as `screen`. A test's screen is
+    /// MCR-355): `marked_box_screen`, else `screen_now`'s text when the
+    /// visible rows alone prove the box too (MCR-309). A test's screen is
     /// taken as it is (it is written marked), unless `shown_stale` holds it.
     /// With the runner's `inputMark` the proof was taken at, for a write that
     /// may go only onto that input (`type_into_at`)
     fn box_screen_at(&self, id: &str, profile: &str) -> Option<(String, Option<u64>)> {
         if !adapter(profile).faint_placeholder() {
-            return self.screen(id).map(|text| (text, None));
+            let [text, visible] = self.screen_now(id, LOOK_LINES).ok()?;
+            return adapter(profile).empty_input_box(&visible).then_some((text, None));
         }
         #[cfg(test)]
-        {
-            let during = lock(&self.on_screen).take();
-            if let Some(during) = during {
-                during(self);
-            }
-            if let Some(text) = lock(&self.shown).get(id) {
-                return (!lock(&self.shown_stale).contains(id)).then(|| (text.clone(), lock(&self.shown_mark).get(id).copied()));
-            }
+        if let Some(text) = self.test_screen(id) {
+            return (!lock(&self.shown_stale).contains(id)).then(|| (text, lock(&self.shown_mark).get(id).copied()));
         }
         self.marked_box_screen(id, profile).ok().flatten().map(|(text, mark)| (text, Some(mark)))
     }
@@ -10482,7 +10500,7 @@ impl Harness {
 
     /// A session's scrollback from the runner, counted (MCR-330).
     fn snapshot(&self, id: &str) -> Result<Vec<u8>, String> {
-        // A test's screen stands in for the runner's here too, as in `screen_lines`
+        // A test's screen stands in for the runner's here too, as in `screen_read`
         #[cfg(test)]
         if let Some(text) = lock(&self.shown).get(id) {
             return Ok(text.clone().into_bytes());
@@ -10493,11 +10511,17 @@ impl Harness {
     }
 
     fn read_terminal(&self, id: &str, lines: usize) -> Result<String, String> {
+        let (bytes, rows, cols) = self.sized_snapshot(id)?;
+        Ok(screen_text(&bytes, rows, cols, lines.clamp(1, 2000)))
+    }
+
+    /// A session's scrollback and its terminal's rows and columns.
+    fn sized_snapshot(&self, id: &str) -> Result<(Vec<u8>, u16, u16), String> {
         // The size is the runner's, which the full row copies unchanged: a
         // screen read builds no session list (MCR-333)
         let info = self.runner_sessions()?.into_iter().find(|s| s["id"] == id).ok_or_else(|| format!("No session {id}"))?;
         let bytes = self.snapshot(id)?;
-        Ok(screen_text(&bytes, info["rows"].as_u64().unwrap_or(32) as u16, info["cols"].as_u64().unwrap_or(120) as u16, lines.clamp(1, 2000)))
+        Ok((bytes, info["rows"].as_u64().unwrap_or(32) as u16, info["cols"].as_u64().unwrap_or(120) as u16))
     }
 
     /// A request from the app as `handle` serves it, entering now
@@ -28737,6 +28761,156 @@ mod tests {
         // No runner: no screen
         assert_eq!(h.box_screen_at("drawn", "codex").map(|(text, _)| text), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Idle screens with an empty input box as recorded (the agents' own
+    /// tests hold the same frames), drawn for a terminal `cols` wide.
+    #[cfg(unix)]
+    fn idle_frame(profile: &str, cols: usize) -> String {
+        let rule = "\u{2500}".repeat(cols);
+        match profile {
+            "claude" => format!("{rule}\r\n\u{276f}\r\n{rule}\r\n  \u{23f5}\u{23f5} auto mode on (shift+tab to cycle)"),
+            "codex" => format!("{rule}\r\n\u{203a} Ask Codex to do anything\r\n{rule}\r\n  GPT-6.2-Astra high \u{b7} ~/work/repo\r\n  \u{2190} for agents \u{b7} ? for shortcuts"),
+            "qwen" => format!("{rule}\r\n>   Type your message or @path/to/file\r\n{rule}\r\n  \u{279c} my-app \u{b7} git:(main) \u{b7} qwen4-max high \u{b7} 1.0m Context 36.6% used\r\n  auto-accept edits (shift + tab to cycle)"),
+            _ => "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\r\n? for shortcuts  auto \u{b7} Gemini".into(),
+        }
+    }
+
+    /// What the checks of a session's input box say over terminal bytes the
+    /// runner serves at this size (MCR-309): the click's look, the look that
+    /// ends a stale hold, `at_prompt`, and whether the timer ended an old hold.
+    #[cfg(unix)]
+    fn box_checks(profile: &str, rows: u16, cols: u16, bytes: &str) -> (&'static str, bool, bool, bool) {
+        let dir = socket_test_dir("mcr-309-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let row = json!({"id": "s", "cwd": "/tmp", "rows": rows, "cols": cols, "meta": {"profile": profile}});
+        let (_, server) = list_runner(&dir, Arc::new(Mutex::new(vec![row])), Box::leak(bytes.as_bytes().to_vec().into_boxed_slice()));
+        let h = Harness::open(&dir);
+        h.update(|s| {
+            s.sessions.insert("s".into(), Tracked { profile: profile.into(), state: "unknown".into(), draft: true, typed: now_ms() - DRAFT_CHECK_MS, ..Tracked::default() });
+        });
+        let click = match h.input_box("s") {
+            BoxSeen::Ready => "ready",
+            BoxSeen::WithText => "text",
+            BoxSeen::NotFound => "none",
+        };
+        let empty = matches!(h.empty_box("s").0, BoxSeen::Ready);
+        let prompt = h.at_prompt("s").expect("the screen was read");
+        h.check_drafts();
+        let ended = !lock(&h.store).sessions["s"].draft;
+        let _ = Client::connect(&dir.join("runner.sock")).and_then(|mut c| c.call(json!({"op": "stop-test"})));
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        (click, empty, prompt, ended)
+    }
+
+    /// MCR-309: an input box that scrolled out of the window is not on
+    /// screen, whatever the window shows now: nothing, one line of other
+    /// output, or the lower half of the box. In each case the text read with
+    /// the history still holds the whole box, which is what passed before.
+    #[cfg(unix)]
+    #[test]
+    fn a_box_scrolled_out_of_the_window_passes_no_check() {
+        const ROWS: u16 = 10;
+        let mut passed = Vec::new();
+        for profile in ["claude", "codex", "qwen", "antigravity"] {
+            let frame = idle_frame(profile, 80);
+            let blank = format!("text\r\n{frame}{}", "\r\n".repeat(ROWS.into()));
+            let other = format!("text\r\n{frame}\r\nother output{}", "\r\n".repeat(ROWS as usize - 1));
+            let half = format!("text\r\n{frame}{}", "\r\n".repeat(ROWS as usize - 2));
+            // Qwen's box must be the last thing on the screen; Antigravity's marker is one line, with no half
+            let windows = match profile {
+                "qwen" => vec![("blank", blank), ("half", half)],
+                "antigravity" => vec![("blank", blank), ("other", other)],
+                _ => vec![("blank", blank), ("other", other), ("half", half)],
+            };
+            for (window, bytes) in windows {
+                let agent = adapter(profile);
+                let history = screen_text(bytes.as_bytes(), ROWS, 80, 14);
+                assert!(agent.input_box(&history) || agent.at_prompt(&history), "{profile}: the history holds the box: {history}");
+                let seen = box_checks(profile, ROWS, 80, &bytes);
+                if seen != ("none", false, false, false) {
+                    passed.push((profile, window, seen));
+                }
+            }
+        }
+        assert!(passed.is_empty(), "(the click, a stale hold, at_prompt, the hold ended): {passed:#?}");
+        // Text in a box that scrolled away is not "text in its input box" either (the refusal's wording)
+        for (profile, mark) in [("claude", "\u{276f}"), ("qwen", ">   Type your message or @path/to/file")] {
+            let typed = idle_frame(profile, 80).replace(mark, &format!("{} half a line", &mark[..mark.chars().next().unwrap().len_utf8()]));
+            assert_eq!(box_checks(profile, ROWS, 80, &typed).0, "text", "{profile}");
+            assert_eq!(box_checks(profile, ROWS, 80, &format!("{typed}{}", "\r\n".repeat(ROWS.into()))).0, "none", "{profile}");
+        }
+    }
+
+    /// MCR-309: a box in the window passes as before, below a long history,
+    /// in a window hardly taller than the box, and redrawn after a resize.
+    #[cfg(unix)]
+    #[test]
+    fn a_visible_box_passes_every_check_it_passed_before() {
+        // (the click's look, a stale hold's look, at_prompt, the hold ended); Codex's hold needs the
+        // runner's input mark (`marked_box_screen_needs_the_box_redrawn_after_the_last_input`)
+        for (profile, seen) in [("claude", ("ready", true, false, true)), ("codex", ("ready", false, true, false)), ("qwen", ("ready", true, true, false)), ("antigravity", ("none", false, true, false))] {
+            let history = "some output\r\n".repeat(60);
+            let frame = |cols| idle_frame(profile, cols);
+            let resized = |from, to| format!("{history}{}\x1b[2J\x1b[H{}", frame(from), frame(to));
+            for (what, rows, cols, bytes) in [
+                ("below its history", 24, 80, format!("{history}{}", frame(80))),
+                ("alone on a tall screen", 50, 80, frame(80)),
+                ("in a small window", 5, 80, format!("{history}{}", frame(80))),
+                ("after a resize to narrower", 8, 72, resized(100, 72)),
+                ("after a resize to wider", 30, 100, resized(72, 100)),
+            ] {
+                assert_eq!(box_checks(profile, rows, cols, &bytes), seen, "{profile} {what}");
+            }
+        }
+    }
+
+    /// MCR-309: the visible rows are asked as well as the text with the
+    /// history, never instead of it. What the history refuses (a line wider
+    /// than Qwen's rule, Antigravity's words for a running turn) stays
+    /// refused, although the window alone would pass.
+    #[cfg(unix)]
+    #[test]
+    fn what_the_history_refuses_stays_refused() {
+        for (profile, above) in [("qwen", "x".repeat(90)), ("antigravity", "esc to cancel".into())] {
+            let bytes = format!("{above}\r\n{}\x1b[K", idle_frame(profile, 80));
+            let rows = idle_frame(profile, 80).lines().count() as u16;
+            // (no cell is faint here: the marked screen is the window's plain text)
+            let window = screen_text_marked(bytes.as_bytes(), rows, 100, 40);
+            assert!(adapter(profile).at_prompt(&window), "{profile}: {window}");
+            assert_eq!(box_checks(profile, rows, 100, &bytes), ("none", false, false, false), "{profile}");
+        }
+    }
+
+    /// MCR-309, as the operator meets it: a cockpit click places nothing
+    /// when the box scrolled out of the target's window, and places the line
+    /// when it is there.
+    #[cfg(unix)]
+    #[test]
+    fn a_click_places_nothing_while_the_box_is_scrolled_out_of_the_window() {
+        let mut wrong = Vec::new();
+        for profile in ["claude", "codex", "qwen"] {
+            for (below, placed) in [(0, true), (12, false)] {
+                let (dir, h, stamp) = clickable("309-click");
+                std::fs::create_dir_all(&dir).unwrap();
+                h.update(|s| s.sessions.get_mut("ex").unwrap().profile = profile.into());
+                lock(&h.shown).remove("ex");
+                let bytes = format!("{}{}", idle_frame(profile, 80), "\r\n".repeat(below));
+                let row = json!({"id": "ex", "cwd": "/tmp", "rows": 10, "cols": 80, "meta": {"profile": profile}});
+                let (_, server) = list_runner(&dir, Arc::new(Mutex::new(vec![row])), Box::leak(bytes.into_bytes().into_boxed_slice()));
+                let out = h.cockpit_act(None, "lead", "word", stamp, cockpit::Act::Place);
+                let expected = if placed { Ok(json!({"placed": "ex"})) } else { Err(format!("Refused: {BOX_NOT_FOUND}.")) };
+                let typed = (typed_so_far(&h).len(), lock(&h.store).sessions["ex"].draft);
+                if out != expected || typed != (usize::from(placed), placed) {
+                    wrong.push((profile, below, out, typed));
+                }
+                let _ = Client::connect(&dir.join("runner.sock")).and_then(|mut c| c.call(json!({"op": "stop-test"})));
+                server.join().unwrap();
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+        assert!(wrong.is_empty(), "(agent, blank rows below the box, the click, writes and hold): {wrong:#?}");
     }
 
     /// MCR-333: list builds are counted per call site, through `session` too.
