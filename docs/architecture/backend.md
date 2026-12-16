@@ -7,6 +7,7 @@ Rust backend provides Tauri commands:
 - `pick_directory` / `export_file` - Native folder picker (Live: a folder to start sessions in) and save dialog, opened from Rust (the JS dialog plugin isn't exposed)
 - `get_file_info` - File metadata
 - `open_external` - Opens http/https/mailto links in the default browser (opener plugin, Rust-side only)
+- `terminal_fonts` - Installed monospaced font families (`fonts.rs`; names only)
 - `app_counters` - The app process's own counts for the bench (`app_counters.rs`, MCR-155; see the All session stats popover under Tools between sessions)
 - `localfile://` protocol - Serves images referenced by documents (`convertFileSrc(path, 'localfile')` in the frontend)
 

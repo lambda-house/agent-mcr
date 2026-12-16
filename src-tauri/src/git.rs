@@ -577,7 +577,7 @@ impl Places {
     fn take(&'static self) -> io::Result<Place> {
         use std::sync::atomic::Ordering::SeqCst;
         self.taken
-            .fetch_update(SeqCst, SeqCst, |taken| (taken < self.limit).then_some(taken + 1))
+            .try_update(SeqCst, SeqCst, |taken| (taken < self.limit).then_some(taken + 1))
             .map(|_| Place(self))
             .map_err(|_| {
                 io::Error::other(
