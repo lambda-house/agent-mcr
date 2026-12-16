@@ -38,7 +38,7 @@ it.each(['claude', 'codex'] as const)('expands inert %s activity with independen
   const session = { id: 'pty', harness: { profile: provider, agentSession: 'a' } } as Hosted;
   const click = async (label: string) => {
     await act(async () => host.querySelectorAll('button').forEach(b => {
-      if (b.textContent?.includes(label)) b.click();
+      if (b.textContent?.includes(label) || b.getAttribute('aria-label') === label) b.click();
     }));
   };
   try {
@@ -124,7 +124,7 @@ it.each(['A', 'B'])('shows every unmatched command when %s returns first and pre
       {() => null}
     </LiveSession>));
     await act(async () => host.querySelectorAll('button').forEach(b => {
-      if (b.textContent === 'Conversation') b.click();
+      if (b.getAttribute('aria-label') === 'Conversation') b.click();
     }));
     expect(host.textContent).toContain('1 command requested');
     expect(host.textContent).toContain('1 command with a result');
