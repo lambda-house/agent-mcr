@@ -8,9 +8,9 @@
 //! fish), from `/`, and prints its PATH after a fresh nonce. Its startup
 //! files are where installers add to PATH, so that is the PATH a session
 //! sees. Everything after that happens here, without a shell: the first
-//! `claude`, `codex`, `qwen` and `agy` that are executable files on that PATH, then
-//! `--version` of those that are on by default (`versioned`: an optional
-//! harness's program is found and never run), from which only a version number is kept. A session's line is
+//! executable file on that PATH for each program of `AGENTS`, then
+//! `--version` of those whose envelope allows it (`versioned`; another
+//! program is found and never run), from which only a version number is kept. A session's line is
 //! `exec <agent> …`: no shell's `exec` runs an alias, and only zsh's runs a
 //! shell function (tried on 30 Nov 2026 in scratch shells: zsh 5.9, bash
 //! 3.2, sh), so a function counts as found only when the shell is zsh.

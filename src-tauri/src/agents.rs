@@ -2379,7 +2379,7 @@ impl Adapter for Qwen {
     // draft a digit key made answering a prompt to `check_drafts`, which ends
     // it only when `empty_input_box` proves an empty box — a proof the survey
     // line (up for hours) or a suggestion drawn in the box often defeats. With
-    // false, `answered` clears that draft; a hold ends at Enter or Ctrl+C only
+    // false, `answered` clears that draft; a hold ends at Enter, Ctrl+C or Clear hold only
     fn input_box_with_text(&self, screen: &str) -> bool {
         qwen_input_box_with_text(screen)
     }

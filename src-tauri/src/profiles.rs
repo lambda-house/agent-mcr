@@ -3,9 +3,9 @@
 //! it: inference, permissions, tools, context, the role's contract and limits.
 //! Its id is `<role>@<variant>`.
 //!
-//! P1 (this module): the type, the loader, validation, levels and the facts
-//! the tools show. Nothing is launched from a profile yet (P2), and nothing
-//! here reads transcripts (usage facts are P4).
+//! This module: the type, the loader, validation, levels, the pinned
+//! versions a launch and a restart use, and the facts the tools show.
+//! Nothing here reads transcripts: usage (`tokens_soft`) is not built.
 //!
 //! Profiles come from the roles file only (MCR-400, `roles.rs`): each role
 //! of `<config dir>/roles.yaml` is expanded into a profile, and the compiled
@@ -348,7 +348,7 @@ pub struct Contract {
 pub struct Limits {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_executors: Option<u32>,
-    /// A soft cap that never interrupts; measured from P4 on
+    /// A soft cap that never interrupts; nothing measures it yet
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens_soft: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -419,7 +419,7 @@ impl AgentProfile {
     }
 }
 
-/// What a session records of the profile it was launched with (P2 sets it).
+/// What a session records of the profile it was launched with (the harness sets it).
 /// Stored in the harness's state, so it takes what a later build wrote: the
 /// role is text, not `Role` (a later build may know more roles), and missing
 /// fields are empty (review 16715 M2)
@@ -627,7 +627,7 @@ pub(crate) fn shown(s: &str) -> bool {
     !s.chars().any(|c| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'))
 }
 
-/// A tool rule becomes one argv word in P2, also on Windows (`cmd_line`)
+/// A tool rule becomes one argv word, also on Windows (`cmd_line`)
 fn tool_rule(s: &str) -> bool {
     !s.is_empty() && s.chars().count() <= MAX_ITEM && shown(s) && !s.starts_with('-') && !s.contains(['"', '%', '\''])
 }
@@ -642,7 +642,7 @@ fn list(field: &str, items: &[String], max: usize, ok: impl Fn(&str) -> bool) ->
     }
 }
 
-/// The ceiling and every rule of 16639/16647/16651 that P1 can check without
+/// The ceiling and every rule of 16639/16647/16651 that can be checked without
 /// launching. The first fault is returned, with the field it is in.
 pub fn check(p: &AgentProfile, origin: Origin) -> Result<(), String> {
     // Identity
@@ -1496,7 +1496,7 @@ pub fn list_tool(config_dir: &Path, args: &Value) -> Result<Value, String> {
 /// What a session shows of its profile, from the harness's own record of it
 /// (`h` is a session's `harness` object): never from what the agent says.
 /// `profile` stays the adapter id it always was; `agentProfile` is the
-/// profile it was launched with (none before P2: bare); `part` is the free
+/// profile it was launched with (none: bare); `part` is the free
 /// text that was the role.
 /// `root`: the runner says this is the root Supervisor (`meta.role`). Without a
 /// profile it is a bare Supervisor: role kind `supervisor`, and `reduced` when

@@ -104,10 +104,6 @@ pub(crate) fn endpoint_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= MAX_ID && s.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit()) && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
-/// A model id an endpoint serves: what Ollama, llama.cpp and Hugging Face
-/// name them (`qwen3:8b`, `org/model-7B.gguf`, `hf.co/x/y:Q4_K_M`). One
-/// argv word on every system: no space, quote or `%`; never starting with
-/// `-`, so a CLI never takes it for an option (review of 66d756c, P2 8)
 /// Whether text holds what OpenCode 2.4.5 replaces in its config before it
 /// reads it: `{env:NAME}` with a variable, `{file:path}` with a file's
 /// content (review of 0800a02, P1). Asked of the whole config a launch
@@ -125,6 +121,10 @@ pub(crate) fn substitutes(text: &str) -> bool {
     })
 }
 
+/// A model id an endpoint serves: what Ollama, llama.cpp and Hugging Face
+/// name them (`qwen3:8b`, `org/model-7B.gguf`, `hf.co/x/y:Q4_K_M`). One
+/// argv word on every system: no space, quote or `%`; never starting with
+/// `-`, so a CLI never takes it for an option (review of 66d756c, P2 8)
 pub(crate) fn model_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= MAX_MODEL_ID && !s.starts_with('-') && s.chars().all(|c| c.is_ascii_alphanumeric() || "._:/@-".contains(c))
 }

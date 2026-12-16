@@ -870,14 +870,6 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const shownIds = useMemo(() => new Set(shownHosted.map(h => h.id)), [shownHosted]);
 
   /**
-   * Starts a session. A Claude Code, Codex or Qwen Code start asks first whether its
-   * program is there (MCR-281): if the check found it nowhere, the install
-   * panel opens in the focused pane in place of a session that would die
-   * with 127. A plugin's start gets an error that names the agent instead.
-   * The check runs in the folder the session is for; `check` false (Start
-   * anyway) starts without it, and the backstop after the exit stays.
-   */
-  /**
    * Whether the running service starts `p` (or resumes `res`) with this build's line, asked when the
    * start is sent (MCR-406 review r4). A current service does; an older one that outlived the update
    * starts only the bare agents it lists, never a role (it reads a role from its own files when it
@@ -893,6 +885,14 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     return bare(p);
   };
   const notOffered = (what: string) => `${agentShort(what)} is not started by the running harness service, which is from an earlier build. ${LEGACY_SERVICE_HINT}`;
+  /**
+   * Starts a session. A Claude Code, Codex or Qwen Code start asks first whether its
+   * program is there (MCR-281): if the check found it nowhere, the install
+   * panel opens in the focused pane in place of a session that would die
+   * with 127. A plugin's start gets an error that names the agent instead.
+   * The check runs in the folder the session is for; `check` false (Start
+   * anyway) starts without it, and the backstop after the exit stays.
+   */
   const start = async (overrideProfile?: string, overrideCwd?: string, overrideResume?: string, from: 'app' | 'plugin' = 'app', check = true, plan?: boolean, resumeAgent?: string, expectAgent?: string, onto?: OnBranch) => {
     const p = overrideProfile ?? profile;
     const dir = overrideCwd ?? cwd;

@@ -412,9 +412,9 @@ struct LaunchChoices {
 /// every agent and its role's Supervisor. Of those, only an agent it starts
 /// with this build's line: not Antigravity in `auto`, which this build starts
 /// in `accept-edits` (review r2, 2); no role, since that service reads a
-/// role from its own files when it starts it; and a new Supervisor only on an
-/// agent this build gives the seat (review r5). All return once the service
-/// is this build's
+/// role from its own files when it starts it; and no new Supervisor, which
+/// that service would start bare (review r8). All return once the service is
+/// this build's
 fn launch_choices(settings: &Value, role_agent: Option<String>, picker: Vec<Value>) -> LaunchChoices {
     // Its `supervisorProfile` marks an older service; what it names is not offered (review r8)
     if settings.get("supervisorProfile").is_none() {

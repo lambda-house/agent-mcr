@@ -15,15 +15,15 @@
 //! the `plugin` argument, which serves no tools to an `agy` this harness
 //! does not host.
 //!
-//! No `PreToolUse` hook: Antigravity requires a `decision` on its stdout,
-//! and `--harness-hook` prints nothing and never decides a request (D6). No
+//! No `PreToolUse` hook: that event decides whether a tool runs, and
+//! `--harness-hook` prints nothing and never decides a request (D6). No
 //! memory server: a file installed once cannot follow the memory switch
 //! (MCR-246). No rules file: it would tell every unhosted `agy` that Agent
 //! MCR hosts it.
 //!
 //! Sources, read on 6 Dec 2026 (antigravity.google/docs: hooks, mcp,
-//! plugins, build-plugins). Nothing here has run against a real `agy`: the
-//! probe of MCR-319 confirms the shapes before a session relies on them.
+//! plugins, build-plugins). What a real `agy` did in the probe of 7 Dec 2026
+//! is in docs/architecture/antigravity.md; where the two differ, it holds.
 
 // Dormant until MCR-319's flip: nothing starts a session with the plugin yet
 #![allow(dead_code)]
@@ -205,10 +205,9 @@ pub fn installed(home: &Path) -> PathBuf {
 /// folder or a file it cannot read is `Foreign`, and so is a manifest of
 /// another name (review of the split slices 2-4, r1, 2). The hooks and the
 /// servers are compared as JSON values, not bytes, the manifest by its name
-/// and version: `agy plugin install` may write the files in a layout of its
-/// own, which only the probe shows. If it adds files of its own, the probe
-/// names them here; until then such a copy reads `Foreign`, the side on which
-/// Agent MCR offers nothing over it.
+/// and version. The probe (`agy` 1.5.25) saw `agy plugin install` copy the
+/// files byte for byte and add none; a version that adds one reads `Foreign`,
+/// the side on which Agent MCR offers nothing over it.
 ///
 /// The plugin's folder and its files are not read through a link that is
 /// there when they are looked at (no wall against a program of the same

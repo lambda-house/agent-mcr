@@ -54,11 +54,6 @@ export function clean(def: RoleDef): RoleDef {
   return { ...out, agent: def.agent };
 }
 
-/**
- * The role on another agent: what that agent cannot take is taken out, and
- * named. A mode it lacks becomes its first; a lead that delivers on an agent
- * with tool rules keeps the force-push denies
- */
 /** The modes a role may have on an agent: never plan (MCR-318) or auto (MCR-126 M8) for the Supervisor, which the file check refuses (review r12–r14) */
 export function roleModes(name: string, a: RoleAgent | undefined): string[] {
   // Never auto, for any role, until D18a (MCR-407); a service of this build leaves it out of `modes`, an older one still sends it
@@ -83,6 +78,11 @@ export function sameStep(name: string, mode: string, from: RoleAgent | undefined
   return offered.includes(mode) ? mode : undefined;
 }
 
+/**
+ * The role on another agent: what that agent cannot take is taken out, and
+ * named. A mode it lacks becomes its first; a lead that delivers on an agent
+ * with tool rules keeps the force-push denies
+ */
 export function onAgent(name: string, def: RoleDef, a: RoleAgent, endpoints: InferenceEndpoint[] = [], from?: RoleAgent): { def: RoleDef; cleared: string[] } {
   const cleared: string[] = [];
   const next: RoleDef = { ...def, agent: a.id, permissions: { ...def.permissions } };
