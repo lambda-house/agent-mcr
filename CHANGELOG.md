@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A Codex session that asks for your approval no longer shows as working, with no mark and no notice, when its hook did not report the request or an earlier request or another tool call hid it: Agent MCR now also goes by Codex's terminal title there (MCR-187).
 - In the Conversation view, web and mail links in messages open in the browser or mail app, on a click or with Enter. Hover a link to see its real address. Any other link stays plain text, and so does a bare name such as `README.md` or `example.com/page`. `MCR-417`, `#88`, `!42` and a commit hash open there too, as in a terminal, when Settings → Links names them for the session's folder. A message over 12,000 characters is cut, and there only links written as Markdown links open (MCR-506).
 - The session toolbar's Usage button is now Profile: its pane shows the profile the session was launched with (name, model and effort), with the session's Usage below it, and an open Usage pane comes back as Profile with Usage unfolded. The app-wide Live list and terminal attach counters moved to a new All session stats button left of Settings in the top bar (MCR-495).
 - Releases are now full GitHub releases, marked latest, no longer pre-releases titled "(preview)"; 202612.13.1 was changed to one by hand.
