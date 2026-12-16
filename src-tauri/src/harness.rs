@@ -6575,8 +6575,6 @@ impl Harness {
         Ok(())
     }
 
-    /// What a restart of `id` starts: read while the session still runs, so
-    /// a runner restart can resume it after its runner is gone.
     /// Where a session to restart ran (review of 35b7e39): its record's
     /// endpoint home, else the one its runner metadata carries
     /// (`endpointHome`, empty for none), written before the spawn, so a
@@ -6594,6 +6592,8 @@ impl Harness {
         }
     }
 
+    /// What a restart of `id` starts: read while the session still runs, so
+    /// a runner restart can resume it after its runner is gone.
     fn restart_plan(&self, id: &str, force: bool, refresh: bool) -> Result<Resume, String> {
         let old = self.session(id)?;
         let recorded = lock(&self.store).sessions.get(id).and_then(|t| t.agent_profile.clone());
@@ -11692,12 +11692,6 @@ fn reads_screen(untracked: bool, unsure: bool, sees_prompt: bool) -> bool {
     (untracked || unsure) && sees_prompt
 }
 
-/// Whether the harness must keep its hands off a session's input box
-/// (MCR-85): the operator has an unsent line there (`Tracked.draft`, the app's
-/// word), or a line ended less than `DRAFT_QUIET_MS` ago (emptied, and they
-/// may be starting it again; or sent, and the turn is about to start). A notice or a task typed then would be mixed
-/// into the operator's line and submitted with it. There is no time limit on
-/// a draft: typing into the line after all is what this is here to prevent.
 /// Whether a program's status query in session `id` is answered: only
 /// while the operator turned it on, in a running plain terminal of a profile
 /// this build knows (`agents::plain_terminal`), and not while the operator
@@ -11709,6 +11703,12 @@ fn answers_program_query(s: &Store, id: &str, now: u64) -> bool {
     s.program_query && s.sessions.get(id).is_some_and(|t| t.state != ENDED && crate::agents::plain_terminal(&t.profile) && !held(t, now))
 }
 
+/// Whether the harness must keep its hands off a session's input box
+/// (MCR-85): the operator has an unsent line there (`Tracked.draft`, the app's
+/// word), or a line ended less than `DRAFT_QUIET_MS` ago (emptied, and they
+/// may be starting it again; or sent, and the turn is about to start). A notice or a task typed then would be mixed
+/// into the operator's line and submitted with it. There is no time limit on
+/// a draft: typing into the line after all is what this is here to prevent.
 fn held(tracked: &Tracked, now: u64) -> bool {
     tracked.draft || now.saturating_sub(tracked.typed) < DRAFT_QUIET_MS
 }
