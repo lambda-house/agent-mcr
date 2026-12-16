@@ -4,7 +4,7 @@ This index and the files in `docs/architecture/` are for what the code cannot sa
 
 How to use it: read the index, then only the file for the code you touch. A change updates that file, in the same pull request, only when it changes a decision, a rule or a known limit; an ordinary fix adds nothing. Where a change makes a sentence false, delete the sentence, or correct it if it states a rule. A test holds each file to a size limit. Edge cases belong in tests, and history in commits and Jira. The overview for newcomers is `ARCHITECTURE.md` at the root; the harness design and its signed decisions are `docs/AGENT_HARNESS_DESIGN.md`.
 
-Some sections are one long paragraph from the old file (Codex sockets). Search them for the type, function or ticket you are changing.
+Some sections are one long paragraph from the old file (consent, build, runner). Search them for the type, function or ticket you are changing.
 
 ## Architecture
 

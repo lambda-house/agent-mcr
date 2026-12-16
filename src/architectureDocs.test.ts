@@ -14,7 +14,7 @@ const DIR = 'docs/architecture';
 const LIMITS: Record<string, number> = {
   'agent-contract.md': 13_312,
   'antigravity.md': 9_984,
-  'auto-mode.md': 24_320,
+  'auto-mode.md': 13_056,
   'backend.md': 5_376,
   'banner-hold.md': 8_960,
   'build.md': 18_176,
