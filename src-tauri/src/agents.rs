@@ -1931,7 +1931,7 @@ const CODEX_BARE: [&str; 4] = ["--sandbox", "workspace-write", "--ask-for-approv
 impl Codex {
     /// The question on the screen, as Codex words it.
     fn question_asked(&self, screen: &str) -> Option<String> {
-        asked(screen, |l| l.starts_with("Would you like to") || l.ends_with("needs your approval.") || l.starts_with("Do you trust") || l.starts_with("Trust this folder?") || l.starts_with("Hooks need review")).or_else(|| {
+        asked(screen, |l| l.starts_with("Would you like to") || l.starts_with("Do you want to approve network access to ") || l.ends_with("needs your approval.") || l.starts_with("Do you trust") || l.starts_with("Trust this folder?") || l.starts_with("Hooks need review")).or_else(|| {
             // The folder question at start (0.170 wording), whose answers may not be numbered
             if self.at_prompt(screen) {
                 return None;
@@ -1940,8 +1940,14 @@ impl Codex {
             if screen.contains("Hooks need review") && screen.contains("Trust all and continue") {
                 return Some("Hooks need review: Codex asks whether to trust the hooks it was started with".into());
             }
-            let trust = screen.lines().map(str::trim).find(|l| l.starts_with("Trust this folder?"))?;
-            Some(trust.chars().filter(|c| !c.is_control()).take(300).collect())
+            if let Some(trust) = screen.lines().map(str::trim).find(|l| l.starts_with("Trust this folder?")) {
+                return Some(trust.chars().filter(|c| !c.is_control()).take(300).collect());
+            }
+            // Other words, or a command so long that its question is above what
+            // was read: the footers only a dialog that waits has (0.177.4, MCR-187)
+            let footer = screen.lines().map(str::trim).rfind(|l| !l.is_empty())?;
+            let waits = footer.strip_prefix("Press enter to confirm or ").is_some_and(|l| l.contains(" to cancel")) || (footer.starts_with("enter to submit | ") && footer.ends_with("esc to cancel"));
+            waits.then(|| "Codex waits for your answer".into())
         })
     }
 
@@ -3477,6 +3483,17 @@ mod tests {
 
         let screen = "\u{2022} I will rebase first.\n\n  Would you like to run the following command?\n\n  Reason: the branch is behind\n\n  $ git rebase origin/main\n\n\u{203a} 1. Yes, proceed (y)\n  2. Yes, and don't ask again for commands that start with `git rebase` (p)\n  3. No, and tell Codex what to do differently (esc)\n";
         assert_eq!(codex.question(screen).as_deref(), Some("Would you like to run the following command? Reason: the branch is behind $ git rebase origin/main"));
+        // Network access, and dialogs known only by their footer (0.177.4, MCR-187)
+        assert_eq!(codex.question("  Do you want to approve network access to \"example.com\"?\n\n  Reason: network request blocked\n\n\u{203a} 1. Yes, just this once (y)\n").as_deref(), Some("Do you want to approve network access to \"example.com\"? Reason: network request blocked"));
+        for footer in ["Press enter to confirm or esc to cancel", "Press enter to confirm or esc to cancel or o to open thread", "enter to submit | esc to cancel", "enter to submit | f6 to decline | esc to cancel"] {
+            assert_eq!(codex.question(&format!("  print(41)\n\n\u{203a} 1. Yes\n  2. No\n\n  {footer}\n\n")).as_deref(), Some("Codex waits for your answer"), "{footer}");
+            assert_eq!(codex.question(&format!("\u{2022} It ends in:\n  {footer}\n\n\u{203a} Explain this codebase\n\n  ? for shortcuts")), None, "quoted above the input box");
+            assert_eq!(codex.question(&format!("\u{203a} Explain this codebase\n\n  ? for shortcuts\n\n  {footer}\n")), None, "below the input box: {footer}");
+        }
+        // Not an open question, nor a menu the person opened
+        for footer in ["enter submit   \u{2303}] skip   \u{21e7}\u{2192} main prompt", "Press enter to confirm or esc to go back"] {
+            assert_eq!(codex.question(&format!("  Second\n\n  \u{203a} 1. Yes\n    2. No\n\n  {footer}\n")), None, "{footer}");
+        }
         // Words the agent only quoted, with no answers under them, are not a prompt
         assert_eq!(codex.question("\u{2022} Earlier I asked: Would you like to run the following command?\n\n\u{203a} Explain this codebase\n\n  ? for shortcuts"), None);
         assert_eq!(codex.question("  Would you like to run the following command?\n  $ ls\n"), None);
