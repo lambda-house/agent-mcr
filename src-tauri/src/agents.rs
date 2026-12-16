@@ -3488,6 +3488,7 @@ mod tests {
         for footer in ["Press enter to confirm or esc to cancel", "Press enter to confirm or esc to cancel or o to open thread", "enter to submit | esc to cancel", "enter to submit | f6 to decline | esc to cancel"] {
             assert_eq!(codex.question(&format!("  print(41)\n\n\u{203a} 1. Yes\n  2. No\n\n  {footer}\n\n")).as_deref(), Some("Codex waits for your answer"), "{footer}");
             assert_eq!(codex.question(&format!("\u{2022} It ends in:\n  {footer}\n\n\u{203a} Explain this codebase\n\n  ? for shortcuts")), None, "quoted above the input box");
+            assert_eq!(codex.question(&format!("\u{203a} Explain this codebase\n\n  ? for shortcuts\n\n  {footer}\n")), None, "below the input box: {footer}");
         }
         // Not an open question, nor a menu the person opened
         for footer in ["enter submit   \u{2303}] skip   \u{21e7}\u{2192} main prompt", "Press enter to confirm or esc to go back"] {
