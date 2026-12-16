@@ -4,8 +4,9 @@
 //! data, and sends what sessions ask to post: as a bot, and only after the
 //! channel's policy or the operator allowed that exact text.
 //!
-//! The tokens live in the macOS Keychain and never leave this module: no
-//! status, tool result, log line or audit row carries them.
+//! The tokens live in the system's secret store (`vault.rs`: the macOS
+//! Keychain, Windows Credential Manager or Linux's Secret Service) and never
+//! leave this module: no status, tool result, log line or audit row carries them.
 
 use crate::runner::{lock, now_ms, random_id};
 use crate::vault::{Keychain, Unavailable, Vault};

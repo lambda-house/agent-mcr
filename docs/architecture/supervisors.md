@@ -13,7 +13,7 @@ Related: [tools.md](tools.md) (callers, messages), [profiles.md](profiles.md) (w
 ### Who works for whom
 
 **Rules**
-- `Store::bind` is the one place that sets a relation: no self, no circle, at most `MAX_DEPTH` levels and `MAX_EXECUTORS` each.
+- `Store::bind` sets the relation of a session that exists: no self, no circle, at most `MAX_DEPTH` levels and `MAX_EXECUTORS` each. A launch sets it in the new record and repeats the depth and width checks, and a restart carries the relation over to the new id: change the checks in both places.
 - Only three can ask for one: the operator (`harness_spawn`, or `harness_bind` after a native dialog, because it gives one session tools over another), the root Supervisor for a session it creates, and a hosted agent for an executor it starts in its own folder or below (`executor_folder`).
 - `Store::drop_dangling`, at every update, makes executors independent when their supervisor is gone. Nothing restores a relation by itself; a restart carries it to the new id.
 - The task tools ask `Harness::mine` / `Store::under` first: a session reaches its executors and theirs, nobody else. It has no `terminal_write`, and D6 holds for it.

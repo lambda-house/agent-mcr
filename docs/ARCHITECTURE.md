@@ -1,15 +1,13 @@
 # Agent MCR: architecture by module
 
-This index and the files in `docs/architecture/` are for what the code cannot say about a module: its decisions and their reasons, the rules that must hold, what was tried and failed, facts about other programs, and known limits. Much of the text is older than this rule: it came from `CLAUDE.md` on 30 Nov 2026 (MCR-268) and also lists edge cases, tests and reviews. It is split by module and will be trimmed once ([MCR-509](https://teob.atlassian.net/browse/MCR-509)); do not take its style as a model. The last commit with the whole text in one file is `7b300b9` (`git show 7b300b9:docs/ARCHITECTURE.md`).
+This index and the files in `docs/architecture/` are for what the code cannot say about a module: its decisions and their reasons, the rules that must hold, what was tried and failed, facts about other programs, and known limits ([MCR-509](https://teob.atlassian.net/browse/MCR-509)). Only `auto-mode.md` is still older than this rule: do not take its style as a model, and search its long paragraphs for the type, function or ticket you are changing. The last commit with the whole text in one file is `7b300b9` (`git show 7b300b9:docs/ARCHITECTURE.md`).
 
 How to use it: read the index, then only the file for the code you touch. A change updates that file, in the same pull request, only when it changes a decision, a rule or a known limit; an ordinary fix adds nothing. Where a change makes a sentence false, delete the sentence, or correct it if it states a rule. A test holds each file to a size limit. Edge cases belong in tests, and history in commits and Jira. The overview for newcomers is `ARCHITECTURE.md` at the root; the harness design and its signed decisions are `docs/AGENT_HARNESS_DESIGN.md`.
-
-Some sections are one long paragraph from the old file (consent, build, runner). Search them for the type, function or ticket you are changing.
 
 ## Architecture
 
 - [build.md](architecture/build.md): The commands; the signed, notarized and release builds; the profiling build
-- [frontend.md](architecture/frontend.md): Frontend (`src/`): stores, components, commands, Markdown processing; Shared packages (`packages/`); Path Alias
+- [frontend.md](architecture/frontend.md): Frontend (`src/`): stores, components, commands, Markdown processing; Shared packages (`packages/`)
 - [terminal-font.md](architecture/terminal-font.md): Terminal font and size (`terminalFont.ts`, `fonts.rs`): the list, how a font is measured, known limits
 - [backend.md](architecture/backend.md): Backend (`src-tauri/`): the Tauri commands, the allowlist of paths
 - [sessions-workspace.md](architecture/sessions-workspace.md): Sessions workspace: the main window's views, the Journal (Past), panes
@@ -56,7 +54,7 @@ The main window (Tauri 2.0, React 19, TypeScript) is one surface, Sessions, with
 
 ## Configuration
 
-There is no config file. UI settings, folders, tabs and workspaces live in localStorage (Zustand persist). The backend's config dir (`dirs::config_dir()/agent-mcr`) holds `access.json`, `history/history.md`, `read-state/` (agent workspace), and `sessions/index.sqlite` with its SQLite sidecars. Revoking session access clears the SQLite index and disables memory access.
+UI settings, folders, tabs and workspaces live in localStorage (Zustand persist). The harness's own files (`roles.yaml`, `auto-mode.json`, `inference.json` and others) are described with their modules. The backend's config dir (`config_dir_from` in `main.rs`) also holds `access.json`, `history/history.md`, `read-state/` (agent workspace), and `sessions/index.sqlite` with its SQLite sidecars. Revoking session access clears the SQLite index and disables memory access.
 
 ## Key Patterns
 

@@ -7,9 +7,10 @@
 //!
 //! The update itself is one fixed line of the install table
 //! (`agent_install::UPDATE`), run in a terminal the runner hosts on the
-//! person's click, so it outlives the window it closes. Opening the app again
-//! restarts the harness service (`upgrade::settle`); the runner is asked
-//! about on the page, once per build.
+//! person's click, so it outlives the window, which stays open until Homebrew
+//! replaced the app (`replaced`). Opening the app again restarts the harness
+//! service (`upgrade::settle`); the runner is asked about on the page, once per
+//! build.
 
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
