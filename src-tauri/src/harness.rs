@@ -1792,7 +1792,7 @@ pub struct Tracked {
     #[serde(skip)]
     placed: Option<Placed>,
     /// The harness's own text stands in the box without its Enter, because a
-    /// permission prompt opened in between (MCR-339). Set with `draft`, so a
+    /// permission prompt opened (MCR-339) or a key came (MCR-170) in between. Set with `draft`, so a
     /// build that does not know it holds the session all the same; never the
     /// text. No app owns this hold: no key count ends it, nor an Enter told
     /// at the prompt
@@ -2942,11 +2942,8 @@ impl Store {
         self.tasks.insert(id.clone(), Task { id, session: session.into(), text: text.into(), state: "queued".into(), created: now_ms(), started: 0, finished: 0, result: None, by: String::new(), told: false, refs: Vec::new() });
     }
 
-    /// The next queued task of a session with nothing in flight that can take
-    /// one: idle, or a shell. A Codex session that hasn't ended a turn yet
-    /// reports nothing, so it takes one only when its terminal shows the
-    /// prompt (`at_prompt`): text typed into a start-up question would answer it.
-    fn next(&mut self, session: &str, at_prompt: bool) -> Option<Task> {
+    /// Whether `next` would hand the session a task now
+    fn takes(&self, session: &str, at_prompt: bool) -> bool {
         // Never into a conversation the session did not start (MCR-179), nor
         // into a session without a profile, which would pass for a shell: a
         // task an earlier build queued there stays queued (MCR-465). Nor
@@ -2954,7 +2951,15 @@ impl Store {
         let ready = !self.early.contains_key(session) && self.sessions.get(session).is_some_and(|t| {
             registered(t) && t.foreign.is_none() && (t.state == "idle" || (t.state == "unknown" && (!adapter(&t.profile).detects_prompt() || at_prompt)))
         });
-        if !ready || self.tasks.values().any(|t| t.session == session && t.state == "working") {
+        ready && !self.tasks.values().any(|t| t.session == session && t.state == "working")
+    }
+
+    /// The next queued task of a session with nothing in flight that can take
+    /// one: idle, or a shell. A Codex session that hasn't ended a turn yet
+    /// reports nothing, so it takes one only when its terminal shows the
+    /// prompt (`at_prompt`): text typed into a start-up question would answer it.
+    fn next(&mut self, session: &str, at_prompt: bool) -> Option<Task> {
+        if !self.takes(session, at_prompt) {
             return None;
         }
         let id = self.tasks.values().filter(|t| t.session == session && t.state == "queued").min_by_key(|t| t.created)?.id.clone();
@@ -3471,7 +3476,7 @@ impl Store {
             }
         }
         if t.unsent.is_some() {
-            blockers.push("The harness typed text into its input box and did not send it, because a permission prompt opened. Only the operator can send or delete it there".into());
+            blockers.push("The harness typed text into its input box and did not send it, because a prompt opened or a key was pressed there. Only the operator can send or delete it there".into());
         } else if t.draft {
             blockers.push("The operator has an unsent line in its input box. They can send or delete it there".into());
         }
@@ -3953,14 +3958,18 @@ const LOOK_QUIET_MS: u64 = 2_000;
 /// What `submit` answers when the operator has an unsent line in the box.
 const HELD_LINE: &str = "Refused: the operator has an unsent line in that session's input box";
 
+/// Why nothing is typed where the runner did not say when the last key came
+/// (`keys_so_far`): that is never taken for "no key" (MCR-170).
+const UNREAD_LINE: &str = "Refused: the runner did not say whether the operator is typing in that session";
+
 /// How a text ends whose Enter was left out, because a permission prompt
-/// opened after the text was typed (D6, MCR-339): a task's result, and what
-/// `terminal_write` answers.
-const NOT_SENT: &str = "typed but not sent: a permission prompt opened; look at the input box";
+/// opened (D6, MCR-339) or a key was pressed (MCR-170) after the text was
+/// typed: a task's result, and what `terminal_write` answers.
+const NOT_SENT: &str = "typed but not sent: a prompt opened or a key was pressed there; look at the input box";
 
 /// What anything after it is refused with while that text stands there
 /// (`Tracked::unsent`), as `HELD_LINE`.
-const UNSENT_LINE: &str = "Refused: the harness typed text into that session's input box and did not send it, because a permission prompt opened. Nothing more is written there until the operator has answered the prompt, looked at the input box and sent or deleted that text";
+const UNSENT_LINE: &str = "Refused: the harness typed text into that session's input box and did not send it, because a prompt opened or a key was pressed there. Nothing more is written there until the operator has answered any prompt, looked at the input box and sent or deleted that text";
 
 /// Why nothing is typed into a session whose agent is in a conversation it
 /// did not start (MCR-179); asked under the writer's lock, as `HELD_LINE`.
@@ -4468,8 +4477,8 @@ const HELD_MARK: &str = "A message or a task waits for this session, and the har
 /// What a hold is, for the sessions that wait on it.
 const HELD_NOTE: &str = "The operator has an unsent line in this session's input box. No inbox notice or task is typed into it until they send or delete it in that terminal (an Enter in an empty box ends it too); only the operator can do that";
 /// `HELD_MARK` and `HELD_NOTE` where the harness's own text stands unsent (MCR-339)
-const UNSENT_MARK: &str = "A message or a task waits for this session. The harness typed text into its input box and did not send it, because a permission prompt opened. Nothing more is typed meanwhile. Look at the input box: press Enter to send that text, or delete it and press Enter in the empty box. Once the box is empty, Clear hold in the cockpit or in the session's row menu ends the hold too";
-const UNSENT_NOTE: &str = "The harness typed text into this session's input box and did not send it, because a permission prompt opened. No inbox notice or task is typed into it until the operator has answered the prompt and has sent or deleted that text in that terminal; only the operator can do that";
+const UNSENT_MARK: &str = "A message or a task waits for this session. The harness typed text into its input box and did not send it, because a prompt opened or a key was pressed there. Nothing more is typed meanwhile. Look at the input box: press Enter to send that text, or delete it and press Enter in the empty box. Once the box is empty, Clear hold in the cockpit or in the session's row menu ends the hold too";
+const UNSENT_NOTE: &str = "The harness typed text into this session's input box and did not send it, because a prompt opened or a key was pressed there. No inbox notice or task is typed into it until the operator has answered any prompt and has sent or deleted that text in that terminal; only the operator can do that";
 
 /// The mark of a session that a message or a task waits for, by what stands in its box
 fn held_mark(tracked: &Tracked) -> &'static str {
@@ -4477,7 +4486,8 @@ fn held_mark(tracked: &Tracked) -> &'static str {
 }
 
 fn is_held_mark(text: &str) -> bool {
-    [HELD_MARK, UNSENT_MARK].contains(&text)
+    // The saved state may hold `UNSENT_MARK` in the words of an earlier build, which gave one reason
+    text == HELD_MARK || text.starts_with("A message or a task waits for this session. The harness typed text into its input box and did not send it, because ")
 }
 
 /// The mark a `needs_human` or `done` report puts on its session.
@@ -7584,11 +7594,13 @@ impl Harness {
     /// when `own` is set. With `awaits`, the session's sign that it took the
     /// text is awaited from just before its Enter (`arm`, MCR-292), and no
     /// longer if that write fails. `NOT_SENT`: the text is typed, its Enter
-    /// is not, and the session is held (`Tracked::unsent`, MCR-339).
+    /// is not, and the session is held (`Tracked::unsent`, MCR-339). Both
+    /// writes go only after the keys counted here (`keys_so_far`, MCR-170).
     fn submit_as(&self, session: &str, text: &str, own: bool, awaits: Option<&str>, standing: Option<&Attention>) -> Result<(), String> {
         // From the text to its Enter nobody else writes there (MCR-97)
         let writer = self.writer(session);
         let _typing = lock(&writer);
+        let keys = self.keys_so_far(session)?;
         // Asked again with the writer's lock held: a line placed for the
         // operator since the caller looked (`held`) would be sent by this
         // Enter, and a conversation the session did not start would get it
@@ -7628,7 +7640,13 @@ impl Harness {
         }
         let writes = submit_writes(text, bracketed);
         let enter = writes.len() - 1;
-        let mut armed = None;
+        let (mut armed, mut claimed) = (None, None);
+        // The text stays in the box without its Enter, and holds the session
+        let unsent = |t: &mut Tracked, now: u64| {
+            (t.draft, t.typed, t.held_told) = (true, now, false);
+            (t.draft_generation, t.placed) = (None, None);
+            t.unsent = Some(Unsent { what: awaits.unwrap_or(if own { "task" } else { "input" }).into(), at: now });
+        };
         let written = writes.iter().enumerate().try_for_each(|(i, data)| {
             if i > 0 {
                 std::thread::sleep(Duration::from_millis(250));
@@ -7639,29 +7657,41 @@ impl Harness {
             if i == enter {
                 armed = self.update(|s| {
                     let now = now_ms();
-                    let prompt = prompt_refusal(s, session, standing);
+                    let refused = write_refusal(s, session).or_else(|| prompt_refusal(s, session, standing));
                     let Some(t) = s.sessions.get_mut(session) else { return Ok(None) };
                     // A prompt opened since the text (D6, MCR-339): this Enter
                     // could approve it, and a key that clears the text would
-                    // act on it too. The text stays, and holds the session
-                    if let Some(why) = prompt {
+                    // act on it too. Or the operator's line began (MCR-170):
+                    // it would be sent with the text. The text stays
+                    if let Some(why) = refused {
                         if i == 0 {
                             return Err(why);
                         }
-                        (t.draft, t.typed, t.held_told) = (true, now, false);
-                        (t.draft_generation, t.placed) = (None, None);
-                        t.unsent = Some(Unsent { what: awaits.unwrap_or(if own { "task" } else { "input" }).into(), at: now });
+                        unsent(t, now);
                         return Err(NOT_SENT);
                     }
                     // What the Supervisor types is not the task or notice that
                     // may wait behind it for this lock: that claim stays
                     if own {
-                        t.claimed = None;
+                        claimed = t.claimed.take();
                     }
                     Ok(awaits.filter(|what| arm(t, what, now)).map(|what| (what, now)))
                 })?;
             }
-            self.type_into(session, data)
+            match self.type_into(session, data, keys) {
+                // A key in the terminal whose word is not here yet (MCR-170): as if it were
+                Err(why) if i > 0 && why == HELD_LINE => {
+                    self.update(|s| {
+                        let Some(t) = s.sessions.get_mut(session).filter(|t| t.state != ENDED) else { return };
+                        unsent(t, now_ms());
+                        // That key was the operator's own Enter, and a turn took the text since: it goes on
+                        let taken = armed.is_some_and(|(what, since)| !t.awaits.iter().any(|a| a.what == what && a.since == since));
+                        t.claimed = if taken { claimed.map(|_| Claimed::Turn) } else { claimed };
+                    });
+                    Err(NOT_SENT.into())
+                }
+                wrote => wrote,
+            }
         });
         // The Enter did not reach it: no sign is awaited for what this armed
         if let (Err(_), Some((what, since))) = (&written, armed) {
@@ -7682,6 +7712,7 @@ impl Harness {
     fn write_raw(&self, session: &str, input: &str) -> Result<(), String> {
         let writer = self.writer(session);
         let _typing = lock(&writer);
+        let keys = self.keys_so_far(session)?;
         let refused = {
             let store = lock(&self.store);
             write_refusal(&store, session).or_else(|| prompt_refusal(&store, session, None))
@@ -7689,7 +7720,7 @@ impl Harness {
         if let Some(why) = refused {
             return Err(why.into());
         }
-        self.type_into(session, input)
+        self.type_into(session, input, keys)
     }
 
     /// `folder_there`, remembered per folder for `FOLDER_CHECK_MS`: the list is
@@ -7731,18 +7762,49 @@ impl Harness {
         lock(&self.writers).entry(session.to_string()).or_default().clone()
     }
 
-    /// One write to a session's terminal, and when it was.
+    /// How many keys the operator's views sent to the session so far, as the
+    /// runner counts them (`viewInputs`, MCR-170): the first step of every
+    /// write of the harness's, which then goes only onto that count
+    /// (`type_into`). It sees the keys whose word the app has not told yet. A
+    /// key less than `DRAFT_QUIET_MS` ago is a held line (`HELD_LINE`), as is
+    /// input still on its way in (a paste the program is slow to read), and a
+    /// row that cannot be read a refusal (`UNREAD_LINE`). None: a runner of
+    /// before the count, which would not know the condition either; there the
+    /// app's word alone guards. Asks the runner: never with the store locked.
+    fn keys_so_far(&self, session: &str) -> Result<Option<u64>, &'static str> {
+        // A test that keeps the writes to itself has no runner to ask
+        #[cfg(test)]
+        if lock(&self.typed).is_some() {
+            return Ok(None);
+        }
+        let list = Client::connect(&runner_socket(&self.dir)).and_then(|mut c| c.call(json!({"op": "list"}))).map_err(|_| UNREAD_LINE)?;
+        let row = list["sessions"].as_array().into_iter().flatten().find(|row| row["id"] == session).ok_or(UNREAD_LINE)?;
+        let Some(keys) = row.get("viewInputs") else { return Ok(None) };
+        let keys = keys.as_u64().ok_or(UNREAD_LINE)?;
+        if row["inputPending"].as_u64().ok_or(UNREAD_LINE)? > 0 {
+            return Err(HELD_LINE);
+        }
+        match row["viewQuiet"].as_u64() {
+            None if keys > 0 => Err(UNREAD_LINE),
+            Some(quiet) if quiet < DRAFT_QUIET_MS => Err(HELD_LINE),
+            _ => Ok(Some(keys)),
+        }
+    }
+
+    /// One write to a session's terminal, and when it was: only while no key
+    /// came since `keys` (`keys_so_far`), else refused as a held line.
     /// A hold ended on a screen proof (`proof_marks`): the first write after
     /// goes only onto the input that proof saw. Refused (a key went in since,
     /// its word not here yet), the box is the operator's again: the hold
     /// comes back and nothing is written
-    fn type_into(&self, session: &str, data: &str) -> Result<(), String> {
+    fn type_into(&self, session: &str, data: &str, keys: Option<u64>) -> Result<(), String> {
+        let held_line = |e: String| if e.contains(runner::INPUT_MOVED) { HELD_LINE.to_string() } else { e };
         // Nothing to write is no input: the runner asks no mark for it, so it spends none (review r11, 4)
         if data.is_empty() {
-            return self.type_into_at(session, data, None);
+            return self.type_into_at(session, data, None, None);
         }
         let proof = lock(&self.proof_marks).remove(session);
-        let Some((mark, at)) = proof else { return self.type_into_at(session, data, None) };
+        let Some((mark, at)) = proof else { return self.type_into_at(session, data, None, keys).map_err(held_line) };
         let (draft, typed) = lock(&self.store).sessions.get(session).map_or((false, 0), |t| (t.draft, t.typed));
         // A word came after the caller asked (review r11, 1): the line is held, nothing is written
         if draft {
@@ -7750,8 +7812,8 @@ impl Harness {
         }
         // Stamped since (an Enter, a cleared hold): the proof is spent, the write is as before
         let mark = (typed == at).then_some(mark);
-        let wrote = self.type_into_at(session, data, mark);
-        if let (Some(_), Err(e)) = (mark, &wrote) {
+        let wrote = self.type_into_at(session, data, mark, keys);
+        if let (Some(_), Err(_)) = (mark, &wrote) {
             // Refused, or not known to have gone in or not (a reply that timed out, review r11, 4):
             // the box may hold the operator's line, so the hold comes back
             self.update(|s| {
@@ -7760,17 +7822,15 @@ impl Harness {
                     t.draft_generation = None;
                 }
             });
-            // A held line: a task goes back into the queue, as for a hold the store knew
-            if e.contains(runner::INPUT_MOVED) {
-                return Err(HELD_LINE.to_string());
-            }
         }
-        wrote
+        // A held line: a task goes back into the queue, as for a hold the store knew
+        wrote.map_err(held_line)
     }
 
     /// `type_into`; with `mark`, only onto the input the runner had at that
-    /// mark (`ifInputMark`, MCR-355), else refused with `runner::INPUT_MOVED`
-    fn type_into_at(&self, session: &str, data: &str, mark: Option<u64>) -> Result<(), String> {
+    /// mark (`ifInputMark`, MCR-355), and with `keys` only onto that count of
+    /// them (`ifViewInputs`), else refused with `runner::INPUT_MOVED`
+    fn type_into_at(&self, session: &str, data: &str, mark: Option<u64>, keys: Option<u64>) -> Result<(), String> {
         lock(&self.wrote).insert(session.to_string(), now_ms());
         #[cfg(test)]
         if mark.is_some_and(|m| lock(&self.moved_marks).contains(&m)) {
@@ -7792,6 +7852,9 @@ impl Harness {
         let mut req = json!({"op": "write", "id": session, "data": data});
         if let Some(mark) = mark {
             req["ifInputMark"] = json!(mark);
+        }
+        if let Some(keys) = keys {
+            req["ifViewInputs"] = json!(keys);
         }
         self.runner(req).map(|_| ())
     }
@@ -7859,7 +7922,7 @@ impl Harness {
     fn place_refusal(store: &Store, session: &str, now: u64) -> Option<Cow<'static, str>> {
         Self::place_obstacle(store, session, now).map(|why| match store.sessions.get(session).filter(|_| why == UNSENT) {
             // What the operator can do about it, and that the cockpit placed the line (MCR-154)
-            Some(Tracked { unsent: Some(_), .. }) => Cow::Borrowed("the harness typed text into its input box and did not send it, because a permission prompt opened. Look at that box: press Enter there to send the text, or delete it and press Enter in the empty box, then click again"),
+            Some(Tracked { unsent: Some(_), .. }) => Cow::Borrowed("the harness typed text into its input box and did not send it, because a prompt opened or a key was pressed there. Look at that box: press Enter there to send the text, or delete it and press Enter in the empty box, then click again"),
             Some(Tracked { placed: Some(placed), .. }) => Cow::Owned(format!("an unsent line is in its input box: {}. Press Enter in that session to send it, or delete it there (with an empty box, an Enter there ends the hold), then click again", placed.told(now))),
             _ => Cow::Borrowed(why),
         })
@@ -7943,6 +8006,7 @@ impl Harness {
     /// no task is typed into it.
     fn place(&self, session: &str, text: &str, placed: Placed) -> Result<(), String> {
         let refuse = |why: &str| Err(format!("Refused: {why}."));
+        const KEY_CAME: &str = "a key reached that session a moment ago; nothing was placed";
         cockpit::placeable(text).or_else(|why| refuse(&format!("the line {why}")))?;
         // Not while the harness types there itself: its Enter would send this line too
         let writer = self.writer(session);
@@ -7961,6 +8025,11 @@ impl Harness {
         if lock(&self.wrote).get(session).is_some_and(|at| now.saturating_sub(*at) < PLACE_QUIET_MS) {
             return refuse("the harness typed into that session a moment ago; try again in a few seconds");
         }
+        let keys = match self.keys_so_far(session) {
+            Ok(keys) => keys,
+            Err(HELD_LINE) => return refuse(KEY_CAME),
+            Err(why) => return Err(why.into()),
+        };
         // What the store cannot know: that the box is there. A menu takes letters and digits as keys
         // A stale hold ends only on the adapter's proof of an empty box, never on `input_box` alone
         let (seen, mark) = if stale.is_some() { self.empty_box(session) } else { (self.input_box(session), None) };
@@ -7991,12 +8060,14 @@ impl Harness {
             (t.draft, t.typed, t.held_told) = (true, now_ms(), false);
             t.draft_generation = None;
             t.placed = Some(placed);
-            Ok(())
+            Ok((t.typed, lock(&self.draft_words).get(session).copied()))
         });
-        if let Err(why) = held {
-            return refuse(&why);
-        }
-        if let Err(e) = self.type_into_at(session, &format!("\x1b[200~{text}\x1b[201~"), mark) {
+        let (set, word) = match held {
+            Ok(held) => held,
+            Err(why) => return refuse(&why),
+        };
+        if let Err(e) = self.type_into_at(session, &format!("\x1b[200~{text}\x1b[201~"), mark, keys) {
+            let key_came = e.contains(runner::INPUT_MOVED);
             // A click that ended a stale hold gives it back on any failure (MCR-355 reviews r8, r9):
             // a key went in since the proof, or the write's end is not known (a reply that timed out
             // while a paste of the operator's held the writer), and a line may be in the box
@@ -8008,19 +8079,19 @@ impl Harness {
                         t.placed = None;
                     }
                 });
-                if e.contains(runner::INPUT_MOVED) {
-                    return refuse("a key reached that session as the line was placed; nothing was placed");
-                }
-                return Err(e);
-            }
-            self.update(|s| {
-                if let Some(t) = s.sessions.get_mut(session) {
-                    (t.draft, t.typed) = (false, now_ms());
-                    t.draft_generation = None;
+            } else {
+                self.update(|s| {
+                    let Some(t) = s.sessions.get_mut(session) else { return };
+                    // A later refusal names no line that was never placed
                     t.placed = None;
-                }
-            });
-            return Err(e);
+                    // The hold is the operator's where a key was the reason, or a word came since the click set it
+                    if !key_came && t.typed == set && lock(&self.draft_words).get(session).copied() == word {
+                        (t.draft, t.typed) = (false, now_ms());
+                        t.draft_generation = None;
+                    }
+                });
+            }
+            return if key_came { refuse(KEY_CAME) } else { Err(e) };
         }
         Ok(())
     }
@@ -8060,6 +8131,12 @@ impl Harness {
         // task claimed or typed, no mark, no notice; the timer comes back
         // (MCR-362). The operator is not told (MCR-376)
         let Some(at_prompt) = at_prompt else { return };
+        // Before the claim, or the task would go to `working` and back at every
+        // tick while the operator types (MCR-170). Asked again before the text
+        let takes = (!unproven || at_prompt) && lock(&self.store).takes(session, at_prompt);
+        if takes && self.keys_so_far(session).is_err() {
+            return;
+        }
         // The claim, the state and the old mark's end are one step: between
         // two, the mark of a prompt that opened would be lost (MCR-339)
         let claim = |s: &mut Store| {
@@ -8103,7 +8180,7 @@ impl Harness {
             // The operator got a line there in the moment between the look and
             // the typing, or a prompt opened (MCR-339): the task goes back to
             // the queue, as if `held` had said so
-            Err(e) if [HELD_LINE, UNSENT_LINE, FOREIGN_LINE, UNPROVEN_LINE, PROMPT_LINE].contains(&e.as_str()) => self.update(|s| s.requeue(session)),
+            Err(e) if [HELD_LINE, UNREAD_LINE, UNSENT_LINE, FOREIGN_LINE, UNPROVEN_LINE, PROMPT_LINE].contains(&e.as_str()) => self.update(|s| s.requeue(session)),
             // Its text stands in the box: never queued again, and no turn of the
             // session's completes it. The claim ends as for a task not typed (MCR-339)
             Err(e) if e == NOT_SENT => self.update(|s| {
@@ -8172,6 +8249,11 @@ impl Harness {
                     notify_user(&format!("Agent MCR: {who} is waiting for you"), UNPROVEN_TASK, Some(session));
                 }
             }
+            return;
+        }
+        // Before the claim, as for a task (`pump`)
+        let ready = lock(&self.store).sessions.get(session).is_some_and(|t| notice_ready(untracked, unsure, at_prompt, &t.state));
+        if !ready || self.keys_so_far(session).is_err() {
             return;
         }
         let from = self.update(|s| {
@@ -10058,7 +10140,7 @@ impl Harness {
             return;
         }
         // A terminal's answer, not a line: it waits for no proof (`proof_marks`)
-        let _ = self.type_into_at(id, crate::program::QUERY_REPLY, None);
+        let _ = self.type_into_at(id, crate::program::QUERY_REPLY, None, None);
     }
 
     /// A Claude session that printed something, went quiet and never reported
@@ -11066,7 +11148,8 @@ impl Harness {
                 refuse_if_waiting(id, true)?;
                 let session = self.session(id)?;
                 // Decided and written under the writer's lock, as any input
-                // (MCR-339): a prompt that opened meanwhile is the operator's (D6)
+                // (MCR-339): a prompt that opened meanwhile is the operator's (D6).
+                // It asks for no line of theirs: on Qwen Code its key can clear one they typed
                 let writer = self.writer(id);
                 let _typing = lock(&writer);
                 let interrupt = {
@@ -19652,6 +19735,15 @@ mod tests {
         /// The next spawn starts its session and then answers with an error,
         /// once the sender is used or dropped; other requests go on meanwhile
         lost: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+        /// The rows' `viewInputs` and `viewQuiet`, and the count a write's
+        /// `ifViewInputs` is asked against. None: a runner from before them
+        view: Arc<Mutex<Option<(u64, u64)>>>,
+        /// The rows' `inputPending`
+        pending: Arc<AtomicUsize>,
+        /// The op it answers with an error from now on, if any
+        fails: Arc<Mutex<&'static str>>,
+        /// The text of the writes that went in
+        wrote: Arc<Mutex<Vec<String>>>,
     }
 
     #[cfg(unix)]
@@ -19663,6 +19755,12 @@ mod tests {
             let pid: Arc<AtomicUsize> = Arc::default();
             let lost: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>> = Arc::default();
             let (hold, seen, folder, process, losing) = (held.clone(), spawned.clone(), cwd.to_string(), pid.clone(), lost.clone());
+            let view: Arc<Mutex<Option<(u64, u64)>>> = Arc::default();
+            let fails: Arc<Mutex<&'static str>> = Arc::default();
+            let pending: Arc<AtomicUsize> = Arc::default();
+            let under_way = pending.clone();
+            let wrote: Arc<Mutex<Vec<String>>> = Arc::default();
+            let (counted, failing, written) = (view.clone(), fails.clone(), wrote.clone());
             let server = std::thread::spawn(move || {
                 let hung_up: Arc<Mutex<BTreeSet<String>>> = Arc::default();
                 for stream in listener.incoming() {
@@ -19690,6 +19788,7 @@ mod tests {
                         let _ = go.recv();
                     }
                     let out = match op.as_str() {
+                        op if op == *failing.lock().unwrap() => json!({"error": "no answer"}),
                         "hello" => json!({"protocol": runner::PROTOCOL}),
                         "spawn" => {
                             seen.lock().unwrap().push(req.clone());
@@ -19707,6 +19806,11 @@ mod tests {
                             json!({})
                         }
                         "snapshot" => json!({"ok": true, "len": 0}),
+                        "write" if req["ifViewInputs"].as_u64().is_some_and(|n| counted.lock().unwrap().is_some_and(|(now, _)| now != n)) => json!({"error": runner::INPUT_MOVED}),
+                        "write" => {
+                            written.lock().unwrap().push(req["data"].as_str().unwrap().to_string());
+                            json!({})
+                        }
                         "list" => {
                             let gone = hung_up.lock().unwrap().clone();
                             let mut sessions = vec![json!({"id": "lead", "cwd": folder, "meta": {"profile": "claude"}})];
@@ -19718,6 +19822,9 @@ mod tests {
                                 if gone.contains(r["id"].as_str().unwrap()) {
                                     s["exit"] = json!(0);
                                 }
+                                if let Some((n, quiet)) = *counted.lock().unwrap() {
+                                    (s["viewInputs"], s["viewQuiet"], s["inputPending"]) = (json!(n), json!(quiet), json!(under_way.load(Ordering::SeqCst)));
+                                }
                                 s
                             }));
                             json!({ "sessions": sessions })
@@ -19727,7 +19834,7 @@ mod tests {
                     writeln!(stream, "{out}").unwrap();
                 }
             });
-            HeldRunner { dir: dir.to_path_buf(), server: Some(server), held, spawned, pid, lost }
+            HeldRunner { dir: dir.to_path_buf(), server: Some(server), held, spawned, pid, lost, view, pending, fails, wrote }
         }
         /// The next `op` request is held: told with it, answered once the sender is used or dropped
         fn hold(&self, op: &'static str) -> (std::sync::mpsc::Receiver<Value>, std::sync::mpsc::Sender<()>) {
@@ -20819,7 +20926,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    const TYPED_NOT_SENT: &str = "typed but not sent: a permission prompt opened; look at the input box";
+    const TYPED_NOT_SENT: &str = "typed but not sent: a prompt opened or a key was pressed there; look at the input box";
 
     /// What is typed next meets this prompt between its text and its Enter
     #[cfg(unix)]
@@ -20913,8 +21020,8 @@ mod tests {
                 let t = lock(&h.store).sessions["p"].clone();
                 assert!(held(&t, now_ms() + 3_600_000), "{what}: no time limit");
                 assert_eq!(t.state == "waiting", waits, "{what}: {}", t.state);
-                assert!(held_info(&p, now_ms())["note"].as_str().unwrap().contains("did not send it, because a permission prompt opened"), "{what}");
-                assert!(hold_row(h).unwrap().1.contains("typed but not sent: a permission prompt opened"), "{what}");
+                assert!(held_info(&p, now_ms())["note"].as_str().unwrap().contains("did not send it, because a prompt opened or a key was pressed there"), "{what}");
+                assert!(hold_row(h).unwrap().1.contains("typed but not sent: a prompt opened or a key was pressed there"), "{what}");
             };
             held_now(&h, true);
             h.update(|s| s.add_task_for_test("p", "Step two"));
@@ -21130,6 +21237,306 @@ mod tests {
         drop(h);
         drop(runner);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `prompted_rig` whose writes go to the runner, which counts a view's
+    /// keys: `n` so far, the last one long ago
+    #[cfg(unix)]
+    fn counted_rig(profile: &str, n: u64) -> (PathBuf, HeldRunner, Harness) {
+        let (dir, runner, h) = prompted_rig(profile);
+        *lock(&h.typed) = None;
+        *runner.view.lock().unwrap() = Some((n, 60_000));
+        (dir, runner, h)
+    }
+
+    /// The lines the runner took for `p`, without their paste marks, and how many Enters
+    #[cfg(unix)]
+    fn taken(runner: &HeldRunner) -> (Vec<String>, usize) {
+        let wrote = runner.wrote.lock().unwrap();
+        let lines = wrote.iter().filter(|data| *data != "\r").map(|data| data.trim_start_matches("\u{1b}[200~").trim_end_matches("\u{1b}[201~").to_string());
+        (lines.collect(), wrote.iter().filter(|data| *data == "\r").count())
+    }
+
+    /// MCR-170 (defect C): the app's word on a line of the operator's comes
+    /// between a task's text and its Enter. The Enter would send their keys
+    /// with the task: it is not pressed, whatever runner types it
+    #[cfg(unix)]
+    #[test]
+    fn a_word_between_a_tasks_text_and_its_enter_gets_no_enter() {
+        let (dir, runner, h) = prompted_rig("claude");
+        let mut first = true;
+        *lock(&h.during_write) = Some(Box::new(move |s: &mut Store, _: &str| {
+            if std::mem::take(&mut first) {
+                let t = s.sessions.get_mut("p").unwrap();
+                (t.draft, t.typed) = (true, now_ms());
+            }
+        }));
+        h.tool("task_assign", &json!({"session": "p", "text": "Step one"})).unwrap();
+        assert_eq!((typed_lines(&h, "p"), enters(&h)), (vec!["Step one".into()], 0));
+        assert_eq!(tasks_of(&h)["Step one"].0, "failed", "never typed a second time");
+        let p = stored(&h);
+        assert_eq!((p["draft"].as_bool(), p["unsent"]["what"].as_str()), (Some(true), Some("task")), "{p}");
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-374 (defect D): a key is in the terminal, its word still on the
+    /// way, as a click's line goes out: the runner refuses it, and the hold stays
+    #[cfg(unix)]
+    #[test]
+    fn a_key_whose_word_is_not_here_yet_refuses_a_clicks_line() {
+        let (dir, runner, h) = counted_rig("claude", 4);
+        lock(&h.shown).insert("p".into(), claude_idle_screen());
+        let (asked, go) = runner.hold("write");
+        let placed = std::thread::scope(|scope| {
+            let go = go;
+            let placed = scope.spawn(|| h.place("p", "merge MCR-1", Placed { what: "the line", at: now_ms() }));
+            asked.recv_timeout(crate::memory::tests::HEARD).unwrap();
+            *runner.view.lock().unwrap() = Some((5, 0));
+            go.send(()).unwrap();
+            placed.join().unwrap()
+        });
+        assert_eq!(taken(&runner), (vec![], 0));
+        assert!(placed.unwrap_err().contains("a key reached that session a moment ago; nothing was placed"));
+        let p = stored(&h);
+        assert_eq!((p["draft"].as_bool(), p["placed"].is_null()), (Some(true), true), "{p}");
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-170 (defect C), the key itself: it is in the terminal between the
+    /// text and the Enter, and the app has not told it. The runner refuses
+    /// the Enter, and the text holds the session as if a prompt had opened.
+    /// A task is never typed again, a notice never told twice
+    #[cfg(unix)]
+    #[test]
+    fn a_key_between_a_text_and_its_enter_refuses_the_enter() {
+        for what in ["task", "notice", "input"] {
+            let (dir, runner, h) = counted_rig("claude", 4);
+            let (asked, go) = runner.hold_after("write", 1);
+            std::thread::scope(|scope| {
+                let go = go;
+                let typing = scope.spawn(|| match what {
+                    "task" => h.tool("task_assign", &json!({"session": "p", "text": "Step one"})).map(|_| ()),
+                    "notice" => {
+                        h.update(|s| s.post(Message { to: "p".into(), text: "ready?".into(), ..Message::default() }));
+                        h.nudge("p");
+                        Ok(())
+                    }
+                    _ => h.tool("terminal_write", &json!({"session": "p", "input": "/compact", "submit": true})).map(|_| ()),
+                });
+                assert_eq!(asked.recv_timeout(crate::memory::tests::HEARD).unwrap()["ifViewInputs"], 4, "{what}");
+                *runner.view.lock().unwrap() = Some((5, 0));
+                go.send(()).unwrap();
+                assert_eq!(typing.join().unwrap().err().as_deref(), (what == "input").then_some(NOT_SENT), "{what}");
+            });
+            let (lines, enters) = taken(&runner);
+            assert_eq!((lines.len(), enters), (1, 0), "{what}");
+            {
+                let store = lock(&h.store);
+                let t = &store.sessions["p"];
+                assert_eq!((t.draft, t.unsent.as_ref().map(|u| u.what.as_str()), t.state.as_str()), (true, Some(what), "idle"), "{t:?}");
+                assert!(t.awaits.is_empty() && t.claimed.is_none() && t.draft_generation.is_none(), "{t:?}");
+                assert!(store.messages.values().all(|m| m.notified), "{what}");
+            }
+            assert!(tasks_of(&h).values().all(|task| *task == ("failed".into(), Some(NOT_SENT.into()))), "{what}");
+            // The keys are quiet again: the hold alone keeps everything out
+            *runner.view.lock().unwrap() = Some((5, 60_000));
+            h.pump("p");
+            h.nudge("p");
+            assert_eq!(taken(&runner), (lines, 0), "{what}");
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// MCR-170: the key between a task's text and its Enter was the
+    /// operator's own Enter, and the agent began a turn with that text before
+    /// the runner refused the harness's. The session goes on working
+    #[cfg(unix)]
+    #[test]
+    fn a_turn_the_operators_enter_began_goes_on() {
+        let (dir, runner, h) = counted_rig("claude", 4);
+        let (asked, go) = runner.hold_after("write", 1);
+        std::thread::scope(|scope| {
+            let go = go;
+            let typing = scope.spawn(|| h.tool("task_assign", &json!({"session": "p", "text": "Step one"})).unwrap());
+            asked.recv_timeout(crate::memory::tests::HEARD).unwrap();
+            *runner.view.lock().unwrap() = Some((5, 0));
+            h.hook("p", "UserPromptSubmit", &json!({"session_id": PROMPTED}));
+            go.send(()).unwrap();
+            typing.join().unwrap();
+        });
+        assert_eq!(taken(&runner), (vec!["Step one".into()], 0));
+        assert_eq!(tasks_of(&h)["Step one"], ("failed".into(), Some(NOT_SENT.into())));
+        let t = lock(&h.store).sessions["p"].clone();
+        assert_eq!((t.state.as_str(), t.draft, t.claimed), ("working", true, None), "{t:?}");
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-170: a key came after the row was read and before the first byte.
+    /// Nothing is typed, the task and the message wait as behind a hold, and
+    /// go in once the keys are quiet
+    #[cfg(unix)]
+    #[test]
+    fn a_key_before_the_first_byte_sends_the_work_back_to_wait() {
+        for what in ["task", "notice"] {
+            let (dir, runner, h) = counted_rig("claude", 4);
+            let (asked, go) = runner.hold("write");
+            std::thread::scope(|scope| {
+                let go = go;
+                let typing = scope.spawn(|| {
+                    if what == "task" {
+                        h.tool("task_assign", &json!({"session": "p", "text": "Step one"})).unwrap();
+                    } else {
+                        h.update(|s| s.post(Message { to: "p".into(), text: "ready?".into(), ..Message::default() }));
+                        h.nudge("p");
+                    }
+                });
+                asked.recv_timeout(crate::memory::tests::HEARD).unwrap();
+                *runner.view.lock().unwrap() = Some((5, 0));
+                go.send(()).unwrap();
+                typing.join().unwrap();
+            });
+            assert_eq!(taken(&runner), (vec![], 0), "{what}");
+            {
+                let store = lock(&h.store);
+                let t = &store.sessions["p"];
+                assert_eq!((t.state.as_str(), t.draft, t.unsent.is_none()), ("idle", false, true), "{what}: {t:?}");
+                assert!(store.tasks.values().all(|task| task.state == "queued") && store.messages.values().all(|m| !m.notified), "{what}");
+            }
+            *runner.view.lock().unwrap() = Some((5, 60_000));
+            h.pump("p");
+            h.nudge("p");
+            assert_eq!((taken(&runner).0.len(), taken(&runner).1), (1, 1), "{what}");
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// MCR-170: while a key is less than `DRAFT_QUIET_MS` old, and where the
+    /// runner does not say, every write is refused before its first byte, and
+    /// no task or message is even claimed: the store does not change
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_claimed_or_typed_while_keys_are_fresh_or_unknown() {
+        for (quiet, pending, fails, why, click) in [
+            (DRAFT_QUIET_MS - 1, 0, "", HELD_LINE, "a key reached that session a moment ago; nothing was placed"),
+            // A long paste the program is slow to read
+            (60_000, 1, "", HELD_LINE, "a key reached that session a moment ago; nothing was placed"),
+            (60_000, 0, "list", UNREAD_LINE, UNREAD_LINE),
+        ] {
+            let (dir, runner, h) = counted_rig("claude", 4);
+            lock(&h.shown).insert("p".into(), claude_idle_screen());
+            *runner.view.lock().unwrap() = Some((4, quiet));
+            runner.pending.store(pending, Ordering::SeqCst);
+            *runner.fails.lock().unwrap() = fails;
+            assert!(h.place("p", "merge MCR-1", Placed { what: "the line", at: now_ms() }).unwrap_err().contains(click), "{why}");
+            assert_eq!((h.submit("p", "x"), h.write_raw("p", "\r")), (Err(why.into()), Err(why.into())));
+            // Given while a key is fresh: a task is refused by itself where the list fails
+            *runner.fails.lock().unwrap() = "";
+            *runner.view.lock().unwrap() = Some((4, 0));
+            h.tool("task_assign", &json!({"session": "p", "text": "Step one"})).unwrap();
+            h.update(|s| s.post(Message { to: "p".into(), text: "ready?".into(), ..Message::default() }));
+            *runner.view.lock().unwrap() = Some((4, quiet));
+            *runner.fails.lock().unwrap() = fails;
+            let before = lock(&h.store).version;
+            for _ in 0..3 {
+                h.pump("p");
+                h.nudge("p");
+            }
+            {
+                let store = lock(&h.store);
+                assert_eq!(store.version, before, "{why}");
+                assert_eq!((store.sessions["p"].state.as_str(), store.sessions["p"].draft), ("idle", false), "{why}");
+                assert!(store.tasks.values().all(|task| task.state == "queued") && store.messages.values().all(|m| !m.notified), "{why}");
+            }
+            assert_eq!(taken(&runner), (vec![], 0), "{why}");
+            // Quiet and told, the task goes in
+            *runner.view.lock().unwrap() = Some((4, DRAFT_QUIET_MS));
+            runner.pending.store(0, Ordering::SeqCst);
+            *runner.fails.lock().unwrap() = "";
+            h.pump("p");
+            assert_eq!(taken(&runner), (vec!["Step one".into()], 1), "{why}");
+            assert_eq!(h.keys_so_far("gone"), Err(UNREAD_LINE), "a session the runner does not list");
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// MCR-170 beside a runner of before it, which runs on for weeks: its row
+    /// has no `viewInputs`, and the service sends no condition that runner
+    /// would pass over in silence. The app's word still stops the Enter
+    #[cfg(unix)]
+    #[test]
+    fn a_runner_of_before_the_count_is_never_counted_on() {
+        let (dir, runner, h) = counted_rig("claude", 4);
+        assert_eq!(h.keys_so_far("p"), Ok(Some(4)));
+        *runner.view.lock().unwrap() = None;
+        assert_eq!(h.keys_so_far("p"), Ok(None));
+        let (asked, go) = runner.hold("write");
+        std::thread::scope(|scope| {
+            let go = go;
+            let typing = scope.spawn(|| h.tool("task_assign", &json!({"session": "p", "text": "Step one"})).unwrap());
+            let req = asked.recv_timeout(crate::memory::tests::HEARD).unwrap();
+            assert!(req.get("ifViewInputs").is_none(), "{req}");
+            h.control(&json!({"op": "operator_draft", "id": "p", "draft": true})).unwrap();
+            go.send(()).unwrap();
+            typing.join().unwrap();
+        });
+        assert_eq!(taken(&runner), (vec!["Step one".into()], 0));
+        assert_eq!(tasks_of(&h)["Step one"], ("failed".into(), Some(NOT_SENT.into())));
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-170: a click's write fails for a reason that is no key. Its hold
+    /// goes with it, but not where the app told of a line since the click:
+    /// that hold is the operator's. Either way no refusal names the line
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_click_ends_only_its_own_hold() {
+        for told in [false, true] {
+            let (dir, runner, h) = counted_rig("claude", 4);
+            lock(&h.shown).insert("p".into(), claude_idle_screen());
+            let (asked, go) = runner.hold("write");
+            let placed = std::thread::scope(|scope| {
+                let go = go;
+                let placed = scope.spawn(|| h.place("p", "merge MCR-1", Placed { what: "the line", at: now_ms() }));
+                asked.recv_timeout(crate::memory::tests::HEARD).unwrap();
+                if told {
+                    h.control(&json!({"op": "operator_draft", "id": "p", "draft": true})).unwrap();
+                }
+                *runner.fails.lock().unwrap() = "write";
+                go.send(()).unwrap();
+                placed.join().unwrap()
+            });
+            assert_eq!(placed, Err("no answer".into()));
+            let p = stored(&h);
+            assert_eq!((p["draft"].as_bool(), p["placed"].is_null()), (Some(told), true), "{p}");
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The mark of a held message in the words of the build before, read from
+    /// the saved state: it still ends with the hold (MCR-170)
+    #[test]
+    fn the_mark_of_unsent_text_is_known_in_its_old_words() {
+        let old = "A message or a task waits for this session. The harness typed text into its input box and did not send it, because a permission prompt opened. Nothing more is typed meanwhile. Look at the input box: press Enter to send that text, or delete it and press Enter in the empty box. Once the box is empty, Clear hold in the cockpit or in the session's row menu ends the hold too";
+        assert!(is_held_mark(old) && is_held_mark(UNSENT_MARK) && is_held_mark(HELD_MARK) && !is_held_mark(UNSENT_NOTE));
+        let mut t = Tracked { draft: true, attention: Some(Attention { kind: "assessment".into(), text: old.into(), ..Attention::default() }), ..Tracked::default() };
+        clear_draft(&mut t, 1);
+        assert!(t.attention.is_none());
     }
 
     /// MCR-339: the mark of a message that waits for this hold has words of
@@ -23676,19 +24083,19 @@ mod tests {
         // that was refused so is queued again (`HELD_LINE`)
         *lock(&harness.typed) = Some(Vec::new());
         lock(&harness.moved_marks).insert(5);
-        assert_eq!(harness.type_into("codex_empty", "a task"), Err(HELD_LINE.to_string()));
+        assert_eq!(harness.type_into("codex_empty", "a task", None), Err(HELD_LINE.to_string()));
         assert!(draft("codex_empty") && !lock(&harness.proof_marks).contains_key("codex_empty"));
         assert!(lock(&harness.typed).as_ref().unwrap().is_empty());
         // A hold stamped since the proof (a word, an Enter) drops its mark: the write goes in as before
         harness.update(|s| clear_draft(s.sessions.get_mut("codex_empty").unwrap(), now_ms()));
         lock(&harness.proof_marks).insert("codex_empty".into(), (5, 1));
-        harness.type_into("codex_empty", "a task").unwrap();
+        harness.type_into("codex_empty", "a task", None).unwrap();
         assert_eq!(lock(&harness.typed).as_ref().unwrap().len(), 1);
         assert!(!lock(&harness.proof_marks).contains_key("codex_empty"));
         // Review r11, 1: a word that came after the caller asked, with a proof waiting: nothing is written
         harness.update(|s| s.sessions.get_mut("codex_empty").unwrap().draft = true);
         lock(&harness.proof_marks).insert("codex_empty".into(), (5, 1));
-        assert_eq!(harness.type_into("codex_empty", "a task"), Err(HELD_LINE.to_string()));
+        assert_eq!(harness.type_into("codex_empty", "a task", None), Err(HELD_LINE.to_string()));
         assert_eq!(lock(&harness.typed).as_ref().unwrap().len(), 1);
         // Review r11, 4: an empty write spends no proof, and a reply that timed out gives the hold back
         let stamp = harness.update(|s| {
@@ -23697,10 +24104,10 @@ mod tests {
             t.typed
         });
         lock(&harness.proof_marks).insert("codex_empty".into(), (6, stamp));
-        harness.type_into("codex_empty", "").unwrap();
+        harness.type_into("codex_empty", "", None).unwrap();
         assert_eq!(lock(&harness.proof_marks).get("codex_empty"), Some(&(6, stamp)));
         lock(&harness.timed_out_marks).insert(6);
-        assert_eq!(harness.type_into("codex_empty", "a notice"), Err("Timed out waiting for the runner".to_string()));
+        assert_eq!(harness.type_into("codex_empty", "a notice", None), Err("Timed out waiting for the runner".to_string()));
         assert!(draft("codex_empty") && !lock(&harness.proof_marks).contains_key("codex_empty"));
         assert_eq!(lock(&harness.typed).as_ref().unwrap().len(), 2, "the empty write is the only one typed");
         let _ = std::fs::remove_dir_all(&dir);
@@ -23980,7 +24387,7 @@ mod tests {
         lock(&harness.shown_mark).insert("ex".into(), 42);
         lock(&harness.moved_marks).insert(42);
         let err = harness.cockpit_act(None, "lead", "word", stamp, cockpit::Act::Place).unwrap_err();
-        assert!(err.contains("a key reached that session as the line was placed"), "{err}");
+        assert!(err.contains("a key reached that session a moment ago; nothing was placed"), "{err}");
         let t = lock(&harness.store).sessions["ex"].clone();
         assert!(typed_so_far(&harness).is_empty() && t.draft && t.placed.is_none(), "{t:?}");
         // Review r9: a write whose end is not known (the reply timed out) gives the hold back too
@@ -24416,9 +24823,26 @@ mod tests {
         assert!(held(&at(false, now - DRAFT_QUIET_MS + 1), now));
         assert!(!held(&at(false, now - DRAFT_QUIET_MS), now));
 
-        // Through the service: no runner here, so a delivery that is tried
-        // fails, and that is how the test tells a try from a hold
-        let dir = std::env::temp_dir().join(format!("agent-mcr-draft-{}", runner::random_id()));
+        // Through the service: the runner here takes no write, so a delivery
+        // that is tried fails, and that is how the test tells a try from a hold
+        let dir = socket_test_dir("mcr-draft-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = Listener::bind(dir.join("runner.sock")).unwrap();
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let out = match req["op"].as_str().unwrap() {
+                    "stop-test" => break,
+                    "hello" => json!({"protocol": runner::PROTOCOL}),
+                    "list" => json!({"sessions": [{"id": "notice"}, {"id": "task"}]}),
+                    _ => json!({"error": "no write here"}),
+                };
+                writeln!(stream, "{out}").unwrap();
+            }
+        });
         let harness = Harness::open(&dir);
         let task = |id: &str, session: &str| Task {
             id: id.into(),
@@ -24471,7 +24895,7 @@ mod tests {
         assert!(!tracked("notice").draft && tracked("notice").typed > 0);
         harness.nudge("notice");
         assert_eq!(tracked("notice").injected, 0);
-        // After the quiet time the notice is typed (here: tried, and taken back when the runner is not there)
+        // After the quiet time the notice is typed (here: tried, and taken back when the runner does not take it)
         harness.update(|s| s.sessions.get_mut("notice").unwrap().typed = now_ms() - DRAFT_QUIET_MS);
         harness.nudge("notice");
         assert!(tracked("notice").injected > 0);
@@ -24554,6 +24978,8 @@ mod tests {
         });
         assert!(!tracked("task").draft);
         assert_eq!(word("operator_draft", "task", true), 0);
+        let _ = Client::connect(&dir.join("runner.sock")).and_then(|mut c| c.call(json!({"op": "stop-test"})));
+        server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

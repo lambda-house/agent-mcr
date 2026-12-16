@@ -398,7 +398,7 @@ describe('heldNote', () => {
   });
   it("says that the harness's own text was not sent, at the prompt too and with nothing waiting (MCR-339)", () => {
     const unsent = (over: Partial<Hosted> = {}) => hosted({ harness: { name: '', profile: 'shell', state: 'waiting', draft: true, unsent: { what: 'task', at: 1 } } as Hosted['harness'], ...over });
-    expect(heldNote(unsent())).toBe('held: text was typed here but not sent, a permission prompt opened; look at the input box');
+    expect(heldNote(unsent())).toBe('held: text was typed here but not sent, a prompt opened or a key was pressed here; look at the input box');
     expect(heldNote(unsent({ exit: { code: 0, signal: null, at: 1 } }))).toBe('');
   });
 });

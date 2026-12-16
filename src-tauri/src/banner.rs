@@ -113,6 +113,75 @@ pub fn report_kind(data: &str) -> Option<Report> {
     }
 }
 
+/// Whether a piece of a view's input is whole terminal reports and nothing
+/// else (MCR-170): a focus or mouse report, or an answer of xterm's to the
+/// program. Stricter than `report_kind`, which is given one chunk of xterm's:
+/// a piece of a stream can hold a report and a key, or a report's start, and
+/// whatever is not matched to its last byte is a key. A report cut in two is
+/// then one too, and costs a wait, never a line. `CSI 1;2 R` counts as a
+/// report though Shift+F3 sends it: that key puts nothing into a line
+pub fn only_reports(mut bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    while !bytes.is_empty() {
+        let Some(len) = report_len(bytes) else { return false };
+        bytes = &bytes[len..];
+    }
+    true
+}
+
+/// The length of the whole report that `bytes` begin with.
+fn report_len(bytes: &[u8]) -> Option<usize> {
+    let body = bytes.get(2..)?;
+    // A string's answer begins with a number (`OSC 11;`, `DCS 1$r`), or `>` or `!`
+    // (`DCS >|`, `DCS !|`), and has no control character before its end
+    let string = |starts: bool| {
+        let end = body.iter().position(|b| *b < b' ').filter(|_| starts)?;
+        match body[end..] {
+            [0x07, ..] => Some(end + 3),
+            [0x1b, b'\\', ..] => Some(end + 4),
+            _ => None,
+        }
+    };
+    match bytes[1] {
+        _ if bytes[0] != 0x1b => None,
+        b']' => string(body.first().is_some_and(u8::is_ascii_digit)),
+        b'P' => string(body.first().is_some_and(|b| b.is_ascii_digit() || b">!".contains(b))),
+        // The old mouse report: a button, a column and a row, one byte each from a space on
+        b'[' if body.first() == Some(&b'M') => body.get(1..4)?.iter().all(|b| *b >= b' ').then_some(6),
+        b'[' => {
+            let end = body.iter().position(|b| !(b' '..=b'?').contains(b))?;
+            let (mark, numbers) = match body[..end].first() {
+                Some(mark @ b'<'..=b'?') => (*mark, &body[1..end]),
+                _ => (0, &body[..end]),
+            };
+            let (numbers, dollar) = numbers.strip_suffix(b"$").map_or((numbers, false), |rest| (rest, true));
+            let count = match numbers {
+                b"" => 0,
+                _ if numbers.split(|b| *b == b';').all(|n| !n.is_empty() && n.iter().all(u8::is_ascii_digit)) => numbers.split(|b| *b == b';').count(),
+                _ => return None,
+            };
+            let whole = match (body[end], mark, dollar) {
+                // Focus
+                (b'I' | b'O', 0, false) => count == 0,
+                // The mouse
+                (b'M' | b'm', b'<', false) => count == 3,
+                // Where the cursor is, in row 1 as in any other
+                (b'R', 0 | b'?', false) => count >= 2,
+                // What the terminal is
+                (b'c', b'?' | b'>' | b'=', false) => count >= 1,
+                // Its state, a mode, its window, kitty's keyboard flags
+                (b'n', 0 | b'?', false) | (b'y', 0 | b'?', true) | (b't', 0, false) => count >= 1,
+                (b'u', b'?', false) => count == 1,
+                _ => false,
+            };
+            whole.then_some(end + 3)
+        }
+        _ => None,
+    }
+}
+
 /// What the app's `NSEvent` monitor sees: the operator's own input, and
 /// scrolls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -542,6 +611,32 @@ mod tests {
 
     fn table() -> Value {
         serde_json::from_str(include_str!("banner_cases.json")).unwrap()
+    }
+
+    /// MCR-170: what the runner reads is a piece of a stream, so a report may
+    /// come with another, with a key, or cut. Only whole reports are no key
+    #[test]
+    fn a_piece_of_input_is_reports_only_to_its_last_byte() {
+        let cases = table();
+        let writes: Vec<(&str, &str)> = cases["writes"].as_array().unwrap().iter().map(|w| (w[0].as_str().unwrap(), w[1].as_str().unwrap())).collect();
+        for (bytes, kind) in &writes {
+            assert_eq!(only_reports(bytes.as_bytes()), *kind != "key", "{bytes:?}");
+        }
+        let mut reports: Vec<&str> = writes.iter().filter(|(_, kind)| *kind != "key").map(|(bytes, _)| *bytes).collect();
+        reports.extend(["\x1b[?0u", "\x1b[?997;1n", "\x1b[4;2$y", "\x1b[?12;40R", "\x1b[<35;120;48M", "\x1bP>|xterm.js(5.5.0)\x1b\\", "\x1bP!|00000000\x1b\\", "\x1b]4;1;rgb:aaaa/0000/0000\x07"]);
+        assert!(only_reports(reports.concat().as_bytes()), "any number of them in one piece");
+        for report in &reports {
+            for cut in 1..report.len() {
+                assert!(!only_reports(&report.as_bytes()[..cut]), "{report:?} cut at {cut}");
+            }
+            for key in ["h", "hello", "\r", "\x1b", "\x7f", "\x1b[A", "\x1b[200~text\x1b[201~"] {
+                assert!(!only_reports(format!("{report}{key}").as_bytes()) && !only_reports(format!("{key}{report}").as_bytes()), "{report:?} with {key:?}");
+            }
+        }
+        // Keys of kitty's protocol, F3, pasted text and what a person can type after Option+[ or Option+]
+        for keys in ["\x1b[97u", "\x1b[97;5u", "\x1b[?u", "\x1b[R", "\x1b[5R", "\x1b[c", "\x1b[1;2A", "\x1b[3~", "\x1b[0c", "\x1b[Mhi", "\x1b[<1;2M", "\x1b[<1;;2M", "\x1b[t", "\x1b]hello\x07", "\x1b]11;a\rb\x07", "\x1bPhello\x1b\\", "\x1b[200~\x1b[I\x1b[201~", "é", ""] {
+            assert!(!only_reports(keys.as_bytes()), "{keys:?}");
+        }
     }
 
     fn kind_name(kind: Option<Report>) -> &'static str {

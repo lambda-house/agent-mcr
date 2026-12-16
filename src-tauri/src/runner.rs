@@ -97,6 +97,18 @@ pub struct Info {
     /// All the output so far, in bytes, as the row was taken (`list`)
     #[serde(default)]
     pub output_bytes: u64,
+    /// The keys so far: pieces of input from a view that are not whole
+    /// terminal reports and nothing else (`banner::only_reports`), each
+    /// counted before it waits for the terminal (MCR-170). Always sent, also
+    /// as 0: a row without it comes from a runner of before the count
+    #[serde(default)]
+    pub view_inputs: u64,
+    /// How long ago the last of them came, in ms of a clock no one sets, as
+    /// the row was taken (`list`). None: none came
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_quiet: Option<u64>,
+    #[serde(skip)]
+    view_last: Option<Instant>,
     pub exit: Option<Exit>,
     /// Opaque labels from the caller (profile, group); the runner doesn't interpret them.
     #[serde(default)]
@@ -407,27 +419,45 @@ impl Session {
     /// the process has ended, so a full input queue that nobody reads any more
     /// cannot hold the writer's lock, and with it the end of the session
     /// (review 17215).
+    #[cfg(any(windows, test))]
     fn type_in(&self, bytes: &[u8]) -> std::io::Result<()> {
-        self.type_in_if(bytes, None)
+        self.type_in_if(bytes, false, None, None)
+    }
+
+    /// `type_in` for what a view sent: keys, unless it is terminal reports alone
+    fn type_in_view(&self, bytes: &[u8]) -> std::io::Result<()> {
+        self.type_in_if(bytes, !crate::banner::only_reports(bytes), None, None)
     }
 
     /// As `type_in`; with `if_mark`, only when the terminal's last input is
-    /// still the one at that mark and no other write is under way, asked
-    /// under the writer's lock before the first byte (MCR-355 review r8).
-    /// Refused with `INPUT_MOVED`, and nothing written, otherwise. A key
-    /// that comes in later waits for the writer and goes in after these bytes
-    fn type_in_if(&self, bytes: &[u8], if_mark: Option<u64>) -> std::io::Result<()> {
+    /// still the one at that mark and no other write is under way (MCR-355
+    /// review r8); with `if_view_inputs`, only when no key came since that
+    /// count (MCR-170). Both are asked under the writer's lock before the
+    /// first byte. Refused with `INPUT_MOVED`, and nothing written,
+    /// otherwise. A key that comes in later waits for the writer and goes in
+    /// after these bytes. `key`: these bytes are one, and count as such
+    fn type_in_if(&self, bytes: &[u8], key: bool, if_mark: Option<u64>, if_view_inputs: Option<u64>) -> std::io::Result<()> {
         if bytes.is_empty() {
             return self.write_in(bytes, || true);
         }
         // Under way from before the first byte; the mark after the last, even
         // of a write cut short, whose first bytes may be in (MCR-355)
-        lock(&self.info).input_pending += 1;
+        {
+            let mut info = lock(&self.info);
+            info.input_pending += 1;
+            // Before it waits for the writer, or a write that holds it could miss this key
+            if key {
+                info.view_inputs += 1;
+                info.view_last = Some(Instant::now());
+            }
+        }
         let mut moved = false;
         let wrote = self.write_in(bytes, || {
+            // The one place that holds both locks. The order is the writer, then
+            // the row: nothing waits for the writer with the row locked, here or anywhere
             let info = lock(&self.info);
             // Ours is the one write under way
-            moved = if_mark.is_some_and(|mark| info.input_mark != Some(mark) || info.input_pending != 1);
+            moved = if_mark.is_some_and(|mark| info.input_mark != Some(mark) || info.input_pending != 1) || if_view_inputs.is_some_and(|keys| info.view_inputs != keys);
             !moved
         });
         if moved {
@@ -754,6 +784,9 @@ impl Runner {
             input_mark: None,
             input_pending: 0,
             output_bytes: 0,
+            view_inputs: 0,
+            view_quiet: None,
+            view_last: None,
             exit: None,
             meta: req.meta,
             program: Program::default(),
@@ -997,6 +1030,7 @@ impl Runner {
                     .values()
                     .map(|s| {
                         let mut info = lock(&s.info).clone();
+                        info.view_quiet = info.view_last.map(|at| at.elapsed().as_millis() as u64);
                         info.output_bytes = lock(&s.output).total;
                         info
                     })
@@ -1021,8 +1055,9 @@ impl Runner {
             "write" => {
                 let session = self.get(id()?)?;
                 let data = req["data"].as_str().ok_or("Missing data")?;
-                // A write placed on a proof of the screen (MCR-355): only onto the input it saw
-                session.type_in_if(data.as_bytes(), req["ifInputMark"].as_u64()).map_err(|e| e.to_string())?;
+                // A write placed on a proof of the screen (MCR-355): only onto the input it saw.
+                // Any write of the harness's (MCR-170): only when no key came since it looked
+                session.type_in_if(data.as_bytes(), false, req["ifInputMark"].as_u64(), req["ifViewInputs"].as_u64()).map_err(|e| e.to_string())?;
                 Ok(json!({}))
             }
             "signal" => {
@@ -1078,7 +1113,7 @@ impl Runner {
                 if n == 0 {
                     break;
                 }
-                if typing.type_in(&buf[..n]).is_err() {
+                if typing.type_in_view(&buf[..n]).is_err() {
                     break;
                 }
             }
@@ -1341,8 +1376,9 @@ pub const RUNNER: Unit = Unit { label: LAUNCH_LABEL, flag: "--runner", name: "ru
 /// units, or has stopped them. The app shows its question on this text.
 pub const NOT_ALLOWED: &str = "Background processes are not allowed";
 
-/// A `write` with `ifInputMark` refused: other input went into the terminal
-/// since the mark was read, or is going in (MCR-355). Nothing was written
+/// A `write` with `ifInputMark` or `ifViewInputs` refused: other input, or a
+/// key, went into the terminal since the row was read, or is going in
+/// (MCR-355, MCR-170). Nothing was written
 pub const INPUT_MOVED: &str = "Other input reached the terminal since its screen was read";
 
 /// Whether this process may query launchd or install, start, replace or remove
@@ -2657,8 +2693,11 @@ mod tests {
                 title: String::new(),
                 last_output: 0,
                 input_mark: None,
-            input_pending: 0,
-            output_bytes: 0,
+                input_pending: 0,
+                output_bytes: 0,
+                view_inputs: 0,
+                view_quiet: None,
+                view_last: None,
                 exit: None,
                 meta: BTreeMap::new(),
                 program: Program::default(),
@@ -2679,11 +2718,10 @@ mod tests {
         }
     }
 
-    /// Review 17220: a write waiting for room in a full input queue when the
-    /// end is published types nothing more once room comes, and fails.
+    /// A raw terminal with nothing on it: its master, and the slave to read
+    /// what was typed from; neither blocks
     #[cfg(unix)]
-    #[test]
-    fn no_byte_is_typed_once_the_end_is_published() {
+    fn raw_terminal() -> (std::fs::File, std::fs::File) {
         use std::os::fd::{AsRawFd, FromRawFd};
         let (mut master, mut slave) = (0, 0);
         // SAFETY: openpty fills two descriptors; the rest may be null
@@ -2692,7 +2730,7 @@ mod tests {
         };
         assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
         // SAFETY: fresh descriptors, each owned once
-        let (master, mut slave) = unsafe { (std::fs::File::from_raw_fd(master), std::fs::File::from_raw_fd(slave)) };
+        let (master, slave) = unsafe { (std::fs::File::from_raw_fd(master), std::fs::File::from_raw_fd(slave)) };
         // Raw: the input queue fills without a line, and nothing is echoed back
         // SAFETY: termios calls on our own terminal
         unsafe {
@@ -2703,6 +2741,124 @@ mod tests {
         }
         nonblocking(&master).unwrap();
         nonblocking(&slave).unwrap();
+        (master, slave)
+    }
+
+    /// MCR-170, MCR-374: a key that came before a write has the terminal's
+    /// lock refuses it, also when the write gets the lock first; a key that
+    /// comes while a write is under way goes in after all its bytes, and the
+    /// Enter that should follow them is refused
+    #[cfg(unix)]
+    #[test]
+    fn a_views_key_is_seen_by_a_write_or_lands_after_it() {
+        let (master, mut slave) = raw_terminal();
+        let runner = Arc::new(Runner::default());
+        let session = Arc::new(bare_session(master));
+        lock(&runner.sessions).insert("bare".into(), session.clone());
+        let write = |data: &str, n: u64| runner.control(&json!({"op": "write", "id": "bare", "data": data, "ifViewInputs": n}));
+        let until = |what: &str, done: &mut dyn FnMut() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(Instant::now() < deadline, "{what}");
+                std::thread::yield_now();
+            }
+        };
+        let pending = |n: u32| lock(&session.info).input_pending == n;
+        let (mut keys, theirs) = Stream::pair().unwrap();
+        let viewed = runner.clone();
+        let view = std::thread::spawn(move || viewed.attach("bare", None, theirs));
+        std::thread::scope(|scope| {
+            // The key waits for the lock the test holds, and the write behind it or before it
+            let held = lock(&session.writer);
+            keys.write_all(b"h").unwrap();
+            until("the key did not come in", &mut || pending(1));
+            assert_eq!(lock(&session.info).view_inputs, 1, "counted before it has the lock");
+            let ours = scope.spawn(|| write("a task", 0));
+            until("the write did not come in", &mut || pending(2));
+            drop(held);
+            assert_eq!(ours.join().unwrap().unwrap_err(), INPUT_MOVED);
+        });
+        let mut typed = Vec::new();
+        let mut read = |typed: &mut Vec<u8>| {
+            let mut buf = [0u8; 65536];
+            while let Ok(n @ 1..) = slave.read(&mut buf) {
+                typed.extend_from_slice(&buf[..n]);
+            }
+        };
+        until("the key did not go in", &mut || {
+            read(&mut typed);
+            pending(0)
+        });
+        read(&mut typed);
+        assert_eq!(typed, b"h");
+        // More than the terminal takes at once: the write has the lock from its first byte to the last
+        let text = "x".repeat(1 << 20);
+        typed.clear();
+        std::thread::scope(|scope| {
+            let ours = scope.spawn(|| write(&text, 1));
+            until("the write did not begin", &mut || {
+                read(&mut typed);
+                !typed.is_empty()
+            });
+            keys.write_all(b"h").unwrap();
+            until("the key did not come in", &mut || pending(2));
+            until("not all of it went in", &mut || {
+                read(&mut typed);
+                pending(0)
+            });
+            ours.join().unwrap().unwrap();
+        });
+        read(&mut typed);
+        assert_eq!((typed.len(), typed.iter().position(|b| *b == b'h')), (text.len() + 1, Some(text.len())), "the key after the whole text");
+        assert_eq!(write("\r", 1).unwrap_err(), INPUT_MOVED);
+        write("\r", 2).unwrap();
+        drop(keys);
+        // Its own end is no part of this: macOS fails the shutdown of a closed socket
+        let _ = view.join().unwrap();
+    }
+
+    /// MCR-170: the list always says how many keys came, also that none did,
+    /// and how long ago the last was. What the terminal reports by itself,
+    /// what a `write` types and what a signal types is no key
+    #[cfg(unix)]
+    #[test]
+    fn the_list_counts_a_views_keys_and_not_its_reports() {
+        let (master, _slave) = raw_terminal();
+        let runner = Arc::new(Runner::default());
+        let session = Arc::new(bare_session(master));
+        lock(&runner.sessions).insert("bare".into(), session.clone());
+        let row = || runner.control(&json!({"op": "list"})).unwrap()["sessions"][0].clone();
+        let (mut view, theirs) = Stream::pair().unwrap();
+        let viewed = runner.clone();
+        let attached = std::thread::spawn(move || viewed.attach("bare", None, theirs));
+        let mut types = |bytes: &[u8], marked: u64| {
+            // Its end is seen in the mark, which the output count gives
+            lock(&session.output).total = marked;
+            view.write_all(bytes).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while lock(&session.info).input_mark != Some(marked) {
+                assert!(Instant::now() < deadline, "{bytes:?} did not go in");
+                std::thread::yield_now();
+            }
+        };
+        assert_eq!((&row()["viewInputs"], row().get("viewQuiet")), (&json!(0), None));
+        types(b"\x1b[I\x1b[<35;10;5M", 1);
+        runner.control(&json!({"op": "write", "id": "bare", "data": "a task"})).unwrap();
+        session.type_in(&[0x03]).unwrap();
+        assert_eq!((&row()["viewInputs"], row().get("viewQuiet")), (&json!(0), None));
+        types(b"\x1b[Ih", 2);
+        assert_eq!(row()["viewInputs"], 1);
+        assert!(row()["viewQuiet"].as_u64().unwrap() < 10_000, "{}", row());
+        drop(view);
+        let _ = attached.join().unwrap();
+    }
+
+    /// Review 17220: a write waiting for room in a full input queue when the
+    /// end is published types nothing more once room comes, and fails.
+    #[cfg(unix)]
+    #[test]
+    fn no_byte_is_typed_once_the_end_is_published() {
+        let (master, mut slave) = raw_terminal();
         let drain = |slave: &mut std::fs::File| {
             let (mut total, mut buf) = (0, [0u8; 65536]);
             while let Ok(n @ 1..) = slave.read(&mut buf) {
@@ -2724,7 +2880,7 @@ mod tests {
         session.type_in(b"a").unwrap();
         assert_eq!(marked(&session), (Some(7), 0));
         // On the mark it saw, a write goes in
-        session.type_in_if(b"b", Some(7)).unwrap();
+        session.type_in_if(b"b", false, Some(7), None).unwrap();
         assert_eq!(drain(&mut slave), 2);
         lock(&session.output).total = 9;
         let typing = {
@@ -2751,12 +2907,12 @@ mod tests {
         // A write cut short is marked after it ended (its first bytes went in), none under way
         assert_eq!(marked(&session), (Some(9), 0));
         // A write on a mark: refused, nothing written, when the mark moved or another write is under way
-        assert_eq!(session.type_in_if(b"p", Some(8)).unwrap_err().to_string(), INPUT_MOVED);
+        assert_eq!(session.type_in_if(b"p", false, Some(8), None).unwrap_err().to_string(), INPUT_MOVED);
         lock(&session.info).input_pending = 1;
-        assert_eq!(session.type_in_if(b"p", Some(9)).unwrap_err().to_string(), INPUT_MOVED);
+        assert_eq!(session.type_in_if(b"p", false, Some(9), None).unwrap_err().to_string(), INPUT_MOVED);
         lock(&session.info).input_pending = 0;
         assert_eq!(marked(&session), (Some(9), 0));
-        session.type_in_if(b"", Some(8)).unwrap();
+        session.type_in_if(b"", false, Some(8), None).unwrap();
         // Two writes that end together: the one that counted earlier and publishes later moves nothing back
         lock(&session.info).input_pending = 2;
         lock(&session.info).input_written(12);

@@ -31,8 +31,9 @@ Related: [sequence-numbers.md](sequence-numbers.md) (the order of changes, when 
 ## The operator's unsent line: `held` and drafts
 
 **Rules**
-- Nothing is typed into a session while the operator has an unsent line there (MCR-85: a notice was typed three times into the Supervisor's half-written prompt and sent with it). Anything new that types into an input box goes through `pump` or asks `held`. `terminal_write` skips both, as the operator approves each call, and is refused while there is a draft (`write_refusal`).
-- A hold has no time limit, and none may be added. So it must never be silent: `held_info` in the tools, `heldNote` on the row, and one word to the operator and the supervisor after `HELD_TELL_MS` (`tell_held`).
+- Nothing is typed into a session while the operator has an unsent line there (MCR-85: a notice was typed three times into the Supervisor's half-written prompt and sent with it). Anything new that types into an input box goes through `pump` or asks `held`. `terminal_write` skips both, as the operator approves each call, and is refused at a draft or a fresh key.
+- The app's word comes later than the key, so a write also asks the runner (`keys_so_far`, MCR-170): nothing goes in within `DRAFT_QUIET_MS` of a key, nor text or Enter after a new one (`ifViewInputs`). A failed read refuses. An older runner has no count: there the word alone decides.
+- A hold has no time limit, and none may be added. So it is never silent: `held_info` in the tools, `heldNote` on the row, one word to the operator and the supervisor after `HELD_TELL_MS`.
 - The harness's own text can stand unsent too (`Tracked.unsent`, MCR-339: what and when, never the text). It sets `draft` as well, so an earlier build that doesn't know the field holds the session all the same, without a higher `STORE_SCHEMA`. No app owns that hold: no key count ends it, nor `answered`, nor an Enter told while a permission mark stands.
 - A hold ends on Enter, when the app counts back to zero, on proof of an empty box (`check_drafts`, or a cockpit click through `stale_hold`, [cockpit.md](cockpit.md)), on Clear hold and with the session. Clear hold writes no byte, and is refused for a hold newer than the one shown.
 - Where the screen can't prove it, a permission mark that goes takes a draft begun from `ANSWER_LEAD_MS` before it as the answer (`answered`, MCR-122: a digit in a menu no hook reported held everything until Enter). Not for Claude Code, whose box can be proved: there a line typed ahead of a prompt keeps its hold.
@@ -42,10 +43,11 @@ Related: [sequence-numbers.md](sequence-numbers.md) (the order of changes, when 
 
 **Keys**
 - Shift+Enter in an agent's chat types LF, and none of its events reach xterm. It counts as typing, so the line stays held.
-- `TerminalPane` keeps one plain Enter while its view attaches, only if no earlier key was dropped: an Enter after a lost key would send a broken line. It is tried once more after a reattach, then dropped, and the pane says so (MCR-354: the operator read the eaten Enter as one that does nothing). Leaving the pane cancels what is still queued.
+- `TerminalPane` keeps one plain Enter while its view attaches, only if no earlier key was dropped: an Enter after a lost key would send a broken line. It is tried once more after a reattach, then dropped, and the pane says so (MCR-354). Leaving the pane cancels what is still queued.
 
 **Known limits**
-- A notice can land in the milliseconds after a first key, because the app's word comes later than the key. Only a check in the runner would close it.
+- A line whose word never reached the service is safe for `DRAFT_QUIET_MS` after its last key only.
+- The operator's own Enter within 250 ms of a task's text sends it, and the task reads "failed" though it runs. A click's line can land just before a key on its way; it stands unsent and held.
 - An Enter that answered a dialog, but is told after the mark went, ends an `unsent` hold although the text may still stand there.
 - Nothing ends the approval mark of an agent whose turns aren't tracked; text left there ends by Clear hold or with the session.
 
@@ -55,15 +57,15 @@ Codex draws a placeholder or a suggestion in its empty box, so on a plain screen
 
 **Rules**
 - Only a marked screen can prove it (`screen_text_marked`; what counts as an empty box stands at `codex_box_text` and `empty_input_box`), and only when the box was redrawn after the last input (`marked_box_screen`, `redrawn_box`): a stalled Codex still shows the old box.
-- The last input is the runner's mark (`inputMark`), counted in output bytes. Rejected: the app's last word about a key. It comes at most once a second, and a service restart forgets it.
+- The last input is the runner's mark (`inputMark`), counted in output bytes. Rejected: the app's last word about a key. It comes once a second at most; a service restart forgets it.
 - A write on the strength of a proof carries its mark (`ifInputMark`), and the runner refuses it (`INPUT_MOVED`) when input came since. Then, and when such a write fails in any other way, the hold comes back, because the line may be in the box. `proof_marks` does this for the next write after `check_drafts` ended a hold.
 - Anything missing (a mark, a count, a size, an earlier runner, a mark older than the scrollback) proves nothing, and the hold stays.
 
 **Known limits**
 - A key that changes nothing in an empty box (Down, Esc beside an overlay) proves nothing; the hold stays until the next key, Enter or Clear hold.
-- The answer to a program's query (`answer_program_query`) moves the input mark, so the next write is refused and the hold comes back. Accepted: it errs towards holding.
+- The answer to a program's query (`answer_program_query`) moves the input mark, so the next write is refused and the hold comes back. Accepted.
 - Not seen: an empty box drawn just before a key, followed by a stall before Codex reads it, and a key still in the view's socket while the proof is taken or checked. The stall would have to last `DRAFT_CHECK_MS`, or `DRAFT_QUIET_MS` for a click. A placement never adds Enter; a task from the queue does.
-- Accepted by the owner, 10 Dec 2026 (MCR-420): the harness's own Enter, 250 ms after a task's text, isn't guarded against a key in between; nor is a cockpit click after the timer ended the hold; a service restart forgets `proof_marks`.
+- A service restart forgets `proof_marks` (accepted, MCR-420).
 - Claude Code's proof doesn't ask for a redraw yet (MCR-419).
 
 ## A session's conversation (MCR-179)
