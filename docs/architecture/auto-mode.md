@@ -92,7 +92,7 @@ The exception to D6 (owner, 15 Dec 2026): for an eligible session Codex's own re
 
 ## A Codex session's own `TMPDIR` (`session_tmp.rs`, MCR-243)
 
-Codex's sandbox may write the folder that `TMPDIR` names (codex-cli 0.174). That was the per-user temporary folder `T`, where xcrun's cache decides what `/usr/bin/git`, `clang` and `make` run for every program of the user. So on macOS each Codex session gets `<per-user cache folder C>/amcr/<session id>/` (owner, 5 and 6 Dec 2026). With the default profiles it can then write neither `T`, `C` nor a sibling's folder.
+Codex's sandbox may write the folder that `TMPDIR` names (codex-cli 0.174). That was the per-user temporary folder `T`, where xcrun's cache decides what `/usr/bin/git`, `clang` and `make` run for every program of the user. So on macOS each Codex session gets `<per-user cache folder C>/amcr/<session id>/` (owner, 5 and 6 Dec 2026). With the default profiles it can then write neither `T`, `C` nor a sibling's folder, unless its own working folder, which is writable, covers one of them.
 
 **Rules**
 - `Adapter::private_tmpdir` alone decides which agent gets one: every Codex launch, the root Supervisor included, but no agent install.
