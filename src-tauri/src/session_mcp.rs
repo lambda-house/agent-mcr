@@ -661,9 +661,10 @@ mod socket_tests {
         client.set_read_timeout(Some(std::time::Duration::from_millis(50))).unwrap();
         let mut reader = BufReader::new(client);
         assert!(closed(&mut reader).is_err(), "an open stream is not closed");
+        // Before the other end closes: macOS refuses a timeout (EINVAL) after it.
+        reader.get_ref().set_read_timeout(Some(CLOSES_WITHIN)).unwrap();
         server.shutdown(std::net::Shutdown::Both).unwrap();
         drop(server);
-        reader.get_ref().set_read_timeout(Some(CLOSES_WITHIN)).unwrap();
         assert_eq!(closed(&mut reader), Ok(()));
         let _ = std::fs::remove_dir_all(&dir);
     }

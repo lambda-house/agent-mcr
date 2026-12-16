@@ -86,7 +86,7 @@ jobs:
         run: cargo build --locked --examples
       - name: Test Rust backend
         if: ${{ !cancelled() }}
-        # The guard against a hang. Green runs took 7 to 9.7 minutes, and slow
+        # The guard against a hang. Green runs took 5.9 to 9.95 minutes, and slow
         # runner machines were cut off at 10 with every test passing (MCR-543).
         timeout-minutes: 20
         working-directory: src-tauri
