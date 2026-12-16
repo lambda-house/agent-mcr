@@ -4,7 +4,8 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { pluginRegistry } from '../index';
 import SimpleWorkspace from './SimpleWorkspace';
-import { plugin, useRexMode } from './index';
+import { plugin } from './index';
+import { groupSessionsByProject } from './projects';
 import { harnessApi, type HarnessStatus, type Hosted } from '../../utils/harness';
 
 vi.mock('../../components/TerminalPane', () => ({
@@ -23,6 +24,18 @@ vi.mock('../../components/ChangesPane', () => ({
   ),
 }));
 
+vi.mock('../../components/SessionDocuments', () => ({
+  DocumentsPane: ({ folder }: { folder: string }) => <div data-testid="documents-pane">{folder}</div>,
+}));
+
+vi.mock('../../components/SessionProfile', () => ({
+  default: ({ session }: { session: Hosted }) => <div data-testid="profile-pane">{session.id}</div>,
+}));
+
+vi.mock('../../components/AllSessionStats', () => ({
+  AppCountersList: () => <div data-testid="all-stats-view">Stats</div>,
+}));
+
 vi.mock('../../utils/harness', async (importOriginal) => ({
   ...(await importOriginal<object>()),
   harnessApi: {
@@ -30,6 +43,7 @@ vi.mock('../../utils/harness', async (importOriginal) => ({
     listSince: vi.fn(),
     resumable: vi.fn(),
     spawn: vi.fn(),
+    supervisor: vi.fn(),
     signal: vi.fn(),
     forget: vi.fn(),
     ack: vi.fn(),
@@ -79,7 +93,7 @@ const flush = async () => {
 beforeEach(() => {
   vi.resetAllMocks();
   localStorage.clear();
-  useRexMode.setState({ enabled: false });
+  pluginRegistry.setEnabled(plugin.id, false);
   vi.mocked(harnessApi.status).mockResolvedValue(makeStatus());
   vi.mocked(harnessApi.listSince).mockResolvedValue({
     stamp: '1',
@@ -99,78 +113,75 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
-  useRexMode.setState({ enabled: false });
+  pluginRegistry.setEnabled(plugin.id, false);
 });
 
 describe('rex-mode plugin', () => {
-  it('auto-registers in pluginRegistry with wrapper, window tool, and palette provider', () => {
-    expect(pluginRegistry.listPlugins().some((p) => p.id === plugin.id)).toBe(true);
-    expect(pluginRegistry.getAppWrappers().some((w) => w.id === 'rex-mode')).toBe(true);
-    expect(pluginRegistry.workbench.items('workbench:window-tool').some((t) => t.id === 'rex-mode-switch')).toBe(true);
-    expect(pluginRegistry.workbench.items('workbench:palette-provider').some((p) => p.id === 'rex-mode')).toBe(true);
-  });
+  it('is disabled by default and activates/deactivates Simple Mode solely via plugin enablement', async () => {
+    expect(pluginRegistry.isEnabled(plugin.id)).toBe(false);
+    expect(pluginRegistry.getAppWrappers().some((w) => w.id === 'rex-mode')).toBe(false);
+    expect(pluginRegistry.workbench.items('workbench:window-tool').some((t) => t.id === 'rex-mode-switch')).toBe(false);
 
-  it('app wrapper renders Full UI by default and swaps to SimpleWorkspace when enabled', async () => {
-    const wrapper = pluginRegistry.getAppWrappers().find((w) => w.id === 'rex-mode')!;
-    const tool = pluginRegistry.workbench.items('workbench:window-tool').find((t) => t.id === 'rex-mode-switch')!;
+    pluginRegistry.setEnabled(plugin.id, true);
+    expect(pluginRegistry.isEnabled(plugin.id)).toBe(true);
+    const wrapper = pluginRegistry.getAppWrappers().find((w) => w.id === 'rex-mode');
+    expect(wrapper).toBeDefined();
 
     await act(async () => {
-      root.render(
-        wrapper.wrap(
-          <div data-testid="full-workbench">
-            {tool.render()}
-          </div>,
-        ),
-      );
+      root.render(wrapper!.wrap(<div data-testid="full-workbench">Full</div>));
     });
-    await flush();
-
-    // Initially renders Full UI with the Simple switch button
-    expect(host.querySelector('[data-testid="full-workbench"]')).not.toBeNull();
-    expect(host.querySelector('[data-ui-mode="simple"]')).toBeNull();
-
-    // Clicking "Simple" switches into SimpleWorkspace
-    const toSimple = host.querySelector<HTMLButtonElement>('button[aria-label="Switch to Simple Mode"]')!;
-    await act(async () => toSimple.click());
     await flush();
 
     expect(host.querySelector('[data-testid="full-workbench"]')).toBeNull();
     expect(host.querySelector('[data-ui-mode="simple"]')).not.toBeNull();
-    expect(host.querySelector('[data-testid="terminal-pane"]')?.getAttribute('data-session-id')).toBe('sess-1');
+    expect(host.querySelector('button[aria-label="Switch to Full UI"]')).toBeNull();
 
-    // Clicking "Full UI" restores Full UI
-    const toFull = host.querySelector<HTMLButtonElement>('button[aria-label="Switch to Full UI"]')!;
-    await act(async () => toFull.click());
-    await flush();
-
-    expect(host.querySelector('[data-testid="full-workbench"]')).not.toBeNull();
-    expect(host.querySelector('[data-ui-mode="simple"]')).toBeNull();
+    pluginRegistry.setEnabled(plugin.id, false);
+    expect(pluginRegistry.getAppWrappers().some((w) => w.id === 'rex-mode')).toBe(false);
   });
 
-  it('splits panes, toggles sidebar and changes drawer, and opens Quick Palette', async () => {
-    useRexMode.setState({ enabled: true });
+  it('Control Panel exposes Full-mode panels & views (without sidebar toggle) and can disable the plugin', async () => {
+    pluginRegistry.setEnabled(plugin.id, true);
     await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
     await flush();
 
-    const splitRight = host.querySelector<HTMLButtonElement>('button[aria-label="Split right"]')!;
-    await act(async () => splitRight.click());
-    expect(host.querySelectorAll('[data-testid="terminal-pane"]')).toHaveLength(2);
+    const openPanel = () => host.querySelector<HTMLButtonElement>('button[aria-label="Control panel"]')!;
+    await act(async () => openPanel().click());
 
-    const toggleSidebar = host.querySelector<HTMLButtonElement>('button[aria-label="Toggle sidebar"]')!;
-    await act(async () => toggleSidebar.click());
-    expect(host.querySelector('aside[aria-label="Sessions"]')).toBeNull();
+    const dialog = host.querySelector('[role="dialog"][aria-label="Control panel"]')!;
+    expect(dialog).not.toBeNull();
+    const text = dialog.textContent ?? '';
+    expect(text).toContain('Changes (Git diff)');
+    expect(text).toContain('Memory & Agent Documents');
+    expect(text).toContain('Profile & Usage');
+    expect(text).toContain('Past Sessions (Session Inspector)');
+    expect(text).toContain('Integrations (Slack)');
+    expect(text).toContain('Reports');
+    expect(text).toContain('Bulletin Board (Notes)');
+    expect(text).toContain('Work');
+    expect(text).toContain('All Session Stats');
+    expect(text).toContain('Open Supervisor');
+    expect(text).toContain('Settings…');
+    expect(text).not.toContain('Hide Sidebar');
+    expect(text).not.toContain('Show Sidebar');
 
-    const toggleChanges = host.querySelector<HTMLButtonElement>('button[aria-label="Toggle git changes"]')!;
-    await act(async () => toggleChanges.click());
+    // Open Changes drawer from Control Panel
+    const changesItem = [...dialog.querySelectorAll<HTMLButtonElement>('[role="option"]')].find((b) =>
+      b.textContent?.includes('Changes (Git diff)'),
+    )!;
+    await act(async () => changesItem.click());
     expect(host.querySelector('[data-testid="changes-pane"]')).not.toBeNull();
 
-    const paletteBtn = host.querySelector<HTMLButtonElement>('button[aria-label="Command palette"]')!;
-    await act(async () => paletteBtn.click());
-    expect(host.querySelector('[role="dialog"][aria-label="Command palette"]')).not.toBeNull();
+    // Open All Session Stats overlay from Control Panel
+    await act(async () => openPanel().click());
+    const statsItem = [...host.querySelectorAll<HTMLButtonElement>('[role="option"]')].find((b) =>
+      b.textContent?.includes('All Session Stats'),
+    )!;
+    await act(async () => statsItem.click());
+    expect(host.querySelector('[data-testid="all-stats-view"]')).not.toBeNull();
   });
 
   it('starts a new session from the empty state when no sessions exist', async () => {
-    useRexMode.setState({ enabled: true });
     vi.mocked(harnessApi.listSince).mockResolvedValue({ stamp: '1', sessions: [] });
     const created = makeSession({ id: 'sess-new', cwd: '/Users/dev' });
     vi.mocked(harnessApi.spawn).mockResolvedValue(created);
@@ -186,5 +197,32 @@ describe('rex-mode plugin', () => {
 
     expect(harnessApi.spawn).toHaveBeenCalledWith('claude', '/Users/dev', 120, 32, undefined);
     expect(host.querySelector('[data-testid="terminal-pane"]')?.getAttribute('data-session-id')).toBe('sess-new');
+  });
+
+  it('merges sessions in worktrees/branches under one project folder and renders Needs you block', async () => {
+    const main = makeSession({ id: 's-main', cwd: '/Users/dev/my-app', name: 'Main task', state: 'working' });
+    const wt1 = makeSession({ id: 's-wt1', cwd: '/Users/dev/my-app/.worktrees/feat-oauth', name: 'OAuth fix', state: 'working' });
+    const wt2 = makeSession({ id: 's-wt2', cwd: '/Users/dev/my-app/.claude/worktrees/ui-polish', name: 'UI polish', state: 'idle' });
+    (wt1.harness as { attention?: unknown }).attention = { text: 'Allow npm test?', since: 1_700_000_000_000 };
+
+    const groups = groupSessionsByProject([main, wt1, wt2], []);
+    expect(groups).toHaveLength(1);
+    expect(groups[0].path).toBe('/Users/dev/my-app');
+    expect(groups[0].sessions.map((s) => s.branchTag)).toEqual(['feat-oauth', undefined, 'ui-polish']);
+
+    vi.mocked(harnessApi.listSince).mockResolvedValue({ stamp: '2', sessions: [main, wt1, wt2] });
+    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await flush();
+
+    // Needs you block appears at the top
+    const needsSection = host.querySelector('section[aria-label="Needs your attention"]')!;
+    expect(needsSection).not.toBeNull();
+    expect(needsSection.textContent).toContain('Allow npm test?');
+
+    // Single project section with branch tags
+    const projectSections = host.querySelectorAll('section[aria-label^="Folder "]');
+    expect(projectSections).toHaveLength(1);
+    expect(projectSections[0].textContent).toContain('feat-oauth');
+    expect(projectSections[0].textContent).toContain('ui-polish');
   });
 });
