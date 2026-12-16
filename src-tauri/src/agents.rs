@@ -528,9 +528,10 @@ fn enter(cwd: &str) -> String {
 
 /// Words that run the program after them from `cwd` only: a `/bin/sh`,
 /// started by `env` (empty, or `/usr/bin/env -i ` for one with no variables,
-/// so none of the shell's functions), asks `/bin/pwd -P` where it is, so a
-/// `cd` that went elsewhere, or a line without `enter`, starts nothing
-/// (review of 603d5fd)
+/// so none of the shell's functions), asks `/bin/pwd -P` where it is and
+/// starts nothing in any other folder, so not after a `cd` that went
+/// elsewhere (review of 603d5fd). A line without `enter` starts only when the
+/// shell is in `cwd` already
 #[cfg(any(unix, test))]
 fn from_folder(cwd: &str, env: &str) -> String {
     format!("exec {env}/bin/sh -c {} {} ", sh(IN_FOLDER), sh(cwd))
@@ -3061,7 +3062,7 @@ mod tests {
                 l.cwd = Some(&gone_text);
                 let out = run(&format!("{} && {}", enter(&gone_text), exec_words(&l, &a.env(&l)).unwrap()));
                 assert!(!out.status.success() && out.stdout.is_empty(), "{}", a.id());
-                // Nor does a line that did not enter the folder
+                // Nor does a line without `enter` from another folder
                 l.cwd = Some(text);
                 let out = run(&exec_words(&l, &a.env(&l)).unwrap());
                 assert!(!out.status.success() && out.stdout.is_empty(), "{}", a.id());

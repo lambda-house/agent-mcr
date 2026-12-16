@@ -106,7 +106,7 @@ Codex's sandbox may write the folder that `TMPDIR` names (codex-cli 0.174). That
 
 **Known limits**
 - A writable root added by a profile or the operator that covers the cache folder opens every session's folder, and the path the next session's `TMPDIR` names.
-- A bash `DEBUG` trap in a startup file runs before `exec` too, and can still set `TMPDIR`.
+- A bash or ksh `DEBUG` trap in a startup file runs before `exec` too, and can still set `TMPDIR`.
 - A session started before this build keeps `T` until it restarts.
 - A tool that asks macOS for its temporary folder (`confstr`) and ignores `TMPDIR` can be refused its writes: under the socket profile the answer is still `T`.
 - A startup file that redefines `export` or `exec`, or aliases `codex`, is the operator's own code and isn't covered.

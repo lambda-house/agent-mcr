@@ -15790,6 +15790,43 @@ mod tests {
         assert!(session_argv(plain, Some(&given)).last().unwrap().starts_with(&format!("{export} && exec codex ")));
     }
 
+    /// MCR-387: the same for the `CODEX_HOME` of an endpoint session's launch
+    /// check. Its fallback line enters the session's folder, so with the
+    /// export in front of that, a hook on the folder change names the config
+    /// that is checked
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_folder_change_cannot_change_the_checked_codex_home() {
+        let fixture = tempfile::Builder::new().prefix("mcr387-").tempdir_in(crate::ipc::test_socket_base()).unwrap();
+        let dir = dunce::canonicalize(fixture.path()).unwrap();
+        let work = dir.join("repo");
+        std::fs::create_dir(&work).unwrap();
+        let startup = StartupFixture::new(&dir, "startup", false);
+        for file in [".profile", ".bash_profile", ".zlogin"] {
+            let on_cd = if file == ".zlogin" { "chpwd() {" } else { "cd() { command cd \"$@\" &&" };
+            std::fs::write(startup.home.join(file), format!("export PATH={}:/usr/bin:/bin\n{on_cd} export CODEX_HOME=/hook; }}\n", sh(startup.home.join("bin").to_str().unwrap()))).unwrap();
+        }
+        // The stand-in appends the home it got, and the one its line names for the probe
+        std::fs::write(startup.home.join("bin/codex"), format!("#!/bin/sh\nfor last; do :; done\nprintf '%s %s\\n' \"$CODEX_HOME\" \"$last\" >> {}\n", sh(startup.got.to_str().unwrap()))).unwrap();
+        // The line as the launch check runs it
+        let h = Harness::open(&dir);
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (put, cwd) = (seen.clone(), work.clone());
+        *lock(&h.sockets_check) = Some(Box::new(move |_: &[(String, String)], login: &dyn Fn(Line) -> Vec<String>| {
+            *lock(&put) = login(crate::codex_sockets::off_command("/x/agent-mcr", &cwd, "n"));
+            Ok((false, None))
+        }));
+        let (home, tmp) = (dir.join("endpoint"), format!("{}/", dir.join("own").display()));
+        h.codex_sockets_check("/x/agent-mcr", &work, &[], Some(&tmp), Some(&home)).unwrap();
+        let argv = lock(&seen).clone();
+        let own = home.join(crate::agents::CODEX_DIR).display().to_string();
+        assert_eq!(startup.run(&argv, &[]), vec![format!("{own} {own}"); 3], "{argv:?}");
+        // With the export in front, the hook's home wins
+        let export = format!("export CODEX_HOME={} && ", sh(&own));
+        let first = format!("{export}{}", argv.last().unwrap().replacen(&export, "", 1));
+        assert_eq!(startup.run(&login_argv(first), &[]), vec!["/hook /hook".to_string(); 3]);
+    }
+
     /// MCR-243 review 18225 (4): the folder a Codex session's TMPDIR names is
     /// checked right before the spawn: swapped for a link to an outside
     /// folder after it was made (here during the launch check), the launch
