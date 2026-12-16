@@ -1,6 +1,6 @@
 # Agent MCR: architecture by module
 
-This index and the files in `docs/architecture/` are for what the code cannot say about a module: its decisions and their reasons, the rules that must hold, what was tried and failed, facts about other programs, and known limits ([MCR-509](https://teob.atlassian.net/browse/MCR-509)). Only `auto-mode.md` is still older than this rule: do not take its style as a model, and search its long paragraphs for the type, function or ticket you are changing. The last commit with the whole text in one file is `7b300b9` (`git show 7b300b9:docs/ARCHITECTURE.md`).
+This index and the files in `docs/architecture/` are for what the code cannot say about a module: its decisions and their reasons, the rules that must hold, what was tried and failed, facts about other programs, and known limits ([MCR-509](https://teob.atlassian.net/browse/MCR-509)). The last commit with the whole text in one file is `7b300b9` (`git show 7b300b9:docs/ARCHITECTURE.md`).
 
 How to use it: read the index, then only the file for the code you touch. A change updates that file, in the same pull request, only when it changes a decision, a rule or a known limit; an ordinary fix adds nothing. Where a change makes a sentence false, delete the sentence, or correct it if it states a rule. A test holds each file to a size limit. Edge cases belong in tests, and history in commits and Jira. The overview for newcomers is `ARCHITECTURE.md` at the root; the harness design and its signed decisions are `docs/AGENT_HARNESS_DESIGN.md`.
 
