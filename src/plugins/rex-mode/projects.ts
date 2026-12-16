@@ -51,7 +51,7 @@ function statePriority(h: Hosted): number {
  * parent project) and sort sessions by urgency: waiting -> working -> idle -> shell -> exited.
  */
 export function groupSessionsByProject(hosted: Hosted[], pinned: string[]): ProjectGroup[] {
-  const visible = hosted.filter((h) => !h.meta.install);
+  const visible = hosted.filter((h) => !h.meta.install && !h.exit);
   const supervisorFolders = sectionFolders(visible);
 
   // First pass: discover all candidate project roots (pinned + non-worktree session cwds + worktree parents)

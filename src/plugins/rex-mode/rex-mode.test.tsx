@@ -203,12 +203,15 @@ describe('rex-mode plugin', () => {
     const main = makeSession({ id: 's-main', cwd: '/Users/dev/my-app', name: 'Main task', state: 'working' });
     const wt1 = makeSession({ id: 's-wt1', cwd: '/Users/dev/my-app/.worktrees/feat-oauth', name: 'OAuth fix', state: 'working' });
     const wt2 = makeSession({ id: 's-wt2', cwd: '/Users/dev/my-app/.claude/worktrees/ui-polish', name: 'UI polish', state: 'idle' });
+    const ended = makeSession({ id: 's-old', cwd: '/Users/dev/my-app', name: 'Old done task', state: 'idle' });
+    ended.exit = { code: 0, signal: null, at: 1_700_000_001_000 };
     (wt1.harness as { attention?: unknown }).attention = { text: 'Allow npm test?', since: 1_700_000_000_000 };
 
-    const groups = groupSessionsByProject([main, wt1, wt2], []);
+    const groups = groupSessionsByProject([main, wt1, wt2, ended], []);
     expect(groups).toHaveLength(1);
     expect(groups[0].path).toBe('/Users/dev/my-app');
     expect(groups[0].sessions.map((s) => s.branchTag)).toEqual(['feat-oauth', undefined, 'ui-polish']);
+    expect(groups[0].sessions.some((s) => s.session.id === 's-old')).toBe(false);
 
     vi.mocked(harnessApi.listSince).mockResolvedValue({ stamp: '2', sessions: [main, wt1, wt2] });
     await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
