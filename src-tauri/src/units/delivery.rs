@@ -1,0 +1,998 @@
+//! The Feature Delivery gate (MCR-482): which step of a delivery the recorded
+//! evidence allows. Pure decisions over typed values: nothing here reads a
+//! file, runs a command or asks GitHub, and nothing in the app calls it yet,
+//! so it stops no push, merge or completion today.
+//!
+//! It compares evidence and fails closed: what is missing, unfinished or about
+//! another commit blocks the step. It believes the records it is given. Their
+//! caller must establish, and this module cannot:
+//! - that a `Session` is the process that acted, and that a validator has that
+//!   role and is outside the lineage of the engineer and the supervisor (here:
+//!   only that it is neither of them);
+//! - that a person gave the delegation, and not an agent saying so;
+//! - that commits, checks, deployments and test results are what git, CI and
+//!   the environment report now, and that no review round was left out at the
+//!   end of the list;
+//! - that the base has not moved since CI ran, when the checks must hold for
+//!   the result of the merge and not for the head alone;
+//! - that a follow-up names an issue that exists.
+//!
+//! Each new head gets a fresh validator session (owner, 16 Dec 2026). It knows
+//! nothing of the rounds before, so the caller also gives it their findings and
+//! fixes, and asks for a review of the whole change.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+/// A full commit id. A short one could name two commits, so it is no evidence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Commit(String);
+
+impl Commit {
+    pub fn parse(id: &str) -> Option<Self> {
+        let hex = id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        (hex && matches!(id.len(), 40 | 64)).then(|| Self(id.to_owned()))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Session(pub String);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Pending,
+    Passed,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Action {
+    Push,
+    OpenPullRequest,
+    Merge,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Grantor {
+    Human,
+    Agent,
+}
+
+/// What one grant allows, for one issue in one repository
+#[derive(Clone, Debug)]
+pub struct Delegation {
+    pub by: Grantor,
+    pub repository: String,
+    pub issue: String,
+    pub actions: BTreeSet<Action>,
+}
+
+/// Who delivers what, and where
+#[derive(Clone, Debug)]
+pub struct Assignment {
+    pub repository: String,
+    pub issue: String,
+    pub branch: String,
+    pub base: String,
+    pub engineer: Session,
+    pub supervisor: Session,
+    /// Review rounds that may end unresolved, the first one included, before a
+    /// person decides: the unit's own value. The count runs over the whole
+    /// delivery: a new head, its new validator or a corrective pull request
+    /// does not start it again.
+    pub max_unresolved_rounds: usize,
+    pub required_ci: BTreeSet<String>,
+    /// The first environment CI deploys a merge to
+    pub first_environment: String,
+}
+
+/// The engineer's own run of the build and the tests
+#[derive(Clone, Debug)]
+pub struct LocalCheck {
+    pub session: Session,
+    pub commit: Commit,
+    pub build: Outcome,
+    pub tests: Outcome,
+}
+
+#[derive(Clone, Debug)]
+pub struct PullRequest {
+    pub repository: String,
+    pub branch: String,
+    pub base: String,
+    pub head: Commit,
+    pub open: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Severity {
+    P1,
+    P2,
+    P3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Finding {
+    Open(Severity),
+    Resolved,
+}
+
+/// One review round: one session reviews and validates one head. `number` is
+/// its identity: the same record given twice is one round, and two different
+/// records with one number are refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Round {
+    pub number: usize,
+    pub session: Session,
+    pub commit: Commit,
+    /// Reading the change. `Passed` may leave P3 findings open.
+    pub review: Outcome,
+    /// Running the change
+    pub validation: Outcome,
+    /// By finding id, the same in every round. A finding stays open until a
+    /// later round resolves it: a round that does not name it changes nothing.
+    pub findings: BTreeMap<String, Finding>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CiRun {
+    pub name: String,
+    pub commit: Commit,
+    pub outcome: Outcome,
+}
+
+#[derive(Clone, Debug)]
+pub struct Merge {
+    /// The pull request's head that was merged
+    pub head: Commit,
+    /// The commit the merge made on the base branch
+    pub commit: Commit,
+}
+
+#[derive(Clone, Debug)]
+pub struct Deployment {
+    pub environment: String,
+    pub commit: Commit,
+    pub outcome: Outcome,
+}
+
+/// The test of a deployed merge, by the session that validated the merged head
+#[derive(Clone, Debug)]
+pub struct DeliveryTest {
+    pub session: Session,
+    pub environment: String,
+    pub commit: Commit,
+    pub outcome: Outcome,
+}
+
+/// An assignment with the evidence so far. A corrective pull request keeps the
+/// rounds and replaces the rest as it is made again.
+#[derive(Clone, Debug)]
+pub struct Delivery {
+    pub assignment: Assignment,
+    pub delegation: Option<Delegation>,
+    pub local_check: Option<LocalCheck>,
+    pub pull_request: Option<PullRequest>,
+    pub rounds: Vec<Round>,
+    /// The issue filed for a P3 finding, by finding id
+    pub follow_ups: BTreeMap<String, String>,
+    /// Oldest first: the last run of a check on a commit is the one that counts
+    pub ci: Vec<CiRun>,
+    pub merge: Option<Merge>,
+    pub deployment: Option<Deployment>,
+    pub delivery_test: Option<DeliveryTest>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Blocker {
+    NoDelegation,
+    NotDelegatedByHuman,
+    OutsideDelegation,
+    WrongActor,
+    WrongRepository,
+    WrongBranch,
+    WrongBase,
+    NoLocalCheck,
+    LocalCheckByOther,
+    LocalCheckStale,
+    LocalCheckNotPassed,
+    NoPullRequest,
+    PullRequestClosed,
+    ValidatorNotIndependent,
+    /// One session validated two heads
+    ValidatorNotFresh,
+    /// Two sessions validated one head
+    HeadHasOtherValidator,
+    /// Two records of one round differ, or a round before the last is missing
+    RoundsInconsistent,
+    NotReviewed,
+    ReviewStale,
+    ReviewNotPassed(Outcome),
+    ValidationNotPassed(Outcome),
+    FindingOpen(String),
+    FollowUpMissing(String),
+    NoRequiredCi,
+    CiMissing(String),
+    CiNotPassed(String, Outcome),
+    NotMerged,
+    MergedHeadNotAccepted,
+    NotDeployed,
+    DeploymentMismatch,
+    DeploymentPending,
+    NotTested,
+    TestByOther,
+    TestMismatch,
+    TestPending,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Gate {
+    Allowed,
+    Blocked(Vec<Blocker>),
+    /// `max_unresolved_rounds` is reached: a person decides how to go on
+    Escalate,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    Deployment,
+    DeliveryTest,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Completion {
+    Complete,
+    Open(Vec<Blocker>),
+    /// The merge is on the base branch and does not work: a new pull request,
+    /// through every gate again
+    CorrectivePullRequest(Failure),
+}
+
+impl From<Vec<Blocker>> for Gate {
+    fn from(blockers: Vec<Blocker>) -> Self {
+        if blockers.is_empty() {
+            Self::Allowed
+        } else {
+            Self::Blocked(blockers)
+        }
+    }
+}
+
+/// The rounds in order, each counted once, and what they leave open
+struct Reviews<'a> {
+    latest: Option<&'a Round>,
+    open: BTreeMap<&'a str, Severity>,
+    /// As many rounds ended unresolved as the assignment allows
+    exhausted: bool,
+}
+
+impl Reviews<'_> {
+    /// Why the latest round does not accept `head`
+    fn blockers(&self, head: &Commit) -> Vec<Blocker> {
+        let Some(round) = self.latest else { return vec![Blocker::NotReviewed] };
+        if round.commit != *head {
+            return vec![Blocker::ReviewStale];
+        }
+        let mut found = Vec::new();
+        if round.review != Outcome::Passed {
+            found.push(Blocker::ReviewNotPassed(round.review));
+        }
+        if round.validation != Outcome::Passed {
+            found.push(Blocker::ValidationNotPassed(round.validation));
+        }
+        let blocking = self.open.iter().filter(|(_, severity)| **severity != Severity::P3);
+        found.extend(blocking.map(|(id, _)| Blocker::FindingOpen((*id).to_owned())));
+        found
+    }
+}
+
+impl Delivery {
+    /// The engineer pushes `commit` to `branch`
+    pub fn may_push(&self, actor: &Session, branch: &str, commit: &Commit) -> Gate {
+        let mut found = self.authority(Action::Push, actor, &self.assignment.engineer);
+        found.extend(self.branch(branch));
+        found.extend(self.local_check(commit));
+        found.into()
+    }
+
+    /// The engineer opens `proposed`, whose head is what the pushed branch holds
+    pub fn may_open_pull_request(&self, actor: &Session, proposed: &PullRequest) -> Gate {
+        let mut found = self.authority(Action::OpenPullRequest, actor, &self.assignment.engineer);
+        found.extend(self.target(proposed));
+        found.extend(self.local_check(&proposed.head));
+        found.into()
+    }
+
+    /// `validator` starts another round on the pull request's head
+    pub fn may_start_round(&self, validator: &Session) -> Gate {
+        let reviews = match self.reviews() {
+            Ok(reviews) if reviews.exhausted => return Gate::Escalate,
+            Ok(reviews) => reviews,
+            Err(blocker) => return Gate::Blocked(vec![blocker]),
+        };
+        let mut found = Vec::new();
+        if let Some(round) = reviews.latest {
+            if round.review == Outcome::Pending {
+                found.push(Blocker::ReviewNotPassed(Outcome::Pending));
+            }
+            if round.validation == Outcome::Pending {
+                found.push(Blocker::ValidationNotPassed(Outcome::Pending));
+            }
+        }
+        match self.open_pull_request() {
+            Ok(pr) => {
+                found.extend(self.validators(Some((validator, &pr.head))));
+                found.extend(self.local_check(&pr.head));
+            }
+            Err(blocker) => found.push(blocker),
+        }
+        found.into()
+    }
+
+    /// The supervisor merges the pull request at its present head
+    pub fn may_merge(&self, actor: &Session) -> Gate {
+        let reviews = match self.reviews() {
+            Ok(reviews) if reviews.exhausted => return Gate::Escalate,
+            Ok(reviews) => reviews,
+            Err(blocker) => return Gate::Blocked(vec![blocker]),
+        };
+        let mut found = self.authority(Action::Merge, actor, &self.assignment.supervisor);
+        found.extend(self.validators(None));
+        match self.open_pull_request() {
+            Ok(pr) => {
+                found.extend(self.target(pr));
+                found.extend(self.local_check(&pr.head));
+                found.extend(reviews.blockers(&pr.head));
+                found.extend(self.follow_ups(&reviews));
+                found.extend(self.ci(&pr.head));
+            }
+            Err(blocker) => found.push(blocker),
+        }
+        found.into()
+    }
+
+    /// Whether the delivery is finished: the merge runs in the first
+    /// environment, and the session that validated its head tested it there
+    pub fn completion(&self) -> Completion {
+        let Some(merge) = &self.merge else { return Completion::Open(vec![Blocker::NotMerged]) };
+        let mut found = self.validators(None);
+        match self.reviews() {
+            Ok(reviews) if !reviews.exhausted && reviews.blockers(&merge.head).is_empty() => {}
+            Ok(_) => found.push(Blocker::MergedHeadNotAccepted),
+            Err(blocker) => found.push(blocker),
+        }
+        match self.after_merge(merge) {
+            Ok(None) if found.is_empty() => return Completion::Complete,
+            Ok(None) => {}
+            Ok(Some(failure)) => return Completion::CorrectivePullRequest(failure),
+            Err(blocker) => found.push(blocker),
+        }
+        Completion::Open(found)
+    }
+
+    /// What became of `merge`: it works, it failed, or it is not known yet. A
+    /// failure of another commit or in another environment says nothing of it.
+    fn after_merge(&self, merge: &Merge) -> Result<Option<Failure>, Blocker> {
+        let here = |environment: &str, commit: &Commit| {
+            environment == self.assignment.first_environment && *commit == merge.commit
+        };
+        let deployment = self.deployment.as_ref().ok_or(Blocker::NotDeployed)?;
+        if !here(&deployment.environment, &deployment.commit) {
+            return Err(Blocker::DeploymentMismatch);
+        }
+        match deployment.outcome {
+            Outcome::Pending => return Err(Blocker::DeploymentPending),
+            Outcome::Failed => return Ok(Some(Failure::Deployment)),
+            Outcome::Passed => {}
+        }
+        let test = self.delivery_test.as_ref().ok_or(Blocker::NotTested)?;
+        let by_validator =
+            |round: &Round| round.commit == merge.head && round.session == test.session;
+        if !self.rounds.iter().any(by_validator) {
+            return Err(Blocker::TestByOther);
+        }
+        if !here(&test.environment, &test.commit) {
+            return Err(Blocker::TestMismatch);
+        }
+        match test.outcome {
+            Outcome::Pending => Err(Blocker::TestPending),
+            Outcome::Failed => Ok(Some(Failure::DeliveryTest)),
+            Outcome::Passed => Ok(None),
+        }
+    }
+
+    fn authority(&self, action: Action, actor: &Session, role: &Session) -> Vec<Blocker> {
+        let mut found = Vec::new();
+        if actor != role {
+            found.push(Blocker::WrongActor);
+        }
+        match &self.delegation {
+            None => found.push(Blocker::NoDelegation),
+            Some(grant) => {
+                if grant.by != Grantor::Human {
+                    found.push(Blocker::NotDelegatedByHuman);
+                }
+                if grant.repository != self.assignment.repository
+                    || grant.issue != self.assignment.issue
+                    || !grant.actions.contains(&action)
+                {
+                    found.push(Blocker::OutsideDelegation);
+                }
+            }
+        }
+        found
+    }
+
+    /// The base branch is never the assigned one: work reaches it by a merge
+    fn branch(&self, branch: &str) -> Option<Blocker> {
+        let assigned = branch == self.assignment.branch && branch != self.assignment.base;
+        (!assigned).then_some(Blocker::WrongBranch)
+    }
+
+    fn target(&self, pr: &PullRequest) -> Vec<Blocker> {
+        let mut found = Vec::new();
+        if pr.repository != self.assignment.repository {
+            found.push(Blocker::WrongRepository);
+        }
+        found.extend(self.branch(&pr.branch));
+        if pr.base != self.assignment.base {
+            found.push(Blocker::WrongBase);
+        }
+        found
+    }
+
+    fn local_check(&self, commit: &Commit) -> Option<Blocker> {
+        let Some(check) = &self.local_check else { return Some(Blocker::NoLocalCheck) };
+        if check.session != self.assignment.engineer {
+            Some(Blocker::LocalCheckByOther)
+        } else if check.commit != *commit {
+            Some(Blocker::LocalCheckStale)
+        } else if (check.build, check.tests) != (Outcome::Passed, Outcome::Passed) {
+            Some(Blocker::LocalCheckNotPassed)
+        } else {
+            None
+        }
+    }
+
+    fn open_pull_request(&self) -> Result<&PullRequest, Blocker> {
+        let pr = self.pull_request.as_ref().ok_or(Blocker::NoPullRequest)?;
+        if pr.open {
+            Ok(pr)
+        } else {
+            Err(Blocker::PullRequestClosed)
+        }
+    }
+
+    /// The sessions of all rounds, and of the `next` one when it is asked about
+    fn validators(&self, next: Option<(&Session, &Commit)>) -> Vec<Blocker> {
+        let Assignment { engineer, supervisor, .. } = &self.assignment;
+        let rounds = self.rounds.iter().map(|round| (&round.session, &round.commit));
+        let used: Vec<_> = rounds.chain(next).collect();
+        let mut found = Vec::new();
+        if used.iter().any(|(session, _)| *session == engineer || *session == supervisor) {
+            found.push(Blocker::ValidatorNotIndependent);
+        }
+        let any_two = |clash: fn(bool, bool) -> bool| {
+            used.iter().any(|(session, head)| {
+                used.iter().any(|(other, commit)| clash(session == other, head == commit))
+            })
+        };
+        if any_two(|same_session, same_head| same_session && !same_head) {
+            found.push(Blocker::ValidatorNotFresh);
+        }
+        if any_two(|same_session, same_head| !same_session && same_head) {
+            found.push(Blocker::HeadHasOtherValidator);
+        }
+        found
+    }
+
+    fn reviews(&self) -> Result<Reviews<'_>, Blocker> {
+        let mut rounds = BTreeMap::new();
+        for round in &self.rounds {
+            if rounds.insert(round.number, round).is_some_and(|known| known != round) {
+                return Err(Blocker::RoundsInconsistent);
+            }
+        }
+        if !rounds.keys().copied().eq(1..=rounds.len()) {
+            return Err(Blocker::RoundsInconsistent);
+        }
+        let mut reviews = Reviews { latest: None, open: BTreeMap::new(), exhausted: false };
+        let mut unresolved = 0;
+        for round in rounds.into_values() {
+            for (id, finding) in &round.findings {
+                match finding {
+                    Finding::Open(severity) => reviews.open.insert(id, *severity),
+                    Finding::Resolved => reviews.open.remove(id.as_str()),
+                };
+            }
+            reviews.latest = Some(round);
+            let ended = round.review != Outcome::Pending && round.validation != Outcome::Pending;
+            if ended && !reviews.blockers(&round.commit).is_empty() {
+                unresolved += 1;
+            }
+        }
+        reviews.exhausted = unresolved >= self.assignment.max_unresolved_rounds;
+        Ok(reviews)
+    }
+
+    fn follow_ups(&self, reviews: &Reviews) -> Vec<Blocker> {
+        let minor = reviews.open.iter().filter(|(_, severity)| **severity == Severity::P3);
+        minor
+            .filter(|(id, _)| self.follow_ups.get(**id).is_none_or(|issue| issue.trim().is_empty()))
+            .map(|(id, _)| Blocker::FollowUpMissing((*id).to_owned()))
+            .collect()
+    }
+
+    fn ci(&self, head: &Commit) -> Vec<Blocker> {
+        if self.assignment.required_ci.is_empty() {
+            return vec![Blocker::NoRequiredCi];
+        }
+        let state = |name: &String| {
+            let run = self.ci.iter().rev().find(|run| run.name == *name && run.commit == *head);
+            match run.map(|run| run.outcome) {
+                None => Some(Blocker::CiMissing(name.clone())),
+                Some(Outcome::Passed) => None,
+                Some(outcome) => Some(Blocker::CiNotPassed(name.clone(), outcome)),
+            }
+        };
+        self.assignment.required_ci.iter().filter_map(state).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Outcome::{Failed, Passed, Pending};
+
+    /// A commit id made of one digit
+    fn commit(digit: char) -> Commit {
+        Commit::parse(&digit.to_string().repeat(40)).unwrap()
+    }
+
+    fn session(name: &str) -> Session {
+        Session(name.into())
+    }
+
+    fn validator(head: char) -> Session {
+        Session(format!("validator of {head}"))
+    }
+
+    fn blocked(blockers: &[Blocker]) -> Gate {
+        Gate::Blocked(blockers.to_vec())
+    }
+
+    fn open(blocker: Blocker) -> Completion {
+        Completion::Open(vec![blocker])
+    }
+
+    /// By the one validator of that head
+    fn round(
+        number: usize,
+        head: char,
+        validation: Outcome,
+        findings: &[(&str, Finding)],
+    ) -> Round {
+        Round {
+            number,
+            session: validator(head),
+            commit: commit(head),
+            review: Passed,
+            validation,
+            findings: findings.iter().map(|(id, f)| ((*id).to_owned(), *f)).collect(),
+        }
+    }
+
+    /// Head `a`, reviewed in one round and ready to merge
+    fn ready() -> Delivery {
+        Delivery {
+            assignment: Assignment {
+                repository: "lambda-house/agent-mcr".into(),
+                issue: "MCR-482".into(),
+                branch: "mcr-482".into(),
+                base: "main".into(),
+                engineer: session("engineer"),
+                supervisor: session("supervisor"),
+                max_unresolved_rounds: 4,
+                required_ci: ["check".to_owned()].into(),
+                first_environment: "dev".into(),
+            },
+            delegation: Some(Delegation {
+                by: Grantor::Human,
+                repository: "lambda-house/agent-mcr".into(),
+                issue: "MCR-482".into(),
+                actions: [Action::Push, Action::OpenPullRequest, Action::Merge].into(),
+            }),
+            local_check: Some(LocalCheck {
+                session: session("engineer"),
+                commit: commit('a'),
+                build: Passed,
+                tests: Passed,
+            }),
+            pull_request: Some(PullRequest {
+                repository: "lambda-house/agent-mcr".into(),
+                branch: "mcr-482".into(),
+                base: "main".into(),
+                head: commit('a'),
+                open: true,
+            }),
+            rounds: vec![round(1, 'a', Passed, &[])],
+            follow_ups: BTreeMap::new(),
+            ci: vec![CiRun { name: "check".into(), commit: commit('a'), outcome: Passed }],
+            merge: None,
+            deployment: None,
+            delivery_test: None,
+        }
+    }
+
+    /// `ready`, merged as `e`, deployed and tested
+    fn delivered() -> Delivery {
+        let mut d = ready();
+        d.pull_request.as_mut().unwrap().open = false;
+        d.merge = Some(Merge { head: commit('a'), commit: commit('e') });
+        d.deployment =
+            Some(Deployment { environment: "dev".into(), commit: commit('e'), outcome: Passed });
+        d.delivery_test = Some(DeliveryTest {
+            session: validator('a'),
+            environment: "dev".into(),
+            commit: commit('e'),
+            outcome: Passed,
+        });
+        d
+    }
+
+    fn push(d: &Delivery) -> Gate {
+        d.may_push(&session("engineer"), "mcr-482", &commit('a'))
+    }
+
+    fn start_round(d: &Delivery) -> Gate {
+        d.may_start_round(&validator('a'))
+    }
+
+    fn merge(d: &Delivery) -> Gate {
+        d.may_merge(&session("supervisor"))
+    }
+
+    #[test]
+    fn a_complete_delivery_passes_every_gate() {
+        let d = ready();
+        assert_eq!(push(&d), Gate::Allowed);
+        let pr = d.pull_request.clone().unwrap();
+        assert_eq!(d.may_open_pull_request(&session("engineer"), &pr), Gate::Allowed);
+        assert_eq!(start_round(&d), Gate::Allowed);
+        assert_eq!(merge(&d), Gate::Allowed);
+        assert_eq!(d.completion(), open(Blocker::NotMerged));
+        assert_eq!(delivered().completion(), Completion::Complete);
+    }
+
+    #[test]
+    fn only_a_full_commit_id_is_one() {
+        assert!(Commit::parse(&"0f".repeat(20)).is_some());
+        assert!(Commit::parse(&"0f".repeat(32)).is_some());
+        for id in ["", "b15b8fe", &"0F".repeat(20), &"0g".repeat(20), &"0".repeat(41)] {
+            assert!(Commit::parse(id).is_none(), "{id}");
+        }
+    }
+
+    #[test]
+    fn each_action_needs_a_persons_grant_for_this_issue_and_repository() {
+        let all = |d: &Delivery| {
+            let pr = d.pull_request.clone().unwrap();
+            [push(d), d.may_open_pull_request(&session("engineer"), &pr), merge(d)]
+        };
+        let with = |change: fn(&mut Delegation)| {
+            let mut d = ready();
+            change(d.delegation.as_mut().unwrap());
+            all(&d)
+        };
+        let mut none = ready();
+        none.delegation = None;
+        let each = |blocker: Blocker| [(); 3].map(|()| blocked(std::slice::from_ref(&blocker)));
+        assert_eq!(all(&none), each(Blocker::NoDelegation));
+        assert_eq!(with(|g| g.by = Grantor::Agent), each(Blocker::NotDelegatedByHuman));
+        assert_eq!(with(|g| g.issue = "MCR-501".into()), each(Blocker::OutsideDelegation));
+        assert_eq!(with(|g| g.repository = "other/repo".into()), each(Blocker::OutsideDelegation));
+        assert_eq!(
+            with(|g| g.actions = [Action::Push].into()),
+            [
+                Gate::Allowed,
+                blocked(&[Blocker::OutsideDelegation]),
+                blocked(&[Blocker::OutsideDelegation])
+            ]
+        );
+    }
+
+    #[test]
+    fn each_step_belongs_to_one_role() {
+        let d = ready();
+        let pr = d.pull_request.clone().unwrap();
+        let wrong = blocked(&[Blocker::WrongActor]);
+        assert_eq!(d.may_push(&session("supervisor"), "mcr-482", &commit('a')), wrong);
+        assert_eq!(d.may_open_pull_request(&session("supervisor"), &pr), wrong);
+        assert_eq!(d.may_merge(&session("engineer")), wrong);
+        assert_eq!(d.may_merge(&validator('a')), wrong);
+    }
+
+    #[test]
+    fn a_push_needs_the_engineers_passed_check_of_that_commit() {
+        let with = |change: fn(&mut LocalCheck)| {
+            let mut d = ready();
+            change(d.local_check.as_mut().unwrap());
+            push(&d)
+        };
+        let mut none = ready();
+        none.local_check = None;
+        assert_eq!(push(&none), blocked(&[Blocker::NoLocalCheck]));
+        assert_eq!(with(|c| c.commit = commit('b')), blocked(&[Blocker::LocalCheckStale]));
+        assert_eq!(with(|c| c.build = Failed), blocked(&[Blocker::LocalCheckNotPassed]));
+        assert_eq!(with(|c| c.tests = Pending), blocked(&[Blocker::LocalCheckNotPassed]));
+        assert_eq!(
+            with(|c| c.session = validator('a')),
+            blocked(&[Blocker::LocalCheckByOther])
+        );
+    }
+
+    #[test]
+    fn work_goes_to_the_assigned_branch_and_base_only() {
+        let mut d = ready();
+        let wrong_branch = blocked(&[Blocker::WrongBranch]);
+        assert_eq!(d.may_push(&session("engineer"), "main", &commit('a')), wrong_branch);
+
+        let mut pr = d.pull_request.clone().unwrap();
+        pr.repository = "other/repo".into();
+        pr.branch = "mcr-501".into();
+        pr.base = "mcr-481".into();
+        let wrong = [Blocker::WrongRepository, Blocker::WrongBranch, Blocker::WrongBase];
+        assert_eq!(d.may_open_pull_request(&session("engineer"), &pr), blocked(&wrong));
+        d.pull_request = Some(pr);
+        assert_eq!(merge(&d), blocked(&wrong));
+
+        let mut on_base = ready();
+        on_base.assignment.branch = "main".into();
+        assert_eq!(on_base.may_push(&session("engineer"), "main", &commit('a')), wrong_branch);
+    }
+
+    #[test]
+    fn a_new_head_makes_all_earlier_evidence_stale() {
+        let mut d = ready();
+        d.pull_request.as_mut().unwrap().head = commit('b');
+        let stale = [
+            Blocker::LocalCheckStale,
+            Blocker::ReviewStale,
+            Blocker::CiMissing("check".into()),
+        ];
+        assert_eq!(merge(&d), blocked(&stale));
+    }
+
+    #[test]
+    fn a_merge_needs_an_open_pull_request() {
+        let mut d = ready();
+        d.pull_request.as_mut().unwrap().open = false;
+        assert_eq!(merge(&d), blocked(&[Blocker::PullRequestClosed]));
+        assert_eq!(start_round(&d), blocked(&[Blocker::PullRequestClosed]));
+        d.pull_request = None;
+        assert_eq!(merge(&d), blocked(&[Blocker::NoPullRequest]));
+    }
+
+    #[test]
+    fn a_merge_needs_both_review_and_validation() {
+        let mut d = ready();
+        d.rounds[0].validation = Pending;
+        assert_eq!(merge(&d), blocked(&[Blocker::ValidationNotPassed(Pending)]));
+        assert_eq!(start_round(&d), blocked(&[Blocker::ValidationNotPassed(Pending)]));
+        d.rounds[0].validation = Passed;
+        d.rounds[0].review = Failed;
+        assert_eq!(merge(&d), blocked(&[Blocker::ReviewNotPassed(Failed)]));
+        d.rounds.clear();
+        assert_eq!(merge(&d), blocked(&[Blocker::NotReviewed]));
+    }
+
+    #[test]
+    fn a_later_round_on_the_same_head_replaces_an_earlier_pass() {
+        let mut d = ready();
+        d.rounds.push(round(2, 'a', Failed, &[]));
+        assert_eq!(merge(&d), blocked(&[Blocker::ValidationNotPassed(Failed)]));
+    }
+
+    #[test]
+    fn a_validator_is_neither_engineer_nor_supervisor() {
+        let blocker = blocked(&[Blocker::ValidatorNotIndependent]);
+        for role in ["engineer", "supervisor"] {
+            let mut d = ready();
+            d.rounds[0].session = session(role);
+            assert_eq!(merge(&d), blocker, "{role}");
+            d.rounds.clear();
+            assert_eq!(d.may_start_round(&session(role)), blocker, "{role}");
+        }
+    }
+
+    #[test]
+    fn each_new_head_gets_a_fresh_validator() {
+        let stale = blocked(&[Blocker::ValidatorNotFresh]);
+        let mut d = ready();
+        d.rounds = vec![round(1, 'b', Failed, &[])];
+        assert_eq!(d.may_start_round(&validator('b')), stale);
+        assert_eq!(start_round(&d), Gate::Allowed);
+
+        d.rounds.push(round(2, 'a', Passed, &[]));
+        assert_eq!(merge(&d), Gate::Allowed);
+        d.rounds[1].session = validator('b');
+        assert_eq!(merge(&d), stale);
+    }
+
+    #[test]
+    fn one_validator_does_every_round_of_a_head() {
+        let other = blocked(&[Blocker::HeadHasOtherValidator]);
+        let mut d = ready();
+        assert_eq!(start_round(&d), Gate::Allowed);
+        assert_eq!(d.may_start_round(&session("second validator")), other);
+        d.rounds.push(Round { session: session("second validator"), ..round(2, 'a', Passed, &[]) });
+        assert_eq!(merge(&d), other);
+    }
+
+    #[test]
+    fn p1_and_p2_stay_open_until_a_round_resolves_them() {
+        for severity in [Severity::P1, Severity::P2] {
+            let mut d = ready();
+            d.rounds = vec![
+                round(1, 'b', Passed, &[("f1", Finding::Open(severity))]),
+                // Says nothing of f1, so f1 is still open
+                round(2, 'a', Passed, &[]),
+            ];
+            // A filed issue does not settle a P1 or P2
+            d.follow_ups.insert("f1".into(), "MCR-600".into());
+            assert_eq!(merge(&d), blocked(&[Blocker::FindingOpen("f1".into())]));
+            d.rounds.push(round(3, 'a', Passed, &[("f1", Finding::Resolved)]));
+            assert_eq!(merge(&d), Gate::Allowed);
+        }
+    }
+
+    #[test]
+    fn each_open_p3_needs_its_issue() {
+        let mut d = ready();
+        let p3 = Finding::Open(Severity::P3);
+        d.rounds = vec![round(1, 'a', Passed, &[("f1", p3), ("f2", p3)])];
+        d.follow_ups = [("f1".into(), "MCR-600".into()), ("f2".into(), " ".into())].into();
+        assert_eq!(merge(&d), blocked(&[Blocker::FollowUpMissing("f2".into())]));
+        d.follow_ups.insert("f2".into(), "MCR-601".into());
+        assert_eq!(merge(&d), Gate::Allowed);
+    }
+
+    #[test]
+    fn required_ci_must_pass_on_the_head() {
+        let run = |digit, outcome| CiRun { name: "check".into(), commit: commit(digit), outcome };
+        let with = |ci| {
+            let mut d = ready();
+            d.ci = ci;
+            merge(&d)
+        };
+        let not_passed = |outcome| blocked(&[Blocker::CiNotPassed("check".into(), outcome)]);
+        assert_eq!(with(vec![run('b', Passed)]), blocked(&[Blocker::CiMissing("check".into())]));
+        assert_eq!(with(vec![run('a', Pending)]), not_passed(Pending));
+        assert_eq!(with(vec![run('a', Passed), run('a', Failed)]), not_passed(Failed));
+        assert_eq!(with(vec![run('a', Failed), run('a', Passed)]), Gate::Allowed);
+
+        let mut none = ready();
+        none.assignment.required_ci.clear();
+        assert_eq!(merge(&none), blocked(&[Blocker::NoRequiredCi]));
+    }
+
+    #[test]
+    fn a_person_decides_when_the_assigned_number_of_rounds_ended_unresolved() {
+        // The pilot's limit and the default of other units
+        for limit in [4, 8] {
+            let mut d = ready();
+            d.assignment.max_unresolved_rounds = limit;
+            // Each on another head by another validator: the count runs on
+            let heads = ['b', 'c', 'd', 'e', 'f', '0', '1'].into_iter().zip(1..limit);
+            d.rounds = heads.map(|(head, number)| round(number, head, Failed, &[])).collect();
+            // The same report again is the same round
+            d.rounds.push(d.rounds[0].clone());
+            assert_eq!(start_round(&d), Gate::Allowed, "{limit}");
+
+            // A last round that passes is in time
+            let last = d.rounds.len();
+            d.rounds.push(round(limit, 'a', Passed, &[]));
+            assert_eq!(merge(&d), Gate::Allowed, "{limit}");
+
+            // After one that does not a person decides, and a later pass does not undo that
+            d.rounds[last] = round(limit, 'a', Failed, &[]);
+            assert_eq!(start_round(&d), Gate::Escalate, "{limit}");
+            assert_eq!(merge(&d), Gate::Escalate, "{limit}");
+            d.rounds.push(round(limit + 1, 'a', Passed, &[]));
+            assert_eq!(merge(&d), Gate::Escalate, "{limit}");
+            let merged =
+                Delivery { assignment: d.assignment, rounds: d.rounds, ..delivered() };
+            assert_eq!(merged.completion(), open(Blocker::MergedHeadNotAccepted), "{limit}");
+        }
+    }
+
+    #[test]
+    fn rounds_that_do_not_add_up_are_refused() {
+        let inconsistent = blocked(&[Blocker::RoundsInconsistent]);
+        let mut d = ready();
+        d.rounds.push(round(1, 'a', Failed, &[]));
+        assert_eq!(merge(&d), inconsistent);
+        assert_eq!(start_round(&d), inconsistent);
+        d.rounds = vec![round(1, 'b', Failed, &[]), round(3, 'a', Passed, &[])];
+        assert_eq!(merge(&d), inconsistent);
+    }
+
+    #[test]
+    fn a_delivery_stays_open_until_its_merge_is_deployed_and_tested() {
+        let with = |change: fn(&mut Delivery)| {
+            let mut d = delivered();
+            change(&mut d);
+            d.completion()
+        };
+        fn deployment(d: &mut Delivery) -> &mut Deployment {
+            d.deployment.as_mut().unwrap()
+        }
+        fn test(d: &mut Delivery) -> &mut DeliveryTest {
+            d.delivery_test.as_mut().unwrap()
+        }
+        assert_eq!(with(|d| d.deployment = None), open(Blocker::NotDeployed));
+        assert_eq!(with(|d| deployment(d).outcome = Pending), open(Blocker::DeploymentPending));
+        assert_eq!(
+            with(|d| deployment(d).environment = "staging".into()),
+            open(Blocker::DeploymentMismatch)
+        );
+        // The merged head is not the merge commit, and its failure is not the merge's
+        assert_eq!(
+            with(|d| {
+                deployment(d).commit = commit('a');
+                deployment(d).outcome = Failed;
+            }),
+            open(Blocker::DeploymentMismatch)
+        );
+        assert_eq!(with(|d| d.delivery_test = None), open(Blocker::NotTested));
+        assert_eq!(with(|d| test(d).outcome = Pending), open(Blocker::TestPending));
+        assert_eq!(with(|d| test(d).commit = commit('a')), open(Blocker::TestMismatch));
+        assert_eq!(with(|d| test(d).environment = "staging".into()), open(Blocker::TestMismatch));
+        assert_eq!(with(|d| test(d).session = session("engineer")), open(Blocker::TestByOther));
+        assert_eq!(
+            with(|d| d.merge.as_mut().unwrap().head = commit('b')),
+            Completion::Open(vec![Blocker::MergedHeadNotAccepted, Blocker::TestByOther])
+        );
+    }
+
+    #[test]
+    fn the_validator_of_the_merged_head_tests_the_delivery() {
+        let mut d = delivered();
+        d.rounds = vec![round(1, 'b', Failed, &[]), round(2, 'a', Passed, &[])];
+        assert_eq!(d.completion(), Completion::Complete);
+        for outcome in [Passed, Failed] {
+            let test = d.delivery_test.as_mut().unwrap();
+            test.session = validator('b');
+            test.outcome = outcome;
+            assert_eq!(d.completion(), open(Blocker::TestByOther));
+        }
+    }
+
+    #[test]
+    fn a_failure_after_the_merge_goes_through_a_corrective_pull_request() {
+        let mut d = delivered();
+        d.deployment.as_mut().unwrap().outcome = Failed;
+        assert_eq!(d.completion(), Completion::CorrectivePullRequest(Failure::Deployment));
+        d.deployment.as_mut().unwrap().outcome = Passed;
+        d.delivery_test.as_mut().unwrap().outcome = Failed;
+        assert_eq!(d.completion(), Completion::CorrectivePullRequest(Failure::DeliveryTest));
+
+        // The correction passes the same gates, and its merge is tested anew
+        d.pull_request = Some(PullRequest { head: commit('b'), ..ready().pull_request.unwrap() });
+        assert_ne!(merge(&d), Gate::Allowed);
+        d.local_check.as_mut().unwrap().commit = commit('b');
+        d.rounds.push(round(2, 'b', Passed, &[]));
+        d.ci.push(CiRun { name: "check".into(), commit: commit('b'), outcome: Passed });
+        assert_eq!(merge(&d), Gate::Allowed);
+        d.merge = Some(Merge { head: commit('b'), commit: commit('f') });
+        assert_eq!(d.completion(), open(Blocker::DeploymentMismatch));
+        d.deployment.as_mut().unwrap().commit = commit('f');
+        assert_eq!(d.completion(), open(Blocker::TestByOther));
+        d.delivery_test = Some(DeliveryTest {
+            session: validator('b'),
+            environment: "dev".into(),
+            commit: commit('f'),
+            outcome: Passed,
+        });
+        assert_eq!(d.completion(), Completion::Complete);
+    }
+}
