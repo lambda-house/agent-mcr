@@ -64,7 +64,7 @@ The memory service spends a refresh token at its use, and ends the whole grant w
 - The description is read from the vault with no lock held, one read at a time, so macOS never asks twice at once. Others wait for that read's answer; a sign-in and a disconnect don't.
 - **R3, the disk never decides who waits.** A change is made in memory and numbered (`Unwritten`). Readers, every agent frame among them, wait for no disk.
 - `Link::soon` is for optional notes and never waits for another writer. `Link::on_disk` waits, and is for what a restarted service reads back: on or off, a sign-in and its end. A change made under `keeping` is written once that is let go.
-- The state file is written whole and renamed, so a crash leaves it one change behind, never a mix. One that can't be read is moved aside, never written over.
+- The state file is written whole and renamed, so a crash leaves it behind, never a mix. One that can't be read is moved aside, never written over.
 
 **Known limits**
 - A disconnect, switch or connect waits on `keeping` while a vault write stalls ([MCR-439](https://teob.atlassian.net/browse/MCR-439)).

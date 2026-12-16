@@ -33,7 +33,7 @@ A tag `vYYYYMM.DD.N` runs `.github/workflows/release.yml`; no branch push or pul
 ### What the approval is, and is not
 
 - `publish` runs in the GitHub environment `release` and waits for the owner's approval. That stops a release from a pushed tag, and only that: do not describe it as more.
-- It doesn't stop a change of the workflow from reaching main, which has no branch protection (MCR-195) and to which a delivering lead pushes without a prompt (MCR-143). A `release.yml` without the environment can land there, and a version tag can be moved to an older commit (MCR-254).
+- It doesn't stop a change of the workflow from reaching main: main takes pull requests with a green `check` only (MCR-195), but a delivering lead merges them without a prompt (MCR-143). A `release.yml` without the environment can land there, and a version tag can be moved to an older commit (MCR-254).
 - It doesn't stop a program that holds the owner's GitHub token, as agents run as the owner: such a program can approve the deployment or change the environment. An approval gives the secrets to whatever the tagged commit's workflow does in that job, so it could take the signing identity too.
 - A job outside the environment gets none of its secrets, so a workflow that leaves the environment out can't sign.
 

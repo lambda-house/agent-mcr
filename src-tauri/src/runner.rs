@@ -20,8 +20,10 @@
 //!   reattaches (at most once per view; the child never waits for a viewer).
 //! - `{"op":"watch"}` → `{"ok":true}`, then one JSON event per line.
 //!
-//! Anyone who can reach the socket is the user (same OS user, 0700 directory);
-//! the runner does no authorization of its own.
+//! Only the same OS user is answered (0700 directory, and the peer's user from
+//! the kernel). Anything but `hello` is for this very program, and not from
+//! inside a live session (`Runner::trusts`). That is no wall between programs
+//! of the same user: one that sets out to pass the check can (`peer.rs`).
 
 use crate::ipc::{self, Listener, Stream};
 use crate::program::{self, Program, Said};

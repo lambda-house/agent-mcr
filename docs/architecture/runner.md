@@ -16,8 +16,8 @@
 
 ### The protocol
 
-- Change `PROTOCOL` only additively: the app speaks N−1, and a new runner goes live only when the owner restarts it, which ends every session. So treat each newer field as one that can be absent (`from`, `replay`, `inputMark`, `viewInputs`), and don't ask for a restart because of one.
-- `write` with `ifViewInputs` or `ifInputMark` is refused (`INPUT_MOVED`) when a key or other input came since. An older runner passes over both fields and types, so send one only where the `list` row has its count (`keys_so_far` refuses without it, MCR-170). Why: [typing-holds.md](typing-holds.md).
+- Change `PROTOCOL` only additively: the app speaks N−1, and a new runner goes live only when the owner restarts it, which ends every session. So each newer field can be absent (`from`, `replay`, `inputMark`, `viewInputs`); don't ask for a restart because of one.
+- `write` with `ifViewInputs` or `ifInputMark` is refused (`INPUT_MOVED`) when input came since. An older runner ignores both and types, so send one only where the `list` row has its value. Without the count (`keys_so_far`: `None`) only the app's word (`Draft`) guards the line (MCR-170). Why: [typing-holds.md](typing-holds.md).
 - The webview only picks a profile id and a folder the app granted (one it opened, a session's, or home); the command line is built in Rust.
 - Every JSON line made from a `Value` goes out through `ipc::write_line` (MCR-337). Never `writeln!(stream, "{value}")`: `Display` writes each piece with its own system call, which was nearly all of the live runner's busy time.
 
@@ -46,12 +46,12 @@
 A `snapshot` announces its length, and `runner::snapshot` returns exactly that many bytes or an error. A screen cut short can show an empty input box where the operator has a line (MCR-85), or a prompt where a question was drawn after it.
 
 **Rules**
-- An unread screen isn't a screen without a prompt. On a failed read nothing is typed, no hold is cleared and no output time is recorded as read. The readers that decide typing answer `None` (`at_prompt`, `new_conversation_on_screen`, `own_conversation_shown`) or "not found" (`input_box`, `empty_box`).
-- `pump` and `nudge` then do nothing on that tick, also no mark: an unread screen says nothing about a question. Their marks after 15 s need a whole screen that doesn't show the prompt or doesn't prove the conversation.
-- A failed read spends the rate stamp of `check_drafts`: it bounds the retries and errs towards holding.
-- A task for a program that isn't an agent fails when its screen can't be read, since the screen says whether it takes a bracketed paste. Rejected: typing it without the brackets.
+- An unread screen isn't a screen without a prompt. On a failed read nothing is typed, no hold is cleared and no output time is recorded, except by `look` (below). The readers that decide typing answer `None` (`at_prompt`, `new_conversation_on_screen`, `own_conversation_shown`) or "not found" (`input_box`, `empty_box`).
+- `pump` and `nudge` then do nothing on that tick, also no mark. Their marks after 15 s need a whole screen that doesn't show the prompt or doesn't prove the conversation.
+- A failed read spends `check_drafts`' rate stamp: that bounds the retries and errs towards holding.
+- A task for a program that isn't an agent fails when its screen can't be read, since the screen says whether it takes a bracketed paste (rejected: typing it without).
 - `look` makes at most one read of a session per `LOOK_AGAIN_MS`: the check and the stamp (`look_tried`) are one step, as the timer and the title watcher run on their own threads. A title that asks raises its mark even when the screen can't be read: the title is the evidence.
-- Rejected: keeping a mark found on the screen over a failed read. It opened new ways to type over a person's line, between the timer's look and the title watcher's. The failed read takes the mark back (`Seen::Answered`).
+- Accepted (ruling 18558): after new output but no whole read, `look` takes back a mark found on the screen and records the output time. That can end a hold (`answered`; not Claude Code's): one key up to `ANSWER_LEAD_MS` before the mark (`DraftWord::One`), or any from then on by an earlier app's word (`Old`). Rejected: keeping the mark, which let text in over a person's line between two threads' looks.
 
 **Known limits**
 - The operator isn't told that a screen can't be read (MCR-376).

@@ -43,7 +43,7 @@ Owner's decisions (11 Dec 2026):
 - The link is underlined under the mouse only, so a stray `#2` costs nothing. A click goes the way of a web address (`webTarget`, then `open_external`).
 - `useReferenceMatchers` keeps the same function for a folder until the setting changes, so that a terminal doesn't look at its links again.
 
-In the Conversation view a form in a code block, or one split by markup, stays text. Forms link there whatever the feature switch says.
+In the Conversation view a form in a code block, or one split by markup, stays text. Forms link there whatever the feature switch says. A click there asks nothing first, unlike a terminal's (`webTarget`): the title shows the address.
 
 ## In the cockpit
 

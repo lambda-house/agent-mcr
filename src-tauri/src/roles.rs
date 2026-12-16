@@ -351,8 +351,6 @@ pub fn expand_all(file: &RolesFile) -> (Vec<AgentProfile>, Vec<Fault>) {
     (ok, faults)
 }
 
-/// Writes the file whole, readable by the owner only, after it parsed. Called
-/// only by the app on the person's Save
 /// Where the service keeps the digest of roles.yaml as last saved from
 /// Settings → Roles (MCR-400): in the secret store, which an agent cannot
 /// write without a prompt, rather than beside the file, which it can. A
@@ -395,6 +393,8 @@ pub fn changed(config_dir: &Path, vault: &dyn crate::vault::Vault) -> serde_json
     }
 }
 
+/// Writes the file whole, readable by the owner only, after it parsed. Called
+/// only by the app on the person's Save
 pub fn save(config_dir: &Path, text: &str) -> Result<(), String> {
     if text.len() as u64 > MAX_FILE {
         return Err(format!("{FILE} would be larger than {} KB", MAX_FILE / 1024));

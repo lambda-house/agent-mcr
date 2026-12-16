@@ -5,7 +5,8 @@
 //! program. The app restarts the harness service by itself when it is
 //! another build (`settle`, once per app process: D7 a), and restarts the
 //! runner only after the person's native dialog (`restart_runner`), which
-//! resumes the Claude Code and Codex conversations afterwards.
+//! afterwards resumes each agent conversation, of whichever agent, that the
+//! service can find again (`restart_plan` in `harness.rs`).
 //!
 //! "Another build" is another version number or another program file: two
 //! builds of main carry the same version, so every unit says which file it
