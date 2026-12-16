@@ -622,6 +622,52 @@ mod socket_tests {
         (client, server)
     }
 
+    /// The clients' read timeout: how long a revoked stream may take to close
+    const CLOSES_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// Whether the service closed the stream, as its client reads it: an end of
+    /// file, or a connection reset, which Windows may give instead (MCR-92).
+    /// A timeout means the stream stayed open. This reads the stream itself,
+    /// because `read_frame` waits on after a timeout and drops the error's kind.
+    fn closed(reader: &mut impl BufRead) -> Result<(), String> {
+        match reader.bytes().next() {
+            None => Ok(()),
+            Some(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionReset => Ok(()),
+            Some(Err(e)) => Err(format!("The stream did not close: {e:?}")),
+            Some(Ok(byte)) => Err(format!("The stream did not close: it gave the byte {byte:#04x}")),
+        }
+    }
+
+    #[test]
+    fn only_an_end_of_file_or_a_reset_counts_as_closed() {
+        use std::io::ErrorKind;
+        struct Fails(ErrorKind);
+        impl Read for Fails {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(self.0.into())
+            }
+        }
+        assert_eq!(closed(&mut &b""[..]), Ok(()));
+        assert_eq!(closed(&mut BufReader::new(Fails(ErrorKind::ConnectionReset))), Ok(()));
+        for kind in [ErrorKind::WouldBlock, ErrorKind::TimedOut, ErrorKind::ConnectionAborted, ErrorKind::Other] {
+            let why = closed(&mut BufReader::new(Fails(kind))).unwrap_err();
+            assert!(why.contains(&format!("{kind:?}")), "{why}");
+        }
+        assert!(closed(&mut &b"{\"jsonrpc\":\"2.0\"}\n"[..]).is_err());
+
+        // A real stream: open and silent, then closed by the other end.
+        let dir = short_temp_dir("c");
+        let (client, server) = stream_pair(&dir);
+        client.set_read_timeout(Some(std::time::Duration::from_millis(50))).unwrap();
+        let mut reader = BufReader::new(client);
+        assert!(closed(&mut reader).is_err(), "an open stream is not closed");
+        server.shutdown(std::net::Shutdown::Both).unwrap();
+        drop(server);
+        reader.get_ref().set_read_timeout(Some(CLOSES_WITHIN)).unwrap();
+        assert_eq!(closed(&mut reader), Ok(()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn live_socket_protocol_and_revocation() {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -634,7 +680,7 @@ mod socket_tests {
             };
             let (mut client, server) = stream_pair(&dir);
             client
-                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .set_read_timeout(Some(CLOSES_WITHIN))
                 .unwrap();
             service
                 .sockets
@@ -668,7 +714,7 @@ mod socket_tests {
                 false
             );
             service.revoke();
-            assert!(read_frame(&mut read).unwrap().is_none());
+            closed(&mut read).unwrap();
             worker.join().unwrap();
             assert!(service.status()["clients"].as_array().unwrap().is_empty());
             let _ = std::fs::remove_dir_all(&dir);
@@ -704,7 +750,7 @@ mod socket_tests {
         let mut clients = Vec::new();
         for i in 0..3 {
             let mut client = Stream::connect(&sock).unwrap();
-            client.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+            client.set_read_timeout(Some(CLOSES_WITHIN)).unwrap();
             let mut reader = BufReader::new(client.try_clone().unwrap());
             writeln!(client, "{}", json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":format!("c{i}")},"capabilities":{}}})).unwrap();
             assert_eq!(read_frame(&mut reader).unwrap().unwrap()["result"]["serverInfo"]["name"], "agent-mcr-analysis");
@@ -715,7 +761,7 @@ mod socket_tests {
         // Revocation closes every active stream.
         svc.revoke();
         for (_c, mut reader) in clients {
-            assert!(read_frame(&mut reader).unwrap().is_none());
+            closed(&mut reader).unwrap();
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
