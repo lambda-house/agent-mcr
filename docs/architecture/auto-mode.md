@@ -17,9 +17,9 @@ Related: [agent-contract.md](agent-contract.md) (rungs), [profiles.md](profiles.
 - A root is absolute or starts with `~/`. One that resolves to the home folder, to a folder above it, or to one that holds Agent MCR's config directory is logged and ignored: it would cover everything, the file itself included.
 - The first root left that holds the canonical folder of the session, by whole path components, counts.
 - Never the root Supervisor, and only an agent whose envelope says what a root does to it (`Surface::uses_auto_root`).
-- The errors are fixed words. `effectiveMode` and a launch's error never repeat the file; details go to the service's log.
-- A file that can't be read refuses a Claude launch. A Codex launch keeps its plain line and says so in `effectiveMode`, and it reads the file only where a root could change its line.
-- `effectiveMode` (`whoami`, `overview`, the Live row) describes the launch, with ignored roots and failures. The operator can change a running session's mode. It is null for a session older than the field.
+- An error about the file is fixed words; details go to the service's log.
+- A file that can't be read or is invalid refuses a Claude launch. A Codex launch keeps its plain line and says so in `effectiveMode`, and it reads the file only where a root could change its line.
+- `effectiveMode` (`whoami`, `overview`, the Live row) describes the launch, with failures and, of the file, only roots, matched or ignored. The operator can change a running session's mode. It is null for a session older than the field.
 
 ## Claude Code under a root
 
@@ -29,20 +29,20 @@ Related: [agent-contract.md](agent-contract.md) (rungs), [profiles.md](profiles.
 - Profile validation, pins, tool denies, delivery rules and owner words still apply.
 - A promoted line also allows `mcp__teob-memory`, `mcp__teob-harness` and `mcp__atlassian`. `mcp__teob-harness` names no server the harness passes; it stays because the operator's own settings name it.
 
-**Accepted:** an SRE session under a root runs `kubectl` without asking. Kubernetes RBAC and Claude's classifier are the only boundaries for it.
+**Accepted:** an SRE session under a root runs `kubectl` without asking. Besides the role's denies of `apply` and `delete` (best-effort), only Kubernetes RBAC and Claude's classifier limit it.
 
 **The trust record** (`trust_cwd`): `projects.<canonical folder>.hasTrustDialogAccepted` in `~/.claude.json`, or in `.claude.json` below an absolute `CLAUDE_CONFIG_DIR` the service sees.
+- Only for a session the root promotes, never on an inference endpoint (owner, 10 Dec 2026).
 - The file is Claude's. Write it only under Claude's own lock (the folder `<config>.lock`, waited for up to 2 s, never stolen), read again under the lock, and install it atomically.
 - A restart prepares trust before it hangs up the old process; if that fails, the old one keeps running. A fresh launch goes on without it, and Claude may ask.
 - The record stays after the root is removed.
-- Never for a session on an inference endpoint (owner, 10 Dec 2026).
 
 ## Codex: Unix sockets under a root (`codex_sockets.rs`, MCR-162)
 
 On macOS a workspace-write session under a root runs in the permission profile `agent-mcr-sockets` in place of `--sandbox workspace-write` (`codex_socket_words`). `--ask-for-approval on-request` stays. Linux, Windows, read-only profiles and the root Supervisor keep their sandbox: Seatbelt is the only one this was verified against.
 
 **Rules**
-- Never `--sandbox` and the profile on one line (`one_sandbox`): Codex ignores the profile then, without a word.
+- Never `--sandbox` and the profile on one line (`one_sandbox`): Codex then silently ignores the profile.
 - The profile's files are workspace-write's as Codex renders it, with `.git`, `.codex`, `.agents` and `.aws` read-only. Codex's built-in `:workspace` was rejected because it leaves `.git` and `.codex` writable.
 - Sockets only below `CODEX_SOCKETS` (`/private/tmp/agent-mcr-sockets`). The others in `/tmp` and `$TMPDIR` (a browser's, an agent daemon's, a JVM's) are ways out of the sandbox.
 - Set `allow_local_binding` and both `dangerously_*` switches on the command line, also when false, so no lower config layer sets them.
@@ -52,7 +52,7 @@ On macOS a workspace-write session under a root runs in the permission profile `
 **TCP ports go with the firewall** (owner, 25 Nov 2026, 17284)
 - Seatbelt can allow listening only on every address, and its `localhost` rule doesn't stop an accepted connection: a listener in the profile answered on the Mac's network addresses. The owner accepts that, with the macOS firewall as the mitigation.
 - So a session may listen only if the firewall is on at launch. Only one whole, known answer of `socketfilterfw` counts as on (`firewall_from`, `FIREWALL_ANSWERS`); anything else means no ports.
-- The state is read at launch. A firewall turned off later leaves the ports until a restart; revoking them is not built.
+- The state is read at launch. A firewall turned off later leaves the ports until a restart.
 
 **The check before each launch** (`codex_sockets::check`)
 - The words are not trusted alone: without Codex's proxy the same words mean the whole network and every Unix socket. So Codex itself runs our probe in this sandbox first, through the session's login shell, in its folder and with its environment. The module docs say what the probe must see.
@@ -61,7 +61,7 @@ On macOS a workspace-write session under a root runs in the permission profile `
 - Only the fixed messages are shown (`MESSAGES`), never text of the probe, of Codex or of a config file.
 - Refused means workspace-write with its network off on the command line (`CODEX_NETWORK_OFF`), never a refused launch. "Network off" is claimed only when a second probe saw it: managed requirements apply after the command line and may still grant it.
 
-**What the check can't prove:** a domain granted by a cloud-managed requirement; exec rules a session saves or loads while it runs; a change between the check and the start, the firewall included; the fallback's network beyond what its probe saw; a difference the terminal makes, since the check runs without one. It trusts the owner's shell startup and the `codex` it finds, because agents run as the owner: a shell profile that forges the probe's line is the owner's own code.
+**What the check can't prove:** a domain granted by a cloud-managed requirement; exec rules a session saves or loads while it runs; a change between the check and the start, the firewall included; the fallback's network beyond what its probe saw; a difference the terminal makes, since the check runs without one. It trusts the owner's shell startup files, which could forge the probe's line, and the `codex` it finds: agents run as the owner.
 
 **Facts about Codex** (codex-cli 0.172)
 - It passes a profile's Unix sockets only with the network on and its managed proxy running, an experimental feature (`network_proxy`). Only the debug command `codex sandbox --allow-unix-socket` does it with the network off.
@@ -81,7 +81,7 @@ The exception to D6 (owner, 15 Dec 2026): for an eligible session Codex's own re
 - Eligible is a workspace-write session under a root (`Launch::codex_could_auto_review`). Never: the root Supervisor; an implementer and everything below one (`ProfileRef::allows_auto_review`; a role this build can't read counts as one); a custom inference endpoint, whose reviewer nobody verified; an executor below a delivering lead, since Codex can't enforce the delivery denies; a session whose sandbox check failed without showing the network off.
 - Every other Codex launch pins `approvals_reviewer='user'`: the person's config could otherwise select the reviewer outside a root or above an executor's ceiling.
 - Before a launch, and before a restart stops the old session, a helper asks Codex for its effective config in that folder, within 2 s (`codex_review::check`). No model turn runs, and only a fixed verdict leaves the helper.
-- The operator reviews when the project supplies a reviewer policy, there is a custom provider, management restricts the review, or the helper fails or is late. So too with any Codex config of a project not trusted yet: the operator can trust it in the started session, and Codex then loads it.
+- The operator reviews when the project supplies a reviewer policy, there is a custom provider, Codex's review feature is off, management restricts the review, cmd.exe can't pass the folder, or the helper fails or is late. So too with any Codex config of a project not trusted yet: the operator can trust it in the started session, and Codex then loads it.
 - Codex calls its permission hook before it chooses who reviews (0.177.3). So under automatic review that hook doesn't mark a session as waiting; the terminal's approval signal does.
 
 **Who may pass it on**
@@ -96,16 +96,17 @@ Codex's sandbox may write the folder that `TMPDIR` names (codex-cli 0.174). That
 
 **Rules**
 - `Adapter::private_tmpdir` alone decides which agent gets one: every Codex launch, the root Supervisor included, but no agent install.
-- Set `TMPDIR` in the line too, after the shell's startup files and right before `exec` (`session_argv`), for the session and both check lines: a startup file that sets its own `TMPDIR` would win otherwise. `&&` starts nothing when the export fails.
+- Set `TMPDIR` in the line too, after the shell's startup files (`session_argv`), for the session and every check line: a startup file that sets its own would win otherwise. `&&` starts nothing when the export fails.
 - The root is below `C`, never `T`. Codex resolves the path when it starts, so whoever can rename a folder above it could point the write grant elsewhere; every Codex started outside Agent MCR can write `T`.
 - The folder is made new, 0700, through a checked handle. Right before the spawn its path must still lead to it (`Made::still_named`), else the launch is refused.
 - Keep the path short, in the `/var/folders/…` spelling. A Unix socket's path has at most 103 bytes, which leaves 36 for a name below `TMPDIR` (28 for a tool that writes `/private/var`).
-- The service never deletes, renames or repairs such a folder, not even that of a launch that failed (owner, 18323). Automatic cleanup needs a design first ([MCR-343](https://teob.atlassian.net/browse/MCR-343)).
+- The service never deletes, renames or repairs such a folder, not even that of a launch that failed (owner, 18323). Automatic cleanup needs a design first (MCR-343).
 
-**Removing one by hand:** its name is the session id, below `$(getconf DARWIN_USER_CACHE_DIR)amcr/`. First check that no Agent MCR instance runs that session (`scripts/cockpit-demo` shares the folder) and that `lsof +D <folder>` shows nothing. macOS clears `C` only at a safe boot.
+**Removing one by hand:** its name is the session id, below `$(getconf DARWIN_USER_CACHE_DIR)amcr/`. First check that no Agent MCR instance runs that session (`scripts/cockpit-demo` shares the folder) and that `lsof +D <folder>` shows nothing. macOS doesn't clean `C` routinely; a safe boot clears it.
 
 **Known limits**
-- This is what the default profiles give. A writable root added by a profile or the operator that covers the cache folder opens every session's folder, and the path the next session's `TMPDIR` names.
+- A writable root added by a profile or the operator that covers the cache folder opens every session's folder, and the path the next session's `TMPDIR` names.
+- The fallback check, the review check, and auto-reviewed and endpoint sessions enter their folder after that export, so a zsh `chpwd` hook that sets `TMPDIR` wins there (MCR-387).
 - A session started before this build keeps `T` until it restarts.
 - A tool that asks macOS for its temporary folder (`confstr`) and ignores `TMPDIR` can be refused its writes: under the socket profile the answer is still `T`.
 - A startup file that redefines `export` or `exec`, or aliases `codex`, is the operator's own code and isn't covered.
