@@ -174,11 +174,71 @@ it('imports as a draft, keeps the text on a cancel or an error, and can bring a 
   expect(editor().value).toBe('not: a unit');
   expect(preview()).toBeNull();
   expect(status()).toContain('Nothing was saved or approved.');
-  await click('Bring back my draft');
+  await click('Restore last replaced draft');
   expect(editor().value).toBe(draft);
   expect((document.activeElement as HTMLElement).getAttribute('role')).toBe('tab'); // the focus is not lost with the button
   await click('Reset to shipped');
   expect(preview()).not.toBeNull();
+});
+
+it('keeps the last replaced draft through a reset and imports that replace nothing', async () => {
+  const restore = 'Restore last replaced draft';
+  await render();
+  const draft = broken(faults[0]);
+  onImport.mockResolvedValue(exported);
+  await type(draft); await flush();
+  await click('Reset to shipped');
+  await click('Import…');
+  await click('Import…'); // the same file again
+  expect(editor().value).toBe(exported);
+  await click(restore);
+  expect(editor().value).toBe(draft);
+
+  // One level: the import was replaced last, so that is what a reset after it leaves to restore
+  await click('Import…');
+  await click('Reset to shipped');
+  await click(restore);
+  expect(editor().value).toBe(exported);
+  expect(button(restore)).toBeUndefined(); // it is the text now
+  await click('Reset to shipped');
+  expect(button(restore)).toBeDefined();
+});
+
+it.each([
+  ['the status line', { failed: true }],
+  ['the role gaps', { gaps }],
+  ['the roles not read', { gaps: null }],
+])('keeps the focus in the view when Check again goes away: %s', async (_, first) => {
+  for (const view of 'failed' in first ? ['Preview', 'YAML'] : ['Preview']) {
+    const parse = vi.fn(fixtureCodec([]).parse);
+    if ('failed' in first) parse.mockRejectedValueOnce('no answer');
+    else parse.mockResolvedValueOnce({ definition, gaps: first.gaps! });
+    await render({ ...fixtureCodec([]), parse });
+    const tab = [...host.querySelectorAll<HTMLElement>('[role="tab"]')].find(t => t.textContent === view)!;
+    await act(async () => tab.click());
+    button('Check again')!.focus();
+    await click('Check again');
+    expect(button('Check again')).toBeUndefined();
+    expect(document.activeElement).toBe(tab);
+  }
+});
+
+it('selects the line of the error in a file with CRLF line ends', async () => {
+  // A browser's textarea gives its value with LF, whatever it was set to; happy-dom does not
+  const raw = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.get!;
+  const value = vi.spyOn(HTMLTextAreaElement.prototype, 'value', 'get').mockImplementation(function (this: HTMLTextAreaElement) {
+    return (raw.call(this) as string).replace(/\r\n?/g, '\n');
+  });
+  try {
+    const codec = fixtureCodec([]);
+    await render({ ...codec, parse: text => codec.parse(text.replace(/\r\n/g, '\n')) });
+    const fault = faults.find(f => f.to === 'activation: at-the-end')!;
+    onImport.mockResolvedValue(broken(fault).replace(/\n/g, '\r\n'));
+    await click('Import…');
+    await click(`Go to line ${faultLine(fault.error)}`);
+    const { selectionStart, selectionEnd } = editor();
+    expect(editor().value.slice(selectionStart, selectionEnd)).toBe('      activation: at-the-end');
+  } finally { value.mockRestore(); }
 });
 
 it('reads the words of the file and the line of an error', () => {

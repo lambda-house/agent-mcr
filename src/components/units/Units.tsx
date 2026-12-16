@@ -49,11 +49,12 @@ export default function Units({ shipped, codec, onImport, onExport }: UnitsProps
 
   const say = (done: string, failed = '') => { setNote(done); setFailure(failed); };
   const edit = (next: string) => { say(''); setAsked({ text: next }); };
-  const checkAgain = () => setAsked({ text });
-  /** Another unit in place of the draft, which can be brought back */
-  const replace = (next: string) => { setReplaced(text !== shipped && text !== next ? text : null); edit(next); };
-  // The button pressed may be gone or disabled now: the focus stays on the screen
-  const replaceByButton = (next: string) => { if (busy) return; replace(next); document.getElementById(`${id}-${view}`)?.focus(); };
+  // For a button that goes away or is disabled by its own click: the focus moves to the open view's tab
+  const focusTab = () => document.getElementById(`${id}-${view}`)?.focus();
+  const checkAgain = () => { setAsked({ text }); focusTab(); };
+  /** Another unit in place of the text. The last draft this replaced can be restored; a replacement that takes no draft away leaves it be */
+  const replace = (next: string) => { if (text !== shipped && text !== next) setReplaced(text); edit(next); };
+  const replaceByButton = (next: string) => { if (busy) return; replace(next); focusTab(); };
 
   const run = async (what: string, job: () => Promise<string>) => {
     if (busy) return;
@@ -79,7 +80,8 @@ export default function Units({ shipped, codec, onImport, onExport }: UnitsProps
     if (!el) return;
     el.focus();
     if (line === null) return;
-    const lines = text.split('\n');
+    // Its own value, not `text`: the field turns CRLF into LF, and the selection counts in that
+    const lines = el.value.split('\n');
     const start = lines.slice(0, line - 1).reduce((sum, l) => sum + l.length + 1, 0);
     el.setSelectionRange(start, start + (lines[line - 1]?.length ?? 0));
     el.scrollTop = el.scrollHeight / lines.length * (line - 4);
@@ -90,7 +92,7 @@ export default function Units({ shipped, codec, onImport, onExport }: UnitsProps
       <Tabs className="units-tabs" label="Unit" idPrefix={id} value={view} onChange={setView} tabs={[{ value: 'preview', label: 'Preview' }, { value: 'yaml', label: 'YAML' }]}/>
       <Badge>{text === shipped ? 'Shipped with the app' : 'Draft, not saved'}</Badge>
       <span className="units-actions">
-        {replaced !== null && <Button size="sm" aria-disabled={busy} onClick={() => replaceByButton(replaced)}>Bring back my draft</Button>}
+        {replaced !== null && replaced !== text && <Button size="sm" aria-disabled={busy} onClick={() => replaceByButton(replaced)}>Restore last replaced draft</Button>}
         <Button size="sm" aria-disabled={busy} disabled={text === shipped} onClick={() => replaceByButton(shipped)}>Reset to shipped</Button>
         <Button size="sm" aria-disabled={busy} onClick={() => void importFile()}>Import…</Button>
         <Button size="sm" variant="primary" aria-disabled={busy} disabled={!unit} title="Writes the checked unit anew, without its comments" onClick={() => void exportFile()}>Export…</Button>
