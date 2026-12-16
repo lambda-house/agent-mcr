@@ -27,10 +27,18 @@ fn an_export_reads_back_the_same() {
     let again = Definition::parse(&text).unwrap();
     assert_eq!(again, unit);
     assert_eq!(again.to_yaml().unwrap(), text);
-    // What cannot be read back is not exported
-    let mut broken = unit;
-    broken.metadata.name = "No Name".into();
-    assert!(broken.to_yaml().is_err());
+}
+
+#[test]
+fn what_cannot_be_read_back_is_not_exported() {
+    let unit = Definition::parse(FEATURE_DELIVERY).unwrap();
+    let mut unnamed = unit.clone();
+    unnamed.metadata.name = "No Name".into();
+    assert!(unnamed.to_yaml().unwrap_err().contains("metadata.name"));
+    // Each skill is within its own limit, the file is not
+    let mut large = unit;
+    large.spec.skills.values_mut().for_each(|s| s.text = "x".repeat(64 * 1024));
+    assert!(large.to_yaml().unwrap_err().contains("larger than 256 KB"));
 }
 
 #[test]

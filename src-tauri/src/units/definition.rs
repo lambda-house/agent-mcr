@@ -205,10 +205,12 @@ impl Definition {
         Ok(definition)
     }
 
-    /// The text to export: checked, and the same for the same definition
+    /// The text to export, the same for the same definition. It is read back
+    /// first: what `parse` would refuse, its size included, is not exported
     pub fn to_yaml(&self) -> Result<String, String> {
-        self.check()?;
-        serde_yaml::to_string(self).map_err(|e| e.to_string())
+        let text = serde_yaml::to_string(self).map_err(|e| e.to_string())?;
+        Self::parse(&text)?;
+        Ok(text)
     }
 
     fn check(&self) -> Result<(), String> {
