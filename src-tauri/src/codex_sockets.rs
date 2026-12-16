@@ -36,6 +36,7 @@
 //! operator profiles). Cost: about 0.12 to 0.4 s per launch, 1.1 s on the
 //! first run after a rebuild.
 
+use crate::agents::Line;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -162,15 +163,15 @@ pub fn command(exe: &str, cwd: &Path, nonce: &str, ports: bool) -> String {
 /// it (`agents::CODEX_NETWORK_OFF`). `codex sandbox` takes a legacy
 /// `sandbox_mode` only without `-P` and `--cd`, so the folder is the shell's
 /// own (`cd`), and managed requirements are then included by default
-pub fn off_command(exe: &str, cwd: &Path, nonce: &str) -> String {
+pub fn off_command(exe: &str, cwd: &Path, nonce: &str) -> Line {
     use crate::agents::sh;
-    format!(
-        "cd {} && exec codex sandbox -c {} -c {} -- {} {PROBE_FLAG} {nonce} off \"${{CODEX_HOME:-$HOME/.codex}}\"",
-        sh(&cwd.display().to_string()),
+    Line::from(format!(
+        "exec codex sandbox -c {} -c {} -- {} {PROBE_FLAG} {nonce} off \"${{CODEX_HOME:-$HOME/.codex}}\"",
         sh("sandbox_mode=\"workspace-write\""),
         sh(crate::agents::CODEX_NETWORK_OFF[1]),
         sh(exe),
-    )
+    ))
+    .after(format!("cd {}", sh(&cwd.display().to_string())))
 }
 
 /// The whole check for a launch in `cwd`: `login` wraps a command line as
@@ -178,7 +179,7 @@ pub fn off_command(exe: &str, cwd: &Path, nonce: &str) -> String {
 /// adds to this process's environment. A refusal then checks, in what is
 /// left of the same deadline, that the plain line has no network
 #[cfg_attr(test, allow(dead_code))]
-pub fn check(login: impl Fn(String) -> Vec<String>, exe: &str, cwd: &Path, env: &[(String, String)], nonce: &str) -> Result<Grant, Refused> {
+pub fn check(login: impl Fn(Line) -> Vec<String>, exe: &str, cwd: &Path, env: &[(String, String)], nonce: &str) -> Result<Grant, Refused> {
     let until = Instant::now() + DEADLINE;
     let granted = sockets(&login, exe, cwd, env, nonce, until);
     granted.map_err(|why| Refused {
@@ -187,7 +188,7 @@ pub fn check(login: impl Fn(String) -> Vec<String>, exe: &str, cwd: &Path, env: 
     })
 }
 
-fn sockets(login: &impl Fn(String) -> Vec<String>, exe: &str, cwd: &Path, env: &[(String, String)], nonce: &str, until: Instant) -> Result<Grant, &'static str> {
+fn sockets(login: &impl Fn(Line) -> Vec<String>, exe: &str, cwd: &Path, env: &[(String, String)], nonce: &str, until: Instant) -> Result<Grant, &'static str> {
     prepare_socket_dir()?;
     let firewall = match run_bounded(&[FIREWALL.into(), "--getglobalstate".into()], None, &[], until) {
         Ok(ran) => firewall_from(ran.success, &ran.out),
@@ -195,7 +196,7 @@ fn sockets(login: &impl Fn(String) -> Vec<String>, exe: &str, cwd: &Path, env: &
         Err(_) => Firewall::Unknown,
     };
     let ports = firewall == Firewall::On;
-    let ran = run_bounded(&login(command(exe, cwd, nonce, ports)), Some(cwd), env, until)?;
+    let ran = run_bounded(&login(command(exe, cwd, nonce, ports).into()), Some(cwd), env, until)?;
     verdict(ran.success, &ran.out, nonce)?;
     Ok(Grant {
         ports,
@@ -689,7 +690,8 @@ mod tests {
         assert_eq!(no_proxy_env(env(&[("CODEX_NETWORK_PROXY_ACTIVE", "1")])), Err("off-proxy"));
         assert_eq!(no_proxy_env(env(&[("ALL_PROXY", "socks5h://127.0.0.1:62790")])), Err("off-proxy"));
         let line = off_command("/Apps/agent mcr", Path::new("/Users/me/work/repo"), "n0nce");
-        assert_eq!(line, "cd '/Users/me/work/repo' && exec codex sandbox -c 'sandbox_mode=\"workspace-write\"' -c 'sandbox_workspace_write.network_access=false' -- '/Apps/agent mcr' --codex-sockets-probe n0nce off \"${CODEX_HOME:-$HOME/.codex}\"");
+        assert_eq!(line.text(), "cd '/Users/me/work/repo' && exec codex sandbox -c 'sandbox_mode=\"workspace-write\"' -c 'sandbox_workspace_write.network_access=false' -- '/Apps/agent mcr' --codex-sockets-probe n0nce off \"${CODEX_HOME:-$HOME/.codex}\"");
+        let line = line.text();
         assert!(!line.contains("-P ") && !line.contains("--cd") && !line.contains("network_proxy"), "{line}");
     }
 
@@ -876,7 +878,7 @@ mod tests {
         let env: Vec<(String, String)> = crate::runner::pty_env().into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
         let run = |prefix: &str| {
             let nonce = crate::runner::random_id()[..16].to_string();
-            let login = |cmd: String| vec![crate::harness::login_shell(), "-l".into(), "-i".into(), "-c".into(), format!("{prefix}{cmd}")];
+            let login = |line: Line| vec![crate::harness::login_shell(), "-l".into(), "-i".into(), "-c".into(), format!("{prefix}{}", line.text())];
             let started = Instant::now();
             let verdict = check(login, &exe, &cwd, &env, &nonce);
             eprintln!("check took {:?}: {verdict:?}", started.elapsed());

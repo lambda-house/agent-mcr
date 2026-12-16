@@ -6,7 +6,7 @@
 //! State comes from the agents' own hooks (`--harness-hook`), passed per
 //! launch. The operator's auto-mode roots can also record Claude folder trust.
 
-#[cfg(any(unix, test))]
+#[cfg(test)]
 pub use crate::agents::command_line;
 #[cfg(any(windows, test))]
 pub use crate::agents::{cmd_line, windows_args};
@@ -20,7 +20,7 @@ use crate::memory::{self, Memory};
 use crate::slack::{self, Slack};
 use crate::harness_perf::Perf;
 use crate::launch_gate::{self, Channel};
-use crate::agents::{adapter, is_uuid, known_adapter, modified_ms, sh, Interrupt, adapters, profiles};
+use crate::agents::{adapter, is_uuid, known_adapter, modified_ms, sh, Interrupt, Line, adapters, profiles};
 use crate::runner::{self, lock, now_ms, Client, Unit};
 use crate::session_mcp::{read_frame, Protocol, Server};
 use serde::{Deserialize, Serialize};
@@ -362,21 +362,22 @@ fn launch_for(l: &Launch) -> Result<(Vec<String>, BTreeMap<String, String>), Str
 /// version managers the user has in Terminal.
 #[cfg(unix)]
 pub fn argv_for(l: &Launch) -> Result<Vec<String>, String> {
-    Ok(session_argv(command_line(l)?, l.tmpdir))
+    Ok(session_argv(crate::agents::launch_line(l)?, l.tmpdir))
 }
 
 /// A session's line as its login shell runs it (`login_argv`), with the
 /// session's own `TMPDIR` (MCR-243) set again after the shell's startup
-/// files ran, right before the line: a startup file that sets `TMPDIR` no
-/// longer decides what the agent gets (review 18258). `&&`: a `TMPDIR` that
-/// cannot be set (a startup file made it read-only) runs nothing. The same
-/// for the launch check's lines (`codex_sockets_check`)
+/// files and the line's own steps ran, right before `exec`: neither a startup
+/// file (review 18258) nor a hook on the folder change (MCR-387) that sets
+/// `TMPDIR` decides what the agent gets. A `TMPDIR` that cannot be set (a
+/// startup file made it read-only) runs nothing. The same for the launch
+/// checks' lines (`codex_sockets_check`, `codex_review`)
 #[cfg(unix)]
-pub(crate) fn session_argv(cmd: String, tmpdir: Option<&str>) -> Vec<String> {
+pub(crate) fn session_argv(line: Line, tmpdir: Option<&str>) -> Vec<String> {
     login_argv(match tmpdir {
-        Some(dir) if !cmd.is_empty() => format!("export TMPDIR={} && {cmd}", sh(dir)),
-        _ => cmd,
-    })
+        Some(dir) if !line.is_empty() => line.set("TMPDIR", dir),
+        _ => line,
+    }.text())
 }
 
 /// The config home of an agent's sessions on one endpoint (MCR-408 round
@@ -650,7 +651,7 @@ type SocketsVerdict = Result<(bool, Option<&'static str>), (&'static str, bool)>
 /// Given the variables the check runs with and how its lines run
 /// (MCR-243: with the session's `TMPDIR`, `session_argv`)
 #[cfg(test)]
-type SocketsCheck = Box<dyn Fn(&[(String, String)], &dyn Fn(String) -> Vec<String>) -> SocketsVerdict + Send>;
+type SocketsCheck = Box<dyn Fn(&[(String, String)], &dyn Fn(Line) -> Vec<String>) -> SocketsVerdict + Send>;
 
 /// Claude hook command string for the current platform.
 pub fn claude_hook_command(exe: &str, event: &str, windows: bool) -> String {
@@ -7050,19 +7051,19 @@ impl Harness {
     /// session's is, with its own `TMPDIR` (MCR-243, `session_argv`)
     /// `endpoint_home`: an endpoint session's home (MCR-408), whose Codex
     /// config is the one its session reads, so it is the one checked
-    /// (review of f45eabb): its `CODEX_HOME` is set before the check's lines
+    /// (review of f45eabb): its `CODEX_HOME` is set right before `TMPDIR`
     fn codex_sockets_check(&self, exe: &str, dir: &Path, env: &[(String, String)], tmpdir: Option<&str>, endpoint_home: Option<&Path>) -> SocketsVerdict {
         let codex_home = endpoint_home.map(|h| h.join(crate::agents::CODEX_DIR).display().to_string());
         #[cfg(unix)]
-        let login = |cmd: String| session_argv(match &codex_home {
-            Some(h) => format!("export CODEX_HOME={} && {cmd}", sh(h)),
-            None => cmd,
+        let login = |line: Line| session_argv(match &codex_home {
+            Some(h) => line.set("CODEX_HOME", h),
+            None => line,
         }, tmpdir);
         // No login shell and no Codex check there
         #[cfg(not(unix))]
-        let login = |cmd: String| {
+        let login = |line: Line| {
             let _ = (tmpdir, &codex_home);
-            vec![cmd]
+            vec![line.text()]
         };
         #[cfg(test)]
         {
@@ -15593,7 +15594,7 @@ mod tests {
         h.launch_os = Some(crate::agents::CODEX_SOCKETS_OS);
         let lines: Arc<Mutex<Vec<String>>> = Arc::default();
         let seen = lines.clone();
-        *lock(&h.sockets_check) = Some(Box::new(move |_: &[(String, String)], login: &dyn Fn(String) -> Vec<String>| {
+        *lock(&h.sockets_check) = Some(Box::new(move |_: &[(String, String)], login: &dyn Fn(Line) -> Vec<String>| {
             lock(&seen).push(login("exec probe".into()).last().unwrap().clone());
             Ok((true, None))
         }));
@@ -15606,7 +15607,7 @@ mod tests {
         assert!(codex_home.is_dir(), "Codex starts only with its CODEX_HOME there");
         let checked = lock(&lines).clone();
         assert_eq!(checked.len(), 1, "{checked:?}");
-        assert!(checked[0].contains(&format!("export CODEX_HOME={} && exec probe", sh(&codex_home.display().to_string()))), "{checked:?}");
+        assert!(checked[0].starts_with(&format!("export CODEX_HOME={} && export TMPDIR=", sh(&codex_home.display().to_string()))) && checked[0].ends_with(" && exec probe"), "{checked:?}");
         let recorded = |id: &Value| lock(&h.store).sessions.get(id.as_str().unwrap()).and_then(|t| t.endpoint_home.clone());
         assert_eq!((recorded(&claude["id"]).as_deref(), recorded(&codex["id"]).as_deref()), (Some("claude-msgs"), Some("codex-lab")));
         // The runner is told where each one's requests go before it starts it (review of 35b7e39)
@@ -15709,7 +15710,7 @@ mod tests {
         // there, and how the check's lines run (review 18258 (3))
         let checked_tmp: Arc<Mutex<Vec<(String, bool, String)>>> = Arc::default();
         let tmp_seen = checked_tmp.clone();
-        *lock(&h.sockets_check) = Some(Box::new(move |env: &[(String, String)], login: &dyn Fn(String) -> Vec<String>| {
+        *lock(&h.sockets_check) = Some(Box::new(move |env: &[(String, String)], login: &dyn Fn(Line) -> Vec<String>| {
             lock(&told).push("check".into());
             let tmp = env.iter().find(|(k, _)| k == "TMPDIR").map(|(_, v)| v.clone()).unwrap_or_default();
             let there = !tmp.is_empty() && Path::new(&tmp).is_dir();
@@ -15812,7 +15813,7 @@ mod tests {
             assert_eq!(line.matches("on-request").count(), 1, "{line}");
         }
         let repo = work.join("repo");
-        let under_root = |words: &str| crate::agents::in_folder(repo.to_str().unwrap(), "") + words;
+        let under_root = |words: &str| crate::agents::in_folder(repo.to_str().unwrap(), words).text();
         assert!(line(2).starts_with(&under_root("codex '--enable' 'network_proxy'")) == macos, "{}", line(2));
         assert!(line(3).starts_with("exec codex --sandbox workspace-write --ask-for-approval on-request "), "{}", line(3));
         if macos {
@@ -15885,13 +15886,17 @@ mod tests {
     }
 
     /// The line a fake runner was asked to spawn. MCR-243: a session with a
-    /// TMPDIR of its own sets it again right before its line (review 18258
-    /// (3)), and nowhere else; the line is what follows
+    /// TMPDIR of its own sets it again right before `exec` (review 18258 (3),
+    /// MCR-387), and nowhere else; the line is the rest
     #[cfg(unix)]
     fn session_line(spawn: &Value) -> String {
         let full = spawn["argv"].as_array().unwrap().last().unwrap().as_str().unwrap().to_string();
         match spawn["env"]["TMPDIR"].as_str() {
-            Some(tmp) => full.strip_prefix(&format!("export TMPDIR={} && ", sh(tmp))).unwrap_or_else(|| panic!("{full}")).to_string(),
+            Some(tmp) => {
+                let (steps, run) = full.split_once(&format!("export TMPDIR={} && ", sh(tmp))).unwrap_or_else(|| panic!("{full}"));
+                assert!(run.starts_with("exec "), "{full}");
+                format!("{steps}{run}")
+            }
             None => full,
         }
     }
@@ -15904,9 +15909,10 @@ mod tests {
 
     /// A disposable home for MCR-243 review 18258 (3): every shell startup
     /// file in it puts `bin` alone before the system's folders on PATH and
-    /// sets `TMPDIR` to `other`; with `readonly`, the last ones zsh, bash
-    /// and sh read also make it read-only. `bin/codex` is a stand-in for the
-    /// agent that appends the `TMPDIR` it received to `got` and exits
+    /// sets `TMPDIR` to `other`, as does each folder change after it; with
+    /// `readonly` the last ones zsh, bash and sh read make it read-only
+    /// instead of the latter. `bin/codex` is a stand-in for the agent that
+    /// appends the `TMPDIR` it received to `got` and exits
     #[cfg(target_os = "macos")]
     struct StartupFixture {
         home: PathBuf,
@@ -15928,7 +15934,15 @@ mod tests {
             let startup = format!("export PATH={}\nexport TMPDIR={}\n", sh(&format!("{}:/usr/bin:/bin", home.join("bin").display())), sh(&other));
             for file in [".profile", ".bash_profile", ".zshenv", ".zprofile", ".zshrc", ".zlogin"] {
                 let last = [".profile", ".bash_profile", ".zlogin"].contains(&file);
-                std::fs::write(home.join(file), format!("{startup}{}", if readonly && last { "readonly TMPDIR\n" } else { "" })).unwrap();
+                // The person's code on a folder change (MCR-387): a zsh hook,
+                // which also runs for `\builtin cd`; a `cd` of their own elsewhere
+                let on_cd = if file.starts_with(".z") { "chpwd() {" } else { "cd() { command cd \"$@\" &&" };
+                let end = match readonly {
+                    true if last => "readonly TMPDIR\n".to_string(),
+                    true => String::new(),
+                    false => format!("{on_cd} export TMPDIR={}; }}\n", sh(&other)),
+                };
+                std::fs::write(home.join(file), format!("{startup}{end}")).unwrap();
             }
             Self { home, other, got }
         }
@@ -15980,10 +15994,10 @@ mod tests {
         // Per line: what the stand-in got with startup's files, with locked's, and with startup's without the fix
         let probed: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
         let (seen, at) = (probed.clone(), dir.clone());
-        *lock(&h.sockets_check) = Some(Box::new(move |env: &[(String, String)], login: &dyn Fn(String) -> Vec<String>| {
+        *lock(&h.sockets_check) = Some(Box::new(move |env: &[(String, String)], login: &dyn Fn(Line) -> Vec<String>| {
             let (startup, locked) = (StartupFixture { home: at.join("startup"), other: String::new(), got: at.join("startup-got") }, StartupFixture { home: at.join("locked"), other: String::new(), got: at.join("locked-got") });
-            for line in [crate::codex_sockets::command("/x/agent-mcr", &at.join("home/work/repo"), "n", false), crate::codex_sockets::off_command("/x/agent-mcr", &at.join("home/work/repo"), "n")] {
-                let got = [startup.run(&login(line.clone()), env), locked.run(&login(line.clone()), env), startup.run(&login_argv(line), env)];
+            for line in [crate::codex_sockets::command("/x/agent-mcr", &at.join("home/work/repo"), "n", false).into(), crate::codex_sockets::off_command("/x/agent-mcr", &at.join("home/work/repo"), "n")] {
+                let got = [startup.run(&login(line.clone()), env), locked.run(&login(line.clone()), env), startup.run(&login_argv(line.text()), env)];
                 lock(&seen).extend(got);
             }
             Ok((false, None))
@@ -16006,10 +16020,99 @@ mod tests {
         // The session's line
         assert_eq!(startup.run(&argv, &env), all(&given));
         assert!(locked.run(&argv, &env).is_empty());
-        let unfixed = argv.last().unwrap().strip_prefix(&format!("export TMPDIR={} && ", sh(&given))).unwrap().to_string();
+        let (steps, run) = argv.last().unwrap().split_once(&format!("export TMPDIR={} && ", sh(&given))).unwrap();
+        let unfixed = format!("{steps}{run}");
         assert_eq!(startup.run(&login_argv(unfixed.clone()), &env), all(&startup.other));
         assert_eq!(locked.run(&login_argv(unfixed), &env), all(&locked.other));
         stop_test_runner(&dir, server);
+    }
+
+    /// MCR-387: the lines that enter a folder first (the fallback socket
+    /// check, the review check, a session with automatic review, an endpoint
+    /// session) set TMPDIR after that and right before `exec`, so what the
+    /// folder change runs of the person's (a zsh `chpwd` hook) decides
+    /// nothing. With the export in front, the hook's value wins in zsh. A
+    /// folder that is gone and a read-only TMPDIR start nothing
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_folder_change_cannot_change_codex_tmpdir() {
+        let fixture = tempfile::Builder::new().prefix("mcr387-").tempdir_in(crate::ipc::test_socket_base()).unwrap();
+        let dir = dunce::canonicalize(fixture.path()).unwrap();
+        let work = dir.join("my 'repo'");
+        std::fs::create_dir(&work).unwrap();
+        let (startup, locked) = (StartupFixture::new(&dir, "startup", false), StartupFixture::new(&dir, "locked", true));
+        let given = format!("{}/", dir.join("own").display());
+        let r = crate::inference::Resolved { endpoint: crate::inference::tests::endpoint("e", crate::inference::Api::OpenaiResponses), model: "m".into() };
+        let lines = |cwd: &Path| -> Vec<(&str, String, Line)> {
+            let text = cwd.to_str().unwrap();
+            let plain = format!("cd {}", sh(text));
+            let checked = format!("{{ \\builtin cd -P -- {0} 2>/dev/null || \\command cd -P -- {0}; }}", sh(text));
+            let codex = Launch { cwd: Some(text), ..launch("codex") };
+            let reviewed = Launch { auto_root: Some("~/work"), codex_review: Some(Ok(())), codex_socket_granted: true, ..codex };
+            let endpoint = Launch { inference: Some(&r), home: Some("/h/e"), ..codex };
+            vec![
+                ("fallback check", plain, crate::codex_sockets::off_command("/x/agent-mcr", cwd, "n")),
+                ("review check", checked.clone(), crate::codex_review::line("codex", cwd).unwrap()),
+                ("reviewed session", checked.clone(), crate::agents::launch_line(&reviewed).unwrap()),
+                ("endpoint session", checked, crate::agents::launch_line(&endpoint).unwrap()),
+            ]
+        };
+        let export = format!("export TMPDIR={}", sh(&given));
+        let all = |value: &str| vec![value.to_string(); 3];
+        for (kind, enter, line) in lines(&work) {
+            let argv = session_argv(line.clone(), Some(&given));
+            assert!(argv.last().unwrap().starts_with(&format!("{enter} && {export} && exec ")), "{kind}: {argv:?}");
+            assert_eq!(argv.last().unwrap().matches("export ").count(), 1, "{kind}: {argv:?}");
+            assert_eq!(startup.run(&argv, &[]), all(&given), "{kind}");
+            assert!(locked.run(&argv, &[]).is_empty(), "{kind}");
+            let first = startup.run(&login_argv(format!("{export} && {}", line.text())), &[]);
+            assert_eq!((first.len(), &first[0]), (3, &startup.other), "{kind}: the hook runs");
+            // No TMPDIR of its own: the line as it is
+            assert_eq!(session_argv(line.clone(), None), login_argv(line.text()), "{kind}");
+        }
+        for (kind, _, line) in lines(&dir.join("gone")) {
+            assert!(startup.run(&session_argv(line, Some(&given)), &[]).is_empty(), "{kind}");
+        }
+        // The line that enters no folder keeps its form
+        let plain = crate::agents::launch_line(&launch("codex")).unwrap();
+        assert!(session_argv(plain, Some(&given)).last().unwrap().starts_with(&format!("{export} && exec codex ")));
+    }
+
+    /// MCR-387: the same for the `CODEX_HOME` of an endpoint session's launch
+    /// check. Its fallback line enters the session's folder, so with the
+    /// export in front of that, a hook on the folder change names the config
+    /// that is checked
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_folder_change_cannot_change_the_checked_codex_home() {
+        let fixture = tempfile::Builder::new().prefix("mcr387-").tempdir_in(crate::ipc::test_socket_base()).unwrap();
+        let dir = dunce::canonicalize(fixture.path()).unwrap();
+        let work = dir.join("repo");
+        std::fs::create_dir(&work).unwrap();
+        let startup = StartupFixture::new(&dir, "startup", false);
+        for file in [".profile", ".bash_profile", ".zlogin"] {
+            let on_cd = if file == ".zlogin" { "chpwd() {" } else { "cd() { command cd \"$@\" &&" };
+            std::fs::write(startup.home.join(file), format!("export PATH={}:/usr/bin:/bin\n{on_cd} export CODEX_HOME=/hook; }}\n", sh(startup.home.join("bin").to_str().unwrap()))).unwrap();
+        }
+        // The stand-in appends the home it got, and the one its line names for the probe
+        std::fs::write(startup.home.join("bin/codex"), format!("#!/bin/sh\nfor last; do :; done\nprintf '%s %s\\n' \"$CODEX_HOME\" \"$last\" >> {}\n", sh(startup.got.to_str().unwrap()))).unwrap();
+        // The line as the launch check runs it
+        let h = Harness::open(&dir);
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (put, cwd) = (seen.clone(), work.clone());
+        *lock(&h.sockets_check) = Some(Box::new(move |_: &[(String, String)], login: &dyn Fn(Line) -> Vec<String>| {
+            *lock(&put) = login(crate::codex_sockets::off_command("/x/agent-mcr", &cwd, "n"));
+            Ok((false, None))
+        }));
+        let (home, tmp) = (dir.join("endpoint"), format!("{}/", dir.join("own").display()));
+        h.codex_sockets_check("/x/agent-mcr", &work, &[], Some(&tmp), Some(&home)).unwrap();
+        let argv = lock(&seen).clone();
+        let own = home.join(crate::agents::CODEX_DIR).display().to_string();
+        assert_eq!(startup.run(&argv, &[]), vec![format!("{own} {own}"); 3], "{argv:?}");
+        // With the export in front, the hook's home wins
+        let export = format!("export CODEX_HOME={} && ", sh(&own));
+        let first = format!("{export}{}", argv.last().unwrap().replacen(&export, "", 1));
+        assert_eq!(startup.run(&login_argv(first), &[]), vec!["/hook /hook".to_string(); 3]);
     }
 
     /// MCR-243 review 18225 (4): the folder a Codex session's TMPDIR names is
@@ -16036,7 +16139,7 @@ mod tests {
         let (stash, target) = (dir.join("stash"), outside.clone());
         let link = Arc::new(Mutex::new(PathBuf::new()));
         let swapped = link.clone();
-        *lock(&h.sockets_check) = Some(Box::new(move |env: &[(String, String)], _: &dyn Fn(String) -> Vec<String>| {
+        *lock(&h.sockets_check) = Some(Box::new(move |env: &[(String, String)], _: &dyn Fn(Line) -> Vec<String>| {
             let tmp = env.iter().find(|(k, _)| k == "TMPDIR").map(|(_, v)| PathBuf::from(v.trim_end_matches('/'))).unwrap();
             *lock(&swapped) = tmp.clone();
             std::fs::rename(&tmp, &stash).unwrap();
@@ -16086,7 +16189,7 @@ mod tests {
         let mut h = Harness::open(&dir);
         h.launch_home = Some(home.clone());
         h.launch_os = os;
-        *lock(&h.sockets_check) = Some(Box::new(|_: &[(String, String)], _: &dyn Fn(String) -> Vec<String>| panic!("no root is known, so nothing may be checked")));
+        *lock(&h.sockets_check) = Some(Box::new(|_: &[(String, String)], _: &dyn Fn(Line) -> Vec<String>| panic!("no root is known, so nothing may be checked")));
         // A read-only Codex role of the operator's
         std::fs::write(dir.join(crate::roles::FILE), format!("{}  codex-ro:\n    agent: codex\n    permissions:\n      mode: read-only\n", crate::roles::SEED.split("\nskills:").next().unwrap().trim_end_matches('\n').to_string() + "\n")).unwrap();
         let plain = "exec codex --sandbox workspace-write --ask-for-approval on-request ";
@@ -26134,10 +26237,10 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let dir = dunce::canonicalize(dir).unwrap();
         let text = dir.to_str().unwrap();
-        let cmd = crate::agents::in_folder(text, "") + "/bin/pwd -P";
+        let cmd = crate::agents::in_folder(text, "/bin/pwd -P").text();
         // The session's line and the check's enter it with the same words
         let session = Launch { auto_root: Some("~/work"), codex_review: Some(Ok(())), codex_socket_granted: true, cwd: Some(text), ..launch("codex") };
-        assert!(command_line(&session).unwrap().starts_with(&(crate::agents::in_folder(text, "") + "codex ")));
+        assert!(crate::agents::launch_line(&session).unwrap().text().starts_with(&crate::agents::in_folder(text, "codex ").text()));
         for shell in ["/bin/zsh", "/bin/bash", "/bin/sh"].into_iter().filter(|s| Path::new(s).exists()) {
             let run = |before: &str, cmd: &str| {
                 let out = std::process::Command::new(shell).current_dir("/").env_clear().args(["-c", &format!("{before}{cmd}")]).output().unwrap();
@@ -26148,7 +26251,7 @@ mod tests {
             }
             // One that cannot get there runs nothing, so the check gives operator review
             assert_eq!(run("builtin() { :; }; command() { :; }; ", &cmd), (false, String::new()), "{shell}");
-            assert_eq!(run("", &(crate::agents::in_folder("/no such folder", "") + "/bin/pwd -P")), (false, String::new()), "{shell}");
+            assert_eq!(run("", &crate::agents::in_folder("/no such folder", "/bin/pwd -P").text()), (false, String::new()), "{shell}");
         }
     }
 

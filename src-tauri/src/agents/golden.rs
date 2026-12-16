@@ -115,9 +115,9 @@ fn launch(out: &mut String, name: &str, l: &Launch) {
     let (settings, mcp) = (format!("{CONFIG_DIR}/{settings}"), format!("{CONFIG_DIR}/{mcp}"));
     let l = &Launch { settings: &settings, mcp: &mcp, ..*l };
     let _ = writeln!(out, "  [{name}]");
-    let unix = command_line(l).map(short);
+    let unix = launch_line(l).map(|line| short(line.text()));
     let _ = writeln!(out, "    unix: {unix:?}");
-    let linux = with_host_os("linux", || command_line(l).map(short));
+    let linux = with_host_os("linux", || launch_line(l).map(|line| short(line.text())));
     if linux != unix {
         let _ = writeln!(out, "    linux: {linux:?}");
     }

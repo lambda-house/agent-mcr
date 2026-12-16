@@ -345,7 +345,7 @@ pub struct Launch<'a> {
     pub memory: bool,
     /// Set only by the harness, for an agent whose adapter asks for it
     /// (`Adapter::private_tmpdir`, MCR-243): the session's own `TMPDIR`,
-    /// set again right before the line (`harness::session_argv`)
+    /// set again right before `exec` (`harness::session_argv`)
     #[cfg_attr(windows, allow(dead_code))]
     pub tmpdir: Option<&'a str>,
     /// Claude starts in plan mode whatever its profile's mode is (MCR-318):
@@ -467,25 +467,80 @@ pub(crate) const KEPT: [&str; 23] = [
     "AGENT_MCR_PROFILE", "AGENT_MCR_SESSION", "AGENT_MCR_HARNESS", "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION",
 ];
 
-/// Words that run the program after them in the checked folder `cwd`, after
-/// the login shell's startup files: for an endpoint session, for a Codex
-/// session with automatic review and for the check of that review's config.
-/// `\builtin cd` goes past a `cd` function or alias of theirs (bash, zsh),
-/// `\command cd` where there is no `builtin` (dash; in zsh it runs
-/// `/usr/bin/cd`, which changes nothing), and a folder that cannot be entered
-/// runs nothing (`&&`). Then a `/bin/sh`, started by `env` (empty, or
-/// `/usr/bin/env -i ` for one with no variables, so none of the shell's
-/// functions), runs the program only from that folder, asked of
-/// `/bin/pwd -P`: a `cd` that went elsewhere stops it (review of 603d5fd)
+/// A line for the login shell: steps, each run only after the one before it
+/// succeeded (`&&`), then `run`, which replaces the shell. They stay apart
+/// until `harness::session_argv` has added the session's `TMPDIR` as the last
+/// step: a folder change runs the person's code (a zsh `chpwd` hook), which
+/// may set another one (MCR-387)
+#[derive(Clone, Debug)]
+#[cfg_attr(windows, allow(dead_code))]
+pub struct Line {
+    steps: Vec<String>,
+    run: String,
+}
+
+/// A line of no steps: it runs in the folder the shell is in
+impl<T: Into<String>> From<T> for Line {
+    fn from(run: T) -> Self {
+        Self { steps: Vec::new(), run: run.into() }
+    }
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+impl Line {
+    /// `step` before everything the line has
+    pub(crate) fn after(mut self, step: String) -> Self {
+        self.steps.insert(0, step);
+        self
+    }
+    /// Sets a variable as the last step before `run`
+    pub(crate) fn set(mut self, name: &str, value: &str) -> Self {
+        self.steps.push(format!("export {name}={}", sh(value)));
+        self
+    }
+    /// Nothing to run: a plain shell
+    pub(crate) fn is_empty(&self) -> bool {
+        self.run.is_empty()
+    }
+    pub(crate) fn text(&self) -> String {
+        self.steps.iter().chain([&self.run]).map(String::as_str).collect::<Vec<_>>().join(" && ")
+    }
+}
+
+/// A line that runs `words` in the checked folder `cwd`, after the login
+/// shell's startup files: for an endpoint session, for a Codex session with
+/// automatic review (`launch_line`) and for the check of that review's
+/// config. `enter`, then `from_folder`
+#[cfg(unix)]
+pub(crate) fn in_folder(cwd: &str, words: &str) -> Line {
+    Line::from(from_folder(cwd, "") + words).after(enter(cwd))
+}
+
+/// The step that goes into `cwd`. `\builtin cd` goes past a `cd` function or
+/// alias of the startup files (bash, zsh), `\command cd` where there is no
+/// `builtin` (dash; in zsh it runs `/usr/bin/cd`, which changes nothing), and
+/// a folder that cannot be entered runs nothing
 #[cfg(any(unix, test))]
-pub(crate) fn in_folder(cwd: &str, env: &str) -> String {
+fn enter(cwd: &str) -> String {
     let q = sh(cwd);
-    format!("{{ \\builtin cd -P -- {q} 2>/dev/null || \\command cd -P -- {q}; }} && exec {env}/bin/sh -c {} {q} ", sh(IN_FOLDER))
+    format!("{{ \\builtin cd -P -- {q} 2>/dev/null || \\command cd -P -- {q}; }}")
+}
+
+/// Words that run the program after them from `cwd` only: a `/bin/sh`,
+/// started by `env` (empty, or `/usr/bin/env -i ` for one with no variables,
+/// so none of the shell's functions), asks `/bin/pwd -P` where it is and
+/// starts nothing in any other folder, so not after a `cd` that went
+/// elsewhere (review of 603d5fd). A line without `enter` starts only when the
+/// shell is in `cwd` already
+#[cfg(any(unix, test))]
+fn from_folder(cwd: &str, env: &str) -> String {
+    format!("exec {env}/bin/sh -c {} {} ", sh(IN_FOLDER), sh(cwd))
 }
 
 /// How a Unix line runs its agent: `exec ` for an ordinary launch, its line
-/// as it was, and from the checked folder (`in_folder`) with automatic
-/// review, whose config was read there. An endpoint launch runs it under
+/// as it was, and from the checked folder (`from_folder`; `launch_line`
+/// enters it) with automatic review, whose config was read there. An
+/// endpoint launch runs it under
 /// `/usr/bin/env -i`, after the login shell's files, with what `KEPT` names that is set and the
 /// adapter's own variables (`set`, its `env` for the launch: the endpoint and
 /// the home); a variable `set` names is not kept, and an empty one is left
@@ -494,17 +549,17 @@ pub(crate) fn in_folder(cwd: &str, env: &str) -> String {
 #[cfg(any(unix, test))]
 pub(crate) fn exec_words(l: &Launch, set: &[(&'static str, String)]) -> Result<String, String> {
     if l.inference.is_none() {
-        return Ok(l.cwd.filter(|_| l.codex_uses_auto_review()).map_or_else(|| "exec ".into(), |cwd| in_folder(cwd, "")));
+        return Ok(l.entered().map_or_else(|| "exec ".into(), |cwd| from_folder(cwd, "")));
     }
-    let cwd = l.cwd.filter(|c| !c.is_empty()).ok_or_else(|| "An endpoint launch starts in its checked folder".to_string())?;
-    let mut w = vec![in_folder(cwd, "/usr/bin/env -i ") + "/usr/bin/env -i"];
+    let cwd = l.entered().ok_or_else(|| "An endpoint launch starts in its checked folder".to_string())?;
+    let mut w = vec![from_folder(cwd, "/usr/bin/env -i ") + "/usr/bin/env -i"];
     // `${N+"N=$N"}`: one word when the variable is set, none when not
     w.extend(KEPT.iter().filter(|n| !set.iter().any(|(s, _)| s == *n)).map(|n| format!("${{{n}+\"{n}=${n}\"}}")));
     w.extend(set.iter().filter(|(_, v)| !v.is_empty()).map(|(n, v)| sh(&format!("{n}={v}"))));
     Ok(w.join(" ") + " ")
 }
 
-/// What starts the program once its folder is entered (`in_folder`): only
+/// What starts the program once its folder is entered (`from_folder`): only
 /// when the process is in the checked folder (`$0`). Claude Code too is held
 /// to it: it changes no folder of its own on a resume
 #[cfg(any(unix, test))]
@@ -665,6 +720,14 @@ impl Launch<'_> {
         self.auto_root.is_some() && self.codex_review == Some(Ok(())) && self.codex_could_auto_review() && self.codex_review_cwd_supported(host_os())
     }
 
+    /// The checked folder this launch's line enters before it starts the
+    /// agent (`launch_line`, `exec_words`): an endpoint session's, and one
+    /// with automatic review
+    #[cfg(any(unix, test))]
+    fn entered(&self) -> Option<&str> {
+        self.cwd.filter(|c| !c.is_empty() && (self.inference.is_some() || self.codex_uses_auto_review()))
+    }
+
     /// Pin the reviewer in both directions. The CLI or the person's config
     /// may otherwise select auto-review for a session outside the root or
     /// above the executor's ceiling. Single-quoted TOML works on Windows.
@@ -783,7 +846,8 @@ pub trait Adapter: Sync {
     /// trimmed task, for an agent that must refuse one)
     #[cfg(any(windows, test))]
     fn windows_line(&self, l: &Launch, task: Option<&str>) -> Result<Vec<String>, String>;
-    /// The command run in the login shell; `base` is the profile's command (D7)
+    /// The command run in the login shell, in the folder `launch_line` enters;
+    /// `base` is the profile's command (D7)
     #[cfg(any(unix, test))]
     fn command_line(&self, base: &str, l: &Launch) -> Result<String, String>;
     /// Files the launch reads, as paths under the config dir. Written before
@@ -2608,7 +2672,19 @@ fn may_fork(agent: &dyn Adapter, l: &Launch) -> Result<(), String> {
     Ok(())
 }
 
-/// The command line run in the login shell (empty for a plain shell).
+/// The whole line a launch runs in the login shell, without the session's
+/// `TMPDIR`, which `harness::session_argv` adds
+#[cfg(any(unix, test))]
+pub fn launch_line(l: &Launch) -> Result<Line, String> {
+    let line = Line::from(command_line(l)?);
+    Ok(match l.entered() {
+        Some(cwd) => line.after(enter(cwd)),
+        None => line,
+    })
+}
+
+/// What a launch's line runs (empty for a plain shell), once `launch_line`
+/// has put it in its folder.
 #[cfg(any(unix, test))]
 pub fn command_line(l: &Launch) -> Result<String, String> {
     let agent = adapters().find(|a| a.id() == l.profile).ok_or_else(|| format!("Unknown profile {}", l.profile))?;
@@ -2772,9 +2848,9 @@ mod tests {
                 let r = Resolved { endpoint: crate::inference::tests::endpoint("e", *api), model: "m".into() };
                 let (settings, mcp) = a.file_names(false, true);
                 let l = Launch { profile: a.id(), exe: "/x/mcr", settings, mcp, inference: Some(&r), home: Some("/h/e home"), cwd: Some("/"), ..Default::default() };
-                let line = command_line(&l).unwrap();
+                let line = launch_line(&l).unwrap().text();
                 let set = a.env(&l);
-                let exec = exec_words(&l, &set).unwrap();
+                let exec = format!("{} && {}", enter("/"), exec_words(&l, &set).unwrap());
                 assert!(line.starts_with(&exec), "{}: the line runs under env -i", a.id());
                 let mut c = std::process::Command::new("/bin/sh");
                 c.arg("-c").arg(format!("{exec}/usr/bin/env")).env_clear().env("PATH", "/usr/bin:/bin").env("HOME", "/real home").env("LANG", "a b\"c'd");
@@ -2970,8 +3046,8 @@ mod tests {
                 let r = Resolved { endpoint: crate::inference::tests::endpoint("e", *api), model: "m".into() };
                 let (settings, mcp) = a.file_names(false, true);
                 let mut l = Launch { profile: a.id(), exe: "/x/mcr", settings, mcp, inference: Some(&r), home: Some("/h/e"), cwd: Some(text), ..Default::default() };
-                let line = command_line(&l).unwrap();
-                let exec = exec_words(&l, &a.env(&l)).unwrap();
+                let line = launch_line(&l).unwrap().text();
+                let exec = format!("{} && {}", enter(text), exec_words(&l, &a.env(&l)).unwrap());
                 let q = sh(text);
                 assert!(line.starts_with(&format!("{{ \\builtin cd -P -- {q} 2>/dev/null || \\command cd -P -- {q}; }} && exec /usr/bin/env -i /bin/sh -c ")), "{}: {line}", a.id());
                 // As a startup file left it: in another folder, with a `cd` of its own
@@ -2991,6 +3067,10 @@ mod tests {
                 let gone = dir.join("gone");
                 let gone_text = gone.to_str().unwrap().to_string();
                 l.cwd = Some(&gone_text);
+                let out = run(&format!("{} && {}", enter(&gone_text), exec_words(&l, &a.env(&l)).unwrap()));
+                assert!(!out.status.success() && out.stdout.is_empty(), "{}", a.id());
+                // Nor does a line without `enter` from another folder
+                l.cwd = Some(text);
                 let out = run(&exec_words(&l, &a.env(&l)).unwrap());
                 assert!(!out.status.success() && out.stdout.is_empty(), "{}", a.id());
                 // Without its folder an endpoint line is not made
