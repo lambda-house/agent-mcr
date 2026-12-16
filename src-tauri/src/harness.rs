@@ -32647,6 +32647,56 @@ mod tests {
         }
     }
 
+    /// MCR-375 with MCR-187: the mark of a request is not `ahead` when the
+    /// title did not ask before it, though a question is open beside the input
+    /// box: it opened under the mark (after the hook, or after a notification
+    /// the hook replaced), or the service restarted and saw no title since.
+    /// The key that answers the request is the mark's one answer, and a line
+    /// typed while the approved tool runs is held
+    #[test]
+    fn a_line_after_the_answer_at_a_codex_request_is_held_beside_a_question() {
+        for order in ["under the hook's mark", "under a notification's", "over a restart"] {
+            for enter in [false, true] {
+                // The app counts on after the answer, or a relaunched one counts anew
+                for anew in [false, true] {
+                    let case = format!("{order}, enter {enter}, anew {anew}");
+                    let dir = tempfile::tempdir().unwrap();
+                    let mut h = hooked_codex(dir.path());
+                    if order == "over a restart" {
+                        Codex(&h).shows(QUESTION);
+                        Codex(&h).title(ASKS[0]);
+                        Codex(&h).title(ASKS[1]);
+                        drop(h);
+                        h = Harness::open(dir.path());
+                        Codex(&h).shows(QUESTION);
+                    } else {
+                        Codex(&h).title(WORKS);
+                    }
+                    let ex = Codex(&h);
+                    if order == "under a notification's" {
+                        h.runner_event(&json!({"event": "notify", "id": "ex", "body": "Approval requested: cargo test"}));
+                    }
+                    ex.hook("PermissionRequest", "cargo test");
+                    if order != "over a restart" {
+                        ex.shows(APPROVAL);
+                    }
+                    ex.title(ASKS[0]);
+                    assert!(!lock(&h.store).sessions["ex"].attention.as_ref().unwrap().ahead, "{case}");
+                    let op = if enter { "operator_input" } else { "operator_draft" };
+                    assert!(!told_codex(&h, op, !enter, !enter), "{case}: the answer is no line");
+                    ex.shows(QUESTION);
+                    ex.title(ASKS[1]);
+                    assert!(told_codex(&h, "operator_draft", true, anew), "{case}");
+                    ex.hook("PostToolUse", "");
+                    std::thread::sleep(Duration::from_millis(5));
+                    ex.title(ASKS[0]);
+                    assert!(lock(&h.store).sessions["ex"].attention.is_none(), "{case}: the mark is gone");
+                    assert!(!ex.typed_into() && lock(&h.store).sessions["ex"].draft, "{case}");
+                }
+            }
+        }
+    }
+
     /// MCR-375 with MCR-187: a line begun within `ANSWER_LEAD_MS` before a
     /// request's mark outlives it, whether the title asked already or not, and
     /// also an Enter that answers the request
