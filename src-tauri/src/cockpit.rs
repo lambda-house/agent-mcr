@@ -881,7 +881,7 @@ fn check_action(path: &str, a: &Action, part: &Part, old: Option<&Part>, who: &W
         web_link(&a.place.url).map(|_| ()).or_else(|why| refuse(&format!("{path}.where.url"), why))?;
     }
     // What each kind may carry follows what a click on it will do (MCR-94).
-    // The click itself is another slice (MCR-97), and must check again
+    // The click checks again (MCR-97)
     let kind = a.kind.as_str();
     let no = |field: &str, value: &str| if value.is_empty() { Ok(()) } else { refuse(&format!("{path}.{field}"), format!("does not go with kind {kind}")) };
     if kind != "typed_word" {

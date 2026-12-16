@@ -2823,9 +2823,6 @@ impl Store {
         Ok(())
     }
 
-    /// A supervisor that is gone leaves its executors independent. The
-    /// relation is never brought back by itself: a restart carries it over to
-    /// the new id (`Harness::restart`), anything else is the operator's to redo.
     /// A need of `session` was closed: the report it was asked with is answered,
     /// as an Enter in that session would have it (MCR-124 S1 review, M1).
     /// Otherwise, with the need gone from `cited`, the report would come back
@@ -2906,6 +2903,9 @@ impl Store {
         }
     }
 
+    /// A supervisor that is gone leaves its executors independent. The
+    /// relation is never brought back by itself: a restart carries it over to
+    /// the new id (`Harness::restart`), anything else is the operator's to redo.
     fn drop_dangling(&mut self) {
         let gone: Vec<String> = self.sessions.iter().filter(|(_, t)| t.supervisor.as_ref().is_some_and(|up| !self.sessions.contains_key(up))).map(|(id, _)| id.clone()).collect();
         for id in gone {
@@ -3517,9 +3517,6 @@ impl Store {
         Some(wait)
     }
 
-    /// Whether `me` may end the session `id` (MCR-46): only an executor it
-    /// started itself with `executor_create`, that still works for it, has no
-    /// executors of its own and is idle with nothing that needs action.
     /// An executor `me` started itself with `executor_create` and that still works for it.
     fn started_by(&self, me: &str, id: &str) -> Result<&Tracked, String> {
         let t = self.sessions.get(id).ok_or_else(|| format!("No session {id}"))?;
@@ -3529,6 +3526,9 @@ impl Store {
         Ok(t)
     }
 
+    /// Whether `me` may end the session `id` (MCR-46): only an executor it
+    /// started itself with `executor_create`, that still works for it, has no
+    /// executors of its own and is idle with nothing that needs action.
     fn may_end(&self, me: &str, id: &str) -> Result<(), String> {
         let t = self.started_by(me, id)?;
         let mut blockers = Vec::new();
@@ -5756,7 +5756,6 @@ thread_local! {
     static NOTIFIED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// What a restart starts in place of a session, recorded before it ends.
 /// Whether a restart continues the session's conversation. Only a bare root
 /// Supervisor of an earlier build moving to its role's other agent starts a
 /// new one (MCR-406). Any other session keeps it, so a role refreshed onto
@@ -5789,6 +5788,7 @@ thread_local! {
     static AGENTS_MISSING: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// What a restart starts in place of a session, recorded before it ends.
 pub struct Resume {
     id: String,
     req: Value,
@@ -6882,10 +6882,6 @@ impl Harness {
         dirs::home_dir().ok_or_else(|| "Home directory unavailable".into())
     }
 
-    /// `pinned`: the agent profile to launch, settled by the caller (a
-    /// restart's pin, an executor's lowered profile). Otherwise `profile` in
-    /// `req` is an adapter id (a bare launch) or an agent profile id, taken
-    /// as it is now (MCR-126 P2). Never profile text from a request.
     /// Whether a session that works for `up` works below a lead that
     /// delivers (MCR-136): `up`, or a session above it short of the root
     /// Supervisor, delivers by its pin. Asked along the whole chain, so the
@@ -6915,6 +6911,10 @@ impl Harness {
             .any(|(_, pin)| pin.is_some_and(|r| crate::profiles::pinned(&self.dir, &r).map_or(true, |l| l.profile.delivers())))
     }
 
+    /// `pinned`: the agent profile to launch, settled by the caller (a
+    /// restart's pin, an executor's lowered profile). Otherwise `profile` in
+    /// `req` is an adapter id (a bare launch) or an agent profile id, taken
+    /// as it is now (MCR-126 P2). Never profile text from a request.
     /// `declared`: the refs the request named (MCR-427), checked and kept with
     /// the sign-in it came in under by its caller, never read from `req` here
     fn create_as(&self, req: &Value, supervisor: bool, pinned: Option<crate::profiles::Launchable>, origin: Origin, declared: &crate::refs::Declared) -> Result<Value, String> {
@@ -8573,9 +8573,6 @@ impl Harness {
         self.session(child)
     }
 
-    /// Waits that ran past their time: first the session's supervisor is
-    /// told (or the root Supervisor), then, after as long again, the operator.
-    /// A timer in the service, so nothing has to poll.
     /// A hold whose line is not on screen (MCR-122): the app counts keys, and
     /// a key that went somewhere else (a menu that no hook reported, a
     /// program in front) stays a "draft" until Enter. For a session whose
@@ -8740,6 +8737,9 @@ impl Harness {
         }
     }
 
+    /// Waits that ran past their time: first the session's supervisor is
+    /// told (or the root Supervisor), then, after as long again, the operator.
+    /// A timer in the service, so nothing has to poll.
     fn escalate_waits(&self) {
         let now = now_ms();
         let due = |w: &Wait| w.cleared == 0 && match w.escalated {
@@ -9031,7 +9031,6 @@ impl Harness {
         json!({ "messages": list, "note": note })
     }
 
-    /// A harness tool called by the hosted session `me` (docs/AGENT_HARNESS_DESIGN.md, "Harness").
     /// The cockpit tools (MCR-95). `me` is the hosted session that calls, by
     /// its process; nobody for the app and for an agent outside the harness,
     /// which read everything and publish nothing. What is published is text
@@ -9076,9 +9075,8 @@ impl Harness {
     }
 
     /// The folder of the session `me` as the store has it, or the runner for a
-    /// session without a record. Read only: no reconciling, which would drop
-    /// the record of a launch going on beside it, and no runner started while
-    /// the operator restarts it (MCR-447)
+    /// session without a record. Read only: no reconciling, and no runner
+    /// started while the operator restarts it (MCR-447)
     fn folder_of(&self, me: &str) -> Result<String, String> {
         let known = lock(&self.store).sessions.get(me).map(|t| t.cwd.clone()).filter(|cwd| !cwd.is_empty());
         if let Some(cwd) = known {
@@ -9259,7 +9257,8 @@ impl Harness {
         self.agent_tool_at(me, name, args, &self.enter(), &mut Vec::new())
     }
 
-    /// An agent's tool call; `under`: the sign-in (`work::identity`) when it
+    /// A harness tool called by the hosted session `me` (docs/AGENT_HARNESS_DESIGN.md, "Harness");
+    /// `under`: the sign-in (`work::identity`) when it
     /// came in, taken before any lookup it waits for, which the refs it names
     /// are kept with (MCR-427, review r2 P2-2). `taken` gets the ids of the
     /// messages a wait (`listen`, `ask` with `wait`) marked read for its
@@ -9898,8 +9897,6 @@ impl Harness {
         }
     }
 
-    /// The sign-in there is now (`work::identity`), which refs declared now
-    /// are kept with (MCR-427): an atomic number, no lock of memory's state
     /// The sign-in as a request comes in at one of the service's entrances:
     /// the control socket (`handle`), the agent bridge (`agent`) and the
     /// supervisor bridge (`supervise`), each as it reads the frame, before
@@ -9911,6 +9908,8 @@ impl Harness {
         crate::refs::Entered::at_door(self.sign_in())
     }
 
+    /// The sign-in there is now (`work::identity`), which refs declared now
+    /// are kept with (MCR-427): an atomic number, no lock of memory's state
     fn sign_in(&self) -> String {
         crate::work::identity(self.memory.sign_in_number())
     }
@@ -11680,12 +11679,6 @@ impl slack::Host for Harness {
     }
 }
 
-/// A prompt an agent reads as a request. An agent's input box treats a first
-/// `!` as a shell command, `#` as a note to keep and `/` as a command of its
-/// own or of the folder's: none of them passes its permission prompts.
-/// Whether an inbox notice may be typed now. A session with state tracking
-/// takes it when idle (or, before its first report, at its input box); one
-/// without (Antigravity, OpenCode, Pi) only when `at_prompt` sees the input box.
 /// Whether `nudge` has to read the session's screen to decide: only where the
 /// screen is what tells (`notice_ready`) and the adapter knows the input box.
 fn reads_screen(untracked: bool, unsure: bool, sees_prompt: bool) -> bool {
@@ -11713,6 +11706,9 @@ fn held(tracked: &Tracked, now: u64) -> bool {
     tracked.draft || now.saturating_sub(tracked.typed) < DRAFT_QUIET_MS
 }
 
+/// Whether an inbox notice may be typed now. A session with state tracking
+/// takes it when idle (or, before its first report, at its input box); one
+/// without (Antigravity, OpenCode, Pi) only when `at_prompt` sees the input box.
 fn notice_ready(untracked: bool, unsure: bool, at_prompt: bool, state: &str) -> bool {
     if untracked {
         at_prompt
@@ -11781,6 +11777,9 @@ fn without_summaries(mut out: Value) -> Value {
     out
 }
 
+/// A prompt an agent reads as a request. An agent's input box treats a first
+/// `!` as a shell command, `#` as a note to keep and `/` as a command of its
+/// own or of the folder's: none of them passes its permission prompts.
 fn plain_prompt(text: &str) -> Result<(), String> {
     let clean: String = text.chars().filter(|c| *c != '\x1b').collect();
     match clean.trim_start().chars().next() {
@@ -18798,7 +18797,7 @@ mod tests {
 
         // What is refused before a branch is made starts nothing and leaves nothing: no session, no checkout, no branch
         // The session the runner no longer lists is left out of the count: a later read of the runner's
-        // list drops its record (`keep_listed`, older than MCR-233), which this test neither needs nor asserts
+        // list drops its record (`keep_listed_of`, older than MCR-233), which this test neither needs nor asserts
         let others = || lock(&h.store).sessions.keys().filter(|id| *id != fifth_id).count();
         let (sessions, spawns) = (others(), lock(&spawned).len());
         for (branch, from, why) in [("lane", Some("no-such-base"), "Git:"), ("a..b", None, "Invalid worktree branch name"), ("-x", None, "Invalid worktree branch name"), ("main", None, "cannot also be its base"), ("lane", Some("--upload-pack=x"), "Invalid worktree revision")] {

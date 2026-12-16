@@ -1,5 +1,5 @@
 //! The Work pane's reads (MCR-426): one work-graph project of teob memory,
-//! read for the app through the service's own sign-in (`Memory::read_for_app`).
+//! read for the app through the service's own sign-in (`Memory::read_for_app_under`).
 //! Read only: no tool that writes is ever called from here.
 //!
 //! The memory is the service's own choice, `DEFAULT_MEMORY`: the page names
@@ -37,7 +37,7 @@ const FRESH: Duration = Duration::from_secs(30);
 const AFTER_FAIL: Duration = Duration::from_secs(10);
 /// Each read is answered inside the control client's ten seconds
 /// (`runner::CONTROL_WAIT`), connections included: no request to memory starts
-/// after `WAIT` (`RemoteMcp::signed`, `within`), and one that started outlasts
+/// after `WAIT` (`RemoteMcp::signed_under`, `within`), and one that started outlasts
 /// it by a connection's time at most (`CONNECT_LIVE`, 4 s), so 5 s + 4 s < 10 s
 const WAIT: Duration = if cfg!(test) { Duration::from_secs(2) } else { WAIT_LIVE };
 const WAIT_LIVE: Duration = Duration::from_secs(5);
@@ -49,7 +49,7 @@ const MAX_ITEMS: usize = 1000;
 const KEPT: usize = 16;
 /// What a row shows of an item; a body never goes to the app with the list
 const ROW: [&str; 8] = ["id", "title", "kind", "status", "disposition", "source", "outcome", "superseded_by"];
-/// The gate kinds of the work graph (`GateCondition`); another is shown as `other`
+/// The gate kinds of the work graph (`GateCondition`); an answer with another is refused
 const GATES: [&str; 4] = ["Webhook", "Timer", "Approval", "Poll"];
 const TEXT_MAX: usize = 500;
 const LABELS_MAX: usize = 40;

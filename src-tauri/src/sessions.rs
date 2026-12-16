@@ -1083,8 +1083,8 @@ impl Indexed {
     /// `usageMetadata` on the assistant record, tool results as their own
     /// record. One record per response, deduplicated by its uuid; subagent
     /// responses are not written to the chat file (only to its telemetry),
-    /// so every response here is the main conversation's. No compaction
-    /// record is known, so none is counted; the cache lifetime is not
+    /// so every response here is the main conversation's. A compaction is
+    /// the `system` record `chat_compression`; the cache lifetime is not
     /// recorded, so a cold wakeup is a response after a pause (as Codex's)
     fn qwen_row(&mut self, r: &Value) {
         let at = r["timestamp"].as_str().unwrap_or("");

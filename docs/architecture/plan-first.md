@@ -43,7 +43,7 @@ The plan is the tool's input, so it may hold a command line or a password in a s
 
 **Rules**
 - Its text stays in memory: never in the state file (`saved` writes `PLAN_UNSAVED`), a mark, a notification, an inbox message or a log. Writing it "as the agent's message" was tried, and a review found a plain password on disk.
-- `reports_list` gives a session the row without the text (`PLAN_LISTED`): what a tool returns goes into the reader's transcript, which is on disk and indexed. Only the operator's Board shows it.
+- `reports_list` gives a session the row without the text (`PLAN_LISTED`): what a tool returns goes into the reader's transcript, on disk and indexed. Only the Board shows it, and the terminal, to a session that may read it.
 - The hook process does the trimming: it reads no path the payload names, asks `looks_secret` of the whole text before it cuts (a credential split by the cut would leave its start), and says what it left out (`plan_cut`, `plan_withheld`), since the service can't tell.
 
 ## On the Board

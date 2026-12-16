@@ -286,7 +286,6 @@ export interface AgentProfileChoice {
   deliversWithoutAsking?: boolean;
 }
 
-/** What the tooltip says of a profile that pushes and merges without the operator's prompt (MCR-251, owner's decision 17755) */
 /**
  * What to do about a harness service of an earlier build (MCR-406 review r19). The app restarts one of its
  * own once when it opens; Background processes says why it did not (another copy of the app, a failed
@@ -294,6 +293,7 @@ export interface AgentProfileChoice {
  */
 export const LEGACY_SERVICE_HINT = 'Settings → Harnesses → Background processes says why it was not updated; quitting Agent MCR and opening it again tries once more.';
 
+/** What the tooltip says of a profile that pushes and merges without the operator's prompt (MCR-251, owner's decision 17755) */
 export const DELIVERS_WITHOUT_ASKING = 'Pushes branches and merges pull requests without asking.';
 
 /** A profile's name in a start menu: its label from roles.yaml, else its id */
@@ -1267,8 +1267,8 @@ export function sessionReference(h: Hosted, titles: Record<string, string> = {})
   return `mcr:${h.id} '${name}'`;
 }
 
-/** A session whose agent can be ended and started again on the same conversation. */
 /**
+ * Whether a session can be ended and started again on its conversation.
  * Restart is for an agent, and for the Supervisor whatever it runs on: a bare
  * Supervisor of an earlier build (on Pi, say) restarts as its role (MCR-406).
  * Not under an older service that outlived the update (`legacyService`): its
