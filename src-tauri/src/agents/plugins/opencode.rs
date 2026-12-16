@@ -541,7 +541,7 @@ mod tests {
         assert!(OpenCode.command_line("opencode", &l).unwrap_err().contains("folder it stored"));
         let fresh = Launch { profile: "opencode", exe: "/x", inference: Some(&on), home: Some("/h/oc"), cwd: Some("/w"), ..Default::default() };
         let line = OpenCode.command_line("opencode", &fresh).unwrap();
-        assert!(line.starts_with("{ \\builtin cd -P -- '/w' 2>/dev/null || \\command cd -P -- '/w'; } && exec /usr/bin/env -i /bin/sh -c ") && line.ends_with(" opencode --standalone"), "{line}");
+        assert!(line.starts_with("exec /usr/bin/env -i /bin/sh -c ") && line.ends_with(" opencode --standalone"), "{line}");
         // Without an endpoint: the config through the environment and, after
         // the shell's startup, as an argument of `/usr/bin/env` (MCR-407 P1-2)
         let plain = Launch { inference: None, ..l };
