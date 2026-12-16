@@ -47,7 +47,7 @@ On macOS a workspace-write session under a root runs in the permission profile `
 - Sockets only below `CODEX_SOCKETS` (`/private/tmp/agent-mcr-sockets`). The others in `/tmp` and `$TMPDIR` (a browser's, an agent daemon's, a JVM's) are ways out of the sandbox.
 - Set `allow_local_binding` and both `dangerously_*` switches on the command line, also when false, so no lower config layer sets them.
 - The proxy gets no allowed domain. Anything outside, `git push` and `gh` included, is refused there and goes on to whoever reviews.
-- Writable besides that: the build caches of `CODEX_CACHES` (MCR-205). The owner accepts that each holds code later builds run outside any sandbox (17519). What would change every build stays closed (`CODEX_CACHES_CLOSED`), and the check proves it. `~/.cache` and `~/.npm` aren't granted: nothing needed them.
+- Writable besides that: the build caches of `CODEX_CACHES` (MCR-205). The owner accepts that each holds code later builds run outside any sandbox (17632). What would change every build stays closed (`CODEX_CACHES_CLOSED`), and the check proves it. `~/.cache` and `~/.npm` aren't granted: nothing needed them.
 
 **TCP ports go with the firewall** (owner, 25 Nov 2026, 17284)
 - Seatbelt can allow listening only on every address, and its `localhost` rule doesn't stop an accepted connection: a listener in the profile answered on the Mac's network addresses. The owner accepts that, with the macOS firewall as the mitigation.
