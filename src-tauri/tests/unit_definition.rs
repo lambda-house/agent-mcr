@@ -1,0 +1,58 @@
+//! The unit definition (MCR-501) against the files the app ships. The app
+//! does not use the module yet, so it is compiled here, which also runs its
+//! own tests. When `main.rs` gains `mod units`, this file can go.
+
+#[path = "../src/secret_shape.rs"]
+mod secret_shape;
+#[path = "../src/units/definition.rs"]
+mod definition;
+
+use definition::{Action, Definition, LocalRole, ReviewSession, FEATURE_DELIVERY};
+use serde_yaml::Value;
+
+#[test]
+fn the_shipped_unit_is_the_agreed_pilot() {
+    let unit = Definition::parse(FEATURE_DELIVERY).unwrap().spec;
+    let roles: Vec<_> = unit.members.iter().map(|(id, m)| (id.as_str(), m.role.as_str(), m.max_sessions)).collect();
+    assert_eq!(roles, [("supervisor", "lead", 1), ("engineer", "implementer", 3), ("validator", "validator-claude", 1), ("evaluator", "evaluator-claude", 1)]);
+    assert_eq!((unit.delivery.max_rounds, unit.delivery.review_session), (4, ReviewSession::FreshPerHead));
+    let who = |action| unit.members.iter().filter(|(_, m)| m.requests.contains(&action)).map(|(id, _)| id.as_str()).collect::<Vec<_>>();
+    assert_eq!((who(Action::PushBranch), who(Action::MergePr)), (vec!["engineer"], vec!["supervisor"]));
+}
+
+#[test]
+fn an_export_reads_back_the_same() {
+    let unit = Definition::parse(FEATURE_DELIVERY).unwrap();
+    let text = unit.to_yaml().unwrap();
+    let again = Definition::parse(&text).unwrap();
+    assert_eq!(again, unit);
+    assert_eq!(again.to_yaml().unwrap(), text);
+    // What cannot be read back is not exported
+    let mut broken = unit;
+    broken.metadata.name = "No Name".into();
+    assert!(broken.to_yaml().is_err());
+}
+
+#[test]
+fn roles_are_looked_up_in_the_local_file() {
+    let seed: Value = serde_yaml::from_str(include_str!("../src/roles-seed.yaml")).unwrap();
+    let find = |name: &str| {
+        let role = seed["roles"].get(name)?;
+        Some(LocalRole { agent: role["agent"].as_str()?, rules: role["rules"].as_str(), scratch_worktree: role["permissions"]["worktree"] == "scratch" })
+    };
+    let mut unit = Definition::parse(FEATURE_DELIVERY).unwrap().spec;
+
+    // Whatever the seed offers as evaluator, it has the other three
+    let faults = unit.check_roles(find).unwrap();
+    assert!(faults.iter().all(|f| f.starts_with("members.evaluator.")), "{faults:?}");
+    // A role that is not there is named
+    let without = |name: &str| (name != "evaluator-claude").then(|| find(name)).flatten();
+    assert_eq!(unit.check_roles(without).unwrap(), ["members.evaluator.role: evaluator-claude: there is no such role"]);
+
+    unit.members["evaluator"].role = "lead".into();
+    unit.members["validator"].role = "implementer".into();
+    unit.members["engineer"].role = "implementer-codex".into();
+    let faults = unit.check_roles(find).unwrap();
+    assert_eq!(faults.len(), 3, "{faults:?}");
+    assert!(faults[0].contains("runs on codex") && faults[1].contains("rules of a validator") && faults[2].contains("neither builds"), "{faults:?}");
+}

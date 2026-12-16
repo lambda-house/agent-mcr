@@ -1,0 +1,101 @@
+# Feature delivery: one issue from a clear scope to a merged and tested change.
+# This file asks for rights; only an approval on your installation gives them.
+apiVersion: agent-mcr/v1alpha1
+kind: Unit
+metadata:
+  name: feature-delivery
+spec:
+  label: Feature delivery
+  summary: A lead directs engineers on one issue; an independent validator reviews each head and tests the deployed build
+  agent: claude
+  inputs: [issue, repository, base, local-build, ci-environment]  # bound on each installation
+
+  members:
+    supervisor:
+      role: lead                  # a role of your roles.yaml
+      activation: run-start
+      max_sessions: 1
+      skills: [supervise]
+      requests: [assign-work, request-review, read-diff, read-ci, inspect-deployment, file-followup, merge-pr]
+    engineer:
+      role: implementer
+      activation: on-demand       # the supervisor starts one to three
+      max_sessions: 3
+      skills: [implement]
+      requests: [edit-worktree, build, test, read-ci, push-branch, open-pr, update-pr]
+    validator:
+      role: validator-claude
+      activation: harness         # never started by the sessions it reviews
+      max_sessions: 1             # at once; each new head has a new session
+      skills: [verify]
+      requests: [read-diff, read-ci, run-checks, inspect-deployment, test-ci-environment, post-verdict]
+    evaluator:
+      role: evaluator-claude
+      activation: run-end
+      max_sessions: 1
+      skills: [evaluate]
+      requests: [read-usage, read-run-outcomes, post-evaluation]
+
+  relations:
+    - { from: supervisor, type: directs, to: [engineer] }
+    - { from: validator, type: reviews, to: [supervisor, engineer] }
+    - { from: evaluator, type: observes, to: [supervisor, engineer, validator] }
+
+  delivery:
+    rights: delegated             # the operator's own rights, never more
+    scope: assigned-issue-in-bound-repository
+    push_after: build-and-tests   # both passed on the exact commit pushed
+    merge: merge
+    bar: no-p1-p2
+    followups: file               # each P3 left is a linked issue before the merge
+    ci: all
+    max_rounds: 4                 # counted over the run, the first verdict included
+    at_max_rounds: ask-operator
+    review_session: fresh-per-head  # same role, one at a time, handed the earlier findings
+    evidence: per-head            # a new head needs a new verdict and new checks
+    complete_after: deployed-tests
+
+  skills:
+    supervise:
+      description: Direct one issue from scope to a tested deployment
+      text: |
+        Clarify scope and acceptance criteria, then assign full-stack work.
+        Route every change through a pull request.
+        Ask for a review of each new head. Hand the new validator the earlier
+        findings and the commit that fixes each one.
+        Return every P1 and P2 finding for a fix.
+        File and link an issue for every P3 that remains.
+        Before the merge, check that the verdict and CI are for the current head.
+        If the last review round still needs changes, stop and send the operator
+        the open findings, the fixes tried and the decision needed.
+        Close the issue only after the deployed build passed its tests.
+        Report the commit, the follow-ups and the test results.
+    implement:
+      description: Build, test and push one assigned branch
+      text: |
+        Build and test the exact commit you will push.
+        When both pass, push the assigned branch and open or update its pull request.
+        Tell the supervisor which commit is ready for review.
+        After a finding, fix it, then build, test and push again without asking.
+        Tell the supervisor which commit fixes which finding.
+    verify:
+      description: Review each head, then test the deployed build
+      text: |
+        Check out the exact pull request head in your own scratch worktree.
+        Test it against the requirements and review the diff.
+        If you were handed earlier findings, check that each one is fixed, then
+        review the whole head: an earlier verdict does not carry over.
+        Report both results and class each finding as P1, P2 or P3, so that the
+        validator of the next head can start from them.
+        If your head is the one merged, check that the deployed build is the
+        merge commit.
+        Run the smoke, acceptance and regression tests against it.
+        Report the deployment, the results and what you could not check.
+    evaluate:
+      description: Report on the run after it ended
+      text: |
+        Read the usage and the outcomes of the run; change nothing.
+        Break down the available costs by session and task.
+        Keep estimates and missing data apart from what was measured.
+        Assess the models, effort, skills, tools and context used.
+        Post one evaluation report.
