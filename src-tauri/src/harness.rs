@@ -5420,7 +5420,8 @@ pub struct Harness {
     /// one extra request each; MCR-383)
     look_tried: Mutex<BTreeMap<String, u64>>,
     /// Sessions whose title asked when it was last seen (`Adapter::title_asks`),
-    /// and whether no prompt was marked then. Gone as soon as the title stops,
+    /// and whether no prompt was marked then. Not stored: after a restart the
+    /// next look fills it. Gone as soon as the title stops,
     /// whatever is marked: one left from an answered prompt took the next
     /// one's mark back before its dialog was drawn (MCR-187)
     titled: Mutex<BTreeMap<String, bool>>,
@@ -25242,6 +25243,115 @@ mod tests {
         // The turn's end still ends it
         h.hook("ex", "codex-notify", &json!({"type": "agent-turn-complete", "thread-id": "T", "top-level": true}));
         assert_eq!(lock(&h.store).sessions["ex"].state, "idle");
+    }
+
+    /// MCR-187 and MCR-518: while the reviewer may decide, a tool that ran
+    /// marks nothing, whatever the title says, and a mark the title brought
+    /// goes with the title.
+    #[test]
+    fn a_tool_under_automatic_review_leaves_no_mark_that_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = hooked_codex(dir.path());
+        h.update(|s| s.sessions.get_mut("ex").unwrap().codex_auto_review = true);
+        let ex = Codex(&h);
+        ex.hook("PermissionRequest", "git fetch");
+        ex.title(WORKS);
+        ex.hook("PostToolUse", "");
+        assert_eq!(ex.seen(), codex_at("working", false, 0));
+        // The title asked at the last look and the mark is gone already: the tool sets none
+        ex.title(ASKS[0]);
+        h.update(|s| {
+            let t = s.sessions.get_mut("ex").unwrap();
+            (t.attention, t.state) = (None, "working".into());
+        });
+        ex.hook("PostToolUse", "");
+        assert_eq!(ex.seen(), codex_at("working", false, 1));
+        // A mark stands, a tool runs beside it, the reviewer or the operator decides
+        ex.title(ASKS[1]);
+        ex.hook("PostToolUse", "");
+        assert_eq!(ex.seen(), codex_at("waiting", true, 2));
+        // By the title's event, or by the timer where that was missed
+        h.look("ex", WORKS, Some(now_ms()));
+        assert_eq!(ex.seen(), codex_at("working", false, 2));
+        ex.hook("PostToolUse", "");
+        assert_eq!(ex.seen(), codex_at("working", false, 2));
+    }
+
+    /// MCR-187: the service starts again while a prompt stands. The hook's
+    /// mark is in the store, what the title said is not.
+    #[test]
+    fn a_codex_prompt_outlives_a_restart_of_the_service() {
+        let started_again = |titles: &[&str]| {
+            let dir = tempfile::tempdir().unwrap();
+            let h = hooked_codex(dir.path());
+            Codex(&h).hook("PermissionRequest", "git fetch");
+            Codex(&h).title(ASKS[0]);
+            drop(h);
+            let h = Harness::open(dir.path());
+            for title in titles {
+                h.look("ex", title, Some(now_ms()));
+            }
+            (dir, h)
+        };
+        // One look was made since: as without a restart
+        let (_dir, h) = started_again(&[ASKS[0]]);
+        Codex(&h).hook("PostToolUse", "");
+        assert_eq!(Codex(&h).seen().0, "waiting");
+        Codex(&h).title(WORKS);
+        assert_eq!(Codex(&h).seen().0, "working");
+        // None yet: the tool takes the mark, the title brings it back and it is told again
+        let (_dir, h) = started_again(&[]);
+        let told = Codex(&h).seen().3;
+        Codex(&h).hook("PostToolUse", "");
+        assert_eq!(Codex(&h).seen().0, "working");
+        Codex(&h).title(ASKS[1]);
+        h.look("ex", ASKS[1], Some(now_ms()));
+        let seen = Codex(&h).seen();
+        assert_eq!((seen.0.as_str(), seen.1, seen.3), ("waiting", true, told + 1));
+        // Answered while no service looked: a title that never asked proves
+        // nothing, so the mark stays until the approved tool or the turn's end says so
+        for (event, payload, then) in [
+            (crate::agents::CODEX_HOOK, json!({"hook_event_name": "PostToolUse", "session_id": "T"}), "working"),
+            (crate::agents::CODEX_HOOK, json!({"hook_event_name": "UserPromptSubmit", "session_id": "T"}), "working"),
+            ("codex-notify", json!({"type": "agent-turn-complete", "thread-id": "T"}), "idle"),
+        ] {
+            let (_dir, h) = started_again(&[WORKS, WORKS]);
+            assert_eq!(Codex(&h).seen().0, "waiting");
+            h.hook("ex", event, &payload);
+            let seen = Codex(&h).seen();
+            assert_eq!((seen.0.as_str(), seen.1), (then, false));
+        }
+    }
+
+    /// MCR-187: the approved tool reports before the title changes. Until it
+    /// does the session waits on: nothing is typed into it, and the
+    /// operator's next line is counted as soon as the mark is gone.
+    #[test]
+    fn a_codex_mark_that_waits_for_its_title_types_nothing_and_keeps_the_operators_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = hooked_codex(dir.path());
+        let ex = Codex(&h);
+        *lock(&h.typed) = Some(Vec::new());
+        let key = || h.control(&json!({"op": "operator_draft", "id": "ex", "draft": true})).unwrap()["draft"] == true;
+        // The supervisor's notice is typed into its own terminal
+        let typed_here = || typed_so_far(&h).into_iter().filter(|(id, _)| id == "ex").collect::<Vec<_>>();
+        ex.hook("PermissionRequest", "git fetch");
+        ex.title(ASKS[0]);
+        h.update(|s| s.add_task_for_test("ex", "next"));
+        assert!(!key(), "the key that answers is no line");
+        ex.hook("PostToolUse", "");
+        h.pump("ex");
+        assert_eq!(ex.seen().0, "waiting");
+        assert!(typed_here().is_empty() && !key());
+        // The title's event was missed: the timer's look ends it
+        h.look("ex", WORKS, Some(now_ms()));
+        assert_eq!(ex.seen(), codex_at("working", false, 1));
+        // The operator types on, and the turn's end types nothing into that line
+        assert!(key());
+        h.hook("ex", "codex-notify", &json!({"type": "agent-turn-complete", "thread-id": "T", "top-level": true}));
+        assert_eq!(lock(&h.store).sessions["ex"].state, "idle");
+        h.pump("ex");
+        assert!(typed_here().is_empty());
     }
 
     /// What `look` left to the hooks before MCR-187 stays so: where they work

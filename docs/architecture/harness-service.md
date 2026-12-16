@@ -19,14 +19,14 @@ Related: [sequence-numbers.md](sequence-numbers.md) (the order of changes, when 
 **Reading the terminal (`look`, MCR-71)**
 - `look` is for what no hook reports: Codex's `notify` says nothing of an approval request, and nothing at all before the first turn ends.
 - A mark is taken back only when that mark made the session wait, and the session returns to `Attention.was`, never blindly to `working`: an idle session would never get its queued tasks.
-- What Codex announced itself is taken back by the title only when the title was seen asking while that mark stood (`titled`). A title that never asks proves nothing, and D6 must keep holding.
+- What Codex announced itself is taken back by the title only when it asked at the look before (`titled`). A title that never asks proves nothing, and D6 must keep holding.
 - Rejected: making Codex announce always (`tui.notification_condition`). It then announces every turn end too.
 
 **Codex's own hooks (MCR-74)**
 - Off by default. `harness_codex_hooks` turns them on after a native dialog (owner, 18 Nov 2026); no MCP tool may set it.
 - No `Stop` hook: `notify` reports the turn end and needs no trust, and a turn end reported twice would clear a report as if the operator had answered it.
 - `SessionStart` gives the conversation id and nothing else: it doesn't make the session idle, so no task is typed on it.
-- With its own hooks (`Tracked.own_hooks`), `look` raises nothing but still takes a mark back: a refused request has no hook. A session under `codex_auto_review` drops `PermissionRequest` and is still read (MCR-518, [auto-mode.md](auto-mode.md)).
+- With its own hooks (`Tracked.own_hooks`), `look` raises a mark only if the title asks at two looks with none up: a report can be lost, a title stale. It takes one back: a refused request has no hook. While the title asks, `PostToolUse` takes none: it can be a parallel tool's (MCR-187). A session under `codex_auto_review` drops `PermissionRequest` and is still read (MCR-518, [auto-mode.md](auto-mode.md)).
 
 ## The operator's unsent line: `held` and drafts
 
