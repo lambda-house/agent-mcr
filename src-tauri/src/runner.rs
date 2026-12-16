@@ -3207,7 +3207,16 @@ mod tests {
         control
             .call(json!({"op": "spawn", "id": "cmd", "argv": ["cmd.exe", "/k"], "cwd": cwd, "cols": 80, "rows": 24}))
             .unwrap();
-        let (mut out, _w) = open_stream(&socket, json!({"op": "attach", "id": "cmd"})).unwrap();
+        // No read here may wait for good (MCR-450: it once hung for over 5 minutes). The handshake
+        // has no time limit of its own, so it runs on a thread; `read_until` sees its deadline only
+        // when a read returns.
+        let (opened, stream) = std::sync::mpsc::channel();
+        let attached = socket.clone();
+        std::thread::spawn(move || {
+            let _ = opened.send(open_stream(&attached, json!({"op": "attach", "id": "cmd"})));
+        });
+        let (mut out, _w) = stream.recv_timeout(Duration::from_secs(10)).expect("the runner did not answer the attach").unwrap();
+        out.get_ref().set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         control.call(json!({"op": "write", "id": "cmd", "data": "echo typed by the service\r\n"})).unwrap();
         read_until(&mut out, "typed by the service");
         control.call(json!({"op": "resize", "id": "cmd", "cols": 120, "rows": 40})).unwrap();
@@ -3216,7 +3225,6 @@ mod tests {
         control.call(json!({"op": "write", "id": "cmd", "data": "powershell -NoProfile -Command \"$p = Start-Process -PassThru -WindowStyle Hidden powershell '-NoProfile -Command Start-Sleep 120'; Write-Output ('PID' + '=' + $p.Id)\"\r\n"})).unwrap();
         // ConPTY can put the line after escape sequences on the same row, so look
         // for PID= anywhere, and take the number only once a non-digit ends it.
-        out.get_ref().set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         let mut seen = Vec::new();
         let mut buf = [0u8; 4096];
         // PowerShell's cold start alone took more than 10 s on a slow GitHub machine (MCR-450).
