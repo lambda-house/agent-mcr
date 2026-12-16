@@ -1,5 +1,25 @@
 # Slack
 
-#### Slack connector (slack.rs, D14)
+## Slack connector (`slack.rs`, D14)
 
-Slack connector (`slack.rs`, decision D14, epic MCR-26; design and its "What is built" table in `docs/AGENT_HARNESS_DESIGN.md`): part of the harness service, never of the runner or the app. It holds one Socket Mode connection (`tungstenite`) and calls Slack's Web API with form POSTs (`ureq`). The bot and app-level tokens live only in the system's secret store (`Vault`, see `vault.rs` under Memory server; service `cc.lambdahouse.agent-mcr.slack`): never put them in `slack-state.json`, a status, a tool result, a log line or the audit. `slack-state.json` holds the connection record, channel policies, received messages, posts and the audit; every change is written before it is acted on. Invariants, each with a test in `slack.rs`: a message reaches a session only from a sender on the channel's list, once, as inbox data (`Message.slack`), never typed into a terminal; a post is sent only in state `approved` with `allowed_by` set, by the channel's policy, the app (`slack_decide`) or a Slack button pressed by the recorded operator for the stored text hash; a post is sent at most once (`sending` → `unknown` → looked up in the channel's history, never retried); agent text is escaped and shown in `plain_text` blocks or with `verbatim: true`, so it mentions nobody. Only `control` (the app) changes policies or decides; the supervisor has `slack_status` and nothing else. Approval in Slack is off at connect (owner's decision of 2026-11-18): only the operator's switch (`set_slack_approval`, after a native dialog) turns it on, and a stored connection keeps its setting. The app's commands (`slack_*` in `harness_commands.rs`) ask in a native dialog before connecting, before a policy that posts without approval, and before another person's messages may reach an agent. A bot token the vault cannot read is `Fail::Vault`, never a refusal by Slack, and changes no stored outcome (review c17406): `send` reads the token before it marks a post `sending`, so the post stays `approved`; an approval DM is tried again after 30 s; `settle` leaves an `unknown` post as it is; and the listener looks every `LOOK_EVERY` (30 s), by the clock at every pass of its loop and so also while frames keep coming, whether the app token can still be read, and otherwise ends the connection as `Stop::Unreadable`, so the link shows `unreadable` and the panel offers Unlock keyring. `Slack` talks to the rest of the service through the `Host` trait and to Slack through `Web` (whose `socket` gives the listener its WebSocket as `Frames`), both faked in tests; `SlackView.tsx` is the panel. The app manifest for the Slack app is `docs/slack-app-manifest.yaml`.
+Part of the harness service, never of the runner or the app. It holds one Socket Mode connection and calls Slack's Web API. The design and what is built: "Slack connector" in `docs/AGENT_HARNESS_DESIGN.md`. The Slack app's manifest: `docs/slack-app-manifest.yaml`. The page's panel: `SlackView.tsx`.
+
+### Rules that must hold
+
+- The bot and app-level tokens live only in the system's secret store (`Vault`, see [memory.md](memory.md)). Never put them in `slack-state.json`, a status, a tool result, a log line or the audit.
+- Every change is written to `slack-state.json` before it is acted on. While a write fails, nothing is sent, delivered or acknowledged: a restart would act on the older file again.
+- A message reaches a session only from a sender on the channel's list, once, as inbox data (`Message.slack`). It is never typed into a terminal.
+- A post goes out only in the state `approved` with `allowed_by` set: by the channel's policy, by the app (`slack_decide`), or by a Slack button that the recorded operator pressed for the stored hash of that text.
+- A post is sent at most once. An unanswered call leaves it `unknown`; it is then looked up in the channel's history and never sent again.
+- What an agent wrote is escaped and shown without parsing (`plain_text` blocks or `verbatim: true`), so it mentions nobody.
+- Only the app, over `control`, changes policies or decides. Sessions ask through the `slack_*` tools; the Supervisor has only `slack_status`.
+- The app asks in a native dialog before it connects, before a policy that posts without approval, and before another person's messages may reach an agent.
+
+### Decisions
+
+- Approval in Slack is off at connect (owner, 18 Nov 2026). Only the operator's switch turns it on, after a native dialog; a stored connection keeps its setting.
+
+### A vault that can't be read
+
+- It is `Fail::Vault`, never a refusal by Slack, and changes no stored outcome. `send` reads the token before it marks a post `sending`, so the post stays `approved`.
+- The listener looks every `LOOK_EVERY` whether the app token can still be read, also while frames keep coming. If not, it ends the connection (`Stop::Unreadable`) and the panel offers to unlock the keyring. Otherwise the link would look connected while nothing can go out.

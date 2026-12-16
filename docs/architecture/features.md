@@ -1,86 +1,55 @@
 # Features and updates
 
-#### Feature channels (features.rs)
+## Feature channels
 
-Feature channels (owner's decisions of 10 Dec 2026). `docs/FEATURES.md` gives each feature's stage and channel.
+### What it does
 
-**The model.** `features.rs` lists every feature that is not stable (`FEATURES`: id, `Channel` Beta or Alpha, label, summary).
-- A stable feature has no entry and is always on.
-- The person's choice is kept in `features.json` in the config dir: `{"preset": "stable"|"beta"|"alpha", "on": {"<id>": bool}}`.
-- The reader is lenient: a file that is not an object, a part it cannot read, or an unknown id counts as no choice.
-- Reads go through `read_capped`: never through a link, the opened handle checked again, at most the cap read from it. `features.json` is capped at 64 KiB, the features' own state files at 64 MiB, since Slack keeps its history there.
-- `features::set` merges into what is there in one write, so a later build's keys stay, and writes with `atomic_write`. One `set` runs at a time (a lock around the whole read-modify-write), and it answers the status read before the lock is let go. The page sends its writes one after another, so answers arrive in the order of the writes. A file that is there but cannot be read is never written over, and a write larger than the reader's cap is not made: `set` refuses and says so.
-- `onlyIfUnset` applies a change only while the kept file has no preset, checked under the lock, and never over a switch the person set. The welcome card's writes use it, so a page that read an older status can never undo a newer choice.
-- `pending: true` beside a preset: a new install whose card has not asked yet. Its preset holds, but `chosen` stays false.
+- `features.rs` lists every feature that is not stable (`FEATURES`), each on the Beta or the Alpha channel. The person picks a preset, and may switch a feature by itself (owner, 10 Dec 2026). A stable feature has no entry and is always on.
+- `docs/FEATURES.md` gives each feature's stage, channel and gate points: keep it in step.
+- The choice is in `features.json` in the config dir. `features_status` and `features_set` run in the app process; the service never reads the file.
 
-**How a feature resolves** (`resolve`, pure):
-1. A feature in use is on.
-2. Otherwise the person's own switch wins.
-3. Otherwise the preset decides (`channel <= preset`).
-4. An install that never chose (`preset` absent) counts as Beta, with delivering leads on, which is what every install had before channels.
-5. A readable `{"supervision": false}` in `previews.json` (MCR-251) still turns supervision off. Nothing writes that file.
+### Offers, not allows
 
-"In use" (`used`, one feature at a time; `on` reads only the asked feature's state, so supervision never parses Slack's history) comes from each feature's own state:
-- `memory-state.json` `on`, or a 0.2.0 file without the switch;
-- `slack-state.json` `enabled`;
-- `inference.json`, or the 0.3.x `local-model-server.json` (`inference::Settings::present`);
-- the service's settings `codexHooks`, `programQuery` and `outsideSupervisors`, read only while the service runs (`settings_if_running` never starts it).
+- A flag decides what the app offers, never what the service allows. The service still checks every profile id it gets.
+- A feature that changes the service keeps its native confirmation: memory, Slack, Codex hooks, program status and outside agents.
+- Any program of the person can write `features.json`. That is acceptable only because the file shapes nothing but what is shown.
+- Agents are not flags: every installed agent is offered (owner, 10 Dec 2026). An agent's channel is for its badge only (`agent_channel`, from its envelope).
 
-`set` refuses to switch off a feature that is in use: it is turned off in its own settings.
+### How a feature resolves
 
-**Offers, not allows.** A flag decides what the app offers, never what the service allows.
-- `harness_status` offers agent profiles only while `supervision` is on, and a profile with `deliversWithoutAsking` only while `delivering-lead` is on. The service still checks every profile id it gets.
-- Features that change the service keep their native confirmations: memory, Slack, Codex hooks, program status and outside agents.
-- Any program of the person can write `features.json`. That is acceptable because the file only shapes what is shown.
+In this order (`on`, `resolve`):
 
-**Agents.** Agents are not flags: every installed agent is offered (agent-contract decision of 10 Dec 2026). `agent_channel` gives each agent's channel for its badge, and `harness_status` sends it as `agentChannels`. The adapter's envelope takes this over once MCR-405 has one.
+1. A readable `{"supervision": false}` in `previews.json` (MCR-251) turns supervision off. Nothing writes that file; the gate then names it and offers no switch.
+2. A feature in use is on, so that nothing the person uses disappears. `set` refuses to switch it off: that is done in its own settings.
+3. The person's own switch wins.
+4. The preset decides. An install that never chose counts as Beta with delivering leads on, which is what every install had before channels.
 
-**Commands.**
-- `features_status` returns the preset, `chosen`, and each feature with `on`, `inUse` and `own`.
-- `features_set {preset?, id?, on?, clear?}` returns the new status.
-- Both run in the app process. The service never reads the file.
+"In use" (`used`) comes from each feature's own state or the service's settings. `on` reads only the asked feature's state, so that supervision never parses Slack's history. Asking never starts the service (`settings_if_running`).
 
-**The page.**
-- `utils/features.ts`: `useFeature(id)` and `featureOn`. Before the first answer they count supervision and plan-first as on, and alpha features as off.
-- `FeatureGate` shows a note with **Turn it on** in place of a surface whose feature is off, and nothing before the answer.
-- `ChannelBadge` replaces the old raw "Preview" tags.
-- Settings → **Features** (`FeaturesSettings.tsx`) has the preset, then each feature with its switch. **Follow the preset** clears the person's own switches.
-- A change sends `FEATURES_CHANGED` and `HARNESS_PREFERENCES_CHANGED`, so Live asks the status again.
+### The file
 
-**The welcome card.** `welcomeStep` gets `chosen`, and shows `features` between `consent` and `start` for a new install only: progress `shown` and the file unchosen. It defaults to Stable.
+- The reader is lenient: what it can't read, and an unknown id, count as no choice. `set` is strict: it never writes over a file that can't be read, nor writes more than the reader's cap.
+- `set` merges into what is there, so a later build's keys stay. One `set` runs at a time and answers the status before it lets the lock go; the page sends its writes one after another. So answers come in the order of the writes.
+- Every read goes through `read_capped`: never through a link, the opened handle checked again, a bounded size. The cap for a feature's own state file is large because Slack keeps its history there.
 
-A new install's Allow writes Stable as `pending` (`holdStableUntilAsked`) before the card moves on. The write is tried again while the card shows, should it have failed. A card left without an answer, for example when the first session is started from the list, keeps Stable.
+### The first choice
 
-An install that finished the card before channels existed is written down once, in one write, by `keepEarlierInstall`: preset Beta, with `delivering-lead` on, because the built-in Lead delivered before. It counts as earlier only when its progress was already `done` when the window opened, the file had no preset, and the window never marked it `newInstall`. `newInstall` is kept in the Live list's choices, beside `welcome`, as soon as the card shows while features are unchosen. A new install whose Stable could not be written keeps trying, also after the card.
+- `onlyIfUnset` applies a change only while the kept file has no preset, checked under the lock, and never over a switch the person set. The welcome card's writes use it, so a page that read an older status can't undo a newer choice.
+- A new install's Allow writes Stable as `pending` before the card moves on (`holdStableUntilAsked`), and the write is tried again if it failed. So a card left without an answer keeps Stable and isn't taken for an earlier install. `chosen` stays false while it is pending.
+- `keepEarlierInstall` writes down once, in one write, what an install from before channels had: Beta with `delivering-lead` on. An install counts as earlier only when its welcome progress was already `done` as the window opened, the file had no preset, and the window never marked it `newInstall`.
 
-The store drops a status read that started before a newer write answered (`writes`), and reads again when its window is focused, so a change made in another window reaches it. Every reader of the status, `useFeature` and the Features tab, starts that with `watchFeatures`, so a reader window opened straight to Settings → Features is kept fresh too.
+### The page
 
-**Gate points** are in `docs/FEATURES.md`. Running sessions keep their surfaces: a Supervisor that runs keeps its tile and Cockpit, **Detach from supervisor** stays, and a session's board shows whatever was published. Settings → Harnesses keeps an experimental row while its setting is on, as `harness_status` says, whatever the cached feature status. Slack's panes are gated wherever they are mounted (`SlackPane`), not only in Integrations: the pane keeps its frame, title and controls, and only its body becomes the off note. A pane that shows the note does not poll Slack, and neither does the Integrations tab's count of waiting posts. The Supervisor harness selector follows supervision, and the outside supervisor's setup command follows outside supervisors. While `previews.json` turns supervision off, its gate names the file and offers no switch.
+- Before the first answer, `featureOn` counts supervision and plan-first as on, so that nothing flickers away, and the other features as off.
+- The store drops a status read that started before a newer write answered, and reads again when its window is focused. Each reader of the status calls `watchFeatures` for that, or a reader window would go stale.
+- Running sessions keep their surfaces when a feature is off: a Supervisor that runs keeps its tile and Cockpit, and **Detach from supervisor** stays. Settings → Harnesses keeps an experimental row while its setting is on.
+- `FeatureGate` stands in place of a surface that is off. Slack's panes are gated wherever they are mounted (`SlackPane`). A pane that shows the note doesn't poll Slack, nor does the count of waiting posts.
 
-#### Update history
+## Update history
 
-The update history (owner's decision of 10 Dec 2026).
+`CHANGELOG.md` is bundled into the app (`utils/changelog.ts`). Settings → About shows it, and `UpdateBar` shows what changed after an update and what a newer version brings (owner, 10 Dec 2026).
 
-**In the app.**
-- `CHANGELOG.md` is bundled into the app (`utils/changelog.ts`, a `?raw` import, about 36 KB).
-- `parseChangelog` splits it on `## Agent MCR x.y.z (date)`. Any other level-2 heading, such as `## Unreleased`, ends a section and is not shown.
-- `between(releases, from, to)` and `compareVersions` (numeric) select releases.
-- `UpdateHistory.tsx` renders each release through the reader's `renderMarkdown`, with html off and URLs sanitised. `withoutMedia` then removes images and anything else that loads by itself: the renderer holds back only http(s) images for consent, and a scheme-relative one would load on Windows' http(s) app origin. A click on an http(s) link opens the browser, never this window.
-- Settings → About → **Update history** shows every release, newest first, with this version marked.
-
-**After an update.** `UpdateBar` keeps `mcr-last-version` in localStorage (`whatsNewSince`).
-- An older stored version gives the row "Agent MCR is now X. What's new · Dismiss", which shows the releases after it.
-- No stored version on an install whose welcome card is `done` means an update from 0.3.2 or earlier, which kept none: that version's own section is shown once.
-- A new install stores its version and shows nothing.
-- Dismiss stores the running version.
-
-**Before an update.**
-- `packaging/homebrew/update-tap.sh` copies the tag's `CHANGELOG.md` to `Notes/agent-mcr.md` in the tap, under the same never-back guard as the cask, and the release workflow commits it.
-- After `brew update`, `update::check` (only when a newer version is out) asks `brew --repository <tap>` for the tap that `brew info` names. A tap must be a plain `user/repo`.
-- `read_notes` opens `Notes` once as a folder, never through a link (`O_DIRECTORY | O_NOFOLLOW`), then the file inside that open folder (`openat`, `O_NOFOLLOW`). It needs a regular file of at most 512 KiB, read from the handle, in UTF-8. `UpdateCheck.notes` carries it. It runs on Unix only, as the check runs on macOS alone.
-- The page shows `notesFor` (the releases after the running version, up to the latest) in the Live bar's offer and in About, and falls back to the GitHub release link when the tap has none.
-- The app makes no request of its own: Homebrew fetched the tap (MCR-401's rule).
-
-**The GitHub release body.** `packaging/release/changelog-section.sh <version>` prints that version's section and fails without one. The release workflow puts it under "What changed in x.y.z".
-
-**Guard.** `changelog.test.ts` fails when the newest section is not `package.json`'s version. A change waits under `## Unreleased` until the release renames it.
+- Only `## Agent MCR x.y.z (date)` headings make a release. A change waits under `## Unreleased`, which isn't shown, until the release renames it. `changelog.test.ts` fails when the newest section isn't `package.json`'s version, and the release fails when the tag has no section (`changelog-section.sh`).
+- The app makes no request of its own for a newer version's notes (MCR-401). The release copies the changelog into the Homebrew tap, `brew update` fetches it, and `update::read_notes` reads that copy; without one the page links to the GitHub release.
+- The tap's copy is text that another may have written. `read_notes` opens `Notes` as a folder and the file inside that open folder, never through a link and with a size limit. `UpdateHistory.tsx` renders it through `renderMarkdown` and then removes everything that loads by itself (`withoutMedia`): the renderer holds back http(s) images only, and a scheme-relative one would load on Windows' http(s) app origin. A link opens the browser, never this window.
+- `whatsNewSince` keeps the last version in localStorage. No stored version on an install whose welcome card is done means an update from 0.3.2 or earlier, so that version's own section is shown once. A new install shows nothing.
