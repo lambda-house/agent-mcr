@@ -14,8 +14,10 @@
 //!
 //! The file is YAML without anchors and aliases, one document of at most
 //! `MAX_FILE` bytes, so what is read is never larger than what was sent.
-//! Skill text may hold any `&` and `*`; only a label, summary, description or
-//! skill text that starts with `&` is refused, as it looks like an anchor.
+//! An `&` may stand only in the label, the summary and the skills, written as
+//! itself: not in a comment, not as an escape. And `&name` and `*name` with the
+//! same name may not both be in a file, prose included: that is how an alias
+//! is written. Both are refused, never changed.
 //!
 //! An error says where the fault is and never repeats what the file holds
 //! there: it may be a pasted token or text that hides itself.
@@ -24,7 +26,7 @@ use crate::secret_shape::looks_secret;
 use indexmap::IndexMap;
 use serde::de::{Error, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 
 /// The unit the app ships
@@ -33,9 +35,6 @@ pub const FEATURE_DELIVERY: &str = include_str!("feature-delivery.yaml");
 /// The role every installation has, with the harness's own tools: never a member
 const SUPERVISOR: &str = "supervisor";
 const MAX_FILE: usize = 256 * 1024;
-/// Stands for `&` while the YAML is read (`Definition::parse`); a private-use
-/// character, which no text needs
-const AMPERSAND: char = '\u{e000}';
 const MAX_MEMBERS: usize = 16;
 const MAX_SESSIONS: u32 = 12;
 const MAX_ROUNDS: u32 = 30;
@@ -217,14 +216,14 @@ impl Definition {
         if text.len() > MAX_FILE {
             return Err(format!("larger than {} KB", MAX_FILE / 1024));
         }
-        if text.contains(AMPERSAND) {
-            return Err("holds the character U+E000, which is not allowed".into());
+        no_alias(text)?;
+        let definition: Self = serde_yaml::from_str(text).map_err(|e| without_value(&e.to_string()).replace("unknown anchor", "a YAML alias is not allowed"))?;
+        // An anchor nobody uses is dropped without an error, and so would be prose that looks like one
+        let spec = &definition.spec;
+        let prose = [&spec.label, &spec.summary].into_iter().chain(spec.skills.values().flat_map(|s| [&s.description, &s.text]));
+        if prose.map(|t| t.matches('&').count()).sum::<usize>() != text.matches('&').count() {
+            return Err("an `&` is an anchor, an escape or in a comment; it may only be written as itself in the label, the summary and the skills".into());
         }
-        // serde_yaml cannot turn aliases off, and one long value named many times fills the
-        // memory. Without an `&` there is no anchor, and it refuses an alias that has none
-        let unanchored = text.replace('&', &AMPERSAND.to_string());
-        let mut definition: Self = serde_yaml::from_str(&unanchored).map_err(|e| without_value(&e.to_string()).replace("unknown anchor", "a YAML alias is not allowed"))?;
-        definition.spec.restore_ampersands()?;
         definition.check()?;
         Ok(definition)
     }
@@ -244,19 +243,6 @@ impl Definition {
 }
 
 impl UnitSpec {
-    /// In the free text only: a name or a word of the format has no `&`, so
-    /// the checks refuse one there
-    fn restore_ampersands(&mut self) -> Result<(), String> {
-        let skills = self.skills.iter_mut().flat_map(|(id, s)| [(format!("skills.{id}.description"), &mut s.description), (format!("skills.{id}.text"), &mut s.text)]);
-        for (at, text) in [("label".to_string(), &mut self.label), ("summary".to_string(), &mut self.summary)].into_iter().chain(skills) {
-            if text.starts_with([AMPERSAND, '&']) {
-                return Err(format!("spec.{at}: starts with `&`; a YAML anchor is not allowed"));
-            }
-            *text = text.replace(AMPERSAND, "&");
-        }
-        Ok(())
-    }
-
     fn check(&self) -> Result<(), String> {
         line(&self.label, 60).map_err(|e| format!("label: {e}"))?;
         line(&self.summary, 200).map_err(|e| format!("summary: {e}"))?;
@@ -452,6 +438,22 @@ fn by_name<'de, D: Deserializer<'de>, T: Deserialize<'de>>(from: D) -> Result<In
     from.deserialize_map(ByName(PhantomData))
 }
 
+/// Before the YAML is read: serde_yaml cannot turn aliases off, and one long
+/// value named many times fills the memory. An alias is only resolved to an
+/// anchor of its name, and libyaml takes exactly these characters for a name,
+/// so without a pair in the text nothing can be repeated
+fn no_alias(text: &str) -> Result<(), String> {
+    fn names(text: &str, mark: char) -> impl Iterator<Item = &str> {
+        let end = |c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        text.split(mark).skip(1).map(move |rest| rest.split(end).next().unwrap_or("")).filter(|name| !name.is_empty())
+    }
+    let anchors: BTreeSet<&str> = names(text, '&').collect();
+    match text.lines().position(|line| names(line, '*').any(|name| anchors.contains(name))) {
+        Some(i) => Err(format!("line {}: a `*name` has the name of an `&name`; YAML aliases are not allowed", i + 1)),
+        None => Ok(()),
+    }
+}
+
 /// serde's message without the value it quotes from the file: that starts at
 /// the first quote and ends at the last ", expected", which serde wrote
 fn without_value(error: &str) -> String {
@@ -623,31 +625,42 @@ mod tests {
 
     #[test]
     fn anchors_and_aliases_are_refused() {
+        let pair = "a `*name` has the name of an `&name`";
+        let stray = "an `&` is an anchor";
         refused(&[
+            ("  label: Feature delivery\n  summary:", "  label: &a Feature\n  summary: *a\n  #", pair),
+            ("  label: Feature delivery\n  summary:", "  label: &a \" , \"\n  summary: *a\n  #", pair),
+            ("skills: [supervise]", "skills: [&a-b_1 supervise, *a-b_1]", pair),
+            ("Clarify scope", "Take &self, then *self. Clarify scope", pair),
             ("skills: [supervise]", "skills: [*name]", "a YAML alias is not allowed"),
-            ("  label: Feature delivery", "  label: &name Feature delivery", "spec.label: starts with `&`"),
-            ("      description: Direct", "      description: &name Direct", "spec.skills.supervise.description: starts with `&`"),
-            ("  agent: claude", "  agent: &name claude", "spec.agent"),
-            ("    max_rounds: 4", "    max_rounds: &name 4", "spec.delivery.max_rounds"),
-            ("  label: Feature delivery", "  label: Feature \u{e000} delivery", "U+E000"),
             ("  relations:\n", "  <<: *name\n  relations:\n", "spec: unknown field"),
-            // Written as an escape: what is read here could not be exported
-            ("  label: Feature delivery", "  label: \"\\x26 Feature\"", "spec.label: starts with `&`"),
+            ("  label: Feature delivery", "  label: &name Feature delivery", stray),
+            ("      description: Direct", "      description: &name Direct", stray),
+            ("  agent: claude", "  agent: &name claude", stray),
+            ("    max_rounds: 4", "    max_rounds: &name 4", stray),
+            ("  label: Feature delivery", "  label: Feature delivery # R&D", stray),
+            ("  label: Feature delivery", "  label: \"Feature \\x26 delivery\"", stray),
         ]);
-        // Both together, also where a quote would hide the alias once the anchor is gone
-        for label in ["&a Feature\n  summary: *a\n  #", "&a \" , \"\n  summary: *a\n  #"] {
-            assert!(with("  label: Feature delivery\n  summary:", &format!("  label: {label}")).is_err(), "{label}");
-        }
     }
 
     #[test]
-    fn prose_keeps_its_ampersands_and_stars() {
-        let prose = "Run `build && test`, R&D & docs.\n        * Take &str, not *const u8; **never** &a *a\n        ";
+    fn prose_is_read_and_exported_as_written() {
+        let prose = "Run `build && test`, R&D & docs.\n        * Take &str, not *const u8; **never** 2>&1\n        & *so* on \u{e000}\n        ";
         let unit = with("Clarify scope", &format!("{prose}Clarify scope")).unwrap();
         let text = &unit.spec.skills["supervise"].text;
-        assert!(text.starts_with("Run `build && test`, R&D & docs.\n* Take &str, not *const u8; **never** &a *a\nClarify scope"), "{text}");
+        assert!(text.starts_with(&format!("{}Clarify scope", prose.replace("\n        ", "\n"))), "{text}");
         assert_eq!(Definition::parse(&unit.to_yaml().unwrap()).unwrap(), unit);
-        assert_eq!(with("  label: Feature delivery", "  label: Build & deliver").unwrap().spec.label, "Build & deliver");
+
+        // Neither a private-use character nor its escape becomes another one
+        for written in ["a \u{e000} b & c", "\"a \\ue000 b & c\""] {
+            let unit = with("      description: Direct", &format!("      description: {written} #")).unwrap();
+            assert_eq!(unit.spec.skills["supervise"].description, "a \u{e000} b & c");
+            assert_eq!(Definition::parse(&unit.to_yaml().unwrap()).unwrap(), unit);
+        }
+        // An export quotes what would read as an anchor
+        let mut unit = Definition::parse(FEATURE_DELIVERY).unwrap();
+        unit.spec.label = "&name Feature".into();
+        assert_eq!(Definition::parse(&unit.to_yaml().unwrap()).unwrap(), unit);
     }
 
     #[test]
