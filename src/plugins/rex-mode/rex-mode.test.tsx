@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { pluginRegistry } from '../index';
 import SimpleWorkspace from './SimpleWorkspace';
 import { plugin } from './index';
-import { groupSessionsByProject } from './projects';
+import { flattenActiveSessions } from './projects';
 import { harnessApi, type HarnessStatus, type Hosted } from '../../utils/harness';
 
 vi.mock('../../components/TerminalPane', () => ({
@@ -199,7 +199,7 @@ describe('rex-mode plugin', () => {
     expect(host.querySelector('[data-testid="terminal-pane"]')?.getAttribute('data-session-id')).toBe('sess-new');
   });
 
-  it('merges sessions in worktrees/branches under one project folder and renders Needs you block', async () => {
+  it('renders a flat priority-sorted list of active sessions with project and branch tags', async () => {
     const main = makeSession({ id: 's-main', cwd: '/Users/dev/my-app', name: 'Main task', state: 'working' });
     const wt1 = makeSession({ id: 's-wt1', cwd: '/Users/dev/my-app/.worktrees/feat-oauth', name: 'OAuth fix', state: 'working' });
     const wt2 = makeSession({ id: 's-wt2', cwd: '/Users/dev/my-app/.claude/worktrees/ui-polish', name: 'UI polish', state: 'idle' });
@@ -207,25 +207,23 @@ describe('rex-mode plugin', () => {
     ended.exit = { code: 0, signal: null, at: 1_700_000_001_000 };
     (wt1.harness as { attention?: unknown }).attention = { text: 'Allow npm test?', since: 1_700_000_000_000 };
 
-    const groups = groupSessionsByProject([main, wt1, wt2, ended], []);
-    expect(groups).toHaveLength(1);
-    expect(groups[0].path).toBe('/Users/dev/my-app');
-    expect(groups[0].sessions.map((s) => s.branchTag)).toEqual(['feat-oauth', undefined, 'ui-polish']);
-    expect(groups[0].sessions.some((s) => s.session.id === 's-old')).toBe(false);
+    const flat = flattenActiveSessions([main, wt1, wt2, ended], []);
+    expect(flat.map((s) => s.session.id)).toEqual(['s-wt1', 's-main', 's-wt2']);
+    expect(flat.every((s) => s.projectRoot === '/Users/dev/my-app')).toBe(true);
+    expect(flat.map((s) => s.branchTag)).toEqual(['feat-oauth', undefined, 'ui-polish']);
 
-    vi.mocked(harnessApi.listSince).mockResolvedValue({ stamp: '2', sessions: [main, wt1, wt2] });
+    vi.mocked(harnessApi.listSince).mockResolvedValue({ stamp: '2', sessions: [main, wt1, wt2, ended] });
     await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
     await flush();
 
-    // Needs you block appears at the top
-    const needsSection = host.querySelector('section[aria-label="Needs your attention"]')!;
-    expect(needsSection).not.toBeNull();
-    expect(needsSection.textContent).toContain('Allow npm test?');
-
-    // Single project section with branch tags
-    const projectSections = host.querySelectorAll('section[aria-label^="Folder "]');
-    expect(projectSections).toHaveLength(1);
-    expect(projectSections[0].textContent).toContain('feat-oauth');
-    expect(projectSections[0].textContent).toContain('ui-polish');
+    const list = host.querySelector('ul[aria-label="Active sessions"]')!;
+    expect(list).not.toBeNull();
+    const rows = list.querySelectorAll('li');
+    expect(rows).toHaveLength(3);
+    expect(rows[0].textContent).toContain('OAuth fix');
+    expect(rows[0].textContent).toContain('Allow npm test?');
+    expect(rows[0].textContent).toContain('feat-oauth');
+    expect(rows[0].textContent).toContain('my-app');
+    expect(list.textContent).not.toContain('Old done task');
   });
 });

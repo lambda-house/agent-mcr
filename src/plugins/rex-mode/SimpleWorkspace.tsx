@@ -2,8 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   BarChart3,
   Brain,
-  ChevronDown,
-  ChevronRight,
   ClipboardList,
   Columns2,
   FolderPlus,
@@ -56,7 +54,7 @@ import {
   type Hosted,
   type Resumable,
 } from '../../utils/harness';
-import { groupSessionsByProject } from './projects';
+import { flattenActiveSessions } from './projects';
 import { NO_DRAG, topRowProps, type TitleBar } from '../../utils/windowChrome';
 import { pickDirectory } from '../../utils/tauri';
 import { PLATFORM } from '../../utils/platform';
@@ -145,7 +143,6 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
 
   // Rex layout state
   const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(() => new Set());
   const [tabs, setTabs] = useState<string[]>([]);
   const [primaryId, setPrimaryId] = useState<string | null>(null);
   const [splitDir, setSplitDir] = useState<'row' | 'col' | null>(null);
@@ -291,23 +288,8 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     return status?.home ?? '';
   }, [focusedSession, pinned, hosted, status]);
 
-  // Group live sessions by project root (merging worktrees & subfolders into one project)
-  const folders = useMemo(() => groupSessionsByProject(hosted, pinned), [hosted, pinned]);
-
-  // Sessions waiting for the user's attention (shown in the top "Needs you" block when non-empty)
-  const waitingSessions = useMemo(
-    () => hosted.filter((h) => !h.meta.install && (needsYou(h) || (!h.exit && h.harness?.state === 'waiting'))),
-    [hosted],
-  );
-
-  const toggleFolder = useCallback((path: string) => {
-    setCollapsedFolders((prev) => {
-      const next = new Set(prev);
-      if (next.has(path)) next.delete(path);
-      else next.add(path);
-      return next;
-    });
-  }, []);
+  // Flat priority-sorted list of active live sessions (waiting -> working -> idle -> shell)
+  const flatSessions = useMemo(() => flattenActiveSessions(hosted, pinned), [hosted, pinned]);
 
   const openSession = useCallback(
     (id: string, target: 'focused' | 'split' = 'focused') => {
@@ -1011,16 +993,28 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         {sidebarOpen && (
           <aside className="rex-sidebar" aria-label="Sessions">
             <div className="rex-sidebar-head">
-              <span>Sessions</span>
-              <button
-                type="button"
-                className="rex-icon-btn"
-                aria-label="Add folder"
-                title="Add project folder"
-                onClick={() => void pickAndAddFolder()}
-              >
-                <FolderPlus size={14} />
-              </button>
+              <span>Agents</span>
+              <div className="rex-sidebar-head-tools">
+                <button
+                  type="button"
+                  className="rex-icon-btn"
+                  aria-label="New session in sidebar"
+                  title={`New session (${modSymbol}T)`}
+                  disabled={starting}
+                  onClick={(e) => openSpawnMenu(defaultCwd, e)}
+                >
+                  <Plus size={14} />
+                </button>
+                <button
+                  type="button"
+                  className="rex-icon-btn"
+                  aria-label="Add folder"
+                  title="Add project folder"
+                  onClick={() => void pickAndAddFolder()}
+                >
+                  <FolderPlus size={14} />
+                </button>
+              </div>
             </div>
 
             <div className="rex-sidebar-list">
@@ -1040,146 +1034,82 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
                 </div>
               )}
 
-              {waitingSessions.length > 0 && (
-                <section className="rex-needs-section" aria-label="Needs your attention">
-                  <div className="rex-needs-head">
-                    <span>Needs you</span>
-                    <span className="rex-needs-count">{waitingSessions.length}</span>
-                  </div>
-                  <ul className="rex-folder-items">
-                    {waitingSessions.map((h) => {
+              {flatSessions.length > 0 && (() => {
+                const now = Date.now();
+                return (
+                  <ul className="rex-flat-list" aria-label="Active sessions">
+                    {flatSessions.map(({ session: h, projectRoot, branchTag }) => {
+                      const state = hostedState(h);
                       const label = liveSessionLabel(h);
+                      const projectName = shortPath(tildePath(projectRoot, home));
                       const active = h.id === focusedSessionId;
-                      const detail = h.harness?.attention?.text || 'Waiting for your input';
+                      const agent = isAgentProfile(h);
+                      const waiting = needsYou(h) || state === 'waiting';
+                      const summary = agent && state === 'working' ? sessionSummary(h, now) : null;
+                      const activeSubs = (h.subagents ?? []).filter((s) => subagentActive(s, now)).length;
+                      const subLine = waiting
+                        ? h.harness?.attention?.text || 'Waiting for your input'
+                        : summary?.text || summary?.lead || '';
+                      const showSecondLine = agent && (!!subLine || !!branchTag);
+                      const metaText = activeSubs > 0
+                        ? `+${activeSubs}`
+                        : agent && state === 'working'
+                          ? runningFor(h.harness?.since || h.started, now)
+                          : '';
+
                       return (
-                        <li key={`wait:${h.id}`} className={`rex-session-row is-waiting${active ? ' active' : ''}`}>
+                        <li
+                          key={h.id}
+                          className={`rex-session-row${active ? ' active' : ''}${waiting ? ' is-waiting' : ''}${!agent ? ' is-shell' : ''}`}
+                        >
                           <button
                             type="button"
                             className="rex-session-btn"
-                            title={`${label} — ${detail}`}
+                            title={`${label} — ${projectName}${branchTag ? ` (${branchTag})` : ''} · ${STATE_LABEL[state]}`}
                             onClick={() => openSession(h.id)}
                           >
                             <div className="rex-session-main">
-                              <span className="rex-dot waiting" aria-label={STATE_LABEL.waiting} />
-                              <AgentMark profile={h.harness?.profile || h.meta.profile || ''} size={13} />
+                              <span className={`rex-dot ${state}`} aria-label={STATE_LABEL[state]} />
+                              <AgentMark profile={h.harness?.profile || h.meta.profile || ''} size={agent ? 13 : 12} />
                               <span className="rex-session-name">{label}</span>
+                              {metaText && <span className="rex-session-meta">{metaText}</span>}
+                              <span className="rex-project-tag" title={projectRoot}>{projectName}</span>
                             </div>
-                            <div className="rex-session-sub is-warning">{detail}</div>
+                            {showSecondLine && (
+                              <div className={`rex-session-sub${waiting ? ' is-warning' : ''}`}>
+                                {branchTag && (
+                                  <span className="rex-branch-tag" title={`Worktree / branch: ${branchTag}`}>
+                                    <GitBranch size={10} />
+                                    <span>{branchTag}</span>
+                                  </span>
+                                )}
+                                {subLine && <span className="rex-session-sub-text">{subLine}</span>}
+                              </div>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            className="rex-tab-close rex-session-close"
+                            aria-label={`Stop ${label}`}
+                            title="Stop session"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void stopOrForgetSession(h);
+                            }}
+                          >
+                            <X size={11} />
                           </button>
                         </li>
                       );
                     })}
                   </ul>
-                </section>
-              )}
-
-              {folders.map((folder) => {
-                const name = shortPath(tildePath(folder.path, home));
-                const collapsed = collapsedFolders.has(folder.path);
-                const now = Date.now();
-                return (
-                  <section key={folder.path} className="rex-folder" aria-label={`Folder ${folder.path}`}>
-                    <div className="rex-folder-head">
-                      <button
-                        type="button"
-                        className="rex-folder-toggle"
-                        aria-expanded={!collapsed}
-                        title={folder.path}
-                        onClick={() => toggleFolder(folder.path)}
-                      >
-                        {collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
-                        <span className="rex-folder-name">{name}</span>
-                        {folder.activeCount > 0 && <span className="rex-folder-count">{folder.activeCount}</span>}
-                      </button>
-                      <button
-                        type="button"
-                        className="rex-icon-btn"
-                        aria-label={`Start session in ${name}`}
-                        title={`Start session in ${name}`}
-                        disabled={starting}
-                        onClick={(e) => openSpawnMenu(folder.path, e)}
-                      >
-                        <Plus size={12} />
-                      </button>
-                    </div>
-                    {!collapsed && folder.sessions.length > 0 && (
-                      <ul className="rex-folder-items">
-                        {folder.sessions.map(({ session: h, branchTag }) => {
-                          const state = hostedState(h);
-                          const label = liveSessionLabel(h);
-                          const active = h.id === focusedSessionId;
-                          const agent = isAgentProfile(h);
-                          const waiting = needsYou(h) || state === 'waiting';
-                          const summary = agent && !h.exit && state === 'working' ? sessionSummary(h, now) : null;
-                          const activeSubs = (h.subagents ?? []).filter((s) => subagentActive(s, now)).length;
-                          const subLine = waiting
-                            ? h.harness?.attention?.text || 'Waiting for your input'
-                            : summary?.text || summary?.lead || '';
-                          const showSecondLine = agent && (!!subLine || !!branchTag);
-                          const metaText = h.exit
-                            ? state === 'failed'
-                              ? 'failed'
-                              : 'done'
-                            : activeSubs > 0
-                              ? `+${activeSubs}`
-                              : agent && state === 'working'
-                                ? runningFor(h.harness?.since || h.started, now)
-                                : '';
-
-                          return (
-                            <li
-                              key={h.id}
-                              className={`rex-session-row${active ? ' active' : ''}${h.exit ? ' exited' : ''}${waiting ? ' is-waiting' : ''}${!agent ? ' is-shell' : ''}`}
-                            >
-                              <button
-                                type="button"
-                                className="rex-session-btn"
-                                title={`${label} (${STATE_LABEL[state]})${branchTag ? ` · ${branchTag}` : ''}`}
-                                onClick={() => openSession(h.id)}
-                              >
-                                <div className="rex-session-main">
-                                  <span className={`rex-dot ${state}`} aria-label={STATE_LABEL[state]} />
-                                  <AgentMark profile={h.harness?.profile || h.meta.profile || ''} size={agent ? 13 : 12} />
-                                  <span className="rex-session-name">{label}</span>
-                                  {metaText && <span className="rex-session-meta">{metaText}</span>}
-                                </div>
-                                {showSecondLine && (
-                                  <div className={`rex-session-sub${waiting ? ' is-warning' : ''}`}>
-                                    {branchTag && (
-                                      <span className="rex-branch-tag" title={`Worktree / branch: ${branchTag}`}>
-                                        <GitBranch size={10} />
-                                        <span>{branchTag}</span>
-                                      </span>
-                                    )}
-                                    {subLine && <span className="rex-session-sub-text">{subLine}</span>}
-                                  </div>
-                                )}
-                              </button>
-                              <button
-                                type="button"
-                                className="rex-tab-close rex-session-close"
-                                aria-label={h.exit ? `Remove ${label}` : `Stop ${label}`}
-                                title={h.exit ? 'Remove ended session' : 'Stop session'}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void stopOrForgetSession(h);
-                                }}
-                              >
-                                <X size={11} />
-                              </button>
-                            </li>
-                          );
-                        })}
-                      </ul>
-                    )}
-                  </section>
                 );
-              })}
+              })()}
 
-              {folders.length === 0 && !consentNeeded && (
+              {flatSessions.length === 0 && !consentNeeded && (
                 <div className="rex-sidebar-empty">
-                  No active sessions yet. Add a folder or press <strong>{modSymbol}T</strong> to launch an agent or
-                  terminal.
+                  No active sessions. Press <strong>{modSymbol}T</strong> or click <strong>+</strong> to start an agent
+                  or terminal.
                 </div>
               )}
             </div>
