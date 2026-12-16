@@ -1656,9 +1656,10 @@ pub struct Attention {
     /// a4a325a, 1). D6 holds from here on. A key the operator presses is
     /// not yet taken for an answer: it starts a line, as before this mark
     /// was known, and the screen ends the hold of one that was an answer.
-    /// So too for a mark that stands on Codex's title (raised from it, or
-    /// kept by it over a tool): it also asks for a question that leaves the
-    /// input box open (`request_user_input_async`, MCR-187). A single key
+    /// So too for a mark that stands on Codex's title (raised from it, kept
+    /// by it over a tool, or a request's while it asked already) or, with its
+    /// own hooks, on its notification: the title also asks for a question that
+    /// leaves the input box open (`request_user_input_async`, MCR-187). A single key
     /// that answered a Codex dialog there leaves a hold that the screen does
     /// not end (`redrawn_box` needs the box at that key): the operator does
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -4637,9 +4638,10 @@ const UNREAD_PROMPT: &str = "It asks for your answer in its terminal";
 enum Seen {
     /// It asks: the question, read from the screen
     Asking(String),
-    /// It no longer asks. `announced`: its title asked until now, so the
-    /// title's change is the answer to a prompt the agent announced itself too. Without that the agent's own mark stays
-    /// until the turn ends: a title that never asks proves nothing
+    /// It no longer asks. `announced`: its title asked while the mark stood,
+    /// so the title's change is the answer to a prompt the agent announced
+    /// itself too. Without that the agent's own mark stays until the turn
+    /// ends: a title that never asks, or asked only before the mark, proves nothing
     Answered { announced: bool },
 }
 
@@ -5018,9 +5020,11 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
                     None if tracked.state == "waiting" => "working".into(),
                     None => tracked.state.clone(),
                 };
+                // A title that asks with nothing marked: a question is open beside the input box (MCR-187)
+                let ahead = payload["title-asks"] == true && prompt_mark(tracked).is_none();
                 tracked.precise = true;
                 keep_behind_prompt(tracked, &open);
-                tracked.attention = Some(Attention { kind: "permission".into(), text: asks, since: now_ms(), was, unsaved: true, ..Attention::default() });
+                tracked.attention = Some(Attention { kind: "permission".into(), text: asks, since: now_ms(), was, unsaved: true, ahead, ..Attention::default() });
                 tracked.tags.mark = Some(seq::Source::Dialog);
                 store.set_state_as(session, "waiting", seq::Source::Dialog);
                 return false;
@@ -10053,7 +10057,7 @@ impl Harness {
                     if approval {
                         keep_behind_prompt(tracked, &open);
                     }
-                    tracked.attention = Some(Attention { kind: if approval { "permission" } else { "notification" }.into(), text: body.clone(), since: now_ms(), was, unsaved: approval, ..Attention::default() });
+                    tracked.attention = Some(Attention { kind: if approval { "permission" } else { "notification" }.into(), text: body.clone(), since: now_ms(), was, unsaved: approval, ahead: approval && tracked.own_hooks, ..Attention::default() });
                     if approval {
                         tracked.tags.mark = Some(seq::Source::Dialog);
                         s.set_state_as(id, "waiting", seq::Source::Dialog);
@@ -10358,20 +10362,18 @@ impl Harness {
             }
             Some(found)
         };
+        // At most one read every `LOOK_AGAIN_MS`, but for a read not after `since`
+        let just_read = |since: u64| last.as_ref().is_some_and(|s| s.read > since && now.saturating_sub(s.read) <= LOOK_AGAIN_MS);
         let seen = if titled == Some(true) {
             match &prompt {
-                // A question beside an open input box may stand for hours: at
-                // most one read every `LOOK_AGAIN_MS`
-                None if hooks_identify_prompts => {
-                    if last.as_ref().is_some_and(|s| now.saturating_sub(s.read) <= LOOK_AGAIN_MS) {
-                        return;
-                    }
-                    match prompt_there() {
-                        Some(Some(question)) => Seen::Asking(question),
-                        _ => return,
-                    }
-                }
+                // A question beside an open input box may stand for hours
+                None if hooks_identify_prompts && just_read(0) => return,
+                None if hooks_identify_prompts => match prompt_there() {
+                    Some(Some(question)) => Seen::Asking(question),
+                    _ => return,
+                },
                 // A tool ran: the prompt's own, or one beside it
+                Some(a) if hooks_identify_prompts && a.tool_ran.is_some_and(just_read) => return,
                 Some(a) if hooks_identify_prompts && a.tool_ran.is_some() => match prompt_there() {
                     Some(Some(question)) => Seen::Asking(question),
                     Some(None) => Seen::Answered { announced: true },
@@ -10410,7 +10412,7 @@ impl Harness {
                 _ => return,
             }
         } else if titled == Some(false) && prompt.is_some() {
-            Seen::Answered { announced: asked.is_some() }
+            Seen::Answered { announced: asked == Some(false) }
         } else {
             return;
         };
@@ -25176,6 +25178,7 @@ mod tests {
 
     /// A Codex session "ex" whose own hooks reported, at work for the lead "up" (MCR-187)
     fn hooked_codex(dir: &Path) -> Harness {
+        NOTIFIED.with(|n| n.borrow_mut().clear());
         let h = Harness::open(dir);
         h.update(|s| {
             s.sessions.insert("up".into(), Tracked { name: "Lead".into(), profile: "claude".into(), state: "idle".into(), precise: true, ..Tracked::default() });
@@ -25193,6 +25196,20 @@ mod tests {
     const APPROVAL: &str = "Would you like to run the following command?\n\n  $ git fetch\n\n\u{203a} 1. Yes, proceed (y)\n  2. No (esc)\n";
     const QUESTION: &str = "\u{2022} Working (12s \u{2022} esc to interrupt)\n\n\u{2022} Queued follow-up inputs\n  ? 1 question\n    \u{21e7}\u{2190} to answer\n\n\u{203a} do not start before I have looked at\n\n  ? for shortcuts\n";
 
+    /// That question opened: its answers are numbered too
+    const OPENED: &str = "  1 of 1\n  Do you want to keep the old name?\n\n  \u{203a} 1. Yes\n    2. Other (write an answer)\n\n  enter submit   \u{2303}] skip   \u{21e7}\u{2192} main prompt\n";
+    const NETWORK: &str = "  Do you want to approve network access to \"example.com\"?\n\n  Reason: network request blocked\n\n\u{203a} 1. Yes, just this once (y)\n  2. Yes, and allow this host for this conversation (a)\n  3. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel\n";
+    const MCP_TOOL: &str = "  Field 1/1\n  Allow Calendar to create an event\n\n  Calendar: primary\n\n  \u{203a} 1. Allow   Run the tool and continue\n    2. Cancel  Cancel this tool call\n\n  enter to submit | esc to cancel\n";
+
+    /// A command so long that its question is above the rows `look` reads
+    fn long_approval() -> String {
+        let command: String = (0..42).map(|i| format!("  print({i})\r\n")).collect();
+        let text = format!("  Would you like to run the following command?\r\n\r\n  $ python3 - <<'PY'\r\n{command}  PY\r\n\r\n\u{203a} 1. Yes, proceed (y)\r\n  2. No, and tell Codex what to do differently (esc)\r\n\r\n  Press enter to confirm or esc to cancel");
+        let read = screen_text(text.as_bytes(), 60, 120, LOOK_LINES);
+        assert!(!read.contains("Would you like"));
+        read
+    }
+
     /// What the tests of MCR-187 send and ask of `hooked_codex`
     struct Codex<'a>(&'a Harness);
     impl Codex<'_> {
@@ -25202,6 +25219,19 @@ mod tests {
         /// The app tells of a key: whether it counts as a line
         fn key(&self) -> bool {
             self.0.control(&json!({"op": "operator_draft", "id": "ex", "draft": true})).unwrap()["draft"] == true
+        }
+        /// The operator pauses in a line for a minute, the turn ends, and a task waits: is it typed?
+        fn typed_into(&self) -> bool {
+            *lock(&self.0.typed) = Some(Vec::new());
+            self.0.update(|s| {
+                s.add_task_for_test("ex", "next");
+                let t = s.sessions.get_mut("ex").unwrap();
+                t.typed = t.typed.saturating_sub(60_000);
+            });
+            self.turn_ends();
+            self.title("You implement Jira MCR-174 | mcr-174");
+            self.0.pump("ex");
+            typed_so_far(self.0).iter().any(|(id, _)| id == "ex")
         }
         fn turn_ends(&self) {
             self.0.hook("ex", "codex-notify", &json!({"type": "agent-turn-complete", "thread-id": "T", "top-level": true}));
@@ -25486,15 +25516,159 @@ mod tests {
         assert!(lock(&h.store).sessions["ex"].draft);
     }
 
+    /// MCR-187: the dialogs `look` knows by other words, or only by their
+    /// footer. Seen when no hook told of them, and kept when another tool ran.
+    #[test]
+    fn a_codex_dialog_of_any_approval_is_seen_and_outlives_a_parallel_tool() {
+        for (screen, words) in [(NETWORK.to_string(), "network access to \"example.com\""), (MCP_TOOL.into(), "Codex waits for your answer"), (long_approval(), "Codex waits for your answer")] {
+            let dir = tempfile::tempdir().unwrap();
+            let h = hooked_codex(dir.path());
+            let ex = Codex(&h);
+            ex.shows(&screen);
+            ex.title(ASKS[0]);
+            ex.title(ASKS[1]);
+            assert_eq!(ex.seen(), codex_at("waiting", true, 1), "{screen}");
+            let text = lock(&h.store).sessions["ex"].attention.clone().unwrap().text;
+            assert!(text.contains(words), "{text}");
+            ex.title(WORKS);
+            assert_eq!(ex.seen(), codex_at("working", false, 1));
+            ex.hook("PermissionRequest", "curl https://example.com");
+            ex.title(ASKS[0]);
+            ex.hook("PostToolUse", "");
+            for i in 0..4 {
+                ex.title(ASKS[i % 2]);
+            }
+            assert_eq!(ex.seen(), codex_at("waiting", true, 2), "{screen}");
+            assert!(prompt_refusal(&lock(&h.store), "ex", None).is_some());
+        }
+    }
+
+    /// MCR-187: a question is open and a request is marked. Codex draws no
+    /// dialog within a second of a key, so the question's answer can stop the
+    /// title before it asks for the request: that is no answer to it.
+    #[test]
+    fn the_answer_to_an_open_codex_question_leaves_the_mark_of_a_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let beside_a_question = |dir: &Path| {
+            let h = hooked_codex(dir);
+            Codex(&h).shows(QUESTION);
+            Codex(&h).title(ASKS[0]);
+            Codex(&h).title(ASKS[1]);
+            Codex(&h).hook("PermissionRequest", "git fetch");
+            h
+        };
+        let h = beside_a_question(dir.path());
+        let ex = Codex(&h);
+        ex.title(WORKS);
+        assert_eq!(ex.seen(), codex_at("waiting", true, 1));
+        assert!(prompt_refusal(&lock(&h.store), "ex", None).is_some());
+        ex.title(ASKS[0]);
+        ex.title(WORKS);
+        assert_eq!(ex.seen(), codex_at("working", false, 1));
+        // Kept over a tool, and where the service started again after it: once
+        // the title asked under the mark, its end is the answer
+        for restart in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut h = beside_a_question(dir.path());
+            Codex(&h).hook("PostToolUse", "");
+            if restart {
+                drop(h);
+                h = Harness::open(dir.path());
+            }
+            Codex(&h).shows(APPROVAL);
+            h.look("ex", ASKS[0], Some(now_ms()));
+            assert_eq!(Codex(&h).seen().0, "waiting", "{restart}");
+            h.look("ex", WORKS, Some(now_ms()));
+            assert_eq!((Codex(&h).seen().0.as_str(), Codex(&h).seen().1), ("working", false), "{restart}");
+        }
+    }
+
+    /// MCR-187: the request's own tool runs for long, and the question beside
+    /// it keeps title and mark. A line begun meanwhile is the operator's.
+    #[test]
+    fn a_line_typed_while_a_codex_tool_runs_beside_a_question_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = hooked_codex(dir.path());
+        let ex = Codex(&h);
+        ex.shows(QUESTION);
+        ex.title(ASKS[0]);
+        ex.hook("PermissionRequest", "cargo test");
+        ex.title(ASKS[1]);
+        ex.key(); // y
+        assert!(ex.key(), "a line");
+        ex.hook("PostToolUse", "");
+        ex.title(ASKS[0]);
+        assert!(!ex.typed_into() && lock(&h.store).sessions["ex"].draft);
+        // With no question open, the key that answers is still no line
+        let h = hooked_codex(tempfile::tempdir().unwrap().path());
+        Codex(&h).title(WORKS);
+        Codex(&h).hook("PermissionRequest", "cargo test");
+        Codex(&h).title(ASKS[0]);
+        assert!(!Codex(&h).key());
+    }
+
+    /// MCR-187: so where Codex's own notification marks before its title,
+    /// which under automatic review (MCR-518) no hook does.
+    #[test]
+    fn a_line_under_the_mark_of_a_codex_notification_is_held() {
+        for own_hooks in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let h = hooked_codex(dir.path());
+            h.update(|s| {
+                let t = s.sessions.get_mut("ex").unwrap();
+                (t.codex_auto_review, t.own_hooks) = (own_hooks, own_hooks);
+            });
+            let ex = Codex(&h);
+            ex.shows(QUESTION);
+            h.runner_event(&json!({"event": "notify", "id": "ex", "body": "Approval requested: git fetch"}));
+            assert_eq!(ex.seen(), codex_at("waiting", true, 1));
+            ex.title(ASKS[0]);
+            ex.key(); // y
+            // Without hooks of its own the key is the answer, as ever
+            assert_eq!(ex.key(), own_hooks);
+            if own_hooks {
+                assert!(!ex.typed_into());
+            }
+        }
+    }
+
+    /// MCR-187: after a tool the screen is read once in `LOOK_AGAIN_MS`, also
+    /// for a mark that cannot go. A read from before the tool does not count.
+    #[test]
+    fn a_codex_mark_kept_over_a_tool_is_read_for_once_in_a_while() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = hooked_codex(dir.path());
+        let ex = Codex(&h);
+        ex.shows(QUESTION);
+        ex.hook("PermissionRequest", "git fetch");
+        ex.title(ASKS[0]);
+        h.update(|s| s.sessions.get_mut("ex").unwrap().state = "idle".into());
+        for _ in 0..2 {
+            ex.hook("PostToolUse", "");
+            std::thread::sleep(Duration::from_millis(5));
+            let reads = (0..6).filter(|i| {
+                *lock(&h.on_screen) = Some(Box::new(|_| {}));
+                ex.title(ASKS[i % 2]);
+                lock(&h.on_screen).take().is_none()
+            });
+            assert_eq!(reads.count(), 1);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// MCR-187: a question that blocks nothing brings no mark and no notice,
     /// and costs one read in `LOOK_AGAIN_MS`. A prompt no hook told of is
     /// seen all the same.
     #[test]
     fn an_open_codex_question_marks_and_tells_nothing() {
+        open_codex_question(QUESTION);
+        open_codex_question(OPENED);
+    }
+    fn open_codex_question(screen: &str) {
         let dir = tempfile::tempdir().unwrap();
         let h = hooked_codex(dir.path());
         let ex = Codex(&h);
-        ex.shows(QUESTION);
+        ex.shows(screen);
         ex.title(ASKS[0]);
         ex.title(ASKS[1]);
         assert!(lock(&h.screens).contains_key("ex"), "it was read");
@@ -25579,7 +25753,7 @@ mod tests {
             ex.title(ASKS[0]);
             ex.hook("PostToolUse", "");
             // Its tool ran a moment ago
-            h.update(|s| s.sessions.get_mut("ex").unwrap().attention.as_mut().unwrap().tool_ran = Some(1));
+            std::thread::sleep(Duration::from_millis(5));
         };
         ex.shows(QUESTION);
         at_tool();

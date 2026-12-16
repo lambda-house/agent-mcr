@@ -17,16 +17,16 @@ Related: [sequence-numbers.md](sequence-numbers.md) (the order of changes, when 
 - `tell_waiting` tells the operator and the session's supervisor that it waits. `pump` and `nudge`, which raise a mark for a task or notice that can't be typed, tell only the operator.
 
 **Reading the terminal (`look`, MCR-71)**
-- `look` is for what no hook reports: Codex's `notify` says nothing of an approval request, and nothing at all before the first turn ends.
-- A mark is taken back only when that mark made the session wait, and the session returns to `Attention.was`, never blindly to `working`: an idle session would never get its queued tasks.
-- What Codex announced itself is taken back by the title only when it asked at the look before (`titled`). A title that never asks proves nothing, and D6 must keep holding.
-- Rejected: making Codex announce always (`tui.notification_condition`). It then announces every turn end too.
+- `look` is for what no hook reports: Codex's `notify` says nothing of an approval request, and nothing before the first turn ends.
+- A mark is taken back only when that mark made the session wait, and the session returns to `Attention.was`, not blindly to `working`: an idle one would never get its queued tasks.
+- What Codex announced itself is taken back by the title only when it asked at the look before, under that mark (`titled`). Else it proves nothing, and D6 must hold.
+- Rejected: `tui.notification_condition` always. It announces every turn end too.
 
 **Codex's own hooks (MCR-74)**
 - Off by default. `harness_codex_hooks` turns them on after a native dialog (owner, 18 Nov 2026); no MCP tool may set it.
-- No `Stop` hook: `notify` reports the turn end and needs no trust, and a turn end reported twice would clear a report as if the operator had answered it.
-- `SessionStart` gives the conversation id and nothing else: it doesn't make the session idle, so no task is typed on it.
-- With `Tracked.own_hooks` a report can be lost; the title also asks for questions that block nothing: `look` marks if it asks twice and the screen has a known prompt. The mark goes with the title (a refusal has no hook) or if none shows after `PostToolUse`. Keys there are a line (`ahead`, MCR-187). `codex_auto_review` drops `PermissionRequest`; the title alone marks (MCR-518, [auto-mode.md](auto-mode.md)).
+- No `Stop` hook: `notify` reports the turn end without trust; a second one would clear a report as if answered.
+- `SessionStart` gives only the conversation id: it makes no session idle; no task is typed on it.
+- With `Tracked.own_hooks` a report can be lost; the title also asks for questions that block nothing: `look` marks if it asks twice and the screen has a known prompt. It goes with the title (a refusal has no hook) or if none shows after `PostToolUse`. Keys are a line, no answer (`ahead`, MCR-187), under a mark from the title or a notification, one kept over a tool, or a hook's set while the title asked unmarked. `codex_auto_review` drops `PermissionRequest`; the title alone marks (MCR-518, [auto-mode.md](auto-mode.md)).
 
 ## The operator's unsent line: `held` and drafts
 
