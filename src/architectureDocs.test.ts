@@ -39,7 +39,7 @@ const LIMITS: Record<string, number> = {
   'supervisors.md': 37_120,
   'terminal-font.md': 2_816,
   'tools.md': 15_872,
-  'typing-holds.md': 7_424,
+  'typing-holds.md': 7_936,
   'work.md': 21_760,
 };
 

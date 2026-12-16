@@ -28,13 +28,13 @@ Related: [harness-service.md](harness-service.md) (what sets and ends a mark), [
 **Rules**
 - While any permission mark stands, no word of the app ends a hold from before it: that Enter or Ctrl+C went to the dialog, and the line still stands in the box behind it.
 - Only the first single key at a question is its answer (`one` in the app's word); every other starts a line. A mark stays up while the approved tool runs, and a line typed in that time was taken for more answers.
-- No key is the answer where no question of the session's own is known to stand: at the harness's own mark (`Attention::own`), at a subagent's, and at one that is `ahead`.
+- No key is the answer where no question of the session's own is known to stand: at the harness's own mark (`Attention::own`), at a subagent's, and at one that is `ahead`. With Codex's own hooks that is a mark beside which a question may be open that leaves the input box usable (MCR-187): one from the title or a notification, one kept over a tool, or a request's set while the title asked already, with nothing marked or over such a mark. The harness's own mark is no such question: a request there counts as with nothing marked.
 - A key can be told just before its mark (`ANSWER_LEAD_MS`). One key alone then goes with the mark (`answered`, MCR-122: a digit in a menu no hook reported held everything until Enter). Not for Claude Code, whose box can be proved: there a line typed ahead of a prompt keeps its hold.
 - An Enter can be told just before its mark too. The hold it ended comes back with the mark (`entered`), unless the Enter answered an open question. A mark that had its answer is no open question: the next dialog may take the Enter of a line typed under it.
 
 **Known limits**
 - A hold on an empty box, which errs towards holding:
-  - a digit at a subagent's dialog;
+  - a digit at a subagent's dialog, or at Codex's under a mark that is `ahead`;
   - on Qwen Code an older line sent, or emptied with Ctrl+C or Backspace, while the answered mark still stood;
   - a line sent just before a mark;
   - a digit for one question, then an arrow and Enter for a second under the same mark, when a third dialog opens within `ANSWER_LEAD_MS`.
