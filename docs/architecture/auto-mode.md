@@ -4,7 +4,6 @@
 
 - The operator names folders ("roots") in `auto-mode.json`. Below a root, a Claude Code session starts in `auto`, and a Codex session gets Codex's own approval review and, on macOS, Unix sockets in one folder.
 - `auto_mode.rs` finds the root and writes Claude's trust record; `Launch` in `agents.rs` decides what a root does to a line; `codex_sockets.rs` and `codex_review.rs` check Codex before it starts.
-- Every Codex session on macOS, under a root or not, has a temporary folder of its own (`session_tmp.rs`).
 
 Related: [agent-contract.md](agent-contract.md) (rungs), [profiles.md](profiles.md), [plan-first.md](plan-first.md), [inference.md](inference.md).
 
@@ -76,22 +75,23 @@ On macOS a workspace-write session under a root runs in the permission profile `
 
 ## Codex: approval review under a root (`codex_review.rs`, MCR-518)
 
-The exception to D6 (owner, 15 Dec 2026): an eligible session's sandbox escalations and tool approvals go to Codex's own reviewer (`approvals_reviewer='auto_review'`), on every system. The harness never answers; a denial goes back to Codex.
+The exception to D6 (owner, 15 Dec 2026): an eligible session's sandbox escalations and tool approvals go to Codex's own reviewer (`approvals_reviewer='auto_review'`), on every system. The harness never answers.
 
 **Rules**
 - Eligible is a workspace-write session under a root (`Launch::codex_could_auto_review`). Never: the root Supervisor; an implementer and all below one (`ProfileRef::allows_auto_review`; a role this build can't read counts as one); a custom inference endpoint, its reviewer unverified; an executor below a delivering lead, since Codex can't enforce the delivery denies; a session whose sandbox check failed without showing the network off.
 - Every other Codex launch pins `approvals_reviewer='user'`: the person's config could select the reviewer.
-- Before a launch, and before a restart stops the old session, a helper asks Codex for its effective config there, within 2 s (`codex_review::check`): no model turn, and only a fixed verdict leaves it.
-- The operator reviews on a project's reviewer policy, a custom provider, the review feature off, a managed restriction, a folder cmd.exe can't pass, a failed or late helper, or any Codex config of an untrusted project: the operator can trust it in the session.
-- Codex calls its permission hook before it chooses who reviews (0.177.3), so only the terminal's approval signal marks a reviewed session as waiting.
+- Before a launch, and before a restart stops the old session, a helper asks Codex for its effective config there, within 2 s (`codex_review::check`): no model turn; only a fixed verdict leaves it.
+- The operator reviews on a project's reviewer policy, a custom provider, the review feature off, a managed restriction, a folder cmd.exe can't pass, a failed or late helper, or any Codex config of an untrusted project (which can be trusted in the session).
+- Codex calls its permission hook before it chooses a reviewer (0.177.3): only the terminal's approval signal marks a reviewed session as waiting.
 
 **Who may pass it on**
 - Each launch records it (`delegates_auto_review`). New executors and restarts check the whole chain above.
 - The root Supervisor may, by the executor's own role. A lead that delivers may not.
 - Resume, fork and restart go by the conversation's last recorded launch; a refusal outlives its record. No record: no grant.
-- A running reviewed session is not bound below a lower ceiling: it keeps its reviewer.
-- The operator can give it to a running Claude session in the app (MCR-548, `Store::review_step`). A withdrawal also takes it from listed sessions below: that row can go. No grant if a record shows an implementer ran the conversation (`review_bar`). The dialog names an unknown past.
-- Known limit: that is lost when nothing of the conversation is listed, or it ran between two `/new` of one session.
+- Forgetting a session widens nothing (MCR-585): those below lose the right if it had none, else keep whom theirs came through (`review_via`). Not recorded: any withdrawal takes it.
+- A running reviewed session is not bound below a lower ceiling.
+- The operator can give it to a running Claude session in the app (MCR-548, `Store::review_step`). A withdrawal takes it from all that have it through that session, also in Past, but not a fork. No grant if a record shows an implementer ran it (`review_bar`). The dialog names an unknown past.
+- Known limit: that past is lost when nothing of it is listed, or it ran between two `/new`.
 
 ## A Codex session's own `TMPDIR` (`session_tmp.rs`, MCR-243)
 

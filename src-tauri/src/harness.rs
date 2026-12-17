@@ -1932,6 +1932,17 @@ pub struct Tracked {
     /// Missing: not known
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_bar")]
     pub review_bar: Option<ReviewBar>,
+    /// What stands for this session in a `review_via` (MCR-585): its first id,
+    /// kept through restarts and resumes. Missing: its own id (`review_key`)
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_key")]
+    pub review_key: Option<String>,
+    /// The sessions its right to automatic review came through that are no
+    /// longer above it here: a withdrawal from one of them still finds it
+    /// (MCR-585). Those above it now are added when one of them is forgotten.
+    /// Missing: not known, as a build before this one leaves it, and then any
+    /// withdrawal takes the right
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_via")]
+    pub review_via: Option<BTreeSet<String>>,
     /// The mode and its reason at launch. An older session has no launch record.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effective_mode: Option<String>,
@@ -2093,6 +2104,15 @@ impl ReviewBar {
 
 /// `review_bar` as stored: anything this build cannot read is not known
 fn lenient_bar<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<ReviewBar>, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(d)?).ok())
+}
+
+/// `review_key` and `review_via` as stored: what this build cannot read is not known
+fn lenient_key<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(d)?).ok())
+}
+
+fn lenient_via<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<BTreeSet<String>>, D::Error> {
     Ok(serde_json::from_value(Value::deserialize(d)?).ok())
 }
 
@@ -2396,6 +2416,12 @@ struct Ended {
     /// grant (`Store::review_step`): what a launch gets never goes by it
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_bar")]
     review_bar: Option<ReviewBar>,
+    /// `Tracked.review_key` as it was
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_key")]
+    review_key: Option<String>,
+    /// `Store::review_line` as it was: `Tracked.review_via` with the sessions above it
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_via")]
+    review_via: Option<BTreeSet<String>>,
     #[serde(skip_serializing_if = "String::is_empty")]
     profile: String,
     conversations: Vec<String>,
@@ -2411,6 +2437,11 @@ impl Tracked {
         all.dedup();
         all
     }
+}
+
+/// What stands for a session in a `review_via`
+fn review_key<'a>(id: &'a str, key: &'a Option<String>) -> &'a str {
+    key.as_deref().unwrap_or(id)
 }
 
 /// Whether two sessions ran a conversation in common
@@ -2754,23 +2785,21 @@ impl Store {
             ReviewStep::Open { .. } => {
                 let t = self.sessions.get_mut(id).ok_or_else(|| format!("No session {id}"))?;
                 (t.review_ceiling_allows, t.delegates_auto_review) = (true, true);
+                // From the operator, through nobody but those above it now
+                t.review_via = Some(BTreeSet::new());
                 Ok(())
             }
         }
     }
 
-    /// Its withdrawal, from every session below too, running or ended: the
-    /// chain above them says no only as long as this row is there, and the
-    /// Supervisor can have it forgotten. `codex_auto_review` of those stays: it
-    /// says what they run with
+    /// Its withdrawal, from everything it reaches (`review_reach`), running,
+    /// ended or in Past. `codex_auto_review` of those stays: it says what they run with
     fn withdraw_review(&mut self, id: &str, root: bool) -> Result<(), String> {
         match self.review_step(id, root, false) {
             ReviewStep::Held => {
-                for id in self.below(id).into_iter().chain([id.to_owned()]) {
-                    if let Some(t) = self.sessions.get_mut(&id) {
-                        (t.review_ceiling_allows, t.delegates_auto_review) = (false, false);
-                    }
-                }
+                let (rows, records) = self.review_reach(id, true);
+                self.take_review(&rows);
+                self.ended.iter_mut().filter(|(id, _)| records.contains(*id)).for_each(|(_, e)| e.resume_auto_review = false);
                 Ok(())
             }
             ReviewStep::Refused(why) => Err(why),
@@ -2778,9 +2807,104 @@ impl Store {
         }
     }
 
-    /// The running sessions below `id` that Codex's own reviewer answers for
-    fn reviewed_below(&self, id: &str) -> Vec<(String, String)> {
-        self.below(id).into_iter().filter_map(|id| self.sessions.get(&id).filter(|t| t.codex_auto_review && t.state != ENDED).map(|t| (id.clone(), label(t)))).collect()
+    /// These may neither have automatic review at a restart or a resume nor pass it on
+    fn take_review(&mut self, ids: &BTreeSet<String>) {
+        for (_, t) in self.sessions.iter_mut().filter(|(id, _)| ids.contains(*id)) {
+            (t.review_ceiling_allows, t.delegates_auto_review) = (false, false);
+        }
+    }
+
+    /// What the dialog of a withdrawal names. `reviewed`: the running sessions
+    /// it reaches that Codex's own reviewer answers for. `unrecorded`: the
+    /// running ones that lose the right only because nothing says where they got it
+    fn withdrawal_names(&self, id: &str) -> Value {
+        let (known, all) = (self.review_reach(id, false).0, self.review_reach(id, true).0);
+        let named = |want: &dyn Fn(&String, &Tracked) -> bool| -> Vec<Value> {
+            self.sessions.iter().filter(|(k, t)| k.as_str() != id && t.state != ENDED && want(k, t)).map(|(k, t)| json!({"id": k, "name": label(t)})).collect()
+        };
+        json!({
+            "reviewed": named(&|k, t| known.contains(k) && t.codex_auto_review),
+            "unrecorded": named(&|k, t| all.contains(k) && !known.contains(k) && (t.review_ceiling_allows || t.delegates_auto_review)),
+        })
+    }
+
+    /// The sessions whose right to automatic review is that of `id` or came
+    /// through it, and the records in Past of such (MCR-585). A forgotten row
+    /// changes nothing here: those below it hold what it knew (`review_via`).
+    /// An earlier run of one of them counts, listed as ended or in Past, for
+    /// its other conversations too; another one that runs does not.
+    /// `unknown`: also each whose record does not say what it came through,
+    /// but for the sessions above `id`
+    fn review_reach(&self, id: &str, unknown: bool) -> (BTreeSet<String>, BTreeSet<String>) {
+        let above = self.chain(id);
+        let (mut rows, mut records): (BTreeSet<String>, BTreeSet<String>) = (BTreeSet::from([id.to_owned()]), BTreeSet::new());
+        loop {
+            let keys: BTreeSet<&str> = rows.iter().filter_map(|id| self.sessions.get(id).map(|t| (review_key(id, &t.review_key), &t.former_ids)))
+                .chain(records.iter().filter_map(|id| self.ended.get(id).map(|e| (review_key(id, &e.review_key), &e.former_ids))))
+                .flat_map(|(key, former)| std::iter::once(key).chain(former.iter().map(String::as_str)))
+                .collect();
+            let through = |via: &Option<BTreeSet<String>>| via.as_ref().map(|via| via.iter().any(|key| keys.contains(key.as_str())));
+            let more_rows: Vec<String> = self.sessions.iter()
+                .filter(|(id, t)| !rows.contains(*id) && (t.supervisor.as_ref().is_some_and(|up| rows.contains(up))
+                    || through(&t.review_via).unwrap_or(unknown && !above.contains(id))
+                    || t.state == ENDED && keys.contains(review_key(id, &t.review_key))))
+                .map(|(id, _)| id.clone()).collect();
+            let more_records: Vec<String> = self.ended.iter()
+                .filter(|(id, e)| !records.contains(*id) && (through(&e.review_via).unwrap_or(unknown) || keys.contains(review_key(id, &e.review_key))))
+                .map(|(id, _)| id.clone()).collect();
+            if more_rows.is_empty() && more_records.is_empty() {
+                return (rows, records);
+            }
+            rows.extend(more_rows);
+            records.extend(more_records);
+        }
+    }
+
+    /// `review_via` of a session with those above it now; `None`: not known
+    fn review_line(&self, id: &str) -> Option<BTreeSet<String>> {
+        let mut via = self.sessions.get(id)?.review_via.clone()?;
+        for up in self.chain(id) {
+            let t = self.sessions.get(&up)?;
+            via.extend(t.review_via.iter().flatten().cloned());
+            via.insert(review_key(&up, &t.review_key).to_owned());
+            t.review_via.as_ref()?;
+        }
+        Some(via)
+    }
+
+    /// `review_key` and `review_via` a launch begins with: those of the session
+    /// it replaces, else of the launch that decides for the conversation it
+    /// goes on with (`newest_review`). The session it will work for is above it here
+    fn launch_line(&self, profile: &str, replacing: Option<&str>, resume: Option<&str>) -> (Option<String>, Option<BTreeSet<String>>) {
+        let key = |id: &str, key: &Option<String>| Some(review_key(id, key).to_owned());
+        if let Some(id) = replacing {
+            return self.sessions.get(id).map(|t| (key(id, &t.review_key), t.review_via.clone())).unwrap_or_default();
+        }
+        let Some(conversation) = resume else { return (None, Some(BTreeSet::new())) };
+        let ran = |all: &[String]| all.iter().any(|c| c == conversation);
+        let listed = self.sessions.iter().filter(|(_, t)| t.profile == profile && ran(&t.conversations()))
+            .map(|(id, t)| ((t.launched, !self.can_resume_review(t)), (key(id, &t.review_key), self.review_line(id))));
+        let ended = self.ended.iter().filter(|(_, e)| e.profile == profile && ran(&e.conversations))
+            .map(|(id, e)| ((e.review_launch.unwrap_or(0), !e.resume_auto_review), (key(id, &e.review_key), e.review_via.clone())));
+        listed.chain(ended).max_by_key(|(order, _)| *order).map(|(_, line)| line).unwrap_or_default()
+    }
+
+    /// Make the executors of a session that is about to be forgotten
+    /// independent, as `drop_dangling` would, with nothing widened (MCR-585):
+    /// where the chain above them said no, they and all below lose the right
+    /// for good, and each keeps what it came through
+    fn part_executors(&mut self, id: &str) {
+        if !self.delegates_review(id) {
+            self.take_review(&self.below(id));
+        }
+        let mut line = self.review_line(id);
+        if let (Some(line), Some(t)) = (&mut line, self.sessions.get(id)) {
+            line.insert(review_key(id, &t.review_key).to_owned());
+        }
+        for t in self.sessions.values_mut().filter(|t| t.supervisor.as_deref() == Some(id)) {
+            t.supervisor = None;
+            t.review_via = t.review_via.take().zip(line.as_ref()).map(|(own, line)| own.union(line).cloned().collect());
+        }
     }
 
     /// Every session below `id`, running or ended. Unlike `chain` without a
@@ -2943,7 +3067,8 @@ impl Store {
     }
 
     /// Keep what a resume needs of a session that is about to be forgotten
-    /// (MCR-403), and let go of the oldest past `MAX_ENDED` and `ENDED_DAYS`
+    /// (MCR-403), part its executors from it (`part_executors`), and let go of
+    /// the oldest past `MAX_ENDED` and `ENDED_DAYS`
     fn remember_ended(&mut self, id: &str, now: u64) {
         let Some(t) = self.sessions.get(id) else { return };
         let mut ended = Ended { conversations: t.conversations(), former_ids: t.former_ids.clone(), at: now, review_bar: self.review_bar(t), ..Ended::default() };
@@ -2951,7 +3076,9 @@ impl Store {
             ended.resume_auto_review = self.can_resume_review(t);
             ended.review_launch = (t.launched > 0).then_some(t.launched);
             ended.profile = t.profile.clone();
+            (ended.review_key, ended.review_via) = (t.review_key.clone(), self.review_line(id));
         }
+        self.part_executors(id);
         self.ended.remove(id);
         // Before the loop below, which also takes the grant of a record that is only out of date
         if !ended.resume_auto_review {
@@ -3082,7 +3209,13 @@ impl Store {
                 return Err("That session tree runs Codex with automatic approval review. Start a new executor under this supervisor to apply its review ceiling".into());
             }
         }
+        // Moved away from a session above, its right still came through it (MCR-585)
+        let moved = self.sessions.get(child).is_some_and(|t| t.supervisor.is_some() && t.supervisor.as_deref() != supervisor);
+        let line = self.review_line(child);
         if let Some(t) = self.sessions.get_mut(child) {
+            if moved {
+                t.review_via = line;
+            }
             t.supervisor = supervisor.map(str::to_owned);
             // The operator's bind is meant to be heard: a quiet fork connected
             // or detached by hand is an ordinary executor or session from then on
@@ -3174,11 +3307,18 @@ impl Store {
     /// A supervisor that is gone leaves its executors independent. The
     /// relation is never brought back by itself: a restart carries it over to
     /// the new id (`Harness::restart`), anything else is the operator's to redo.
+    /// `part_executors` has done this for one that was forgotten. Any other
+    /// row that is gone (this build could not read it, or it went while the
+    /// executor started) cannot say whether it had the right to automatic
+    /// review: those below lose it (MCR-585)
     fn drop_dangling(&mut self) {
         let gone: Vec<String> = self.sessions.iter().filter(|(_, t)| t.supervisor.as_ref().is_some_and(|up| !self.sessions.contains_key(up))).map(|(id, _)| id.clone()).collect();
         for id in gone {
+            let mut lost = self.below(&id);
+            lost.insert(id.clone());
+            self.take_review(&lost);
             if let Some(t) = self.sessions.get_mut(&id) {
-                t.supervisor = None;
+                (t.supervisor, t.review_via) = (None, None);
             }
         }
     }
@@ -6584,6 +6724,15 @@ impl Harness {
             _ => return Err("The runner did not return its session list".into()),
         };
         let ids: BTreeSet<&str> = infos.iter().filter_map(|i| i["id"].as_str()).collect();
+        // A root Supervisor from before `review_via`: its right came with its
+        // own start, which only the runner's list says (MCR-585)
+        let roots: Vec<&str> = {
+            let store = lock(&self.store);
+            infos.iter().filter(|i| i["meta"]["role"] == "supervisor").filter_map(|i| i["id"].as_str()).filter(|id| store.sessions.get(*id).is_some_and(|t| t.review_via.is_none())).collect()
+        };
+        if !roots.is_empty() {
+            self.update(|s| s.sessions.iter_mut().filter(|(id, _)| roots.contains(&id.as_str())).for_each(|(_, t)| t.review_via = Some(BTreeSet::new())));
+        }
         // A session being restarted keeps its record while the runner has none
         // for it: a runner restart resumes it under a new id (MCR-251 S3)
         if lock(&self.store).sessions.keys().any(|k| !ids.contains(k.as_str()) && known.contains(k)) {
@@ -6953,6 +7102,7 @@ impl Harness {
             s.cockpit.moved(id, &new_id);
             let (status, status_since, role, above, quiet) = s.sessions.get(id).map(|t| (t.status.clone(), t.status_since, t.role.clone(), t.supervisor.clone(), t.quiet)).unwrap_or_default();
             let former = s.sessions.get(id).map(|t| t.former_ids.clone()).unwrap_or_default();
+            let review = s.sessions.get(id).map(|t| (t.review_ceiling_allows, t.review_via.clone()));
             // What it works on follows it (MCR-427), unless the replacement
             // has its own already (`keep_declaration`)
             let (refs, refs_under) = s.sessions.get(id).map(|t| (t.refs.clone(), t.refs_under.clone())).unwrap_or_default();
@@ -6962,6 +7112,13 @@ impl Harness {
                 t.role = role;
                 keep_declaration(t, &refs, &refs_under);
                 t.supervisor = above;
+                // What a session above took with it while this one started (MCR-585)
+                if let Some((allows, via)) = review {
+                    t.review_via = via;
+                    if t.review_ceiling_allows && !allows {
+                        (t.review_ceiling_allows, t.delegates_auto_review) = (false, false);
+                    }
+                }
                 // A quiet executor stays quiet (MCR-125 S1)
                 t.quiet = quiet;
                 // A pointer to the old id leads to the new one (MCR-403)
@@ -7556,6 +7713,10 @@ impl Harness {
             && chosen.as_ref().is_none_or(|c| c.reference().allows_auto_review())
             && lock(&self.store).review_ceiling_allows(&profile, above.as_deref(), replacing, resume);
         let review_bar = lock(&self.store).launch_bar(&profile, chosen.as_ref().is_some_and(|c| !c.reference().allows_auto_review()), resume, replacing, above.as_deref(), fork_of);
+        // The root Supervisor's comes from its own start
+        let (review_key, review_via) = if supervisor { (None, Some(BTreeSet::new())) } else { lock(&self.store).launch_line(&profile, replacing, resume) };
+        // A fork is a session of its own, whatever its source's right came through
+        let review_key = review_key.filter(|_| fork_of.is_none());
         // The inference endpoint (Settings → Inference, MCR-408): the
         // profile's, else the agent's default; read here, with no lock held.
         // One that no longer fits refuses the start rather than starting the
@@ -7934,6 +8095,8 @@ impl Harness {
                 delegates_auto_review,
                 codex_auto_review,
                 review_bar,
+                review_key,
+                review_via,
                 planning,
                 quiet,
                 forked: fork_of.is_some(),
@@ -8886,7 +9049,7 @@ impl Harness {
             return match (store.review_step(id, root, delivers), grant) {
                 (ReviewStep::Refused(why), _) => Err(why),
                 (ReviewStep::Open { unknown }, true) => Ok(json!({ "unknown": unknown })),
-                (ReviewStep::Held, false) => Ok(json!({ "reviewed": store.reviewed_below(id).iter().map(|(id, name)| json!({"id": id, "name": name})).collect::<Vec<_>>() })),
+                (ReviewStep::Held, false) => Ok(store.withdrawal_names(id)),
                 (ReviewStep::Held, true) => Err("That session has this already".into()),
                 (ReviewStep::Open { .. }, false) => Err("That session does not have this".into()),
             };
@@ -32220,9 +32383,6 @@ mod tests {
             self.h.update(|s| {
                 s.remember_ended(id, now_ms());
                 s.sessions.remove(id);
-                for t in s.sessions.values_mut().filter(|t| t.supervisor.as_deref() == Some(id)) {
-                    t.supervisor = None;
-                }
             });
         }
 
@@ -32717,6 +32877,125 @@ mod tests {
         assert_eq!((odd.sessions["a"].agent_profile.is_none(), odd.sessions["a"].review_bar), (true, Some(ReviewBar::Barred)));
     }
 
+    /// MCR-585, 1: a session that may not pass on automatic review takes it
+    /// with it from all below when its row goes, whatever goes first. One that
+    /// may leaves them what they have
+    #[test]
+    fn a_forgotten_session_widens_nothing_below_it() {
+        let row = |conversation: &str, auto, up: Option<&str>| Tracked { supervisor: up.map(str::to_owned), state: "idle".into(), review_via: Some(BTreeSet::new()), ..reviewed_run(conversation, 5, auto) };
+        // Which sessions the runner still lists: the parent goes alone, with its child, or all above the last one
+        for listed in [&["top", "child", "below"][..], &["top", "below"], &["below"]] {
+            for (auto, top) in [(false, true), (true, false), (true, true)] {
+                let mut s = Store::default();
+                // The ids sort so that a parent is remembered before its child, too
+                s.sessions.insert("top".into(), row("t", top, None));
+                s.sessions.insert("a-parent".into(), row("p", auto, Some("top")));
+                s.sessions.insert("child".into(), row("c", true, Some("a-parent")));
+                s.sessions.insert("below".into(), row("b", true, Some("child")));
+                let may = |s: &Store, id: &str, conversation: &str| [
+                    s.review_ceiling_allows("codex", None, s.sessions.contains_key(id).then_some(id), Some(conversation)),
+                    !s.sessions.contains_key(id) || s.delegates_review(id),
+                ];
+                let want = [auto && top, true];
+                let what = format!("{listed:?} {auto} {top}");
+                assert_eq!(may(&s, "child", "c")[0], auto && top, "{what}, before");
+                assert!(s.keep_listed(&listed.iter().copied().collect()));
+                s.drop_dangling();
+                for (id, conversation) in [("child", "c"), ("below", "b")] {
+                    let now = may(&s, id, conversation);
+                    assert_eq!(now[0], want[0], "{what}: {id}");
+                    assert!(now[0] || !s.sessions.contains_key(id) || !now[1], "{what}: {id} passes it on");
+                }
+                assert!(s.sessions["below"].codex_auto_review, "what the process runs with is a fact");
+                assert!(s.sessions.values().all(|t| t.supervisor.as_ref().is_none_or(|up| s.sessions.contains_key(up))), "{what}");
+            }
+        }
+        // A row above that is gone without a word says nothing for it
+        let mut s = Store::default();
+        s.sessions.insert("child".into(), row("c", true, Some("unread")));
+        s.sessions.insert("below".into(), row("b", true, Some("child")));
+        s.drop_dangling();
+        assert!(s.sessions["child"].supervisor.is_none() && s.sessions["child"].review_via.is_none());
+        for id in ["child", "below"] {
+            assert!(!s.sessions[id].review_ceiling_allows && !s.sessions[id].delegates_auto_review, "{id}");
+        }
+    }
+
+    /// MCR-585: a withdrawal in a store of an earlier build. Nothing in it says
+    /// what a right came through, so each such session but those above the
+    /// lead loses it, and the dialog names the running ones. A session this
+    /// build started elsewhere keeps its own
+    #[test]
+    fn a_withdrawal_takes_what_an_earlier_build_left_unrecorded() {
+        let mut s = Store::default();
+        s.sessions.insert("top".into(), Tracked { delegates_auto_review: true, ..older_lead("t") });
+        s.sessions.insert("lead".into(), Tracked { supervisor: Some("top".into()), review_ceiling_allows: true, delegates_auto_review: true, ..older_lead("l") });
+        s.sessions.insert("below".into(), Tracked { state: "idle".into(), supervisor: Some("lead".into()), ..reviewed_run("b", 60, true) });
+        s.sessions.insert("orphan".into(), Tracked { state: "idle".into(), ..reviewed_run("o", 60, true) });
+        s.sessions.insert("ended".into(), reviewed_run("e", 60, true));
+        s.sessions.insert("asks".into(), Tracked { state: "idle".into(), ..reviewed_run("a", 60, false) });
+        s.sessions.insert("own".into(), Tracked { state: "idle".into(), review_via: Some(BTreeSet::new()), ..reviewed_run("n", 60, true) });
+        let record = |conversation: &str, via: Option<BTreeSet<String>>| Ended { profile: "codex".into(), conversations: vec![conversation.into()], review_launch: Some(60), resume_auto_review: true, review_via: via, at: now_ms(), ..Ended::default() };
+        s.ended.insert("past".into(), record("p", None));
+        s.ended.insert("past-own".into(), record("q", Some(BTreeSet::new())));
+        let (mut s, lost) = read_store(&serde_json::to_vec(&s).unwrap()).unwrap();
+        assert!(lost.is_empty());
+
+        let ids = |v: &Value| v.as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let asked = s.withdrawal_names("lead");
+        assert_eq!((ids(&asked["reviewed"]), ids(&asked["unrecorded"])), (vec!["below".to_string()], vec!["orphan".to_string()]));
+        s.withdraw_review("lead", false).unwrap();
+        for id in ["lead", "below", "orphan", "ended"] {
+            assert!(!s.sessions[id].review_ceiling_allows && !s.sessions[id].delegates_auto_review, "{id}");
+        }
+        assert!(s.sessions["top"].delegates_auto_review && s.sessions["own"].delegates_auto_review && s.sessions["own"].review_ceiling_allows);
+        assert!(!s.ended["past"].resume_auto_review && s.ended["past-own"].resume_auto_review);
+        // A new grant is the operator's word on that session, so it is recorded from then on
+        s.grant_review("lead", false, false, Some(0)).unwrap();
+        assert_eq!(s.sessions["lead"].review_via, Some(BTreeSet::new()));
+    }
+
+    /// MCR-585: the two fields in files of other builds: missing or unreadable
+    /// is not known, loses nothing else, and is left out again
+    #[test]
+    fn what_a_right_came_through_reads_from_files_of_other_builds() {
+        for (via, is) in [(Value::Null, None), (json!("x"), None), (json!([1]), None), (json!([]), Some(vec![])), (json!(["lead"]), Some(vec!["lead".to_string()]))] {
+            let mut v = json!({"sessions": {"a": {"profile": "codex", "state": "idle", "reviewCeilingAllows": true}}, "ended": {"b": {"conversations": ["k"], "at": 7}}});
+            for at in ["/sessions/a", "/ended/b"] {
+                let row = v.pointer_mut(at).unwrap();
+                if !via.is_null() {
+                    row["reviewVia"] = via.clone();
+                    row["reviewKey"] = json!(7);
+                }
+            }
+            let s = read_store(v.to_string().as_bytes()).unwrap().0;
+            let is: Option<BTreeSet<String>> = is.map(|v| v.into_iter().collect());
+            assert_eq!((&s.sessions["a"].review_via, &s.ended["b"].review_via), (&is, &is), "{via}");
+            assert!(s.sessions["a"].review_key.is_none() && s.sessions["a"].review_ceiling_allows && s.ended["b"].at == 7, "{via}");
+            assert_eq!(json!(s).to_string().contains("reviewVia"), is.is_some(), "{via}");
+        }
+    }
+
+    /// MCR-585: an executor the operator takes from under the lead got its
+    /// right there all the same: a later withdrawal finds it
+    #[test]
+    fn a_withdrawal_reaches_an_executor_that_was_unbound() {
+        let mut s = Store::default();
+        let known = || Some(BTreeSet::new());
+        s.sessions.insert("lead".into(), Tracked { review_ceiling_allows: true, delegates_auto_review: true, review_via: known(), ..older_lead("l") });
+        s.sessions.insert("other".into(), Tracked { review_ceiling_allows: true, delegates_auto_review: true, review_via: known(), ..older_lead("o") });
+        for (id, to) in [("freed", None), ("moved", Some("other"))] {
+            s.sessions.insert(id.into(), Tracked { state: "idle".into(), supervisor: Some("lead".into()), review_via: known(), ..reviewed_run(id, 60, true) });
+            s.bind(id, to).unwrap();
+            assert!(s.can_resume_review(&s.sessions[id]), "{id}");
+        }
+        s.withdraw_review("lead", false).unwrap();
+        for id in ["freed", "moved"] {
+            assert!(!s.sessions[id].review_ceiling_allows && !s.sessions[id].delegates_auto_review, "{id}");
+        }
+        assert!(s.sessions["other"].delegates_auto_review);
+    }
+
     /// The steps of MCR-548 through the service, as the app asks for them
     #[cfg(unix)]
     impl UnderRoot {
@@ -32820,14 +33099,16 @@ mod tests {
         let free = t.start("codex", json!({}));
         assert!(t.auto(&free));
 
-        // The withdrawal names the executors that keep their reviewer
-        assert_eq!(t.h.control(&json!({"op": "review_withdraw", "id": lead, "dryRun": true})).unwrap()["reviewed"].as_array().unwrap().iter().map(|r| r["id"].clone()).collect::<Vec<_>>(), [json!(reviewed)]);
+        // The withdrawal names the executors that keep their reviewer, also
+        // the one from before the lead came back from Past (MCR-585)
+        assert_eq!(t.reviewed(&lead), BTreeSet::from([after.clone(), reviewed.clone()]));
         assert!(t.row(&lead).delegates_auto_review, "the question changes nothing");
         t.withdraw(&lead).unwrap();
         assert_eq!(t.mark(&lead), "open");
         assert!(t.asks(&t.executor(&lead, "codex")));
         // It runs on with its reviewer, and passes it to nobody
         assert!(t.row(&reviewed).codex_auto_review && !t.row(&reviewed).delegates_auto_review);
+        assert!(t.row(&after).codex_auto_review && !t.row(&after).delegates_auto_review);
         let below = t.executor(&reviewed, "codex");
         assert!(t.asks(&below));
         assert!(t.mode(&below).contains(&format!("mcr:{reviewed} may not pass on")), "{}", t.mode(&below));
@@ -32904,6 +33185,153 @@ mod tests {
             let mid = t.restart(&mid);
             assert!(!t.row(&mid).delegates_auto_review && !t.row(&mid).review_ceiling_allows);
             assert!(t.asks(&t.start("codex", json!({"resume": conversation}))), "a resume of one that had ended");
+            t.stop();
+        }
+    }
+
+    /// What MCR-585 asks for through the service: the Supervisor's steps that
+    /// end and forget a session, and what the withdrawal's dialog names
+    #[cfg(unix)]
+    impl UnderRoot {
+        fn forgets(&self, id: &str) {
+            self.ends(id);
+            self.h.tool("session_forget", &json!({"session": id})).unwrap();
+            // The row goes when the app lists the sessions next
+            self.h.control(&json!({"op": "sessions"})).unwrap();
+            assert!(!lock(&self.h.store).sessions.contains_key(id));
+        }
+
+        fn reviewed(&self, lead: &str) -> BTreeSet<String> {
+            let asked = self.h.control(&json!({"op": "review_withdraw", "id": lead, "dryRun": true})).unwrap();
+            assert_eq!(asked["unrecorded"], json!([]), "all started by this build");
+            asked["reviewed"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap().to_string()).collect()
+        }
+
+        /// The service starts again on the same store
+        fn reopen(&mut self) {
+            let mut h = Harness::open(&self.dir);
+            h.launch_home = Some(self.home.clone());
+            h.launch_os = Some("linux");
+            self.h = h;
+        }
+    }
+
+    /// MCR-585, 1, in the issue's steps: a parent that lost the right asks the
+    /// operator for its child; ended and forgotten, it gives nothing back
+    #[test]
+    #[cfg(unix)]
+    fn a_child_asks_also_once_the_parent_that_lost_the_right_is_forgotten() {
+        for reopened in [false, true] {
+            let mut t = UnderRoot::new("mcr-585-parent-");
+            let parent = t.start("codex", json!({}));
+            let child = t.executor(&parent, "codex");
+            let deep = t.executor(&child, "codex");
+            assert!(t.auto(&parent) && t.auto(&child) && t.auto(&deep));
+            // MCR-519: a later launch of its conversation had none, so its restart has none
+            t.h.update(|s| s.sessions.get_mut(&parent).unwrap().review_ceiling_allows = false);
+            let parent = t.restart(&parent);
+            assert!(t.asks(&parent));
+            assert_eq!(t.row(&child).supervisor.as_deref(), Some(parent.as_str()));
+            t.forgets(&parent);
+            if reopened {
+                t.reopen();
+            }
+            assert!(t.row(&child).supervisor.is_none());
+            for id in [&child, &deep] {
+                assert!(t.row(id).codex_auto_review, "it runs on with what it has");
+                assert!(t.asks(&t.executor(id, "codex")), "a new executor, reopened: {reopened}");
+            }
+            assert!(t.asks(&t.restart(&deep)) && t.asks(&t.restart(&child)), "a restart, reopened: {reopened}");
+            t.stop();
+        }
+    }
+
+    /// MCR-585, 2 and 3: a withdrawal reaches an executor whose link to the
+    /// lead was forgotten before it, and one that is in Past; one of another
+    /// session keeps its own
+    #[test]
+    #[cfg(unix)]
+    fn a_withdrawal_reaches_what_was_forgotten_before_it() {
+        for reopened in [false, true] {
+            let mut t = UnderRoot::new("mcr-585-withdraw-");
+            let lead = t.older_claude();
+            t.grant(&lead).unwrap();
+            let mid = t.executor(&lead, "claude");
+            let orphan = t.executor(&mid, "codex");
+            let deep = t.executor(&orphan, "codex");
+            let own = t.start("codex", json!({}));
+            let past = "0b5c1d2e-0000-4000-a000-000000000585";
+            let own_past = "0b5c1d2e-0000-4000-a000-000000000586";
+            let (gone, own_gone) = (t.executor(&mid, "codex"), t.start("codex", json!({})));
+            for (id, conversation) in [(&gone, past), (&own_gone, own_past)] {
+                assert!(t.auto(id));
+                t.converses(id, conversation);
+                t.forgets(id);
+            }
+            // A restart before and after keeps what it came through
+            let orphan = t.restart(&orphan);
+            t.forgets(&mid);
+            let orphan = t.restart(&orphan);
+            assert!(t.auto(&orphan) && t.row(&orphan).supervisor.is_none(), "nothing is withdrawn yet");
+            if reopened {
+                t.reopen();
+            }
+
+            assert_eq!(t.reviewed(&lead), BTreeSet::from([orphan.clone(), deep.clone()]));
+            t.withdraw(&lead).unwrap();
+            for id in [&orphan, &deep] {
+                assert!(t.row(id).codex_auto_review);
+                assert!(t.asks(&t.executor(id, "codex")));
+                assert!(t.asks(&t.restart(id)), "reopened: {reopened}");
+            }
+            assert!(t.asks(&t.start("codex", json!({"resume": past}))), "from Past, reopened: {reopened}");
+            assert!(t.auto(&t.start("codex", json!({"resume": own_past}))), "another session's own");
+            assert!(t.row(&own).delegates_auto_review && t.auto(&t.restart(&own)));
+            t.stop();
+        }
+    }
+
+    /// MCR-585, the variants of the security review: the lead itself went to
+    /// Past and came back before the withdrawal, and an earlier conversation
+    /// of it is resumed after the withdrawal
+    #[test]
+    #[cfg(unix)]
+    fn a_withdrawal_reaches_the_lead_from_before_it_came_back_from_past() {
+        // After more than `MAX_FORMER_IDS` restarts only `review_key` still says who it was
+        for many in [false, true] {
+            let t = UnderRoot::new("mcr-585-lead-");
+            let lead = t.older_claude();
+            t.grant(&lead).unwrap();
+            let first = t.transcript(&lead);
+            let old = t.executor(&lead, "codex");
+            let conversation = "0b5c1d2e-0000-4000-a000-000000000587";
+            let gone = t.executor(&lead, "codex");
+            t.converses(&gone, conversation);
+            t.forgets(&gone);
+            t.forgets(&lead);
+            let lead = t.start("claude", json!({"resume": first}));
+            assert!(t.row(&lead).delegates_auto_review && t.row(&old).supervisor.is_none());
+            // It goes on with another conversation, as after `/new` and a restart
+            let second = "0b5c1d2e-0000-4000-a000-000000000588";
+            t.h.update(|s| {
+                let t = s.sessions.get_mut(&lead).unwrap();
+                (t.agent_session, t.launch_conversation) = (Some(second.into()), Some(second.into()));
+            });
+            t.transcript(&lead);
+            let lead = t.restart(&lead);
+            assert_eq!(t.mark(&lead), "held");
+            if many {
+                t.h.update(|s| s.sessions.get_mut(&lead).unwrap().former_ids.clear());
+            }
+            let new = t.executor(&lead, "codex");
+
+            assert_eq!(t.reviewed(&lead), BTreeSet::from([old.clone(), new.clone()]));
+            t.withdraw(&lead).unwrap();
+            assert!(t.asks(&t.restart(&old)) && t.asks(&t.restart(&new)));
+            assert!(t.asks(&t.start("codex", json!({"resume": conversation}))), "its executor in Past");
+            let again = t.start("claude", json!({"resume": first}));
+            assert!(!t.row(&again).delegates_auto_review && !t.row(&again).review_ceiling_allows, "its earlier conversation");
+            assert!(t.asks(&t.executor(&again, "codex")));
             t.stop();
         }
     }
