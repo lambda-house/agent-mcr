@@ -138,15 +138,15 @@ export function keptWorktreeNote(forgotten: Forgotten): string {
 export function heldCheckout(forgotten: Forgotten): string {
   return (forgotten ? forgotten.checkout : undefined) || '';
 }
-/** The line Live shows when a session that ended on its own stays listed for its worktree */
-export function heldCheckoutNote(forgotten: Forgotten): string {
+/** The line Live shows when a session that ended on its own stays listed for its worktree; `executor`: below Ended executors (`endedExecutor`) */
+export function heldCheckoutNote(forgotten: Forgotten, executor = false): string {
   const path = heldCheckout(forgotten);
-  return path ? `The session ended and stays in the list, because it holds the worktree ${path}. Close session (its row's menu) checks the worktree and removes it when nothing in it would be lost.` : '';
+  return path ? `The session ended and stays ${executor ? 'under Ended executors' : 'in the list'}, because it holds the worktree ${path}. Close session (its row's menu) checks the worktree and removes it when nothing in it would be lost.` : '';
 }
 /** What Settings → Harnesses says of the ended sessions its forget left: they hold a checkout, which only Close session in Live checks */
 export function heldCheckoutsNote(count: number): string {
   if (count <= 0) return '';
-  return count > 1 ? `${count} ended sessions were not forgotten, because each holds a checkout: close them in Live.` : '1 ended session was not forgotten, because it holds a checkout: close it in Live.';
+  return count > 1 ? `${count} ended sessions were not forgotten, because each holds a checkout: close them in Live. An executor may stand under Ended executors there.` : '1 ended session was not forgotten, because it holds a checkout: close it in Live. An executor may stand under Ended executors there.';
 }
 /** Why a session needs the person: a prompt only they may answer, or a notification. */
 /** `assessment` and `report` come from the agent's own `report` tool: it needs the person, or finished a piece of work. */
@@ -192,6 +192,8 @@ export interface Tracked {
   unsent?: { what: string; at: number };
   /** The session it works for (id): that one gives it tasks and reads its results */
   supervisor?: string | null;
+  /** The session that started it with `executor_create` (id), kept when that one is gone; null for a session the person started, also one connected to a supervisor later */
+  createdBy?: string | null;
   /** The worktree the harness made for it and still holds (MCR-204, MCR-233); absent when it has none */
   worktree?: { path: string };
   /** What it works on, as whoever assigned its work named it, at its creation or with a task (MCR-427): `<project>/w-<N>` or `jira:<KEY>`, checked by the service; absent when none */
@@ -257,9 +259,17 @@ export interface Hosted {
 /** How long an ended session stays in Live without an open report. */
 export const ENDED_ROW_GRACE_MS = 0;
 
-/** An ended session that holds a managed worktree stays too (MCR-233): only Close session on its row checks the checkout and forgets it */
+/**
+ * An executor an agent started, that ended without a failure and is kept only for its managed worktree (MCR-600): Live lists it
+ * under Ended executors, not in its folder. One that failed, has an open report or was started by the person keeps its row
+ */
+export function endedExecutor(h: Hosted): boolean {
+  return hostedState(h) === 'exited' && !!h.harness?.createdBy && !!h.harness.worktree && !h.harness.attention?.report;
+}
+
+/** An ended session that holds a managed worktree stays too (MCR-233): only Close session on its row checks the checkout and forgets it. An `endedExecutor` has that row under Ended executors */
 export function showHostedRow(h: Hosted, now: number, graceMs = ENDED_ROW_GRACE_MS): boolean {
-  return !h.exit || !!h.harness?.attention?.report || !!h.harness?.worktree || (graceMs > 0 && now - h.exit.at < graceMs);
+  return !h.exit || !!h.harness?.attention?.report || (!!h.harness?.worktree && !endedExecutor(h)) || (graceMs > 0 && now - h.exit.at < graceMs);
 }
 
 /** Something outside a session that it waits for (its `wait_register` tool). */

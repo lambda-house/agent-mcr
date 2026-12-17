@@ -26,7 +26,7 @@ import { EarlierRow, HostedRow, hostedDetail, needsYou, ProgramLine } from './Se
 import { RowReferences } from './RowReferences';
 import UpdateBar from './UpdateBar';
 import { UpdateRun } from './UpdateRun';
-import { isUpdateInstall, sessionResolver, branchRequest, keptWorktreeNote, heldCheckoutNote, agentProfileLabel, agentProfileTitle, canRestart, clearableHold, directorySections, ENDED_ROW_GRACE_MS, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, AGENTS_CHECKED, harnessApi, LEGACY_SERVICE_HINT, SESSIONS_MOVED, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type AgentCheck, type HarnessStatus, type OnBranch, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
+import { isUpdateInstall, sessionResolver, branchRequest, keptWorktreeNote, heldCheckoutNote, agentProfileLabel, agentProfileTitle, canRestart, clearableHold, directorySections, ENDED_ROW_GRACE_MS, endedExecutor, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, AGENTS_CHECKED, harnessApi, LEGACY_SERVICE_HINT, SESSIONS_MOVED, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type AgentCheck, type HarnessStatus, type OnBranch, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
 import { useStore } from '../store';
 import { adoptColour, colourSession, ownColour, shownColour, TILE_COLOUR_LABEL, TILE_COLOURS, type TileColour } from '../utils/tileColours';
 import { EMPTY_HISTORY, renamed, step, visit } from '../utils/liveHistory';
@@ -451,6 +451,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const liveList = useStore(s => s.liveList);
   const setLiveList = useStore(s => s.setLiveList);
   const [hiddenOpen, setHiddenOpen] = useState(false);
+  const [endedOpen, setEndedOpen] = useState(false);
   // The session being connected to a supervisor: its row shows the chooser
   const [binding, setBinding] = useState('');
   // The session whose colour strip is open
@@ -873,6 +874,8 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     .sort((a, b) => a.started - b.started || a.id.localeCompare(b.id)), [hosted]);
   const shownHosted = useMemo(() => ordered.filter(h => showHostedRow(h, listNow)), [ordered, listNow]);
   const shownIds = useMemo(() => new Set(shownHosted.map(h => h.id)), [shownHosted]);
+  // Executors that are done and only hold a worktree: out of the folders, in an entry of their own at the end (MCR-600)
+  const endedExecutors = useMemo(() => ordered.filter(h => endedExecutor(h) && !shownIds.has(h.id)), [ordered, shownIds]);
 
   /**
    * Whether the running service starts `p` (or resumes `res`) with this build's line, asked when the
@@ -1097,11 +1100,11 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
       const holds = !!h.harness?.worktree;
       void (byClose ? harnessApi.forget(id, true) : harnessApi.forget(id)).then(done => {
         if (closedOnForget.current.delete(id)) pluginRegistry.emitEvent('session:closed', { id });
-        const note = keptWorktreeNote(done) || heldCheckoutNote(done);
+        const note = keptWorktreeNote(done) || heldCheckoutNote(done, endedExecutor(h));
         if (note && mounted.current) setWorktreeNote(note);
         return refresh();
       // A close that was refused for its worktree stays on screen through the reads of the list: the session is still listed, to close again
-      }).catch(e => { closedOnForget.current.delete(id); if (byClose && holds) { if (mounted.current) setWorktreeNote(err(e)); } else setError(err(e)); });
+      }).catch(e => { closedOnForget.current.delete(id); if (byClose && holds) { if (mounted.current) setWorktreeNote(`${err(e)}${endedExecutor(h) ? ' (the session is under Ended executors)' : ''}`); } else setError(err(e)); });
     }
   }, [refresh]);
   const close = (h: Hosted) => {
@@ -1233,6 +1236,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   // Keep hidden leads in the tree so their executors keep their place when a lead exits.
   const rowsInSection = (path: string) => relationRows(ordered.filter(h => sectionBySession.get(h.id) === path), hosted)
     .filter(r => shownIds.has(r.session.id));
+  const endedSections = useMemo(() => directorySections(endedExecutors, [], [], sectionBySession), [endedExecutors, sectionBySession]);
   // Hidden folders and past sessions leave the list before anything is counted (MCR-107)
   const { shown: sections, hidden: hiddenFolders } = useMemo(() => folderVisibility(allSections, liveList), [allSections, liveList]);
   const recentHistory = sections.filter(d => !d.sessions.length && !d.pinned).sort((a, b) => b.latest - a.latest).slice(0, HISTORY_FOLDERS);
@@ -1573,6 +1577,17 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
           })}
           {liveList.hideNoise && <li className="hs-earlier-more">Folders that are gone and agents' temporary folders are left out by themselves; turn that off in Settings → Harnesses.</li>}
         </ul>}
+      </div>}
+      {endedExecutors.length > 0 && <div className="hs-hidden hs-ended">
+        <button type="button" className="hs-earlier-toggle" aria-expanded={endedOpen} onClick={() => setEndedOpen(o => !o)}
+          title="Executors that ended without a failure and still hold their worktree. Close session, in a row's menu, checks the worktree and removes it when nothing in it would be lost">
+          {endedOpen ? <ChevronDown size={12}/> : <ChevronRight size={12}/>}<CornerDownRight size={11}/> Ended executors · {endedExecutors.length}
+        </button>
+        {endedOpen && <div className="hs-ended-body">{endedSections.map(d => <section key={d.path} aria-label={`Ended executors in ${d.path}`}>
+          <span className="hs-hidden-path" title={d.path}>{shortPath(tildePath(d.path, home))}</span>
+          {/* Flat: the session an indent would stand for is not in this list. The row's mark names it */}
+          <ul>{d.sessions.map(h => row({ session: h, depth: 0, executors: 0 }, d.path))}</ul>
+        </section>)}</div>}
       </div>}
       {!sections.length && status && liveList.welcome !== 'shown' && <p className="hs-empty">No sessions. Add a project with the folder button above, then start an agent from its +. Sessions keep running when you close the window.</p>}
       </div>
