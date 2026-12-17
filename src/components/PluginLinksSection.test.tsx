@@ -1,0 +1,239 @@
+// @vitest-environment happy-dom
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { PluginLinksSection, POLL_INTERVAL_MS } from './PluginLinksSection';
+import type { PluginLinksApi, PluginLinksSnapshot } from '../utils/pluginLinks';
+
+function makeApi(initial: PluginLinksSnapshot): PluginLinksApi & {
+  current: PluginLinksSnapshot;
+  readSpy: ReturnType<typeof vi.fn>;
+  saveSpy: ReturnType<typeof vi.fn>;
+  rebuildSpy: ReturnType<typeof vi.fn>;
+  pickSpy: ReturnType<typeof vi.fn>;
+} {
+  const api = {
+    current: initial,
+    readSpy: vi.fn(),
+    saveSpy: vi.fn(),
+    rebuildSpy: vi.fn(),
+    pickSpy: vi.fn(),
+    async read() {
+      api.readSpy();
+      return api.current;
+    },
+    async save(links: Parameters<PluginLinksApi['save']>[0], rebuildId?: string) {
+      api.saveSpy(links, rebuildId);
+      api.current = {
+        links: links.map((link) => ({
+          ...link,
+          status: {
+            state: rebuildId === link.id ? 'building' : 'idle',
+            output: '',
+          },
+        })),
+      };
+      return api.current;
+    },
+    async rebuild(id: string) {
+      api.rebuildSpy(id);
+      api.current = {
+        links: api.current.links.map((item) =>
+          item.id === id ? { ...item, status: { ...item.status, state: 'building' } } : item,
+        ),
+      };
+      return api.current;
+    },
+    async pickSource() {
+      return api.pickSpy();
+    },
+  };
+  return api;
+}
+
+let root: Root;
+let host: HTMLDivElement;
+
+const flush = async () => {
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+};
+
+const setInputValue = (input: HTMLInputElement, value: string) => {
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+  setter?.call(input, value);
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+};
+
+const buttonByText = (text: string): HTMLButtonElement => {
+  const btn = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === text);
+  if (!btn) throw new Error(`Button not found: ${text}`);
+  return btn;
+};
+
+describe('PluginLinksSection', () => {
+  beforeEach(() => {
+    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.useRealTimers();
+  });
+
+  it('renders link statuses, error output tail, and build timestamp', async () => {
+    const api = makeApi({
+      links: [
+        {
+          id: 'rex-mode',
+          sourceDir: '/repo/plugins/rex-mode',
+          buildCommand: 'npm run plugin:build rex-mode',
+          buildCwd: '/repo',
+          status: {
+            state: 'ok',
+            lastBuildAt: Date.UTC(2026, 11, 17, 12, 0, 0),
+            durationMs: 420,
+            output: 'built ok',
+          },
+        },
+        {
+          id: 'broken-plugin',
+          sourceDir: '/repo/plugins/broken-plugin',
+          buildCommand: 'npm run plugin:build broken-plugin',
+          buildCwd: '/repo',
+          status: {
+            state: 'error',
+            lastBuildAt: Date.UTC(2026, 11, 17, 12, 1, 0),
+            error: 'Build failed (exit code 1)',
+            output: 'line 1\nsyntax error in index.tsx',
+          },
+        },
+      ],
+    });
+
+    await act(async () => root.render(<PluginLinksSection api={api} />));
+    await flush();
+
+    const text = host.textContent ?? '';
+    expect(text).toContain('rex-mode');
+    expect(text).toContain('OK');
+    expect(text).toContain('420 ms');
+    expect(text).toContain('broken-plugin');
+    expect(text).toContain('Error');
+    expect(text).toContain('Build failed (exit code 1)');
+    expect(text).toContain('syntax error in index.tsx');
+  });
+
+  it('picks a folder, lets the operator edit command, saves and triggers build', async () => {
+    const api = makeApi({ links: [] });
+    api.pickSpy.mockResolvedValue({
+      sourceDir: '/repo/plugins/rex-mode',
+      id: 'rex-mode',
+      buildCommand: 'npm run plugin:build rex-mode',
+      buildCwd: '/repo',
+    });
+
+    await act(async () => root.render(<PluginLinksSection api={api} />));
+    await flush();
+    expect(host.textContent).toContain('No linked plugin sources.');
+
+    await act(async () => buttonByText('Link plugin source…').click());
+    await flush();
+
+    const cmdInput = host.querySelector('input[aria-label="New build command"]') as HTMLInputElement;
+    expect(cmdInput.value).toBe('npm run plugin:build rex-mode');
+
+    await act(async () => setInputValue(cmdInput, 'npm run plugin:build rex-mode -- --prod'));
+    await act(async () => buttonByText('Link & build').click());
+    await flush();
+
+    expect(api.saveSpy).toHaveBeenCalledWith(
+      [
+        {
+          id: 'rex-mode',
+          sourceDir: '/repo/plugins/rex-mode',
+          buildCommand: 'npm run plugin:build rex-mode -- --prod',
+          buildCwd: '/repo',
+        },
+      ],
+      'rex-mode',
+    );
+    expect(host.textContent).toContain('Building…');
+  });
+
+  it('supports inline editing, Rebuild now, Unlink, and polling without wiping edit draft', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const api = makeApi({
+      links: [
+        {
+          id: 'rex-mode',
+          sourceDir: '/repo/plugins/rex-mode',
+          buildCommand: 'npm run plugin:build rex-mode',
+          buildCwd: '/repo',
+          status: { state: 'idle', output: '' },
+        },
+      ],
+    });
+
+    await act(async () => root.render(<PluginLinksSection api={api} />));
+    await flush();
+    expect(host.textContent).toContain('Watching');
+
+    // Open inline edit and change command
+    await act(async () => buttonByText('Edit').click());
+    const editCmd = host.querySelector('input[aria-label="Build command for rex-mode"]') as HTMLInputElement;
+    await act(async () => setInputValue(editCmd, 'npm run custom-build'));
+
+    // Background poll updates status to OK while edit stays open
+    api.current = {
+      links: [
+        {
+          id: 'rex-mode',
+          sourceDir: '/repo/plugins/rex-mode',
+          buildCommand: 'npm run plugin:build rex-mode',
+          buildCwd: '/repo',
+          status: { state: 'ok', lastBuildAt: 1000, durationMs: 55, output: 'done' },
+        },
+      ],
+    };
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS);
+    });
+    expect(host.textContent).toContain('OK');
+    expect((host.querySelector('input[aria-label="Build command for rex-mode"]') as HTMLInputElement).value).toBe(
+      'npm run custom-build',
+    );
+
+    // Save edit
+    await act(async () => buttonByText('Save').click());
+    await flush();
+    expect(api.saveSpy).toHaveBeenCalledWith(
+      [
+        {
+          id: 'rex-mode',
+          sourceDir: '/repo/plugins/rex-mode',
+          buildCommand: 'npm run custom-build',
+          buildCwd: '/repo',
+        },
+      ],
+      undefined,
+    );
+
+    // Rebuild now
+    await act(async () => buttonByText('Rebuild now').click());
+    await flush();
+    expect(api.rebuildSpy).toHaveBeenCalledWith('rex-mode');
+
+    // Unlink
+    await act(async () => buttonByText('Unlink').click());
+    await flush();
+    expect(api.saveSpy).toHaveBeenLastCalledWith([], undefined);
+    expect(host.textContent).toContain('No linked plugin sources.');
+  });
+});
