@@ -49,7 +49,7 @@ export interface RuntimePluginDeps {
   readBundle?: (id: string) => Promise<UiPluginBundle | null>;
   importBlob?: (code: string, id: string) => Promise<{ plugin?: McrPlugin; default?: McrPlugin }>;
   onChanged?: (handler: (id: string) => void) => Promise<() => void>;
-  registry?: Pick<typeof pluginRegistry, 'register' | 'unregister'>;
+  registry?: Pick<typeof pluginRegistry, 'register' | 'unregister' | 'setEnabled'>;
   isReservedId?: (id: string) => boolean;
 }
 
@@ -84,7 +84,7 @@ export class RuntimePluginManager {
   private readonly readBundle: (id: string) => Promise<UiPluginBundle | null>;
   private readonly importBlob: (code: string, id: string) => Promise<{ plugin?: McrPlugin; default?: McrPlugin }>;
   private readonly onChanged: (handler: (id: string) => void) => Promise<() => void>;
-  private readonly registry: Pick<typeof pluginRegistry, 'register' | 'unregister'>;
+  private readonly registry: Pick<typeof pluginRegistry, 'register' | 'unregister' | 'setEnabled'>;
   private readonly isReservedId: (id: string) => boolean;
 
   private dir = '';
@@ -93,6 +93,8 @@ export class RuntimePluginManager {
   private snapshot: RuntimePluginState = { dir: '', loaded: this.loaded, errors: this.errors };
   private listeners = new Set<() => void>();
   private queues = new Map<string, Promise<void>>();
+  private loadingAll = false;
+  private pendingStartupChanges = new Set<string>();
   private unlisten: (() => void) | null = null;
   private startPromise: Promise<void> | null = null;
 
@@ -139,11 +141,13 @@ export class RuntimePluginManager {
       this.failPlugin(err.id, err.message);
     }
     for (const bundle of res.plugins) {
-      try {
-        await this.loadBundle(bundle);
-      } catch (error) {
-        this.failPlugin(bundle.manifest.id, errorText(error), error);
-      }
+      await this.enqueue(bundle.manifest.id, async () => {
+        try {
+          await this.loadBundle(bundle);
+        } catch (error) {
+          this.failPlugin(bundle.manifest.id, errorText(error), error);
+        }
+      });
     }
     this.notify();
   }
@@ -187,6 +191,7 @@ export class RuntimePluginManager {
     }
 
     let setupError: unknown = null;
+    let registering = true;
     const wrapped: McrPlugin = {
       ...candidate,
       name: candidate.name || manifest.name,
@@ -202,8 +207,18 @@ export class RuntimePluginManager {
           setupError = error;
           removePluginStyle(id);
           this.failPlugin(id, `plugin setup failed: ${errorText(error)}`, error);
+          if (!registering) {
+            // Setup threw during a later enable (e.g. defaultDisabled toggled ON):
+            // revert enabled persistence and take the broken plugin back.
+            this.registry.setEnabled(id, false);
+            this.registry.unregister(id);
+            this.loaded.delete(id);
+          }
           this.notify();
           throw error;
+        }
+        if (this.errors.delete(id) && !registering) {
+          this.notify();
         }
         return () => {
           try {
@@ -219,7 +234,11 @@ export class RuntimePluginManager {
     if (this.loaded.has(id)) {
       this.registry.unregister(id);
     }
-    this.registry.register(wrapped);
+    try {
+      this.registry.register(wrapped);
+    } finally {
+      registering = false;
+    }
 
     if (setupError !== null) {
       this.registry.unregister(id);
@@ -234,17 +253,21 @@ export class RuntimePluginManager {
     return true;
   }
 
-  handleChanged(id: string): Promise<void> {
+  private enqueue(id: string, task: () => Promise<void>): Promise<void> {
     const prev = this.queues.get(id) ?? Promise.resolve();
     const next = prev
       .catch(() => {})
-      .then(() => this.processChanged(id));
+      .then(task);
     this.queues.set(id, next);
     return next.finally(() => {
       if (this.queues.get(id) === next) {
         this.queues.delete(id);
       }
     });
+  }
+
+  handleChanged(id: string): Promise<void> {
+    return this.enqueue(id, () => this.processChanged(id));
   }
 
   private async processChanged(id: string): Promise<void> {
@@ -299,11 +322,26 @@ export class RuntimePluginManager {
   start(): Promise<void> {
     if (this.startPromise) return this.startPromise;
     this.startPromise = (async () => {
+      this.loadingAll = true;
+      this.pendingStartupChanges.clear();
       this.unlisten = await this.onChanged((id) => {
+        if (this.loadingAll) {
+          this.pendingStartupChanges.add(id);
+          return;
+        }
         void this.handleChanged(id);
       });
-      await this.loadAll();
+      try {
+        await this.loadAll();
+      } finally {
+        this.loadingAll = false;
+      }
+      const replay = [...this.pendingStartupChanges];
+      this.pendingStartupChanges.clear();
+      await Promise.all(replay.map((id) => this.handleChanged(id)));
     })().catch((error) => {
+      this.loadingAll = false;
+      this.pendingStartupChanges.clear();
       console.error('[runtime-plugin] failed to start runtime plugin loader', error);
       this.startPromise = null;
     });
@@ -313,6 +351,8 @@ export class RuntimePluginManager {
   dispose(): void {
     this.unlisten?.();
     this.unlisten = null;
+    this.loadingAll = false;
+    this.pendingStartupChanges.clear();
     for (const id of [...this.loaded.keys()]) {
       this.registry.unregister(id);
       removePluginStyle(id);

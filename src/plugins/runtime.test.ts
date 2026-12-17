@@ -238,4 +238,133 @@ describe('RuntimePluginManager', () => {
     expect(pluginRegistry.listPlugins().some((p) => p.id === 'ext-dev')).toBe(false);
     expect(errSpy).toHaveBeenCalled();
   });
+
+  it('reverts toggle and unregisters a defaultDisabled plugin whose setup throws when enabled later', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const bundle = makeBundle({
+      id: 'ext-lazy-fail',
+      defaultDisabled: true,
+      css: '.lazy-fail { color: red; }',
+    });
+
+    const mgr = new RuntimePluginManager({
+      listBundles: async () => ({ dir: '/plugins', plugins: [bundle], errors: [] }),
+      importBlob: async () => ({
+        plugin: createPlugin({
+          id: 'ext-lazy-fail',
+          name: 'Lazy Fail',
+          defaultDisabled: true,
+          setup(api) {
+            api.registerTopTab({ id: 'lazy-fail-tab', label: 'Lazy Fail', icon: null, render: () => null });
+            throw new Error('deferred setup failure');
+          },
+        }),
+      }),
+    });
+    managers.push(mgr);
+
+    await mgr.loadAll();
+    expect(pluginRegistry.isEnabled('ext-lazy-fail')).toBe(false);
+    expect(mgr.getSnapshot().loaded.has('ext-lazy-fail')).toBe(true);
+    expect(mgr.getSnapshot().errors.size).toBe(0);
+
+    // Enabling later triggers setup() which throws: must roll back toggle, persistence, and registration
+    pluginRegistry.setEnabled('ext-lazy-fail', true);
+
+    expect(pluginRegistry.isEnabled('ext-lazy-fail')).toBe(false);
+    expect(JSON.parse(localStorage.getItem('agent-mcr:enabled-plugins') ?? '[]')).not.toContain('ext-lazy-fail');
+    expect(pluginRegistry.listPlugins().some((p) => p.id === 'ext-lazy-fail')).toBe(false);
+    expect(pluginRegistry.getTopTabs().some((t) => t.id === 'lazy-fail-tab')).toBe(false);
+    expect(document.querySelector('style[data-mcr-plugin="ext-lazy-fail"]')).toBeNull();
+    expect(mgr.getSnapshot().loaded.has('ext-lazy-fail')).toBe(false);
+    expect(mgr.getSnapshot().errors.get('ext-lazy-fail')).toMatch(/deferred setup failure/);
+    expect(errSpy).toHaveBeenCalled();
+  });
+
+  it('clears a stale error when a plugin setup later succeeds on enable', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    let shouldThrow = true;
+    const bundle = makeBundle({ id: 'ext-recover', dev: true });
+
+    const mgr = new RuntimePluginManager({
+      listBundles: async () => ({ dir: '/plugins', plugins: [bundle], errors: [] }),
+      readBundle: async () => bundle,
+      importBlob: async () => ({
+        plugin: createPlugin({
+          id: 'ext-recover',
+          name: 'Recoverable',
+          setup(api) {
+            if (shouldThrow) throw new Error('transient boom');
+            api.registerTopTab({ id: 'recover-tab', label: 'Recovered', icon: null, render: () => null });
+          },
+        }),
+      }),
+    });
+    managers.push(mgr);
+
+    await mgr.loadAll();
+    expect(mgr.getSnapshot().errors.get('ext-recover')).toMatch(/transient boom/);
+
+    // Subsequent hot-swap succeeds and clears the error
+    shouldThrow = false;
+    await mgr.handleChanged('ext-recover');
+    expect(mgr.getSnapshot().errors.has('ext-recover')).toBe(false);
+    expect(pluginRegistry.getTopTabs().some((t) => t.id === 'recover-tab')).toBe(true);
+    expect(errSpy).toHaveBeenCalled();
+  });
+
+  it('serializes startup onChanged events arriving while loadAll() is in flight so newer code wins', async () => {
+    const cleanups: string[] = [];
+    const registrations: string[] = [];
+    const v1Bundle = makeBundle({ id: 'ext-race', dev: true, code: 'v1' });
+    const v2Bundle = makeBundle({ id: 'ext-race', dev: true, code: 'v2' });
+
+    let resolveV1Import!: () => void;
+    const v1Gate = new Promise<void>((resolve) => {
+      resolveV1Import = resolve;
+    });
+    let emitChange: ((id: string) => void) | null = null;
+
+    const mgr = new RuntimePluginManager({
+      listBundles: async () => ({ dir: '/plugins', plugins: [v1Bundle], errors: [] }),
+      readBundle: async () => v2Bundle,
+      onChanged: async (handler) => {
+        emitChange = handler;
+        return () => {
+          emitChange = null;
+        };
+      },
+      importBlob: async (code, id) => {
+        if (code === 'v1') {
+          await v1Gate;
+        }
+        return {
+          plugin: createPlugin({
+            id,
+            name: `${id}:${code}`,
+            setup(api) {
+              registrations.push(code);
+              api.registerTopTab({ id: 'ext-race-tab', label: code, icon: null, render: () => null });
+              return () => cleanups.push(code);
+            },
+          }),
+        };
+      },
+    });
+    managers.push(mgr);
+
+    const startDone = mgr.start();
+    // Wait a microtask so onChanged is attached and loadAll() is suspended inside v1's importBlob
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(emitChange).not.toBeNull();
+
+    // Fire ui-plugin-changed while loadAll() is still awaiting v1 import
+    emitChange!('ext-race');
+    resolveV1Import();
+    await startDone;
+
+    expect(registrations).toEqual(['v1', 'v2']);
+    expect(cleanups).toEqual(['v1']);
+    expect(pluginRegistry.getTopTabs().find((t) => t.id === 'ext-race-tab')?.label).toBe('v2');
+  });
 });
