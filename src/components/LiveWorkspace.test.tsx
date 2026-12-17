@@ -2050,27 +2050,17 @@ describe('the pane beside the terminal (MCR-176)', () => {
     expect(localStorage.getItem('hs-side')).toBe('profile');
   });
 
-  it('opens Profile with Usage unfolded for a viewer who had the Usage pane open, and keeps the fold (MCR-495)', async () => {
+  it('opens Profile with the usage for a viewer who had the Usage pane open or had folded it, and takes the kept fold away (MCR-495, MCR-557)', async () => {
     localStorage.setItem('hs-side', 'usage');
+    localStorage.setItem('hs-usage', '0');
     vi.mocked(harnessApi.list).mockResolvedValue([running]);
     await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>));
     await act(async () => rows().find(r => r.textContent?.includes('Fixing tests'))!.querySelector('button')!.click());
     expect(toggle('Profile').getAttribute('aria-pressed')).toBe('true');
-    const usage = () => host.querySelector<HTMLButtonElement>('[aria-label="Session profile"] button[aria-expanded]')!;
-    expect(usage().getAttribute('aria-expanded')).toBe('true');
     expect(host.querySelector('[data-usage]')?.getAttribute('data-usage')).toBe('r1');
-    await act(async () => usage().click());
-    expect(usage().getAttribute('aria-expanded')).toBe('false');
-    expect(host.querySelector('[data-usage]')).toBeNull();
-    expect(localStorage.getItem('hs-usage')).toBe('0');
-    // The old value was moved when it was read, so the fold outlives a new start (review P2)
+    // The old value was moved when it was read (review P2)
     expect(localStorage.getItem('hs-side')).toBe('profile');
-    await act(async () => root.render(<></>));
-    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>));
-    await act(async () => rows().find(r => r.textContent?.includes('Fixing tests'))!.querySelector('button')!.click());
-    expect(toggle('Profile').getAttribute('aria-pressed')).toBe('true');
-    expect(usage().getAttribute('aria-expanded')).toBe('false');
-    expect(host.querySelector('[data-usage]')).toBeNull();
+    expect(localStorage.getItem('hs-usage')).toBeNull();
   });
 });
 

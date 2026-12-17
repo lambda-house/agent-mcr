@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type CSSProperties, type ReactNode } from 'react';
+import { ChevronDown, ChevronRight } from 'lucide-react';
 import { cacheState, compact, contextWindow, isIndexedAgent, sessionApi, usageSource, type Session, type Usage } from '../utils/sessions';
 import { runningFor, type Hosted } from '../utils/harness';
 import { attachCounts, attachLine, attachTitle, type AttachCount } from '../utils/attachCount';
@@ -10,6 +11,7 @@ import { TicketKeys } from './RowReferences';
 
 const err = (e: unknown) => e instanceof Error ? e.message : String(e);
 const size = (bytes: number) => bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : bytes >= 1024 ? `${Math.round(bytes / 1024)} KB` : `${bytes} B`;
+const clock = (at: number) => new Date(at).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
 const percent = (part: number, whole: number) => whole > 0 ? `${Math.round(100 * part / whole)}%` : '';
 const UNINDEXED_NAME: Record<string, string> = { antigravity: 'Antigravity', pi: 'Pi' };
 
@@ -33,12 +35,45 @@ export function toolRows(s: Session): { name: string; calls: number; bytes: numb
     .sort((a, b) => b.carried - a.carried || b.bytes - a.bytes || b.calls - a.calls);
 }
 
+/** A section's heading with its main figure at the end of the same line (MCR-557) */
+function Heading({ children, title, figure, figureTitle }: { children: ReactNode; title?: string; figure?: ReactNode; figureTitle?: string }) {
+  return <h4 title={title}><span>{children}</span>{figure && <span className="hs-stats-figure" title={figureTitle}>{figure}</span>}</h4>;
+}
+
+/** A small figure, two to a line where the pane has the width; `whole` takes the line */
+function Fact({ label, title, value, valueTitle, whole, className }: { label: ReactNode; title?: string; value: ReactNode; valueTitle?: string; whole?: boolean; className?: string }) {
+  return <div className={whole ? 'hs-stats-whole' : undefined}><dt title={title}>{label}</dt><dd className={className} title={valueTitle}>{value}</dd></div>;
+}
+
+const Arrow = ({ open }: { open: boolean }) => open ? <ChevronDown size={12} aria-hidden/> : <ChevronRight size={12} aria-hidden/>;
+
+/**
+ * A row of a list: a name, then its figures in columns that line up with the
+ * rows around it, and its share of the largest as a light fill behind them.
+ * With `onToggle` the whole row is the button that opens `children`.
+ */
+function Line({ name, figures, title, share = 0, className, open = false, onToggle, children }: {
+  name: string; figures: ReactNode[]; title?: string;
+  /** 0 to 1, for the fill */
+  share?: number;
+  className?: string; open?: boolean; onToggle?: () => void; children?: ReactNode;
+}) {
+  const line = `hs-stats-line hs-stats-cols-${figures.length}`;
+  const style = share > 0 ? { '--share': `${100 * share}%` } as CSSProperties : undefined;
+  const cells = <><span className="hs-stats-name">{onToggle && <Arrow open={open}/>}{name}</span>{figures.map((f, i) => <span key={i}>{f}</span>)}</>;
+  return <li className={className} title={title}>
+    {onToggle
+      ? <button type="button" className={`hs-stats-toggle ${line}`} aria-expanded={open} style={style} onClick={onToggle}>{cells}</button>
+      : <div className={line} style={style}>{cells}</div>}
+    {open && children}
+  </li>;
+}
+
 /** Rows of a part of the start: a name, how many it stands for when that is known, and its size */
-function PartRows({ rows, most }: { rows: PartRow[]; most: number }) {
-  return <>{rows.map(r => <li key={r.name} className="hs-stats-sub" title={`${r.name}: ${r.count ? `${r.count} · ` : ''}${size(r.bytes)}`}>
-    <span className="hs-stats-name">{r.name}</span><span>{r.count ?? ''}</span><span>{size(r.bytes)}</span>
-    <i style={{ width: `${100 * r.bytes / most}%` }}/>
-  </li>)}</>;
+function PartRows({ rows }: { rows: PartRow[] }) {
+  const most = Math.max(1, ...rows.map(r => r.bytes));
+  return <ul>{rows.map(r => <Line key={r.name} className="hs-stats-sub" name={r.name} figures={[r.count ?? '', size(r.bytes)]} share={r.bytes / most}
+    title={`${r.name}: ${r.count ? `${r.count} · ` : ''}${size(r.bytes)}`}/>)}</ul>;
 }
 
 const sameCount = (a: AttachCount | null, b: AttachCount | null) =>
@@ -66,7 +101,8 @@ export function TerminalCounts({ id }: { id: string }) {
  * What the selected session spent and what fills its context, read from its
  * transcript (OpenCode's: its session database) by the Sessions index (so it needs the Sessions grant and is one
  * model response behind). Tool output is shown in bytes: transcripts record
- * no tokens per tool. The Usage part of the Profile pane (`SessionProfile`, MCR-495).
+ * no tokens per tool. The part of the Profile pane below the profile
+ * (`SessionProfile`, MCR-495), compact since MCR-557.
  */
 export default function SessionStats({ session, active, all }: {
   session: Hosted; active: boolean;
@@ -135,108 +171,104 @@ export default function SessionStats({ session, active, all }: {
     const tickets = stats.tickets?.length ? stats.tickets.join(', ') : '';
     const memoryRefs = stats.memoryRefs?.length ? String(stats.memoryRefs.length) : '';
     const hasDetails = Boolean(effort || events || started || updated || tickets || memoryRefs);
+    // What the cache means for the next message: in the heading's tooltip, the figure itself is on its line
+    const cacheMeans = !cache ? '' : cache.assumed
+      ? 'Codex records no cache lifetime. A request within an hour of the last one is usually still served from the cache; after hours of pause it is often gone.'
+      : cache.warm
+        ? `A message before ${clock(cache.until)} reads the context from the cache.`
+        : `Waking it up writes about ${compact(c.now)} tokens to the cache again.`;
     return <>
       <section>
-        <h4>Context</h4>
-        <p className="hs-stats-big">{compact(c.now)}<small title={limit?.assumed ? 'Claude Code does not record the context limit: 200K is assumed, 1M once the session has held more than 200K' : undefined}>{limit ? ` of ${limit.assumed ? '~' : ''}${compact(limit.size)} · ${percent(c.now, limit.size)}` : ' tokens now'}</small></p>
+        <Heading figureTitle={limit?.assumed ? 'Claude Code does not record the context limit: 200K is assumed, 1M once the session has held more than 200K' : undefined}
+          figure={<><b>{compact(c.now)}</b>{limit ? ` of ${limit.assumed ? '~' : ''}${compact(limit.size)} · ${percent(c.now, limit.size)}` : ' tokens now'}</>}>Context</Heading>
         {scale > 0 && <div className="hs-stats-bar" role="img" aria-label={limit ? `${percent(c.now, limit.size)} of the context window` : `${percent(c.now, c.peak)} of this session's peak`}><span style={{ width: `${Math.min(100, 100 * c.now / scale)}%` }}/></div>}
         <dl>
-          <dt title="Input of the first reply: instructions, tool definitions and skill listings, before any work">At start</dt><dd>{compact(c.first)}</dd>
-          <dt>Peak</dt><dd>{compact(c.peak)}</dd>
-          {average > 0 && <><dt title="The context an average response read. Every response reads the whole context again, so this, more than the size now, is what the session's input cost follows">Average</dt><dd>{compact(average)}</dd></>}
-          {parts.largeResponses > 0 && <><dt title={`Responses that read more than ${compact(LARGE_CONTEXT)}, and their share of all the input read`}>Above {compact(LARGE_CONTEXT)}</dt><dd>{percent(parts.largeResponses, parts.responses)} of responses · {percent(parts.largeSum, parts.contextSum)} of input</dd></>}
-          <dt>Compactions</dt><dd>{c.compactions}</dd>
+          <Fact label="At start" title="Input of the first reply: instructions, tool definitions and skill listings, before any work" value={compact(c.first)}/>
+          <Fact label="Peak" value={compact(c.peak)}/>
+          {average > 0 && <Fact label="Average" title="The context an average response read. Every response reads the whole context again, so this, more than the size now, is what the session's input cost follows" value={compact(average)}/>}
+          <Fact label="Compactions" value={c.compactions}/>
+          {parts.largeResponses > 0 && <Fact whole label={`Above ${compact(LARGE_CONTEXT)}`} title={`Responses that read more than ${compact(LARGE_CONTEXT)}, and their share of all the input read`}
+            value={`${percent(parts.largeResponses, parts.responses)} of responses · ${percent(parts.largeSum, parts.contextSum)} of input`}/>}
         </dl>
       </section>
       {start.length > 0 && <section className="hs-stats-start">
-        <h4 title="What the session held before any work, as Claude Code recorded it: the first request's system prompt and tool definitions, and the listings and files added to the first prompt. Bytes, not tokens: the transcript records tokens per response, not per part. Every response reads all of it again.">At start · {size(startBytes)}</h4>
+        <Heading title="What the session held before any work, as Claude Code recorded it: the first request's system prompt and tool definitions, and the listings and files added to the first prompt. Bytes, not tokens: the transcript records tokens per response, not per part. Every response reads all of it again."
+          figure={size(startBytes)}>At start</Heading>
         <ul>
-          {start.map(g => <li key={g.key} className={g.rows.length ? 'hs-stats-group' : undefined} title={`${g.name}: ${size(g.bytes)}`}>
-            {g.rows.length
-              ? <button type="button" className="hs-stats-toggle hs-stats-name" aria-expanded={!!open[g.key]} onClick={() => toggle(g.key)}>{g.name}</button>
-              : <span className="hs-stats-name">{g.name}</span>}
-            <span>{g.count ?? ''}</span><span>{size(g.bytes)}</span>
-            {!open[g.key] && <i style={{ width: `${100 * g.bytes / largest}%` }}/>}
-            {open[g.key] && <ul><PartRows rows={g.rows} most={Math.max(1, ...g.rows.map(r => r.bytes))}/></ul>}
-          </li>)}
+          {start.map(g => <Line key={g.key} name={g.name} figures={[g.count ?? '', size(g.bytes)]} title={`${g.name}: ${size(g.bytes)}`} share={g.bytes / largest}
+            open={!!open[g.key]} onToggle={g.rows.length ? () => toggle(g.key) : undefined}><PartRows rows={g.rows}/></Line>)}
+          {parts.start.toolsNow > Object.keys(parts.start.tools).length && <Line className="hs-stats-minor" name="Tool definitions now" figures={[parts.start.toolsNow, size(parts.start.toolBytesNow)]}
+            title="Definitions loaded since the start, through tool search, are sent with every request from then on"/>}
+          {idle.length > 0 && <Line className="hs-stats-minor" name="MCP servers not called" figures={[idle.length, size(totalBytes(idle))]}
+            title={`${idle.length} MCP ${idle.length === 1 ? 'server' : 'servers'} not called yet, and what they put into the start`}
+            open={!!open.idle} onToggle={() => toggle('idle')}><PartRows rows={idle}/></Line>}
         </ul>
-        {parts.start.toolsNow > Object.keys(parts.start.tools).length && <p className="hs-stats-note" title="Definitions loaded since the start, through tool search, are sent with every request from then on">Tool definitions now: {parts.start.toolsNow} · {size(parts.start.toolBytesNow)}</p>}
-        {idle.length > 0 && <>
-          <p className="hs-stats-note"><button type="button" className="hs-stats-toggle" aria-expanded={!!open.idle} onClick={() => toggle('idle')}>{idle.length} MCP {idle.length === 1 ? 'server' : 'servers'} not called yet · {size(totalBytes(idle))}</button></p>
-          {open.idle && <ul><PartRows rows={idle} most={Math.max(1, ...idle.map(r => r.bytes))}/></ul>}
-        </>}
       </section>}
       {cache && <section className={cache.warm ? 'hs-cache-warm' : cache.assumed ? undefined : 'hs-cache-cold'}>
-        <h4 title="The prompt cache keeps the context ready between requests. Read from it, input costs about a tenth; once it has expired, the next request writes the whole context again (1.25× the input price for a 5-minute cache, 2× for a 1-hour one).">Cache</h4>
-        <p className="hs-stats-big">{cache.warm ? (cache.assumed ? 'Probably warm' : 'Warm') : cache.assumed ? 'Unknown' : 'Cold'}<small>{cache.warm ? ` · ${cache.assumed ? '~' : ''}${runningFor(now, cache.until)} left` : cache.assumed ? ` · last request ${runningFor(c.cacheAt ?? cache.until, now)} ago` : ` · for ${runningFor(cache.until, now)}`}</small></p>
-        <p className="hs-stats-note">{cache.assumed
-          ? 'Codex records no cache lifetime. A request within an hour of the last one is usually still served from the cache; after hours of pause it is often gone.'
-          : cache.warm
-            ? `A message before ${new Date(cache.until).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })} reads the context from the cache.`
-            : `Waking it up writes about ${compact(c.now)} tokens to the cache again.`}</p>
+        <Heading title={`The prompt cache keeps the context ready between requests. Read from it, input costs about a tenth; once it has expired, the next request writes the whole context again (1.25× the input price for a 5-minute cache, 2× for a 1-hour one).\n\n${cacheMeans}`}
+          figure={cache.warm
+            ? cache.assumed ? <><b>Probably warm</b> ~{runningFor(now, cache.until)} left</> : <><b>Warm</b> {runningFor(now, cache.until)} left, until {clock(cache.until)}</>
+            : cache.assumed ? <><b>Unknown</b> last request {runningFor(c.cacheAt ?? cache.until, now)} ago</> : <><b>Cold</b> for {runningFor(cache.until, now)}, wakes with {compact(c.now)}</>}>Cache</Heading>
         <dl>
-          <dt>Lifetime</dt><dd>{cache.assumed ? '~' : ''}{cache.ttl >= 3600 ? `${cache.ttl / 3600} h` : `${cache.ttl / 60} min`}{cache.assumed ? ', assumed' : ''}</dd>
-          <dt title={cache.assumed
+          <Fact label="Lifetime" value={`${cache.assumed ? '~' : ''}${cache.ttl >= 3600 ? `${cache.ttl / 3600} h` : `${cache.ttl / 60} min`}${cache.assumed ? ', assumed' : ''}`} whole={cache.assumed}/>
+          <Fact label="Cold wakeups" title={cache.assumed
             ? 'Responses that came over 5 minutes after the one before and were mostly not served from the cache'
-            : 'Requests sent after the cache had expired: a prompt after a long pause, or a tool that ran longer than the cache lives'}>Cold wakeups</dt><dd>{c.coldWakeups ?? 0}</dd>
-          {(c.coldWakeups ?? 0) > 0 && <><dt title="Input of those requests that was not read from the cache">read uncached</dt><dd>{compact(c.coldTokens ?? 0)}{u.input ? ` · ${percent(c.coldTokens ?? 0, u.input)}` : ''}</dd></>}
+            : 'Requests sent after the cache had expired: a prompt after a long pause, or a tool that ran longer than the cache lives'} value={c.coldWakeups ?? 0}/>
+          {(c.coldWakeups ?? 0) > 0 && <Fact whole className="hs-stats-quiet" label="Read uncached" title="Input of those requests that was not read from the cache"
+            value={`${compact(c.coldTokens ?? 0)}${u.input ? ` · ${percent(c.coldTokens ?? 0, u.input)} of input` : ''}`}/>}
         </dl>
       </section>}
       <section>
-        <h4>Tokens{stats.usageKnown ? '' : ' (not recorded)'}</h4>
+        <Heading figure={cost !== null && <b>≈ ${cost.toFixed(2)}</b>} figureTitle="Estimated at standard API rates across compactions; not a subscription bill">Tokens{stats.usageKnown ? '' : ' (not recorded)'}</Heading>
         <dl>
-          <dt>Input</dt><dd>{compact(u.input)}</dd>
-          <dt title="Part of the input served from the prompt cache">from cache</dt><dd>{compact(u.cached)}{u.input ? ` · ${percent(u.cached, u.input)}` : ''}</dd>
-          {u.cacheWrite > 0 && <><dt>cache written</dt><dd>{compact(u.cacheWrite)}</dd></>}
-          <dt>Output</dt><dd>{compact(u.output)}</dd>
-          {u.reasoning > 0 && <><dt title="Part of the output">reasoning</dt><dd>{compact(u.reasoning)}</dd></>}
-          {cost !== null && <><dt title="Estimated at standard API rates across compactions; not a subscription bill">Estimated cost</dt><dd>≈ ${cost.toFixed(2)}</dd></>}
+          <Fact label="Input" value={compact(u.input)}/>
+          <Fact label="Output" value={compact(u.output)}/>
+          <Fact label="Cached" title="Part of the input served from the prompt cache" value={`${compact(u.cached)}${u.input ? ` · ${percent(u.cached, u.input)}` : ''}`}/>
+          {u.cacheWrite > 0 && <Fact label="Written" title="Part of the input written to the prompt cache" value={compact(u.cacheWrite)}/>}
+          {u.reasoning > 0 && <Fact label="Reasoning" title="Part of the output" value={compact(u.reasoning)}/>}
+          {models.length > 0 ? models.map(([name, m]) => {
+            const tip = modelSummary(name, m);
+            return <Fact key={name} whole className="hs-stats-quiet hs-stats-model" label={name} title={tip} value={compact(m.input + m.output)} valueTitle={tip}/>;
+          }) : stats.model ? <Fact whole label="Model" value={stats.model} valueTitle={stats.model}/> : null}
         </dl>
-        {models.length > 0 ? <dl>{models.map(([name, m]) => {
-          const tip = modelSummary(name, m);
-          return <span key={name} className="hs-stats-row"><dt title={tip}>{name}</dt><dd title={tip}>{compact(m.input + m.output)}</dd></span>;
-        })}</dl> : stats.model ? <dl><span className="hs-stats-row"><dt>Model</dt><dd title={stats.model}>{stats.model}</dd></span></dl> : null}
       </section>
       <section>
-        <h4 title={withCarried
+        <h4 className={tools.length ? `hs-stats-line hs-stats-cols-${withCarried ? 3 : 2}` : undefined} title={withCarried
           ? 'Calls, the size of what each tool returned into the context, and what was read again: the same output counted once for every response that followed while the context still held it (until a compaction). Bytes, not tokens: transcripts record no tokens per tool.'
-          : 'Calls, and the size of what each tool returned into the context. Bytes, not tokens: transcripts record no tokens per tool.'}>Tools · calls · returned{withCarried ? ' · read again' : ''}</h4>
+          : 'Calls, and the size of what each tool returned into the context. Bytes, not tokens: transcripts record no tokens per tool.'}>
+          <span>Tools</span>{tools.length > 0 && <><span>calls</span><span>returned</span>{withCarried && <span>read again</span>}</>}
+        </h4>
         {tools.length === 0 ? <p className="hs-stats-note">No tool calls yet.</p> : <ul>
-          {visibleTools.map(t => <li key={t.name} className={withCarried ? 'hs-stats-wide' : undefined} title={`${t.name}: ${t.calls} calls, ${size(t.bytes)} returned${withCarried ? `, ${size(t.carried)} read again` : ''}`}>
-            <span className="hs-stats-name">{t.name}</span><span>{t.calls}</span><span>{size(t.bytes)}</span>{withCarried && <span>{size(t.carried)}</span>}
-            <i style={{ width: `${100 * (withCarried ? t.carried / mostCarried : t.bytes / most)}%` }}/>
-          </li>)}
-          {tools.length > 14 && <li className="hs-stats-more">
-            <button type="button" className="hs-stats-toggle" onClick={() => setAllTools(v => !v)}>
-              {allTools ? 'Show fewer tools' : `Show all ${tools.length} tools (${tools.length - 14} more)`}
-            </button>
-          </li>}
+          {visibleTools.map(t => <Line key={t.name} name={t.name} figures={[t.calls, size(t.bytes), ...withCarried ? [size(t.carried)] : []]}
+            title={`${t.name}: ${t.calls} calls, ${size(t.bytes)} returned${withCarried ? `, ${size(t.carried)} read again` : ''}`}
+            share={withCarried ? t.carried / mostCarried : t.bytes / most}/>)}
+          {tools.length > 14 && <Line className="hs-stats-minor" name={allTools ? 'Show fewer tools' : `Show all ${tools.length} tools (${tools.length - 14} more)`} figures={[]}
+            open={allTools} onToggle={() => setAllTools(v => !v)}/>}
         </ul>}
       </section>
       {(skills.length > 0 || parts.start.skillsListed > 0) && <section>
-        <h4 title="Skills the agent invoked; whether they did their job is not recorded">Skills invoked</h4>
-        {skills.length > 0
-          ? <ul>{skills.map(([name, n]) => <li key={name} title={`${name}: ${n}`}><span className="hs-stats-name">{name}</span><span>{n}</span></li>)}</ul>
-          : <p className="hs-stats-note">None yet.</p>}
-        {parts.start.skillsListed > 0 && <>
-          <p className="hs-stats-note" title="Every listed skill has an entry (its name and description) in the context from the start, invoked or not. The listing is sent again after a compaction or a resume.">
-            {parts.start.skillsListed} listed · {size(listing)}{parts.start.skillListings > 1 ? ` · sent ${parts.start.skillListings} times, ${size(parts.start.skillBytesSent)}` : ''}
-          </p>
-          {unused.length > 0 && <>
-            <p className="hs-stats-note"><button type="button" className="hs-stats-toggle" aria-expanded={!!open.unused} onClick={() => toggle('unused')}>{unused.length} never invoked · {size(totalBytes(unused))}</button></p>
-            {open.unused && <ul><PartRows rows={unused} most={Math.max(1, ...unused.map(r => r.bytes))}/></ul>}
+        <Heading title="Skills the agent invoked; whether they did their job is not recorded" figure={skills.length === 0 && 'None yet'}>Skills invoked</Heading>
+        <ul>
+          {skills.map(([name, n]) => <Line key={name} name={name} figures={[n, '']} title={`${name}: ${n}`}/>)}
+          {parts.start.skillsListed > 0 && <>
+            <Line className="hs-stats-minor" name="Listed" figures={[parts.start.skillsListed, size(listing)]}
+              title="Every listed skill has an entry (its name and description) in the context from the start, invoked or not. The listing is sent again after a compaction or a resume."/>
+            {parts.start.skillListings > 1 && <Line className="hs-stats-minor" name="Listing sent" figures={[`${parts.start.skillListings} times`, size(parts.start.skillBytesSent)]}
+              title="The listing is sent again after a compaction or a resume: how often it was sent, and the bytes of all of them"/>}
+            {unused.length > 0 && <Line className="hs-stats-minor" name="Never invoked" figures={[unused.length, size(totalBytes(unused))]}
+              open={!!open.unused} onToggle={() => toggle('unused')}><PartRows rows={unused}/></Line>}
           </>}
-        </>}
+        </ul>
       </section>}
       {hasDetails && <section>
-        <h4>Session</h4>
+        <Heading>Session</Heading>
         <dl>
-          {effort && <><dt>Effort</dt><dd>{effort}</dd></>}
-          {events && <><dt>Events</dt><dd>{events}</dd></>}
-          {started && <><dt>Started</dt><dd title={started}>{started}</dd></>}
-          {updated && <><dt>Updated</dt><dd title={updated}>{updated}</dd></>}
-          {tickets && <><dt>Tickets</dt><dd className="hs-stats-tickets" title={tickets}><TicketKeys keys={stats.tickets ?? []} cwd={session.cwd}/></dd></>}
-          {memoryRefs && <><dt title={stats.memoryRefs.join('\n')}>Memory refs</dt><dd title={stats.memoryRefs.join('\n')}>{memoryRefs}</dd></>}
+          {effort && <Fact label="Effort" value={effort}/>}
+          {events && <Fact label="Events" value={events}/>}
+          {started && <Fact whole label="Started" value={started} valueTitle={started}/>}
+          {updated && <Fact whole label="Updated" value={updated} valueTitle={updated}/>}
+          {tickets && <Fact whole label="Tickets" className="hs-stats-tickets" value={<TicketKeys keys={stats.tickets ?? []} cwd={session.cwd}/>} valueTitle={tickets}/>}
+          {memoryRefs && <Fact label="Memory refs" title={stats.memoryRefs.join('\n')} value={memoryRefs} valueTitle={stats.memoryRefs.join('\n')}/>}
         </dl>
       </section>}
       <p className="hs-stats-note">{provider === 'opencode' ? "From OpenCode's session database" : 'From the transcript'}, as of the last reply.</p>

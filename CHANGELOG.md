@@ -25,6 +25,7 @@
 - On macOS, a zsh hook that sets `TMPDIR` when the folder changes (`chpwd`) no longer replaces the private temporary folder of a Codex session on an inference endpoint of your own. Its sandbox could then write the folder the hook named. Agent MCR's check of Codex's sandbox before a start had the same fault, for other Codex sessions too. A session that is already running keeps the folder it has until you restart it (MCR-387).
 - The Conversation view is now a Beta feature, with its switch in Settings → Features. On the Stable preset a session shows its terminal only, without the Terminal/Conversation switch. Switching the view off brings an open conversation back to its terminal, where nothing is typed, sent or cleared. A draft you wrote in the view is kept while the window is open, and the session's pane says so (MCR-567).
 - Back and Forward in the top bar no longer stand in a box with a scrollbar, which could also cut off their tooltips. They had taken over the style of the update history in Settings → About (MCR-554).
+- The Profile pane is much shorter: each section shows its main figure beside its heading, small figures stand two to a line, and a row's share is a light fill behind it. The session's usage is always shown and no longer folds. The rows that open, and other plain buttons in the Work pane, Changes, the Cockpit and the Live list, no longer have a box around them (MCR-557).
 
 ### Codex approval review under an auto-mode root
 

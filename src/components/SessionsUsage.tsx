@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { ChevronDown, ChevronRight } from 'lucide-react';
 import { compact, type Session } from '../utils/sessions';
 import type { Hosted } from '../utils/harness';
 import { estimatedCost } from '../utils/sessionCost';
@@ -7,7 +8,7 @@ import { indexedSession } from './SessionMetrics';
 
 const KEY = 'hs-usage-all';
 
-/** What the Usage pane needs to list every running session: the Live list's own read, nothing asked again */
+/** What the Profile pane needs to list every running session: the Live list's own read, nothing asked again */
 export interface AllSessions {
   hosted: Hosted[];
   data: Record<string, Session>;
@@ -17,7 +18,7 @@ export interface AllSessions {
 
 /**
  * Every running session the index has figures for, dearest first, in the
- * Usage pane (MCR-47): where each started, where it stands, what an average
+ * Profile pane (MCR-47): where each started, where it stands, what an average
  * response read. From the read the Live list makes for its rows
  * (`useSessionMetrics`), so nothing is asked for here. The figures are each
  * conversation's whole life, not a day's: the index keeps no days.
@@ -34,7 +35,9 @@ export default function SessionsUsage({ all, current }: { all: AllSessions; curr
   const cost = (n: number | null) => n === null ? '' : `≈ $${n.toFixed(2)}`;
   return <section className="hs-usage-all">
     <h4 title="Every running session the index has figures for, dearest first. Each figure is of the conversation's whole life, not of today. Cost is an estimate at standard API rates, not a subscription bill; a session without one (another agent, an unknown model) is listed after the others.">
-      <button type="button" className="hs-stats-toggle" aria-expanded={open} onClick={toggle}>All sessions · {t.sessions}{t.priced > 0 ? ` · ${cost(t.cost)}` : ''}</button>
+      <button type="button" className="hs-stats-toggle" aria-expanded={open} onClick={toggle}>
+        {open ? <ChevronDown size={12} aria-hidden/> : <ChevronRight size={12} aria-hidden/>}<span>All sessions · {t.sessions}</span>{t.priced > 0 && <span>{cost(t.cost)}</span>}
+      </button>
     </h4>
     {open && <>
       <ul>{rows.map(r => <li key={r.id} aria-current={r.id === current || undefined}

@@ -1,5 +1,4 @@
 import { useEffect, useState } from 'react';
-import { ChevronDown, ChevronRight } from 'lucide-react';
 import { harnessApi, launchProfile, type Hosted, type PinnedProfile } from '../utils/harness';
 import { agentLabel } from '../utils/agents';
 import SessionStats from './SessionStats';
@@ -7,15 +6,14 @@ import type { AllSessions } from './SessionsUsage';
 
 /**
  * The Profile pane beside a terminal (MCR-495): the profile the session was
- * launched with, read-only and known before the first reply, then its Usage
- * (`SessionStats`), which folds. Only the focused session's pane shows it,
+ * launched with, read-only and known before the first reply, then what it
+ * used (`SessionStats`), always shown since MCR-557. Only the focused session's pane shows it,
  * so in a split it follows the focus. The label, model and effort come from
  * the copy pinned at launch (`harnessApi.launchProfile`), read again when the
  * session's launch digest changes (a restart that takes the profile anew)
  */
-export default function SessionProfile({ session, active, usageOpen, onUsageOpen, all }: {
+export default function SessionProfile({ session, active, all }: {
   session: Hosted; active: boolean;
-  usageOpen: boolean; onUsageOpen: (open: boolean) => void;
   all?: AllSessions;
 }) {
   const saved = session.harness?.agentProfile;
@@ -35,21 +33,19 @@ export default function SessionProfile({ session, active, usageOpen, onUsageOpen
   const agent = p.agent ? agentLabel(p.agent) : '';
   const name = bare ? agent || 'Unknown agent' : agent && agent !== p.name ? `${agent} · ${p.name}` : p.name;
   return <aside className="hs-stats hs-profile" aria-label="Session profile">
-    <section>
-      <h4>Profile</h4>
-      <p className="hs-profile-name" title={bare ? undefined : `Profile ${p.id}`}>{name}</p>
-      {!bare && p.name !== p.id && <p className="hs-profile-agent">{p.id}</p>}
+    <header className="hs-profile-head">
+      <p>
+        <strong className="hs-profile-name" title={bare ? undefined : `Profile ${p.id}`}>{name}</strong>
+        {bare && <span title="Started without an agent profile"> · no profile</span>}
+        {!bare && p.name !== p.id && <span> {p.id}</span>}
+      </p>
       {(p.model || p.effort) && <dl>
-        {p.model && <><dt>Model</dt><dd title={p.model}>{p.model}</dd></>}
-        {p.effort && <><dt>Effort</dt><dd>{p.effort}</dd></>}
+        {p.model && <div className="hs-stats-whole"><dt>Model</dt><dd title={p.model}>{p.model}</dd></div>}
+        {p.effort && <div className="hs-stats-whole"><dt>Effort</dt><dd>{p.effort}</dd></div>}
       </dl>}
-      {bare && <p className="hs-stats-note">Started without an agent profile.</p>}
       {p.unknown && <p className="hs-stats-note">This profile may have changed since the session started: the copy it was launched with cannot be read, so its model and effort are not shown.</p>}
       {p.lowered && <p className="hs-stats-note" title="The profile asked for allowed more than the session that started it, so it runs with that session's limits">Lowered to the limits of the session that started it.</p>}
-    </section>
-    <button type="button" className="hs-stats-toggle hs-profile-usage" aria-expanded={usageOpen} onClick={() => onUsageOpen(!usageOpen)}>
-      {usageOpen ? <ChevronDown size={12} aria-hidden/> : <ChevronRight size={12} aria-hidden/>}Usage
-    </button>
-    {usageOpen && <SessionStats session={session} active={active} all={all}/>}
+    </header>
+    <SessionStats session={session} active={active} all={all}/>
   </aside>;
 }
