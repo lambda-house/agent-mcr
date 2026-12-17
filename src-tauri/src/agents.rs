@@ -1034,7 +1034,8 @@ pub const COMMAND_CENTER_NOTE: &str = "Codex asks to trust this folder: 1 starts
 /// `--tools` and `--disallowedTools` (Claude Code 2.1.330). Profile authors
 /// cannot supply `--allowedTools`: it skips the operator's prompt. The
 /// launcher supplies allow rules for the harness tools on every launch
-/// (MCR-414), delivery leads (MCR-143) and auto-mode roots (MCR-152).
+/// (MCR-414), delivery leads (MCR-143) and the servers the operator names for
+/// auto-mode roots (MCR-25).
 pub static CLAUDE_ENVELOPE: Envelope = Envelope {
     id: "claude",
     label: "Claude Code",

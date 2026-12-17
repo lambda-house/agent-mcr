@@ -139,7 +139,7 @@ pub fn matching_root(
 
 pub const CANNOT_READ: &str = "Cannot read auto-mode.json";
 pub const INVALID: &str = "Invalid auto-mode.json: it must be {\"roots\": [paths], \"allowedMcpServers\": [names]}, each part optional";
-pub const INVALID_SERVER: &str = "Invalid name in allowedMcpServers of auto-mode.json: use a server's name alone, of letters, digits, - and _, and none of Agent MCR's own servers";
+pub const INVALID_SERVER: &str = "Invalid allowedMcpServers in auto-mode.json: at most 32 names, each of at most 64 letters, digits, - and _, without __ or an _ at an end, none of them a server of Agent MCR's own or a name with \"supervisor\" in it";
 pub const RELATIVE_ROOT: &str = "Invalid root in auto-mode.json: use an absolute path or ~/";
 pub const UNRESOLVED_ROOT: &str = "Cannot resolve a root in auto-mode.json";
 
@@ -551,6 +551,10 @@ mod tests {
         refused(serde_json::json!(many));
         for wrong in [serde_json::json!("atlassian"), serde_json::json!(null), serde_json::json!([1])] {
             assert_eq!(read(serde_json::json!(["~/work"]), wrong, "claude").err().as_deref(), Some(INVALID));
+        }
+        // The operator's text names every limit, with the numbers the check uses
+        for limit in [format!("at most {MAX_SERVERS} names"), format!("at most {MAX_SERVER_NAME} letters"), format!("\"{}\"", crate::harness::SUPERVISOR_SERVER)] {
+            assert!(INVALID_SERVER.contains(&limit), "{limit}");
         }
         // The service's log names the place, never the text
         let told = refused_servers(&["atlassian".into(), "private name".into()]).unwrap();
