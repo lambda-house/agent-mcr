@@ -1510,13 +1510,18 @@ fn review_question(grant: bool, session: &str, checked: &Value) -> String {
         return format!("{session}\n\nCodex's own reviewer, not you, will answer approval requests of Codex executors this session starts from now on. Claude Code executors it starts from now on pass this on to theirs. A restart or a resume of this session keeps the grant. Executors that already run keep asking you.{history}");
     }
     // Ids with the names, as above; a long list is cut, never silently
-    let running = checked["reviewed"].as_array().map(Vec::as_slice).unwrap_or_default();
-    let mut lines: Vec<String> = running.iter().take(8).map(|s| format!("{} \u{00b7} {}", quoted(s["name"].as_str().unwrap_or("")), s["id"].as_str().unwrap_or(""))).collect();
-    if running.len() > 8 {
-        lines.push(format!("and {} more", running.len() - 8));
-    }
-    let running = if lines.is_empty() { String::new() } else { format!("\n\nThese run with Codex's reviewer and keep it until they end:\n{}", lines.join("\n")) };
-    format!("{session}\n\nCodex executors that this session, or one below it, starts from now on will ask you again.{running}")
+    let listed = |key: &str, what: &str| {
+        let sessions = checked[key].as_array().map(Vec::as_slice).unwrap_or_default();
+        let mut lines: Vec<String> = sessions.iter().take(8).map(|s| format!("{} \u{00b7} {}", quoted(s["name"].as_str().unwrap_or("")), s["id"].as_str().unwrap_or(""))).collect();
+        if sessions.len() > 8 {
+            lines.push(format!("and {} more", sessions.len() - 8));
+        }
+        if lines.is_empty() { String::new() } else { format!("\n\n{what}\n{}", lines.join("\n")) }
+    };
+    let running = listed("reviewed", "These run with Codex's reviewer and keep it until they end:");
+    // MCR-585: what an earlier version left without a record loses it too
+    let unrecorded = listed("unrecorded", "These lose it too, because an earlier version did not record where they got it. One that runs with Codex's reviewer keeps it until it ends:");
+    format!("{session}\n\nCodex executors that this session, or one below it, starts from now on will ask you again.{running}{unrecorded}")
 }
 
 /// Let one running Claude session pass automatic approval review to the Codex
@@ -2184,6 +2189,9 @@ mod tests {
         assert!(withdraw(1).ends_with("keep it until they end:\n\u{201c}worker\u{201d} \u{00b7} x0"), "{}", withdraw(1));
         assert!(withdraw(10).ends_with("x7\nand 2 more"), "{}", withdraw(10));
         assert!(withdraw(0).ends_with("Codex executors that this session, or one below it, starts from now on will ask you again."), "{}", withdraw(0));
+        // MCR-585: one whose record does not say where it got this
+        let both = review_question(false, &session, &json!({"reviewed": [{"id": "x0", "name": "worker"}], "unrecorded": [{"id": "x1", "name": "other lead"}]}));
+        assert!(both.contains("\u{201c}worker\u{201d} \u{00b7} x0\n\nThese lose it too") && both.ends_with("keeps it until it ends:\n\u{201c}other lead\u{201d} \u{00b7} x1"), "{both}");
     }
 
     /// MCR-548 review round 2: what an agent chose, a name, a title or a
