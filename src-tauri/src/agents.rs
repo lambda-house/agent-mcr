@@ -859,6 +859,11 @@ pub trait Adapter: Sync {
     fn files(&self, _exe: &str, _supervisor: bool, _memory: bool) -> Vec<(String, String)> {
         Vec::new()
     }
+    /// A role-specific replacement for the shared settings file. Keep the
+    /// same directory so the file-tool guard still covers all launch files.
+    fn role_settings(&self, _exe: &str, _supervisor: bool, _memory: bool, _inventory: &crate::profiles::Inventory) -> Option<serde_json::Value> {
+        None
+    }
     /// The two of its files a launch names on its command line, as `files`
     /// names them: the one with the hooks (`Launch::settings`) and the one
     /// with the MCP servers (`Launch::mcp`). Empty for an agent with neither
@@ -1037,6 +1042,7 @@ pub const COMMAND_CENTER_NOTE: &str = "Codex asks to trust this folder: 1 starts
 /// (MCR-414), delivery leads (MCR-143) and the servers the operator names for
 /// auto-mode roots (MCR-25).
 pub static CLAUDE_ENVELOPE: Envelope = Envelope {
+    inventory: true,
     id: "claude",
     label: "Claude Code",
     command: "claude --permission-mode acceptEdits",
@@ -1074,6 +1080,7 @@ pub static CLAUDE_ENVELOPE: Envelope = Envelope {
 /// fallback model and no tool lists: Codex has no flag for them. Its
 /// workspace-write sandbox writes `TMPDIR` (MCR-243, `session_tmp`)
 pub static CODEX_ENVELOPE: Envelope = Envelope {
+    inventory: false,
     id: "codex",
     label: "Codex",
     command: "codex --sandbox workspace-write --ask-for-approval on-request",
@@ -1117,6 +1124,7 @@ pub static CODEX_ENVELOPE: Envelope = Envelope {
 /// classifier approves commands, is its Auto rung, refused until D18a, and
 /// `yolo` is never a rung. No only list: its tool names are its own
 pub static QWEN_ENVELOPE: Envelope = Envelope {
+    inventory: false,
     id: "qwen",
     label: "Qwen Code",
     command: "qwen --approval-mode auto-edit",
@@ -1153,6 +1161,7 @@ pub static QWEN_ENVELOPE: Envelope = Envelope {
 
 /// A plain terminal: whatever the person runs in it
 pub static SHELL_ENVELOPE: Envelope = Envelope {
+    inventory: false,
     id: "shell",
     label: "Terminal",
     command: "",
@@ -1384,6 +1393,19 @@ impl Adapter for Claude {
         let mut files = vec![(hooks.to_string(), pretty(claude_settings(exe, supervisor, memory))), (mcp.to_string(), pretty(claude_mcp(exe, supervisor, memory)))];
         files.extend(claude_plugin().into_iter().map(|(name, content)| (format!("claude-plugin/{name}"), content)));
         files
+    }
+    fn role_settings(&self, exe: &str, supervisor: bool, memory: bool, inventory: &crate::profiles::Inventory) -> Option<serde_json::Value> {
+        if inventory.skills_off.is_empty() && inventory.plugins_off.is_empty() {
+            return None;
+        }
+        let mut settings = claude_settings(exe, supervisor, memory);
+        for skill in &inventory.skills_off {
+            settings["skillOverrides"][skill] = "off".into();
+        }
+        for plugin in &inventory.plugins_off {
+            settings["enabledPlugins"][plugin] = false.into();
+        }
+        Some(settings)
     }
     fn delivers_unasked(&self, p: &crate::profiles::AgentProfile) -> bool {
         p.delivers()
@@ -1618,6 +1640,12 @@ impl Claude {
     /// (`config_guard`)
     fn profile_launch_words(&self, p: &crate::profiles::AgentProfile, mode: &str, cmd_exe: bool, guard: &[String]) -> Vec<String> {
         let mut w = vec!["--permission-mode".into(), mode.into()];
+        if p.context.inventory.harness_mcp_only {
+            w.push("--strict-mcp-config".into());
+        }
+        if p.context.inventory.disable_skills {
+            w.push("--disable-slash-commands".into());
+        }
         let i = &p.inference;
         for (flag, value) in [("--model", &i.model), ("--fallback-model", &i.fallback_model), ("--effort", &i.effort)] {
             if let Some(v) = value {
@@ -1698,7 +1726,8 @@ impl Claude {
             words.push("--allowedTools".into());
         }
         words.extend(Self::harness_rules(l));
-        if l.claude_uses_auto() {
+        // A server absent from the strict config must not get an auto grant.
+        if l.claude_uses_auto() && !l.agent.is_some_and(|p| p.context.inventory.harness_mcp_only) {
             words.extend(l.allowed_servers.iter().map(|server| format!("mcp__{server}")));
         }
         Ok(words)
@@ -4161,6 +4190,53 @@ mod tests {
         });
         // Windows carries no guard: the path is named as it displays
         assert!(with_host_os("windows", || launch_path(&dir.join("settings.json"), adapter("claude"))).is_ok());
+    }
+
+    #[test]
+    fn claude_inventory_changes_discovery_without_granting_external_servers() {
+        let mut p = full_claude();
+        p.permissions.mode = Some("acceptEdits".into());
+        let servers = vec!["external".to_string()];
+        for restricted in [false, true] {
+            p.context.inventory.harness_mcp_only = restricted;
+            p.context.inventory.disable_skills = restricted;
+            let l = Launch {
+                profile: "claude",
+                agent: Some(&p),
+                auto_root: Some("/work"),
+                allowed_servers: &servers,
+                memory: true,
+                settings: "/cfg/hooks.json",
+                mcp: "/cfg/mcp.json",
+                plugin: "/cfg/role",
+                ..Default::default()
+            };
+            assert!(l.claude_uses_auto());
+            for words in [shell_words(&command_line(&l).unwrap()), windows_args(&l).unwrap()] {
+                for flag in ["--strict-mcp-config", "--disable-slash-commands"] {
+                    assert_eq!(words.iter().any(|w| w == flag), restricted);
+                }
+                assert_eq!(words.iter().any(|w| w == "mcp__external"), !restricted);
+                for required in ["--tools", "Read", "--mcp-config", "/cfg/mcp.json", "--plugin-dir", "--settings", "mcp__mcr", "mcp__mcr-memory"] {
+                    assert!(words.iter().any(|w| w == required), "{required} in {words:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn claude_inventory_preserves_hooks_and_supervisor_permissions() {
+        let mut inventory = crate::profiles::Inventory::default();
+        assert!(Claude.role_settings("/x", false, false, &inventory).is_none());
+        inventory.skills_off = vec!["old".into()];
+        inventory.plugins_off = vec!["unused@market".into()];
+        for (supervisor, memory) in [(true, true), (false, false)] {
+            let mut settings = Claude.role_settings("/x", supervisor, memory, &inventory).unwrap();
+            let map = settings.as_object_mut().unwrap();
+            assert_eq!(map.remove("skillOverrides"), Some(json!({"old":"off"})));
+            assert_eq!(map.remove("enabledPlugins"), Some(json!({"unused@market":false})));
+            assert_eq!(settings, claude_settings("/x", supervisor, memory));
+        }
     }
 
     /// MCR-414: every Claude launch, whatever its profile, mode or root,

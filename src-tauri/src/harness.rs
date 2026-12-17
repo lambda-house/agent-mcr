@@ -7648,7 +7648,20 @@ impl Harness {
         }
         // The adapter names the files its line reads: its own, never another agent's
         let (settings, mcp) = agent.file_names(supervisor, memory);
-        let (settings, mcp) = (self.dir.join(settings), self.dir.join(mcp));
+        let mcp = self.dir.join(mcp);
+        // Claude reads --settings after spawn. Concurrent roles, restarts and
+        // changes to memory must never replace a different launch's settings.
+        let settings = match chosen.as_ref().and_then(|c| agent.role_settings(&exe, supervisor, memory, &c.profile.context.inventory)) {
+            Some(value) => {
+                let bytes = serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?;
+                let path = self.dir.join(format!("role-settings-{}.json", crate::profiles::digest(&bytes)));
+                if std::fs::read(&path).ok().as_deref() != Some(bytes.as_slice()) {
+                    crate::atomic_write(&path, &bytes).map_err(|e| e.to_string())?;
+                }
+                path
+            }
+            None => self.dir.join(settings),
+        };
         // Its guard names the config folder: never under another name (MCR-407 P2-7)
         let settings_text = crate::agents::launch_path(&settings, agent)?;
         // A session with a role gets the plugin with its role skill too (agent-mcr:role);

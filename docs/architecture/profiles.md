@@ -2,9 +2,9 @@
 
 ## What it does
 
-- A role is an entry of the operator's file `<config dir>/roles.yaml` (`roles.rs`, MCR-400), edited in Settings → Roles or by hand. With no file, the seed compiled in (`roles-seed.yaml`) is what the roles are.
-- `roles::expand` turns a role into an `AgentProfile` (`profiles.rs`, MCR-126), which says how to launch one agent: model, mode, tool rules, contract, limits. `profiles::check` bounds it.
-- A session is launched from a profile by its id, and records which version it got.
+- Settings → Roles edits `<config dir>/roles.yaml` (MCR-400). Without it, MCR uses `roles-seed.yaml`.
+- `roles::expand` turns each role into an `AgentProfile` (MCR-126). `profiles::check` validates it. Each session records the profile id and version.
+- [Claude startup inventory](../../scripts/claude-inventory/README.md) narrows discovery per role. Skill and MCP expectations alone change nothing.
 
 Related: [agent-contract.md](agent-contract.md) (what each agent can be told, the modes as one ladder), [inference.md](inference.md) (a role's `endpoint`), [supervisors.md](supervisors.md) (who may start whom), [auto-mode.md](auto-mode.md).
 

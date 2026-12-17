@@ -167,3 +167,16 @@ describe('roles form', () => {
     expect(inShort('notes', { agent: 'codex' }, agent('codex'), false).join(' ')).not.toContain('Settings → Harnesses');
   });
 });
+
+it('keeps startup limits on supporting agents, names removed limits on a switch, and omits defaults', () => {
+  const inventory = { harness_mcp_only: true, skills_off: ['demo'] };
+  const def = { ...lead, inventory };
+  expect(inShort('supervisor', { agent: 'claude', inventory }, agent('claude'), false).join(' ')).toContain('use their own startup inventory');
+  expect(inShort('lead', def, agent('claude'), false).join(' ')).toContain('inherit these startup restrictions');
+  expect(onAgent('lead', def, agent('claude', { inventory: true })).def.inventory).toEqual(inventory);
+  const changed = onAgent('lead', def, agent('codex'));
+  expect(changed.def.inventory).toBeUndefined();
+  expect(changed.cleared).toContain('startup inventory');
+  expect(clean({ agent: 'claude', inventory: { skills_off: [], plugins_off: [], disable_skills: false, harness_mcp_only: false }, permissions: { only: [] } }))
+    .toEqual({ agent: 'claude', permissions: { only: [] } });
+});
