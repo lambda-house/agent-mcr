@@ -14,7 +14,7 @@
 //! agent or supervisor tool does.
 
 use crate::agents::Facts;
-use crate::profiles::{self, AgentProfile, Context, Contract, DoneField, Inference, Limits, Mcp, Permissions, Push, Role, Tools, Worktree};
+use crate::profiles::{self, AgentProfile, Context, Contract, DoneField, Inference, Inventory, Limits, Mcp, Permissions, Push, Role, Tools, Worktree};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -154,6 +154,8 @@ pub struct RoleDef {
     pub permissions: RolePermissions,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp: Vec<String>,
+    #[serde(default, skip_serializing_if = "Inventory::is_empty")]
+    pub inventory: Inventory,
     #[serde(default)]
     pub contract: RoleContract,
     #[serde(default)]
@@ -267,7 +269,7 @@ pub fn expand(name: &str, r: &RoleDef) -> Result<AgentProfile, String> {
         // cannot make the role fail its check either; the file keeps it, the screen says so (review r12)
         permissions: Permissions { mode: r.permissions.mode.clone(), start: r.permissions.plan_first.then(|| "plan".to_string()).filter(|_| role != Role::Supervisor), push: r.permissions.push, worktree: r.permissions.worktree },
         tools: Tools { deny, only: r.permissions.only.clone() },
-        context: Context { skills: r.skills.clone(), mcp: Mcp { require: r.mcp.clone() } },
+        context: Context { skills: r.skills.clone(), mcp: Mcp { require: r.mcp.clone() }, inventory: r.inventory.clone() },
         contract: Contract { done: r.contract.done.clone(), report_status_every_min: r.contract.report_status_every_min, owner_words: r.contract.owner_words.clone(), independent: role == Role::Validator },
         limits: r.limits.clone(),
     };
@@ -470,7 +472,7 @@ pub fn agents() -> Vec<serde_json::Value> {
                 "id": a.id(), "label": a.profile().label,
                 "supervises": a.can_supervise(), "takesTasks": level >= profiles::Level::C2,
                 "model": can.model, "fallbackModel": can.fallback_model, "efforts": can.efforts, "modes": a.envelope().surface.rungs.iter().filter(|(_, r)| *r < crate::agents::envelope::Rung::Auto).map(|(w, _)| *w).collect::<Vec<_>>(), "rungs": a.envelope().surface.rungs.iter().filter(|(_, r)| *r < crate::agents::envelope::Rung::Auto).map(|(w, r)| (w.to_string(), serde_json::json!(r))).collect::<serde_json::Map<_, _>>(), "bareMode": a.envelope().surface.bare_word(), "modeOptional": a.envelope().surface.mode_optional, "editAsks": edit_asks(a), "guard": a.envelope().surface.guard, "tools": a.envelope().surface.tools.deny, "toolsOnly": a.envelope().surface.tools.only, "planFirst": can.plan_first,
-                "inference": a.envelope().inference,
+                "inference": a.envelope().inference, "inventory": a.envelope().inventory,
             })
         })
         .collect()
@@ -618,7 +620,7 @@ mod tests {
         }
         let of = |id: &str| loaded.get(id).unwrap().profile.clone();
         assert_eq!(profiles::supervisor(dir.path()).unwrap().profile, of("supervisor@supervisor"));
-        assert_eq!(of("supervisor@supervisor").context, Context { skills: vec!["main-line".into(), "discovered-work".into(), "close-out".into()], mcp: Mcp { require: vec!["atlassian".into()] } });
+        assert_eq!(of("supervisor@supervisor").context, Context { skills: vec!["main-line".into(), "discovered-work".into(), "close-out".into()], mcp: Mcp { require: vec!["atlassian".into()] }, inventory: Inventory::default() });
         assert_eq!(of("implementer@implementer").limits.reservations, ["mac-gate", "mermaid"]);
         let sre = of("sre@sre");
         assert_eq!((sre.role, sre.context.mcp.require, sre.contract.owner_words), (Role::Sre, vec!["kubernetes".to_string()], vec!["restart".to_string(), "scale".to_string()]));
@@ -768,6 +770,27 @@ mod tests {
         assert_eq!(profiles::guide_for(&expand("notes", &RoleDef { definition: String::new(), ..r.clone() }).unwrap()), profiles::role_guide("custom"));
         let bad = RoleDef { definition: "a\u{202e}b".into(), ..r };
         assert!(expand("notes", &bad).unwrap_err().starts_with("definition:"));
+    }
+
+    #[test]
+    fn inventory_is_opt_in_and_checked_against_role_requirements() {
+        let base = "agent: claude\npermissions: {mode: manual}\n";
+        let role = |extra: &str| serde_yaml::from_str::<RoleDef>(&format!("{base}{extra}")).unwrap();
+        assert!(!serde_yaml::to_string(&role("")).unwrap().contains("inventory"));
+        let mut r = role("inventory: {harness_mcp_only: true, skills_off: [a], plugins_off: [demo@store]}");
+        assert_eq!(expand("notes", &r).unwrap().context.inventory, r.inventory);
+        r.mcp = vec!["mcr".into(), "mcr-memory".into()];
+        assert!(expand("notes", &r).is_ok());
+        r.mcp.push("atlassian".into());
+        assert!(expand("notes", &r).unwrap_err().contains("harness_mcp_only"));
+        for extra in [
+            "skills: [a]\ninventory: {disable_skills: true}",
+            "skills: [demo:report]\ninventory: {plugins_off: [demo@store]}",
+            "inventory: {skills_off: ['../bad']}",
+            "inventory: {plugins_off: ['a@b@c']}",
+        ] {
+            assert!(expand("notes", &role(extra)).unwrap_err().contains("inventory"), "{extra}");
+        }
     }
 
     #[test]

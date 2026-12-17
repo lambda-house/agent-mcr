@@ -19,6 +19,7 @@ pub struct Antigravity;
 /// It takes no deny rules, so the config folder's guard does not reach it:
 /// a documented limit (D7)
 pub static ENVELOPE: Envelope = Envelope {
+    inventory: false,
     id: "antigravity",
     label: "Antigravity",
     command: "agy --mode accept-edits",

@@ -316,6 +316,59 @@ pub struct Mcp {
     pub require: Vec<String>,
 }
 
+/// Requested startup restrictions. Omission preserves old serialized pins.
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Inventory {
+    #[serde(default)]
+    pub harness_mcp_only: bool,
+    #[serde(default)]
+    pub disable_skills: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills_off: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins_off: Vec<String>,
+}
+
+impl Inventory {
+    pub fn is_empty(&self) -> bool {
+        !self.harness_mcp_only && !self.disable_skills && self.skills_off.is_empty() && self.plugins_off.is_empty()
+    }
+
+    fn check(&self, p: &AgentProfile) -> Result<(), String> {
+        list("inventory.skills_off", &self.skills_off, 64, |s| ident(s, 64, ":_.-"))?;
+        list("inventory.plugins_off", &self.plugins_off, MAX_LIST, |s| {
+            s.split_once('@').is_some_and(|(plugin, market)| ident(plugin, 64, "_.-") && ident(market, 64, "_.-"))
+        })?;
+        for skill in &p.context.skills {
+            let from_disabled = skill.split_once(':').is_some_and(|(plugin, _)| self.plugins_off.iter().any(|id| id.split_once('@').is_some_and(|(name, _)| name == plugin)));
+            if self.disable_skills || self.skills_off.contains(skill) || from_disabled {
+                return Err(format!("inventory: the role expects the disabled skill {skill}"));
+            }
+        }
+        if self.harness_mcp_only {
+            for server in &p.context.mcp.require {
+                if server != crate::harness::AGENT_SERVER && server != crate::memory::SERVER && !(p.role == Role::Supervisor && server == crate::harness::SUPERVISOR_SERVER) {
+                    return Err(format!("inventory.harness_mcp_only: the role expects {server}, which the harness does not supply to it"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn restrict(&mut self, parent: &Self) {
+        self.harness_mcp_only |= parent.harness_mcp_only;
+        self.disable_skills |= parent.disable_skills;
+        for (off, inherited) in [(&mut self.skills_off, &parent.skills_off), (&mut self.plugins_off, &parent.plugins_off)] {
+            for item in inherited {
+                if !off.contains(item) {
+                    off.push(item.clone());
+                }
+            }
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Context {
@@ -323,6 +376,8 @@ pub struct Context {
     pub skills: Vec<String>,
     #[serde(default)]
     pub mcp: Mcp,
+    #[serde(default, skip_serializing_if = "Inventory::is_empty")]
+    pub inventory: Inventory,
 }
 
 /// The role's contract. `[contract]` in the file: 16639's examples wrote it
@@ -812,6 +867,10 @@ pub fn check(p: &AgentProfile, origin: Origin) -> Result<(), String> {
         list("tools.only", only, MAX_LIST, tool_rule)?;
     }
 
+    if !p.context.inventory.is_empty() && !a.envelope().inventory {
+        return Err(format!("inventory: {} does not support startup inventory restrictions", p.adapter));
+    }
+    p.context.inventory.check(p)?;
     // Context: names only
     list("context.skills", &p.context.skills, 16, |s| ident(s, 64, ":_.-"))?;
     list("context.mcp.require", &p.context.mcp.require, 16, |s| ident(s, 64, ":_.-"))?;
@@ -1183,6 +1242,10 @@ pub fn lower_of(asked: &Launchable, caller: &AgentProfile) -> Result<(Launchable
             p.tools.only = Some(narrowed);
         }
     }
+    p.context.inventory.restrict(&caller.context.inventory);
+    if p.context.inventory != asked.profile.context.inventory {
+        notes.push("inventory includes your startup restrictions".into());
+    }
     // Your limits stand; a plan it could not present is not asked of it (review of 4e6c87d, 1)
     if p.plans_first() && !p.presents_plans() {
         notes.push(format!("permissions.start is dropped: with your tool limits it has no {} to present a plan with, so it starts in its mode", crate::harness::PLAN_TOOL));
@@ -1458,7 +1521,7 @@ pub fn details(l: &Launchable) -> Value {
         "model": p.inference.model, "fallbackModel": p.inference.fallback_model, "effort": p.inference.effort,
         "mode": shown_mode(p), "start": p.permissions.start, "push": p.permissions.push, "worktree": p.permissions.worktree,
         "toolsDeny": p.tools.deny, "toolsOnly": p.tools.only,
-        "skills": p.context.skills, "mcpExpected": p.context.mcp.require,
+        "skills": p.context.skills, "mcpExpected": p.context.mcp.require, "inventory": p.context.inventory,
         "done": p.contract.done, "reportStatusEveryMin": p.contract.report_status_every_min, "independent": p.contract.independent,
         "ownerWords": p.owner_words(), "limits": p.limits,
     })
@@ -2462,6 +2525,25 @@ mod tests {
         prune_pins(&dir, &Default::default(), 0);
         assert!(path.is_file());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn startup_restrictions_follow_the_creator_and_survive_pinning() {
+        let get = |id: &str| choose(Path::new("/nonexistent-config-dir"), id).unwrap();
+        let mut caller = get("implementer@claude-opus").profile;
+        let mut child = get("implementer@claude-opus");
+        assert!(!toml::to_string(&child.profile).unwrap().contains("[context.inventory]"));
+        caller.context.inventory.skills_off = vec!["a".into(), "b".into()];
+        caller.context.inventory.plugins_off = vec!["plug@market".into()];
+        child.profile.context.inventory.skills_off = vec!["b".into(), "c".into()];
+        let (low, notes) = lower_of(&child, &caller).unwrap();
+        assert!(notes.iter().any(|n| n.contains("inventory")));
+        assert_eq!(low.profile.context.inventory.skills_off, ["b", "c", "a"]);
+        assert_eq!(low.profile.context.inventory.plugins_off, ["plug@market"]);
+        assert_eq!(parse(&low.text, Origin::Operator).unwrap(), low.profile);
+        assert!(lower_of(&get("implementer@codex"), &caller).unwrap_err().contains("inventory"));
+        child.profile.context.skills.push("a".into());
+        assert!(lower_of(&child, &caller).unwrap_err().contains("disabled skill"));
     }
 
     #[test]

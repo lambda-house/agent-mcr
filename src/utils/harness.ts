@@ -54,6 +54,12 @@ export interface RoleDef {
     only?: string[];
     worktree?: 'scratch';
   };
+  inventory?: {
+    harness_mcp_only?: boolean;
+    disable_skills?: boolean;
+    skills_off?: string[];
+    plugins_off?: string[];
+  };
   mcp?: string[];
   contract?: { done?: string[]; report_status_every_min?: number; owner_words?: string[] };
   limits?: { max_executors?: number; tokens_soft?: number; reservations?: string[] };
@@ -74,6 +80,8 @@ export interface RoleAgent {
   tools: boolean;
   /** Takes a list of the only tools it has; absent from an older service: as `tools` */
   toolsOnly?: boolean;
+  /** Supports startup inventory settings. Older services omit this. */
+  inventory?: boolean;
   /** The mode its bare line starts in; absent from an older service */
   bareMode?: string | null;
   /** A role may leave its mode out and runs on `bareMode` (OpenCode, Antigravity; MCR-407) */

@@ -14,6 +14,7 @@ pub struct Pi;
 /// so no rungs (MCR-407): Pi asks before nothing it does, and the harness
 /// cannot make it (D7)
 pub static ENVELOPE: Envelope = Envelope {
+    inventory: false,
     id: "pi",
     label: "Pi",
     command: "pi",
