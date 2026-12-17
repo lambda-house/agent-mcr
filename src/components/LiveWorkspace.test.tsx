@@ -23,7 +23,7 @@ import { useReferenceLinks } from '../utils/referenceLinks';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { UpdateHistory } from './UpdateHistory';
 
-vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { status: vi.fn(), list: vi.fn(), listSince: vi.fn(), spawn: vi.fn(), signal: vi.fn(), forget: vi.fn(), restart: vi.fn(), resumable: vi.fn(), storeNoticeSeen: vi.fn(), ack: vi.fn(), supervisor: vi.fn(), cockpit: vi.fn(), cockpitAct: vi.fn(), background: vi.fn(), allowBackground: vi.fn(), stopBackground: vi.fn(), agentCheck: vi.fn(), agentReady: vi.fn(), installedAgents: vi.fn(), install: vi.fn(), askNotifications: vi.fn(), copyText: vi.fn(), launchProfile: vi.fn(), clearDraft: vi.fn() }, memoryApi: { status: vi.fn(), connect: vi.fn(), disconnect: vi.fn() } }));
+vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { status: vi.fn(), list: vi.fn(), listSince: vi.fn(), spawn: vi.fn(), signal: vi.fn(), forget: vi.fn(), restart: vi.fn(), resumable: vi.fn(), storeNoticeSeen: vi.fn(), ack: vi.fn(), supervisor: vi.fn(), cockpit: vi.fn(), cockpitAct: vi.fn(), background: vi.fn(), allowBackground: vi.fn(), stopBackground: vi.fn(), agentCheck: vi.fn(), agentReady: vi.fn(), installedAgents: vi.fn(), install: vi.fn(), askNotifications: vi.fn(), copyText: vi.fn(), launchProfile: vi.fn(), clearDraft: vi.fn(), reviewGrant: vi.fn() }, memoryApi: { status: vi.fn(), connect: vi.fn(), disconnect: vi.fn() } }));
 vi.mock('./SessionRow', async importOriginal => {
   const original = await importOriginal<typeof import('./SessionRow')>();
   return { ...original, hostedDetail: vi.fn(original.hostedDetail) };
@@ -857,6 +857,57 @@ describe('Live workspace', () => {
     expect(harnessApi.forget).toHaveBeenCalledExactlyOnceWith('r2', true);
     expect(host.querySelector('[data-terminal="r2"]')).toBeNull();
     expect(rows().map(r => r.querySelector('strong')?.textContent?.trim())).toEqual(['Shell']);
+  });
+
+  describe('Automatic review for its Codex executors in the row menu (MCR-548)', () => {
+    const lead = (reviewGrant?: 'open' | 'held'): Hosted => ({ ...running, reviewGrant });
+    const item = () => [...host.querySelectorAll('[role="menuitem"]')].find(b => b.textContent?.includes('automatic review')) as HTMLButtonElement | undefined;
+    const menu = async () => { await act(async () => button('Actions for Fixing tests').click()); };
+    const show = async (h: Hosted) => {
+      vi.mocked(harnessApi.list).mockResolvedValue([h]);
+      await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+      await menu();
+    };
+
+    it.each([['open', true, 'Allow'], ['held', false, 'Withdraw']] as const)('%s: asks the service for that one step', async (mark, grant, word) => {
+      vi.mocked(harnessApi.reviewGrant).mockReset().mockResolvedValue(null);
+      await show(lead(mark));
+      expect(item()!.textContent).toBe(`${word} automatic review for its Codex executors…`);
+      await act(async () => item()!.click()); await flush();
+      expect(harnessApi.reviewGrant).toHaveBeenCalledExactlyOnceWith('r1', grant);
+      expect(host.querySelector('[role="alert"]')).toBeNull();
+    });
+
+    it('is absent where the service says nothing, and on an ended session', async () => {
+      await show(lead());
+      expect(host.querySelector('[role="menu"]')).not.toBeNull();
+      expect(item()).toBeUndefined();
+      await menu();
+      await show({ ...lead('held'), exit: { code: 0, signal: null, at: 1 } });
+      expect(item()).toBeUndefined();
+    });
+
+    it('does nothing on a second click while one is being carried out, and works again after it', async () => {
+      let finish = (_: object | null) => {};
+      vi.mocked(harnessApi.reviewGrant).mockReset().mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+      await show(lead('open'));
+      await act(async () => item()!.click()); await flush();
+      await menu();
+      await act(async () => item()!.click()); await flush();
+      expect(harnessApi.reviewGrant).toHaveBeenCalledTimes(1);
+      await act(async () => finish(null)); await flush();
+      await menu();
+      await act(async () => item()!.click()); await flush();
+      expect(harnessApi.reviewGrant).toHaveBeenCalledTimes(2);
+      await act(async () => finish(null)); await flush();
+    });
+
+    it('shows a refusal where the other actions show theirs', async () => {
+      vi.mocked(harnessApi.reviewGrant).mockReset().mockRejectedValue('Refused: that session has ended');
+      await show(lead('open'));
+      await act(async () => item()!.click()); await flush();
+      expect(host.querySelector('[role="alert"]')?.textContent).toContain('Refused: that session has ended');
+    });
   });
 
   describe('Clear hold in the row menu (MCR-339)', () => {

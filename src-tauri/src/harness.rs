@@ -1928,6 +1928,10 @@ pub struct Tracked {
     /// supervisor who could not have launched it with automatic review.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub codex_auto_review: bool,
+    /// Whether a launch of its conversation may have none of that (MCR-548).
+    /// Missing: not known
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_bar")]
+    pub review_bar: Option<ReviewBar>,
     /// The mode and its reason at launch. An older session has no launch record.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effective_mode: Option<String>,
@@ -2061,6 +2065,35 @@ fn keep_declaration(t: &mut Tracked, refs: &[String], under: &Option<String>) {
         t.refs = refs.to_vec();
         t.refs_under = under.clone();
     }
+}
+
+/// What is recorded of how a conversation ran, for the operator's grant of
+/// automatic review (MCR-548). Not known is `None`, never a value: a build
+/// before this one wrote nothing, and nothing may be read into that
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ReviewBar {
+    /// One of its launches was an implementer, one below an implementer, or
+    /// of a role this build does not know
+    Barred,
+    /// Every launch since it began is recorded, and none was one of these
+    Clear,
+}
+
+impl ReviewBar {
+    /// Of all of `seen`: barred if one is, else not known if one is or there is none
+    fn of(seen: impl IntoIterator<Item = Option<ReviewBar>>) -> Option<ReviewBar> {
+        seen.into_iter().reduce(|a, b| match (a, b) {
+            (Some(ReviewBar::Barred), _) | (_, Some(ReviewBar::Barred)) => Some(ReviewBar::Barred),
+            (Some(ReviewBar::Clear), Some(ReviewBar::Clear)) => Some(ReviewBar::Clear),
+            _ => None,
+        }).flatten()
+    }
+}
+
+/// `review_bar` as stored: anything this build cannot read is not known
+fn lenient_bar<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<ReviewBar>, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(d)?).ok())
 }
 
 /// `Tracked.foreign` as stored: a string or nothing, else still foreign, so
@@ -2359,6 +2392,10 @@ struct Ended {
     /// forgotten later. The forget time below controls retention.
     #[serde(skip_serializing_if = "Option::is_none")]
     review_launch: Option<u64>,
+    /// `Tracked.review_bar` as it was. It can only refuse the operator's
+    /// grant (`Store::review_step`): what a launch gets never goes by it
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_bar")]
+    review_bar: Option<ReviewBar>,
     #[serde(skip_serializing_if = "String::is_empty")]
     profile: String,
     conversations: Vec<String>,
@@ -2540,6 +2577,16 @@ fn label(t: &Tracked) -> String {
     name.chars().filter(|c| !c.is_control() && *c != '"').take(60).collect()
 }
 
+/// The answer of `Store::review_step`
+#[derive(Debug, PartialEq)]
+enum ReviewStep {
+    /// It can be given. `unknown`: how many earlier launches are recorded
+    /// without their role (0: there is no record of any); `None` when every one is known
+    Open { unknown: Option<usize> },
+    Held,
+    Refused(String),
+}
+
 impl Store {
     /// The supervisors above a session, nearest first.
     fn chain(&self, id: &str) -> Vec<String> {
@@ -2597,6 +2644,158 @@ impl Store {
             .map(|(_, t)| (t.launched, self.can_resume_review(t)));
         let ended = self.ended.values().filter(|e| e.profile == profile && ran(&e.conversations)).map(|e| (e.review_launch.unwrap_or(0), e.resume_auto_review));
         tracked.chain(ended).max_by_key(|(at, allows)| (*at, !allows))
+    }
+
+    /// What is recorded of how this session's conversation ran, its own launch
+    /// included (MCR-548). A row of an earlier build still names its profile
+    /// and who started it
+    fn review_bar(&self, t: &Tracked) -> Option<ReviewBar> {
+        let barred = |t: &Tracked| t.agent_profile.as_ref().is_some_and(|p| !p.allows_auto_review());
+        let creator = t.created_by.as_ref().and_then(|id| self.sessions.get(id));
+        if barred(t) || creator.is_some_and(barred) { Some(ReviewBar::Barred) } else { t.review_bar }
+    }
+
+    /// `review_bar` of every known launch of one of `conversations`, but for the session `but`
+    fn review_bars(&self, profile: &str, conversations: &[String], but: Option<&str>) -> Vec<Option<ReviewBar>> {
+        let listed = self.sessions.iter().filter(|(id, t)| but != Some(id.as_str()) && t.profile == profile && share(&t.conversations(), conversations)).map(|(_, t)| self.review_bar(t));
+        // A record of a build before MCR-518 names no agent
+        let ended = self.ended.values().filter(|e| (e.profile == profile || e.profile.is_empty()) && share(&e.conversations, conversations)).map(|e| e.review_bar);
+        listed.chain(ended).collect()
+    }
+
+    /// The `review_bar` a launch begins with: barred by its own profile or by
+    /// a barred session above it, else what is recorded of the conversation it
+    /// goes on with. `source`: the session a fork copies
+    fn launch_bar(&self, profile: &str, barred: bool, resume: Option<&str>, replacing: Option<&str>, above: Option<&str>, source: Option<&str>) -> Option<ReviewBar> {
+        let row = |id: &str| self.sessions.get(id).and_then(|t| self.review_bar(t));
+        let up = above.map(str::to_owned).or_else(|| replacing.and_then(|id| self.sessions.get(id)?.supervisor.clone()));
+        let chain = up.map(|up| std::iter::once(up.clone()).chain(self.chain(&up)).collect::<Vec<_>>()).unwrap_or_default();
+        let mut seen = vec![Some(if barred { ReviewBar::Barred } else { ReviewBar::Clear })];
+        // What is not known of a session above says nothing of this conversation
+        seen.extend(chain.iter().map(|id| row(id)).filter(|bar| *bar == Some(ReviewBar::Barred)));
+        seen.extend(replacing.into_iter().chain(source).map(row));
+        if let Some(conversation) = resume {
+            // No record of it at all is not known either
+            seen.push(ReviewBar::of(self.review_bars(profile, &[conversation.to_owned()], None)));
+        }
+        ReviewBar::of(seen)
+    }
+
+    /// Whether the operator can let this Claude session pass on automatic
+    /// review (MCR-548): the one answer for the menu, the dialog and the grant
+    /// itself, which asks again under the lock it writes with. `root`: it is
+    /// the root Supervisor; `delivers`: its profile does (`Harness::delivers`)
+    fn review_step(&self, id: &str, root: bool, delivers: bool) -> ReviewStep {
+        let no = |why: &str| ReviewStep::Refused(format!("Refused: {why}"));
+        let Some(t) = self.sessions.get(id) else { return no(&format!("no session {id}")) };
+        if root {
+            return no("the Supervisor gets this at its own start. Restart it if it is from an earlier version");
+        }
+        if t.state == ENDED {
+            return no("that session has ended");
+        }
+        if self.restarting.contains(id) {
+            return no("that session is restarting");
+        }
+        // Auto mode itself, not a sandbox with a reviewer of its own
+        if adapter(&t.profile).envelope().surface.promotes_under_root.is_empty() {
+            return no("only a Claude Code session in auto mode can be given this");
+        }
+        if t.delegates_auto_review {
+            return ReviewStep::Held;
+        }
+        if t.planning {
+            return no("that session is planning, not in auto mode yet");
+        }
+        if !t.effective_mode.as_deref().is_some_and(crate::agents::began_in_auto) {
+            return no("that session does not run in auto mode below an auto-mode root");
+        }
+        if t.agent_profile.as_ref().is_some_and(|p| !p.allows_auto_review()) {
+            return no("that session, or one it was started under, is an implementer or has a role this version does not know");
+        }
+        if delivers {
+            return no("that session is a lead that delivers");
+        }
+        // Of that one nothing is asked below: it may be an implementer's (MCR-179)
+        if t.foreign.is_some() {
+            return no("that session is in a conversation that is not its own");
+        }
+        let conversations = t.conversations();
+        if conversations.is_empty() {
+            return no("the conversation of that session is not known yet");
+        }
+        let others = self.review_bars(&t.profile, &conversations, Some(id));
+        let own = self.review_bar(t);
+        if ReviewBar::of(others.iter().copied().chain([own])) == Some(ReviewBar::Barred) {
+            return no("a record of its conversation shows that it ran as an implementer, below one, or with a role this version does not know");
+        }
+        // A restart would go by that launch, so the grant would not hold
+        if conversations.iter().any(|c| self.newest_review(&t.profile, c, Some(id)).is_some_and(|(at, allows)| !allows && at >= t.launched)) {
+            return no("a later launch of its conversation, in another session, may not pass this on");
+        }
+        if let Some(up) = t.supervisor.as_deref().and_then(|up| self.first_without_review(up)) {
+            return no(&format!("the session above it, \u{201c}{}\u{201d} (mcr:{up}), does not have this", self.sessions.get(&up).map(label).unwrap_or_default()));
+        }
+        let unknown = others.iter().filter(|b| b.is_none()).count();
+        ReviewStep::Open { unknown: (unknown > 0 || own.is_none()).then_some(unknown) }
+    }
+
+    /// `up` or the first session above it that may not pass on automatic review
+    fn first_without_review(&self, up: &str) -> Option<String> {
+        std::iter::once(up.to_owned()).chain(self.chain(up)).find(|id| !self.sessions.get(id).is_some_and(|t| t.delegates_auto_review))
+    }
+
+    /// The operator's grant, after the dialog that showed `seen`
+    fn grant_review(&mut self, id: &str, root: bool, delivers: bool, seen: Option<usize>) -> Result<(), String> {
+        match self.review_step(id, root, delivers) {
+            ReviewStep::Refused(why) => Err(why),
+            ReviewStep::Held => Ok(()),
+            ReviewStep::Open { unknown } if unknown != seen => Err("Refused: what is recorded of its conversation changed while you were asked. Look again".into()),
+            ReviewStep::Open { .. } => {
+                let t = self.sessions.get_mut(id).ok_or_else(|| format!("No session {id}"))?;
+                (t.review_ceiling_allows, t.delegates_auto_review) = (true, true);
+                Ok(())
+            }
+        }
+    }
+
+    /// Its withdrawal, from every session below too, running or ended: the
+    /// chain above them says no only as long as this row is there, and the
+    /// Supervisor can have it forgotten. `codex_auto_review` of those stays: it
+    /// says what they run with
+    fn withdraw_review(&mut self, id: &str, root: bool) -> Result<(), String> {
+        match self.review_step(id, root, false) {
+            ReviewStep::Held => {
+                for id in self.below(id).into_iter().chain([id.to_owned()]) {
+                    if let Some(t) = self.sessions.get_mut(&id) {
+                        (t.review_ceiling_allows, t.delegates_auto_review) = (false, false);
+                    }
+                }
+                Ok(())
+            }
+            ReviewStep::Refused(why) => Err(why),
+            ReviewStep::Open { .. } => Err("Refused: that session does not have this".into()),
+        }
+    }
+
+    /// The running sessions below `id` that Codex's own reviewer answers for
+    fn reviewed_below(&self, id: &str) -> Vec<(String, String)> {
+        self.below(id).into_iter().filter_map(|id| self.sessions.get(&id).filter(|t| t.codex_auto_review && t.state != ENDED).map(|t| (id.clone(), label(t)))).collect()
+    }
+
+    /// Every session below `id`, running or ended. Unlike `chain` without a
+    /// limit on the depth: a bind does not count what is below an ended session
+    fn below(&self, id: &str) -> BTreeSet<String> {
+        let mut found = BTreeSet::new();
+        let mut next = vec![id.to_owned()];
+        while let Some(up) = next.pop() {
+            for (below, _) in self.sessions.iter().filter(|(_, t)| t.supervisor.as_ref() == Some(&up)) {
+                if below != id && found.insert(below.clone()) {
+                    next.push(below.clone());
+                }
+            }
+        }
+        found
     }
 
     /// What the cockpit joins with the published text at every read, and
@@ -2747,7 +2946,7 @@ impl Store {
     /// (MCR-403), and let go of the oldest past `MAX_ENDED` and `ENDED_DAYS`
     fn remember_ended(&mut self, id: &str, now: u64) {
         let Some(t) = self.sessions.get(id) else { return };
-        let mut ended = Ended { conversations: t.conversations(), former_ids: t.former_ids.clone(), at: now, ..Ended::default() };
+        let mut ended = Ended { conversations: t.conversations(), former_ids: t.former_ids.clone(), at: now, review_bar: self.review_bar(t), ..Ended::default() };
         if !ended.conversations.is_empty() && adapter(&t.profile).envelope().surface.uses_auto_root() {
             ended.resume_auto_review = self.can_resume_review(t);
             ended.review_launch = (t.launched > 0).then_some(t.launched);
@@ -2784,6 +2983,12 @@ impl Store {
     /// a later launch with a grant decides, this one is only out of date and takes nothing
     fn drop_ended(&mut self, id: &str) {
         let Some(gone) = self.ended.remove(id) else { return };
+        // Every other record and session of the conversation says it from now on (MCR-548)
+        if gone.review_bar == Some(ReviewBar::Barred) {
+            let same = |profile: &str, conversations: &[String]| (gone.profile.is_empty() || profile.is_empty() || profile == gone.profile) && share(conversations, &gone.conversations);
+            self.sessions.values_mut().filter(|t| same(&t.profile, &t.conversations())).for_each(|t| t.review_bar = gone.review_bar);
+            self.ended.values_mut().filter(|e| same(&e.profile, &e.conversations)).for_each(|e| e.review_bar = gone.review_bar);
+        }
         if gone.resume_auto_review {
             return;
         }
@@ -4498,6 +4703,7 @@ fn read_store(bytes: &[u8]) -> Result<(Store, Vec<String>), String> {
         if !profile.is_null() && !crate::profiles::ProfileRef::deserialize(profile).is_ok_and(|p| p.allows_auto_review()) {
             session["reviewCeilingAllows"] = json!(false);
             session["delegatesAutoReview"] = json!(false);
+            session["reviewBar"] = json!(ReviewBar::Barred);
         }
     }
     let schema = all.get("schema").and_then(Value::as_u64).unwrap_or(0);
@@ -7349,6 +7555,7 @@ impl Harness {
         let codex_review_ceiling_allows = !supervisor && agent.envelope().surface.uses_auto_root()
             && chosen.as_ref().is_none_or(|c| c.reference().allows_auto_review())
             && lock(&self.store).review_ceiling_allows(&profile, above.as_deref(), replacing, resume);
+        let review_bar = lock(&self.store).launch_bar(&profile, chosen.as_ref().is_some_and(|c| !c.reference().allows_auto_review()), resume, replacing, above.as_deref(), fork_of);
         // The inference endpoint (Settings → Inference, MCR-408): the
         // profile's, else the agent's default; read here, with no lock held.
         // One that no longer fits refuses the start rather than starting the
@@ -7503,6 +7710,7 @@ impl Harness {
                     None => origin == Origin::Operator && above.is_none() && task.is_none(),
                 },
             };
+        let above_refuses = (!codex_review_ceiling_allows).then(|| self.review_refused_above(above.as_deref(), replacing, &sessions)).flatten();
         let mut launch = Launch {
             supervisor,
             plan_first,
@@ -7537,8 +7745,16 @@ impl Harness {
         if install.is_none() && root.is_some() && review_candidate {
             launch.codex_review = Some(if chosen.as_ref().is_some_and(|c| c.profile.role == crate::profiles::Role::Implementer) {
                 Err("implementers always ask the operator")
+            } else if chosen.as_ref().is_some_and(|c| !c.reference().allows_auto_review()) {
+                Err("started under an implementer, or with a role this version does not know")
+            } else if let Some(why) = &above_refuses {
+                Err(why.as_str())
+            } else if !codex_review_ceiling_allows && replacing.is_some_and(|id| lock(&self.store).sessions.get(id).is_some_and(|t| t.codex_auto_review)) {
+                Err("its right to automatic review was withdrawn, or a later launch of its conversation had none: start a new session instead")
+            } else if !codex_review_ceiling_allows && replacing.is_some() {
+                Err("a restart keeps the operator review it ran with: start a new session instead")
             } else if !codex_review_ceiling_allows {
-                Err("the session's permission ceiling requires operator review")
+                Err("no record that its conversation may have automatic review")
             } else if !launch.codex_review_cwd_supported(self.launch_os()) {
                 Err("Codex cannot pin the reviewer to this folder")
             } else if !launch.codex_could_auto_review() {
@@ -7716,6 +7932,7 @@ impl Harness {
                 review_ceiling_allows: codex_review_ceiling_allows,
                 delegates_auto_review,
                 codex_auto_review,
+                review_bar,
                 planning,
                 quiet,
                 forked: fork_of.is_some(),
@@ -8570,7 +8787,7 @@ impl Harness {
                 }
                 // A delivering lead works for the root Supervisor or for nobody (MCR-136);
                 // a pin that cannot be read counts as delivering when it was a lead's
-                let delivers = seen.clone().flatten().is_some_and(|r| crate::profiles::pinned(&self.dir, &r).map(|l| l.profile.delivers()).unwrap_or(r.role == "lead"));
+                let delivers = seen.clone().flatten().is_some_and(|r| self.delivers(&r));
                 if delivers && above["meta"]["role"] != "supervisor" {
                     return Err("Refused: that session is a lead that delivers, and an executor never delivers. Put it under the Supervisor, or start the work below that session as a new executor".into());
                 }
@@ -8634,6 +8851,91 @@ impl Harness {
             (None, None) => {}
         }
         self.session(child)
+    }
+
+    /// Whether the session with this profile is a lead that delivers (MCR-136).
+    /// Its pin is a file: never asked with the store locked
+    fn delivers(&self, r: &crate::profiles::ProfileRef) -> bool {
+        crate::profiles::pinned(&self.dir, r).map(|l| l.profile.delivers()).unwrap_or(r.role == "lead")
+    }
+
+    /// The operator's step for one running Claude session (D6, MCR-548):
+    /// `grant` lets it pass automatic approval review to the Codex executors
+    /// it starts, else that is taken back. The app asks with `dry_run` before
+    /// its native dialog, and says with `seen` what the dialog showed: the
+    /// check runs again in the update that writes. Under the launches' lock,
+    /// as `bind`: an executor whose start is under way has its answer already
+    fn review_grant(&self, id: &str, grant: bool, dry_run: bool, seen: Option<usize>) -> Result<Value, String> {
+        self.not_while_runner_restarts()?;
+        let profile = lock(&self.store).sessions.get(id).map(|t| t.agent_profile.clone());
+        let delivers = grant && profile.as_ref().and_then(Option::as_ref).is_some_and(|r| self.delivers(r));
+        let begun = Instant::now();
+        let stream = self.bind_connect(begun + BIND_LIST_WAIT)?;
+        let left = BIND_LIST_WAIT.saturating_sub(begun.elapsed());
+        if left.is_zero() {
+            return Err(format!("Runner: {}", ipc::LATE));
+        }
+        let _lifecycle = lock(&self.worktree_lifecycle);
+        let listed = self.runner_list_on(stream, Instant::now() + left)?;
+        let row = listed.iter().find(|s| s["exit"].is_null() && s["id"] == id).ok_or_else(|| format!("No running session {id}"))?;
+        let root = row["meta"]["role"] == "supervisor";
+        if dry_run {
+            let store = lock(&self.store);
+            return match (store.review_step(id, root, delivers), grant) {
+                (ReviewStep::Refused(why), _) => Err(why),
+                (ReviewStep::Open { unknown }, true) => Ok(json!({ "unknown": unknown })),
+                (ReviewStep::Held, false) => Ok(json!({ "reviewed": store.reviewed_below(id).iter().map(|(id, name)| json!({"id": id, "name": name})).collect::<Vec<_>>() })),
+                (ReviewStep::Held, true) => Err("That session has this already".into()),
+                (ReviewStep::Open { .. }, false) => Err("That session does not have this".into()),
+            };
+        }
+        self.update(|s| {
+            if s.sessions.get(id).map(|t| t.agent_profile.clone()) != profile {
+                return Err("Refused: that session's record changed. Try again".to_string());
+            }
+            if grant { s.grant_review(id, root, delivers, seen) } else { s.withdraw_review(id, root) }
+        })?;
+        Ok(json!({}))
+    }
+
+    /// Marks the rows the app lists with what the step can do there now:
+    /// `reviewGrant` is `open` or `held`, and missing where it is refused
+    fn mark_review_steps(&self, rows: &mut [Value]) {
+        let running = || rows.iter().filter(|r| r["exit"].is_null()).filter_map(|r| r["id"].as_str().map(|id| (id.to_owned(), r["meta"]["role"] == "supervisor")));
+        let found: Vec<(String, &str, Option<crate::profiles::ProfileRef>)> = {
+            let store = lock(&self.store);
+            running().filter_map(|(id, root)| match store.review_step(&id, root, false) {
+                ReviewStep::Held => Some((id, "held", None)),
+                ReviewStep::Open { .. } => {
+                    let profile = store.sessions.get(&id).and_then(|t| t.agent_profile.clone());
+                    Some((id, "open", profile))
+                }
+                ReviewStep::Refused(_) => None,
+            }).collect()
+        };
+        let found: BTreeMap<String, &str> = found.into_iter().filter(|(_, _, r)| !r.as_ref().is_some_and(|r| self.delivers(r))).map(|(id, step, _)| (id, step)).collect();
+        for row in rows {
+            if let Some(step) = row["id"].as_str().and_then(|id| found.get(id)) {
+                row["reviewGrant"] = json!(step);
+            }
+        }
+    }
+
+    /// Why a Codex launch below a session gets operator review, when a session
+    /// above is the cause: its id, and the operator's step where that helps
+    fn review_refused_above(&self, above: Option<&str>, replacing: Option<&str>, sessions: &[Value]) -> Option<String> {
+        let (id, profile) = {
+            let store = lock(&self.store);
+            let up = above.map(str::to_owned).or_else(|| store.sessions.get(replacing?)?.supervisor.clone())?;
+            let id = store.first_without_review(&up)?;
+            let profile = store.sessions.get(&id).and_then(|t| t.agent_profile.clone());
+            (id, profile)
+        };
+        let root = sessions.iter().any(|s| s["id"] == id.as_str() && s["meta"]["role"] == "supervisor");
+        let delivers = profile.is_some_and(|r| self.delivers(&r));
+        let open = matches!(lock(&self.store).review_step(&id, root, delivers), ReviewStep::Open { .. });
+        let step = if open { ": allow it in that session's menu in Live, then start a new executor" } else { "" };
+        Some(format!("mcr:{id} may not pass on automatic review{step}"))
     }
 
     /// A hold whose line is not on screen (MCR-122): the app counts keys, and
@@ -10810,10 +11112,17 @@ impl Harness {
                     }}]}),
                 )
             }
-            "sessions" => Ok(json!({ "sessions": self.sessions()? })),
+            "sessions" => {
+                let mut rows = self.sessions()?;
+                self.mark_review_steps(&mut rows);
+                Ok(json!({ "sessions": rows }))
+            }
             "create" => self.create(req, Origin::Operator, under),
             // The operator connects a session to a supervising one, or detaches it
             "bind" => self.bind(id()?, req["supervisor"].as_str().filter(|s| !s.is_empty())),
+            // The operator's step for automatic approval review (MCR-548), after the app's native dialog
+            "review_grant" => self.review_grant(id()?, true, req["dryRun"] == true, req["unknown"].as_u64().map(|n| n as usize)),
+            "review_withdraw" => self.review_grant(id()?, false, req["dryRun"] == true, None),
             "supervisor" => self.supervisor(req),
             "restart" => self.restart(req["id"].as_str().unwrap_or(""), req["force"] == true, req["refreshProfile"] == true),
             // The person's runner restart, after the app's native dialog (MCR-251 S3)
@@ -15502,9 +15811,9 @@ mod tests {
         assert!(manual["effectiveMode"].as_str().unwrap().contains("managed policy requires operator review"), "{manual}");
         h.review_check = Ok(());
         let child = h.agent_tool(manual["id"].as_str().unwrap(), "executor_create", &json!({"profile": "codex"})).unwrap();
-        assert!(child["effectiveMode"].as_str().unwrap().contains("the session's permission ceiling requires operator review"), "{child}");
+        assert!(child["effectiveMode"].as_str().unwrap().contains(&format!(", mcr:{} may not pass on automatic review)", manual["id"].as_str().unwrap())), "{child}");
         let after = h.tool("session_restart", &json!({"session": child["id"], "force": true})).unwrap();
-        assert!(after["effectiveMode"].as_str().unwrap().contains("the session's permission ceiling requires operator review"), "{after}");
+        assert!(after["effectiveMode"].as_str().unwrap().contains(&format!(", mcr:{} may not pass on automatic review)", manual["id"].as_str().unwrap())), "{after}");
         let allowed = h.agent_tool(bare["id"].as_str().unwrap(), "executor_create", &json!({"profile": "codex"})).unwrap();
         assert_eq!(allowed["effectiveMode"], automatic);
 
@@ -31682,9 +31991,9 @@ mod tests {
         stop_test_runner(&dir, server);
     }
 
-    /// Sessions under a root with the seed's roles and three of the
+    /// Sessions under a root with the seed's roles and four of the
     /// operator's: `builder` and `builder-claude` follow the implementer
-    /// rules, `implementer-notes` only sounds like it
+    /// rules, `implementer-notes` only sounds like it, `delivers-claude` merges
     #[cfg(unix)]
     struct UnderRoot {
         h: Harness,
@@ -31705,6 +32014,7 @@ mod tests {
             for (name, yaml) in [
                 ("builder", "rules: implementer\nagent: codex\npermissions:\n  mode: workspace-write\n"),
                 ("builder-claude", "rules: implementer\nagent: claude\npermissions:\n  mode: acceptEdits\n"),
+                ("delivers-claude", "rules: lead\nagent: claude\npermissions:\n  mode: acceptEdits\n  push: delivery\n  deny_sets: [force-push]\n"),
                 ("implementer-notes", "agent: codex\npermissions:\n  mode: workspace-write\n"),
             ] {
                 roles.roles.insert(name.into(), serde_yaml::from_str(yaml).unwrap());
@@ -32025,6 +32335,614 @@ mod tests {
         assert!(t.auto(&lead) && !t.row(&lead).delegates_auto_review);
         assert!(t.auto(&t.restart(&lead)));
         t.stop();
+    }
+
+    /// A Claude session as a build before MCR-518 left it, under a root: no
+    /// grant, and nothing said of how its conversation ran
+    fn older_lead(conversation: &str) -> Tracked {
+        Tracked { profile: "claude".into(), state: "idle".into(), agent_session: Some(conversation.into()), launch_conversation: Some(conversation.into()), launched: 50, effective_mode: Some("auto (root ~/work)".into()), ..Default::default() }
+    }
+
+    fn role_ref(role: &str) -> crate::profiles::ProfileRef {
+        serde_json::from_value(json!({"id": format!("{role}@x"), "version": 1, "role": role, "digest": "d", "lowered": false})).unwrap()
+    }
+
+    /// MCR-548: every refusal of the operator's grant, one by one, asked the
+    /// same way for the menu and the dialog (`review_step`) and at the write
+    #[test]
+    fn the_grant_is_refused_where_its_rule_says_so() {
+        let base = || {
+            let mut s = Store::default();
+            s.sessions.insert("top".into(), Tracked { name: "Planner".into(), delegates_auto_review: true, ..older_lead("t") });
+            s.sessions.insert("lead".into(), Tracked { supervisor: Some("top".into()), ..older_lead("k") });
+            s
+        };
+        assert_eq!(base().review_step("lead", false, false), ReviewStep::Open { unknown: Some(0) });
+        let mut granted = base();
+        granted.grant_review("lead", false, false, Some(0)).unwrap();
+        assert!(granted.sessions["lead"].delegates_auto_review && granted.sessions["lead"].review_ceiling_allows);
+        assert_eq!(granted.review_step("lead", false, false), ReviewStep::Held);
+
+        let refused = |what: &str, root: bool, delivers: bool, change: &dyn Fn(&mut Store)| {
+            let mut s = base();
+            change(&mut s);
+            let ReviewStep::Refused(why) = s.review_step("lead", root, delivers) else { panic!("{what}: not refused") };
+            assert!(why.contains(what), "{what}: {why}");
+            // Also when it came about between the dialog and the grant
+            assert_eq!(s.grant_review("lead", root, delivers, Some(0)), Err(why), "{what}");
+            assert!(s.sessions.get("lead").is_none_or(|t| !t.delegates_auto_review && !t.review_ceiling_allows), "{what}");
+        };
+        fn lead(s: &mut Store) -> &mut Tracked {
+            s.sessions.get_mut("lead").unwrap()
+        }
+        refused("no session", false, false, &|s| { s.sessions.remove("lead"); });
+        refused("has ended", false, false, &|s| lead(s).state = ENDED.into());
+        refused("is restarting", false, false, &|s| { s.restarting.insert("lead".into()); });
+        refused("the Supervisor gets this at its own start", true, false, &|_| ());
+        refused("only a Claude Code session", false, false, &|s| lead(s).profile = "codex".into());
+        for mode in [None, Some("acceptEdits (profile mode kept under root ~/work)"), Some("acceptEdits (profile)"), Some("default (adapter default)")] {
+            refused("does not run in auto mode", false, false, &|s| lead(s).effective_mode = mode.map(str::to_owned));
+        }
+        refused("is planning", false, false, &|s| lead(s).planning = true);
+        refused("is an implementer", false, false, &|s| lead(s).agent_profile = Some(role_ref("implementer")));
+        refused("is an implementer", false, false, &|s| lead(s).agent_profile = Some(role_ref("of-a-later-build")));
+        refused("is an implementer", false, false, &|s| lead(s).agent_profile = Some(crate::profiles::ProfileRef { ceiling: Some(Box::new(role_ref("implementer"))), ..role_ref("validator") }));
+        refused("a lead that delivers", false, true, &|s| lead(s).agent_profile = Some(role_ref("lead")));
+        refused("conversation that is not its own", false, false, &|s| lead(s).foreign = Some("other".into()));
+        refused("not known yet", false, false, &|s| (lead(s).agent_session, lead(s).launch_conversation) = (None, None));
+        // A known record of either conversation, listed or ended, its own row included
+        for conversation in ["k", "k0"] {
+            let both = |s: &mut Store| lead(s).launch_conversation = Some("k0".into());
+            refused("a record of its conversation", false, false, &|s| {
+                both(s);
+                s.sessions.insert("x".into(), Tracked { agent_profile: Some(role_ref("implementer")), state: ENDED.into(), launched: 5, ..older_lead(conversation) });
+            });
+            refused("a record of its conversation", false, false, &|s| {
+                both(s);
+                s.ended.insert("x".into(), Ended { conversations: vec![conversation.into()], profile: "claude".into(), review_launch: Some(5), review_bar: Some(ReviewBar::Barred), ..Default::default() });
+            });
+            refused("a later launch of its conversation", false, false, &|s| {
+                both(s);
+                s.sessions.insert("x".into(), Tracked { launched: 60, state: ENDED.into(), ..older_lead(conversation) });
+            });
+        }
+        refused("a record of its conversation", false, false, &|s| lead(s).review_bar = Some(ReviewBar::Barred));
+        // The nearest session above without it is named
+        refused("\u{201c}Planner\u{201d} (mcr:top)", false, false, &|s| s.sessions.get_mut("top").unwrap().delegates_auto_review = false);
+        refused("(mcr:mid)", false, false, &|s| {
+            s.sessions.get_mut("top").unwrap().delegates_auto_review = false;
+            s.sessions.insert("mid".into(), Tracked { supervisor: Some("top".into()), ..older_lead("m") });
+            lead(s).supervisor = Some("mid".into());
+        });
+        refused("(mcr:gone)", false, false, &|s| lead(s).supervisor = Some("gone".into()));
+    }
+
+    /// MCR-548: what is not known is counted, and a grant goes only onto the count the dialog showed
+    #[test]
+    fn the_grant_needs_the_count_its_dialog_showed() {
+        let earlier = |bar| Ended { conversations: vec!["k".into()], profile: "claude".into(), review_launch: Some(5), review_bar: bar, ..Default::default() };
+        let mut s = Store::default();
+        s.sessions.insert("lead".into(), older_lead("k"));
+        s.ended.insert("a".into(), earlier(None));
+        // A record from before MCR-518 names no agent
+        s.ended.insert("b".into(), Ended { profile: String::new(), review_launch: None, ..earlier(None) });
+        s.ended.insert("c".into(), earlier(Some(ReviewBar::Clear)));
+        assert_eq!(s.review_step("lead", false, false), ReviewStep::Open { unknown: Some(2) });
+        for seen in [None, Some(0), Some(1), Some(3)] {
+            assert!(s.grant_review("lead", false, false, seen).unwrap_err().contains("Look again"), "{seen:?}");
+            assert!(!s.sessions["lead"].delegates_auto_review);
+        }
+        s.grant_review("lead", false, false, Some(2)).unwrap();
+        // Every launch known: nothing to say
+        let mut known = Store::default();
+        known.sessions.insert("lead".into(), Tracked { review_bar: Some(ReviewBar::Clear), ..older_lead("k") });
+        known.ended.insert("c".into(), earlier(Some(ReviewBar::Clear)));
+        assert_eq!(known.review_step("lead", false, false), ReviewStep::Open { unknown: None });
+        assert!(known.grant_review("lead", false, false, Some(0)).is_err());
+        known.grant_review("lead", false, false, None).unwrap();
+    }
+
+    /// MCR-548: what a launch records of its conversation. Never `Clear` from a guess
+    #[test]
+    fn a_launch_takes_over_what_is_recorded_of_its_conversation() {
+        use ReviewBar::{Barred, Clear};
+        let launch = |s: &Store, barred: bool, resume: Option<&str>, replacing: Option<&str>, above: Option<&str>, source: Option<&str>| s.launch_bar("claude", barred, resume, replacing, above, source);
+        let mut s = Store::default();
+        assert_eq!(launch(&s, false, None, None, None, None), Some(Clear), "a new conversation");
+        assert_eq!(launch(&s, true, None, None, None, None), Some(Barred), "an implementer");
+        assert_eq!(launch(&s, false, Some("k"), None, None, None), None, "no record at all");
+        let ended = |bar| Ended { conversations: vec!["k".into()], profile: "claude".into(), review_bar: bar, ..Default::default() };
+        for (bars, is) in [
+            (vec![Some(Clear)], Some(Clear)),
+            (vec![Some(Clear), None], None),
+            (vec![None, Some(Barred), Some(Clear)], Some(Barred)),
+        ] {
+            s.ended = bars.iter().enumerate().map(|(n, bar)| (format!("e{n}"), ended(*bar))).collect();
+            assert_eq!(launch(&s, false, Some("k"), None, None, None), is, "{bars:?}");
+        }
+        s.ended.clear();
+        // The row it replaces or copies, and only a barred one above it
+        for (row, beside, below) in [(Some(Clear), Some(Clear), Some(Clear)), (None, None, Some(Clear)), (Some(Barred), Some(Barred), Some(Barred))] {
+            s.sessions.insert("x".into(), Tracked { review_bar: row, ..older_lead("k") });
+            s.sessions.insert("y".into(), Tracked { supervisor: Some("x".into()), review_bar: Some(Clear), ..older_lead("y") });
+            assert_eq!(launch(&s, false, Some("k"), Some("x"), None, None), beside, "restart of {row:?}");
+            assert_eq!(launch(&s, false, None, Some("x"), None, None), beside, "fresh restart of {row:?}");
+            assert_eq!(launch(&s, false, Some("k"), None, None, Some("x")), beside, "fork of {row:?}");
+            assert_eq!(launch(&s, false, None, None, Some("x"), None), below, "below {row:?}");
+            assert_eq!(launch(&s, false, None, None, Some("y"), None), below, "two below {row:?}");
+            assert_eq!(launch(&s, false, None, Some("y"), None, None), below, "restart below {row:?}");
+        }
+        // A row of an earlier build still names its profile, and the one that started it
+        s.sessions.insert("x".into(), Tracked { agent_profile: Some(role_ref("implementer")), ..older_lead("k") });
+        assert_eq!(launch(&s, false, Some("k"), None, None, None), Some(Barred));
+        s.sessions.insert("made".into(), Tracked { created_by: Some("x".into()), ..older_lead("m") });
+        assert_eq!(s.review_bar(&s.sessions["made"]), Some(Barred));
+    }
+
+    /// MCR-548: a conversation an implementer ran stays barred while a session
+    /// or a record of it is left, whatever leaves first, by age, by count or
+    /// replaced, also over a `/new` that joins two conversations
+    #[test]
+    fn a_barred_conversation_stays_barred_while_anything_of_it_is_left() {
+        let record = |bar, at, conversations: &[&str]| Ended { conversations: conversations.iter().map(|c| c.to_string()).collect(), profile: "claude".into(), review_launch: Some(at), at, review_bar: bar, ..Default::default() };
+        let day = 86_400_000;
+        let now = 100 * day;
+        for by_count in [false, true] {
+            let mut s = Store::default();
+            s.sessions.insert("lead".into(), older_lead("k"));
+            s.sessions.insert("last".into(), Tracked { review_bar: Some(ReviewBar::Clear), ..older_lead("z") });
+            s.ended.insert("implementer".into(), record(Some(ReviewBar::Barred), if by_count { now - 2 } else { now - ENDED_DAYS * day - 1 }, &["k"]));
+            s.ended.insert("later".into(), record(Some(ReviewBar::Clear), now - 1, &["k", "k2"]));
+            if by_count {
+                s.ended.extend((0..MAX_ENDED - 2).map(|n| (format!("o{n}"), record(Some(ReviewBar::Clear), now - 1, &[&format!("o{n}")]))));
+            }
+            s.remember_ended("last", now);
+            assert!(!s.ended.contains_key("implementer"), "by count: {by_count}");
+            assert_eq!((s.sessions["lead"].review_bar, s.ended["later"].review_bar), (Some(ReviewBar::Barred), Some(ReviewBar::Barred)), "by count: {by_count}");
+            assert!(matches!(s.review_step("lead", false, false), ReviewStep::Refused(why) if why.contains("a record of its conversation")));
+            // Its own record says it too, for both its conversations
+            s.sessions.get_mut("lead").unwrap().agent_session = Some("new".into());
+            s.remember_ended("lead", now);
+            s.sessions.remove("lead");
+            for conversation in ["k", "new"] {
+                assert_eq!(s.launch_bar("claude", false, Some(conversation), None, None, None), Some(ReviewBar::Barred), "{conversation}");
+            }
+        }
+    }
+
+    /// MCR-548: only the grant asks `review_bar`. What a restart, a resume or
+    /// an executor gets is the same with every value of it
+    #[test]
+    fn the_recorded_history_changes_no_launch() {
+        for allows in [false, true] {
+            let answers = |bar: Option<ReviewBar>| {
+                let mut s = Store::default();
+                s.sessions.insert("a".into(), Tracked { review_bar: bar, ..reviewed_run("k", 5, allows) });
+                s.ended.insert("b".into(), Ended { conversations: vec!["k".into()], profile: "codex".into(), review_launch: Some(4), resume_auto_review: allows, review_bar: bar, ..Default::default() });
+                let kept = s.can_resume_review(&s.sessions["a"]);
+                let asked = [(None, Some("a"), Some("k")), (None, None, Some("k")), (Some("a"), None, None)].map(|(above, replacing, resume)| s.review_ceiling_allows("codex", above, replacing, resume));
+                s.drop_ended("b");
+                (kept, asked, s.newest_review("codex", "k", None), s.sessions["a"].review_ceiling_allows)
+            };
+            assert_eq!(answers(None), answers(Some(ReviewBar::Clear)));
+            assert_eq!(answers(None), answers(Some(ReviewBar::Barred)));
+        }
+    }
+
+    /// MCR-548: a state file without the field, or with one this build cannot
+    /// read, says not known and loses nothing else; what an earlier build's
+    /// record does not know, it passes over as this one does
+    #[test]
+    fn the_recorded_history_reads_from_files_of_other_builds() {
+        let file = |bar: Value| {
+            let mut v = json!({"sessions": {"a": {"profile": "claude", "state": "idle", "agentSession": "k", "reviewCeilingAllows": true}}, "ended": {"b": {"conversations": ["k"], "at": 7}}});
+            if !bar.is_null() {
+                v["sessions"]["a"]["reviewBar"] = bar.clone();
+                v["ended"]["b"]["reviewBar"] = bar;
+            }
+            v["sessions"]["a"]["ofALaterBuild"] = json!({"x": 1});
+            v["ended"]["b"]["ofALaterBuild"] = json!([1]);
+            read_store(v.to_string().as_bytes()).unwrap().0
+        };
+        for (bar, is) in [(Value::Null, None), (json!("half"), None), (json!(7), None), (json!({"x": 1}), None), (json!("barred"), Some(ReviewBar::Barred)), (json!("clear"), Some(ReviewBar::Clear))] {
+            let s = file(bar.clone());
+            assert_eq!((s.sessions["a"].review_bar, s.ended["b"].review_bar), (is, is), "{bar}");
+            assert!(s.sessions["a"].review_ceiling_allows && s.ended["b"].at == 7, "{bar}");
+        }
+        // Not known is left out of the file, as an earlier build would write it
+        let written = json!(file(Value::Null));
+        assert!(!written.to_string().contains("reviewBar"), "{written}");
+        // A profile this build cannot read is of a role it does not know
+        let odd = read_store(json!({"sessions": {"a": {"profile": "claude", "state": "idle", "agentProfile": {"role": 5}, "reviewBar": "clear"}}}).to_string().as_bytes()).unwrap().0;
+        assert_eq!((odd.sessions["a"].agent_profile.is_none(), odd.sessions["a"].review_bar), (true, Some(ReviewBar::Barred)));
+    }
+
+    /// The steps of MCR-548 through the service, as the app asks for them
+    #[cfg(unix)]
+    impl UnderRoot {
+        /// A running Claude session as the issue has it: from before MCR-518,
+        /// and restarted since, so without the grant. The conversation has a transcript
+        fn older_claude(&self) -> String {
+            let id = self.start("claude", json!({}));
+            self.transcript(&id);
+            self.h.update(|s| {
+                let t = s.sessions.get_mut(&id).unwrap();
+                (t.review_ceiling_allows, t.delegates_auto_review, t.review_bar) = (false, false, None);
+            });
+            let id = self.restart(&id);
+            // It plans at its start, and its plan has been approved
+            assert_eq!(self.mark(&id), Value::Null);
+            self.h.update(|s| s.sessions.get_mut(&id).unwrap().planning = false);
+            let t = self.row(&id);
+            assert!(!t.delegates_auto_review && !t.review_ceiling_allows && t.review_bar.is_none());
+            assert!(crate::agents::began_in_auto(t.effective_mode.as_deref().unwrap()), "{:?}", t.effective_mode);
+            id
+        }
+
+        fn transcript(&self, id: &str) -> String {
+            let conversation = self.row(id).agent_session.unwrap();
+            let project = self.home.join(".claude/projects/-work-repo");
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::write(project.join(format!("{conversation}.jsonl")), format!("{}\n", json!({"type": "user", "cwd": self.home.join("work/repo"), "sessionId": conversation, "message": {"role": "user", "content": "go"}}))).unwrap();
+            conversation
+        }
+
+        /// The dialog's question and the grant with what it showed
+        fn grant(&self, id: &str) -> Result<Value, String> {
+            let asked = self.h.control(&json!({"op": "review_grant", "id": id, "dryRun": true}))?;
+            assert!(!self.row(id).delegates_auto_review, "the question changes nothing");
+            self.h.control(&json!({"op": "review_grant", "id": id, "unknown": asked["unknown"]}))
+        }
+
+        fn withdraw(&self, id: &str) -> Result<Value, String> {
+            self.h.control(&json!({"op": "review_withdraw", "id": id}))
+        }
+
+        /// What the app's list says of the step on that row
+        fn mark(&self, id: &str) -> Value {
+            let all = self.h.control(&json!({"op": "sessions"})).unwrap();
+            all["sessions"].as_array().unwrap().iter().find(|s| s["id"] == id).unwrap()["reviewGrant"].clone()
+        }
+
+        fn mode(&self, id: &str) -> String {
+            self.row(id).effective_mode.unwrap()
+        }
+
+        fn ends(&self, id: &str) {
+            self.h.runner(json!({"op": "signal", "id": id, "signal": "HUP"})).unwrap();
+            self.h.update(|s| s.end(id));
+            // Each launch later than the one before, by the clock that orders them
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// MCR-548: the operator's grant, what a new bare Codex executor then
+    /// gets, what keeps it, and the withdrawal
+    #[test]
+    #[cfg(unix)]
+    fn the_operator_lets_an_older_lead_pass_on_automatic_review_and_takes_it_back() {
+        let t = UnderRoot::new("mcr-548-");
+        let lead = t.older_claude();
+        assert_eq!(t.mark(&lead), "open");
+        let before = t.executor(&lead, "codex");
+        assert!(t.asks(&before));
+        let why = format!("mcr:{lead} may not pass on automatic review: allow it in that session's menu in Live, then start a new executor");
+        assert!(t.mode(&before).contains(&why), "{}", t.mode(&before));
+        assert_eq!(t.h.control(&json!({"op": "review_grant", "id": lead, "dryRun": true})).unwrap(), json!({"unknown": 1}), "the launch its restart replaced");
+        assert!(t.withdraw(&lead).unwrap_err().contains("does not have this"));
+
+        t.grant(&lead).unwrap();
+        assert_eq!(t.mark(&lead), "held");
+        let after = t.executor(&lead, "codex");
+        assert!(t.auto(&after) && t.row(&after).delegates_auto_review);
+        assert!(t.asks(&t.executor(&lead, "implementer@codex")), "an implementer never has it");
+        // The one that ran keeps what it was started with, also through a restart
+        let before = t.restart(&before);
+        assert!(t.asks(&before));
+        assert!(t.mode(&before).contains("a restart keeps the operator review it ran with: start a new session instead"), "{}", t.mode(&before));
+
+        // A restart, a runner restart, a resume from Past and a fork keep it
+        let lead = t.restart(&lead);
+        assert_eq!(t.mark(&lead), "held");
+        let plan = t.h.restart_plan(&lead, true, false).unwrap();
+        t.h.update(|s| s.restarting.insert(lead.clone()));
+        let lead = t.h.restart_launch(plan).unwrap()["id"].as_str().unwrap().to_string();
+        assert!(t.row(&lead).delegates_auto_review, "after a runner restart");
+        let fork = t.start("claude", json!({"fork": lead}));
+        assert!(t.row(&fork).delegates_auto_review, "a fork");
+        let conversation = t.row(&lead).agent_session.unwrap();
+        t.ends(&lead);
+        t.past(&lead);
+        let lead = t.start("claude", json!({"resume": conversation}));
+        assert!(t.row(&lead).delegates_auto_review, "from Past");
+        let reviewed = t.executor(&lead, "codex");
+        assert!(t.auto(&reviewed));
+        let free = t.start("codex", json!({}));
+        assert!(t.auto(&free));
+
+        // The withdrawal names the executors that keep their reviewer
+        assert_eq!(t.h.control(&json!({"op": "review_withdraw", "id": lead, "dryRun": true})).unwrap()["reviewed"].as_array().unwrap().iter().map(|r| r["id"].clone()).collect::<Vec<_>>(), [json!(reviewed)]);
+        assert!(t.row(&lead).delegates_auto_review, "the question changes nothing");
+        t.withdraw(&lead).unwrap();
+        assert_eq!(t.mark(&lead), "open");
+        assert!(t.asks(&t.executor(&lead, "codex")));
+        // It runs on with its reviewer, and passes it to nobody
+        assert!(t.row(&reviewed).codex_auto_review && !t.row(&reviewed).delegates_auto_review);
+        let below = t.executor(&reviewed, "codex");
+        assert!(t.asks(&below));
+        assert!(t.mode(&below).contains(&format!("mcr:{reviewed} may not pass on")), "{}", t.mode(&below));
+        assert!(t.asks(&t.restart(&reviewed)), "its restart has the operator again");
+        // `bind` refuses as before
+        let refused = t.h.control(&json!({"op": "bind", "id": free, "supervisor": lead})).unwrap_err();
+        assert!(refused.contains("automatic"), "{refused}");
+        assert!(t.row(&free).supervisor.is_none());
+
+        // Withdrawn, no restart and no resume brings it back
+        let lead = t.restart(&lead);
+        assert!(!t.row(&lead).delegates_auto_review && !t.row(&lead).review_ceiling_allows);
+        t.ends(&lead);
+        t.past(&lead);
+        let lead = t.start("claude", json!({"resume": conversation}));
+        assert!(!t.row(&lead).delegates_auto_review && !t.row(&lead).review_ceiling_allows);
+        t.stop();
+    }
+
+    /// MCR-548 review round 2: a withdrawal holds for every session below,
+    /// at any depth, also when the lead's row goes, which an agent can bring about
+    #[test]
+    #[cfg(unix)]
+    fn a_withdrawal_holds_below_when_the_row_of_the_lead_goes() {
+        for reopened in [false, true] {
+            let mut t = UnderRoot::new("mcr-548-gone-");
+            let lead = t.older_claude();
+            t.grant(&lead).unwrap();
+            let near = t.executor(&lead, "codex");
+            let mid = t.executor(&lead, "claude");
+            let deep = t.executor(&mid, "codex");
+            let deeper = t.executor(&deep, "codex");
+            let closed = t.executor(&lead, "codex");
+            let own = t.start("codex", json!({}));
+            for id in [&near, &deep, &deeper, &closed, &own] {
+                assert!(t.auto(id) && t.row(id).delegates_auto_review);
+            }
+            assert!(t.row(&mid).delegates_auto_review);
+            let conversation = "0b5c1d2e-0000-4000-a000-000000000548";
+            t.converses(&closed, conversation);
+            t.ends(&closed);
+
+            let asked = t.h.control(&json!({"op": "review_withdraw", "id": lead, "dryRun": true})).unwrap();
+            let named: BTreeSet<&str> = asked["reviewed"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
+            assert_eq!(named, BTreeSet::from([near.as_str(), &deep, &deeper]), "the ended one runs with no reviewer");
+            t.withdraw(&lead).unwrap();
+            for id in [&near, &mid, &deep, &deeper, &closed] {
+                let row = t.row(id);
+                assert!(!row.review_ceiling_allows && !row.delegates_auto_review, "{id}");
+                assert_eq!(row.codex_auto_review, *id != mid, "it says what the process was started with");
+            }
+            assert!(t.row(&own).review_ceiling_allows && t.row(&own).delegates_auto_review, "not below the lead");
+
+            if reopened {
+                let mut h = Harness::open(&t.dir);
+                h.launch_home = Some(t.home.clone());
+                h.launch_os = Some("linux");
+                t.h = h;
+            }
+            t.h.tool("session_end", &json!({"session": lead})).unwrap();
+            t.h.tool("session_forget", &json!({"session": lead})).unwrap();
+            t.mark(&near);
+            assert!(!lock(&t.h.store).sessions.contains_key(&lead));
+            assert!(t.row(&near).supervisor.is_none() && t.row(&mid).supervisor.is_none());
+
+            for id in [&near, &mid, &deep, &deeper] {
+                assert!(t.asks(&t.executor(id, "codex")), "a new executor, reopened: {reopened}");
+            }
+            for id in [&deeper, &deep, &near] {
+                let again = t.restart(id);
+                assert!(t.asks(&again), "a restart, reopened: {reopened}");
+                assert!(t.asks(&t.executor(&again, "codex")));
+            }
+            let mid = t.restart(&mid);
+            assert!(!t.row(&mid).delegates_auto_review && !t.row(&mid).review_ceiling_allows);
+            assert!(t.asks(&t.start("codex", json!({"resume": conversation}))), "a resume of one that had ended");
+            t.stop();
+        }
+    }
+
+    /// MCR-548 review round 2: a new grant is for the executors started after
+    /// it. Those from before the withdrawal stay without, and their restart says why
+    #[test]
+    #[cfg(unix)]
+    fn a_new_grant_after_a_withdrawal_is_for_new_executors() {
+        let t = UnderRoot::new("mcr-548-again-");
+        let lead = t.older_claude();
+        t.grant(&lead).unwrap();
+        let before = t.executor(&lead, "codex");
+        t.withdraw(&lead).unwrap();
+        t.grant(&lead).unwrap();
+        let after = t.executor(&lead, "codex");
+        assert!(t.auto(&after) && t.auto(&t.executor(&after, "codex")));
+        assert!(t.asks(&t.executor(&before, "codex")));
+        let before = t.restart(&before);
+        assert!(t.asks(&before));
+        let lost = "its right to automatic review was withdrawn, or a later launch of its conversation had none";
+        assert!(t.mode(&before).contains(lost), "{}", t.mode(&before));
+        // From here on it did run with the operator's review
+        let before = t.restart(&before);
+        assert!(t.mode(&before).contains("a restart keeps the operator review it ran with"), "{}", t.mode(&before));
+        t.stop();
+    }
+
+    /// MCR-548 review round 2: whether the profile delivers is read before the
+    /// write, so the write refuses when the record names another profile by then
+    #[test]
+    #[cfg(unix)]
+    fn a_grant_is_refused_when_the_profile_changed_under_it() {
+        let t = UnderRoot::new("mcr-548-profile-");
+        let delivering = t.row(&t.start("lead@delivers-claude", json!({}))).agent_profile;
+        assert!(delivering.is_some());
+        let lead = t.older_claude();
+        let asked = t.h.control(&json!({"op": "review_grant", "id": lead, "dryRun": true})).unwrap();
+        let changed = lead.clone();
+        // The step's connect to the runner comes between the two
+        *lock(&t.h.bind_connect) = Some(Arc::new(move |h: &Harness, socket: &Path, deadline: Instant| {
+            h.update(|s| s.sessions.get_mut(&changed).unwrap().agent_profile = delivering.clone());
+            ipc::connect_by(socket, deadline).map_err(|e| e.to_string())
+        }));
+        let told = t.h.control(&json!({"op": "review_grant", "id": lead, "unknown": asked["unknown"]}));
+        assert!(told.as_ref().is_err_and(|e| e.contains("that session's record changed")), "{told:?}");
+        assert!(!t.row(&lead).delegates_auto_review && !t.row(&lead).review_ceiling_allows);
+        t.stop();
+    }
+
+    /// MCR-548: an implementer that ran the conversation bars the grant, also
+    /// after a bare resume of it from Past was closed and it was resumed
+    /// again, and one that runs it after the grant takes it for good
+    #[test]
+    #[cfg(unix)]
+    fn no_grant_for_a_conversation_an_implementer_ran() {
+        let t = UnderRoot::new("mcr-548-impl-");
+        let implementer = t.start("implementer@builder-claude", json!({}));
+        let conversation = t.transcript(&implementer);
+        assert_eq!(t.row(&implementer).review_bar, Some(ReviewBar::Barred));
+        t.ends(&implementer);
+        t.past(&implementer);
+        for round in 0..3 {
+            let bare = t.start("claude", json!({"resume": conversation}));
+            assert_eq!((t.row(&bare).agent_profile.is_none(), t.row(&bare).review_bar), (true, Some(ReviewBar::Barred)), "{round}");
+            assert!(t.grant(&bare).unwrap_err().contains("ran as an implementer"), "{round}");
+            assert_eq!(t.mark(&bare), Value::Null);
+            t.ends(&bare);
+            t.past(&bare);
+            // The first run's own record goes by age: the later ones know
+            t.h.update(|s| s.drop_ended(&implementer));
+        }
+
+        // After the grant: the older row, its restart, a resume, none has it back
+        let lead = t.older_claude();
+        let conversation = t.row(&lead).agent_session.unwrap();
+        t.grant(&lead).unwrap();
+        t.ends(&lead);
+        let implementer = t.start("implementer@builder-claude", json!({"resume": conversation}));
+        t.ends(&implementer);
+        t.past(&implementer);
+        let lead = t.restart(&lead);
+        assert!(!t.row(&lead).delegates_auto_review && !t.row(&lead).review_ceiling_allows);
+        assert!(t.grant(&lead).unwrap_err().contains("ran as an implementer"));
+        t.ends(&lead);
+        let resumed = t.start("claude", json!({"resume": conversation}));
+        assert!(!t.row(&resumed).delegates_auto_review);
+        assert!(t.grant(&resumed).unwrap_err().contains("ran as an implementer"));
+        t.stop();
+    }
+
+    /// MCR-548: the service asks again at the grant, and gives it neither to
+    /// a lead that delivers nor below a session that lacks it, which it names
+    #[test]
+    #[cfg(unix)]
+    fn the_grant_goes_by_the_state_at_the_grant() {
+        let t = UnderRoot::new("mcr-548-race-");
+        let lead = t.older_claude();
+        let asked = t.h.control(&json!({"op": "review_grant", "id": lead, "dryRun": true})).unwrap();
+        let grant = || t.h.control(&json!({"op": "review_grant", "id": lead, "unknown": asked["unknown"]}));
+        let conversation = t.row(&lead).agent_session.unwrap();
+        // While the dialog was open: one more launch nothing is known of, then one that bars it
+        t.h.update(|s| s.ended.insert("x".into(), Ended { conversations: vec![conversation.clone()], profile: "claude".into(), ..Default::default() }));
+        assert!(grant().unwrap_err().contains("Look again"));
+        t.h.update(|s| s.ended.get_mut("x").unwrap().review_bar = Some(ReviewBar::Barred));
+        assert!(grant().unwrap_err().contains("ran as an implementer"));
+        t.h.update(|s| s.ended.remove("x"));
+        // A count left out is no answer to what the dialog asked
+        assert!(t.h.control(&json!({"op": "review_grant", "id": lead})).unwrap_err().contains("Look again"));
+        t.ends(&lead);
+        assert!(grant().is_err());
+        assert!(!t.row(&lead).delegates_auto_review);
+
+        let delivering = t.start("lead@delivers-claude", json!({}));
+        t.h.update(|s| {
+            let row = s.sessions.get_mut(&delivering).unwrap();
+            (row.delegates_auto_review, row.review_ceiling_allows, row.planning) = (false, false, false);
+        });
+        assert!(t.grant(&delivering).unwrap_err().contains("a lead that delivers"));
+        assert_eq!(t.mark(&delivering), Value::Null);
+        // Its Codex executors are not asked about at all, so nothing names the step
+        let below = t.executor(&delivering, "codex");
+        assert!(!t.row(&below).codex_auto_review && !t.mode(&below).contains("allow it in"), "{}", t.mode(&below));
+
+        let top = t.older_claude();
+        let mid = t.executor(&top, "claude");
+        assert!(!t.row(&mid).delegates_auto_review);
+        assert!(t.grant(&mid).unwrap_err().contains(&format!("(mcr:{top})")));
+        assert_eq!(t.mark(&mid), Value::Null);
+        // Where the step does not help yet, the executor's reason does not name it
+        let below = t.executor(&mid, "codex");
+        assert!(t.asks(&below) && t.mode(&below).contains(&format!("mcr:{mid} may not pass on automatic review)")), "{}", t.mode(&below));
+        t.grant(&top).unwrap();
+        t.grant(&mid).unwrap();
+        assert!(t.auto(&t.executor(&mid, "codex")));
+        t.stop();
+    }
+
+    /// MCR-548: the step is the app's alone. No tool of an agent or of the
+    /// Supervisor has it, and a hosted session, the Supervisor's own, and
+    /// another program are refused on the service's socket
+    #[test]
+    #[cfg(unix)]
+    fn no_agent_reaches_the_grant() {
+        let dir = socket_test_dir("mcr-548-who-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid = std::process::id();
+        let rows = Arc::new(Mutex::new(vec![json!({"id": "a", "pid": pid, "exit": null, "meta": {"profile": "claude"}})]));
+        let (_, server) = list_runner(&dir, rows.clone(), b"");
+        let h = Arc::new(Harness::open(&dir));
+        h.update(|s| s.sessions.insert("a".into(), older_lead("k")));
+        for op in ["review_grant", "review_withdraw", "harness_review_grant"] {
+            for (who, list) in [("agent", agent_tools()), ("supervisor", supervisor_tools())] {
+                assert!(!list.to_string().contains(op), "{who}: {op}");
+            }
+            assert!(h.tool(op, &json!({"id": "a", "session": "a"})).is_err(), "{op}");
+            assert!(h.agent_tool("a", op, &json!({"id": "a", "session": "a"})).is_err(), "{op}");
+        }
+        for tools in [agent_tools(), supervisor_tools()] {
+            assert!(!tools.to_string().contains("reviewGrant"));
+        }
+        let path = dir.join("who.sock");
+        let listener = Listener::bind(&path).unwrap();
+        let serving = h.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let _ = serving.handle(stream.unwrap(), now_ms());
+            }
+        });
+        let frame = |op: &str| json!({"op": op, "id": "a", "unknown": 0}).to_string();
+        let refused = |answer: &str, what: &str| {
+            assert!(answer.contains("only the Agent MCR app manages sessions"), "{what}: {answer}");
+            assert!(!lock(&h.store).sessions["a"].delegates_auto_review, "{what}");
+        };
+        // This very program, below a hosted session, as `--harness-tool` runs
+        for role in ["", "supervisor"] {
+            lock(&rows)[0]["meta"]["role"] = json!(role);
+            for op in ["review_grant", "review_withdraw"] {
+                let mut client = Stream::connect(&path).unwrap();
+                writeln!(client, "{}", frame(op)).unwrap();
+                let mut answer = String::new();
+                BufReader::new(client).read_line(&mut answer).unwrap();
+                refused(&answer, &format!("{op}, role {role:?}"));
+            }
+        }
+        // Another program, outside every session
+        lock(&rows)[0]["pid"] = json!(i32::MAX);
+        if Path::new("/usr/bin/nc").is_file() {
+            use std::process::{Command, Stdio};
+            let mut nc = Command::new("/usr/bin/nc").arg("-U").arg(&path).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            writeln!(nc.stdin.as_ref().unwrap(), "{}", frame("review_grant")).unwrap();
+            let mut answer = String::new();
+            BufReader::new(nc.stdout.take().unwrap()).read_line(&mut answer).unwrap();
+            let _ = nc.kill();
+            let _ = nc.wait();
+            refused(&answer, "another program");
+        }
+        drop(h);
+        stop_test_runner(&dir, server);
     }
 
     /// MCR-519, through the service, in the issue's steps: a validator's

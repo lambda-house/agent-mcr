@@ -794,10 +794,17 @@ impl Launch<'_> {
         if let Some(Err(why)) = self.codex_review {
             reason.push_str(", ");
             reason.push_str(why);
-            return Some(format!("{mode} · operator review requested ({reason}, managed policy applies)"));
+            return Some(format!("{mode} · operator review requested ({reason}). Codex's managed policy can override this"));
         }
         Some(format!("{mode} ({reason})"))
     }
+}
+
+/// Whether a recorded `effective_mode` says that a root put the session in
+/// auto mode at its launch (`Launch::claude_uses_auto`). A later change of
+/// mode in the agent is not recorded, but for plan
+pub fn began_in_auto(effective_mode: &str) -> bool {
+    ["auto (root ", "plan (at start, root "].iter().any(|start| effective_mode.starts_with(start))
 }
 
 /// What an agent profile may set for a program besides its rung and tool

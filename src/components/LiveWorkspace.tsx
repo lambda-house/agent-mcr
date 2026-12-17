@@ -1,6 +1,6 @@
 import { basename as base, isAbsolutePath } from '../utils/paths';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
-import { ArrowLeft, ArrowRight, BellRing, Brain, Check, ChevronDown, ChevronRight, Copy, CornerDownRight, Eraser, Eye, EyeOff, Folder, FolderOpen, FolderPlus, GitCompare, History, IdCard, Link2, ListTree, MoreHorizontal, Network, Palette, Play, Plus, Radar, RotateCw, Search, SquareDashed, Terminal, Unlink, X } from 'lucide-react';
+import { ArrowLeft, ArrowRight, BellRing, Brain, Check, ChevronDown, ChevronRight, Copy, CornerDownRight, Eraser, Eye, EyeOff, Folder, FolderOpen, FolderPlus, GitCompare, History, IdCard, Link2, ListTree, MoreHorizontal, Network, Palette, Play, Plus, Radar, RotateCw, Search, ShieldCheck, ShieldOff, SquareDashed, Terminal, Unlink, X } from 'lucide-react';
 import { Button, Dialog, Menu, keepSame } from '@lambda-house/ui';
 import { LayoutView, Pane, PaneMenu, PaneTitle, ShellTools, closeLeaf, findLeaf, leaves as leavesOf, splitLeaf, usePaneTypes, type Layout, type LayoutNode, type PaneContext, type PaneRef, type PaneType } from '@lambda-house/workbench';
 import type { ConversationDrafts } from './ConversationComposer';
@@ -1169,11 +1169,24 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     const since = clearableHold(h);
     return since === undefined ? [] : [{ label: 'Clear hold', icon: <Eraser size={13}/>, title: 'Only after you looked at its input box and found it empty: what waits for this session may then be typed there', asOpened: true, run: () => act(() => harnessApi.clearDraft(h.id, since)) }];
   };
+  // One at a time, the native question included: a second click does nothing (MCR-548)
+  const granting = useRef(false);
+  const reviewGrant = (h: Hosted): Action[] => {
+    if (h.exit || !h.reviewGrant) return [];
+    const grant = h.reviewGrant === 'open';
+    return [{ label: grant ? 'Allow automatic review for its Codex executors…' : 'Withdraw automatic review for its Codex executors…', icon: grant ? <ShieldCheck size={13}/> : <ShieldOff size={13}/>, asOpened: true, run: () => {
+      if (granting.current) return;
+      granting.current = true;
+      setError('');
+      act(async () => { try { await harnessApi.reviewGrant(h.id, grant); } finally { granting.current = false; } });
+    } }];
+  };
   const actions = (h: Hosted): Action[] => [
     // Any agent session can have executors; the Supervisor sees everything already
     ...(isAgent(h) && !isSupervisor(h) && supervisionOn ? offered(knownAgents(), foundAgents).filter(a => a.takesTasks && startable.some(p => p.id === a.id)).map(a => ({ label: `New executor (${a.label}) · Beta`, icon: <CornerDownRight size={13}/>, run: () => void startExecutor(h.cwd, h.id, a.id) })) : []),
     ...(!h.exit && !isSupervisor(h) && !h.harness?.supervisor && supervisionOn ? [{ label: 'Connect to supervisor…', icon: <Link2 size={13}/>, run: () => setBinding(h.id) }] : []),
     ...(!h.exit && h.harness?.supervisor ? [{ label: 'Detach from supervisor', icon: <Unlink size={13}/>, run: () => connect_to(h.id, null) }] : []),
+    ...reviewGrant(h),
     ...clearHold(h),
     { label: 'Colour…', icon: <Palette size={13}/>, run: () => setColouring(h.id) },
     { label: 'Copy reference', icon: <Copy size={13}/>, run: () => copyReference(h) },
