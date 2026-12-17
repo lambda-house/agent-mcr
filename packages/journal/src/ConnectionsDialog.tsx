@@ -7,7 +7,7 @@ import type { Connections } from './sessions';
 /** Jira and TEOB memory credentials; the backend keeps them in process memory only. Needs the host's connections. */
 export function ConnectionsDialog({ close }: { close: () => void }) {
   const { host } = useJournalContext();
-  const [form, setForm] = useState<Connections>({ jiraSite: 'https://teob.atlassian.net', jiraEmail: '', jiraToken: '', memoryUrl: 'https://mcp.memory.teob.cc/mcp', memoryToken: '' });
+  const [form, setForm] = useState<Connections>({ jiraSite: '', jiraEmail: '', jiraToken: '', memoryUrl: '', memoryToken: '' });
   const [message, setMessage] = useState('');
   const [saving, setSaving] = useState(false);
   useEffect(() => {
