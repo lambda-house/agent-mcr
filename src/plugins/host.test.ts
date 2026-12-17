@@ -27,6 +27,7 @@ describe('@agent-mcr/host and plugin shims', () => {
       ['workbench.js', 'workbench'],
       ['ui.js', 'ui'],
       ['journal.js', 'journal'],
+      ['lucide-react.js', 'lucide'],
       ['host.js', 'host'],
     ];
 
@@ -49,6 +50,13 @@ describe('@agent-mcr/host and plugin shims', () => {
     for (const key of Object.keys(globals.host)) {
       expect(hostShimNames.has(key), `host.js missing host export ${key}`).toBe(true);
     }
+  });
+
+  it('maps every shim file in the import map, lucide-react included', () => {
+    const html = readFileSync(join(process.cwd(), 'index.html'), 'utf8');
+    const map = JSON.parse(/<script type="importmap">([\s\S]*?)<\/script>/.exec(html)![1]).imports as Record<string, string>;
+    expect(map['lucide-react']).toBe('/plugin-shims/lucide-react.js');
+    expect(Object.keys(map)).toHaveLength(9);
   });
 
   it('scopes @agent-mcr/host v0 exports strictly to what plugins/rex-mode imports', () => {

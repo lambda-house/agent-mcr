@@ -13,6 +13,7 @@ const ALLOWED_SPECIFIERS = new Set([
   '@lambda-house/workbench',
   '@lambda-house/ui',
   '@lambda-house/journal',
+  'lucide-react',
   '@agent-mcr/host',
 ]);
 

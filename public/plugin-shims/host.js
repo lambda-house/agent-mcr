@@ -39,4 +39,6 @@ export const {
   useStore,
   createPlugin,
   pluginRegistry,
+  usePluginState,
+  useHostedSessions,
 } = m;

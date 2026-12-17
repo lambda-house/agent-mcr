@@ -12,6 +12,7 @@ import * as reactDomClient from 'react-dom/client';
 import * as workbench from '@lambda-house/workbench';
 import * as ui from '@lambda-house/ui';
 import * as journalPkg from '@lambda-house/journal';
+import * as lucide from 'lucide-react';
 
 import TerminalPane from '../components/TerminalPane';
 import ChangesPane from '../components/ChangesPane';
@@ -51,6 +52,8 @@ import { FEATURE } from '../utils/features';
 import { journal } from '../journal';
 import { useStore } from '../store';
 import { createPlugin, pluginRegistry } from './sdk';
+import { usePluginState } from './pluginState';
+import { useHostedSessions } from './hostedSessions';
 
 /** Current unstable host API version matching `manifest.json`'s `hostApi`. */
 export const HOST_API_VERSION = '0';
@@ -117,6 +120,8 @@ export {
   useStore,
   createPlugin,
   pluginRegistry,
+  usePluginState,
+  useHostedSessions,
 };
 
 const hostExports = {
@@ -157,6 +162,8 @@ const hostExports = {
   useStore,
   createPlugin,
   pluginRegistry,
+  usePluginState,
+  useHostedSessions,
 };
 
 export interface McrHostGlobals {
@@ -167,6 +174,7 @@ export interface McrHostGlobals {
   workbench: typeof workbench;
   ui: typeof ui;
   journal: typeof journalPkg;
+  lucide: typeof lucide;
   host: typeof hostExports;
 }
 
@@ -187,6 +195,7 @@ export function initPluginHost(): McrHostGlobals {
     workbench,
     ui,
     journal: journalPkg,
+    lucide,
     host: hostExports,
   };
   globalThis.__MCR_HOST__ = globals;

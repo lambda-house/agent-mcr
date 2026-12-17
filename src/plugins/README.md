@@ -47,7 +47,7 @@ export const plugin = createPlugin({
 
 ### External runtime plugin (`plugins/<name>/`)
 
-Create `plugins/<name>/manifest.json` (`id`, `name`, `version`, `hostApi: "0"`, `dev`, optional `description`, `defaultDisabled`) and `plugins/<name>/index.tsx`. Import shared modules only via the 8 bare specifiers (`react`, `react/jsx-runtime`, `react-dom`, `react-dom/client`, `@lambda-house/workbench`, `@lambda-house/ui`, `@lambda-house/journal`, and `@agent-mcr/host` v0 — marked **unstable**):
+Create `plugins/<name>/manifest.json` (`id`, `name`, `version`, `hostApi: "0"`, `dev`, optional `description`, `defaultDisabled`) and `plugins/<name>/index.tsx`. Import shared modules only via the 9 bare specifiers (`react`, `react/jsx-runtime`, `react-dom`, `react-dom/client`, `@lambda-house/workbench`, `@lambda-house/ui`, `@lambda-house/journal`, `lucide-react`, and `@agent-mcr/host` v0 — marked **unstable**):
 
 ```bash
 npm run plugin:build <name>   # writes index.js, optional style.css, manifest.json (dev: true)

@@ -12,6 +12,7 @@ const SHARED_EXTERNALS = [
   '@lambda-house/workbench',
   '@lambda-house/ui',
   '@lambda-house/journal',
+  'lucide-react',
   '@agent-mcr/host',
 ];
 

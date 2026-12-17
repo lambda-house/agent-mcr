@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { pluginRegistry, type McrPlugin } from './sdk';
 import { isBuiltInOrRequiredPlugin } from './index';
+import { clearPluginState } from './pluginState';
 
 export const SUPPORTED_HOST_API = '0';
 export const PLUGIN_CHANGED_EVENT = 'ui-plugin-changed';
@@ -299,6 +300,7 @@ export class RuntimePluginManager {
         this.registry.unregister(id);
         this.loaded.delete(id);
       }
+      clearPluginState(id);
       this.errors.delete(id);
       this.notify();
       return;
@@ -356,6 +358,7 @@ export class RuntimePluginManager {
     for (const id of [...this.loaded.keys()]) {
       this.registry.unregister(id);
       removePluginStyle(id);
+      clearPluginState(id);
     }
     this.loaded.clear();
     this.errors.clear();
