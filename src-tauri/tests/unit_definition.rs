@@ -8,7 +8,25 @@ mod secret_shape;
 mod definition;
 
 use definition::{Action, Definition, LocalRole, ReviewSession, FEATURE_DELIVERY};
+use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_yaml::Value;
+
+/// What the Units screen's tests and its standalone page take for Rust's answers
+#[derive(Deserialize)]
+struct Fixture {
+    definition: Box<RawValue>,
+    exported: String,
+    gaps: Vec<String>,
+    faults: Vec<Fault>,
+}
+
+#[derive(Deserialize)]
+struct Fault {
+    from: String,
+    to: String,
+    error: String,
+}
 
 #[test]
 fn the_shipped_unit_is_the_agreed_pilot() {
@@ -81,4 +99,30 @@ fn roles_are_looked_up_in_the_local_file() {
     // The seed gives the Supervisor no `rules`, as a plain role has none
     unit.members["evaluator"].role = "supervisor".into();
     assert!(unit.check_roles(find).unwrap_err().contains("members.evaluator.role: the Supervisor"));
+}
+
+/// The page has no parser of its own: where this fails, the fixture is old
+#[test]
+fn the_screens_fixture_is_what_this_parser_says() {
+    let fixture: Fixture = serde_json::from_str(include_str!("../../src/components/units/feature-delivery.fixture.json")).unwrap();
+    let unit = Definition::parse(FEATURE_DELIVERY).unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(fixture.definition.get()).unwrap(), serde_json::to_value(&unit).unwrap());
+    assert_eq!(fixture.exported, unit.to_yaml().unwrap());
+    // Also in order, which the page shows: JSON is YAML
+    assert_eq!(Definition::parse(fixture.definition.get()).unwrap().to_yaml().unwrap(), fixture.exported);
+
+    assert!(!fixture.faults.is_empty());
+    for Fault { from, to, error } in fixture.faults {
+        assert_eq!(FEATURE_DELIVERY.matches(&from).count(), 1, "{from}");
+        assert_eq!(Definition::parse(&FEATURE_DELIVERY.replace(&from, &to)).unwrap_err(), error);
+    }
+
+    // No evaluator's role, and a validator's without its scratch worktree
+    let find = |name: &str| match name {
+        "lead" => Some(LocalRole { agent: "claude", rules: Some("lead"), scratch_worktree: false }),
+        "implementer" => Some(LocalRole { agent: "claude", rules: Some("implementer"), scratch_worktree: false }),
+        "validator-claude" => Some(LocalRole { agent: "claude", rules: Some("validator"), scratch_worktree: false }),
+        _ => None,
+    };
+    assert_eq!(unit.spec.check_roles(find).unwrap(), fixture.gaps);
 }
