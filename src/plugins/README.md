@@ -54,4 +54,6 @@ npm run plugin:build <name>   # writes index.js, optional style.css, manifest.js
 npm run plugin:dev <name>     # watch mode; rebuilds atomically and hot-reloads in the running app
 ```
 
+For persistent dev rebuilds that survive terminal, runner, and window restarts, open **Settings → Plugins → Linked plugin sources** and click **Link plugin source…** to let the background `--harness` service watch the source folder, rebuild on edits (`MCR_PLUGINS_DIR`), and report build status/output.
+
 Output lands in `~/Library/Application Support/agent-mcr/plugins/<id>/` on macOS (override with `--out <dir>` or `MCR_PLUGINS_DIR`; pass `--prod` for `dev: false`). See `docs/architecture/runtime-plugins.md` for architecture, containment rules, and security notes.

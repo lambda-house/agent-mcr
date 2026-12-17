@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Settings → Plugins now lets you link local plugin source folders (`Link plugin source…`). The background harness service watches linked folders, runs their build command in your login-shell environment into the plugins folder across window and runner restarts, and reports the last build time, status, and last 40 lines of output with `Rebuild now` and `Unlink` controls (MCR-610).
 - Agent MCR now loads external UI plugins at runtime from the app's `plugins/<id>/` folder (`manifest.json`, `index.js`, optional `style.css`) without rebuilding the app or reloading the window. Plugins with `"dev": true` in `manifest.json` hot-swap live on disk changes while keeping open sessions and terminals intact, and plugins may return a cleanup function from `setup(api)`. Simple Mode (`rex-mode`) moved out of the host bundle into `plugins/rex-mode/` with `npm run plugin:build` and `npm run plugin:dev` (MCR-596). Plugins keep view state across a hot swap with the host's `usePluginState`, read the live session list with `useHostedSessions`, and may import `lucide-react`; Simple Mode no longer jumps to a terminal session after a swap (MCR-596).
 
 - A line you type at a permission prompt, or one half written when a prompt opens, now keeps tasks and notices out of the input box until you send or clear it. Only the first single key at a question counts as its answer. When a task can't be typed because Agent MCR doesn't see the input box, the Supervisor is told too (MCR-375).

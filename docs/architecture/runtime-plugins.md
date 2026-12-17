@@ -1,13 +1,13 @@
 # Runtime UI Plugins & Hot Reload (`MCR-596`)
 
-External UI plugins load from `<config_dir>/plugins/<id>/` (`~/Library/Application Support/agent-mcr/plugins/<id>/` on macOS, `~/.config/agent-mcr/plugins/<id>/` on Linux, `%LOCALAPPDATA%\agent-mcr\plugins\<id>\` on Windows) without rebuilding the app or reloading the window.
+External UI plugins load from `<config_dir>/plugins/<id>/` (`~/Library/Application Support/agent-mcr/plugins/<id>/` on macOS, `~/.config/agent-mcr/plugins/<id>/` on Linux, `%LOCALAPPDATA%\agent-mcr\plugins\<id>\` on Windows) without rebuilding the app.
 
 ## Spike
 
-Tested live on macOS 26.2 (WKWebView) with an isolated home, app identifier and `--runner` / `--harness`:
+Tested live on macOS 26.2 (WKWebView) with an isolated home, app id, and `--runner`/`--harness`:
 
-1. **Bare imports via static import map + Blob URL** worked in `tauri dev` and in a `custom-protocol` build under the production CSP (`script-src 'self' 'wasm-unsafe-eval' blob:`): React hooks ran in the plugin with no invalid-hook errors or CSP violations. The `mcrplugin://` fallback was not needed.
-2. **Hot swap + terminal reattach**: editing `index.js` triggered `UiPluginWatcher` (300 ms debounce) -> `ui-plugin-changed` -> `unregister` + Blob re-import + `register`; `<TerminalPane>` reattached to the live shell with its scrollback.
+1. **Bare imports via static import map + Blob URL** worked in `tauri dev` and `custom-protocol` under production CSP (`script-src 'self' 'wasm-unsafe-eval' blob:`): React hooks ran with no invalid-hook errors or CSP violations (`mcrplugin://` unneeded).
+2. **Hot swap + terminal reattach**: editing `index.js` triggered `UiPluginWatcher` (300 ms debounce) -> `ui-plugin-changed` -> `unregister` + Blob re-import + `register`; `<TerminalPane>` kept its live shell and scrollback.
 3. **Gap**: Windows / WebView2 is untested.
 
 ## Plugin Layout & Manifest
@@ -26,16 +26,22 @@ Each plugin folder `<plugins>/<id>/` (`id`: 1–64 chars `[a-z0-9][a-z0-9_-]*`) 
 
 ## Loader, Watcher & Failure Rules
 
-- **Path containment (`src-tauri/src/ui_plugins.rs`)**: `ui_plugins_list` and `ui_plugin_read` reject invalid IDs, `manifest.id` mismatches, files over 10 MiB, and any directory or file symlink resolving outside the plugin's own directory or `<config_dir>/plugins`.
-- **Hot reload (`UiPluginWatcher`)**: Recursively watches `<config_dir>/plugins` with `notify`, ignores metadata-only and hidden/`.tmp` writes, debounces 300 ms per plugin id after activity settles, and emits `ui-plugin-changed`. The frontend (`RuntimePluginManager`) auto-swaps **only** when `manifest.dev === true`.
-- **Cleanup & errors**: `setup(api)` may return a cleanup function called on disable, hot swap, or `unregister`. Any import, manifest, or `setup` failure removes `<style>`, rolls back partial registrations (`unregister`), logs to console, surfaces the error in Settings → Plugins, and leaves other plugins running. External IDs colliding with built-in (`src/plugins/*/`) or `required` IDs are refused.
-- **No React Fast Refresh**: Swaps unmount and remount the plugin tree. Keep view state in `usePluginState(pluginId, key, initial)` (`@agent-mcr/host`): a host-owned map per plugin id that survives a swap and is cleared when the plugin is disabled or its bundle is removed. Run a first-mount-only action (e.g. auto-open) behind a flag kept there. `useHostedSessions()` is the shared live-session list (one poll while used, `null` before the first read, kept across a swap); prune against it only when it is not `null`.
+- **Path containment (`src-tauri/src/ui_plugins.rs`)**: `ui_plugins_list` and `ui_plugin_read` reject invalid IDs, `manifest.id` mismatches, files >10 MiB, and symlinks resolving outside the plugin's dir or `<config_dir>/plugins`.
+- **Hot reload (`UiPluginWatcher`)**: Recursively watches `<config_dir>/plugins` with `notify`, ignores metadata-only and hidden/`.tmp` writes, debounces 300 ms per id, and emits `ui-plugin-changed`. `RuntimePluginManager` auto-swaps **only** when `manifest.dev === true`.
+- **Cleanup & errors**: `setup(api)` may return a cleanup function for disable/swap/`unregister`. Load/setup errors remove `<style>`, roll back partial registrations, surface in Settings → Plugins, and leave other plugins running. Collisions with built-in (`src/plugins/*/`) or `required` IDs are refused.
+- **No React Fast Refresh**: Swaps remount the plugin tree. Keep view state in `usePluginState(pluginId, key, initial)` (cleared on disable/removal; guard first-mount actions there). `useHostedSessions()` is the shared live-session poll (`null` before first read, kept across swaps; prune only when non-null).
 
 ## Authoring & Dev Workflow
 
-1. Create `plugins/<name>/` with `manifest.json`, `index.ts(x)`, and optional CSS. Import shared UI and host APIs only from the 9 bare specifiers (`@agent-mcr/host`, `react`, `@lambda-house/ui`, etc.).
-2. `npm run plugin:build <name>` bundles one ESM `index.js` + `style.css` + `manifest.json` (`dev: true` by default; pass `--prod` for `dev: false`) atomically into `<config_dir>/plugins/<id>/`.
-3. `npm run plugin:dev <name>` runs Vite library watch mode (`build.lib` + `build.watch`) and rebuilds atomically on edits, triggering live hot reload in the running app. (Verified live on macOS with external `rex-mode` and a running shell terminal.)
+1. Create `plugins/<name>/` with `manifest.json`, `index.ts(x)`, and optional CSS, importing only the 9 bare specifiers.
+2. `npm run plugin:build <name>` emits `index.js`, `style.css`, and `manifest.json` (`dev: true`; `--prod` sets `dev: false`) atomically into `<config_dir>/plugins/<id>/`.
+3. `npm run plugin:dev <name>` runs Vite watch mode. Or link the source folder in Settings → Plugins so the harness service owns rebuilds across window/runner restarts.
+
+## Linked Plugin Sources (`MCR-610`)
+
+- **Config (`src-tauri/src/plugin_links.rs`)**: `plugin-links.json` in `<config_dir>` holds `[{ id, sourceDir, buildCommand, buildCwd }]`, written atomically via temp+`sync_all`+rename; app-only (`plugin_links` / `plugin_links_rebuild`), never exposed to MCP/agent tools.
+- **Service watcher & builder**: `PluginLinkManager` runs inside the `--harness` service (never window or runner) and keeps the service alive while links exist. Recursively watches each `sourceDir` with `notify` (300 ms debounce), ignoring `node_modules`, `dist`, `.git`, `.tmp`/`~`, and `<config_dir>/plugins`. Commands run in the cached login-shell env (`MCR_PLUGINS_DIR=<config_dir>/plugins`, 120 s timeout). At most one build runs per plugin; edits mid-build queue one follow-up.
+- **Status UI**: Settings → Plugins (`PluginLinksSection`) polls `plugin_links` every 1.5 s, shows last build time, OK/error + 40-line ANSI-stripped output tail, `Rebuild now`, inline edit, and `Unlink`.
 
 ## Security Note
 
