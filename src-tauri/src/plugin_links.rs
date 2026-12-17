@@ -168,6 +168,8 @@ impl TailBuffer {
 #[derive(Default)]
 pub struct BuildCancel {
     cancelled: AtomicBool,
+    #[cfg(test)]
+    tree_terminations: std::sync::atomic::AtomicUsize,
     #[cfg(unix)]
     pgid: Mutex<Option<libc::pid_t>>,
     #[cfg(windows)]
@@ -181,6 +183,11 @@ impl BuildCancel {
 
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub fn tree_terminations(&self) -> usize {
+        self.tree_terminations.load(Ordering::SeqCst)
     }
 
     #[cfg(unix)]
@@ -214,8 +221,10 @@ impl BuildCancel {
         *guard = None;
     }
 
-    pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
+    /// Terminate the associated process group / Job Object without setting caller-cancelled state.
+    pub fn terminate_tree(&self) {
+        #[cfg(test)]
+        self.tree_terminations.fetch_add(1, Ordering::SeqCst);
         #[cfg(unix)]
         if let Some(pgid) = *lock_or_recover(&self.pgid) {
             // SAFETY: `pgid` is cleared before `wait()` reaps the leader, so this group still exists or is a zombie awaiting our own wait.
@@ -225,6 +234,11 @@ impl BuildCancel {
         if let Some(job) = lock_or_recover(&self.job).as_ref() {
             job.terminate();
         }
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.terminate_tree();
     }
 }
 
@@ -718,6 +732,7 @@ fn run_shell_command_once(
             cancelled = true;
             // SAFETY: `pid` is our own process group leader, not yet reaped.
             unsafe { libc::killpg(pid, libc::SIGKILL) };
+            cancel.clear_pgid();
             let _ = child.wait();
             break;
         }
@@ -730,6 +745,7 @@ fn run_shell_command_once(
             while (stdout.is_some() || stderr.is_some()) && Instant::now() < drain_deadline {
                 poll_and_drain(&mut stdout, &mut stderr, &mut tail, 10);
             }
+            cancel.clear_pgid();
             let _ = child.wait();
             break;
         }
@@ -740,6 +756,7 @@ fn run_shell_command_once(
                 // Kill any backgrounded/orphan descendants that might still hold stdout/stderr open.
                 // SAFETY: `pid` is our process group id; killing remaining members closes orphan pipe ends.
                 unsafe { libc::killpg(pid, libc::SIGKILL) };
+                cancel.clear_pgid();
                 let drain_deadline = Instant::now() + Duration::from_millis(100);
                 while (stdout.is_some() || stderr.is_some()) && Instant::now() < drain_deadline {
                     poll_and_drain(&mut stdout, &mut stderr, &mut tail, 10);
@@ -750,13 +767,12 @@ fn run_shell_command_once(
             Err(_) => {
                 // SAFETY: `pid` is our process group leader.
                 unsafe { libc::killpg(pid, libc::SIGKILL) };
+                cancel.clear_pgid();
                 let _ = child.wait();
                 break;
             }
         }
     }
-
-    cancel.clear_pgid();
 
     let raw = tail.to_string_lossy();
     let output = strip_ansi_and_tail_lines(&raw, MAX_OUTPUT_LINES);
@@ -811,6 +827,53 @@ fn run_shell_command_once(
                 duration_ms,
             },
         )
+    }
+}
+
+#[cfg(any(not(unix), test))]
+#[derive(Debug)]
+enum ChildWaitResult {
+    Exited(std::process::ExitStatus),
+    TimedOut,
+    Cancelled,
+    WaitFailed,
+}
+
+#[cfg(any(not(unix), test))]
+fn wait_for_child_with_tree_cleanup(
+    child: &mut std::process::Child,
+    started: Instant,
+    timeout: Duration,
+    cancel: &BuildCancel,
+) -> ChildWaitResult {
+    loop {
+        if cancel.is_cancelled() {
+            cancel.terminate_tree();
+            let _ = child.kill();
+            let _ = child.wait();
+            return ChildWaitResult::Cancelled;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                // Terminate entire job/process tree so orphan descendants holding pipes don't wedge
+                // reader threads, without marking the build as cancelled by the caller.
+                cancel.terminate_tree();
+                return ChildWaitResult::Exited(status);
+            }
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    cancel.terminate_tree();
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return ChildWaitResult::TimedOut;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                cancel.terminate_tree();
+                return ChildWaitResult::WaitFailed;
+            }
+        }
     }
 }
 
@@ -881,36 +944,13 @@ fn run_shell_command_windows(
     spawn_reader(child.stdout.take());
     spawn_reader(child.stderr.take());
 
-    let mut timed_out = false;
-    let mut cancelled = false;
-    let status = loop {
-        if cancel.is_cancelled() {
-            cancelled = true;
-            cancel.cancel();
-            let _ = child.kill();
-            break child.wait().ok();
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                // Terminate entire job tree so orphan descendants holding pipes don't wedge reader threads.
-                cancel.cancel();
-                break Some(status);
-            }
-            Ok(None) => {
-                if started.elapsed() >= timeout {
-                    timed_out = true;
-                    cancel.cancel();
-                    let _ = child.kill();
-                    break child.wait().ok();
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(_) => {
-                cancel.cancel();
-                break None;
-            }
-        }
-    };
+    let (status, timed_out, cancelled) =
+        match wait_for_child_with_tree_cleanup(&mut child, started, timeout, cancel) {
+            ChildWaitResult::Exited(status) => (Some(status), false, false),
+            ChildWaitResult::TimedOut => (None, true, false),
+            ChildWaitResult::Cancelled => (None, false, true),
+            ChildWaitResult::WaitFailed => (None, false, false),
+        };
 
     // Bounded wait for pipe readers after killing process tree (never block forever).
     let drain_deadline = Instant::now() + Duration::from_millis(200);
@@ -1334,6 +1374,10 @@ impl PluginLinkManager {
                         rt.status.state = BuildState::Error;
                         rt.status.error = Some(format!("Source folder not found: {}", rt.link.source_dir));
                         resync = true;
+                    } else if rt.status.state == BuildState::Building && active_cancel.is_none() {
+                        rt.queued = false;
+                        rt.status.state = BuildState::Error;
+                        rt.status.error = Some(format!("Source folder not found: {}", rt.link.source_dir));
                     }
                 } else {
                     #[cfg(unix)]
@@ -1665,6 +1709,12 @@ fn trigger_rebuild_locked(state: &mut ManagerState, id: &str) -> Result<(), Stri
         .get_mut(id)
         .ok_or_else(|| format!("Plugin {id:?} is not linked"))?;
     rt.debounce_until = None;
+    if rt.missing {
+        rt.queued = false;
+        rt.status.state = BuildState::Error;
+        rt.status.error = Some(format!("Source folder not found: {}", rt.link.source_dir));
+        return Ok(());
+    }
     rt.queued = true;
     rt.status.state = BuildState::Building;
     Ok(())
@@ -1743,6 +1793,14 @@ fn spawn_dispatcher(
                             }
                         } else if !active && !rt.building && rt.queued {
                             rt.queued = false;
+                            if rt.missing {
+                                rt.status.state = BuildState::Error;
+                                rt.status.error = Some(format!(
+                                    "Source folder not found: {}",
+                                    rt.link.source_dir
+                                ));
+                                continue;
+                            }
                             rt.building = true;
                             rt.status.state = BuildState::Building;
                             ready.push((
@@ -2686,5 +2744,244 @@ mod tests {
         assert!(parsed.contains(&("PATH".to_string(), "/custom/node/bin:/usr/bin".to_string())));
         assert!(parsed.contains(&("FOO".to_string(), "bar=baz".to_string())));
         assert!(!parsed.iter().any(|(k, _)| k == "_"));
+    }
+
+    struct WindowsWaitTestRunner {
+        timeout: Duration,
+        last_cancel_flag: Mutex<Option<bool>>,
+        last_terminations: AtomicUsize,
+    }
+
+    impl BuildRunner for WindowsWaitTestRunner {
+        fn run(&self, link: &PluginLink, _plugins_dir: &Path, cancel: &BuildCancel) -> BuildOutcome {
+            use std::process::{Command, Stdio};
+            let started = Instant::now();
+            #[cfg(unix)]
+            let mut cmd = {
+                let mut c = Command::new("/bin/sh");
+                c.args(["-c", &link.build_command]);
+                c
+            };
+            #[cfg(not(unix))]
+            let mut cmd = {
+                let mut c = Command::new("cmd.exe");
+                c.args(["/d", "/v:off", "/c", &link.build_command]);
+                c
+            };
+            let mut child = cmd
+                .current_dir(&link.build_cwd)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let res = wait_for_child_with_tree_cleanup(&mut child, started, self.timeout, cancel);
+            *lock_or_recover(&self.last_cancel_flag) = Some(cancel.is_cancelled());
+            self.last_terminations
+                .store(cancel.tree_terminations(), Ordering::SeqCst);
+            let duration_ms = started.elapsed().as_millis() as u64;
+            match res {
+                ChildWaitResult::Exited(s) if s.success() => BuildOutcome {
+                    ok: true,
+                    error: None,
+                    output: "built".into(),
+                    duration_ms,
+                },
+                ChildWaitResult::Exited(s) => BuildOutcome {
+                    ok: false,
+                    error: Some(format!("Exited {:?}", s.code())),
+                    output: String::new(),
+                    duration_ms,
+                },
+                ChildWaitResult::TimedOut => BuildOutcome {
+                    ok: false,
+                    error: Some("Build timed out".into()),
+                    output: String::new(),
+                    duration_ms,
+                },
+                ChildWaitResult::Cancelled => BuildOutcome {
+                    ok: false,
+                    error: Some("Build cancelled".into()),
+                    output: String::new(),
+                    duration_ms,
+                },
+                ChildWaitResult::WaitFailed => BuildOutcome {
+                    ok: false,
+                    error: Some("Wait failed".into()),
+                    output: String::new(),
+                    duration_ms,
+                },
+            }
+        }
+    }
+
+    #[test]
+    fn windows_wait_path_terminates_tree_without_marking_build_cancelled() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = tmp.path().join("cfg");
+        let src = tmp.path().join("src").join("win-wait");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(&src).unwrap();
+
+        let runner = Arc::new(WindowsWaitTestRunner {
+            timeout: Duration::from_millis(150),
+            last_cancel_flag: Mutex::new(None),
+            last_terminations: AtomicUsize::new(0),
+        });
+        let mgr = PluginLinkManager::open_with_runner(
+            &cfg,
+            Duration::from_millis(20),
+            runner.clone(),
+        );
+
+        // 1. Normal exit must terminate tree without setting cancelled=true, updating status to Ok.
+        let ok_link = PluginLink {
+            id: "win-ok".into(),
+            source_dir: src.display().to_string(),
+            build_command: "echo ok".into(),
+            build_cwd: src.display().to_string(),
+        };
+        mgr.save_links(vec![ok_link], Some("win-ok")).unwrap();
+        assert!(wait_until(Duration::from_secs(2), || {
+            mgr.snapshot().unwrap().links[0].status.state == BuildState::Ok
+        }));
+        assert_eq!(*lock_or_recover(&runner.last_cancel_flag), Some(false));
+        assert!(runner.last_terminations.load(Ordering::SeqCst) >= 1);
+        assert!(mgr.snapshot().unwrap().links[0]
+            .status
+            .last_build_at
+            .is_some());
+
+        // 2. Timeout must terminate tree without setting cancelled=true, updating status to Error.
+        let slow_cmd = if cfg!(unix) {
+            "sleep 10"
+        } else {
+            "ping -n 10 127.0.0.1 >nul"
+        };
+        let to_link = PluginLink {
+            id: "win-ok".into(),
+            source_dir: src.display().to_string(),
+            build_command: slow_cmd.into(),
+            build_cwd: src.display().to_string(),
+        };
+        mgr.save_links(vec![to_link], Some("win-ok")).unwrap();
+        assert!(wait_until(Duration::from_secs(2), || {
+            mgr.snapshot().unwrap().links[0].status.state == BuildState::Error
+        }));
+        assert_eq!(*lock_or_recover(&runner.last_cancel_flag), Some(false));
+        assert!(runner.last_terminations.load(Ordering::SeqCst) >= 1);
+
+        // 3. Explicit cancel.cancel() from caller returns ChildWaitResult::Cancelled.
+        let cancel = BuildCancel::new();
+        let cancel_clone = Arc::clone(&cancel);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            cancel_clone.cancel();
+        });
+        #[cfg(unix)]
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 10"])
+            .spawn()
+            .unwrap();
+        #[cfg(not(unix))]
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/d", "/v:off", "/c", "ping -n 10 127.0.0.1 >nul"])
+            .spawn()
+            .unwrap();
+        let res = wait_for_child_with_tree_cleanup(
+            &mut child,
+            Instant::now(),
+            Duration::from_secs(5),
+            &cancel,
+        );
+        assert!(matches!(res, ChildWaitResult::Cancelled));
+        assert!(cancel.is_cancelled());
+        assert!(cancel.tree_terminations() >= 1);
+    }
+
+    #[test]
+    fn rebuild_and_link_with_missing_source_dir_stay_error_not_building() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = tmp.path().join("cfg");
+        let missing = tmp.path().join("does-not-exist");
+        let existing = tmp.path().join("existing");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(&existing).unwrap();
+
+        let (started_tx, _started_rx) = mpsc::channel();
+        let runner = Arc::new(BlockingTestRunner {
+            started: started_tx,
+            release: Mutex::new(None),
+            count: AtomicUsize::new(0),
+            fail_after: None,
+        });
+        let mgr = PluginLinkManager::open_with_runner(
+            &cfg,
+            Duration::from_millis(20),
+            runner.clone(),
+        );
+
+        // 1. "Link & build" on an already-missing folder must stay Error, not Building.
+        let missing_link = PluginLink {
+            id: "missing-link".into(),
+            source_dir: missing.display().to_string(),
+            build_command: "echo hi".into(),
+            build_cwd: cfg.display().to_string(),
+        };
+        let snap = mgr
+            .save_links(vec![missing_link], Some("missing-link"))
+            .unwrap();
+        assert_eq!(snap.links[0].status.state, BuildState::Error);
+        assert!(snap.links[0]
+            .status
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("Source folder not found:")));
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            mgr.snapshot().unwrap().links[0].status.state,
+            BuildState::Error
+        );
+        assert_eq!(runner.count.load(Ordering::SeqCst), 0);
+
+        // 2. "Rebuild now" after a linked folder disappears must stay Error, not wedge in Building.
+        let existing_link = PluginLink {
+            id: "missing-link".into(),
+            source_dir: existing.display().to_string(),
+            build_command: "echo hi".into(),
+            build_cwd: existing.display().to_string(),
+        };
+        mgr.save_links(vec![existing_link], Some("missing-link"))
+            .unwrap();
+        assert!(wait_until(Duration::from_secs(2), || {
+            mgr.snapshot().unwrap().links[0].status.state == BuildState::Ok
+        }));
+        let runs_before = runner.count.load(Ordering::SeqCst);
+
+        fs::remove_dir_all(&existing).unwrap();
+        assert!(wait_until(Duration::from_secs(2), || {
+            mgr.snapshot().unwrap().links[0].status.state == BuildState::Error
+        }));
+
+        let after_rebuild = mgr.rebuild("missing-link").unwrap();
+        assert_eq!(after_rebuild.links[0].status.state, BuildState::Error);
+        assert!(after_rebuild.links[0]
+            .status
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("Source folder not found:")));
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            mgr.snapshot().unwrap().links[0].status.state,
+            BuildState::Error
+        );
+        assert_eq!(runner.count.load(Ordering::SeqCst), runs_before);
+
+        // 3. Recreating the folder lets Rebuild now run normally again.
+        fs::create_dir_all(&existing).unwrap();
+        mgr.rebuild("missing-link").unwrap();
+        assert!(wait_until(Duration::from_secs(2), || {
+            mgr.snapshot().unwrap().links[0].status.state == BuildState::Ok
+        }));
     }
 }
