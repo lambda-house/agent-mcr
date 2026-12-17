@@ -143,6 +143,7 @@ function backend(cmd: string, args: Record<string, unknown>): unknown {
     }
     case 'harness_resumable': return { sessions: [] };
     case 'agent_workspace': return { enabled: false, entries: [], folders: [], watching: false };
+    case 'features_status': return { preset: 'alpha', chosen: true, features: [{ id: 'slack', on: true }] };
     case 'session_access': return false;
     case 'memory_status': return { state: 'disconnected', endpoint: '', since: 0, defaultMemory: '', problem: null };
     default: return null;
