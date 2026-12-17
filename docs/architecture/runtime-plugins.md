@@ -40,8 +40,8 @@ Each plugin folder `<plugins>/<id>/` (`id`: 1–64 chars `[a-z0-9][a-z0-9_-]*`) 
 ## Linked Plugin Sources (`MCR-610`)
 
 - **Config (`src-tauri/src/plugin_links.rs`)**: `plugin-links.json` in `<config_dir>` holds `[{ id, sourceDir, buildCommand, buildCwd }]`, written atomically via temp+`sync_all`+rename; app-only (`plugin_links` / `plugin_links_rebuild`), never exposed to MCP/agent tools.
-- **Service watcher & builder**: `PluginLinkManager` runs inside the `--harness` service (never window or runner) and keeps the service alive while links exist. Recursively watches each `sourceDir` with `notify` (300 ms debounce), ignoring `node_modules`, `dist`, `.git`, `.tmp`/`~`, and `<config_dir>/plugins`. Commands run in the cached login-shell env (`MCR_PLUGINS_DIR=<config_dir>/plugins`, 120 s timeout). At most one build runs per plugin; edits mid-build queue one follow-up.
-- **Status UI**: Settings → Plugins (`PluginLinksSection`) polls `plugin_links` every 1.5 s, shows last build time, OK/error + 40-line ANSI-stripped output tail, `Rebuild now`, inline edit, and `Unlink`.
+- **Service watcher & builder**: `PluginLinkManager` runs in `--harness` (opened before `harness.sock` binds) and keeps it alive while links exist only with background consent (`Quit` prompts when active). Watches `sourceDir` + parent/ancestor (300 ms debounce), ignores `node_modules`, `dist`, `.git`, `.tmp`/`~`, `<config_dir>/plugins`, and reattaches if missing/moved folders return. Builds run in a process group/job killed on exit, 120 s timeout, unlink, edit, or `Drop`, keeping the last 256 KiB (40 lines) with <=1 active + 1 queued per id.
+- **Status UI**: Settings → Plugins (`PluginLinksSection`) polls every 1.5 s (pausing when background processes stop), shows status, last build, 40-line tail, `Rebuild now`, inline edit, and `Unlink`.
 
 ## Security Note
 

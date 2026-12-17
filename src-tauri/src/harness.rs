@@ -12411,9 +12411,26 @@ struct Started {
     harness: Arc<Harness>,
 }
 
-/// `serve`'s first steps, up to the opened store; no thread is started and
-/// nothing is served. Its own function so that a test runs them as `serve`
-/// does (MCR-293 I8, review 18637).
+/// Whether the `--harness` service should exit for idleness: only when no
+/// agent sessions are running, no client holds a socket connection, and either
+/// no plugin source links exist or background consent is not allowed.
+pub(crate) fn should_idle_exit(
+    live_sessions: bool,
+    connections: usize,
+    has_links: bool,
+    consent: Option<bool>,
+) -> bool {
+    !live_sessions && connections == 0 && !(has_links && consent == Some(true))
+}
+
+/// Whether the `--harness` service is currently listening on its socket.
+pub(crate) fn is_running(dir: &Path) -> bool {
+    Stream::connect(socket(dir)).is_ok()
+}
+
+/// `serve`'s first steps, up to the opened store and bound socket; no thread
+/// is started and nothing is served. Its own function so that a test runs
+/// them as `serve` does (MCR-293 I8, review 18637).
 fn start(dir: &Path) -> Result<Started, String> {
     let path = socket(dir);
     ipc::private_dir(dir)?;
@@ -12429,8 +12446,9 @@ fn start(dir: &Path) -> Result<Started, String> {
         }
         std::fs::remove_file(&path).map_err(|e| e.to_string())?;
     }
-    let listener = Listener::bind(&path).map_err(|e| format!("Cannot listen on {}: {e}", path.display()))?;
-    ipc::private_file(&path)?;
+    // Open Harness (including PluginLinkManager watchers) before binding the
+    // socket so readiness on harness.sock implies watchers are registered.
+    let harness = Arc::new(Harness::open(dir));
     // State and logs hold session names, messages and folders: the user's alone,
     // also when the folder's own mode is changed later
     #[cfg(unix)]
@@ -12440,7 +12458,8 @@ fn start(dir: &Path) -> Result<Started, String> {
             let _ = std::fs::set_permissions(entry.path(), std::fs::Permissions::from_mode(0o600));
         }
     }
-    let harness = Arc::new(Harness::open(dir));
+    let listener = Listener::bind(&path).map_err(|e| format!("Cannot listen on {}: {e}", path.display()))?;
+    ipc::private_file(&path)?;
     Ok(Started { _owner, listener, harness })
 }
 
@@ -12486,7 +12505,12 @@ pub fn serve(dir: &Path) -> Result<(), String> {
                 .and_then(|mut c| c.call(json!({"op": "list"})))
                 .map(|l| l["sessions"].as_array().is_some_and(|a| a.iter().any(|s| s["exit"].is_null())))
                 .unwrap_or(false);
-            if !live && idle.connections.load(Ordering::SeqCst) == 0 && !idle.plugin_links.has_links() {
+            if should_idle_exit(
+                live,
+                idle.connections.load(Ordering::SeqCst),
+                idle.plugin_links.has_links(),
+                runner::consent(&idle.dir),
+            ) {
                 if since.get_or_insert_with(Instant::now).elapsed() >= IDLE_EXIT {
                     let _ = std::fs::remove_file(socket(&idle.dir));
                     std::process::exit(0);
@@ -14309,8 +14333,15 @@ mod tests {
         // Invalid plugin id on rebuild is refused
         assert!(h.control(&json!({"op": "plugin_links_rebuild", "id": "../bad"})).is_err());
 
-        // Agents have no plugin_links MCP tool
+        // Agents and supervisors have no plugin_links MCP tools
         assert!(h.agent_tool("lead", "plugin_links", &json!({})).is_err());
+        assert!(h.agent_tool("lead", "plugin_links_rebuild", &json!({"id": "demo-plugin"})).is_err());
+        assert!(h.tool("plugin_links", &json!({})).is_err());
+        assert!(h.tool("plugin_links_rebuild", &json!({"id": "demo-plugin"})).is_err());
+        for catalog in [agent_tools(), supervisor_tools()] {
+            let tools = catalog["tools"].as_array().unwrap();
+            assert!(!tools.iter().any(|t| t["name"].as_str().is_some_and(|n| n.starts_with("plugin_links"))));
+        }
 
         // Invalid file on disk reports error via snapshot on fresh Harness::open
         std::fs::write(dir.join(crate::plugin_links::FILE), "{bad").unwrap();
@@ -14332,6 +14363,21 @@ mod tests {
         drop(h2);
         drop(h);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn idle_exit_respects_plugin_links_and_background_consent() {
+        // Without links: exits when no sessions and no connections regardless of consent
+        assert!(should_idle_exit(false, 0, false, Some(true)));
+        assert!(should_idle_exit(false, 0, false, Some(false)));
+        assert!(should_idle_exit(false, 0, false, None));
+        assert!(!should_idle_exit(true, 0, false, Some(true)));
+        assert!(!should_idle_exit(false, 1, false, Some(true)));
+
+        // With links: stays alive ONLY when background consent is explicitly allowed
+        assert!(!should_idle_exit(false, 0, true, Some(true)));
+        assert!(should_idle_exit(false, 0, true, Some(false)));
+        assert!(should_idle_exit(false, 0, true, None));
     }
 
     #[test]
