@@ -319,10 +319,10 @@ impl UnitSpec {
             if relation.to.is_empty() {
                 return Err(format!("{at}.to: names nobody"));
             }
-            unique(&format!("{at}.to"), &relation.to)?;
             if let Some(n) = relation.to.iter().position(|id| !self.members.contains_key(id)) {
                 return Err(format!("{at}.to[{n}]: not a member"));
             }
+            unique(&format!("{at}.to"), &relation.to)?;
             if relation.to.contains(&relation.from) {
                 return Err(format!("{at}: {} is on both sides", relation.from));
             }
@@ -361,10 +361,10 @@ impl UnitSpec {
         if !(1..=most).contains(&member.max_sessions) {
             return Err(format!("max_sessions: 1 to {most} for the {part:?}"));
         }
-        unique("skills", &member.skills)?;
         if let Some(i) = member.skills.iter().position(|s| !self.skills.contains_key(s)) {
             return Err(format!("skills[{i}]: not a skill of this unit"));
         }
+        unique("skills", &member.skills)?;
         unique("requests", &member.requests)?;
         if let Some(action) = member.requests.iter().find(|a| a.part().is_some_and(|p| p != part)) {
             return Err(format!("requests: {} is not for the {part:?}", word(action)));
@@ -503,6 +503,8 @@ fn shown(s: &str) -> bool {
     !s.chars().any(|c| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'))
 }
 
+/// Compares pairs, so names are known to exist before they come here: a list
+/// then repeats one before it is longer than the names there are
 fn unique<T: PartialEq>(at: &str, items: &[T]) -> Result<(), String> {
     match (1..items.len()).find(|&i| items[..i].contains(&items[i])) {
         Some(i) => Err(format!("{at}[{i}]: given twice")),
@@ -583,6 +585,45 @@ mod tests {
             ("      role: implementer", "      role: implementer@claude", "members.engineer.role"),
             ("      role: evaluator-claude", "      role: supervisor", "members.evaluator.role: the Supervisor"),
         ]);
+    }
+
+    /// MCR-574: comparing every pair of a list that names nothing takes very long
+    #[test]
+    fn a_name_is_looked_up_before_names_are_compared() {
+        let invented = |last: &str| (0..500).map(|i| format!("x{i}")).chain([last.to_string()]).collect::<Vec<_>>().join(", ");
+        // A repeat at its end shows which check came first
+        let list = invented("x0");
+        refused(&[
+            ("to: [engineer]", &format!("to: [{list}]"), "spec.relations[0].to[0]: not a member"),
+            ("to: [engineer]", &format!("to: [engineer, {list}]"), "spec.relations[0].to[1]: not a member"),
+            ("skills: [supervise]", &format!("skills: [supervise, {list}]"), "spec.members.supervisor.skills[1]: not a skill of this unit"),
+            // Names that exist are still given once
+            ("to: [supervisor, engineer]", "to: [supervisor, engineer, supervisor]", "spec.relations[1].to[2]: given twice"),
+            ("skills: [implement, focused-work]", "skills: [implement, focused-work, implement]", "spec.members.engineer.skills[2]: given twice"),
+        ]);
+    }
+
+    #[test]
+    fn a_list_may_name_every_member_and_every_skill() {
+        let mut unit = Definition::parse(FEATURE_DELIVERY).unwrap();
+        let spec = &mut unit.spec;
+        for i in spec.skills.len()..MAX_SKILLS {
+            spec.skills.insert(format!("extra-{i}"), Skill { description: "More".into(), text: "More.".into() });
+        }
+        spec.members["engineer"].skills = spec.skills.keys().cloned().collect();
+        for i in spec.members.len()..MAX_MEMBERS {
+            let builder = spec.members["engineer"].clone();
+            spec.members.insert(format!("engineer-{i}"), builder);
+            spec.relations.iter_mut().for_each(|r| r.to.push(format!("engineer-{i}")));
+        }
+        assert_eq!((unit.spec.relations[2].to.len(), unit.spec.members["engineer"].skills.len()), (MAX_MEMBERS - 1, MAX_SKILLS));
+        assert_eq!(Definition::parse(&unit.to_yaml().unwrap()).unwrap(), unit);
+
+        unit.spec.relations[2].to.push("engineer".into());
+        assert_eq!(unit.to_yaml().unwrap_err(), "spec.relations[2].to[15]: given twice");
+        unit.spec.relations[2].to.pop();
+        unit.spec.members["engineer"].skills.push("verify".into());
+        assert_eq!(unit.to_yaml().unwrap_err(), "spec.members.engineer.skills[64]: given twice");
     }
 
     #[test]
@@ -726,7 +767,7 @@ mod tests {
             ("skills: [supervise]", "skills: [supervise, BAD]", "spec.members.supervisor.skills[1]: not a skill"),
             ("{ from: supervisor", "{ from: BAD", "spec.relations[0].from: not a member"),
             ("to: [engineer]", "to: [engineer, BAD]", "spec.relations[0].to[1]: not a member"),
-            ("to: [engineer]", "to: [BAD, BAD]", "spec.relations[0].to[1]: given twice"),
+            ("to: [engineer]", "to: [BAD, BAD]", "spec.relations[0].to[0]: not a member"),
             ("  name: feature-delivery", "  name: BAD", "metadata.name: lower-case"),
             ("  label: Feature delivery", "  label: BAD", "spec.label: one line"),
         ] {
