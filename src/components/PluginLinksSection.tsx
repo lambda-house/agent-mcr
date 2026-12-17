@@ -8,6 +8,7 @@ import {
   type PluginLinksApi,
   type PluginLinksSnapshot,
 } from '../utils/pluginLinks';
+import { HARNESS_PREFERENCES_CHANGED, notAllowed } from '../utils/harness';
 
 export const POLL_INTERVAL_MS = 1500;
 
@@ -65,6 +66,7 @@ export const PluginLinksSection: React.FC<{ api?: PluginLinksApi }> = ({ api = p
   const [links, setLinks] = useState<LinkSnapshot[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [unread, setUnread] = useState(false);
+  const [stopped, setStopped] = useState(false);
   const [broken, setBroken] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -73,15 +75,18 @@ export const PluginLinksSection: React.FC<{ api?: PluginLinksApi }> = ({ api = p
   const [openLogs, setOpenLogs] = useState<Record<string, boolean>>({});
   const mounted = useRef(true);
   const unreadRef = useRef(false);
+  const stoppedRef = useRef(false);
 
   const applySnapshot = useCallback((snap: PluginLinksSnapshot, clearActionError = true) => {
     setLinks(snap.links);
     setBroken(snap.error ?? '');
-    if (unreadRef.current || clearActionError) {
+    if (unreadRef.current || stoppedRef.current || clearActionError) {
       setError('');
     }
     unreadRef.current = false;
+    stoppedRef.current = false;
     setUnread(false);
+    setStopped(false);
   }, []);
 
   const refresh = useCallback(async () => {
@@ -92,9 +97,19 @@ export const PluginLinksSection: React.FC<{ api?: PluginLinksApi }> = ({ api = p
       setLoaded(true);
     } catch (e) {
       if (!mounted.current) return;
-      setError(e instanceof Error ? e.message : String(e));
-      unreadRef.current = true;
-      setUnread(true);
+      if (notAllowed(e)) {
+        stoppedRef.current = true;
+        unreadRef.current = false;
+        setStopped(true);
+        setUnread(false);
+        setError('');
+      } else {
+        stoppedRef.current = false;
+        unreadRef.current = true;
+        setStopped(false);
+        setUnread(true);
+        setError(e instanceof Error ? e.message : String(e));
+      }
       setLoaded(true);
     }
   }, [api, applySnapshot]);
@@ -103,13 +118,18 @@ export const PluginLinksSection: React.FC<{ api?: PluginLinksApi }> = ({ api = p
     mounted.current = true;
     void refresh();
     const timer = setInterval(() => {
-      if (typeof document === 'undefined' || !document.hidden) {
+      if (!stoppedRef.current && (typeof document === 'undefined' || !document.hidden)) {
         void refresh();
       }
     }, POLL_INTERVAL_MS);
+    const onPreferencesChanged = () => {
+      void refresh();
+    };
+    window.addEventListener(HARNESS_PREFERENCES_CHANGED, onPreferencesChanged);
     return () => {
       mounted.current = false;
       clearInterval(timer);
+      window.removeEventListener(HARNESS_PREFERENCES_CHANGED, onPreferencesChanged);
     };
   }, [refresh]);
 
@@ -149,6 +169,10 @@ export const PluginLinksSection: React.FC<{ api?: PluginLinksApi }> = ({ api = p
       setError('Enter a working folder for the build command.');
       return;
     }
+    if (links.some((l) => l.id === id)) {
+      setError(`Plugin "${id}" is already linked. Edit or unlink the existing entry first.`);
+      return;
+    }
 
     setBusy(true);
     setError('');
@@ -159,8 +183,7 @@ export const PluginLinksSection: React.FC<{ api?: PluginLinksApi }> = ({ api = p
         buildCommand,
         buildCwd,
       };
-      const existing = toLinks(links).filter((l) => l.id !== id);
-      const snap = await api.save([...existing, nextItem], id);
+      const snap = await api.save([...toLinks(links), nextItem], id);
       if (!mounted.current) return;
       applySnapshot(snap);
       setDraft(null);
@@ -236,12 +259,26 @@ export const PluginLinksSection: React.FC<{ api?: PluginLinksApi }> = ({ api = p
           label="Link a plugin source folder"
           description="Pick a folder containing manifest.json. The default command uses the nearest package.json plugin:build script."
           control={
-            <Button size="sm" disabled={busy || unread} onClick={() => void handlePick()}>
+            <Button size="sm" disabled={busy || unread || stopped} onClick={() => void handlePick()}>
               Link plugin source…
             </Button>
           }
         />
       </div>
+
+      {stopped && (
+        <div role="status" className="settings-card settings-card--padded">
+          <p className="settings-section-description">
+            Background processes are stopped or not allowed. Allow and start them in{' '}
+            <strong>Settings → Harnesses → Background processes</strong> to watch and rebuild linked plugin sources.
+          </p>
+          <div className="settings-plugin-link-actions">
+            <Button size="sm" onClick={() => void refresh()}>
+              Retry
+            </Button>
+          </div>
+        </div>
+      )}
 
       {error && (
         <div role="alert" className="settings-plugin-errors">
@@ -336,7 +373,7 @@ export const PluginLinksSection: React.FC<{ api?: PluginLinksApi }> = ({ api = p
         </div>
       )}
 
-      {loaded && links.length === 0 && !draft && (
+      {loaded && !stopped && links.length === 0 && !draft && (
         <div className="settings-card settings-card--padded">
           <p className="settings-section-description">No linked plugin sources.</p>
         </div>

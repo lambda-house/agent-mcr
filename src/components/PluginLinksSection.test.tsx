@@ -3,6 +3,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PluginLinksSection, POLL_INTERVAL_MS } from './PluginLinksSection';
+import { HARNESS_PREFERENCES_CHANGED } from '../utils/harness';
 import type { PluginLinksApi, PluginLinksSnapshot } from '../utils/pluginLinks';
 
 function makeApi(initial: PluginLinksSnapshot): PluginLinksApi & {
@@ -235,5 +236,89 @@ describe('PluginLinksSection', () => {
     await flush();
     expect(api.saveSpy).toHaveBeenLastCalledWith([], undefined);
     expect(host.textContent).toContain('No linked plugin sources.');
+  });
+
+  it('shows clear message and stops polling when background processes are not allowed', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    let failNotAllowed = true;
+    const api = makeApi({ links: [] });
+    const origRead = api.read.bind(api);
+    const readMock = vi.spyOn(api, 'read').mockImplementation(async () => {
+      if (failNotAllowed) {
+        throw new Error('Background processes are not allowed');
+      }
+      return origRead();
+    });
+
+    await act(async () => root.render(<PluginLinksSection api={api} />));
+    await flush();
+
+    const text = host.textContent ?? '';
+    expect(text).toContain('Background processes are stopped or not allowed');
+    expect(text).not.toContain('could not be read, so nothing can be saved over them');
+    expect(buttonByText('Link plugin source…').disabled).toBe(true);
+    expect(readMock).toHaveBeenCalledTimes(1);
+
+    // Polling must stay paused while stopped
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5 * POLL_INTERVAL_MS);
+    });
+    expect(readMock).toHaveBeenCalledTimes(1);
+
+    // Allowing background processes dispatches HARNESS_PREFERENCES_CHANGED -> recovers and resumes polling
+    failNotAllowed = false;
+    api.current = {
+      links: [
+        {
+          id: 'rex-mode',
+          sourceDir: '/repo/plugins/rex-mode',
+          buildCommand: 'npm run plugin:build rex-mode',
+          buildCwd: '/repo',
+          status: { state: 'ok', output: '' },
+        },
+      ],
+    };
+    await act(async () => {
+      window.dispatchEvent(new Event(HARNESS_PREFERENCES_CHANGED));
+    });
+    await flush();
+    expect(host.textContent).toContain('rex-mode');
+    expect(buttonByText('Link plugin source…').disabled).toBe(false);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS);
+    });
+    expect(readMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('rejects duplicate plugin ID when linking without overwriting existing link', async () => {
+    const api = makeApi({
+      links: [
+        {
+          id: 'rex-mode',
+          sourceDir: '/repo/plugins/rex-mode',
+          buildCommand: 'npm run plugin:build rex-mode',
+          buildCwd: '/repo',
+          status: { state: 'ok', output: '' },
+        },
+      ],
+    });
+    api.pickSpy.mockResolvedValue({
+      sourceDir: '/other/rex-mode',
+      id: 'rex-mode',
+      buildCommand: 'npm run plugin:build rex-mode',
+      buildCwd: '/other',
+    });
+
+    await act(async () => root.render(<PluginLinksSection api={api} />));
+    await flush();
+
+    await act(async () => buttonByText('Link plugin source…').click());
+    await flush();
+    await act(async () => buttonByText('Link & build').click());
+    await flush();
+
+    expect(api.saveSpy).not.toHaveBeenCalled();
+    expect(host.textContent).toContain('Plugin "rex-mode" is already linked');
   });
 });
