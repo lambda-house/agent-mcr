@@ -358,11 +358,17 @@
   font-family: var(--font-mono);
   font-size: var(--fs-11);
   color: var(--text-muted);
-  max-width: 110px;
+  flex: 1;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  flex-shrink: 0;
+}
+
+.rex-branch-tag > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .rex-session-close {

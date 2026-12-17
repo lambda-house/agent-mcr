@@ -271,8 +271,13 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     return status?.home ?? '';
   }, [focusedSession, pinned, hosted, status]);
 
-  // Flat priority-sorted list of active live sessions (waiting -> working -> idle -> shell)
-  const flatSessions = useMemo(() => flattenActiveSessions(hosted, pinned), [hosted, pinned]);
+  // Flat priority-sorted list of active live sessions (waiting -> working -> idle -> shell), Supervisor first
+  const flatSessions = useMemo(() => {
+    const flat = flattenActiveSessions(hosted, pinned);
+    const supervisor = (f: (typeof flat)[number]) => f.session.meta.role === 'supervisor';
+    // Supervisors stay on top; the rest keep their order
+    return [...flat.filter(supervisor), ...flat.filter((f) => !supervisor(f))];
+  }, [hosted, pinned]);
 
   const openSession = useCallback(
     (id: string, target: 'focused' | 'split' = 'focused') => {
@@ -883,37 +888,6 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         </button>
 
         <div className="rex-tabs" role="tablist" aria-label="Open sessions" {...NO_DRAG}>
-          {tabs.map((id) => {
-            const h = hostedById.get(id);
-            if (!h) return null;
-            const active = id === focusedSessionId;
-            const label = liveSessionLabel(h);
-            return (
-              <div
-                key={id}
-                role="tab"
-                aria-selected={active}
-                className={`rex-tab${active ? ' active' : ''}`}
-                title={`${label} — ${h.cwd}`}
-                onClick={() => openSession(id)}
-              >
-                <span className={`rex-dot ${hostedState(h)}`} aria-label={STATE_LABEL[hostedState(h)]} />
-                <AgentMark profile={h.harness?.profile || h.meta.profile || ''} size={12} />
-                <span className="rex-tab-title">{label}</span>
-                <button
-                  type="button"
-                  className="rex-tab-close"
-                  aria-label={`Close tab ${label}`}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    closeTab(id);
-                  }}
-                >
-                  <X size={11} />
-                </button>
-              </div>
-            );
-          })}
           <button
             type="button"
             className="rex-icon-btn"
@@ -1055,20 +1029,20 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
                               <span className={`rex-dot ${state}`} aria-label={STATE_LABEL[state]} />
                               <AgentMark profile={h.harness?.profile || h.meta.profile || ''} size={agent ? 13 : 12} />
                               <span className="rex-session-name">{label}</span>
-                              {metaText && <span className="rex-session-meta">{metaText}</span>}
-                              <span className="rex-project-tag" title={projectRoot}>{projectName}</span>
                             </div>
-                            {showSecondLine && (
-                              <div className={`rex-session-sub${waiting ? ' is-warning' : ''}`}>
-                                {branchTag && (
-                                  <span className="rex-branch-tag" title={`Worktree / branch: ${branchTag}`}>
-                                    <GitBranch size={10} />
-                                    <span>{branchTag}</span>
-                                  </span>
-                                )}
-                                {subLine && <span className="rex-session-sub-text">{subLine}</span>}
+                            {branchTag && (
+                              <div className="rex-session-sub">
+                                <span className="rex-branch-tag" title={`Worktree / branch: ${branchTag}`}>
+                                  <GitBranch size={10} />
+                                  <span>{branchTag}</span>
+                                </span>
                               </div>
                             )}
+                            <div className={`rex-session-sub${waiting ? ' is-warning' : ''}`}>
+                              <span className="rex-project-tag" title={projectRoot}>{projectName}</span>
+                              {showSecondLine && subLine && <span className="rex-session-sub-text">{subLine}</span>}
+                              {metaText && <span className="rex-session-meta">{metaText}</span>}
+                            </div>
                           </button>
                           <button
                             type="button"
