@@ -4,12 +4,15 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WorkPanel, initialWork, refreshWork, useWork } from './WorkPane';
 import { harnessApi } from '../utils/harness';
+import { useReferenceLinks } from '../utils/referenceLinks';
 import { openExternal } from '../utils/tauri';
 import { useFeatures } from '../utils/features';
 import type { WorkItem, WorkProject } from '../utils/work';
 
 vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { work: vi.fn(), workItem: vi.fn(), workSignIn: vi.fn() } }));
 vi.mock('../utils/tauri', () => ({ isTauri: () => true, openExternal: vi.fn() }));
+// The setting as the service would answer it, read when the pane first shows
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async () => { throw new Error('not read here'); }) }));
 vi.mock('../utils/agent', () => ({ formatAge: () => 'just now' }));
 
 const project: WorkProject = {
@@ -28,6 +31,9 @@ const project: WorkProject = {
   ],
 };
 
+/** Settings → Links, as the page holds it */
+const links = (site?: string, projects = ['MCR']) => useReferenceLinks.getState().loaded({ settings: { jira: site ? [{ site, projects }] : [], repos: [] } });
+
 let root: Root; let host: HTMLDivElement;
 /** The sign-in the service names (`work_sign_in`) */
 const signedIn = (signIn: string) => vi.mocked(harnessApi.workSignIn).mockResolvedValue({ state: 'ok', memory: 'mcr-agents', signIn });
@@ -36,6 +42,7 @@ const type = async (el: HTMLInputElement, value: string) => {
   await act(async () => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, value); el.dispatchEvent(new Event('input', { bubbles: true })); });
 };
 const groups = () => [...host.querySelectorAll('[role="group"]')].map(g => [g.getAttribute('aria-label'), [...g.querySelectorAll('li')].map(li => li.querySelector('.hs-work-id')?.textContent)]);
+const jiraLinks = () => [...host.querySelectorAll<HTMLButtonElement>('.hs-work-jira button')];
 const rowOf = (id: string) => [...host.querySelectorAll('li')].find(li => li.querySelector('.hs-work-id')?.textContent === id)!;
 
 beforeEach(() => {
@@ -48,8 +55,10 @@ beforeEach(() => {
   vi.mocked(harnessApi.work).mockResolvedValue(project);
   signedIn('run-a:1');
   useWork.setState(initialWork());
+  vi.mocked(openExternal).mockResolvedValue(undefined);
+  links('https://acme.atlassian.net');
 });
-afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
+afterEach(async () => { await act(async () => root.unmount()); host.remove(); links(); });
 
 describe('Work pane', () => {
   it('shows the project by group, with who holds an item and what one waits for', async () => {
@@ -70,19 +79,49 @@ describe('Work pane', () => {
     expect(host.textContent).toContain('2 more items matched than were read. 14 items closed earlier are not shown.');
   });
 
-  it('links a strict jira key only, to the fixed site, and opens it in the browser', async () => {
+  it('links a strict jira key only, to the site Settings → Links names, and opens it in the browser', async () => {
     await act(async () => root.render(<WorkPanel/>)); await flush();
-    const links = [...host.querySelectorAll('a')];
-    expect(links.map(a => a.getAttribute('href'))).toEqual(['https://teob.atlassian.net/browse/MCR-426']);
-    expect(links[0].textContent).toBe('MCR-426');
-    await act(async () => links[0].click());
-    expect(openExternal).toHaveBeenCalledTimes(1);
-    expect(openExternal).toHaveBeenCalledWith('https://teob.atlassian.net/browse/MCR-426');
+    expect(jiraLinks().map(b => [b.textContent, b.title])).toEqual([['MCR-426', 'https://acme.atlassian.net/browse/MCR-426']]);
+    expect(host.querySelector('a')).toBeNull();
+    // Beside the row's button, not in it: a click opens the browser and not the row
+    expect(jiraLinks()[0].closest('.hs-work-toggle')).toBeNull();
+    await act(async () => jiraLinks()[0].click());
+    expect(vi.mocked(openExternal).mock.calls).toEqual([['https://acme.atlassian.net/browse/MCR-426']]);
+    expect(rowOf('w-1').querySelector('.hs-work-opened')).toBeNull();
     // A jira: label that is no key is no link: it shows as text
-    expect(rowOf('w-2').querySelector('a, .hs-work-jira')).toBeNull();
+    expect(rowOf('w-2').querySelector('.hs-work-jira')).toBeNull();
     expect(rowOf('w-2').querySelector('.hs-work-jira-text')?.textContent).toBe('jira:mcr-2');
-    expect(rowOf('w-3').querySelector('a')).toBeNull();
+    expect(rowOf('w-3').querySelector('.hs-work-jira')).toBeNull();
     expect(rowOf('w-3').querySelector('.hs-work-jira-text')?.textContent).toBe('jira:MCR-3/../x');
+  });
+
+  it('shows a key as plain text while the setting names no site for it, and follows the setting', async () => {
+    links();
+    await act(async () => root.render(<WorkPanel/>)); await flush();
+    const asText = () => { expect(jiraLinks()).toEqual([]); expect(rowOf('w-1').querySelector('span.hs-work-jira-text')?.textContent).toBe('MCR-426'); };
+    asText();
+    await act(async () => (rowOf('w-1').querySelector('.hs-work-jira-text') as HTMLElement).click());
+    expect(openExternal).not.toHaveBeenCalled();
+    // A site for another project is none for this key
+    await act(async () => links('https://acme.atlassian.net', ['CORE']));
+    asText();
+    await act(async () => links('https://jira.example.com'));
+    expect(jiraLinks().map(b => b.title)).toEqual(['https://jira.example.com/browse/MCR-426']);
+    await act(async () => links());
+    asText();
+  });
+
+  it('asks first about a site whose host is written outside ASCII, and says when the browser could not open', async () => {
+    links('https://xn--tob-dma.example');
+    await act(async () => root.render(<WorkPanel/>)); await flush();
+    await act(async () => jiraLinks()[0].click());
+    expect(openExternal).not.toHaveBeenCalled();
+    const dialog = document.querySelector('[role="alertdialog"]')!;
+    expect(dialog.textContent).toContain('xn--tob-dma.example');
+    vi.mocked(openExternal).mockRejectedValueOnce('no browser');
+    await act(async () => [...dialog.querySelectorAll('button')].find(b => b.textContent === 'Open link')!.click());
+    expect(vi.mocked(openExternal).mock.calls).toEqual([['https://xn--tob-dma.example/browse/MCR-426']]);
+    expect(rowOf('w-1').querySelector('[role="alert"]')?.textContent).toBe('no browser');
   });
 
   it('opens a row with what work_show answers, as text', async () => {

@@ -3,7 +3,7 @@
 ## What it does
 
 - Agents name a ticket as `MCR-417`, a pull request as `#88`, a GitLab merge request as `!42` and a commit by its hash. With the person's Jira sites and each folder's repository set in Settings → Links, these short forms are links that open the browser (MCR-455).
-- They are links in a hosted terminal, in a session's Conversation view (MCR-506), in the cockpit and on the Board (MCR-457). The Journal's ticket mentions are not built (MCR-458; upstream in mdviewer-mj first).
+- They are links in a hosted terminal, in a session's Conversation view (MCR-506), in the cockpit, on the Board (MCR-457) and in the Work pane. The Journal's ticket mentions are not built (MCR-458; upstream in mdviewer-mj first).
 - `Rules::resolve` (`reference_links.rs`) and `referenceFor` (`utils/terminalLinks.ts`) are the same function twice. Both run the table in `src-tauri/src/reference_cases.json`: add a case there when you change one.
 
 Owner's decisions (11 Dec 2026):

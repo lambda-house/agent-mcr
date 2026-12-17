@@ -4,12 +4,14 @@ import { create } from 'zustand';
 import { Pane, usePane, useSurfaceShown } from '@lambda-house/workbench';
 import { Button, keepSame } from '@lambda-house/ui';
 import { formatUntil, harnessApi } from '../utils/harness';
-import { isTauri, openExternal } from '../utils/tauri';
+import { useReferenceRules } from '../utils/referenceLinks';
+import { isTauri } from '../utils/tauri';
 import { formatAge } from '../utils/agent';
 import { sharedPoll } from '../utils/sharedPoll';
 import { FEATURE, useFeature } from '../utils/features';
 import { WORK_GROUPS, boundText, jiraKey, jiraLabel, jiraUrl, keepChoice, keptChoice, projectNameOk, waitsFor, workGroups, type WorkAway, type WorkBound, type WorkItem, type WorkLine, type WorkProject } from '../utils/work';
 import { FeatureGate } from './FeaturesSettings';
+import { ReferenceLink } from './RowReferences';
 import '../styles/harness.css';
 import '../styles/work.css';
 
@@ -17,9 +19,10 @@ import '../styles/work.css';
 // beside Reports and Bulletin. The service reads it with its own sign-in and
 // keeps each answer 30 s (`work.rs`); the pane reads it every 30 s while it is
 // on screen. What memory returns is data: plain text, no action on it. The one
-// link is a row's Jira issue: `jiraUrl` builds it from the fixed site and a key
-// that passes `JIRA_KEY` (owner's decision on the review of PR #95: "keep both"),
-// and the click opens it with `openExternal` (http, https and mailto only).
+// link is a row's Jira issue (owner's decision on the review of PR #95: "keep
+// both"): `jiraUrl` builds it from a key that passes `JIRA_KEY` and the site
+// Settings → Links names for it (MCR-25). It is the Board's `ReferenceLink`: the
+// click goes through `webTarget` and `openExternal` (http, https, mailto only).
 //
 // One sign-in for everything the pane shows (review 19220 P2, rounds 8 and
 // 9). The pane holds a sign-in (`chosenUnder`): the one its project was bound
@@ -124,15 +127,16 @@ const AWAY: Record<WorkAway['state'], string> = {
   signed_out: 'Memory’s sign-in is no longer valid. Sign in again in Settings, Memory.',
 };
 
-/** The row's Jira issue: a link only for a strict key on the fixed site; another `jira:` label as text */
+/** The row's Jira issue: a link only for a strict key whose project Settings → Links names; any other key or `jira:` label as text */
 function JiraLink({ labels }: { labels: string[] }) {
+  // The pane has no session's folder, and a Jira site needs none: it holds for every folder
+  const rules = useReferenceRules('');
   const key = jiraKey(labels);
-  const href = jiraUrl(labels);
-  if (!key || !href) {
-    const label = jiraLabel(labels);
-    return label ? <span className="hs-work-jira-text" title="Not a Jira key this pane links">{label}</span> : null;
-  }
-  return <a className="hs-work-jira" href={href} title={`Open ${key} in Jira`} onClick={e => { e.preventDefault(); void openExternal(href).catch(() => {}); }}>{key}</a>;
+  const url = jiraUrl(labels, rules);
+  if (key && url) return <span className="hs-work-jira"><ReferenceLink text={key} url={url}/></span>;
+  if (key) return <span className="hs-work-jira-text" title="Settings → Links names no Jira site for this key">{key}</span>;
+  const label = jiraLabel(labels);
+  return label ? <span className="hs-work-jira-text" title="Not a Jira key this pane links">{label}</span> : null;
 }
 
 /** What an opened row shows: memory's `work_show`, as text */
