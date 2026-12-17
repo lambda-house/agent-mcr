@@ -11,6 +11,7 @@ import { openExternal } from '../utils/tauri';
 import { useStore } from '../store';
 import { useSessionsView } from '../sessionsView';
 import { pluginRegistry } from '../plugins';
+import { useRuntimePluginState } from '../plugins/runtime';
 import HarnessSettingsSection from './HarnessSettingsSection';
 import InferenceSettingsPage from './InferenceSettings';
 import RolesSettings from './RolesSettings';
@@ -81,6 +82,37 @@ const About: React.FC = () => {
   );
 };
 
+const RuntimePluginsNotice: React.FC = () => {
+  const { dir, loaded, errors } = useRuntimePluginState();
+  const loadedList = [...loaded.values()];
+  const errorList = [...errors.entries()];
+
+  return (
+    <>
+      <div>
+        Built-in plugins live in <code>src/plugins/*/index.ts(x)</code>. Runtime plugins load from{' '}
+        <code>{dir || '~/Library/Application Support/agent-mcr/plugins/<id>/'}</code>
+        {loadedList.length > 0 && (
+          <>
+            {' '}
+            ({loadedList.map((p) => `${p.manifest.id}${p.manifest.dev ? ' [dev hot-reload]' : ''}`).join(', ')})
+          </>
+        )}
+        .
+      </div>
+      {errorList.length > 0 && (
+        <div className="settings-plugin-errors" role="alert">
+          {errorList.map(([id, msg]) => (
+            <div key={id}>
+              <strong>{id}</strong>: {msg}
+            </div>
+          ))}
+        </div>
+      )}
+    </>
+  );
+};
+
 export function appSettingsTabs(): SettingsTab[] {
   return [
     { id: 'about', label: 'About', icon: <Info size={15} />, group: 'Application', order: 90, render: () => <About /> },
@@ -92,6 +124,6 @@ export function appSettingsTabs(): SettingsTab[] {
     // A memory window has no terminals, and the main window would not see a change made there
     ...(documentWindowPath ? [] : [{ id: 'terminal', label: 'Terminal', icon: <SquareTerminal size={15} />, group: 'Application', order: 15, render: () => <TerminalSettings /> }]),
     { id: 'features', label: 'Features', icon: <FlaskConical size={15} />, group: 'Application', order: 80, render: () => <FeaturesSettings /> },
-    pluginsTab(pluginRegistry.workbench, <>Plugins are auto-discovered from <code>src/plugins/*/index.ts(x)</code>.</>),
+    pluginsTab(pluginRegistry.workbench, <RuntimePluginsNotice />),
   ];
 }

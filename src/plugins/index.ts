@@ -1,6 +1,7 @@
 import { pluginRegistry, type McrPlugin } from './sdk';
 
 let loaded = false;
+const builtinPluginIds = new Set<string>();
 
 export function ensurePluginsLoaded(): void {
   if (loaded) return;
@@ -12,9 +13,15 @@ export function ensurePluginsLoaded(): void {
   for (const mod of Object.values(modules)) {
     const plugin = mod.plugin ?? mod.default;
     if (plugin && typeof plugin.id === 'string' && typeof plugin.setup === 'function') {
+      builtinPluginIds.add(plugin.id);
       pluginRegistry.register(plugin);
     }
   }
+}
+
+export function isBuiltInOrRequiredPlugin(id: string): boolean {
+  if (builtinPluginIds.has(id)) return true;
+  return pluginRegistry.workbench.listPlugins().some((p) => p.id === id && p.required);
 }
 
 ensurePluginsLoaded();
