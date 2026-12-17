@@ -43,6 +43,7 @@
 ### Links for tickets and pull requests: the cockpit and the Board (Beta)
 
 - A reference in the cockpit (a track's refs, a task's ref and the refs of a decision it asks for) is now a link when the Settings → **Links** of the folder of the agent that published it name where it goes. A click shows where it goes first, as an action's link does, and opens it in your browser only after you confirm. A full address an agent wrote is shown as the agent's, with a warning when Settings → Links does not name its site or project. A list shows six references and folds the rest behind **N more**. The cockpit opens only public `https://` addresses: a reference on a self-hosted GitLab over http, on a port or on a local host stays text there, and is still a link in the terminal.
+- The cockpit no longer knows any Jira site of its own accord. It trusts the ones you named in Settings → Links: a link there asks first, as every link does, but without the stronger warning. If you have no Jira site in Settings → Links, Jira links show that warning until you add yours (MCR-25).
 - A row in the Live list shows the tickets, pull requests and commits it names (in what it asks you, in what it waits for, and in its work) as links under the row. **Tickets**, under Session in the session's Profile pane, links the keys you named. A click opens the browser, as a link in the terminal does, and does not select the row.
 - Agents may now write the short forms in a cockpit's refs. Elsewhere outside the terminal they still write the full address.
 

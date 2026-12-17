@@ -145,7 +145,7 @@ it('has no button for what is behind, for a text the service would refuse, or wh
 
 it('asks before a link is opened, with Cancel as the default, and shows where it goes as the service read it', async () => {
   vi.mocked(harnessApi.cockpit).mockResolvedValue({ ...doc, actions: [{ id: 'pr', title: 'Read the PR', kind: 'external', by: 'b1', where: { url: 'https://example.com/a?token=abc' }, updated: 9 }] });
-  vi.mocked(harnessApi.cockpitAct).mockImplementation(async (_by, _id, _updated, what) => what === 'link' ? { link: { href: 'https://example.com/a?token=abc', host: 'example.com', path: '/a', query: 'token=abc', known: false } } : { opened: 'example.com' });
+  vi.mocked(harnessApi.cockpitAct).mockImplementation(async (_by, _id, _updated, what) => what === 'link' ? { link: { href: 'https://example.com/a?token=abc', host: 'example.com', path: '/a', query: 'token=abc', known: false }, question: 7 } : { opened: 'example.com' });
   await show();
   const pr = host.querySelector('[data-action="pr"]')!;
   await act(async () => ([...pr.querySelectorAll('button.ck-do')].find(b => b.textContent === 'Open link…')! as HTMLButtonElement).click()); await flush();
@@ -154,16 +154,16 @@ it('asks before a link is opened, with Cancel as the default, and shows where it
   expect(dialog.closest('.ui-dialog__backdrop')!.parentElement).toBe(document.body);
   expect(host.contains(dialog)).toBe(false);
   expect([...dialog.querySelectorAll('.ck-link dd')].map(d => d.textContent)).toEqual(['example.com', '/a', 'token=abc']);
-  expect(dialog.querySelector('.ck-link-warn')!.textContent).toContain('not on your list of known hosts');
+  expect(dialog.querySelector('.ck-link-warn')!.textContent).toContain('neither GitHub nor a Jira site you named in Settings → Links');
   // Cancel has the focus: Enter cancels, and only the link's parts were asked for
   expect((document.activeElement as HTMLElement).textContent).toBe('Cancel');
   await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })); }); await flush();
   expect(document.querySelector('[role="alertdialog"]')).toBeNull();
   expect(vi.mocked(harnessApi.cockpitAct).mock.calls.map(c => c[3])).toEqual(['link']);
-  // Asked again and answered with a click on the action: the service is asked to open, by ids
+  // Asked again and answered with a click on the action: the service is asked to open, by ids and the question's number (MCR-25)
   await act(async () => ([...pr.querySelectorAll('button.ck-do')].find(b => b.textContent === 'Open link…')! as HTMLButtonElement).click()); await flush();
   await act(async () => ([...document.querySelectorAll('[role="alertdialog"] button')].find(b => b.textContent === 'Open link')! as HTMLButtonElement).click()); await flush();
-  expect(vi.mocked(harnessApi.cockpitAct).mock.calls.map(c => [c[0], c[1], c[2], c[3]])).toEqual([['b1', 'pr', 9, 'link'], ['b1', 'pr', 9, 'link'], ['b1', 'pr', 9, 'open']]);
+  expect(vi.mocked(harnessApi.cockpitAct).mock.calls.map(c => [c[0], c[1], c[2], c[3], c[6]])).toEqual([['b1', 'pr', 9, 'link', undefined], ['b1', 'pr', 9, 'link', undefined], ['b1', 'pr', 9, 'open', 7]]);
   expect(pr.querySelector('.ck-said')!.textContent).toBe('Opened example.com in your browser.');
 });
 
@@ -753,7 +753,7 @@ it('never shows an address an agent wrote as it wrote it: a look-alike host is r
   expect([...dialog.querySelectorAll('.ck-link dd')].map(d => d.textContent)).toEqual([url.hostname, url.pathname, '(none)']);
   // Not as text, nor in an attribute
   for (const agents of [raw, start, 'g\u0456thub', '宽']) expect(dialog.outerHTML).not.toContain(agents);
-  expect(dialog.querySelector('.ck-link-warn')!.textContent).toContain('or it names a site or project Settings → Links does not name');
+  expect(dialog.querySelector('.ck-link-warn')!.textContent).toContain('or it names a project Settings → Links does not name');
   expect(dialog.textContent).toContain('An agent wrote this address.');
 });
 

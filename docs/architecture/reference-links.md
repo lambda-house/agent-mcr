@@ -52,9 +52,9 @@ A track's `refs`, an item's `ref` and a need's `refs` are agent text that become
 - A click sends ids, the `updated` stamp and an index, never its text or an address. `Cockpit::reference` finds the stored text, and refuses a stale stamp, a withdrawn publish, an answered need or a publisher that is gone. No MCP or agent tool reaches `cockpit_ref`.
 - **The publisher's folder decides** which repository a short form means (for the root part, the Supervisor's), never the folder of whoever looks or of the track's lead. The setting is read with the store unlocked.
 - A written `https://` address and a built one both pass `web_link`. So a repository on http, on a port or on a local host links in the terminal and stays text in the cockpit.
-- The setting never feeds `PLAIN_HOSTS`, because any program of the person's can write it. It can only take trust away: an address is `known` when its host is on that list and it lies at or below a site or project page that the setting names. Any other gets the stronger warning.
+- An address is `known` at or below a Jira site the setting names, or a project page it names on a host of `PLAIN_HOSTS`. Any other, or a guarded path, gets the stronger warning. `below` compares parsed parts, never text. Known limit: any program of the person's can write the setting, so it can make a site look known.
 - The "where it goes" question always comes first and says when the agent wrote the address itself. The only agent text it shows is a short form and the publisher's name, both below the host; a written address appears only as the parser's parts.
-- Each question has its own number (`AskedRefs`), opens once, and opens only while a fresh look-up gives the same link. So a setting rewritten in between opens nothing unseen, and two open questions can't swap addresses.
+- Each question, also for an entry's own link, has its own number (`AskedRefs`), opens once, and opens only while a fresh look-up gives the same link. So a setting rewritten in between opens nothing unseen, and two open questions can't swap addresses.
 - `cockpitOpens` on the page only saves a click that would be refused. It is no check: the service decides.
 
 ## On the Board

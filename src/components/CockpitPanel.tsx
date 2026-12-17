@@ -72,7 +72,7 @@ function LinkQuestion({ link, from, reference, written, onCancel, onOpen }: { li
   const short = reference !== undefined && !written;
   return createPortal(
     <ConfirmDialog title="Open this link in your browser?" confirmLabel="Open link" cancelIsDefault onCancel={onCancel} onConfirm={onOpen}>
-      {!link.known && <p className="ck-link-warn" role="alert">Look twice: this host is not on your list of known hosts, or the path is one where you sign in, grant an app access or change an account{reference !== undefined ? ', or it names a site or project Settings → Links does not name' : ''}. Open it only if you know this address and expected it.</p>}
+      {!link.known && <p className="ck-link-warn" role="alert">Look twice: this is neither GitHub nor a Jira site you named in Settings → Links, or the path is one where you sign in, grant an app access or change an account, or is written in an unusual way{reference !== undefined ? ', or it names a project Settings → Links does not name' : ''}. Open it only if you know this address and expected it.</p>}
       <dl className="ck-link">
         <dt>Host</dt><dd>{link.host}</dd>
         <dt>Path</dt><dd>{link.path || '/'}</dd>
@@ -162,17 +162,17 @@ function ActionRow({ action: a, cockpit, hosted, label, onSession, target }: { a
   const [said, setSaid] = useState<{ text: string; bad: boolean } | null>(null);
   const [busy, setBusy] = useState(false);
   const [explain, setExplain] = useState(false);
-  const [link, setLink] = useState<CockpitLink | null>(null);
+  const [link, setLink] = useState<{ link: CockpitLink; question?: number } | null>(null);
   const alive = useRef(true);
   useEffect(() => () => { alive.current = false; }, []);
   // A click names the action by ids and the stamp that is on screen; nothing of its text leaves the page
-  const act = (what: CockpitAct, option?: number) => {
+  const act = (what: CockpitAct, option?: number, ...asked: [on?: undefined, question?: number]) => {
     if (!a.by || !a.updated || busy) return;
     setBusy(true); setSaid(null);
-    Promise.resolve().then(() => harnessApi.cockpitAct(a.by!, a.id, a.updated!, what, option))
+    Promise.resolve().then(() => harnessApi.cockpitAct(a.by!, a.id, a.updated!, what, option, ...asked))
       .then(done => {
         if (!alive.current) return;
-        if (done.link) setLink(done.link);
+        if (done.link) setLink({ link: done.link, question: done.question });
         if (done.placed) {
           setSaid({ text: `Placed in the input box of ${who(done.placed).name}, not sent. Press Enter there to send it, or delete it there.`, bad: false });
           onSession(done.placed);
@@ -281,7 +281,7 @@ function ActionRow({ action: a, cockpit, hosted, label, onSession, target }: { a
         {a.live?.reportOpen === false && <span className="ck-stale">the report it names is closed</span>}
         {!a.derived && <Stale marks={staleMarks(a, cockpit, hosted, label)}/>}
       </p>
-      {link && <LinkQuestion link={link} from={from} onCancel={() => setLink(null)} onOpen={() => { setLink(null); act('open'); }}/>}
+      {link && <LinkQuestion link={link.link} from={from} onCancel={() => setLink(null)} onOpen={() => { const { question } = link; setLink(null); act('open', undefined, undefined, question); }}/>}
     </li>
   );
 }

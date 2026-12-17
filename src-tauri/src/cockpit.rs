@@ -560,9 +560,10 @@ pub fn copyable(s: &str) -> Result<(), String> {
     visible_line(s, MAX_COPIED)
 }
 
-/// Hosts whose links open after the plain question. Every other host gets
-/// the stronger warning. The owner's list (MCR-97): change it here only.
-pub const PLAIN_HOSTS: [&str; 2] = ["teob.atlassian.net", "github.com"];
+/// Hosts whose links open after the plain question, for everyone. The owner's
+/// list (MCR-97): change it here only. The person's own Jira sites come from
+/// Settings → Links (`on_sites`). Every other host gets the stronger warning.
+pub const PLAIN_HOSTS: [&str; 1] = ["github.com"];
 
 /// Paths on those hosts that still get the stronger warning: where one signs
 /// in, grants an app access or changes an account. The owner's list too.
@@ -577,14 +578,16 @@ pub struct Link {
     pub host: String,
     pub path: String,
     pub query: String,
-    /// The host is one of `PLAIN_HOSTS`
+    /// No stronger warning: the host is one of `PLAIN_HOSTS`, or the link is
+    /// on a Jira site the person named (`on_sites`), and the path is not guarded
     pub known: bool,
 }
 
 /// A link a click may open in the operator's browser: `https`, a host with a
 /// public-looking name, the default port, no user or password. Not an address
 /// on this machine or in the operator's network: a click there would act with
-/// their browser's own sessions.
+/// their browser's own sessions. It knows no setting: a link to open goes on
+/// through `on_sites`.
 pub fn web_link(s: &str) -> Result<Link, String> {
     if s.chars().count() > MAX_LINK || s.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(format!("must be one link without spaces, at most {MAX_LINK} characters"));
@@ -618,8 +621,29 @@ pub fn web_link(s: &str) -> Result<Link, String> {
         return Err("names a host on this machine or in a local network".into());
     }
     let path = url.path().to_string();
-    let guarded = GUARDED_PATHS.iter().any(|p| path.to_ascii_lowercase().starts_with(p));
-    Ok(Link { href: url.as_str().to_string(), known: PLAIN_HOSTS.contains(&host.as_str()) && !guarded, host, path, query: url.query().unwrap_or("").to_string() })
+    Ok(Link { href: url.as_str().to_string(), known: PLAIN_HOSTS.contains(&host.as_str()) && !guarded(&path), host, path, query: url.query().unwrap_or("").to_string() })
+}
+
+fn guarded(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    GUARDED_PATHS.iter().any(|p| path.starts_with(p))
+}
+
+/// `link` with what Settings → Links says of it (MCR-25): on a Jira site named
+/// there it is `known`, unless its path is guarded, counted from the host or
+/// from any such site it is below (`/jira/login`), or is not written plainly,
+/// as a server may read `/%6Cogin` or `//login` as `/login`. Elsewhere, or
+/// with a setting that cannot be read or is not valid, `known` stays as it
+/// came, and on `PLAIN_HOSTS` always: a Jira row there vouches for no other
+/// repository. Any same-user program can write the setting, so it can make a
+/// site look known; the question with host, path and query comes first all the
+/// same
+pub fn on_sites(mut link: Link, settings: &Result<crate::reference_links::Settings, String>) -> Link {
+    let below = settings.as_ref().map(|s| s.below_jira(&link.href)).unwrap_or_default();
+    if !below.is_empty() && !PLAIN_HOSTS.contains(&link.host.as_str()) {
+        link.known = crate::reference_links::plain_path(&link.path) && !guarded(&link.path) && !below.iter().any(|path| guarded(path));
+    }
+    link
 }
 
 /// Where a reference sits that a click names (MCR-457): one of a track's
@@ -636,25 +660,25 @@ pub enum RefOn {
 /// commit hash), whose address the person's setting (`reference_links`)
 /// builds for `cwd`, the folder of the session that published it. Either way
 /// the address passes `web_link` unchanged: a configured host that is not a
-/// public https one links in the terminal and is refused here. `known` holds
-/// only on a site or project the setting names, for a written address too, so
-/// `owner/repo#1` or the address of another repository on a known host gets
-/// the stronger warning (review c19520, P3-2; review of c712990). The setting
-/// never makes a host known (`PLAIN_HOSTS` stays the owner's list): any
-/// same-user program can write it
+/// public https one links in the terminal and is refused here. For a written
+/// address too, `known` holds only on a Jira site the setting names
+/// (`on_sites`), or on one of `PLAIN_HOSTS` in a project it names, so
+/// `owner/repo#1` or the address of another repository there gets the stronger
+/// warning (review c19520, P3-2; review of c712990). A repository never makes
+/// its host known
 pub fn reference_link(settings: &Result<crate::reference_links::Settings, String>, cwd: &std::path::Path, token: &str) -> Result<Link, String> {
     if token.starts_with("https://") {
         let mut link = web_link(token).map_err(|why| format!("Refused: the link {why}."))?;
-        link.known &= settings.as_ref().is_ok_and(|s| s.names(&link.href));
-        return Ok(link);
+        link.known &= settings.as_ref().is_ok_and(|s| s.names_repo(&link.href));
+        return Ok(on_sites(link, settings));
     }
-    let settings = settings.as_ref().map_err(|e| format!("Refused: {e}"))?;
-    let Some(address) = settings.rules(cwd).resolve(token) else {
+    let named = settings.as_ref().map_err(|e| format!("Refused: {e}"))?;
+    let Some(address) = named.rules(cwd).resolve(token) else {
         return Err("Refused: Settings → Links names no address for that reference in the folder of the session that published it.".into());
     };
     let mut link = web_link(&address).map_err(|why| format!("Refused: the address that reference opens {why}. The cockpit opens only public https addresses; the terminal opens it."))?;
-    link.known &= settings.names(&address);
-    Ok(link)
+    link.known &= named.names_repo(&link.href);
+    Ok(on_sites(link, settings))
 }
 
 /// What a click in the panel asks for (MCR-97). It names an action by ids;
@@ -2623,13 +2647,13 @@ mod tests {
         assert!(web_link("https://github.com/x/y#files").unwrap_err().contains("fragment"));
         assert!(web_link("https://github.com/x/y#").is_err());
         // Where one signs in, grants access or changes an account, also a known host gets the stronger warning
-        for guarded in ["https://github.com/login/oauth/authorize?client_id=x", "https://github.com/settings/tokens", "https://github.com/apps/some-app/installations/new", "https://github.com/LOGIN", "https://teob.atlassian.net/login?dest=x", "https://github.com/oauth"] {
+        for guarded in ["https://github.com/login/oauth/authorize?client_id=x", "https://github.com/settings/tokens", "https://github.com/apps/some-app/installations/new", "https://github.com/LOGIN", "https://github.com/oauth"] {
             assert!(!web_link(guarded).unwrap().known, "{guarded}");
         }
         assert!(web_link("https://github.com/lambda-house/settings-tool").unwrap().known);
-        assert!(web_link("https://teob.atlassian.net/browse/MCR-97").unwrap().known);
-        // Any other host is not known, also one that only looks like a known one
-        for other in ["https://example.com/", "https://github.com.evil.example/", "https://gíthub.com/"] {
+        // Any other host is not known, also one that only looks like a known one. No Jira site is in the code (MCR-25)
+        assert_eq!(PLAIN_HOSTS, ["github.com"]);
+        for other in ["https://example.com/", "https://acme.atlassian.net/browse/AC-1", "https://github.com.evil.example/", "https://gíthub.com/"] {
             let link = web_link(other).unwrap();
             assert!(!link.known && link.host.is_ascii(), "{other}: {link:?}");
         }
@@ -3337,11 +3361,12 @@ mod tests {
     fn a_reference_opens_what_the_setting_builds_for_its_folder_through_web_link() {
         use crate::reference_links::{Jira, Kind, Repo, Settings};
         let settings: Result<Settings, String> = Ok(Settings {
-            jira: vec![Jira { site: "https://teob.atlassian.net".into(), projects: vec!["MCR".into()] }, Jira { site: "https://teob.atlassian.net.evil.example".into(), projects: vec!["EVIL".into()] }],
+            jira: vec![Jira { site: "https://acme.atlassian.net".into(), projects: vec!["MCR".into()] }, Jira { site: "http://jira.example.com".into(), projects: vec!["OLD".into()] }],
             repos: vec![
                 Repo { folder: "/work/mcr".into(), kind: Kind::Github, url: "https://github.com/lambda-house/agent-mcr".into() },
                 Repo { folder: "/work/other".into(), kind: Kind::Github, url: "https://github.com/lambda-house/other".into() },
                 Repo { folder: "/work/home".into(), kind: Kind::Gitlab, url: "http://gitlab.lan:8080/team/app".into() },
+                Repo { folder: "/work/lab".into(), kind: Kind::Gitlab, url: "https://gitlab.example.com/team/app".into() },
             ],
         });
         let at = |cwd: &str, token: &str| reference_link(&settings, std::path::Path::new(cwd), token);
@@ -3356,8 +3381,12 @@ mod tests {
         let cross = at("/work/mcr", "attacker/repo#1").unwrap();
         assert_eq!((cross.href.as_str(), cross.known), ("https://github.com/attacker/repo/issues/1", false));
         assert!(at("/work/mcr", "lambda-house/other#1").unwrap().known);
-        assert!(!at("/work/mcr", "EVIL-1").unwrap().known);
+        // A repository the setting names does not make its host known (MCR-25)
+        for lab in ["!3", "https://gitlab.example.com/team/app/-/merge_requests/3"] {
+            assert!(!at("/work/lab", lab).unwrap().known, "{lab}");
+        }
         // A configured host web_link refuses: a link in the terminal, not here
+        assert!(at("/work/mcr", "OLD-1").unwrap_err().contains("public https"));
         assert!(at("/work/home", "#3").unwrap_err().contains("public https"));
         // No form, a form inside text, and an unreadable setting
         for token in ["MCR-417 and more", "be6884b.rs", "MCR-0", "random"] {
@@ -3370,13 +3399,75 @@ mod tests {
         assert!(!at("/work/mcr", "https://github.com/attacker/repo/issues/1").unwrap().known);
         assert!(!at("/work/mcr", "https://github.com/lambda-house/agent-mcr-evil/issues/1").unwrap().known);
         // The project's own page is one the setting names (review of 63e70f2); a name that only starts the same is not
-        for (page, named) in [("https://github.com/lambda-house/agent-mcr", true), ("https://github.com/lambda-house/agent-mcr?tab=readme", true), ("https://github.com/lambda-house/agent-mcr-evil", false), ("https://teob.atlassian.net/", true)] {
+        for (page, named) in [("https://github.com/lambda-house/agent-mcr", true), ("https://github.com/lambda-house/agent-mcr?tab=readme", true), ("https://github.com/lambda-house/agent-mcr-evil", false), ("https://github.com./lambda-house/agent-mcr", false), ("https://acme.atlassian.net/", true), ("https://acme.atlassian.net/login", false), ("https://acme.atlassian.net.evil.example/", false)] {
             assert_eq!(at("/", page).unwrap().known, named, "{page}");
         }
         let unreadable: Result<Settings, String> = Err("unreadable".into());
         assert!(!reference_link(&unreadable, std::path::Path::new("/"), "https://github.com/lambda-house/agent-mcr/pull/9").unwrap().known);
+        assert!(!reference_link(&unreadable, std::path::Path::new("/"), "https://acme.atlassian.net/browse/MCR-1").unwrap().known);
         assert!(!reference_link(&unreadable, std::path::Path::new("/"), "https://example.com/x").unwrap().known);
         assert!(reference_link(&unreadable, std::path::Path::new("/"), "https://192.168.1.5/x").unwrap_err().contains("number address"));
+    }
+
+    /// MCR-25: the sites of Settings → Links, and nothing beside them
+    #[test]
+    fn a_link_on_a_jira_site_of_the_setting_is_known_unless_its_path_is_guarded() {
+        use crate::reference_links::{Jira, Kind, Repo, Settings};
+        let sites = |sites: &[&str]| -> Result<Settings, String> {
+            let jira = sites.iter().enumerate().map(|(i, site)| Jira { site: site.to_string(), projects: vec![format!("P{i}")] }).collect();
+            let settings = Settings { jira, repos: vec![Repo { folder: "/work".into(), kind: Kind::Gitlab, url: "https://gitlab.example.com/team/app".into() }] };
+            settings.validate().map(|()| settings)
+        };
+        let known = |settings: &Result<Settings, String>, address: &str| on_sites(web_link(address).unwrap(), settings).known;
+        let cloud = sites(&["https://acme.atlassian.net"]);
+        for on in ["https://acme.atlassian.net", "https://acme.atlassian.net/browse/AC-1", "https://ACME.Atlassian.NET/browse/AC-1", "https://acme.atlassian.net:443/browse/AC-1", "https://acme.atlassian.net/issues/?jql=text%20~%20a", "https://acme.atlassian.net/browse/AC-1-login"] {
+            assert!(known(&cloud, on), "{on}");
+        }
+        for off in [
+            // Names that only look like the site's, and the host with a dot at its end
+            "https://acme.atlassian.net.evil.example/browse/AC-1", "https://evil-acme.atlassian.net/browse/AC-1", "https://atlassian.net/acme", "https://x.acme.atlassian.net/", "https://evil.example/acme.atlassian.net/", "https://evil.example/?u=https://acme.atlassian.net/",
+            "https://acme.atlassian.net./browse/AC-1", "https://acme.atlassian.net./login", "https://аcme.atlassian.net/browse/AC-1",
+            // Guarded, in any case, and as a server may read the path
+            "https://acme.atlassian.net/login", "https://acme.atlassian.net/LOGIN?dest=x", "https://acme.atlassian.net/oauth/authorize", "https://acme.atlassian.net/apps", "https://acme.atlassian.net/settings/x", "https://acme.atlassian.net/browse/../login",
+            "https://acme.atlassian.net/%6Cogin", "https://acme.atlassian.net//login", "https://acme.atlassian.net/;x/login", "https://acme.atlassian.net/browse/..%2Flogin",
+            // A repository of the setting makes no host known
+            "https://gitlab.example.com/team/app/-/issues/1", "https://gitlab.example.com/",
+        ] {
+            assert!(!known(&cloud, off), "{off}");
+        }
+        // A site with a path of its own: what lies below it, and its own sign-in
+        let server = sites(&["https://jira.example.com/jira"]);
+        for on in ["https://jira.example.com/jira", "https://jira.example.com/jira/", "https://jira.example.com/jira/browse/AC-1", "https://jira.example.com/jira?a=b"] {
+            assert!(known(&server, on), "{on}");
+        }
+        for off in [
+            "https://jira.example.com/", "https://jira.example.com/jira-evil/browse/AC-1", "https://jira.example.com/jirax", "https://jira.example.com/wiki/jira", "https://jira.example.com/JIRA/browse/AC-1", "https://jira.example.com/jira/../admin", "https://jira.example.com/jira/%2e%2e/admin",
+            "https://jira.example.com/jira/login", "https://jira.example.com/jira/Login.jsp", "https://jira.example.com/jira/settings", "https://jira.example.com/jira//login", "https://jira.example.com/jira/..%2Fadmin", "https://jira.example.com/login",
+        ] {
+            assert!(!known(&server, off), "{off}");
+        }
+        // Overlapping sites: guarded under one is guarded, whichever stands first
+        for both in [["https://jira.example.com", "https://jira.example.com/jira"], ["https://jira.example.com/jira", "https://jira.example.com"]] {
+            assert!(known(&sites(&both), "https://jira.example.com/jira/browse/AC-1"));
+            assert!(!known(&sites(&both), "https://jira.example.com/jira/login"), "{both:?}");
+        }
+        // A site below a guarded path warns, and so does all of it
+        assert!(!known(&sites(&["https://tools.example.com/apps/jira"]), "https://tools.example.com/apps/jira/browse/AC-1"));
+        // A Jira row on a host of the list changes nothing there
+        let hub = sites(&["https://github.com"]);
+        assert!(!reference_link(&hub, std::path::Path::new("/"), "https://github.com/x/y/pull/1").unwrap().known);
+        assert!(known(&hub, "https://github.com/x/y/pull/1") && !known(&hub, "https://github.com/login"));
+        // Another scheme or port is another site
+        assert!(!known(&sites(&["http://jira.example.com"]), "https://jira.example.com/browse/AC-1"));
+        assert!(!known(&sites(&["https://jira.example.com:8443"]), "https://jira.example.com/browse/AC-1"));
+        // Nothing set, or a setting that cannot be read: no Jira site is known, GitHub is as before
+        for none in [sites(&[]), Err("The links setting is not valid".into())] {
+            assert!(!known(&none, "https://acme.atlassian.net/browse/AC-1"));
+            assert!(known(&none, "https://github.com/x/y/pull/1") && !known(&none, "https://github.com/login"));
+        }
+        // Only `known` changes: what is shown and opened is the parser's
+        let link = web_link("https://acme.atlassian.net/browse/AC-1?a=b").unwrap();
+        assert_eq!(on_sites(link.clone(), &cloud), Link { known: true, ..link });
     }
 
     #[test]

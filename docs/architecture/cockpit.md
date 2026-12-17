@@ -59,7 +59,7 @@ Text an agent wrote reaches a click target here. Every rule below has a test, an
 - A refusal says what stands in the way and what to do there. The owner took a bare "input box not found" for "clicks don't work" (MCR-154). It never quotes the screen, the placed line or an id an agent wrote (`Placed`). `input_box_with_text` is for that wording, never to allow a write.
 - A decision's line is built by the service and names the decision (`decision_line`, `need_line`), so that a bare "Yes" isn't taken for an answer to whatever the session asked last. "Ask more" places a fixed sentence.
 - Links: `web_link` takes `https` and a public-looking host only, without port, user or fragment. A click on a local address would act with the browser's own sessions. The question shows the parser's parts, never the stored string, with Cancel as the default. It is in the page, because on Windows Escape would press a native dialog's second button.
-- `PLAIN_HOSTS` and `GUARDED_PATHS` are the owner's lists. The setting for references (`reference_link`, MCR-457) never makes a host known: any same-user program can write it.
+- No stronger warning: only on `PLAIN_HOSTS` (the owner's list) or a Jira site named in Settings → Links (`on_sites`), never on `GUARDED_PATHS`, below the host or the site, or on an odd path there (`%`, `//`). A repository makes no host known. Known limit: any same-user program can write the setting, so it can make a site look known; the question still comes first.
 - A command is copied by Rust from the stored text and never run.
 - A declared risk only adds caution: `reversible` isn't shown, and no option is drawn as the default.
 
