@@ -20,6 +20,8 @@ import { useSessionsLayout } from '../sessionsLayout';
 import { closeLeaf, leaves } from '@lambda-house/workbench';
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { useReferenceLinks } from '../utils/referenceLinks';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { UpdateHistory } from './UpdateHistory';
 
 vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { status: vi.fn(), list: vi.fn(), listSince: vi.fn(), spawn: vi.fn(), signal: vi.fn(), forget: vi.fn(), restart: vi.fn(), resumable: vi.fn(), storeNoticeSeen: vi.fn(), ack: vi.fn(), supervisor: vi.fn(), cockpit: vi.fn(), cockpitAct: vi.fn(), background: vi.fn(), allowBackground: vi.fn(), stopBackground: vi.fn(), agentCheck: vi.fn(), agentReady: vi.fn(), installedAgents: vi.fn(), install: vi.fn(), askNotifications: vi.fn(), copyText: vi.fn(), launchProfile: vi.fn(), clearDraft: vi.fn() }, memoryApi: { status: vi.fn(), connect: vi.fn(), disconnect: vi.fn() } }));
 vi.mock('./SessionRow', async importOriginal => {
@@ -140,11 +142,39 @@ it('only renders the previous and next session rows when selection changes', asy
   expect(host.querySelector('.hs-dir li.selected')?.textContent).toContain('Third session');
 });
 
+const offerConversation = (on: boolean) => useFeatures.setState({ status: { preset: on ? 'beta' : 'stable', chosen: true, features: [{ id: 'conversation-view', channel: 'beta', label: '', summary: '', on, inUse: false, own: null }] } });
+
+it('shares no class between Back and Forward and the update history, so neither takes the style of the other (MCR-554)', async () => {
+  await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+  await act(async () => rows()[0].querySelector('button')!.click()); await flush();
+  const classes = (el: Element) => [el, ...el.querySelectorAll('*')].flatMap(e => [...e.classList]);
+  const page = document.createElement('div');
+  page.innerHTML = renderToStaticMarkup(<><UpdateHistory releases={[{ version: '1.0.0', date: '2026-12-13', body: 'A change' }]}/><UpdateHistory releases={[]}/></>);
+  const history = classes(page);
+  expect(history).toContain('hs-update-history');
+  expect(classes(document.querySelector('[aria-label="Session history"]')!).filter(c => history.includes(c))).toEqual([]);
+});
+
+it('offers the Conversation view only while its feature is on (MCR-567)', async () => {
+  const chat: Hosted = { ...running, harness: { ...withReport(running, 'done', '').harness!, agentSession: 'c1', attention: null } };
+  vi.mocked(harnessApi.list).mockResolvedValue([chat]);
+  await act(async () => root.render(<LiveWorkspace active recentDirectories={[]} sessionAccess/>)); await flush();
+  await act(async () => rows()[0].querySelector('button')!.click()); await flush();
+  const views = () => host.querySelectorAll('[aria-label="Session view"]').length;
+  // Not read yet, or not readable
+  expect(views()).toBe(0);
+  act(() => offerConversation(true));
+  expect(views()).toBe(1);
+  act(() => offerConversation(false));
+  expect(views()).toBe(0);
+});
+
 it("links the short forms of a session's own folder in its Conversation view, and follows a changed setting (MCR-506)", async () => {
   const chat: Hosted = { ...running, harness: { ...withReport(running, 'done', '').harness!, agentSession: 'c1', attention: null } };
   vi.mocked(harnessApi.list).mockResolvedValue([chat]);
   const setting = (url: string) => ({ jira: [], repos: [{ folder: '/work', kind: 'github' as const, url: 'https://github.test/o/all' }, { folder: '/work/repo', kind: 'github' as const, url }] });
   useReferenceLinks.setState({ settings: setting('https://github.test/o/repo') });
+  offerConversation(true);
   mockIPC((command, args) => {
     if (command !== 'live_conversation') throw new Error(command);
     const { sessionId, provider, id } = args as Record<string, string>;
@@ -2143,6 +2173,7 @@ describe('panes on the workbench layout', () => {
     let readable = true;
     beforeEach(() => {
       readable = true;
+      offerConversation(true);
       mockIPC((command, args) => {
         if (command !== 'live_conversation' || !readable) throw new Error(command);
         const { sessionId, provider, id } = args as Record<string, string>;

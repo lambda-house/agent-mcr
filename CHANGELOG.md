@@ -23,6 +23,8 @@
 - Close session no longer says that a worktree "is kept" when its folder is not there. If Git still lists that worktree, Live says so: it may be on a disk that is away (MCR-525).
 - A task, a notice or a cockpit click is no longer typed over a line you just began, and a task's Enter no longer sends a key you pressed in the same moment: the text already typed then stays in the box, unsent. This needs a restart of the runner, which ends every session; until then only part of it works (MCR-170, MCR-374).
 - On macOS, a zsh hook that sets `TMPDIR` when the folder changes (`chpwd`) no longer replaces the private temporary folder of a Codex session on an inference endpoint of your own. Its sandbox could then write the folder the hook named. Agent MCR's check of Codex's sandbox before a start had the same fault, for other Codex sessions too. A session that is already running keeps the folder it has until you restart it (MCR-387).
+- The Conversation view is now a Beta feature, with its switch in Settings → Features. On the Stable preset a session shows its terminal only, without the Terminal/Conversation switch. Switching the view off brings an open conversation back to its terminal, where nothing is typed, sent or cleared. A draft you wrote in the view is kept while the window is open, and the session's pane says so (MCR-567).
+- Back and Forward in the top bar no longer stand in a box with a scrollbar, which could also cut off their tooltips. They had taken over the style of the update history in Settings → About (MCR-554).
 
 ### Codex approval review under an auto-mode root
 
