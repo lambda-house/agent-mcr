@@ -26,6 +26,13 @@
 - The Conversation view is now a Beta feature, with its switch in Settings → Features. On the Stable preset a session shows its terminal only, without the Terminal/Conversation switch. Switching the view off brings an open conversation back to its terminal, where nothing is typed, sent or cleared. A draft you wrote in the view is kept while the window is open, and the session's pane says so (MCR-567).
 - Back and Forward in the top bar no longer stand in a box with a scrollbar, which could also cut off their tooltips. They had taken over the style of the update history in Settings → About (MCR-554).
 
+### MCP servers that a Claude Code session in an auto-mode root may use without asking
+
+- Agent MCR no longer trusts any MCP server by name of its own accord, besides the two it brings itself. Until now a Claude Code session under a root in `auto-mode.json` could use every tool of a server named `atlassian`, `teob-memory` or `teob-harness` without asking, on every computer and also to write. Now you name those servers yourself, and without names none is allowed this way: Claude Code then decides about their tools as about any other, and may ask.
+- To allow a server again, add `allowedMcpServers` to `auto-mode.json`, for example `{"roots": ["~/work"], "allowedMcpServers": ["atlassian"]}`. Each name is the server's name as in its tools, `mcp__<name>__…`: letters, digits, `-` and `_`. It allows all tools of any server with that name. It counts from the next start of a session, and only for Claude Code under a root, never for the root Supervisor.
+- **Install this version first, then add the key.** An earlier version refuses a file with a key it does not know, the roots included: new Claude Code sessions then do not start in any folder, and Codex sessions start without what the root gives them. Before you go back to an earlier version, take the key out.
+- A name that is not valid refuses the whole file in the same way, and so does one that contains `supervisor` or is a server of Agent MCR's own (MCR-25).
+
 ### Codex approval review under an auto-mode root
 
 - In a configured auto-mode root such as `~/work`, eligible Codex sessions start with automatic approval review. Codex can review a request to read a remote Git ref on your behalf. The workspace sandbox and its network rules still apply. The session row in Live shows its launch mode and the reason when the harness requests operator review.

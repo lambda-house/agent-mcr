@@ -7630,19 +7630,19 @@ impl Harness {
         // An agent whose root only widens its sandbox (`UnderRoot::Sockets`)
         // keeps its plain line when the roots cannot be read; for the others
         // an unreadable file refuses the start (MCR-418)
-        let (root, mut rejected) = match agent.envelope().surface.under_root {
-            crate::agents::envelope::UnderRoot::Sockets if !codex_could && !review_candidate => (None, Vec::new()),
+        let (root, mut rejected, allowed_servers) = match agent.envelope().surface.under_root {
+            crate::agents::envelope::UnderRoot::Sockets if !codex_could && !review_candidate => (None, Vec::new(), Vec::new()),
             crate::agents::envelope::UnderRoot::Sockets => match auto_mode::matching_root(&self.dir, &home, &dir, &profile, supervisor) {
-                Ok(m) => (m.root, m.rejected),
+                Ok(m) => (m.root, m.rejected, Vec::new()),
                 Err(e) => {
                     let note = format!("auto-mode roots not used: {e}");
                     eprintln!("harness: {note}");
-                    (None, vec![note])
+                    (None, vec![note], Vec::new())
                 }
             },
             _ => {
                 let m = auto_mode::matching_root(&self.dir, &home, &dir, &profile, supervisor)?;
-                (m.root, m.rejected)
+                (m.root, m.rejected, m.allowed_servers)
             }
         };
         // MCR-243: a Codex session on macOS gets a temporary folder of its
@@ -7729,6 +7729,7 @@ impl Harness {
             own_hooks: lock(&self.store).codex_hooks,
             agent: chosen.as_ref().map(|c| &c.profile),
             auto_root: root.as_deref(),
+            allowed_servers: &allowed_servers,
             codex_review: None,
             codex_socket_granted: root.is_some() && codex_could && sockets_refused.is_none(),
             sockets_refused,
@@ -15300,7 +15301,7 @@ mod tests {
         }
         let config = home.join(".claude.json");
         std::fs::write(&config, br#"{"projects":{"/other":{"hasTrustDialogAccepted":false}},"existing":42}"#).unwrap();
-        std::fs::write(dir.join("auto-mode.json"), br#"{"roots":["~/work"]}"#).unwrap();
+        std::fs::write(dir.join("auto-mode.json"), br#"{"roots":["~/work"],"allowedMcpServers":["atlassian","home-assistant"]}"#).unwrap();
         let listener = Listener::bind(dir.join("runner.sock")).unwrap();
         let spawned = Arc::new(Mutex::new(Vec::<(Value, bool)>::new()));
         let seen = spawned.clone();
@@ -15350,7 +15351,7 @@ mod tests {
         assert_eq!(sre["effectiveMode"], effective_auto);
         let backlog = h.tool("session_create", &json!({"profile": "backlog@claude-opus", "cwd": backlog_checkout})).unwrap();
         assert_eq!(backlog["effectiveMode"], effective_auto);
-        std::fs::write(dir.join("auto-mode.json"), br#"{"roots":["~"]}"#).unwrap();
+        std::fs::write(dir.join("auto-mode.json"), br#"{"roots":["~"],"allowedMcpServers":["atlassian","home-assistant"]}"#).unwrap();
         let guarded = h.tool("session_create", &json!({"profile": "implementer@claude-opus", "cwd": guarded_checkout})).unwrap();
         assert_eq!(guarded["effectiveMode"], "acceptEdits (profile, ignored auto-mode root \"~\" because it is the home folder or an ancestor)");
         // The lead plans first (MCR-318): under the root too, with its folder trusted for what follows; its executors do not
@@ -15365,7 +15366,7 @@ mod tests {
         assert_eq!(overview["sessions"][0]["executors"][0]["effectiveMode"], effective_auto);
 
         let spawned = lock(&spawned);
-        // The lead starts in plan (MCR-318) with what the root gives the mode that follows: its folder trusted, the root's allow rules
+        // The lead starts in plan (MCR-318) with what the root gives the mode that follows: its folder trusted, the allowed servers
         let modes = [("plan", true), ("auto", true), ("manual", false), ("manual", false), ("auto", true), ("auto", true), ("auto", true), ("acceptEdits", false)];
         assert_eq!(spawned.len(), modes.len());
         for ((req, trusted), (mode, expected_auto)) in spawned.iter().zip(modes) {
@@ -15373,7 +15374,7 @@ mod tests {
             assert_eq!(*trusted, expected_auto, "{line}");
             assert_eq!(line.matches("'--permission-mode'").count(), 1, "{line}");
             assert!(line.contains(&format!("'--permission-mode' '{mode}'")), "{line}");
-            for tool in ["mcp__teob-memory", "mcp__teob-harness", "mcp__atlassian"] {
+            for tool in ["'mcp__atlassian'", "'mcp__home-assistant'"] {
                 assert_eq!(line.contains(tool), expected_auto, "{line}");
             }
             // The harness tools on every line, root or not (MCR-414)
@@ -15382,7 +15383,7 @@ mod tests {
             assert!(!line.contains("mcr-memory"), "{line}");
         }
         let first = spawned[0].0["argv"].as_array().unwrap().last().unwrap().as_str().unwrap();
-        assert!(first.contains("'--allowedTools' 'Bash(git push origin *)' 'Bash(gh pr merge --merge -- *)' 'mcp__mcr' 'mcp__teob-memory'"));
+        assert!(first.contains("'--allowedTools' 'Bash(git push origin *)' 'Bash(gh pr merge --merge -- *)' 'mcp__mcr' 'mcp__atlassian' 'mcp__home-assistant' --"));
         assert!(first.contains("'Bash(gh pr merge * --admin*)'"));
         let second = spawned[1].0["argv"].as_array().unwrap().last().unwrap().as_str().unwrap();
         for deny in crate::profiles::NO_DELIVERY_DENIES {
@@ -16214,7 +16215,7 @@ mod tests {
         // A read-only Codex role of the operator's
         std::fs::write(dir.join(crate::roles::FILE), format!("{}  codex-ro:\n    agent: codex\n    permissions:\n      mode: read-only\n", crate::roles::SEED.split("\nskills:").next().unwrap().trim_end_matches('\n').to_string() + "\n")).unwrap();
         let plain = "exec codex --sandbox workspace-write --ask-for-approval on-request ";
-        for (broken, kind) in [(&b"{\"roots\":"[..], auto_mode::INVALID), (&b"{\"roots\":[\"~/work\"],\"more\":1}"[..], auto_mode::INVALID), (&b"{\"roots\":[\"work\"]}"[..], auto_mode::RELATIVE_ROOT), (&b""[..], auto_mode::CANNOT_READ)] {
+        for (broken, kind) in [(&b"{\"roots\":"[..], auto_mode::INVALID), (&b"{\"roots\":[\"~/work\"],\"more\":1}"[..], auto_mode::INVALID), (&b"{\"roots\":[\"work\"]}"[..], auto_mode::RELATIVE_ROOT), (&b"{\"roots\":[\"~/work\"],\"allowedMcpServers\":[\"supervisor\"]}"[..], auto_mode::INVALID_SERVER), (&b""[..], auto_mode::CANNOT_READ)] {
             if kind == auto_mode::CANNOT_READ {
                 std::fs::remove_file(&config).unwrap();
                 std::fs::create_dir(&config).unwrap();

@@ -318,6 +318,9 @@ pub struct Launch<'a> {
     /// Set only by the harness after matching an operator-configured root
     /// (MCR-152 for Claude, MCR-162 for Codex).
     pub auto_root: Option<&'a str>,
+    /// The MCP servers the operator allows under that root, each name checked
+    /// by `auto_mode::matching_root` (MCR-25). Claude Code only
+    pub allowed_servers: &'a [String],
     /// The verdict for this launch under a matched root, after checking the
     /// executor's ceiling and Codex's reviewer support. Only fixed reasons
     /// from the harness go into the session's effective mode.
@@ -1695,7 +1698,7 @@ impl Claude {
         }
         words.extend(Self::harness_rules(l));
         if l.claude_uses_auto() {
-            words.extend(["mcp__teob-memory", "mcp__teob-harness", "mcp__atlassian"].map(String::from));
+            words.extend(l.allowed_servers.iter().map(|server| format!("mcp__{server}")));
         }
         Ok(words)
     }
