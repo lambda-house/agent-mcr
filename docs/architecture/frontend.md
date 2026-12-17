@@ -89,7 +89,7 @@ The alias `@/*` is `src/*`, set in both `tsconfig.json` and `vite.config.ts`.
 
 - Never change `packages/` here first: change mdviewer-mj and merge with `git subtree merge --squash`. A change that had to be made here goes back as a patch before anything else touches that package.
 - Shared code imports nothing from the app: no `src/`, `@/`, `@tauri-apps/*` or app store. It gets what it needs through host interfaces (`readerHost.ts`, `agents.ts`, `journal.ts`).
-- Harness features (Live, Board, Slack, the cockpit) stay in `src/`, and the MDViewer features removed here never go into `packages/`.
+- Harness features (Live, Reports, Slack, the cockpit) stay in `src/`, and the MDViewer features removed here never go into `packages/`.
 - A pane whose content is expensive to make again (terminal, editor, rendered document) is `keepAlive`.
 - Markdown (`packages/reader/src/markdown.ts`): `html: false`, and every custom renderer rule escapes what it emits with `escapeHtml`. Mermaid's `secure` list keeps a diagram from setting `themeCSS` or fonts, because a `url()` there would fetch without the "Load images" consent.
 - Find's highlights are changed in place: WebKitGTK doesn't repaint replaced ones (`FindBar.tsx`).

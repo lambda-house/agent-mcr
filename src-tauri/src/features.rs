@@ -77,7 +77,7 @@ pub const FEATURES: &[Feature] = &[
         id: SUPERVISION,
         channel: Channel::Beta,
         label: "Roles and supervision",
-        summary: "Agent roles in a folder's + menu and Settings → Roles, the Supervisor's Cockpit, executors with their worktrees, and each session's board.",
+        summary: "Agent roles in a folder's + menu and Settings → Roles, the Supervisor's Cockpit, executors with their worktrees, and each session's cockpit.",
     },
     Feature {
         id: PLAN_FIRST,

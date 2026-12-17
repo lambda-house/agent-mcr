@@ -24,7 +24,7 @@ export interface TopTabContext {
   active: boolean;
 }
 
-/** A view of Sessions, in its switch: Live is 10, the Journal 200, Board 210 and Slack 220; a plugin's is 100 unless it says otherwise. */
+/** A view of Sessions, in its switch: Live is 10, Past 200 and Integrations 220; a plugin's is 100 unless it says otherwise. */
 export interface TopTabPlugin {
   id: string;
   label: string;
@@ -278,7 +278,7 @@ class McrPluginRegistry {
   setEnabled(pluginId: string, enabled: boolean): void { this.workbench.setEnabled(pluginId, enabled); }
   listPlugins(): Array<Omit<McrPlugin, 'setup'> & { enabled: boolean }> { return this.workbench.listPlugins().map(({ setup: _setup, ...plugin }) => plugin); }
 
-  /** The views of Sessions the plugins added (Agent MCR's own are Live, the Journal, Board and Slack). */
+  /** The views of Sessions the plugins added (Agent MCR's own are Live, Past and Integrations). */
   getTopTabs(): WorkbenchView[] { return this.workbench.items('workbench:view').filter(v => v.surface === 'sessions' && !Object.keys(SESSIONS_VIEWS).includes(v.id)); }
   /** The last plugin to register a kind has it. */
   getPaneType(kind: string): PaneTypePlugin | undefined { return this.workbench.items('live:pane-type').filter(p => p.kind === kind).pop(); }

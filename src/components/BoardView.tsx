@@ -11,7 +11,7 @@ import { useSessionsView } from '../sessionsView';
 import { WorkPanel } from './WorkPane';
 import '../styles/harness.css';
 
-// Board: what sessions reported to the person (their `report` tool), and the
+// Reports and Bulletin board: what sessions reported to the person (their `report` tool), and the
 // notes they left for each other on the bulletin board, as two panes of
 // Sessions' layouts (Reports, Bulletin board). Text here is written by
 // agents: it is shown, never acted on. Both panes show one board, read every
@@ -24,7 +24,7 @@ const longPlan = (text: string) => text.length > 900 || text.split('\n').length 
 type Filter = 'all' | keyof typeof KIND;
 /** How long a note of the person can stay: label and hours */
 const LASTS: [string, number][] = [['1 hour', 1], ['8 hours', 8], ['1 day', 24], ['3 days', 72], ['1 week', 168], ['2 weeks', 336]];
-/** The smallest Board or Slack pane, px. */
+/** The smallest Reports, Bulletin board, Work or Slack pane, px. */
 export const PANEL_MIN = { w: 260, h: 120 };
 
 interface BoardFeed {
@@ -55,7 +55,7 @@ const useBoardPoll = sharedPoll(refreshBoard, 3000);
 function useBoardFeed(): BoardFeed {
   const pane = usePane();
   const shown = useSurfaceShown() && (pane?.visible ?? true);
-  useEffect(() => { if (!isTauri()) useBoard.setState({ error: 'Open the desktop app to see the board.' }); }, []);
+  useEffect(() => { if (!isTauri()) useBoard.setState({ error: 'Open the desktop app to see reports and notes.' }); }, []);
   useBoardPoll(shown && isTauri());
   return useBoard();
 }
@@ -201,7 +201,7 @@ export function NotesPanel() {
   </Pane>;
 }
 
-/** Board's panes: in every layout of Sessions, offered in the type menus and the empty pane. */
+/** The panes Reports, Bulletin board and Work: in every layout of Sessions, offered in the type menus and the empty pane. */
 export const boardPanes: PaneType[] = [
   { type: 'board-reports', label: 'reports', title: 'Reports', icon: <ClipboardList size={14}/>, switchable: true, singleton: true, min: PANEL_MIN, render: () => <ReportsPanel/> },
   { type: 'board-notes', label: 'bulletin board', title: 'Bulletin board', icon: <StickyNote size={14}/>, switchable: true, singleton: true, min: PANEL_MIN, render: () => <NotesPanel/> },

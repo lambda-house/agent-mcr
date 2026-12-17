@@ -18,7 +18,7 @@ const SCHEME = /(?<![A-Za-z0-9])https?:\/\//gi;
 const OPENERS: Record<string, string> = { ')': '(', ']': '[', '}': '{' };
 
 /**
- * Where the address that starts at `start` ends, for what the Board leaves out
+ * Where the address that starts at `start` ends, for what a Live row leaves out
  * as part of it. From each scheme, not each `webLinks` match (one match may run
  * over two table cells, review of 5415193), to the next blank, or a sign that
  * closes an address in text: `<…>`, a table cell's `|` (not an escaped `\|`),
