@@ -2,11 +2,12 @@
 // `Definition` gave for feature-delivery.yaml: its serde value, its `to_yaml`, its own
 // errors for four edits, and `check_roles` for an installation without the evaluator's role
 // whose validator has no scratch worktree. It stands in for a parser: it knows these texts only.
-import shipped from '../../../src-tauri/src/units/feature-delivery.yaml?raw';
+import raw from '../../../src-tauri/src/units/feature-delivery.yaml?raw';
 import rust from './feature-delivery.fixture.json';
 import type { UnitCodec, UnitDefinition } from './unit';
 
-export { shipped };
+// A checkout on Windows may have CRLF; the texts here have LF
+export const shipped = raw.replace(/\r\n/g, '\n');
 export const { exported, gaps, faults } = rust;
 export const definition = rust.definition as UnitDefinition;
 

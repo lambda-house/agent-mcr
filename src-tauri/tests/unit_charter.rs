@@ -135,6 +135,19 @@ fn a_role_without_a_model_goes_to_its_agents_default_endpoint() {
     assert!(ends_the_approval(&uses_default, &changed_seed(&BTreeMap::new(), unmodelled)));
 }
 
+/// MCR-583: the address and the API stay, only the name is another
+#[test]
+fn the_id_of_an_endpoint_alone_needs_a_new_approval() {
+    let named = |id: &str| {
+        let endpoint = Endpoint { id: id.into(), base_url: "http://127.0.0.1:11434".into(), api: "anthropic-messages".into() };
+        let mut here = seed();
+        here.roles.get_mut("lead").unwrap().inference.endpoint = Some(endpoint);
+        here
+    };
+    assert!(!ends_the_approval(&named("local"), &named("local")));
+    assert!(ends_the_approval(&named("local"), &named("gateway")));
+}
+
 #[test]
 fn the_shipped_lead_without_plan_first_needs_a_new_approval() {
     let (here, mut changed) = (seed(), seed());
