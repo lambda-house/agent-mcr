@@ -35,7 +35,7 @@ Each plugin folder `<plugins>/<id>/` (`id`: 1–64 chars `[a-z0-9][a-z0-9_-]*`) 
 
 1. Create `plugins/<name>/` with `manifest.json`, `index.ts(x)`, and optional CSS. Import shared UI and host APIs only from the 8 bare specifiers (`@agent-mcr/host`, `react`, `@lambda-house/ui`, etc.).
 2. `npm run plugin:build <name>` bundles one ESM `index.js` + `style.css` + `manifest.json` (`dev: true` by default; pass `--prod` for `dev: false`) atomically into `<config_dir>/plugins/<id>/`.
-3. `npm run plugin:dev <name>` runs esbuild watch mode and rebuilds atomically on edits, triggering live hot reload in the running app.
+3. `npm run plugin:dev <name>` runs Vite library watch mode (`build.lib` + `build.watch`) and rebuilds atomically on edits, triggering live hot reload in the running app. (Verified live on macOS with external `rex-mode` and a running shell terminal.)
 
 ## Security Note
 
