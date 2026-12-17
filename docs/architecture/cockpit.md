@@ -3,7 +3,7 @@
 ## What it does
 
 - Hosted sessions publish tracks, items and actions for the operator (`cockpit_publish`), or ask a question with `report` (a need). `cockpit.rs` checks and stores it and joins it, at every read, with what the harness knows (epic MCR-94).
-- The panel over the Supervisor's terminal shows all of it. Every other agent's pane has a board: what that session and the sessions below it published.
+- The panel over the Supervisor's terminal shows all tracks. What needs the operator is in the list behind "N need you" above the sessions (owner, 17 Dec 2026, MCR-568). Every other agent's pane has a board: what that session and the sessions below it published.
 - A click puts a line in an input box, unsent, copies a command, or opens a link after a question.
 - Copy as task and Ask in a sub-session start from a passage selected in a terminal (MCR-125).
 
@@ -29,9 +29,10 @@ Related: [typing-holds.md](typing-holds.md) (unsent lines), [supervisors.md](sup
 **Rules**
 - Published text is plain text with who said it and when; what the harness knows is a chip (`ck-live`). Nothing may look like a button while it is none.
 - The harness's own rows come first and never fold. A publisher's urgency never ranks above the harness's (`harnessUrgency`), and one session can't fill the view (`ROWS_PER_PUBLISHER`).
-- "Nothing needs you" is a claim. A read that hangs or fails is an error on the panel, never the last good one shown as now. After one, no text in a terminal is a need link and no row of the list carries a board mark.
-- There is one whole read of the cockpit (`useCockpit`), for the panel, the need links and the counts in the Live list. Add no second poller, and no read per row.
-- A need link in a terminal (`need:<part>/<id>`) opens the card. It answers and places nothing. The card keeps the keyboard until it gives it up (`onCardLeft`): the terminal that mounts for the link a frame later must not take it.
+- "Nothing needs you" is a claim of two reads, cockpit and sessions. One that hangs or fails is an error on the button, the list and the panel, never the last good one shown as now. After one, no terminal text is a need link and no list row carries a board mark.
+- There is one whole read of the cockpit (`useCockpit`): the button, its list, the panel, the need links. Add no second poller, no read per row. One `needsList` gives number and rows: no second count.
+- A need link in a terminal (`need:<part>/<id>`) opens the list at its card. It answers and places nothing. No terminal takes the keyboard while it is open.
+- Rows move under the pointer: a mouse click around a move of the layout is dropped (`useSettleGuard`).
 - A refused text gets no button (`unclickable`), and neither does a session at a prompt (`clickable`).
 - A hint at an unsent line never says Ctrl+C: in a working agent it stops the turn (MCR-122).
 
@@ -56,10 +57,10 @@ Text an agent wrote reaches a click target here. Every rule below has a test, an
 - Text to place or copy passes an allow-list, not a list of known bad characters (`visible_line`, `placeable`, `copyable`): one line, only characters a person can see, no two spaces in a row, no `\` at the end (before Enter it makes a new line in Claude Code), and for a placed line no leading `!`, `#` or `/`. At most 120 characters placed and 200 copied, because the operator's eyes are the check.
 - `place` sets `Tracked.draft` before it writes, so the line counts as the operator's and nothing is typed into it (MCR-85). One writer per session (`Harness::writer`): `submit` holds it from the text to its Enter and asks for the draft again under it; `place` only tries it.
 - `place` refuses a session that isn't idle by its own word, asks something, has a task or a notice waiting, or was typed into by the harness in the last `PLACE_QUIET_MS`. The agent's input box must be on screen, with and without the history (`screen_now`, MCR-309): a menu takes letters and digits as keys.
-- A refusal says what stands in the way and what to do there. The owner took a bare "input box not found" for "clicks don't work" (MCR-154). It never quotes the screen, the placed line or an id an agent wrote (`Placed`). `input_box_with_text` is for that wording, never to allow a write.
+- A refusal says what stands in the way and what to do there. "Input box not found" was read as "clicks don't work" (MCR-154). It never quotes the screen, the placed line or an id an agent wrote (`Placed`). `input_box_with_text` is for that wording, never to allow a write.
 - A decision's line is built by the service and names the decision (`decision_line`, `need_line`), so that a bare "Yes" isn't taken for an answer to whatever the session asked last. "Ask more" places a fixed sentence.
-- Links: `web_link` takes `https` and a public-looking host only, without port, user or fragment. A click on a local address would act with the browser's own sessions. The question shows the parser's parts, never the stored string, with Cancel as the default. It is in the page, because on Windows Escape would press a native dialog's second button.
-- No stronger warning: only on `PLAIN_HOSTS` (the owner's list) or a Jira site named in Settings → Links (`on_sites`), never on `GUARDED_PATHS`, below the host or the site, or on an odd path there (`%`, `//`). A repository makes no host known. Known limit: any same-user program can write the setting, so it can make a site look known; the question still comes first.
+- Links: `web_link` takes `https` and a public-looking host only, without port, user or fragment. A local one would act with the browser's sessions. The question shows the parser's parts, never the stored string; Cancel is the default. It is in the page: Escape on Windows presses a native dialog's second button.
+- No stronger warning: only on the owner's `PLAIN_HOSTS` or a Jira site in Settings → Links (`on_sites`), never on `GUARDED_PATHS` below either, or on an odd path (`%`, `//`). Limit: [reference-links.md](reference-links.md).
 - A command is copied by Rust from the stored text and never run.
 - A declared risk only adds caution: `reversible` isn't shown, and no option is drawn as the default.
 

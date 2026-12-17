@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { Button, ConfirmDialog, keepSame } from '@lambda-house/ui';
 import { ChevronDown, ChevronRight } from 'lucide-react';
@@ -6,13 +6,16 @@ import { HostedRow } from './SessionRow';
 import { formatAge } from '../utils/agent';
 import { ACTION_KIND, ROOT_PART, actionSource, ageTitle, belowCount, clickable, hasEntries, ownBoard, harnessChips, harnessSaw, isOld, liveFacts, named, oneView, shownUrgency, staleMarks, stillAwaits, trackPublisher, trackStateShown, trackWaits, type Named, type NeedGroup } from '../utils/cockpit';
 import { harnessApi, isSupervisor, type Cockpit, type CockpitAct, type CockpitAction, type CockpitLink, type CockpitRefOn, type CockpitTrack, type Hosted } from '../utils/harness';
+import { markText, type ActionWord } from '../utils/needs';
 import { useReferenceResolver } from '../utils/referenceLinks';
 import { cockpitOpens } from '../utils/terminalLinks';
 
 /**
- * The cockpit above the Supervisor's terminal (MCR-96): one view of tracks
- * and needs (MCR-131), each track with what it needs from the person under
- * it, and what belongs to no track first, as Unassigned. It only reads. What a session
+ * The cockpit above the Supervisor's terminal (MCR-96): every session's
+ * tracks. What needs the person is in the "N need you" list (NeedsList,
+ * MCR-568), and on a session's own board under the track it belongs to, with
+ * what belongs to no track first, as Unassigned (MCR-131). Both draw a need
+ * with the one `ActionRow` here. It only reads. What a session
  * published is shown as its text with who said it and when; what the harness
  * knows of a session is drawn as a chip (`ck-live`) and comes from the session
  * list at every display.
@@ -148,7 +151,34 @@ function RefList({ refs, by, id, updated, on, hosted, from, label }: { refs: { t
   );
 }
 
-function ActionRow({ action: a, cockpit, hosted, label, onSession, target }: { action: CockpitAction; cockpit: Cockpit; hosted: Hosted[]; label: (h: Hosted) => string; onSession: (id: string) => void; target?: string | null }) {
+/**
+ * Enter is still down after a key press placed a line: the repeats of that
+ * one press must not send it from the terminal that takes the keyboard next.
+ * Until the key comes up, or another press.
+ */
+export function holdRepeatedEnter() {
+  const stop = () => { window.removeEventListener('keydown', down, true); window.removeEventListener('keyup', stop, true); };
+  const down = (e: KeyboardEvent) => {
+    if (!e.repeat) { stop(); return; }
+    if (e.key === 'Enter') { e.preventDefault(); e.stopImmediatePropagation(); }
+  };
+  window.addEventListener('keydown', down, true);
+  window.addEventListener('keyup', stop, true);
+}
+
+/** How the "N need you" list draws a row (MCR-568): its word first, and the session with the title as one button. */
+export interface InList {
+  word: ActionWord;
+  /** The ended session whose report this row holds. On a row of its own a click shows the text instead of opening a session; a need's card says it under its title */
+  ended?: Hosted;
+}
+
+/**
+ * One need. `onPlaced`: a click here placed a line in that session's box
+ * (`shown` is false when the row was gone by then); without it the session
+ * opens, as on a board.
+ */
+export function ActionRow({ action: a, cockpit, hosted, label, onSession, onPlaced, target, inList, children }: { action: CockpitAction; cockpit: Cockpit; hosted: Hosted[]; label: (h: Hosted) => string; onSession: (id: string) => void; onPlaced?: (id: string, shown: boolean) => void; target?: string | null; inList?: InList; children?: ReactNode }) {
   const who = (id: string) => named(id, cockpit, hosted, label);
   const at = a.where?.session ? who(a.where.session) : null;
   const publisher = a.by ? who(a.by) : null;
@@ -164,18 +194,20 @@ function ActionRow({ action: a, cockpit, hosted, label, onSession, target }: { a
   const [explain, setExplain] = useState(false);
   const [link, setLink] = useState<{ link: CockpitLink; question?: number } | null>(null);
   const alive = useRef(true);
-  useEffect(() => () => { alive.current = false; }, []);
+  // Set again on mount, as RefList does: StrictMode runs the cleanup once more
+  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   // A click names the action by ids and the stamp that is on screen; nothing of its text leaves the page
   const act = (what: CockpitAct, option?: number, ...asked: [on?: undefined, question?: number]) => {
     if (!a.by || !a.updated || busy) return;
     setBusy(true); setSaid(null);
     Promise.resolve().then(() => harnessApi.cockpitAct(a.by!, a.id, a.updated!, what, option, ...asked))
       .then(done => {
+        if (done.placed) { holdRepeatedEnter(); onPlaced?.(done.placed, alive.current); }
         if (!alive.current) return;
         if (done.link) setLink({ link: done.link, question: done.question });
         if (done.placed) {
           setSaid({ text: `Placed in the input box of ${who(done.placed).name}, not sent. Press Enter there to send it, or delete it there.`, bad: false });
-          onSession(done.placed);
+          if (!onPlaced) onSession(done.placed);
         }
         if (done.opened) setSaid({ text: `Opened ${done.opened} in your browser.`, bad: false });
         if (done.copied) setSaid({ text: 'Copied. Nothing was run.', bad: false });
@@ -198,22 +230,34 @@ function ActionRow({ action: a, cockpit, hosted, label, onSession, target }: { a
   const from = publisher ? `from ${publisher.name}` : '';
   // A need's card, as a link in a terminal names it (MCR-219)
   const needKey = a.need && a.by ? `${a.by}/${a.id}` : undefined;
+  // In the list a row opens the session it is about: where the answer goes, else who asked
+  const opens = (at ?? publisher)?.hosted;
+  const ended = a.derived ? inList?.ended : undefined;
+  const left = a.derived ? undefined : inList?.ended;
+  const name = ended ? label(ended) : (at ?? publisher)?.name;
+  const heading = <>{name && <span className="nl-session">{name}</span>} <strong>{a.title}</strong></>;
   return (
     <li className={`ck-action${a.derived ? ' derived' : ''}${!a.derived && harnessSaw(a) ? ' merged' : ''}${awaits ? '' : ' behind'}${needKey && needKey === target ? ' ck-target' : ''}`} data-action={a.id}
       data-need={needKey} tabIndex={needKey ? -1 : undefined}>
       <div className="ck-action-head">
+        {inList && <span className={`nl-word ${inList.word.toLowerCase()}`}>{inList.word}</span>}
         {urgency && <span className={`ck-urgency ${urgency}`}>{urgency}</span>}
         {a.ownerTyped && !a.sessionEnded && <span className="ck-live answered" title="From the harness: you pressed Enter in that session's terminal after this was published. Its publisher was told to update it">you typed there {formatAge(a.ownerTyped)}</span>}
         {a.sessionEnded && <span className="ck-live answered" title="From the harness: the session this points you at has ended or is gone. Its publisher was told">its session ended</span>}
-        <strong>{a.title}</strong>
+        {!inList ? <strong>{a.title}</strong>
+          : ended ? <button type="button" className="nl-open" aria-expanded={explain} title="Show what it reported" onClick={() => setExplain(x => !x)}>{heading}</button>
+          : opens ? <button type="button" className="nl-open" title={`Open ${name}`} onClick={() => onSession(opens.id)}>{heading}</button>
+          : <span className="nl-open">{heading}</span>}
+        {ended && <span className="ck-live answered" title="From the harness: the session ended with this report open. It stays here until you mark it as seen">ended</span>}
         <span className="ck-kind">{ACTION_KIND[a.kind]}</span>
-        {at && <SessionLink who={at} onSession={onSession}/>}
+        {!inList && at && <SessionLink who={at} onSession={onSession}/>}
         {at?.hosted && <Live h={at.hosted}/>}
         {chips.map(c => <span key={c} className="ck-live harness" title="From the harness, now">{c}</span>)}
         {caution && <span className="ck-risk caution">{caution}</span>}
       </div>
-      {a.derived && a.detail && <p className="ck-fact">{a.derived === 'wait' ? 'It registered: ' : ''}{a.detail}</p>}
+      {a.derived && a.detail && <p className={ended && !explain ? 'ck-fact nl-cut' : 'ck-fact'}>{a.derived === 'wait' ? 'It registered: ' : ''}{a.detail}</p>}
       {a.where?.session && heldSince && <p className="ck-buttons"><Button variant="ghost" size="xs" wrap className="ck-do quiet" disabled={busy} onClick={clearHold}>Clear hold for empty input</Button></p>}
+      {left && <p className="ck-fact">{label(left)} ended with this report open: {markText(left.harness?.attention?.text ?? '')}</p>}
       {!a.derived && a.live?.report && <p className="ck-fact">{at ? at.name : 'The session'} reported: {a.live.report.text}</p>}
       {!a.derived && a.live?.waits?.map(w => <p key={w.id} className="ck-fact">{at ? at.name : 'The session'} waits for you, past its time. It registered: {w.on}</p>)}
       {a.why && <p>{a.why}</p>}
@@ -243,7 +287,7 @@ function ActionRow({ action: a, cockpit, hosted, label, onSession, target }: { a
           ) : (
             <>
               <ul className="ck-options" aria-label="Options">{a.options.map(o => <li key={o}>{o}{o === a.recommended ? ' (recommended by its publisher)' : ''}</li>)}</ul>
-              <p className="ck-source">{a.unclickable?.includes('options') ? 'No buttons: an option holds characters that are not placed by a click.' : !awaits ? 'No buttons: this is behind what happened since.' : a.live?.prompt ? `No buttons while ${at ? at.name : 'that session'} asks at a prompt: answer it there first.` : 'No buttons: the session to answer in does not run.'} Answer in {choiceBox ? choiceBox.name : 'the publishing session'} yourself.</p>
+              <p className="ck-source">{a.unclickable?.includes('options') ? 'No buttons: an option holds characters that are not placed by a click.' : a.sessionEnded ? 'No buttons: the session to answer in has ended.' : !awaits ? 'No buttons: this is behind what happened since.' : a.live?.prompt ? `No buttons while ${at ? at.name : 'that session'} asks at a prompt: answer it there first.` : 'No buttons: the session to answer in does not run.'}{!a.sessionEnded && ` Answer in ${choiceBox ? choiceBox.name : 'the publishing session'} yourself.`}</p>
             </>
           )}
         </div>
@@ -272,6 +316,7 @@ function ActionRow({ action: a, cockpit, hosted, label, onSession, target }: { a
         </div>
       )}
       {said && <p className={said.bad ? 'ck-said bad' : 'ck-said'} role={said.bad ? 'alert' : 'status'}>{said.text}</p>}
+      {children}
       <p className="ck-source">
         <span className={!a.derived && isOld(a) ? 'ck-old' : undefined} title={a.derived ? undefined : ageTitle(a)}>{actionSource(a, publisher ? publisher.name : 'a session')}</span>
         {a.trackMissing && <span className="ck-stale">its track was removed</span>}
@@ -287,6 +332,9 @@ function ActionRow({ action: a, cockpit, hosted, label, onSession, target }: { a
 }
 
 type Shared = { cockpit: Cockpit; hosted: Hosted[]; label: (h: Hosted) => string; onSession: (id: string) => void; target: string | null };
+
+/** The Supervisor's cockpit shows no needs (MCR-568): its tracks' groups are empty. */
+const NO_NEEDS: NeedGroup = { track: null, rows: [], folded: new Map(), marks: [] };
 
 /** What the harness itself saw among a group's needs, on its header row (MCR-131): a mark, the group stays where it is. */
 function Marks({ marks }: { marks: string[] }) {
@@ -386,23 +434,20 @@ function TrackRow({ track: t, group, onUnfold, cockpit, hosted, label, onSession
 export const READ_TIMEOUT_MS = 5000;
 export const CLOSED_POLL_MS = 15_000;
 export const OPEN_POLL_MS = 2000;
-/** How long a card opened from a link stays marked (MCR-219) */
-export const TARGET_MARK_MS = 2500;
-/** How long a click on a link waits for its card to be drawn */
-const TARGET_WAIT_MS = 5000;
+/** A read asked for by a change in the session list comes at least this long after the start of the last one */
+export const EXTRA_READ_GAP_MS = 1000;
 
 /** The cockpit as read for the Live view, and whether its panel is collapsed. */
 export interface CockpitRead {
   cockpit: Cockpit | null; error: string; closed: boolean;
   toggle: () => void;
-  /** Uncollapse it */
-  open: () => void;
 }
 
 /**
  * The one read of the cockpit (MCR-219, no second poller: MCR-207). The panel
- * over the Supervisor's terminal and the need links in every terminal take
- * it from here, and the rows of the Live list count their boards from it.
+ * over the Supervisor's terminal, the "N need you" button and its list
+ * (MCR-568) and the need links in every terminal take it from here, and the
+ * rows of the Live list count their boards from it.
  * `active`: read at all (the Live view is shown). Every two seconds while the panel is open and `shown` (its pane is
  * in the layout), every fifteen seconds otherwise, and not while the window
  * is hidden; at once when the window comes back or the panel opens.
@@ -410,51 +455,70 @@ export interface CockpitRead {
  * `session`: the board of that session instead (its part and those of the
  * sessions below it), with its own collapse; `quickWhen` says whether it has
  * anything to show, else it is read as a closed one is.
+ *
+ * `also.quick`: something else that shows it is on screen (the list), whatever
+ * the panel's collapse. `also.marks`: what of the session list its rows follow
+ * from; a change is read without waiting for the slow turn. Never beside a
+ * read in flight, and at most one such read in EXTRA_READ_GAP_MS, however
+ * many sessions changed.
  */
-export function useCockpit(active: boolean, shown = true, session?: string, quickWhen: (c: Cockpit | null) => boolean = () => true): CockpitRead {
+export function useCockpit(active: boolean, shown = true, session?: string, quickWhen: (c: Cockpit | null) => boolean = () => true, also: { quick?: boolean; marks?: string } = {}): CockpitRead {
   const closedKey = session ? BOARD_CLOSED_KEY : CLOSED_KEY;
   const [cockpit, setCockpit] = useState<Cockpit | null>(null);
   const [error, setError] = useState('');
   const [closed, setClosed] = useState(() => stored(closedKey) === '1');
-  const quick = shown && !closed && quickWhen(cockpit);
+  const quick = !!also.quick || (shown && !closed && quickWhen(cockpit));
+  const reader = useRef<{ load: () => void; changed: () => void } | null>(null);
   useEffect(() => {
     if (!active) return;
     let live = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let extra: ReturnType<typeof setTimeout> | undefined;
+    // A change came while a read was under way: what that read brings may be older
+    let again = false;
+    let last = 0;
     const load = () => {
       if (document.hidden || timer !== undefined) return;
+      last = Date.now();
       // A read that hangs is said, never covered by the last good one: "nothing needs you" is a claim
       const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`no answer from the harness service in ${READ_TIMEOUT_MS / 1000} s`)), READ_TIMEOUT_MS); });
       Promise.race([Promise.resolve().then(() => (session ? harnessApi.cockpit(session) : harnessApi.cockpit())), late])
         .then(c => { if (live) { const next = c && Array.isArray(c.tracks) && Array.isArray(c.actions) ? { ...c, sessions: c.sessions ?? {} } : null; setCockpit(held => keepSame(held, next)); setError(''); } })
         .catch(e => { if (live) setError(String(e instanceof Error ? e.message : e)); })
-        .finally(() => { clearTimeout(timer); timer = undefined; });
+        .finally(() => { clearTimeout(timer); timer = undefined; if (live && again) { again = false; changed(); } });
     };
-    load();
-    const interval = setInterval(load, quick ? OPEN_POLL_MS : CLOSED_POLL_MS);
+    const changed = () => {
+      if (timer !== undefined) { again = true; return; }
+      extra ??= setTimeout(() => { extra = undefined; if (timer !== undefined) again = true; else load(); }, Math.max(0, last + EXTRA_READ_GAP_MS - Date.now()));
+    };
+    reader.current = { load, changed };
     document.addEventListener('visibilitychange', load);
-    return () => { live = false; clearTimeout(timer); clearInterval(interval); document.removeEventListener('visibilitychange', load); };
+    return () => { live = false; reader.current = null; clearTimeout(timer); clearTimeout(extra); document.removeEventListener('visibilitychange', load); };
+  }, [active, session]);
+  // The turn changes with what is on screen; a read in flight goes on, so there is never a second one beside it
+  useEffect(() => {
+    if (!active) return;
+    reader.current?.load();
+    const interval = setInterval(() => reader.current?.load(), quick ? OPEN_POLL_MS : CLOSED_POLL_MS);
+    return () => clearInterval(interval);
   }, [active, quick, session]);
+  const marks = also.marks ?? '';
+  const read = useRef(marks);
+  useEffect(() => { if (read.current !== marks) { read.current = marks; reader.current?.changed(); } }, [marks]);
   // Another session's board starts empty: the last one's text is never shown under this name
   useEffect(() => { setCockpit(null); setError(''); }, [session]);
   const toggle = useCallback(() => setClosed(c => { store(closedKey, c ? '0' : '1'); return !c; }), [closedKey]);
-  const open = useCallback(() => setClosed(c => { if (c) store(closedKey, '0'); return false; }), [closedKey]);
-  return { cockpit, error, closed, toggle, open };
+  return { cockpit, error, closed, toggle };
 }
 
 /**
  * `read` is the shared read (`useCockpit`); `hosted` is the Live list as it
  * is now; `label` names a session as the list does; `onSession` opens one.
- * `focus` asks for a need's card (`<part>/<id>`, from a link in a terminal):
- * its publisher's rows unfold, and the card is scrolled to, focused and
- * marked for a moment; `onFocused` says that the request was served. Nothing
- * is answered or placed for it. `onCardLeft` says that the request no longer
- * keeps the keyboard: the card lost it or is gone, the wait for the card
- * lapsed, or the panel went. Until then the caller lets no terminal take it.
  * `scope`: this is the board of one session (`below`: how many run below it),
- * over that session's own terminal; `read` is then its scoped read.
+ * over that session's own terminal; `read` is then its scoped read. Only a
+ * board shows needs; the Supervisor's cockpit shows the tracks (MCR-568).
  */
-export default function CockpitPanel({ read, hosted, label, onSession, focus, onFocused, onCardLeft, scope }: { read: CockpitRead; hosted: Hosted[]; label: (h: Hosted) => string; onSession: (id: string) => void; focus?: { key: string; at: number } | null; onFocused?: () => void; onCardLeft?: () => void; scope?: { session: string; below: number } }) {
+export default function CockpitPanel({ read, hosted, label, onSession, scope }: { read: CockpitRead; hosted: Hosted[]; label: (h: Hosted) => string; onSession: (id: string) => void; scope?: { session: string; below: number } }) {
   const { cockpit, error, closed, toggle } = read;
   const heightKey = scope ? BOARD_HEIGHT_KEY : HEIGHT_KEY;
   const [height, setHeight] = useState(() => { const n = Number(stored(heightKey)); return Number.isFinite(n) && n >= MIN_HEIGHT ? n : DEFAULT_HEIGHT; });
@@ -472,82 +536,37 @@ export default function CockpitPanel({ read, hosted, label, onSession, focus, on
   const [unfolded, setUnfolded] = useState<ReadonlySet<string>>(new Set());
   const unfold = (by: string) => setUnfolded(u => new Set([...u, by]));
 
-  // A link in a terminal asked for a need's card (MCR-219): its publisher's rows unfold, then the card is
-  // scrolled to once it is drawn. The request waits a few seconds for a read that brings it, then lapses
-  const [pending, setPending] = useState<{ key: string; at: number } | null>(null);
-  const [target, setTarget] = useState<{ key: string; at: number } | null>(null);
-  const served = useRef(onFocused);
-  served.current = onFocused;
-  // The card that has the keyboard for a link (review 17589): while it does, no terminal takes it
-  const left = useRef(onCardLeft);
-  left.current = onCardLeft;
-  const keeping = useRef<string | null>(null);
-  const release = useCallback(() => { keeping.current = null; left.current?.(); }, []);
-  useEffect(() => {
-    if (!focus) return;
-    const by = focus.key.slice(0, focus.key.indexOf('/'));
-    setUnfolded(u => (u.has(by) ? u : new Set([...u, by])));
-    setPending(focus);
-    served.current?.();
-  }, [focus]);
-  useEffect(() => {
-    if (!pending) return;
-    const lapse = setTimeout(() => { setPending(p => (p === pending ? null : p)); release(); }, TARGET_WAIT_MS);
-    return () => clearTimeout(lapse);
-  }, [pending, release]);
-  useEffect(() => {
-    if (!pending || closed) return;
-    const card = [...(box.current?.querySelectorAll<HTMLElement>('[data-need]') ?? [])].find(el => el.dataset.need === pending.key);
-    if (!card) return;
-    setPending(null);
-    setTarget(pending);
-    card.scrollIntoView?.({ block: 'nearest' });
-    card.focus({ preventScroll: true });
-    keeping.current = pending.key;
-  });
-  // A card that went with its need gives no blur everywhere: looked at after every render
-  useEffect(() => {
-    if (keeping.current && (document.activeElement as HTMLElement | null)?.dataset?.need !== keeping.current) release();
-  });
-  // Only a card that had the keyboard: strict mode runs this cleanup once at mount, while a request still waits
-  useEffect(() => () => { if (keeping.current) release(); }, [release]);
-  useEffect(() => {
-    if (!target) return;
-    const clear = setTimeout(() => setTarget(null), TARGET_MARK_MS);
-    return () => clearTimeout(clear);
-  }, [target]);
-  const view = cockpit ? oneView(cockpit, hosted, unfolded) : null;
+  const view = cockpit && scope ? oneView(cockpit, hosted, unfolded) : null;
   const actions = view?.all ?? [];
   const tracks = cockpit?.tracks ?? [];
-  const shared = { cockpit: cockpit!, hosted, label, onSession, target: target?.key ?? null };
+  const shared = { cockpit: cockpit!, hosted, label, onSession, target: null };
   // "Nothing needs you" is a claim: made only on a cockpit that was read, and read without an error just now
   // Counted: what still stands, over every track and Unassigned. An action you already typed for is shown, and not counted
   const open = actions.filter(stillAwaits).length;
-  const count = error ? 'could not be read' : !cockpit ? 'reading…' : open ? `${open} need${open === 1 ? 's' : ''} you` : actions.length ? 'nothing new needs you' : 'nothing needs you';
+  const count = error ? 'could not be read' : !cockpit ? 'reading…' : !scope ? '' : open ? `${open} need${open === 1 ? 's' : ''} you` : actions.length ? 'nothing new needs you' : 'nothing needs you';
   return (
     <>
-      <section ref={box} className={`ck-panel${closed ? ' closed' : ''}${scope ? ' ck-board' : ''}`} aria-label={scope ? 'Session board' : 'Cockpit'} style={closed ? undefined : { height }}
-        onBlur={e => { if (keeping.current && (e.target as HTMLElement).dataset?.need === keeping.current) release(); }}>
+      <section ref={box} className={`ck-panel${closed ? ' closed' : ''}${scope ? ' ck-board' : ''}`} aria-label={scope ? 'Session board' : 'Cockpit'} style={closed ? undefined : { height }}>
         <header className="ck-head">
           <button type="button" className="ck-expand" aria-expanded={!closed} aria-label={closed ? 'Show the cockpit' : 'Hide the cockpit'} onClick={toggle}>
             {closed ? <ChevronRight size={12}/> : <ChevronDown size={12}/>}
           </button>
           <strong>Cockpit</strong>
           {scope && <span className="ck-scope" title="What this session published, and the sessions below it; the Supervisor's cockpit shows every session's">{scope.below ? `this session and ${scope.below} below it` : 'this session'}</span>}
-          <span className={error || open ? 'ck-count needs' : 'ck-count'} role={error ? 'alert' : undefined}>{count}</span>
+          {count && <span className={error || open ? 'ck-count needs' : 'ck-count'} role={error ? 'alert' : undefined}>{count}</span>}
           {cockpit && <span className="ck-count">{error ? 'last read: ' : ''}{error && actions.length ? `${actions.length} needed you, ` : ''}{tracks.length} track{tracks.length === 1 ? '' : 's'}</span>}
           {cockpit?.updated ? <span className="ck-age" title="When a session last published">published {formatAge(cockpit.updated)}</span> : null}
         </header>
         {!closed && (
           <div className="ck-body">
             {error && <p className="ck-empty" role="alert">The cockpit could not be read: {error}</p>}
-            {cockpit && !scope && !actions.length && !tracks.length && <p className="ck-empty">Nothing is published yet. A session publishes its track with cockpit_publish; a prompt or an open report shows here by itself.</p>}
-            {/* One list (MCR-131): each track with its needs under it, what belongs to no track first */}
-            {view && (view.unassigned || tracks.length > 0) && <div className="ck-col">
-              <h3>Tracks and needs</h3>
+            {cockpit && !scope && !tracks.length && <p className="ck-empty">No track is published yet. A session publishes its track with cockpit_publish. What needs you is behind the “need you” button above the sessions.</p>}
+            {/* One list (MCR-131): on a board each track with its needs under it, what belongs to no track first */}
+            {(view?.unassigned || tracks.length > 0) && <div className="ck-col">
+              <h3>{scope ? 'Tracks and needs' : 'Tracks'}</h3>
               <ul className="ck-tracks">
-                {view.unassigned && <UnassignedRow group={view.unassigned} onUnfold={unfold} {...shared}/>}
-                {tracks.map((t, i) => <TrackRow key={`${t.by}:${t.id}`} track={t} group={view.tracks[i]} onUnfold={unfold} {...shared}/>)}
+                {view?.unassigned && <UnassignedRow group={view.unassigned} onUnfold={unfold} {...shared}/>}
+                {tracks.map((t, i) => <TrackRow key={`${t.by}:${t.id}`} track={t} group={view?.tracks[i] ?? NO_NEEDS} onUnfold={unfold} {...shared}/>)}
               </ul>
             </div>}
           </div>

@@ -5,7 +5,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { agents } from '../utils/agents';
 import LiveWorkspace, { EARLIER_RETRY_MS } from './LiveWorkspace';
-import { AGENTS_CHECKED, HARNESS_PREFERENCES_CHANGED, SESSIONS_MOVED, harnessApi, memoryApi, type AgentCheck, type Cockpit, type Hosted } from '../utils/harness';
+import { AGENTS_CHECKED, HARNESS_PREFERENCES_CHANGED, SESSIONS_MOVED, harnessApi, memoryApi, type AgentCheck, type Cockpit, type CockpitAction, type Hosted } from '../utils/harness';
 import { resetMemoryConnection } from '../memoryConnection';
 import { pickDirectory } from '../utils/tauri';
 import { createPlugin, pluginRegistry, type LiveControllerContext } from '../plugins';
@@ -75,7 +75,11 @@ let root: Root; let host: HTMLDivElement;
 const flush = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); }); };
 const button = (label: string) => host.querySelector(`button[aria-label="${label}"]`) as HTMLButtonElement;
 /** A button by its text, for the welcome card's labelled buttons */
+const byTextIn = (box: ParentNode, text: string) => [...box.querySelectorAll('button')].find(b => b.textContent === text) as HTMLButtonElement;
 const byText = (text: string) => [...host.querySelectorAll('button')].find(b => b.textContent === text) as HTMLButtonElement;
+/** The "N need you" button, and the list it opens in the page's body (MCR-568) */
+const needsButton = () => host.querySelector<HTMLButtonElement>('.nl-button')!;
+const needsBox = () => document.querySelector<HTMLElement>('.nl-list');
 let slotHeight: number;
 let intersectionHeight: number;
 const intersections = new Map<Element, () => void>();
@@ -1580,13 +1584,14 @@ describe('Live workspace', () => {
     const working: Hosted = { ...running, id: 'w1', openTasks: 2, harness: { ...tracked, state: 'working', attention: null } };
     const blocked: Hosted = { ...running, id: 'b1', harness: { ...tracked, name: 'reviewer', state: 'waiting', attention: { kind: 'permission', text: 'Claude needs your permission to use Bash', since: 5 } } };
     vi.mocked(harnessApi.list).mockResolvedValue([working, blocked]);
+    vi.mocked(harnessApi.cockpit).mockResolvedValue({ schema: 2, version: 1, updated: 1, sessions: {}, tracks: [], actions: [{ id: 'prompt:b1', title: 'Asks', kind: 'answer_prompt', derived: 'prompt', where: { session: 'b1' }, since: 5 }] });
     await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
     expect(host.textContent).toContain('2 tasks');
     expect(host.querySelector('.hs-dot.waiting')?.getAttribute('aria-label')).toBe('waiting for you');
     // One row per session, in start order: the waiting one says why, with no second card for it
-    // The list's header counts the notifications
-    expect(button('Notifications').closest('.ui-pane__header')).not.toBeNull();
-    expect(button('Notifications').textContent).toBe('1');
+    // The list's header counts what needs the person
+    expect(needsButton().closest('.ui-pane__header')).not.toBeNull();
+    expect(needsButton().textContent).toBe('1 needs you');
     expect(rows()).toHaveLength(2);
     expect(rows()[0].className).toContain('needs-you');
     expect(rows()[0].textContent).toContain('reviewer');
@@ -1596,21 +1601,23 @@ describe('Live workspace', () => {
     expect(harnessApi.ack).not.toHaveBeenCalled();
   });
 
-  it('lists every notification and opens the chosen session without dismissing requests', async () => {
+  it('lists what needs the person apart from what is done, and opens the chosen session without dismissing requests', async () => {
     const tracked = { name: '', profile: 'codex', state: 'idle' as const, since: 1, precise: true, agentSession: null, lastMessage: null };
     const request: Hosted = { ...running, id: 'request', harness: { ...tracked, name: 'Reviewer', attention: { kind: 'assessment', text: 'Which branch?', since: 5 } } };
     const done: Hosted = { ...running, id: 'done', harness: { ...tracked, name: 'Builder', attention: { kind: 'notification', text: 'Build passed', since: 6 } } };
     vi.mocked(harnessApi.list).mockResolvedValue([request, done]);
     await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
-    await act(async () => button('Notifications').click());
-    const items = [...host.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
-    expect(items.map(b => b.textContent)).toEqual(['Reviewer: Which branch?', 'Builder: Build passed']);
-    await act(async () => items[1].click()); await flush();
+    await act(async () => needsButton().click()); await flush();
+    expect([...needsBox()!.querySelectorAll('[data-action]')].map(row => row.getAttribute('data-action'))).toEqual(['mark:request']);
+    expect([...needsBox()!.querySelectorAll('[data-done]')].map(row => row.getAttribute('data-done'))).toEqual(['done']);
+    await act(async () => needsBox()!.querySelector<HTMLButtonElement>('[data-done="done"] .nl-open')!.click()); await flush();
+    expect(needsBox()).toBeNull();
     expect(host.querySelector('.hs-pane:not([hidden]) [data-terminal="done"]')).not.toBeNull();
     expect(harnessApi.ack).toHaveBeenCalledWith('done', 6);
     vi.mocked(harnessApi.ack).mockClear();
-    await act(async () => button('Notifications').click());
-    await act(async () => (host.querySelector('[role="menuitem"]') as HTMLButtonElement).click()); await flush();
+    await act(async () => needsButton().click()); await flush();
+    await act(async () => needsBox()!.querySelector<HTMLButtonElement>('[data-action="mark:request"] .nl-open')!.click()); await flush();
+    expect(host.querySelector('.hs-pane:not([hidden]) [data-terminal="request"]')).not.toBeNull();
     expect(harnessApi.ack).not.toHaveBeenCalled();
   });
 
@@ -1700,78 +1707,225 @@ describe('Live workspace', () => {
     vi.mocked(harnessApi.cockpit).mockImplementation(async session => (session ? { ...emptyCockpit, actions: boards[session] ?? [] } : all));
   const supervisorReads = () => vi.mocked(harnessApi.cockpit).mock.calls.filter(([session]) => !session).length;
 
-  // MCR-219: one read of the cockpit for its panel and every terminal; a need link opens the card
-  it('gives terminals the open needs from the one cockpit read, and a need link opens the Supervisor\'s cockpit at the card', async () => {
+  // MCR-219, MCR-568: one read of the cockpit for the button, the list and every terminal; a need link opens the card
+  const decision = { id: 'pr18-q2', title: 'Which way?', kind: 'decision' as const, by: 'supervisor', where: { session: 'r1' }, options: ['A', 'B'], risk: 'reversible' as const, need: true, updated: 3 };
+  for (const withSupervisor of [true, false]) it(`gives terminals the open needs from the one cockpit read, and a need link opens the list at the card, ${withSupervisor ? 'with' : 'without'} a Supervisor`, async () => {
     const boss: Hosted = { ...running, id: 'sup1', started: 1, meta: { profile: 'claude', name: 'Supervisor', role: 'supervisor' } };
-    vi.mocked(harnessApi.list).mockResolvedValue([running, boss]);
+    vi.mocked(harnessApi.list).mockResolvedValue(withSupervisor ? [running, boss] : [running]);
     // A session's board reads its own part: the Supervisor's decision is not on r1's, nor is the prompt in r1 itself
-    cockpitReads({ schema: 2, version: 1, updated: 1, sessions: {}, tracks: [], actions: [
-      { id: 'pr18-q2', title: 'Which way?', kind: 'decision', by: 'supervisor', where: { session: 'r1' }, options: ['A', 'B'], risk: 'reversible', need: true, updated: 3 },
-      { id: 'prompt:r1', title: 'At a prompt', kind: 'answer_prompt', derived: 'prompt', where: { session: 'r1' }, since: 1 },
-    ] }, { r1: [{ id: 'prompt:r1', title: 'At a prompt', kind: 'answer_prompt', derived: 'prompt', where: { session: 'r1' }, since: 1 }] });
-    localStorage.setItem('hs-cockpit-closed', '1');
-    const scroll = vi.spyOn(HTMLElement.prototype, 'scrollIntoView').mockImplementation(() => {});
-    try {
-      await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
-      await act(async () => rows().find(row => row.textContent?.includes('Fixing tests'))?.querySelector('button')?.click()); await flush();
-      // Its own part is its id; only open needs are named
-      expect(host.querySelector('[data-terminal="r1"]')!.getAttribute('data-needs')).toBe('r1: supervisor/pr18-q2');
-      expect(host.querySelector('.ck-panel')).toBeNull();
-      const reads = supervisorReads();
-      expect(reads).toBe(1);
-      await act(async () => button('need link in r1').click()); await flush();
-      // The Supervisor's pane, its cockpit open, the card focused and marked
-      expect(host.querySelector('[data-terminal="sup1"]')).not.toBeNull();
-      expect(host.querySelector('.ck-panel')!.classList.contains('closed')).toBe(false);
-      const card = host.querySelector<HTMLElement>('[data-need="supervisor/pr18-q2"]')!;
-      expect(card.classList.contains('ck-target')).toBe(true);
-      expect(document.activeElement).toBe(card);
-      expect(scroll).toHaveBeenCalled();
-      // The Supervisor's own terminal: its bare ids are its part's
-      expect(host.querySelector('[data-terminal="sup1"]')!.getAttribute('data-needs')).toBe('supervisor: supervisor/pr18-q2');
-      // One poller: the panel reads nothing of its own, the shared read only went faster once it was shown and open
-      expect(supervisorReads()).toBe(reads + 1);
-      expect(harnessApi.cockpitAct).not.toHaveBeenCalled();
-    } finally { scroll.mockRestore(); localStorage.removeItem('hs-cockpit-closed'); }
-  });
-
-  // Review 17589: the Supervisor's terminal mounts for the link and would take the keyboard a frame later
-  it('leaves the keyboard with the card a need link opened, also after the Supervisor\'s terminal has had its frame', async () => {
-    const boss: Hosted = { ...running, id: 'sup1', started: 1, meta: { profile: 'claude', name: 'Supervisor', role: 'supervisor' } };
-    vi.mocked(harnessApi.list).mockResolvedValue([running, boss]);
-    cockpitReads({ schema: 2, version: 1, updated: 1, sessions: {}, tracks: [], actions: [
-      { id: 'pr18-q2', title: 'Which way?', kind: 'decision', by: 'supervisor', where: { session: 'r1' }, options: ['A', 'B'], risk: 'reversible', need: true, updated: 3 },
-    ] });
+    const prompt = { id: 'prompt:r1', title: 'At a prompt', kind: 'answer_prompt' as const, derived: 'prompt' as const, where: { session: 'r1' }, since: 1 };
+    cockpitReads({ schema: 2, version: 1, updated: 1, sessions: {}, tracks: [], actions: [decision, prompt] }, { r1: [prompt] });
     const scroll = vi.spyOn(HTMLElement.prototype, 'scrollIntoView').mockImplementation(() => {});
     const frame = async () => { await act(async () => { await new Promise(resolve => requestAnimationFrame(() => resolve(null))); }); await flush(); };
     const keyboard = (id: string) => host.querySelector(`textarea[aria-label="keyboard of ${id}"]`);
     try {
       await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
-      // A row click: that session's terminal takes the keyboard a frame after it is shown
       await act(async () => rows().find(row => row.textContent?.includes('Fixing tests'))?.querySelector('button')?.click()); await flush();
       await frame();
       expect(document.activeElement).toBe(keyboard('r1'));
-      // A need link: the Supervisor's terminal is shown, and the card has the keyboard after that terminal's frame too
+      // Its own part is its id; only open needs are named
+      expect(host.querySelector('[data-terminal="r1"]')!.getAttribute('data-needs')).toBe('r1: supervisor/pr18-q2');
+      const reads = supervisorReads();
+      expect(reads).toBe(1);
       await act(async () => button('need link in r1').click()); await flush();
-      const card = host.querySelector<HTMLElement>('[data-need="supervisor/pr18-q2"]')!;
-      expect(keyboard('sup1')).not.toBeNull();
+      const card = needsBox()!.querySelector<HTMLElement>('[data-need="supervisor/pr18-q2"]')!;
+      expect(card.classList.contains('ck-target')).toBe(true);
+      expect(scroll).toHaveBeenCalled();
+      // The card has the keyboard, and keeps it: no terminal takes it a frame later, and no other session was opened
+      expect(document.activeElement).toBe(card);
       await frame();
       expect(document.activeElement).toBe(card);
-      // The card gives it up (a click elsewhere) while the Supervisor stays selected: the panel's word reaches Live,
-      // so the Supervisor's terminal, shown again with Live, takes the keyboard (review 17643)
-      await act(async () => { card.blur(); }); await flush();
+      expect(host.querySelector('[data-terminal="sup1"]')).toBeNull();
+      // Nor does a terminal that comes on screen while the list is open: the pane had no room and has it again
+      for (const height of [0, 400]) { slotHeight = height; await act(async () => resizes.forEach(notify => notify())); await frame(); }
+      expect(host.querySelector('.hs-pane:not([hidden]) [data-terminal="r1"]')).not.toBeNull();
+      expect(document.activeElement).toBe(card);
+      // One poller: the list reads nothing of its own, the shared read only went faster once it was open
+      expect(supervisorReads()).toBe(reads + 1);
+      expect(harnessApi.cockpitAct).not.toHaveBeenCalled();
+      // Escape closes it; the box the link was clicked from is gone, so the button gets the keyboard
+      const escape = async () => { await act(async () => { document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); }); await flush(); };
+      await escape();
+      expect(needsBox()).toBeNull();
+      expect(document.activeElement).toBe(needsButton());
+      // From a terminal that stays on screen it goes back to that terminal
+      await act(async () => (keyboard('r1') as HTMLTextAreaElement).focus());
+      await act(async () => button('need link in r1').click()); await flush();
+      expect(document.activeElement).toBe(needsBox()!.querySelector('[data-need="supervisor/pr18-q2"]'));
+      await escape();
+      expect(document.activeElement).toBe(keyboard('r1'));
+    } finally { scroll.mockRestore(); }
+  });
+
+  // MCR-568: what needs the person, with nobody supervising and the supervision feature off
+  describe('the "N need you" list', () => {
+    const tracked = { name: '', profile: 'claude', state: 'idle' as const, since: 1, precise: true, agentSession: null, lastMessage: null, attention: null };
+    const own = { ...decision, by: 'r1', where: undefined };
+    const cockpitOf = (...actions: CockpitAction[]): Cockpit => ({ schema: 2, version: 1, updated: 1, sessions: { r1: { name: 'Fixing tests' } }, tracks: [], actions });
+    const open = async () => { await act(async () => needsButton().click()); await flush(); };
+    const drawn = () => [...needsBox()!.querySelectorAll('[data-action]')].map(row => row.getAttribute('data-action'));
+    const start = async () => { await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush(); };
+
+    it('lists a prompt, an unsent line, a question with choices and a done report without a Supervisor and with supervision off, and opens the session of each', async () => {
+      useFeatures.setState({ status: { preset: 'stable', chosen: true, features: [{ id: 'supervision', channel: 'beta', label: 'Roles and supervision', summary: '', on: false, inUse: false, own: null }] } });
+      const prompted: Hosted = { ...running, id: 'p1', title: 'Prompted', harness: { ...tracked, state: 'waiting', attention: { kind: 'permission', text: 'Claude needs your permission to use Bash', since: 5 } } };
+      const held: Hosted = { ...running, id: 'h1', title: 'Held', harness: { ...tracked, draft: true } };
+      const asking = withReport({ ...running, id: 'a1', title: 'Asking' }, 'needs_human', 'Needs you: Which way?', 4);
+      const done = withReport({ ...running, id: 'd1', title: 'Built' }, 'done', 'Done: the build', 6);
+      vi.mocked(harnessApi.list).mockResolvedValue([prompted, held, asking, done]);
+      cockpitReads(cockpitOf(
+        { ...own, by: 'a1' },
+        { id: 'held:h1', title: 'A line you typed stands unsent', kind: 'human_wait', derived: 'held', where: { session: 'h1' }, since: 3 },
+        { id: 'prompt:p1', title: 'It asks for your answer in its terminal', kind: 'answer_prompt', derived: 'prompt', where: { session: 'p1' }, since: 5 },
+      ));
+      await start();
+      expect(needsButton().textContent).toBe('3 need you');
+      expect(needsButton().getAttribute('aria-expanded')).toBe('false');
+      await open();
+      expect(needsButton().getAttribute('aria-expanded')).toBe('true');
+      expect(drawn()).toEqual(['prompt:p1', 'held:h1', 'pr18-q2']);
+      expect(needsBox()!.querySelector('[data-action="prompt:p1"]')!.textContent).toContain('Claude needs your permission to use Bash');
+      expect([...needsBox()!.querySelectorAll('[data-done]')].map(row => row.getAttribute('data-done'))).toEqual(['d1']);
+      for (const [row, id] of [['[data-action="held:h1"]', 'h1'], ['[data-action="prompt:p1"]', 'p1'], ['[data-action="pr18-q2"]', 'a1'], ['[data-done="d1"]', 'd1']]) {
+        if (!needsBox()) await open();
+        await act(async () => needsBox()!.querySelector<HTMLButtonElement>(`${row} .nl-open`)!.click()); await flush();
+        expect(needsBox()).toBeNull();
+        expect(host.querySelector(`.hs-pane:not([hidden]) [data-terminal="${id}"]`)).not.toBeNull();
+      }
+      expect(harnessApi.cockpitAct).not.toHaveBeenCalled();
+    });
+
+    it('places a choice by ids through the cockpit\'s own call, then shows that session with a note until the line is gone', async () => {
+      const asking = withReport(running, 'needs_human', 'Needs you: Which way?');
+      vi.mocked(harnessApi.list).mockResolvedValue([asking]);
+      cockpitReads(cockpitOf(own));
+      vi.mocked(harnessApi.cockpitAct).mockResolvedValue({ placed: 'r1' });
+      await start(); await open();
+      vi.mocked(harnessApi.list).mockResolvedValue([{ ...asking, harness: { ...asking.harness!, draft: true } }]);
+      await act(async () => byTextIn(needsBox()!, 'B').click()); await flush();
+      // The action, its publisher and the version on screen; the place of the option; no text and no Enter
+      expect(vi.mocked(harnessApi.cockpitAct).mock.calls).toEqual([['r1', 'pr18-q2', 3, 'choose', 1]]);
+      expect(needsBox()).toBeNull();
+      expect(host.querySelector('.hs-pane:not([hidden]) [data-terminal="r1"]')).not.toBeNull();
+      expect(host.querySelector('.nl-placed')!.textContent).toContain('not sent. Press Enter there to send it');
+      vi.mocked(harnessApi.list).mockResolvedValue([asking]);
       await act(async () => root.render(<LiveWorkspace active={false} recentDirectories={[]}/>)); await flush();
       await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
-      await frame();
-      expect(document.activeElement).toBe(keyboard('sup1'));
-      // And from then on as any other
-      await act(async () => rows().find(row => row.textContent?.includes('Fixing tests'))?.querySelector('button')?.click()); await flush();
-      await frame();
-      expect(document.activeElement).toBe(keyboard('r1'));
+      expect(host.querySelector('.nl-placed')).toBeNull();
+    });
+
+    it('marks as seen only what stands under Done, as it was shown, and says it when the app holds it back', async () => {
+      const rowsNow = [withReport(running, 'done', 'Done: the build', 6), withReport({ ...running, id: 'a1' }, 'needs_human', 'Needs you: Which way?', 4), withReport(ended, 'needs_human', 'Needs you: the key is gone', 7),
+        { ...running, id: 'p1', harness: { ...tracked, state: 'waiting' as const, attention: { kind: 'permission' as const, text: 'Bash?', since: 5 } } }];
+      vi.mocked(harnessApi.list).mockResolvedValue(rowsNow);
+      cockpitReads(cockpitOf({ ...own, by: 'a1' }, { id: 'prompt:p1', title: 'Asks', kind: 'answer_prompt', derived: 'prompt', where: { session: 'p1' }, since: 5 }));
+      await start(); await open();
+      const refusal = 'Held: you came back by a notification';
+      vi.mocked(harnessApi.ack).mockRejectedValue(refusal);
+      await act(async () => byTextIn(needsBox()!, 'Mark all seen').click()); await flush();
+      expect(needsBox()!.querySelector('[role="alert"]')!.textContent).toContain(refusal);
+      expect(needsBox()!.querySelectorAll('[data-done]')).toHaveLength(1);
+      vi.mocked(harnessApi.ack).mockClear(); vi.mocked(harnessApi.ack).mockResolvedValue();
+      await act(async () => byTextIn(needsBox()!, 'Mark all seen').click()); await flush();
+      // Never a request, a prompt, or the open report of a session that ended
+      expect(vi.mocked(harnessApi.ack).mock.calls).toEqual([['r1', 6]]);
+      expect(needsBox()!.querySelector('[role="alert"]')).toBeNull();
+    });
+
+    it('stays on screen at zero and after a read that failed, and never says then that nothing needs the person', async () => {
+      vi.mocked(harnessApi.list).mockResolvedValue([running]);
+      cockpitReads(cockpitOf());
+      await start();
+      expect(needsButton().textContent).toBe('0 need you');
+      expect(needsButton().classList.contains('needs')).toBe(false);
+      await open();
+      expect(needsBox()!.textContent).toContain('Nothing needs you.');
+      vi.mocked(harnessApi.cockpit).mockRejectedValue(new Error('Harness service unavailable'));
+      await act(async () => { document.dispatchEvent(new Event('visibilitychange')); }); await flush();
+      expect(needsButton().textContent).toBe('could not be read');
+      expect(needsBox()!.querySelector('[role="alert"]')!.textContent).toContain('could not be read');
+      expect(needsBox()!.textContent).not.toContain('Nothing needs you');
+    });
+
+    // The number is made of two reads: the cockpit's alone says nothing of the sessions
+    it('names no number while the session list has not answered, and says so when it could not be read', async () => {
+      cockpitReads(cockpitOf());
+      let answer: (rows: Hosted[]) => void = () => {};
+      vi.mocked(harnessApi.list).mockReturnValue(new Promise(resolve => { answer = resolve; }));
+      await start(); await open();
+      expect(needsButton().textContent).toBe('reading…');
+      expect(needsBox()!.textContent).toContain('Reading…');
+      expect(needsBox()!.textContent).not.toContain('Nothing needs you');
+      const again = async () => { await act(async () => window.dispatchEvent(new Event('focus'))); await flush(); };
+      vi.mocked(harnessApi.list).mockRejectedValue(new Error('The session list did not answer'));
+      await again();
+      expect(needsButton().textContent).toBe('could not be read');
+      expect(needsBox()!.querySelector('[role="alert"]')!.textContent).toContain('The session list did not answer');
+      expect(needsBox()!.textContent).not.toContain('Nothing needs you');
+      vi.mocked(harnessApi.list).mockResolvedValue([running]);
+      await again();
+      expect(needsButton().textContent).toBe('0 need you');
+      expect(needsBox()!.textContent).toContain('Nothing needs you.');
+      // Failed after a good one: the rows stay, and are not said to be as of now
+      vi.mocked(harnessApi.list).mockResolvedValue([withReport(running, 'done', 'Done: the build')]);
+      await again();
+      vi.mocked(harnessApi.list).mockRejectedValue(new Error('The session list did not answer'));
+      await again();
+      expect(needsButton().textContent).toBe('could not be read');
+      expect(needsBox()!.textContent).toContain('from the last good read');
+      expect(needsBox()!.querySelectorAll('[data-done]')).toHaveLength(1);
+      answer([]);
+    });
+
+    // Without the service's status the list is not even asked for
+    it('says it could not be read when the service gave no status, and takes no other failure of the page for one of the list', async () => {
+      cockpitReads(cockpitOf());
+      const good = await harnessApi.status();
+      vi.mocked(harnessApi.status).mockRejectedValue(new Error('No answer from the service'));
+      const again = async () => { await act(async () => window.dispatchEvent(new Event('focus'))); await flush(); };
+      await start(); await open();
+      expect(harnessApi.listSince).not.toHaveBeenCalled();
+      expect(needsButton().textContent).toBe('could not be read');
+      expect(needsBox()!.querySelector('[role="alert"]')!.textContent).toContain('No answer from the service');
+      vi.mocked(harnessApi.status).mockResolvedValue(good);
+      await again();
+      expect(needsButton().textContent).toBe('0 need you');
+      vi.mocked(harnessApi.status).mockRejectedValue(new Error('No answer from the service'));
+      await act(async () => window.dispatchEvent(new Event(HARNESS_PREFERENCES_CHANGED))); await flush();
+      expect(host.querySelector('.hs-list-body .hs-error')!.textContent).toContain('No answer from the service');
+      expect(needsButton().textContent).toBe('0 need you');
+    });
+
+    // The service cites the lead's report on its card, so the lead has no row of its own there
+    for (const [name, behind] of [['ended', { sessionEnded: true }], ['was typed in', { ownerTyped: 9 }]] as const) it(`counts a running lead whose question points at a worker that ${name}, and opens the lead`, async () => {
+      const lead = withReport({ ...running, id: 'l1', title: 'Lead' }, 'needs_human', 'Needs you: Which way?', 4);
+      vi.mocked(harnessApi.list).mockResolvedValue(name === 'ended' ? [lead] : [lead, running]);
+      cockpitReads(cockpitOf({ ...own, by: 'l1', where: { session: 'r1' }, live: { reportOpen: true }, ...behind } as CockpitAction));
+      await start();
+      expect(needsButton().textContent).toBe('1 needs you');
+      await open();
+      expect(drawn()).toEqual(['pr18-q2']);
+      await act(async () => byTextIn(needsBox()!, 'Open Lead').click()); await flush();
+      expect(needsBox()).toBeNull();
+      expect(host.querySelector('.hs-pane:not([hidden]) [data-terminal="l1"]')).not.toBeNull();
+    });
+
+    it('opens the terminal of a session that ended with its report open', async () => {
+      vi.mocked(harnessApi.list).mockResolvedValue([running, withReport(ended, 'needs_human', 'Needs you: the key is gone', 7)]);
+      cockpitReads(cockpitOf());
+      await start(); await open();
+      await act(async () => byTextIn(needsBox()!, 'Open its terminal').click()); await flush();
+      expect(host.querySelector('.hs-pane:not([hidden]) [data-terminal="e1"]')).not.toBeNull();
+    });
+
+    it('gives the Supervisor\'s own terminal the part it publishes under, so a bare id there is its own need', async () => {
+      const boss: Hosted = { ...running, id: 'sup1', started: 1, meta: { profile: 'claude', name: 'Supervisor', role: 'supervisor' } };
+      vi.mocked(harnessApi.list).mockResolvedValue([running, boss]);
+      cockpitReads(cockpitOf(decision));
+      await start();
       await act(async () => (host.querySelector('.hs-supervisor-open') as HTMLButtonElement).click()); await flush();
-      await frame();
-      expect(document.activeElement).toBe(keyboard('sup1'));
-    } finally { scroll.mockRestore(); }
+      expect(host.querySelector('[data-terminal="sup1"]')!.getAttribute('data-needs')).toBe('supervisor: supervisor/pr18-q2');
+    });
   });
 
   // Review 17589: the last good read may name a need that closed while the service could not be read
@@ -1792,7 +1946,7 @@ describe('Live workspace', () => {
     expect(needs()).toBe('');
     // A click on what was a link a moment ago opens nothing
     await act(async () => button('need link in r1').click()); await flush();
-    expect(host.querySelector('[data-terminal="sup1"]')).toBeNull();
+    expect(needsBox()).toBeNull();
     cockpitReads(cockpit);
     await readAgain();
     expect(needs()).toBe('r1: supervisor/pr18-q2');

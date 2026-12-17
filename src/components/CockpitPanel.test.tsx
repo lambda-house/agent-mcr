@@ -2,7 +2,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import CockpitPanel, { CLOSED_POLL_MS, OPEN_POLL_MS, READ_TIMEOUT_MS, SessionBoard, TARGET_MARK_MS, useCockpit } from './CockpitPanel';
+import CockpitPanel, { CLOSED_POLL_MS, OPEN_POLL_MS, READ_TIMEOUT_MS, SessionBoard, useCockpit } from './CockpitPanel';
 import { harnessApi, type Cockpit, type Hosted } from '../utils/harness';
 import { readFileSync } from 'node:fs';
 import { useReferenceLinks } from '../utils/referenceLinks';
@@ -32,15 +32,18 @@ const doc: Cockpit = {
   ],
 };
 
-// The panel as Live draws it: with the one shared read (MCR-219)
+// The panel with the one shared read (MCR-219), as a session's board: the Supervisor's cockpit shows no needs (MCR-568)
+const BOARD = { session: 'lead', below: 2 };
 function Panel({ active, ...rest }: Omit<Parameters<typeof CockpitPanel>[0], 'read'> & { active: boolean }) {
-  return <CockpitPanel read={useCockpit(active)} {...rest}/>;
+  return <CockpitPanel read={useCockpit(active)} scope={BOARD} {...rest}/>;
 }
 
 let root: Root; let host: HTMLDivElement;
 const flush = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); }); };
 const opened: string[] = [];
 const show = async () => { await act(async () => root.render(<Panel active hosted={hosted} label={label} onSession={id => opened.push(id)}/>)); await flush(); };
+// As over the Supervisor's terminal: no scope
+const cockpit = async () => { await act(async () => root.render(<Panel active scope={undefined} hosted={hosted} label={label} onSession={id => opened.push(id)}/>)); await flush(); };
 
 beforeEach(() => {
   vi.resetAllMocks(); opened.length = 0;
@@ -245,15 +248,25 @@ it('marks a track whose publisher ended and names its lead without a link', asyn
   expect(old.querySelector('.ck-session.gone')!.textContent).toBe('Old lead (ended)');
 });
 
-it('says so when nothing is published, and when the cockpit cannot be read', async () => {
+it('says so when no track is published, and when the cockpit cannot be read', async () => {
   vi.mocked(harnessApi.cockpit).mockResolvedValue({ ...doc, tracks: [], actions: [] });
-  await show();
-  expect(host.querySelector('.ck-empty')!.textContent).toContain('Nothing is published yet');
-  expect(host.querySelector('.ck-head')!.textContent).toContain('nothing needs you');
+  await cockpit();
+  expect(host.querySelector('.ck-empty')!.textContent).toContain('No track is published yet');
   act(() => root.unmount()); root = createRoot(host);
   vi.mocked(harnessApi.cockpit).mockRejectedValue('Unknown op cockpit');
-  await show();
+  await cockpit();
   expect(host.querySelector('[role="alert"]')!.textContent).toContain('could not be read');
+});
+
+// MCR-568: what needs the person stands in the "N need you" list, once
+it('shows the Supervisor\'s cockpit with its tracks only: no needs, no count of them, no mark on a track', async () => {
+  await cockpit();
+  expect([...host.querySelectorAll('.ck-body h3')].map(h => h.textContent)).toEqual(['Tracks']);
+  expect([...host.querySelectorAll('.ck-track')].map(t => t.getAttribute('data-track'))).toEqual(['store', 'gone']);
+  expect(host.querySelector('.ck-action')).toBeNull();
+  expect(host.querySelector('[data-group="unassigned"]')).toBeNull();
+  expect(host.textContent).not.toMatch(/needs? you/);
+  expect(host.textContent).not.toContain('Say the merge word');
 });
 
 it('does not say that nothing needs the person before it has read the cockpit, or when it cannot read it', async () => {
@@ -310,41 +323,6 @@ it('reads nothing while the window is hidden though Live is shown, and reads at 
     await act(async () => vi.advanceTimersByTimeAsync(OPEN_POLL_MS));
     expect(harnessApi.cockpit).toHaveBeenCalledTimes(4);
   } finally { vi.useRealTimers(); delete (document as unknown as { hidden?: boolean }).hidden; }
-});
-
-// Review 17589: the caller holds the terminals back while a link's card has the keyboard
-it('says when the card of a link no longer keeps the keyboard: it lost it, it went with its need, or it never came', async () => {
-  const need = { id: 'pr18-q2', title: 'Which way?', kind: 'decision' as const, by: 'supervisor', where: { session: 'b1' }, options: ['A', 'B'], risk: 'reversible' as const, need: true, updated: 3 };
-  vi.mocked(harnessApi.cockpit).mockResolvedValue({ ...doc, actions: [need] });
-  const scroll = vi.spyOn(HTMLElement.prototype, 'scrollIntoView').mockImplementation(() => {});
-  let left = 0;
-  const ask = async (at: number, key = 'supervisor/pr18-q2') => { await act(async () => root.render(<Panel active hosted={hosted} label={label} onSession={() => {}} focus={{ key, at }} onCardLeft={() => { left++; }}/>)); await flush(); };
-  try {
-    await show();
-    await ask(1);
-    const card = host.querySelector<HTMLElement>('[data-need="supervisor/pr18-q2"]')!;
-    expect(document.activeElement).toBe(card);
-    expect(left).toBe(0);
-    // It lost the keyboard
-    await act(async () => { card.blur(); });
-    expect(left).toBe(1);
-    // It went with its need while it had the keyboard
-    await ask(2);
-    expect(document.activeElement).toBe(host.querySelector('[data-need="supervisor/pr18-q2"]'));
-    expect(left).toBe(1);
-    vi.mocked(harnessApi.cockpit).mockResolvedValue({ ...doc, actions: [] });
-    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); }); await flush();
-    expect(host.querySelector('[data-need="supervisor/pr18-q2"]')).toBeNull();
-    expect(left).toBe(2);
-    // It never came: the wait lapses
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    try {
-      await act(async () => root.render(<Panel active hosted={hosted} label={label} onSession={() => {}} focus={{ key: 'supervisor/gone-1', at: 3 }} onCardLeft={() => { left++; }}/>));
-      expect(left).toBe(2);
-      await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
-      expect(left).toBe(3);
-    } finally { vi.useRealTimers(); }
-  } finally { scroll.mockRestore(); }
 });
 
 it('names a session the service says runs, and the list has not shown yet, without calling it ended', async () => {
@@ -590,55 +568,6 @@ it('shows the action form of needs: buttons for a plain one, none for a guarded 
   // A click names the need by its ids and stamp, as for an action
   await act(async () => ([...host.querySelectorAll('[data-action="branch"] .ck-choices button.ck-do')][1] as HTMLButtonElement).click()); await flush();
   expect(vi.mocked(harnessApi.cockpitAct).mock.calls).toEqual([['b1', 'branch', 11, 'choose', 1]]);
-});
-
-// MCR-219: a need link in a terminal asks the panel for that need's card
-it('opens a need\'s card from a link: unfolds its publisher, scrolls to it, focuses and marks it, and answers nothing', async () => {
-  const many = Array.from({ length: 5 }, (_, i) => ({ id: `fix-${i}`, title: `Fix ${i}`, kind: 'decision' as const, by: 'b1', where: { session: 'b1' }, options: ['Yes', 'No'], risk: 'reversible' as const, need: true, updated: i + 1 }));
-  vi.mocked(harnessApi.cockpit).mockResolvedValue({ ...doc, actions: many });
-  await show();
-  // Folded: the fifth is not drawn
-  expect(host.querySelector('[data-need="b1/fix-4"]')).toBeNull();
-  const scrolled: string[] = [];
-  const scroll = vi.spyOn(HTMLElement.prototype, 'scrollIntoView').mockImplementation(function (this: HTMLElement) { scrolled.push(this.dataset.need ?? ''); });
-  let served = 0;
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-  try {
-    await act(async () => root.render(<Panel active hosted={hosted} label={label} onSession={id => opened.push(id)} focus={{ key: 'b1/fix-4', at: 1 }} onFocused={() => { served++; }}/>));
-    const card = host.querySelector<HTMLElement>('[data-need="b1/fix-4"]')!;
-    expect(card).not.toBeNull();
-    expect(scrolled).toEqual(['b1/fix-4']);
-    expect(document.activeElement).toBe(card);
-    expect(card.classList.contains('ck-target')).toBe(true);
-    expect(served).toBe(1);
-    // Marked for a moment only
-    await act(async () => { await vi.advanceTimersByTimeAsync(TARGET_MARK_MS); });
-    expect(card.classList.contains('ck-target')).toBe(false);
-  } finally { vi.useRealTimers(); scroll.mockRestore(); }
-  // Nothing was answered, placed or opened for it
-  expect(harnessApi.cockpitAct).not.toHaveBeenCalled();
-  expect(opened).toEqual([]);
-});
-
-it('waits for the card while the cockpit is collapsed and the need is not read yet', async () => {
-  const need = { id: 'pr18-q2', title: 'Which way?', kind: 'decision' as const, by: 'supervisor', where: { session: 'b1' }, options: ['A', 'B'], risk: 'reversible' as const, need: true, updated: 3 };
-  localStorage.setItem('hs-cockpit-closed', '1');
-  vi.mocked(harnessApi.cockpit).mockResolvedValue({ ...doc, actions: [] });
-  const scroll = vi.spyOn(HTMLElement.prototype, 'scrollIntoView').mockImplementation(() => {});
-  // A Live view that uncollapses the panel when asked for a card, as LiveWorkspace does
-  function Opening({ focus }: { focus: { key: string; at: number } | null }) {
-    const read = useCockpit(true);
-    return <><button aria-label="open it" onClick={read.open}/><CockpitPanel read={read} hosted={hosted} label={label} onSession={() => {}} focus={focus}/></>;
-  }
-  try {
-    await act(async () => root.render(<Opening focus={{ key: 'supervisor/pr18-q2', at: 1 }}/>)); await flush();
-    expect(scroll).not.toHaveBeenCalled();
-    // Opened, and the next read brings the need: the card is scrolled to then
-    vi.mocked(harnessApi.cockpit).mockResolvedValue({ ...doc, actions: [need] });
-    await act(async () => (host.querySelector('button[aria-label="open it"]') as HTMLButtonElement).click()); await flush();
-    expect(host.querySelector('[data-need="supervisor/pr18-q2"]')!.classList.contains('ck-target')).toBe(true);
-    expect(scroll).toHaveBeenCalledTimes(1);
-  } finally { scroll.mockRestore(); }
 });
 
 it('draws a session\'s board from its own read, without the prompt in that session, and nothing when it holds nothing else', async () => {

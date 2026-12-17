@@ -5,7 +5,7 @@ import { harnessApi, shortPath, type Hosted } from '../utils/harness';
 import { referenceLinksApi, type ReferenceRead, type RemoteSuggestion } from '../utils/referenceLinks';
 import { referenceFor, type FolderRepo, type JiraSite, type ReferenceSettings, type RepoKind } from '../utils/terminalLinks';
 
-export const LINKS_DESCRIPTION = 'Agents name a ticket as MCR-417, a pull request as #88 and a commit by its hash. Name your Jira site and each folder\'s repository here, and those are links in a session\'s terminal: a click opens the address in your browser. In the cockpit a link asks first, and one to a Jira site named here asks without the stronger warning, except on a page where you sign in, grant access or change an account. Agent MCR sends nothing to these sites and keeps no key for them. Agents see the forms with whoami.';
+export const LINKS_DESCRIPTION = 'Agents name a ticket as MCR-417, a pull request as #88 and a commit by its hash. Name your Jira site and each folder\'s repository here, and those are links in a session\'s terminal: a click opens the address in your browser. In the cockpit and the list of what needs you a link asks first, and one to a Jira site named here asks without the stronger warning, except on a page where you sign in, grant access or change an account. Agent MCR sends nothing to these sites and keeps no key for them. Agents see the forms with whoami.';
 
 const KINDS: { kind: RepoKind; label: string }[] = [{ kind: 'github', label: 'GitHub' }, { kind: 'gitlab', label: 'GitLab' }];
 
