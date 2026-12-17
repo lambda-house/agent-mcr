@@ -237,6 +237,11 @@ export interface Hosted {
   /** From the service: an agent session that ended at once because its program was not found (MCR-281) */
   missingAgent?: string;
   harness?: Tracked; openTasks?: number;
+  /**
+   * From the service: the operator can let this Claude session pass automatic approval review to its Codex
+   * executors (`open`), or it has that (`held`); absent where it is refused (MCR-548)
+   */
+  reviewGrant?: 'open' | 'held';
   /** Messages from other sessions it hasn't read yet */
   unread?: number;
   /** Live sessions it exchanged messages with in the last day (ids) */
@@ -931,6 +936,8 @@ export const harnessApi = {
   spawn: (profile: string, cwd: string, cols: number, rows: number, resume?: string, supervisor?: string, plan?: boolean, agent?: string, onBranch?: OnBranch) => invoke<Hosted>('harness_spawn', { profile, cwd, cols, rows, resume, supervisor: supervisor ?? null, ...(plan === undefined ? {} : { plan }), ...(agent ? { agent } : {}), ...(onBranch ? { branch: onBranch.branch, ...(onBranch.base ? { base: onBranch.base } : {}) } : {}) }),
   /** Connect a session to a supervising one (asked in a native dialog; null when the person said no), or detach it */
   bind: (id: string, supervisor: string | null) => invoke<Hosted | null>('harness_bind', { id, supervisor }),
+  /** Grant (or withdraw) automatic approval review for the Codex executors a session starts: asked in a native dialog; null when the person said no */
+  reviewGrant: (id: string, grant: boolean) => invoke<object | null>('harness_review_grant', { id, grant }),
   /** The hosted supervisor session: the running one, or a new one */
   /** The person has read the notice; resolves to the notice as it is afterwards (one the service still has to say stays) */
   storeNoticeSeen: () => invoke<StoreNotice | null>('harness_store_notice_seen'),
