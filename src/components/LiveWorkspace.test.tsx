@@ -1846,6 +1846,86 @@ describe('Live workspace', () => {
       expect(needsBox()!.querySelector('[role="alert"]')!.textContent).toContain('could not be read');
       expect(needsBox()!.textContent).not.toContain('Nothing needs you');
     });
+
+    // The number is made of two reads: the cockpit's alone says nothing of the sessions
+    it('names no number while the session list has not answered, and says so when it could not be read', async () => {
+      cockpitReads(cockpitOf());
+      let answer: (rows: Hosted[]) => void = () => {};
+      vi.mocked(harnessApi.list).mockReturnValue(new Promise(resolve => { answer = resolve; }));
+      await start(); await open();
+      expect(needsButton().textContent).toBe('reading…');
+      expect(needsBox()!.textContent).toContain('Reading…');
+      expect(needsBox()!.textContent).not.toContain('Nothing needs you');
+      const again = async () => { await act(async () => window.dispatchEvent(new Event('focus'))); await flush(); };
+      vi.mocked(harnessApi.list).mockRejectedValue(new Error('The session list did not answer'));
+      await again();
+      expect(needsButton().textContent).toBe('could not be read');
+      expect(needsBox()!.querySelector('[role="alert"]')!.textContent).toContain('The session list did not answer');
+      expect(needsBox()!.textContent).not.toContain('Nothing needs you');
+      vi.mocked(harnessApi.list).mockResolvedValue([running]);
+      await again();
+      expect(needsButton().textContent).toBe('0 need you');
+      expect(needsBox()!.textContent).toContain('Nothing needs you.');
+      // Failed after a good one: the rows stay, and are not said to be as of now
+      vi.mocked(harnessApi.list).mockResolvedValue([withReport(running, 'done', 'Done: the build')]);
+      await again();
+      vi.mocked(harnessApi.list).mockRejectedValue(new Error('The session list did not answer'));
+      await again();
+      expect(needsButton().textContent).toBe('could not be read');
+      expect(needsBox()!.textContent).toContain('from the last good read');
+      expect(needsBox()!.querySelectorAll('[data-done]')).toHaveLength(1);
+      answer([]);
+    });
+
+    // Without the service's status the list is not even asked for
+    it('says it could not be read when the service gave no status, and takes no other failure of the page for one of the list', async () => {
+      cockpitReads(cockpitOf());
+      const good = await harnessApi.status();
+      vi.mocked(harnessApi.status).mockRejectedValue(new Error('No answer from the service'));
+      const again = async () => { await act(async () => window.dispatchEvent(new Event('focus'))); await flush(); };
+      await start(); await open();
+      expect(harnessApi.listSince).not.toHaveBeenCalled();
+      expect(needsButton().textContent).toBe('could not be read');
+      expect(needsBox()!.querySelector('[role="alert"]')!.textContent).toContain('No answer from the service');
+      vi.mocked(harnessApi.status).mockResolvedValue(good);
+      await again();
+      expect(needsButton().textContent).toBe('0 need you');
+      vi.mocked(harnessApi.status).mockRejectedValue(new Error('No answer from the service'));
+      await act(async () => window.dispatchEvent(new Event(HARNESS_PREFERENCES_CHANGED))); await flush();
+      expect(host.querySelector('.hs-list-body .hs-error')!.textContent).toContain('No answer from the service');
+      expect(needsButton().textContent).toBe('0 need you');
+    });
+
+    // The service cites the lead's report on its card, so the lead has no row of its own there
+    for (const [name, behind] of [['ended', { sessionEnded: true }], ['was typed in', { ownerTyped: 9 }]] as const) it(`counts a running lead whose question points at a worker that ${name}, and opens the lead`, async () => {
+      const lead = withReport({ ...running, id: 'l1', title: 'Lead' }, 'needs_human', 'Needs you: Which way?', 4);
+      vi.mocked(harnessApi.list).mockResolvedValue(name === 'ended' ? [lead] : [lead, running]);
+      cockpitReads(cockpitOf({ ...own, by: 'l1', where: { session: 'r1' }, live: { reportOpen: true }, ...behind } as CockpitAction));
+      await start();
+      expect(needsButton().textContent).toBe('1 needs you');
+      await open();
+      expect(drawn()).toEqual(['pr18-q2']);
+      await act(async () => byTextIn(needsBox()!, 'Open Lead').click()); await flush();
+      expect(needsBox()).toBeNull();
+      expect(host.querySelector('.hs-pane:not([hidden]) [data-terminal="l1"]')).not.toBeNull();
+    });
+
+    it('opens the terminal of a session that ended with its report open', async () => {
+      vi.mocked(harnessApi.list).mockResolvedValue([running, withReport(ended, 'needs_human', 'Needs you: the key is gone', 7)]);
+      cockpitReads(cockpitOf());
+      await start(); await open();
+      await act(async () => byTextIn(needsBox()!, 'Open its terminal').click()); await flush();
+      expect(host.querySelector('.hs-pane:not([hidden]) [data-terminal="e1"]')).not.toBeNull();
+    });
+
+    it('gives the Supervisor\'s own terminal the part it publishes under, so a bare id there is its own need', async () => {
+      const boss: Hosted = { ...running, id: 'sup1', started: 1, meta: { profile: 'claude', name: 'Supervisor', role: 'supervisor' } };
+      vi.mocked(harnessApi.list).mockResolvedValue([running, boss]);
+      cockpitReads(cockpitOf(decision));
+      await start();
+      await act(async () => (host.querySelector('.hs-supervisor-open') as HTMLButtonElement).click()); await flush();
+      expect(host.querySelector('[data-terminal="sup1"]')!.getAttribute('data-needs')).toBe('supervisor: supervisor/pr18-q2');
+    });
   });
 
   // Review 17589: the last good read may name a need that closed while the service could not be read

@@ -32,6 +32,8 @@ export interface Need {
   word: ActionWord;
   /** The ended session whose open report this row holds: a row of its own, or the card of the need that asks the same */
   ended?: Hosted;
+  /** The running session whose report is still open though its card is behind: the answer is its own to take, so the row leads back to it */
+  asker?: Hosted;
 }
 
 export interface NeedsList {
@@ -47,7 +49,7 @@ export interface NeedsList {
 export const markText = (text: string) => text.replace(/^(Needs you|Done): /, '');
 
 /**
- * The published card that asks what an ended session's open report asks, or
+ * The published card that asks what a session's open report asks, or
  * none. Its own, and in the same words: a need asked with a report carries the
  * report's text as its question. Any other card is another question, and its
  * report keeps a row of its own, or one of the two would go unread.
@@ -58,47 +60,96 @@ function cardOf(h: Hosted, published: CockpitAction[]): CockpitAction | undefine
   return same.find(a => a.live?.reportOpen) ?? same[0];
 }
 
+/**
+ * Running sessions whose open report a counted card of another kind stands for:
+ * one that cites it (`reportOpen`), by the session itself or by one above it,
+ * in words of its own. The page is not told whose report a card cites, so a
+ * card speaks only where no other session could be meant; in doubt each report
+ * gets a row, as one row too many is seen and one too few is not.
+ */
+function spokenFor(counted: CockpitAction[], open: Hosted[], byWords: ReadonlySet<CockpitAction>, byId: ReadonlyMap<string, Hosted>): Set<Hosted> {
+  const above = (h: Hosted) => {
+    const up = new Set<string>();
+    for (let id = h.harness?.supervisor; id && !up.has(id); id = byId.get(id)?.harness?.supervisor) up.add(id);
+    return up;
+  };
+  const spoken = new Set<Hosted>();
+  for (const a of counted) {
+    if (a.derived || !a.live?.reportOpen) continue;
+    const could = open.filter(h => !spoken.has(h) && (a.by === ROOT_PART || a.by === h.id || above(h).has(a.by ?? '')));
+    const cites = Math.max(1, a.source?.filter(s => /^r[0-9a-z]+$/.test(s)).length ?? 0) - (byWords.has(a) ? 1 : 0);
+    if (could.length <= cites) could.forEach(h => spoken.add(h));
+  }
+  return spoken;
+}
+
+/**
+ * What counts follows from the sessions' own marks: every session whose mark
+ * is at `act` has at least one counted row. The cockpit's rows are taken first;
+ * a mark none of them speaks for brings its card back, or gets a row of its own.
+ */
 export function needsList(cockpit: Cockpit | null, hosted: Hosted[]): NeedsList {
   const root = hosted.find(h => !h.exit && isSupervisor(h))?.id;
   const about = (a: CockpitAction) => { const id = a.where?.session || a.by; return id === ROOT_PART ? root : id; };
   const byId = new Map(hosted.map(h => [h.id, h]));
   const published = cockpit?.actions ?? [];
-  // Whose state the harness has put into a row already: that session's own mark says the same once more
-  const seen = new Set(published.filter(a => harnessSaw(a) && stillAwaits(a)).map(about));
+  const counted = published.filter(stillAwaits);
+  // Whose state the harness has put into a counted row already: that session's own mark says the same once more
+  const seen = new Set(counted.filter(harnessSaw).map(about));
+  const prompted = new Set(counted.filter(a => a.derived === 'prompt' || a.live?.prompt).map(about));
+  const reported = new Set(counted.filter(a => a.derived === 'report' || a.live?.report).map(about));
 
-  const ended = new Map<CockpitAction, Hosted>();
-  // An ended session's report and the card that asks the same: one row, at the place of the first of the two
+  // The card that holds a session's open report: one session each, also for two that published under the Supervisor's key
+  const holds = new Map<CockpitAction, Hosted>();
+  // A report's own row and the card that asks the same and no longer ranks by itself: one row, at the place of the first of the two
   const card = new Map<CockpitAction, CockpitAction>();
   const marks: CockpitAction[] = [];
+  const row = (h: Hosted, over: Pick<CockpitAction, 'title' | 'kind' | 'derived'>): CockpitAction => {
+    const { since, text } = h.harness!.attention!;
+    return { id: `mark:${h.id}`, where: { session: h.id }, since, detail: markText(text), ...over };
+  };
+  const needsYou = (h: Hosted) => row(h, { title: 'It needs you', kind: 'report', derived: 'report' });
+  const open: Hosted[] = [];
   for (const h of hosted) {
     if (attentionLevel(h) !== 'act') continue;
     const { kind, report, since, text, untaken } = h.harness!.attention!;
     if (h.exit) {
-      const row: CockpitAction = { id: `report:${h.id}:${since}`, title: 'It ended with an open report for you', kind: 'report', derived: 'report', where: { session: h.id }, since, detail: markText(text) };
-      const same = cardOf(h, published.filter(a => !ended.has(a)));
-      if (same) card.set(row, same);
-      ended.set(same ?? row, h);
-      marks.push(row);
-      continue;
+      const own = { ...row(h, { title: 'It ended with an open report for you', kind: 'report', derived: 'report' }), id: `report:${h.id}:${since}` };
+      const same = cardOf(h, published.filter(a => !holds.has(a)));
+      if (same) card.set(own, same); else open.push(h);
+      holds.set(same ?? own, h);
+      marks.push(own);
+    } else if (kind === 'permission') {
+      if (!prompted.has(h.id)) marks.push({ ...row(h, { title: 'It asks for your answer in its terminal', kind: 'answer_prompt', derived: 'prompt' }), detail: text });
+    } else if (report) {
+      if (reported.has(h.id)) continue;
+      const free = published.filter(a => !holds.has(a));
+      const same = cardOf(h, free.filter(stillAwaits)) ?? cardOf(h, free);
+      if (!same) { open.push(h); continue; }
+      holds.set(same, h);
+      if (!stillAwaits(same)) { const own = needsYou(h); card.set(own, same); marks.push(own); }
+    // A notice that was not taken and a foreign conversation have no row in the cockpit; the other marks have theirs
+    } else if (!seen.has(h.id) || untaken || h.harness!.foreign) {
+      marks.push(row(h, { title: 'It needs a look in its terminal', kind: 'human_wait', derived: 'report' }));
     }
-    // The cockpit has a running session's prompt and report, also cited by what it published. Without a read the mark is all there is
-    if (cockpit && (kind === 'permission' || report)) continue;
-    // Nothing in the cockpit stands for a notice that was not taken or a foreign conversation; the other marks have their row
-    if (seen.has(h.id) && !untaken && !h.harness!.foreign) continue;
-    marks.push(kind === 'permission'
-      ? { id: `mark:${h.id}`, title: 'It asks for your answer in its terminal', kind: 'answer_prompt', derived: 'prompt', where: { session: h.id }, since, detail: text }
-      : { id: `mark:${h.id}`, title: report ? 'It needs you' : 'It needs a look in its terminal', kind: report ? 'report' : 'human_wait', derived: 'report', where: { session: h.id }, since, detail: markText(text) });
   }
+  const spoken = spokenFor(counted, open, new Set(holds.keys()), byId);
+  for (const h of open) if (!h.exit && !spoken.has(h)) marks.push(needsYou(h));
+
   // A prompt's row names no reason of its own: what the agent asks is on the session's mark
   const reason = (a: CockpitAction): CockpitAction => {
     const mark = a.derived === 'prompt' && !a.detail ? byId.get(about(a) ?? '')?.harness?.attention : null;
     return mark?.kind === 'permission' ? { ...a, detail: mark.text } : a;
   };
   const ranked = [...new Set(needsYouRows({ actions: [...published, ...marks] } as Cockpit).map(a => card.get(a) ?? a))];
-  // A card that is behind still waits for the operator while it holds a report that was not seen
-  const waits = (a: CockpitAction) => stillAwaits(a) || ended.has(a);
+  // A card that is behind still waits for the operator while it holds an open report
+  const waits = (a: CockpitAction) => stillAwaits(a) || holds.has(a);
+  const held = (a: CockpitAction): Pick<Need, 'ended' | 'asker'> => {
+    const h = holds.get(a);
+    return !h ? {} : h.exit ? { ended: h } : stillAwaits(a) ? {} : { asker: h };
+  };
   return {
-    needs: ranked.filter(waits).map(a => ({ action: reason(a), word: actionWord(a), ...(ended.has(a) ? { ended: ended.get(a) } : {}) })),
+    needs: ranked.filter(waits).map(a => ({ action: reason(a), word: actionWord(a), ...held(a) })),
     behind: ranked.filter(a => !waits(a)),
     done: hosted.filter(h => attentionLevel(h) === 'notice').sort((a, b) => b.harness!.attention!.since - a.harness!.attention!.since || a.id.localeCompare(b.id)),
   };

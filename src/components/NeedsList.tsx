@@ -1,7 +1,8 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { Button, Notice } from '@lambda-house/ui';
-import { ActionRow } from './CockpitPanel';
+import { ActionRow, holdRepeatedEnter } from './CockpitPanel';
+import { useSettleGuard } from './useSettleGuard';
 import { formatAge } from '../utils/agent';
 import { foldRows, named } from '../utils/cockpit';
 import { markText, type Need, type NeedsList as Needs } from '../utils/needs';
@@ -15,15 +16,13 @@ import type { Cockpit, CockpitAction, Hosted } from '../utils/harness';
  * Nothing here needs a Supervisor or the supervision flag.
  */
 
-/** The shared read as the button and the list tell it: "nothing needs you" is a claim, made only after a good read. */
+/** The reads as the button and the list tell them: "nothing needs you" is a claim, made only after a good read of both. `cockpit` is null until the cockpit and the session list have answered; `error` is the failure of either. */
 export interface NeedsRead { cockpit: Cockpit | null; error: string }
 
 /** How long a card opened from a link stays marked (MCR-219) */
 export const TARGET_MARK_MS = 2500;
 /** How long a click on a link waits for its card to be drawn */
-const TARGET_WAIT_MS = 5000;
-/** A mouse click this soon after rows came, went or moved is dropped: it was aimed at what stood there before */
-export const SETTLE_MS = 500;
+export const TARGET_WAIT_MS = 5000;
 
 const count = (n: number) => `${n} need${n === 1 ? 's' : ''} you`;
 
@@ -53,6 +52,7 @@ function DoneRow({ h, name, onOpen }: { h: Hosted; name: string; onOpen: (id: st
           <span className="nl-session">{name}</span> <strong>{report ? 'Done' : 'Notice'}</strong>
         </button>
         {h.exit && <span className="ck-live answered">ended</span>}
+        {h.exit && <Button variant="ghost" size="xs" className="ck-do quiet" aria-label={`Open the terminal of ${name}`} onClick={() => onOpen(h.id)}>Open its terminal</Button>}
         <span className="ck-age">{formatAge(since)}</span>
       </div>
       <p className={whole ? 'ck-fact' : 'ck-fact nl-cut'}>{markText(text)}</p>
@@ -129,6 +129,12 @@ export default function NeedsList({ list, read, hosted, label, anchor, focus, on
     had.current = !!box.current?.contains(document.activeElement);
   });
 
+  // A button names its own row's action, so a click cannot reach another's text; but a read may put another row under
+  // the pointer just before the press, and that press was not meant for it
+  const { moved, onPointerDownCapture, onClickCapture } = useSettleGuard(box);
+  // The session's terminal takes the keyboard next: an Enter that is still down must not reach what it asks there
+  const openSession = (id: string) => { holdRepeatedEnter(); onOpen(id); };
+
   const [unfolded, setUnfolded] = useState<ReadonlySet<string>>(new Set());
   const unfold = (by: string) => setUnfolded(u => (u.has(by) ? u : new Set([...u, by])));
   const [pending, setPending] = useState<{ key: string; at: number } | null>(null);
@@ -150,6 +156,7 @@ export default function NeedsList({ list, read, hosted, label, anchor, focus, on
     setPending(null);
     setTarget(pending);
     card.scrollIntoView?.({ block: 'nearest' });
+    moved();
     card.focus({ preventScroll: true });
   });
   useEffect(() => {
@@ -157,13 +164,6 @@ export default function NeedsList({ list, read, hosted, label, anchor, focus, on
     const clear = setTimeout(() => setTarget(null), TARGET_MARK_MS);
     return () => clearTimeout(clear);
   }, [target]);
-
-  // What stands where. A button names its own row's action, so a click cannot reach another's text; but a read may
-  // put another row under the pointer just before the press, and that press was not meant for it
-  const standing = useMemo(() => [read.error ? '!' : '', ...[...needs, ...behind.map((action): Pick<Need, 'action' | 'ended'> => ({ action }))].map(({ action: a, ended }) => `${keyOf(a)}:${a.live?.prompt ? 1 : 0}:${ended ? 1 : 0}`), ...done.map(h => `${h.id}:${h.harness!.attention!.since}`)].join(' '), [read.error, needs, behind, done]);
-  const stood = useRef(standing);
-  const moved = useRef(0);
-  useLayoutEffect(() => { if (stood.current !== standing) { stood.current = standing; moved.current = Date.now(); } }, [standing]);
 
   const [said, setSaid] = useState('');
   const [busy, setBusy] = useState(false);
@@ -177,23 +177,32 @@ export default function NeedsList({ list, read, hosted, label, anchor, focus, on
       .finally(() => { if (alive.current) setBusy(false); });
   };
 
-  // A card that holds an ended session's report never folds away, as no row of the harness's own does
-  const { shown, folded } = foldRows(needs.filter(n => !n.ended).map(n => n.action), unfolded);
+  // A card that holds an open report never folds away, as no row of the harness's own does
+  const holds = (n: Need) => !!(n.ended || n.asker);
+  const { shown, folded } = foldRows(needs.filter(n => !holds(n)).map(n => n.action), unfolded);
   const open = new Set(shown);
   const row = (a: CockpitAction, n?: Need) => (
-    <ActionRow key={keyOf(a)} action={a} cockpit={cockpit} hosted={hosted} label={label} onSession={onOpen} onPlaced={onPlaced} target={target?.key ?? null} inList={n}>
-      {n?.ended && <p className="ck-buttons"><Button variant="ghost" size="xs" wrap className="ck-do quiet" disabled={busy} onClick={() => seen([n.ended!])}>Mark as seen</Button></p>}
+    <ActionRow key={keyOf(a)} action={a} cockpit={cockpit} hosted={hosted} label={label} onSession={openSession} onPlaced={onPlaced} target={target?.key ?? null} inList={n}>
+      {n?.ended && <p className="ck-buttons">
+        <Button variant="ghost" size="xs" wrap className="ck-do quiet" disabled={busy} onClick={() => seen([n.ended!])}>Mark as seen</Button>
+        <Button variant="ghost" size="xs" wrap className="ck-do quiet" aria-label={`Open the terminal of ${label(n.ended)}`} onClick={() => openSession(n.ended!.id)}>Open its terminal</Button>
+      </p>}
+      {n?.asker && <>
+        <p className="ck-fact">{label(n.asker)} still has this report open. This row goes once you answer in its terminal.</p>
+        <p className="ck-buttons"><Button variant="ghost" size="xs" wrap className="ck-do quiet" onClick={() => openSession(n.asker!.id)}>Open {label(n.asker)}</Button></p>
+      </>}
     </ActionRow>
   );
   return createPortal(
     <div ref={box} className="nl-list session-cockpit" role="dialog" aria-label="What needs you" tabIndex={-1} style={{ left: at.left, top: at.top, maxHeight: `calc(100vh - ${at.top + 8}px)` }}
-      onClickCapture={e => { if (e.detail > 0 && e.currentTarget.contains(e.target as Node) && Date.now() - moved.current < SETTLE_MS) { e.preventDefault(); e.stopPropagation(); } }}>
-      {read.error && <div className="nl-notice"><Notice tone="danger" title="What needs you could not be read">{read.error}{read.cockpit && needs.length > 0 ? '. The rows here are from the last good read.' : ''}</Notice></div>}
+      onPointerDownCapture={onPointerDownCapture} onClickCapture={onClickCapture}
+      onKeyDownCapture={e => { if (e.repeat && e.key === 'Enter' && e.target instanceof Element && e.target.closest('.nl-open')) e.preventDefault(); }}>
+      {read.error && <div className="nl-notice"><Notice tone="danger" title="What needs you could not be read">{read.error}{needs.length + behind.length + done.length > 0 ? '. The rows here are from the last good read.' : ''}</Notice></div>}
       {said && <div className="nl-notice"><Notice tone="danger" title="Not marked as seen">{said}</Notice></div>}
       <section aria-label="Needs you">
         <h3>Needs you{needs.length > 0 && ` · ${needs.length}`}</h3>
         {!needs.length && !read.error && <p className="ck-empty">{read.cockpit ? 'Nothing needs you.' : 'Reading…'}</p>}
-        <ul className="ck-actions">{needs.filter(n => n.ended || open.has(n.action)).map(n => row(n.action, n))}</ul>
+        <ul className="ck-actions">{needs.filter(n => holds(n) || open.has(n.action)).map(n => row(n.action, n))}</ul>
         {[...folded].map(([by, n]) => <Button key={by} variant="ghost" size="xs" wrap className="ck-do quiet ck-more" onClick={() => unfold(by)}>{n} more from {named(by, cockpit, hosted, label).name}</Button>)}
       </section>
       {behind.length > 0 && <section aria-label="Answered or ended since">
@@ -202,7 +211,7 @@ export default function NeedsList({ list, read, hosted, label, anchor, focus, on
       </section>}
       {done.length > 0 && <section aria-label="Done">
         <h3 className="nl-done">Done · {done.length}<Button variant="ghost" size="xs" disabled={busy} onClick={() => seen(done)}>Mark all seen</Button></h3>
-        <ul className="ck-actions">{done.map(h => <DoneRow key={`${h.id}:${h.harness!.attention!.since}`} h={h} name={label(h)} onOpen={onOpen}/>)}</ul>
+        <ul className="ck-actions">{done.map(h => <DoneRow key={`${h.id}:${h.harness!.attention!.since}`} h={h} name={label(h)} onOpen={openSession}/>)}</ul>
       </section>}
     </div>,
     document.body,

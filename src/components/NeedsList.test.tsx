@@ -2,13 +2,15 @@
 import { act, useRef } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import NeedsList, { NeedsButton, SETTLE_MS, TARGET_MARK_MS } from './NeedsList';
+import NeedsList, { NeedsButton, TARGET_MARK_MS, TARGET_WAIT_MS } from './NeedsList';
+import { SETTLE_MS } from './useSettleGuard';
 import { CLOSED_POLL_MS, OPEN_POLL_MS, EXTRA_READ_GAP_MS, READ_TIMEOUT_MS, useCockpit } from './CockpitPanel';
 import { needsList } from '../utils/needs';
 import { harnessApi, type Cockpit, type CockpitAction, type Hosted } from '../utils/harness';
 
 vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { cockpit: vi.fn(), cockpitAct: vi.fn(), clearDraft: vi.fn() } }));
-vi.mock('../utils/agent', () => ({ formatAge: () => 'a while ago' }));
+const age = vi.hoisted(() => ({ text: 'a while ago' }));
+vi.mock('../utils/agent', () => ({ formatAge: () => age.text }));
 
 type Mark = NonNullable<NonNullable<Hosted['harness']>['attention']>;
 const session = (id: string, name: string, attention: Mark | null = null, over: Partial<Hosted> = {}): Hosted => ({ id, pid: 1, argv: ['claude'], cwd: '/work', started: 1, cols: 80, rows: 24, title: '', lastOutput: 1, exit: null, meta: { label: 'Claude Code', profile: 'claude' }, harness: { name, named: true, profile: 'claude', state: 'idle', attention } as Hosted['harness'], ...over });
@@ -29,6 +31,9 @@ const opener = () => host.querySelector<HTMLButtonElement>('.nl-button')!;
 const text = (t: string, inside: ParentNode = box()) => [...inside.querySelectorAll('button')].find(b => b.textContent === t) as HTMLButtonElement;
 /** A click of a mouse, as a browser counts it; `button.click()` is the keyboard's */
 const mouse = async (el: Element) => { await act(async () => { el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 })); }); await flush(); };
+/** A mouse click on a list that has stood still since it opened; needs the fake Date */
+const settled = async (el: Element) => { vi.setSystemTime(Date.now() + SETTLE_MS); await mouse(el); };
+const pointerDown = async (el: Element) => { await act(async () => { el.dispatchEvent(new Event('pointerdown', { bubbles: true })); }); };
 const key = async (el: Element, k: string, over: KeyboardEventInit = {}) => { await act(async () => { el.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...over })); }); };
 
 // Button and list from one `needsList`, as Live draws them
@@ -85,31 +90,48 @@ describe('the number and the rows', () => {
     expect(box().querySelector('[role="alert"]')!.textContent).toContain('could not be read');
     expect(box().textContent).not.toContain('Nothing needs you');
   });
+
+  it('say after a failed read that the rows are old, also when only those behind or under Done are left', async () => {
+    const old = 'The rows here are from the last good read.';
+    const failed = (c: Cockpit | null) => ({ read: { cockpit: c, error: 'no answer' } });
+    const asks = cockpit(need('q1', 'b1')); const behind = cockpit(need('q1', 'b1', { ownerTyped: 9 }));
+    await show(asks, [builder], failed(asks));
+    expect(box().textContent).toContain(old);
+    await show(behind, [builder], failed(behind));
+    expect(box().textContent).toContain(old);
+    await show(cockpit(), [built], failed(cockpit()));
+    expect(box().textContent).toContain(old);
+    await show(cockpit(), [builder], failed(cockpit()));
+    expect(box().textContent).not.toContain(old);
+  });
 });
 
 describe('a row', () => {
+  beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'] }); });
+  afterEach(() => { vi.useRealTimers(); });
+
   it('says what is asked in a word, the session and the reason, and opens that session', async () => {
     await show(cockpit(need('q1', 'b1', { why: 'Two reviews disagree.' })), [builder]);
     const row = box().querySelector('[data-action="q1"]')!;
     expect(row.querySelector('.nl-word')!.textContent).toBe('Decide');
     expect(row.querySelector('.nl-open')!.textContent).toBe('Builder About q1');
     expect(row.textContent).toContain('Two reviews disagree.');
-    await mouse(row.querySelector('.nl-open')!);
+    await settled(row.querySelector('.nl-open')!);
     expect(calls.open).toEqual(['b1']);
     expect(harnessApi.cockpitAct).not.toHaveBeenCalled();
   });
 
-  it('of an ended session says so, shows its report on a click and has nothing to answer, only "Mark as seen"', async () => {
+  it('of an ended session says so, shows its report on a click and has nothing to answer: "Mark as seen", and the way to its terminal', async () => {
     await show(cockpit(), [gone]);
     const row = box().querySelector('[data-action="report:g1:7"]')!;
     expect(row.textContent).toContain('ended');
     expect(row.querySelector('.ck-fact')!.classList.contains('nl-cut')).toBe(true);
-    await mouse(row.querySelector('.nl-open')!);
+    await settled(row.querySelector('.nl-open')!);
     expect(row.querySelector('.ck-fact')!.classList.contains('nl-cut')).toBe(false);
     expect(row.querySelector('.ck-fact')!.textContent).toBe('the key is gone, and nobody can deploy');
     expect(calls.open).toEqual([]);
-    expect([...row.querySelectorAll('.ck-buttons button')].map(b => b.textContent)).toEqual(['Mark as seen']);
-    await mouse(text('Mark as seen', row));
+    expect([...row.querySelectorAll('.ck-buttons button')].map(b => b.textContent)).toEqual(['Mark as seen', 'Open its terminal']);
+    await settled(text('Mark as seen', row));
     expect(calls.seen).toEqual([[{ id: 'g1', since: 7 }]]);
   });
 
@@ -121,8 +143,8 @@ describe('a row', () => {
     expect([...rows].map(r => r.getAttribute('data-action'))).toEqual(['q1']);
     expect(rows[0].textContent).toContain(`Old lead ended with this report open: ${title}`);
     expect(rows[0].textContent).toContain('No buttons: the session to answer in has ended.');
-    expect([...rows[0].querySelectorAll('button')].map(b => b.textContent)).toEqual(['Mark as seen']);
-    await mouse(text('Mark as seen', rows[0]));
+    expect([...rows[0].querySelectorAll('button')].map(b => b.textContent)).toEqual(['Mark as seen', 'Open its terminal']);
+    await settled(text('Mark as seen', rows[0]));
     expect(calls.seen).toEqual([[{ id: 'g1', since: 7 }]]);
     expect(harnessApi.cockpitAct).not.toHaveBeenCalled();
     // Seen: the question itself is still there, apart and not counted
@@ -138,16 +160,16 @@ describe('a row', () => {
     expect(opener().textContent).toBe('6 need you');
     const row = box().querySelector('[data-action="z"]')!;
     expect(text('2 more from Old lead')).toBeTruthy();
-    await mouse(row.querySelector('.nl-open')!);
+    await settled(row.querySelector('.nl-open')!);
     expect(calls.open).toEqual(['b1']);
-    await mouse(text('No', row));
+    await settled(text('No', row));
     expect(vi.mocked(harnessApi.cockpitAct).mock.calls).toEqual([['g1', 'z', 5, 'choose', 1]]);
   });
 
   it('places a choice by ids only, opens nothing by itself, and tells where the line stands', async () => {
     vi.mocked(harnessApi.cockpitAct).mockResolvedValue({ placed: 'b1' });
     await show(cockpit(need('q1', 'b1')), [builder]);
-    await mouse(text('No'));
+    await settled(text('No'));
     expect(vi.mocked(harnessApi.cockpitAct).mock.calls).toEqual([['b1', 'q1', 5, 'choose', 1]]);
     expect(calls.placed).toEqual([['b1', true]]);
     expect(calls.open).toEqual([]);
@@ -156,7 +178,7 @@ describe('a row', () => {
   it('says why the service refused a choice, and places nothing', async () => {
     vi.mocked(harnessApi.cockpitAct).mockRejectedValue('That changed since it was shown');
     await show(cockpit(need('q1', 'b1')), [builder]);
-    await mouse(text('Yes'));
+    await settled(text('Yes'));
     expect(box().querySelector('.ck-said.bad')!.textContent).toBe('That changed since it was shown');
     expect(calls.placed).toEqual([]);
   });
@@ -173,6 +195,55 @@ describe('a row', () => {
     expect(got).toEqual([]);
     // Let go, and pressed again: that Enter is the person's
     await act(async () => { terminal.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true })); });
+    await key(terminal, 'Enter');
+    expect(got).toEqual([false]);
+    terminal.remove();
+  });
+
+  // The old bell opened the pane of an ended session too, and its screen often says more than the report
+  it('of an ended session opens its terminal, under Needs you, on a question it left and under Done', async () => {
+    await show(cockpit(), [gone]);
+    await settled(text('Open its terminal'));
+    await show(cockpit(need('q1', 'g1', { title: 'the key is gone, and nobody can deploy', sessionEnded: true })), [gone]);
+    await settled(text('Open its terminal', box().querySelector('[data-action="q1"]')!));
+    await show(cockpit(), [{ ...built, exit: { code: 0, signal: null, at: 9 } }]);
+    await settled(text('Open its terminal', box().querySelector('[data-done="d1"]')!));
+    expect(calls.open).toEqual(['g1', 'g1', 'd1']);
+    // One that runs opens by its title
+    await show(cockpit(), [built]);
+    expect(text('Open its terminal')).toBeUndefined();
+  });
+
+  it('of a question that is behind while its asker still has the report open is counted, says so, opens the asker and never folds', async () => {
+    const title = 'Which of the two reviews holds?';
+    const lead = session('l1', 'Lead', { kind: 'assessment', report: 'needs_human', text: `Needs you: ${title}`, since: 7 } as Mark);
+    const others = Array.from({ length: 5 }, (_, i) => need(`q${i}`, 'l1', { where: { session: 'b1' } }));
+    await show(cockpit(...others, need('z', 'l1', { title, where: { session: 'b1' }, ownerTyped: 9, live: { reportOpen: true } as CockpitAction['live'] })), [builder, lead]);
+    expect(opener().textContent).toBe('6 need you');
+    expect(text('2 more from Lead')).toBeTruthy();
+    const row = box().querySelector('[aria-label="Needs you"] [data-action="z"]')!;
+    expect(row.textContent).toContain('Lead still has this report open');
+    await settled(text('Open Lead', row));
+    expect(calls.open).toEqual(['l1']);
+  });
+
+  it('opened by a key leaves the repeats of that Enter out of the terminal, and a repeat opens nothing', async () => {
+    await show(cockpit(need('q1', 'b1')), [builder]);
+    const title = box().querySelector<HTMLButtonElement>('.nl-open')!;
+    // No hold left from an earlier click
+    window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter' }));
+    const repeat = new KeyboardEvent('keydown', { key: 'Enter', repeat: true, bubbles: true, cancelable: true });
+    await act(async () => { title.dispatchEvent(repeat); });
+    expect(repeat.defaultPrevented).toBe(true);
+    const first = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+    await act(async () => { title.dispatchEvent(first); title.click(); }); await flush();
+    expect(first.defaultPrevented).toBe(false);
+    expect(calls.open).toEqual(['b1']);
+    const terminal = document.createElement('textarea'); document.body.appendChild(terminal);
+    const got: boolean[] = [];
+    terminal.addEventListener('keydown', e => got.push(e.repeat));
+    await key(terminal, 'Enter', { repeat: true });
+    expect(got).toEqual([]);
     await key(terminal, 'Enter');
     expect(got).toEqual([false]);
     terminal.remove();
@@ -228,6 +299,170 @@ describe('when the list is sorted again under the pointer', () => {
     await show(cockpit(need('q1', 'b1'), need('q2', 'r1', { urgency: 'now' })), [builder, reviewer]);
     await act(async () => text('No', box().querySelector('[data-action="q1"]')!).click()); await flush();
     expect(vi.mocked(harnessApi.cockpitAct).mock.calls).toEqual([['b1', 'q1', 5, 'choose', 1]]);
+  });
+});
+
+// What a move is follows from what is drawn. happy-dom lays nothing out, so this model does: an element is as high as
+// what it holds (spans count, so a chip makes its row grow), and stands below its earlier siblings
+describe('the click guard', () => {
+  let scale = 10;
+  let rounding = 0;
+  const height = (el: Element) => scale * (1 + el.querySelectorAll('*').length);
+  const changedSize = new Set<() => void>();
+  beforeEach(() => {
+    scale = 10; rounding = 0; changedSize.clear();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.mocked(harnessApi.cockpitAct).mockResolvedValue({ placed: 'b1' });
+    vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(function (this: HTMLElement) { return height(this); });
+    // A title gets what the age beside it leaves
+    vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockImplementation(function (this: HTMLElement) { return 300 - 6 * (this.parentElement?.querySelector('.ck-age')?.textContent?.length ?? 0); });
+    // happy-dom has none
+    Object.defineProperty(HTMLElement.prototype, 'offsetParent', { configurable: true, get(this: HTMLElement) { return this.parentElement; } });
+    vi.spyOn(HTMLElement.prototype, 'offsetTop', 'get').mockImplementation(function (this: HTMLElement) {
+      let top = this.tagName === 'SECTION' ? rounding : 0;
+      for (let el = this.previousElementSibling; el; el = el.previousElementSibling) top += height(el);
+      return top;
+    });
+    // As a browser: a place on screen follows the scroll
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) { return new DOMRect(0, this.offsetTop - (this.closest('.nl-list')?.scrollTop ?? 0), 100, height(this)); });
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(private told: () => void) {}
+      observe() { changedSize.add(this.told); }
+      disconnect() { changedSize.delete(this.told); }
+    });
+  });
+  afterEach(() => { age.text = 'a while ago'; vi.useRealTimers(); vi.unstubAllGlobals(); Reflect.deleteProperty(HTMLElement.prototype, 'offsetParent'); });
+  const still = () => vi.setSystemTime(Date.now() + SETTLE_MS);
+  const yes = (id: string) => text('Yes', box().querySelector(`[data-action="${id}"]`)!);
+  const placed = () => vi.mocked(harnessApi.cockpitAct).mock.calls.map(([, id]) => id);
+
+  const first = need('q1', 'b1', { updated: 6 }); const second = need('q2', 'r1', { updated: 5 });
+  const live = (over: object) => ({ ...first, live: over as CockpitAction['live'] });
+  const cases: [string, Cockpit, Hosted[]?][] = [
+    ['a line that stands unsent comes onto the card above', cockpit(live({ held: 3 }), second)],
+    ['a wait past its time comes onto the card above', cockpit(live({ waits: [{ id: 'w1', on: 'the key' }] }), second)],
+    ['a report comes onto the card above', cockpit(live({ report: { text: 'It is built', since: 3 } }), second)],
+    ['a prompt comes onto the card above', cockpit(live({ prompt: 3 }), second)],
+    ['the card above falls under "Answered or ended since"', cockpit({ ...first, ownerTyped: 9 }, second)],
+    ['the card above is withdrawn', cockpit(second)],
+    ['another need of the same size takes the place of the card above', cockpit({ ...first, id: 'q3' }, second)],
+    ['only a chip on the card above comes, so nothing but its height changes', cockpit({ ...first, risk: 'irreversible' }, second)],
+  ];
+  for (const [name, next, hosted = [builder, reviewer]] of cases) it(`drops a click just after ${name}, and takes the next`, async () => {
+    await show(cockpit(first, second), [builder, reviewer]);
+    still();
+    await show(next, hosted);
+    await pointerDown(yes('q2')); await mouse(yes('q2'));
+    expect(placed()).toEqual([]);
+    still();
+    await pointerDown(yes('q2')); await mouse(yes('q2'));
+    expect(placed()).toEqual(['q2']);
+  });
+
+  it('drops a click just after a fold opened above it', async () => {
+    await show(cockpit(...Array.from({ length: 5 }, (_, i) => need(`q${i}`, 'b1'))), [builder, { ...built }]);
+    still();
+    await mouse(text('2 more from Builder'));
+    await mouse(yes('q4'));
+    expect(placed()).toEqual([]);
+    still();
+    await mouse(yes('q4'));
+    expect(placed()).toEqual(['q4']);
+  });
+
+  // The second click of a double click on a need link lands on what the first one opened
+  it('is armed when the list opens', async () => {
+    await show(cockpit(first), [builder], { open: false });
+    await show(cockpit(first), [builder]);
+    await pointerDown(yes('q1')); await mouse(yes('q1'));
+    expect(placed()).toEqual([]);
+    still();
+    await pointerDown(yes('q1')); await mouse(yes('q1'));
+    expect(placed()).toEqual(['q1']);
+  });
+
+  it('is armed when the app scrolls to a linked card', async () => {
+    vi.spyOn(HTMLElement.prototype, 'scrollIntoView').mockImplementation(() => {});
+    await show(cockpit(first, second), [builder, reviewer]);
+    still();
+    await show(cockpit(first, second), [builder, reviewer], { focus: { key: 'r1/q2', at: 1 } });
+    await mouse(yes('q2'));
+    expect(placed()).toEqual([]);
+  });
+
+  it('drops a click that was pressed before the last move, however long the button was held', async () => {
+    await show(cockpit(first, second), [builder, reviewer]);
+    still();
+    await pointerDown(yes('q2'));
+    await show(cockpit(second), [builder, reviewer]);
+    still();
+    await mouse(yes('q2'));
+    expect(placed()).toEqual([]);
+    await pointerDown(yes('q2')); await mouse(yes('q2'));
+    expect(placed()).toEqual(['q2']);
+  });
+
+  it('sees a move that no render made, and counts from when it happened', async () => {
+    await show(cockpit(first, second), [builder, reviewer]);
+    still();
+    // The text grew: every row stands elsewhere, and React drew nothing
+    scale = 20;
+    changedSize.forEach(tell => tell());
+    still();
+    await pointerDown(yes('q2')); await mouse(yes('q2'));
+    expect(placed()).toEqual(['q2']);
+    // Not told yet: the click itself looks
+    still();
+    scale = 30;
+    await pointerDown(yes('q1')); await mouse(yes('q1'));
+    expect(placed()).toEqual(['q2']);
+  });
+
+  // It must not block for good: reads come every two seconds, times tick and the layout rounds
+  it('takes every click on a list that only ticks', async () => {
+    age.text = '9m ago';
+    const wait = { id: 'wait:w1', title: 'It waits for you', kind: 'human_wait', derived: 'wait', where: { session: 'b1' }, since: 1 } as CockpitAction;
+    const draw = () => show(cockpit({ ...wait }, { ...second }), [{ ...builder }, { ...reviewer }, { ...built }]);
+    await draw();
+    const ages = box().querySelectorAll('.ck-age');
+    expect(ages.length).toBeGreaterThan(0);
+    still();
+    const times = 10;
+    for (let i = 0; i < times; i++) {
+      age.text = `${9 + i}m ago`; rounding = i % 2;
+      await draw();
+      changedSize.forEach(tell => tell());
+      const title = box().querySelector('[data-action="q2"] .nl-open')!;
+      await pointerDown(title); await mouse(title);
+    }
+    expect(ages[0].textContent).toBe('18m ago');
+    expect(calls.open).toEqual(Array(times).fill('r1'));
+  });
+
+  it('drops a click after small shifts that together are a move', async () => {
+    await show(cockpit(first, second), [builder, reviewer]);
+    still();
+    for (rounding = 1; rounding <= 2; rounding++) await show(cockpit({ ...first }, { ...second }), [builder, reviewer]);
+    await pointerDown(yes('q2')); await mouse(yes('q2'));
+    expect(placed()).toEqual([]);
+  });
+
+  it('drops a click on a button that just got other words', async () => {
+    await show(cockpit({ ...first, options: ['Keep', 'No'] }), [builder]);
+    still();
+    await show(cockpit(first), [builder]);
+    await pointerDown(yes('q1')); await mouse(yes('q1'));
+    expect(placed()).toEqual([]);
+  });
+
+  it('is not armed by the person\'s own scroll, nor by a read that changed nothing', async () => {
+    await show(cockpit(first, second), [builder, reviewer]);
+    still();
+    box().scrollTop = 40;
+    await act(async () => { box().dispatchEvent(new Event('scroll')); });
+    await show(cockpit({ ...first }, { ...second }), [builder, reviewer]);
+    await pointerDown(yes('q2')); await mouse(yes('q2'));
+    expect(placed()).toEqual(['q2']);
   });
 });
 
@@ -313,6 +548,20 @@ describe('a need link', () => {
     await show(cockpit(need('q1', 'b1')), [builder], { focus });
     expect(document.activeElement).toBe(box().querySelector('[data-need="b1/q1"]'));
   });
+
+  it('stops waiting for one that does not come: a later card takes no keyboard and scrolls nothing', async () => {
+    const scroll = vi.spyOn(HTMLElement.prototype, 'scrollIntoView').mockImplementation(() => {});
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const focus = { key: 'b1/q1', at: 1 };
+      const draw = (c: Cockpit) => act(async () => root.render(<View read={{ cockpit: c, error: '' }} hosted={[builder]} focus={focus}/>));
+      await draw(cockpit());
+      await act(async () => { await vi.advanceTimersByTimeAsync(TARGET_WAIT_MS); });
+      await draw(cockpit(need('q1', 'b1')));
+      expect(scroll).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(box());
+    } finally { vi.useRealTimers(); }
+  });
 });
 
 // One read for the button, the list, the need links and the cockpit (MCR-139, MCR-568)
@@ -360,5 +609,27 @@ describe('the one read', () => {
     await act(async () => { answer(cockpit()); await vi.advanceTimersByTimeAsync(0); });
     await pass(EXTRA_READ_GAP_MS);
     expect(reads()).toBe(2);
+  });
+
+  it('keeps the gap between two extra reads, however soon the marks change again', async () => {
+    await act(async () => root.render(<Reader open={false} marks=""/>));
+    await pass(EXTRA_READ_GAP_MS * 3);
+    // Long after the last read: at once
+    await act(async () => root.render(<Reader open={false} marks="m1"/>));
+    await pass(0); expect(reads()).toBe(2);
+    await act(async () => root.render(<Reader open={false} marks="m2"/>));
+    await pass(EXTRA_READ_GAP_MS - 1); expect(reads()).toBe(2);
+    await pass(1); expect(reads()).toBe(3);
+  });
+
+  it('reads once more after one that failed while the marks changed', async () => {
+    let fail: (e: Error) => void = () => {};
+    vi.mocked(harnessApi.cockpit).mockImplementation(() => new Promise((_, reject) => { fail = reject; }));
+    await act(async () => root.render(<Reader open={false} marks=""/>));
+    await act(async () => root.render(<Reader open={false} marks="m1"/>));
+    vi.mocked(harnessApi.cockpit).mockResolvedValue(cockpit());
+    await act(async () => { fail(new Error('Harness service unavailable')); await vi.advanceTimersByTimeAsync(0); });
+    expect(reads()).toBe(1);
+    await pass(EXTRA_READ_GAP_MS); expect(reads()).toBe(2);
   });
 });

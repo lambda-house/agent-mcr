@@ -29,10 +29,10 @@ Related: [typing-holds.md](typing-holds.md) (unsent lines), [supervisors.md](sup
 **Rules**
 - Published text is plain text with who said it and when; what the harness knows is a chip (`ck-live`). Nothing may look like a button while it is none.
 - The harness's own rows come first and never fold. A publisher's urgency never ranks above the harness's (`harnessUrgency`), and one session can't fill the view (`ROWS_PER_PUBLISHER`).
-- "Nothing needs you" is a claim. A read that hangs or fails is an error on the button, the list and the panel, never the last good one shown as now. After one, no text in a terminal is a need link and no row of the list carries a board mark.
-- There is one whole read of the cockpit (`useCockpit`), for the button, its list, the panel and the need links. Add no second poller, and no read per row. One `needsList` gives the number and the rows; make no second count.
-- A need link in a terminal (`need:<part>/<id>`) opens the list at its card. It answers and places nothing. No terminal takes the keyboard while the list is open.
-- Rows move under the pointer: a mouse click just after a move is dropped (`SETTLE_MS`).
+- "Nothing needs you" is a claim of two reads, cockpit and sessions. One that hangs or fails is an error on the button, the list and the panel, never the last good one shown as now. After one, no terminal text is a need link and no list row carries a board mark.
+- There is one whole read of the cockpit (`useCockpit`): the button, its list, the panel, the need links. Add no second poller, no read per row. One `needsList` gives number and rows: no second count.
+- A need link in a terminal (`need:<part>/<id>`) opens the list at its card. It answers and places nothing. No terminal takes the keyboard while it is open.
+- Rows move under the pointer: a mouse click around a move of the layout is dropped (`useSettleGuard`).
 - A refused text gets no button (`unclickable`), and neither does a session at a prompt (`clickable`).
 - A hint at an unsent line never says Ctrl+C: in a working agent it stops the turn (MCR-122).
 

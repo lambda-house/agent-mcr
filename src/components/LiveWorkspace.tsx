@@ -501,6 +501,8 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   // The service's list has been read since this view mounted: before that an empty list says nothing
   const listRead = useRef(false);
   const [listed, setListed] = useState(false);
+  // Why the last read of the list failed, until the next good one. Apart from `error`, which any action of the page writes
+  const [listError, setListError] = useState('');
   const listStamp = useRef('');
   const listRequest = useRef(0);
   const listShown = useRef(0);
@@ -510,13 +512,15 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const decideBanner = useRef<(banner: (BannerSnapshot & { rowsAfter: number }) | undefined, rows: Hosted[]) => void>(() => {});
   const hostedNow = useRef<Hosted[]>([]);
   hostedNow.current = hosted;
+  const statusNow = useRef(status);
+  statusNow.current = status;
   const [bannerNote, setBannerNote] = useState('');
 
   // Nothing runs and nothing may be started: the list gives way to the question
   const closed = useCallback(() => {
     listStamp.current = '';
     listShown.current = ++listRequest.current;
-    setStatus(null); setHosted([]); setOpened([]); setSelected(''); setError('');
+    setStatus(null); setHosted([]); setOpened([]); setSelected(''); setError(''); setListed(false); setListError('');
     harnessApi.background().then(b => { if (mounted.current) setGate(b.consent === 'stopped' ? 'stopped' : 'new'); }).catch(() => { if (mounted.current) setGate('new'); });
   }, []);
   const connect = useCallback(() => {
@@ -531,7 +535,11 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
         setProfile(p => s.profiles.some(next => next.id === p) ? p : s.profiles[0]?.id ?? '');
       }
       lookForAgents();
-    }).catch(e => { if (!mounted.current) return; if (notAllowed(e)) closed(); else setError(err(e)); });
+    }).catch(e => { if (!mounted.current) return; if (notAllowed(e)) closed(); else {
+      setError(err(e));
+      // Without a status the list is not even asked for: its first read failed too
+      if (!statusNow.current) setListError(err(e));
+    } });
   }, [closed, lookForAgents]);
   const refresh = useCallback(async function refreshList() {
     const request = ++listRequest.current;
@@ -544,6 +552,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
       if (!answer.sessions && stamp !== listStamp.current) return refreshList();
       listRead.current = true;
       setListed(true);
+      setListError('');
       if (ENDED_ROW_GRACE_MS > 0) setListNow(Date.now());
       if (answer.sessions) {
         listStamp.current = answer.stamp;
@@ -559,13 +568,13 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     } catch (e) {
       if (!mounted.current || request <= listShown.current) return;
       listShown.current = request;
-      if (notAllowed(e)) closed(); else setError(err(e));
+      if (notAllowed(e)) closed(); else { setError(err(e)); setListError(err(e)); }
     }
   }, [closed]);
 
   useEffect(() => {
     mounted.current = true;
-    if (!isTauri()) { setError('Open the desktop app to host agent terminals.'); return; }
+    if (!isTauri()) { setError('Open the desktop app to host agent terminals.'); setListError('Open the desktop app to host agent terminals.'); return; }
     connect();
     window.addEventListener(HARNESS_PREFERENCES_CHANGED, connect);
     window.addEventListener('focus', connect);
@@ -994,8 +1003,10 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   // Read with no Supervisor too: the list, and the rows that mark a session whose board holds anything
   const sessionMarks = useMemo(() => marksKey(hosted), [hosted]);
   const cockpitRead = useCockpit(active, supervisorShown, undefined, undefined, { quick: !!needsOpen, marks: sessionMarks });
+  // The number and the rows need both reads: without the session list "0 need you" would be said of sessions nobody has looked at
+  const needsRead = { cockpit: listed ? cockpitRead.cockpit : null, error: listError || cockpitRead.error };
   // One source for the number and the rows, so they cannot disagree
-  const needs = useMemo(() => needsList(cockpitRead.cockpit, hosted), [cockpitRead.cockpit, hosted]);
+  const needs = useMemo(() => needsList(needsRead.cockpit, hosted), [needsRead.cockpit, hosted]);
   // After a read that failed no row claims a board: the last good read may be out of date
   const boards = useMemo(() => boardCounts(cockpitRead.error ? null : cockpitRead.cockpit, hosted), [cockpitRead.cockpit, cockpitRead.error, hosted]);
   // The open needs, as `<part>/<id>`: the same set keeps the same function, so terminals look at their links again only when it changes
@@ -1462,7 +1473,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const defaultSidebar = () => (
     <Pane as="aside" className="hs-list" aria-label="Hosted sessions" title="Sessions" tools={<>
       <Button variant="ghost" size="xs" icon={<FolderPlus size={14}/>} aria-label="Add project" title="Add a project: choose a folder to work in" onClick={async () => { try { const dir = await pickDirectory(); if (dir) addFolder(dir); } catch (e) { setError(err(e)); } }}/>
-      <NeedsButton list={needs} read={cockpitRead} open={!!needsOpen} anchor={needsButton} onToggle={() => setNeedsOpen(open => (open ? null : { focus: null }))}/>
+      <NeedsButton list={needs} read={needsRead} open={!!needsOpen} anchor={needsButton} onToggle={() => setNeedsOpen(open => (open ? null : { focus: null }))}/>
     </>}>
       <div className="hs-list-body">
       {error && <div className="hs-error" role="alert">{error}</div>}
@@ -1880,6 +1891,6 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
         );
       })()}
     </main>
-    {needsOpen && active && <NeedsList list={needs} read={cockpitRead} hosted={hosted} label={sessionLabel} anchor={needsButton} focus={needsOpen.focus} onOpen={openFromList} onPlaced={placedFromList} onSeen={seen} onClose={() => setNeedsOpen(null)}/>}
+    {needsOpen && active && <NeedsList list={needs} read={needsRead} hosted={hosted} label={sessionLabel} anchor={needsButton} focus={needsOpen.focus} onOpen={openFromList} onPlaced={placedFromList} onSeen={seen} onClose={() => setNeedsOpen(null)}/>}
   </div>;
 }

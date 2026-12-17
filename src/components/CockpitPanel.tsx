@@ -156,7 +156,7 @@ function RefList({ refs, by, id, updated, on, hosted, from, label }: { refs: { t
  * one press must not send it from the terminal that takes the keyboard next.
  * Until the key comes up, or another press.
  */
-function holdRepeatedEnter() {
+export function holdRepeatedEnter() {
   const stop = () => { window.removeEventListener('keydown', down, true); window.removeEventListener('keyup', stop, true); };
   const down = (e: KeyboardEvent) => {
     if (!e.repeat) { stop(); return; }
