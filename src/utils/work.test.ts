@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { describe, expect, it } from 'vitest';
-import { JIRA_BROWSE, boundText, jiraKey, jiraUrl, keepChoice, keptChoice, waitsFor, workGroups, type WorkProject, type WorkRow } from './work';
+import type { ReferenceRules } from './terminalLinks';
+import { boundText, jiraKey, jiraUrl, keepChoice, keptChoice, waitsFor, workGroups, type WorkProject, type WorkRow } from './work';
 
 const row = (id: string, extra: Partial<WorkRow> = {}): WorkRow => ({ id, title: `Title ${id}`, kind: 'task', status: 'open', priority: 2, labels: [], created: 1, ...extra });
 const why = (id: string, extra = {}) => ({ id, parked: false, waitingFor: [], claim: null, gates: [], failed: [], ...extra });
@@ -39,20 +40,36 @@ describe('jira key', () => {
 });
 
 describe('jira link', () => {
-  it('is the fixed site and the strict key, and nothing for a hostile label', () => {
-    expect(JIRA_BROWSE).toBe('https://teob.atlassian.net/browse/');
-    expect(jiraUrl(['jira:MCR-426'])).toBe('https://teob.atlassian.net/browse/MCR-426');
-    // A key Jira may have, a leading zero included
-    expect(jiraUrl(['jira:AB-01'])).toBe('https://teob.atlassian.net/browse/AB-01');
+  const rules: ReferenceRules = {
+    jira: [{ site: 'https://acme.atlassian.net', projects: ['MCR', 'MEM'] }, { site: 'https://jira.example.com/tracker/', projects: ['AB'] }],
+    repo: { kind: 'github', url: 'https://github.com/acme/app' },
+  };
+
+  it('is the site the setting names for the project, and the strict key', () => {
+    expect(jiraUrl(['jira:MCR-426'], rules)).toBe('https://acme.atlassian.net/browse/MCR-426');
+    expect(jiraUrl(['jira:AB-7'], rules)).toBe('https://jira.example.com/tracker/browse/AB-7');
+  });
+
+  it('is none without a site for the key: no setting, no sites, another project, or a number the resolver refuses', () => {
+    expect(jiraUrl(['jira:MCR-426'], null)).toBeUndefined();
+    expect(jiraUrl(['jira:MCR-426'], { jira: [], repo: rules.repo })).toBeUndefined();
+    expect(jiraUrl(['jira:CORE-1'], rules)).toBeUndefined();
+    expect(jiraUrl(['jira:AB-01'], rules)).toBeUndefined();
+    // The first key is the row's issue: a later one with a site doesn't take its place
+    expect(jiraUrl(['jira:CORE-1', 'jira:MCR-1'], rules)).toBeUndefined();
+  });
+
+  it('is nothing for a hostile label, nor for another form the resolver knows', () => {
     const hostile = [
       'jira:javascript:alert(1)', 'jira:https://evil.example/MCR-1', 'jira://evil.example', 'jira:MCR-1@evil.example',
       'jira:MCR-1#x', 'jira:MCR-1?x=1', 'jira:MCR-1/../../x', 'jira:MCR-1\n', 'jira:MCR-1\u0000', 'jira:MCR-1%2F',
       'jira:ＭCR-1', 'jira:MCR\u20111', 'jira:MCR-12345678', 'jira:M-1', 'jira:mcr-1', 'jira:', 'jira:-1',
-      'JIRA:MCR-1', 'jira :MCR-1', 'link:https://evil.example', 'https://teob.atlassian.net/browse/MCR-1',
+      'JIRA:MCR-1', 'jira :MCR-1', 'link:https://evil.example', 'https://acme.atlassian.net/browse/MCR-1',
+      'jira:#1', 'jira:evil/repo#1', 'jira:be6884b',
     ];
-    for (const label of hostile) expect(jiraUrl([label]), label).toBeUndefined();
+    for (const label of hostile) expect(jiraUrl([label], rules), label).toBeUndefined();
     // The first label that is a key wins; the others are not looked at
-    expect(jiraUrl(['jira:javascript:x', 'jira:MEM-519', 'jira:MCR-1'])).toBe('https://teob.atlassian.net/browse/MEM-519');
+    expect(jiraUrl(['jira:javascript:x', 'jira:MEM-519', 'jira:MCR-1'], rules)).toBe('https://acme.atlassian.net/browse/MEM-519');
   });
 });
 
