@@ -437,15 +437,21 @@ mod tests {
     fn a_change_to_authority_ends_the_approval() {
         let (unit, project, here) = granted();
         let approval = AppApproval { digest: digest(&unit, &project, &here).unwrap() };
-        let changes: [fn(&mut Definition, &mut Project, &mut Installation); 20] = [
+        let changes: [fn(&mut Definition, &mut Project, &mut Installation); 26] = [
             |u, _, _| u.spec.skills["implement"].text.push_str("Push at once.\n"),
             |u, _, _| u.spec.skills["implement"].description.push('.'),
             |u, _, _| u.spec.delivery.max_rounds = 5,
             |u, _, _| u.spec.members["engineer"].max_sessions = 2,
             |_, p, _| p.repository = Some("acme/other".into()),
+            |_, p, _| p.base = Some("release".into()),
             |_, p, _| p.local_build = Some("make all".into()),
+            |_, p, _| p.ci_environment = Some("production".into()),
             |_, _, h| h.operator.granted.retain(|a| *a != Action::MergePr),
             |_, _, h| h.supported.retain(|a| *a != Action::MergePr),
+            |_, _, h| h.operator.denied.push(Action::MergePr),
+            |_, _, h| h.roles.get_mut("lead").unwrap().agent = "codex".into(),
+            |_, _, h| h.roles.get_mut("lead").unwrap().rules = Some("implementer".into()),
+            |_, _, h| h.roles.get_mut("lead").unwrap().scratch_worktree = true,
             |_, _, h| h.roles.get_mut("lead").unwrap().inference.endpoint = Some(Endpoint::default()),
             |_, _, h| h.roles.get_mut("lead").unwrap().inference.model = Some("opus".into()),
             |_, _, h| h.roles.get_mut("lead").unwrap().inference.fallback_model = Some("sonnet".into()),
