@@ -135,7 +135,9 @@ pub enum Refused {
     NotNewHead,
     Ended,
     NotEnded,
+    BlankEvaluator,
     BlankReport,
+    BlankReason,
 }
 
 /// The evidence the gate judges by
@@ -177,14 +179,21 @@ impl Run {
             return Err(Refused::OutOfOrder { expected });
         }
         match (&record.event, self.phase()) {
-            (Event::Evaluated { report, .. }, Phase::Evaluation(_)) => {
+            (Event::Evaluated { by, report }, Phase::Evaluation(_)) => {
+                if by.0.trim().is_empty() {
+                    return Err(Refused::BlankEvaluator);
+                }
                 if report.trim().is_empty() {
                     return Err(Refused::BlankReport);
                 }
             }
             (_, Phase::Evaluation(_) | Phase::Closed(_)) => return Err(Refused::Ended),
             (Event::Evaluated { .. }, _) => return Err(Refused::NotEnded),
-            (Event::Cancelled { .. }, _) => {}
+            (Event::Cancelled { reason }, _) => {
+                if reason.trim().is_empty() {
+                    return Err(Refused::BlankReason);
+                }
+            }
             (Event::Scoped { assignment, delegation }, Phase::Scope) => {
                 self.progress = Some(Progress::new(assignment.clone(), delegation.clone())?);
             }
@@ -899,12 +908,41 @@ mod tests {
         for late in [ci('a', Failed).into(), deployed('e', Failed).into(), cancelled()] {
             assert_eq!(run.refuse(late), Refused::Ended);
         }
-        for report in ["", " \n"] {
-            let blank = Event::Evaluated { by: session("evaluator"), report: report.into() };
-            assert_eq!(run.refuse(blank), Refused::BlankReport);
-        }
         assert_eq!(run.add(evaluated()), Phase::Closed(End::Completed));
         assert_eq!(run.refuse(evaluated()), Refused::Ended);
+    }
+
+    #[test]
+    fn who_evaluated_the_report_and_why_it_was_cancelled_are_never_blank() {
+        for blank in ["", " \t\n"] {
+            let blank_reason = || Event::Cancelled { reason: blank.into() };
+            let no_name = || Event::Evaluated { by: session(blank), report: REPORT.into() };
+            let no_report =
+                || Event::Evaluated { by: session("evaluator"), report: blank.into() };
+
+            // `refuse` finds the records and the phase as they were
+            let mut run = proposed();
+            assert_eq!(run.refuse(blank_reason()), Refused::BlankReason);
+            assert_eq!(resumed_with(&run, blank_reason()), Refused::BlankReason);
+            assert_eq!(run.add(cancelled()), Phase::Evaluation(End::Cancelled));
+            // Too late is said first
+            assert_eq!(run.refuse(blank_reason()), Refused::Ended);
+
+            for (event, why) in
+                [(no_name(), Refused::BlankEvaluator), (no_report(), Refused::BlankReport)]
+            {
+                assert_eq!(run.refuse(event.clone()), why);
+                assert_eq!(resumed_with(&run, event), why);
+            }
+            assert_eq!(run.add(evaluated()), Phase::Closed(End::Cancelled));
+        }
+    }
+
+    /// Why `run`'s records with `event` after them are no run
+    fn resumed_with(run: &Run, event: Event) -> Refused {
+        let mut records = run.records().to_vec();
+        records.push(Record { run: run.id.clone(), number: records.len() + 1, event });
+        Run::resume(run.id.clone(), records).unwrap_err()
     }
 
     #[test]
