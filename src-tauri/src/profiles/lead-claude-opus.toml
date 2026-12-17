@@ -49,9 +49,6 @@ deny = [
     "Bash(git push * -d main *)",
 ]
 
-[context]
-skills = ["main-line", "discovered-work", "close-out"]
-
 [contract]
 done = ["refs", "unverified"]
 report_status_every_min = 60

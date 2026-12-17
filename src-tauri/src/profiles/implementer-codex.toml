@@ -15,13 +15,9 @@ effort = "high"
 mode = "workspace-write"
 push = "none"
 
-[context]
-skills = ["discovered-work", "close-out"]
-
 [contract]
 done = ["refs", "gates", "unverified"]
 report_status_every_min = 60
 
 [limits]
 max_executors = 0
-reservations = ["mac-gate", "mermaid"]

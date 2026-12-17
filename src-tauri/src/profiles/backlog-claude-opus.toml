@@ -16,10 +16,6 @@ mode = "manual"
 [tools]
 deny = ["Edit", "Write"]
 
-[context]
-skills = ["discovered-work"]
-mcp.require = ["atlassian"]
-
 [contract]
 done = ["refs"]
 report_status_every_min = 120
