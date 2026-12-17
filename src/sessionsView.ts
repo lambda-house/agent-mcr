@@ -26,7 +26,9 @@ interface SessionsView {
   view: string;
   /** A hosted session to show in Live; `at` makes asking again for the same one count. */
   focus?: { id: string; at: number };
-  show: (view: string) => void;
+  /** An automatic return to Live must not send the next keystroke into a terminal. */
+  passive: boolean;
+  show: (view: string, passive?: boolean) => void;
   /** Show a hosted session in Live. */
   openLive: (id: string) => void;
   /** A continue from another view whose agent is missing (MCR-281): Live shows its install panel; `at` makes a repeat count */
@@ -37,8 +39,9 @@ interface SessionsView {
 
 export const useSessionsView = create<SessionsView>()((set, get) => ({
   view: savedView(),
-  show: (view) => {
-    set({ view });
+  passive: false,
+  show: (view, passive = false) => {
+    set({ view, passive });
     try { localStorage.setItem(VIEW_KEY, view); } catch { /* per-viewer convenience only */ }
   },
   openLive: (id) => {

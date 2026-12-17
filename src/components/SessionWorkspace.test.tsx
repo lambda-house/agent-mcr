@@ -212,7 +212,7 @@ describe('Sessions workspace', () => {
     try {
       await act(async () => root.render(<SessionWorkspace />)); await flush();
       const options = [...document.querySelectorAll('[aria-label="Sessions view"] [class*="segmented__option"]')].map(o => o.textContent?.trim());
-      expect(options).toEqual(['Live', 'Notes', 'Past', 'Integrations Experimental']);
+      expect(options).toEqual(['Live', 'Notes', 'Past']);
       expect(host.querySelector('[data-notes]')).toBeNull();
       await act(async () => button('notes').click()); await flush();
       expect(host.querySelector('[data-notes]')).not.toBeNull();
@@ -226,14 +226,40 @@ describe('Sessions workspace', () => {
   });
 });
 
-describe('the Integrations count', () => {
+describe('the Integrations tab', () => {
   const slack = (on: boolean) => useFeatures.setState({ status: { preset: on ? 'alpha' : 'stable', chosen: true, features: [{ id: 'slack', channel: 'alpha', label: 'Slack', summary: '', on, inUse: false, own: null }] } });
   afterEach(() => useFeatures.setState({ status: null }));
+
+  it('waits for Slack status before replacing a saved selection and returns to Live on disable', async () => {
+    useSessionsView.getState().show('slack');
+    await act(async () => root.render(<SessionWorkspace/>)); await flush();
+    expect(button('integrations')).toBeUndefined();
+    expect(savedView()).toBe('slack');
+    expect(host.textContent).toContain('Waiting for Slack settings');
+    expect(host.querySelector('[data-view="live"]:not([hidden])')).toBeNull();
+    await act(async () => slack(true)); await flush();
+    expect(button('integrations').textContent).toContain('Experimental');
+    expect(host.querySelector('[data-view="slack"]:not([hidden])')).not.toBeNull();
+    await act(async () => slack(false)); await flush();
+    expect(button('integrations')).toBeUndefined();
+    expect(host.querySelector('[data-view="live"]:not([hidden])')).not.toBeNull();
+    expect(savedView()).toBe('live');
+  });
+
+  it('restores Live when the first response disables Slack', async () => {
+    useSessionsView.getState().show('slack');
+    slack(false);
+    await act(async () => root.render(<SessionWorkspace/>)); await flush();
+    expect(savedView()).toBe('live');
+    expect(button('integrations')).toBeUndefined();
+    expect(slackApi.waiting).not.toHaveBeenCalled();
+  });
 
   it('asks Slack what waits only while Slack is on', async () => {
     vi.mocked(slackApi.waiting).mockResolvedValue(0);
     slack(false);
     await act(async () => root.render(<SessionWorkspace/>)); await flush();
+    expect(button('integrations')).toBeUndefined();
     expect(slackApi.waiting).not.toHaveBeenCalled();
     await act(async () => slack(true)); await flush();
     expect(slackApi.waiting).toHaveBeenCalled();
