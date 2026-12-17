@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-// The Profile pane in the workspace, unmocked (MCR-495): Usage below the profile, and no
+// The Profile pane in the workspace, unmocked (MCR-495): the usage below the profile, and no
 // app counters, which the top bar's All session stats reads (review 18379 was about them here).
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -67,7 +67,7 @@ beforeEach(() => {
 });
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
-it('opens Profile with Usage, which reads no app counters: they are the top bar\'s since MCR-495 (review 18379)', async () => {
+it('opens Profile with the session\'s usage, which reads no app counters: they are the top bar\'s since MCR-495 (review 18379)', async () => {
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
   await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>));
   await act(async () => [...host.querySelectorAll('.hs-dir > ul > li')].find(r => r.textContent?.includes('Fixing tests'))!.querySelector('button')!.click());

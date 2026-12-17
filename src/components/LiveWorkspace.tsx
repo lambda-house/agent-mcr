@@ -9,7 +9,7 @@ import TerminalPane, { keep } from './TerminalPane';
 import type { AskSetup } from './TaskCopyDialog';
 import AgentMark from './AgentMark';
 import SessionProfile from './SessionProfile';
-import { readSidePane, saveSidePane, saveUsageOpen, type SidePane } from '../utils/sidePane';
+import { readSidePane, saveSidePane, type SidePane } from '../utils/sidePane';
 import ChangesPane from './ChangesPane';
 import { DocumentsPane } from './SessionDocuments';
 import CockpitPanel, { SessionBoard, useCockpit } from './CockpitPanel';
@@ -461,16 +461,13 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     setColouring('');
     setLiveList(p => { const colours = colourSession(p.colours, h, colour); return colours === p.colours ? p : { ...p, colours }; });
   };
-  // The pane beside the terminal, profile (with usage, MCR-495), changes (MCR-176) or documents, or none,
-  // and whether Usage is unfolded in the profile: this viewer's preference. `readSidePane` reads the older values.
-  const [kept] = useState(() => { try { return readSidePane(localStorage); } catch { return { side: '' as SidePane, usageOpen: true }; } });
-  const [side, setSide] = useState<SidePane>(kept.side);
-  const [usageOpen, setUsageOpen] = useState(kept.usageOpen);
+  // The pane beside the terminal, profile (with usage, MCR-495), changes (MCR-176) or documents, or none:
+  // this viewer's preference. `readSidePane` reads the older values.
+  const [side, setSide] = useState<SidePane>(() => { try { return readSidePane(localStorage); } catch { return ''; } });
   const showSide = (next: SidePane) => {
     setSide(next);
     try { saveSidePane(localStorage, next); } catch { /* not kept */ }
   };
-  const openUsage = (open: boolean) => { setUsageOpen(open); try { saveUsageOpen(localStorage, open); } catch { /* not kept */ } };
   const stats = side === 'profile';
   // A pane's buttons say what that pane shows: the side pane opens beside the focused pane only, so in a split
   // only that one is pressed (review P3). A press moves the focus to its pane before the click lands, so the click
@@ -1804,7 +1801,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                       </LiveSession>;
                     }}>
                       {() => <>
-                        {!parked && stats && isFocused && <SessionProfile session={h} active={active} usageOpen={usageOpen} onUsageOpen={openUsage} all={{ hosted, data: metrics, label: sessionLabel, onSession: select }}/>}
+                        {!parked && stats && isFocused && <SessionProfile session={h} active={active} all={{ hosted, data: metrics, label: sessionLabel, onSession: select }}/>}
                         {!parked && side === 'changes' && isFocused && <ChangesPane session={h} active={active} hint={indexedSession(h, metrics)?.cwd}/>}
                         {!parked && side === 'documents' && isFocused && <DocumentsPane folder={h.cwd} active={active}/>}
                       </>}

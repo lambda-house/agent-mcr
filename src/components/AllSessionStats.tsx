@@ -57,7 +57,7 @@ export function AppCountersList({ active }: { active: boolean }) {
         <dt>Fell back</dt><dd>{app.attach.fellBack}</dd>
       </dl>
     </section>
-    <p className="hs-stats-note">Since Agent MCR started. A session's own last attach is under Usage in its Profile pane.</p>
+    <p className="hs-stats-note">Since Agent MCR started. A session's own last attach is in its Profile pane.</p>
   </>;
 }
 

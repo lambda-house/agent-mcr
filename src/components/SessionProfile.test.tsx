@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import SessionProfile from './SessionProfile';
 import { harnessApi, type Hosted, type PinnedProfile } from '../utils/harness';
 
-// Usage itself is SessionStats.test's: here, only whether it is shown
+// What the session used is SessionStats.test's: here, only that it is shown
 vi.mock('./SessionStats', () => ({ default: ({ session }: { session: { id: string } }) => <div data-usage={session.id}/> }));
 vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { launchProfile: vi.fn() } }));
 
@@ -31,11 +31,10 @@ const name = () => pane().querySelector('.hs-profile-name')?.textContent;
 const fields = () => Object.fromEntries([...pane().querySelectorAll('dt')].map(dt => [dt.textContent, dt.nextElementSibling?.textContent]));
 
 describe('the Profile pane (MCR-495)', () => {
-  it('shows the profile pinned at launch by name with its model and effort before the first reply, then Usage unfolded', async () => {
+  it('shows the profile pinned at launch by name with its model and effort before the first reply, then what it used, which no longer folds (MCR-557)', async () => {
     let answer: (p: PinnedProfile) => void = () => {};
     vi.mocked(harnessApi.launchProfile).mockReturnValue(new Promise(resolve => { answer = resolve; }));
-    const onUsageOpen = vi.fn();
-    await act(async () => root.render(<SessionProfile session={hosted(reviewer)} active usageOpen onUsageOpen={onUsageOpen}/>));
+    await act(async () => root.render(<SessionProfile session={hosted(reviewer)} active/>));
     // While the pin is read: the saved id, nothing more
     expect(name()).toBe('Codex · reviewer@codex');
     expect(pane().querySelector('dl')).toBeNull();
@@ -46,25 +45,20 @@ describe('the Profile pane (MCR-495)', () => {
     expect(name()).toBe('Codex · Reviewer');
     expect(pane().textContent).toContain('reviewer@codex');
     expect(fields()).toEqual({ Model: 'gpt-5.5', Effort: 'high' });
-    const usage = pane().querySelector<HTMLButtonElement>('button[aria-expanded]')!;
-    expect(usage.textContent).toBe('Usage');
-    expect(usage.getAttribute('aria-expanded')).toBe('true');
-    expect(pane().querySelector('[data-usage="h1"]')).not.toBeNull();
-    // Profile first, Usage below it
-    expect(pane().firstElementChild?.querySelector('h4')?.textContent).toBe('Profile');
-    await act(async () => usage.click());
-    expect(onUsageOpen).toHaveBeenCalledWith(false);
+    // The profile first, then the figures, with no button that folds them
+    expect(pane().firstElementChild?.contains(pane().querySelector('.hs-profile-name'))).toBe(true);
+    expect(pane().lastElementChild?.getAttribute('data-usage')).toBe('h1');
+    expect(pane().querySelector('button')).toBeNull();
   });
 
   it('says the profile may have changed when the launched copy cannot be read, and invents no model or effort (review P1)', async () => {
     vi.mocked(harnessApi.launchProfile).mockRejectedValue(new Error('The pinned copy of reviewer@codex v1 was changed'));
-    await act(async () => root.render(<SessionProfile session={hosted(reviewer)} active usageOpen={false} onUsageOpen={() => {}}/>));
+    await act(async () => root.render(<SessionProfile session={hosted(reviewer)} active/>));
     await flush();
     expect(name()).toBe('Codex · reviewer@codex');
     expect(pane().querySelector('dl')).toBeNull();
     expect(pane().textContent).toContain('This profile may have changed since the session started');
-    expect(pane().querySelector('[data-usage]')).toBeNull();
-    expect(pane().querySelector('button[aria-expanded]')?.getAttribute('aria-expanded')).toBe('false');
+    expect(pane().querySelector('[data-usage]')).not.toBeNull();
   });
 
   it('shows a Supervisor and a lowered launch as pinned, and reads the pin again when a restart takes a new one', async () => {
@@ -72,30 +66,32 @@ describe('the Profile pane (MCR-495)', () => {
     vi.mocked(harnessApi.launchProfile).mockResolvedValue({ id: 'supervisor@claude', version: 1, label: 'Supervisor', adapter: 'claude', model: 'opus', effort: 'high' });
     const session = { ...hosted(supervisor), meta: { profile: 'claude' } };
     session.harness = { ...session.harness!, profile: 'claude' };
-    await act(async () => root.render(<SessionProfile session={session} active usageOpen={false} onUsageOpen={() => {}}/>));
+    await act(async () => root.render(<SessionProfile session={session} active/>));
     await flush();
     expect(name()).toBe('Claude Code · Supervisor');
     expect(fields()).toEqual({ Model: 'opus', Effort: 'high' });
     expect(pane().textContent).toContain('Lowered to the limits of the session that started it.');
     expect(harnessApi.launchProfile).toHaveBeenCalledTimes(1);
     // The same launch: not read again
-    await act(async () => root.render(<SessionProfile session={{ ...session, title: 'x' }} active usageOpen={false} onUsageOpen={() => {}}/>));
+    await act(async () => root.render(<SessionProfile session={{ ...session, title: 'x' }} active/>));
     await flush();
     expect(harnessApi.launchProfile).toHaveBeenCalledTimes(1);
     // A restart pinned other text: read again, the new copy shown
     vi.mocked(harnessApi.launchProfile).mockResolvedValue({ id: 'supervisor@claude', version: 1, label: 'Supervisor', adapter: 'claude', model: 'sonnet', effort: null });
     const restarted = { ...session, harness: { ...session.harness!, agentProfile: { ...supervisor, digest: 'c'.repeat(64) } } };
-    await act(async () => root.render(<SessionProfile session={restarted} active usageOpen={false} onUsageOpen={() => {}}/>));
+    await act(async () => root.render(<SessionProfile session={restarted} active/>));
     await flush();
     expect(harnessApi.launchProfile).toHaveBeenCalledTimes(2);
     expect(fields()).toEqual({ Model: 'sonnet' });
   });
 
   it('names the agent of a session started without a profile, and asks for no pin', async () => {
-    await act(async () => root.render(<SessionProfile session={hosted(null)} active usageOpen onUsageOpen={() => {}}/>));
+    await act(async () => root.render(<SessionProfile session={hosted(null)} active/>));
     await flush();
     expect(name()).toBe('Codex');
-    expect(pane().textContent).toContain('Started without an agent profile.');
+    // On the agent's own line
+    expect(pane().querySelector('.hs-profile-head p')?.textContent).toBe('Codex · no profile');
+    expect(pane().querySelector('[title="Started without an agent profile"]')).not.toBeNull();
     expect(harnessApi.launchProfile).not.toHaveBeenCalled();
   });
 });
