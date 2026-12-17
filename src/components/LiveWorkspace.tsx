@@ -1,6 +1,6 @@
 import { basename as base, isAbsolutePath } from '../utils/paths';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
-import { ArrowLeft, ArrowRight, BellRing, Brain, Check, ChevronDown, ChevronRight, Copy, CornerDownRight, Eraser, Eye, EyeOff, Folder, FolderOpen, FolderPlus, GitCompare, History, IdCard, Link2, ListTree, MoreHorizontal, Network, Palette, Play, Plus, Radar, RotateCw, Search, ShieldCheck, ShieldOff, SquareDashed, Terminal, Unlink, X } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Brain, Check, ChevronDown, ChevronRight, Copy, CornerDownRight, Eraser, Eye, EyeOff, Folder, FolderOpen, FolderPlus, GitCompare, History, IdCard, Link2, ListTree, MoreHorizontal, Network, Palette, Play, Plus, Radar, RotateCw, Search, ShieldCheck, ShieldOff, SquareDashed, Terminal, Unlink, X } from 'lucide-react';
 import { Button, Dialog, Menu, keepSame } from '@lambda-house/ui';
 import { LayoutView, Pane, PaneMenu, PaneTitle, ShellTools, closeLeaf, findLeaf, leaves as leavesOf, splitLeaf, usePaneTypes, type Layout, type LayoutNode, type PaneContext, type PaneRef, type PaneType } from '@lambda-house/workbench';
 import type { ConversationDrafts } from './ConversationComposer';
@@ -13,7 +13,9 @@ import { readSidePane, saveSidePane, type SidePane } from '../utils/sidePane';
 import ChangesPane from './ChangesPane';
 import { DocumentsPane } from './SessionDocuments';
 import CockpitPanel, { SessionBoard, useCockpit } from './CockpitPanel';
+import NeedsList, { NeedsButton } from './NeedsList';
 import { boardCounts, ROOT_PART } from '../utils/cockpit';
+import { marksKey, needsList } from '../utils/needs';
 import { EarlierOffer, Welcome } from './Welcome';
 import { AgentInstall, InstallRun, agentToCheck } from './AgentInstall';
 import { agentLabel, agentProgram, agents as knownAgents, isCheckedProgram, offered } from '../utils/agents';
@@ -108,9 +110,7 @@ interface Action { label: string; icon: React.ReactNode; run: () => void; title?
 const withChannel = (label: string, channel: Channel | undefined) => channel && channel !== 'stable' ? `${label} · ${CHANNEL_LABEL[channel]}` : label;
 
 /** A button whose actions open as a menu: the "…" of a session row, the "+" of a folder. */
-function RowMenu({ label, actions, icon, title = 'Actions', className = 'hs-actions', buttonClassName, disabled = false, wrapItems = false, tool }: { label: string; actions: Action[] | (() => Action[]); icon?: React.ReactNode; title?: string; className?: string; buttonClassName?: string; disabled?: boolean; wrapItems?: boolean;
-  /** A pane header's tool: a ghost button with `icon` and this text after it (none: the icon alone) */
-  tool?: { text?: string } }) {
+function RowMenu({ label, actions, icon, title = 'Actions', className = 'hs-actions', buttonClassName, disabled = false }: { label: string; actions: Action[] | (() => Action[]); icon?: React.ReactNode; title?: string; className?: string; buttonClassName?: string; disabled?: boolean }) {
   const [at, setAt] = useState<{ top: number; right: number } | null>(null);
   const opened = useRef<Action[]>([]);
   const wrap = useRef<HTMLSpanElement>(null);
@@ -122,10 +122,8 @@ function RowMenu({ label, actions, icon, title = 'Actions', className = 'hs-acti
     setAt(at ? null : { top: box.bottom + 2, right: Math.max(4, window.innerWidth - box.right) });
   };
   return <span className={className} ref={wrap}>
-    {tool
-      ? <Button variant="ghost" size="xs" icon={icon} aria-haspopup="menu" aria-expanded={!!at} aria-label={label} title={title} disabled={disabled} onClick={toggle}>{tool.text || undefined}</Button>
-      : <button type="button" className={buttonClassName} aria-haspopup="menu" aria-expanded={!!at} aria-label={label} title={title} disabled={disabled} onClick={toggle}>{icon ?? <MoreHorizontal size={14}/>}</button>}
-    {at && <Menu label={label} at={at} anchorRef={wrap} wrap={wrapItems} onClose={() => setAt(null)}
+    <button type="button" className={buttonClassName} aria-haspopup="menu" aria-expanded={!!at} aria-label={label} title={title} disabled={disabled} onClick={toggle}>{icon ?? <MoreHorizontal size={14}/>}</button>
+    {at && <Menu label={label} at={at} anchorRef={wrap} onClose={() => setAt(null)}
       items={list().filter(a => !a.asOpened || opened.current.some(o => o.label === a.label)).map(a => ({ key: a.label, label: a.label, title: a.title, icon: a.icon, disabled: a.disabled, onSelect: () => {
         // The latest action of that name: a memoized row's menu still acts on the current Live state
         const current = a.asOpened ? opened.current.find(o => o.label === a.label) : typeof actions === 'function' ? actions().find(next => next.label === a.label) : a;
@@ -734,7 +732,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     if (banner.at < ask.at || (banner.at === ask.at && banner.rowsAfter < ask.at)) return;
     decidedBanner.current = ask.at;
     if (banner.at !== ask.at || !banner.held || banner.session !== ask.session) return;
-    if (rows.some(h => h.id === ask.session && !h.exit)) { setBannerNote(''); select(ask.session); }
+    if (rows.some(h => h.id === ask.session && !h.exit)) { setBannerNote(''); setNeedsOpen(null); select(ask.session); }
     else setBannerNote('The session that notification is about is no longer running.');
   };
   const bannerAsk = useBannerHold(s => (s.held && s.session ? s.at : 0));
@@ -860,7 +858,6 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     if (focusedItem?.kind === 'session' && known.has(focusedItem.id)) setSelected(focusedItem.id);
   }, [listed]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (focus?.id) select(focus.id); }, [focus]); // eslint-disable-line react-hooks/exhaustive-deps
-  const waiting = useMemo(() => hosted.filter(needsYou), [hosted]);
   const suggestions = useMemo(() => [...new Set([status?.home ?? '', ...recentDirectories].filter(Boolean))].slice(0, 40), [status, recentDirectories]);
   const sectionBySession = useMemo(() => sectionFolders(hosted), [hosted]);
   const ordered = useMemo(() => hosted.filter(h => h.exit || !isSupervisor(h))
@@ -988,15 +985,22 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     else void start(target.profile, target.cwd, target.resume, 'app', check, target.plan, target.resume ? target.agent : undefined, target.resume ? undefined : expected(target), target.resume ? undefined : target.onBranch);
   };
   const supervisor = hosted.find(h => !h.exit && isSupervisor(h));
-  // The one read of the cockpit (MCR-219): its panel over the Supervisor's terminal, and the need links in every terminal
+  // The "N need you" list (MCR-568): open or not, and the card a need link in a terminal asked for
+  const [needsOpen, setNeedsOpen] = useState<{ focus: { key: string; at: number } | null } | null>(null);
+  const needsButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => { if (!active) setNeedsOpen(null); }, [active]);
+  // The one read of the cockpit (MCR-219): its panel over the Supervisor's terminal, the button and its list, and the need links in every terminal
   const supervisorShown = !!supervisor && slotsOf(layout).some(l => { const item = itemOf(l.pane); return item?.kind === 'session' && item.id === supervisor.id; });
-  // Read with no Supervisor too: the rows of the list mark a session whose board holds anything
-  const cockpitRead = useCockpit(active, supervisorShown);
+  // Read with no Supervisor too: the list, and the rows that mark a session whose board holds anything
+  const sessionMarks = useMemo(() => marksKey(hosted), [hosted]);
+  const cockpitRead = useCockpit(active, supervisorShown, undefined, undefined, { quick: !!needsOpen, marks: sessionMarks });
+  // One source for the number and the rows, so they cannot disagree
+  const needs = useMemo(() => needsList(cockpitRead.cockpit, hosted), [cockpitRead.cockpit, hosted]);
   // After a read that failed no row claims a board: the last good read may be out of date
   const boards = useMemo(() => boardCounts(cockpitRead.error ? null : cockpitRead.cockpit, hosted), [cockpitRead.cockpit, cockpitRead.error, hosted]);
   // The open needs, as `<part>/<id>`: the same set keeps the same function, so terminals look at their links again only when it changes
   // After a read that failed nothing is a need link (review 17589): the last good read may name a need that closed since
-  const needKeys = supervisor && !cockpitRead.error ? (cockpitRead.cockpit?.actions ?? []).filter(a => a.need && a.by).map(a => `${a.by}/${a.id}`).sort().join(' ') : '';
+  const needKeys = !cockpitRead.error ? (cockpitRead.cockpit?.actions ?? []).filter(a => a.need && a.by).map(a => `${a.by}/${a.id}`).sort().join(' ') : '';
   const isNeed = useCallback((part: string, id: string) => needKeys.split(' ').includes(`${part}/${id}`), [needKeys]);
   // The references of each session's folder (MCR-455): what the person's setting makes a link in its terminal and its Conversation view
   const referencesOf = useReferenceMatchers();
@@ -1010,20 +1014,30 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
       return needKeys ? links : undefined;
     };
   }, [isNeed, needKeys, supervisor?.id]);
-  // A click on a need link: the Supervisor's pane, the cockpit open, the card. It answers nothing
-  const [needFocus, setNeedFocus] = useState<{ key: string; at: number } | null>(null);
-  // The card keeps the keyboard (review 17589): the Supervisor's terminal, shown for the link, does not take it
-  // when it mounts a frame later. Until the card gives it up (the panel says so) or another session is shown
-  const [cardKeeps, setCardKeeps] = useState(false);
-  const followNeed = (part: string, id: string) => {
-    if (!supervisor || !isNeed(part, id)) return;
-    select(supervisor.id);
-    cockpitRead.open();
-    setNeedFocus({ key: `${part}/${id}`, at: Date.now() });
-    setCardKeeps(true);
+  // A click on a need link: the list opens at the card, with or without a Supervisor. It answers nothing
+  const followNeed = (part: string, id: string) => { if (isNeed(part, id)) setNeedsOpen({ focus: { key: `${part}/${id}`, at: Date.now() } }); };
+  const openFromList = (id: string) => { setNeedsOpen(null); select(id); };
+  // The session in whose box a click in the list placed a line. `held`: the session list has shown that line since (its `draft`),
+  // so the note goes when the line does
+  const [placedIn, setPlacedIn] = useState<{ id: string; held: boolean } | null>(null);
+  const placedFromList = (id: string, shown: boolean) => {
+    setPlacedIn({ id, held: false });
+    void refresh();
+    // The list was closed meanwhile: the keyboard stays where the person went, and the line waits under its note
+    if (shown) { setNeedsOpen(null); follow(id); }
   };
-  const cardLeft = useCallback(() => setCardKeeps(false), []);
-  useEffect(() => { if (selected !== supervisor?.id) setCardKeeps(false); }, [selected, supervisor?.id]);
+  useEffect(() => {
+    if (!placedIn) return;
+    const held = hosted.some(h => h.id === placedIn.id && !h.exit && h.harness?.draft);
+    if (held !== placedIn.held) setPlacedIn(held ? { id: placedIn.id, held } : null);
+  }, [placedIn, hosted]);
+  // Takes marks off through the app's gate (MCR-180), each only as it was shown: a newer one stays. A refusal is the caller's to show
+  const seen = async (marks: { id: string; since: number }[]) => {
+    const results = await Promise.allSettled(marks.map(m => harnessApi.ack(m.id, m.since)));
+    await refresh();
+    const failed = results.find(r => r.status === 'rejected');
+    if (failed) throw failed.reason;
+  };
   // The tile's line about the Supervisor folder's trust question goes once a Supervisor ran here (MCR-251 S2)
   useEffect(() => { if (supervisor && !liveList.supervisorStarted) setLiveList(prefs => ({ ...prefs, supervisorStarted: true })); }, [supervisor, liveList.supervisorStarted, setLiveList]);
   // One request at a time, whatever asks: the tile, or the retry of a Supervisor that ended with "not found",
@@ -1448,8 +1462,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const defaultSidebar = () => (
     <Pane as="aside" className="hs-list" aria-label="Hosted sessions" title="Sessions" tools={<>
       <Button variant="ghost" size="xs" icon={<FolderPlus size={14}/>} aria-label="Add project" title="Add a project: choose a folder to work in" onClick={async () => { try { const dir = await pickDirectory(); if (dir) addFolder(dir); } catch (e) { setError(err(e)); } }}/>
-      <RowMenu className="hs-notifications-wrap" tool={{ text: waiting.length ? String(waiting.length) : '' }} wrapItems label="Notifications" title="Notifications from sessions" disabled={!waiting.length}
-        icon={<BellRing size={14}/>} actions={waiting.map(h => ({ label: `${sessionLabel(h)}: ${h.harness!.attention!.text}`, icon: <BellRing size={14}/>, run: () => select(h.id) }))}/>
+      <NeedsButton list={needs} read={cockpitRead} open={!!needsOpen} anchor={needsButton} onToggle={() => setNeedsOpen(open => (open ? null : { focus: null }))}/>
     </>}>
       <div className="hs-list-body">
       {error && <div className="hs-error" role="alert">{error}</div>}
@@ -1787,17 +1800,18 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                     {/* The cockpit sits over the Supervisor's own terminal; a session's board over its own */}
                     {installStrip}
                     {ended}
-                    {!parked && !h.exit && isSupervisor(h) && <CockpitPanel read={cockpitRead} hosted={hosted} label={sessionLabel} onSession={follow} focus={needFocus} onFocused={() => setNeedFocus(null)} onCardLeft={cardLeft}/>}
+                    {!parked && !h.exit && isSupervisor(h) && <CockpitPanel read={cockpitRead} hosted={hosted} label={sessionLabel} onSession={follow}/>}
                     {/* Every other session: its own board, what it and the sessions below it published */}
                     {!parked && !h.exit && isAgent(h) && !isSupervisor(h) && <SessionBoard session={h.id} shown={active && visible} hosted={hosted} label={sessionLabel} onSession={follow}/>}
+                    {!parked && !h.exit && placedIn?.id === h.id && <p className="nl-placed" role="status">A line was placed in this session's input box, not sent. Press Enter there to send it, or delete it there. <Button variant="ghost" size="xs" onClick={() => setPlacedIn(null)}>Dismiss</Button></p>}
                     {/* The terminal attaches only while its body is on screen with some size (MCR-140) */}
                     <PaneBody watching={opened.includes(h.id) && active && visible} terminal={() => {
                       // Only the selected, focused pane takes the keyboard on mount, or a link's focus;
-                      // never from the card a need link opened over the Supervisor's terminal
+                      // never from the "N need you" list while it is open
                       const selectedPane = selected === h.id && focusedItem?.kind === 'session' && focusedItem.id === h.id;
                       return <LiveSession key={h.id} session={h} granted={sessionAccess} offered={conversationOn} places={readingPlaces.current} drafts={conversationDrafts.current} references={referencesOf(h.cwd)}
                         linked={selectedPane && linked?.id === h.id} focusTerminal={() => setLinked({ id: h.id, at: Date.now() })}>
-                        {reading => <TerminalPane id={h.id} name={sessionLabel(h)} active={active} newLineOnShiftEnter={newLineOnShiftEnter(h)} focusOnMount={!reading && selectedPane && !(cardKeeps && isSupervisor(h))} onQuit={() => quit(h)} isSession={isSession} onSession={follow} onEnded={followEnded} needs={needsOf(h.id)} onNeed={followNeed} references={referencesOf(h.cwd)} focusAt={selectedPane && linked?.id === h.id ? linked.at : undefined} onFocused={() => setLinked(l => l?.id === h.id ? null : l)} ask={askSetup(h)}/>}
+                        {reading => <TerminalPane id={h.id} name={sessionLabel(h)} active={active} newLineOnShiftEnter={newLineOnShiftEnter(h)} focusOnMount={!reading && selectedPane && !needsOpen} onQuit={() => quit(h)} isSession={isSession} onSession={follow} onEnded={followEnded} needs={needsOf(h.id)} onNeed={followNeed} references={referencesOf(h.cwd)} focusAt={selectedPane && linked?.id === h.id ? linked.at : undefined} onFocused={() => setLinked(l => l?.id === h.id ? null : l)} ask={askSetup(h)}/>}
                       </LiveSession>;
                     }}>
                       {() => <>
@@ -1866,5 +1880,6 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
         );
       })()}
     </main>
+    {needsOpen && active && <NeedsList list={needs} read={cockpitRead} hosted={hosted} label={sessionLabel} anchor={needsButton} focus={needsOpen.focus} onOpen={openFromList} onPlaced={placedFromList} onSeen={seen} onClose={() => setNeedsOpen(null)}/>}
   </div>;
 }
