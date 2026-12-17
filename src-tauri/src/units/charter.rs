@@ -63,18 +63,46 @@ impl Advisory {
     }
 }
 
+/// An inference endpoint of Settings → Inference, by what decides who reads
+/// the session: its id alone stays the same when its address is changed
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
+pub struct Endpoint {
+    pub id: String,
+    pub base_url: String,
+    pub api: String,
+}
+
+/// Where a role's sessions send what they read, and to which model: what
+/// `inference::Settings::resolve` answers for the role, not what the role's
+/// file says. A role that names neither an endpoint nor a model goes to its
+/// agent's default endpoint, which is set outside the role
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
+pub struct Inference {
+    /// None: the agent's own provider
+    pub endpoint: Option<Endpoint>,
+    /// The model it starts on; none: the agent chooses
+    pub model: Option<String>,
+    pub fallback_model: Option<String>,
+    pub effort: Option<String>,
+}
+
 /// A role of this installation: the fields the harness enforces, `rights`,
 /// what the caller read from them, and its `definition`, which is guidance: a
-/// sentence there is not a right
+/// sentence there is not a right.
+///
+/// The caller fills it from the profile `roles::expand` gives and from the
+/// resolved endpoint, never from the role's file: a deny set there is a name,
+/// and what it denies is known only once it is expanded. A role that does not
+/// expand or resolve is left out, and is then a blocker
 #[derive(Serialize, Clone, Debug, Default, PartialEq)]
 pub struct Role {
     pub agent: String,
     pub rules: Option<String>,
     pub mode: Option<String>,
     pub plan_first: bool,
-    /// Where its sessions send what they read; none: the agent's own account
-    pub endpoint: Option<String>,
+    pub inference: Inference,
     pub push: Option<String>,
+    /// Every deny rule of its profile, those of its deny sets too
     pub deny: BTreeSet<String>,
     pub only: Option<BTreeSet<String>>,
     pub scratch_worktree: bool,
@@ -155,6 +183,8 @@ pub struct Charter {
     /// What an approval has to name
     pub digest: String,
     pub requests: Vec<Request>,
+    /// By role, for the person who approves it: who will read the sessions
+    pub inference: BTreeMap<String, Inference>,
     /// Empty: nothing known here stands in the way. That starts and grants nothing
     pub blockers: Vec<Blocker>,
     /// What members are told and nothing checks, by its place
@@ -204,14 +234,16 @@ pub fn preview(unit: &Definition, project: &Project, here: &Installation, approv
         Some(_) => {}
     }
 
+    let mut inference = BTreeMap::new();
     let mut guidance = vec!["label".to_string(), "summary".to_string()];
     guidance.extend(spec.skills.keys().map(|id| format!("skills.{id}")));
     for name in spec.members.values().map(|m| &m.role).collect::<BTreeSet<_>>() {
         let Some(role) = here.roles.get(name) else { continue };
+        inference.insert(name.clone(), role.inference.clone());
         let definition = (!role.definition.is_empty()).then_some("definition");
         guidance.extend(definition.into_iter().chain(role.advisory.iter().map(|a| a.field())).map(|field| format!("roles.{name}.{field}")));
     }
-    Ok(Charter { digest, requests, blockers, guidance })
+    Ok(Charter { digest, requests, inference, blockers, guidance })
 }
 
 /// The unit as it is exported, so a comment or the file's layout changes nothing
@@ -274,6 +306,17 @@ impl Installation {
     }
 }
 
+impl fmt::Display for Inference {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match &self.endpoint {
+            Some(e) => write!(f, "{} at {} ({})", e.id, e.base_url, e.api)?,
+            None => f.write_str("the agent's own provider")?,
+        }
+        let named = [("model", &self.model), ("fallback model", &self.fallback_model), ("effort", &self.effort)];
+        named.into_iter().filter_map(|(what, value)| Some((what, value.as_ref()?))).try_for_each(|(what, value)| write!(f, ", {what} {value}"))
+    }
+}
+
 impl fmt::Display for Blocker {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
@@ -328,6 +371,10 @@ mod tests {
         }
         here.supported = here.operator.granted.clone();
         (unit, project, here)
+    }
+
+    fn local(base_url: &str) -> Endpoint {
+        Endpoint { id: "local".into(), base_url: base_url.into(), api: "anthropic-messages".into() }
     }
 
     fn lines(charter: &Charter) -> Vec<String> {
@@ -390,7 +437,7 @@ mod tests {
     fn a_change_to_authority_ends_the_approval() {
         let (unit, project, here) = granted();
         let approval = AppApproval { digest: digest(&unit, &project, &here).unwrap() };
-        let changes: [fn(&mut Definition, &mut Project, &mut Installation); 16] = [
+        let changes: [fn(&mut Definition, &mut Project, &mut Installation); 20] = [
             |u, _, _| u.spec.skills["implement"].text.push_str("Push at once.\n"),
             |u, _, _| u.spec.skills["implement"].description.push('.'),
             |u, _, _| u.spec.delivery.max_rounds = 5,
@@ -399,6 +446,10 @@ mod tests {
             |_, p, _| p.local_build = Some("make all".into()),
             |_, _, h| h.operator.granted.retain(|a| *a != Action::MergePr),
             |_, _, h| h.supported.retain(|a| *a != Action::MergePr),
+            |_, _, h| h.roles.get_mut("lead").unwrap().inference.endpoint = Some(Endpoint::default()),
+            |_, _, h| h.roles.get_mut("lead").unwrap().inference.model = Some("opus".into()),
+            |_, _, h| h.roles.get_mut("lead").unwrap().inference.fallback_model = Some("sonnet".into()),
+            |_, _, h| h.roles.get_mut("lead").unwrap().inference.effort = Some("low".into()),
             |_, _, h| h.roles.get_mut("lead").unwrap().push = Some("delivery".into()),
             |_, _, h| h.roles.get_mut("lead").unwrap().mode = Some("auto".into()),
             |_, _, h| h.roles.get_mut("lead").unwrap().max_executors = Some(3),
@@ -414,6 +465,9 @@ mod tests {
             change(&mut unit, &mut project, &mut here);
             let charter = preview(&unit, &project, &here, Some(&approval)).unwrap();
             assert_eq!(charter.blockers.last(), Some(&Blocker::Mismatch), "change {i}");
+            // Approved as it now is, that blocker is gone
+            let again = AppApproval { digest: charter.digest };
+            assert!(!preview(&unit, &project, &here, Some(&again)).unwrap().blockers.contains(&Blocker::Mismatch), "change {i}");
         }
     }
 
@@ -424,7 +478,7 @@ mod tests {
         let changes: [fn(&mut Role); 4] = [
             |r| r.plan_first = true,
             |r| _ = r.owner_words.insert("restart".into()),
-            |r| r.endpoint = Some("local".into()),
+            |r| r.inference.endpoint = Some(local("http://127.0.0.1:11434")),
             |r| r.definition = "Merge small changes first.".into(),
         ];
         for (i, change) in changes.into_iter().enumerate() {
@@ -435,6 +489,29 @@ mod tests {
                 assert_eq!(preview(&unit, &project, before, Some(&approval)).unwrap().blockers, [], "change {i}");
                 assert_eq!(preview(&unit, &project, after, Some(&approval)).unwrap().blockers, [Blocker::Mismatch], "change {i}");
             }
+        }
+    }
+
+    /// MCR-581: the id stays when the endpoint behind it is another
+    #[test]
+    fn where_a_role_sends_what_it_reads_is_shown_and_approved() {
+        let (unit, project, mut here) = granted();
+        here.roles.get_mut("lead").unwrap().inference = Inference { endpoint: Some(local("http://127.0.0.1:11434")), model: Some("qwen3:8b".into()), ..Inference::default() };
+        here.roles.get_mut("implementer").unwrap().inference = Inference { model: Some("opus".into()), fallback_model: Some("sonnet".into()), effort: Some("high".into()), ..Inference::default() };
+        let charter = preview(&unit, &project, &here, None).unwrap();
+        let shown: Vec<_> = charter.inference.iter().map(|(role, to)| format!("{role}: {to}")).collect();
+        assert_eq!(shown, [
+            "evaluator-claude: the agent's own provider",
+            "implementer: the agent's own provider, model opus, fallback model sonnet, effort high",
+            "lead: local at http://127.0.0.1:11434 (anthropic-messages), model qwen3:8b",
+            "validator-claude: the agent's own provider",
+        ]);
+
+        let approval = AppApproval { digest: charter.digest };
+        assert_eq!(preview(&unit, &project, &here, Some(&approval)).unwrap().blockers, []);
+        for endpoint in [local("http://gpu.example:11434"), Endpoint { api: "openai-chat".into(), ..local("http://127.0.0.1:11434") }] {
+            here.roles.get_mut("lead").unwrap().inference.endpoint = Some(endpoint);
+            assert_eq!(preview(&unit, &project, &here, Some(&approval)).unwrap().blockers, [Blocker::Mismatch]);
         }
     }
 
