@@ -1,0 +1,160 @@
+# Agent MCR roles: every role the app offers. Edit them in Settings → Roles, or here.
+# Each role runs on one agent and is checked before it is used. The Supervisor
+# is always there and cannot be removed.
+roles:
+  supervisor:                     # always there; its harness rules are fixed
+    label: Supervisor
+    summary: Runs the owner's requests as tracks, delegates by profile, keeps the cockpit true
+    skills: [main-line, discovered-work, close-out]
+    agent: claude
+    model: opus
+    effort: high
+    permissions:
+      mode: acceptEdits
+    mcp: [atlassian]              # MCP servers the session expects
+    contract:
+      done: [refs]
+      report_status_every_min: 60
+    limits:
+      max_executors: 12
+
+  lead:
+    label: Lead
+    summary: Leads one track below the Supervisor with its own executors; delivers what an independent validator approved
+    rules: lead
+    skills: [main-line, discovered-work, close-out]
+    agent: claude
+    model: opus
+    effort: high
+    permissions:
+      mode: acceptEdits
+      plan_first: true
+      push: delivery
+      deny_sets: [force-push]     # the 14 force-push rules the harness holds
+    contract:
+      done: [refs, unverified]
+      report_status_every_min: 60
+    limits:
+      max_executors: 12
+
+  lead-codex:
+    label: Lead Codex
+    summary: Leads one track below the Supervisor with its own executors; delivers what an independent validator approved
+    rules: lead
+    agent: codex
+    effort: high
+    permissions:
+      mode: workspace-write
+      push: delivery              # Codex takes no deny rules: its sandbox and its prompts hold
+    contract:
+      done: [refs, unverified]
+      report_status_every_min: 60
+    limits:
+      max_executors: 12
+
+  validator:
+    label: Validator
+    summary: Reviews another lineage's work in a scratch worktree and gives a verdict
+    rules: validator              # independent of what it validates; its done carries a verdict
+    agent: codex
+    effort: high
+    permissions:
+      mode: workspace-write
+      worktree: scratch
+    contract:
+      done: [refs, verdict, unverified]
+    limits:
+      max_executors: 0
+
+  validator-claude:
+    label: Validator Claude
+    summary: Reviews another lineage's work in a scratch worktree and gives a verdict
+    rules: validator
+    agent: claude
+    model: opus
+    effort: xhigh
+    permissions:
+      mode: acceptEdits
+      worktree: scratch
+      deny: [Edit, Write]
+    contract:
+      done: [refs, verdict, unverified]
+    limits:
+      max_executors: 0
+
+  implementer:
+    label: Implementer
+    summary: Builds one issue on a branch, runs the gate, hands in; never merges
+    rules: implementer
+    skills: [discovered-work, close-out]
+    agent: claude
+    model: opus
+    fallback_model: sonnet
+    effort: high
+    permissions:
+      mode: acceptEdits
+      deny_sets: [push-and-merge] # git push and gh pr merge
+    contract:
+      done: [refs, gates, unverified]
+      report_status_every_min: 60
+    limits:
+      max_executors: 2
+      tokens_soft: 8000000
+      reservations: [mac-gate, mermaid]
+
+  implementer-codex:
+    label: Implementer Codex
+    summary: Builds one issue on a branch, runs the gate, hands in; never merges
+    rules: implementer
+    skills: [discovered-work, close-out]
+    agent: codex
+    effort: high
+    permissions:
+      mode: workspace-write
+    contract:
+      done: [refs, gates, unverified]
+      report_status_every_min: 60
+    limits:
+      max_executors: 0
+      reservations: [mac-gate, mermaid]
+
+  sre:
+    label: SRE
+    summary: Watches alerts, triages and proposes; changes nothing in the clusters
+    rules: sre
+    agent: claude
+    model: sonnet
+    effort: medium
+    permissions:
+      mode: manual
+      deny: [Edit, Write, "Bash(kubectl apply:*)", "Bash(kubectl delete:*)", "Bash(sops:*)"]
+    mcp: [kubernetes]
+    contract:
+      done: [refs, unverified]
+      report_status_every_min: 60
+      owner_words: [restart, scale]
+    limits:
+      max_executors: 0
+      tokens_soft: 3000000
+
+  backlog:
+    label: Backlog
+    summary: Reviews, plans, assesses and triages the backlog against the real state
+    rules: backlog
+    skills: [discovered-work]
+    agent: claude
+    model: opus
+    effort: high
+    permissions:
+      mode: manual
+      deny: [Edit, Write]
+    mcp: [atlassian]
+    contract:
+      done: [refs]
+      report_status_every_min: 120
+    limits:
+      max_executors: 2
+
+# Skills written in the role form go here. Today's profiles have none: every
+# skill they name is one installed for the agent by its own means.
+skills: {}

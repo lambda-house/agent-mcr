@@ -536,16 +536,16 @@ impl Loaded {
 }
 
 /// The Supervisor used when the roles file has no usable one (MCR-400)
-const SUPERVISOR_FALLBACK: &str = include_str!("profiles/supervisor-claude-opus.toml");
+pub(crate) const SUPERVISOR_FALLBACK: &str = include_str!("profiles/supervisor-claude-opus.toml");
 
 /// The built-in profiles of the builds before roles, which the seeded roles
-/// must equal (`roles::tests`)
+/// must equal (`roles::tests`), less what named our own skills, servers and
+/// reservations (MCR-25)
 #[cfg(test)]
-const BUILT_INS: [(&str, &str); 9] = [
+const BUILT_INS: [(&str, &str); 8] = [
     ("supervisor-claude-opus.toml", SUPERVISOR_FALLBACK),
     ("lead-claude-opus.toml", include_str!("profiles/lead-claude-opus.toml")),
     ("lead-codex.toml", include_str!("profiles/lead-codex.toml")),
-    ("sre-claude-sonnet.toml", include_str!("profiles/sre-claude-sonnet.toml")),
     ("backlog-claude-opus.toml", include_str!("profiles/backlog-claude-opus.toml")),
     ("implementer-claude-opus.toml", include_str!("profiles/implementer-claude-opus.toml")),
     ("implementer-codex.toml", include_str!("profiles/implementer-codex.toml")),
@@ -1580,14 +1580,24 @@ mod tests {
         assert!(role_part("lead").contains("start: plan"));
     }
 
+    /// The SRE role as a person may have saved it: it has owner words of its
+    /// own, which no seeded role has
+    fn saved_sre() -> Launchable {
+        let dir = tempfile::tempdir().unwrap();
+        crate::roles::save(dir.path(), crate::roles::SAVED_BEFORE).unwrap();
+        choose(dir.path(), "sre@claude-sonnet").unwrap()
+    }
+
     #[test]
-    fn every_seeded_role_is_valid_and_every_kind_has_one() {
+    fn every_seeded_role_is_valid_and_every_kind_but_sre_has_one() {
         let loaded = load(Path::new("/nonexistent-config-dir"));
         assert!(loaded.invalid.is_empty(), "{:?}", loaded.invalid);
         assert_eq!(loaded.profiles.len(), BUILT_INS.len());
-        for role in [Role::Supervisor, Role::Lead, Role::Sre, Role::Backlog, Role::Implementer, Role::Validator] {
+        for role in [Role::Supervisor, Role::Lead, Role::Backlog, Role::Implementer, Role::Validator] {
             assert!(loaded.profiles.iter().any(|e| e.profile.role == role), "{role:?}");
         }
+        // SRE is a kind a person can give a role of their own, not a role the app brings (MCR-25)
+        assert!(loaded.profiles.iter().all(|e| e.profile.role != Role::Sre));
         for e in &loaded.profiles {
             assert_eq!(e.origin, Origin::Builtin);
             assert_eq!(e.digest.len(), 64);
@@ -1747,7 +1757,7 @@ mod tests {
     #[test]
     fn owner_words_are_the_shared_list_plus_additions_and_never_less() {
         assert!(OWNER_WORDS.contains(&"build"), "L1: build is an owner word");
-        let sre = load(Path::new("/nonexistent-config-dir")).get("sre@claude-sonnet").unwrap().profile.owner_words();
+        let sre = saved_sre().profile.owner_words();
         for w in OWNER_WORDS {
             assert!(sre.contains(&w.to_string()));
         }
@@ -1830,9 +1840,9 @@ mod tests {
         assert_eq!(claude.tools.deny, FORCE_PUSH_DENIES.map(String::from).to_vec());
         assert!(NO_DELIVERY_DENIES.iter().all(|r| !claude.tools.deny.contains(&r.to_string())), "the lead may push and merge");
         assert!(loaded.get("lead@codex").unwrap().profile.tools.deny.is_empty(), "Codex takes no tool lists");
-        // The other seven: no push, every core owner word, the push and merge denies where they were
+        // The others: no push, every core owner word, the push and merge denies where they were
         let others: Vec<&Entry> = loaded.profiles.iter().filter(|e| e.profile.role != Role::Lead).collect();
-        assert_eq!(others.len(), 7);
+        assert_eq!(others.len(), BUILT_INS.len() - 2);
         for e in others {
             let p = &e.profile;
             assert_eq!((p.permissions.push, p.version), (Push::None, 1), "{}", p.id);
@@ -2301,7 +2311,7 @@ mod tests {
         assert!(errors["roles.yaml: bad"].starts_with("permissions.mode"), "{errors:?}");
         assert_eq!(errors["roles.yaml: odd"], "agent: Terminal is a terminal, and a terminal takes no role", "{errors:?}");
         assert_eq!(errors.len(), 2, "{errors:?}");
-        assert_eq!(loaded.profiles.len(), 10);
+        assert_eq!(loaded.profiles.len(), BUILT_INS.len() + 1);
         // An old id names the role it was seeded as, while the file has it
         assert_eq!(choose(&dir, "backlog@claude-opus").unwrap().profile.id, "backlog@backlog");
         assert!(choose(&dir, "implementer@bad").unwrap_err().contains("permissions.mode"));
@@ -2478,7 +2488,7 @@ mod tests {
         assert_eq!(low.profile.permissions.mode.as_deref(), Some("read-only"));
         assert!(notes.iter().any(|n| n.contains("cannot be passed to codex")));
         // An SRE's owner words and its token cap go along
-        let (low, _) = lower_of(&get("implementer@claude-opus"), &get("sre@claude-sonnet").profile).unwrap();
+        let (low, _) = lower_of(&get("implementer@claude-opus"), &saved_sre().profile).unwrap();
         assert!(low.profile.owner_words().contains(&"restart".to_string()));
         assert_eq!(low.profile.limits.tokens_soft, Some(3_000_000));
         assert_eq!(low.profile.limits.max_executors, Some(0));
@@ -2526,7 +2536,7 @@ mod tests {
         assert!(OWNER_WORDS.iter().all(|w| ROLE_COMMON.contains(w)));
         assert_eq!(role_part("auditor"), role_part("custom"));
         // What a session records, and a record of an older build without the new fields
-        let r = choose(Path::new("/nonexistent-config-dir"), "sre@claude-sonnet").unwrap().reference();
+        let r = saved_sre().reference();
         assert_eq!(r.words, vec!["restart".to_string(), "scale".to_string()]);
         let back: ProfileRef = serde_json::from_value(serde_json::to_value(&r).unwrap()).unwrap();
         assert_eq!(back, r);
@@ -2690,11 +2700,11 @@ mod tests {
         assert_eq!((p.inference.model.as_deref(), p.inference.effort.as_deref(), p.inference.fallback_model.as_deref()), (None, Some("high"), None));
         assert_eq!((p.permissions.mode.as_deref(), p.permissions.push), (Some("workspace-write"), Push::None));
         assert!(p.tools.deny.is_empty() && p.tools.only.is_none(), "Codex takes no tool lists");
-        assert_eq!(p.context.skills, vec!["discovered-work".to_string(), "close-out".to_string()]);
+        assert_eq!(p.context, Context::default(), "it expects no skill or server of ours (MCR-25)");
         assert_eq!(p.contract.done, vec![DoneField::Refs, DoneField::Gates, DoneField::Unverified]);
         assert_eq!(p.contract.report_status_every_min, Some(60));
         assert_eq!(p.limits.max_executors, Some(0));
-        assert_eq!(p.limits.reservations, vec!["mac-gate".to_string(), "mermaid".to_string()]);
+        assert!(p.limits.reservations.is_empty());
         // The Claude implementer's contract, owner words and summary, on another adapter
         let claude = &loaded.get("implementer@claude-opus").unwrap().profile;
         assert_eq!((&p.contract.done, &p.context.skills, p.owner_words(), &p.summary), (&claude.contract.done, &claude.context.skills, claude.owner_words(), &claude.summary));

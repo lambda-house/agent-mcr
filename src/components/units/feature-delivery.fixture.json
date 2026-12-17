@@ -1,0 +1,177 @@
+{
+  "definition": {
+    "apiVersion": "agent-mcr/v1alpha1",
+    "kind": "Unit",
+    "metadata": {
+      "name": "feature-delivery"
+    },
+    "spec": {
+      "label": "Feature delivery",
+      "summary": "A lead directs engineers on one issue; an independent validator reviews each head and tests the deployed build",
+      "agent": "claude",
+      "inputs": [
+        "issue",
+        "repository",
+        "base",
+        "local-build",
+        "ci-environment"
+      ],
+      "members": {
+        "supervisor": {
+          "role": "lead",
+          "activation": "run-start",
+          "max_sessions": 1,
+          "skills": [
+            "supervise"
+          ],
+          "requests": [
+            "assign-work",
+            "request-review",
+            "read-diff",
+            "read-ci",
+            "inspect-deployment",
+            "file-followup",
+            "merge-pr"
+          ]
+        },
+        "engineer": {
+          "role": "implementer",
+          "activation": "on-demand",
+          "max_sessions": 3,
+          "skills": [
+            "implement",
+            "focused-work"
+          ],
+          "requests": [
+            "edit-worktree",
+            "build",
+            "test",
+            "read-ci",
+            "push-branch",
+            "open-pr",
+            "update-pr"
+          ]
+        },
+        "validator": {
+          "role": "validator-claude",
+          "activation": "harness",
+          "max_sessions": 1,
+          "skills": [
+            "verify",
+            "focused-work"
+          ],
+          "requests": [
+            "read-diff",
+            "read-ci",
+            "run-checks",
+            "inspect-deployment",
+            "test-ci-environment",
+            "post-verdict"
+          ]
+        },
+        "evaluator": {
+          "role": "evaluator-claude",
+          "activation": "run-end",
+          "max_sessions": 1,
+          "skills": [
+            "evaluate"
+          ],
+          "requests": [
+            "read-usage",
+            "read-run-outcomes",
+            "post-evaluation"
+          ]
+        }
+      },
+      "relations": [
+        {
+          "from": "supervisor",
+          "type": "directs",
+          "to": [
+            "engineer"
+          ]
+        },
+        {
+          "from": "validator",
+          "type": "reviews",
+          "to": [
+            "supervisor",
+            "engineer"
+          ]
+        },
+        {
+          "from": "evaluator",
+          "type": "observes",
+          "to": [
+            "supervisor",
+            "engineer",
+            "validator"
+          ]
+        }
+      ],
+      "delivery": {
+        "rights": "delegated",
+        "scope": "assigned-issue-in-bound-repository",
+        "push_after": "build-and-tests",
+        "merge": "merge",
+        "bar": "no-p1-p2",
+        "followups": "file",
+        "ci": "all",
+        "max_rounds": 4,
+        "at_max_rounds": "ask-operator",
+        "review_session": "fresh-per-head",
+        "evidence": "per-head",
+        "complete_after": "deployed-tests"
+      },
+      "skills": {
+        "supervise": {
+          "description": "Direct one issue from scope to a tested deployment",
+          "text": "Clarify scope and acceptance criteria, then assign full-stack work.\nSplit work likely to exceed about 40 turns into testable assignments.\nCheck context before assigning more work. At a second compaction,\nplan a handoff for remaining engineering work at a safe checkpoint.\nPreserve the head, evidence, open questions and next action.\nRoute every change through a pull request.\nFor documentation alone, batch edits into one branch review.\nCollect slow check results before requesting independent review.\nAsk the harness for one fresh validator session per new PR head.\nSend the requirements, check results, earlier findings and fixing commits.\nCount all review rounds across sessions, including the first.\nReturn every P1 and P2 finding for a fix.\nFile and link an issue for every P3 that remains.\nBefore the merge, check that the verdict and CI are for the current head.\nIf the last review round still needs changes, stop and send the operator\nthe open findings, the fixes tried and the decision needed.\nClose the issue only after the deployed build passed its tests.\nReport the commit, the follow-ups and the test results.\n"
+        },
+        "focused-work": {
+          "description": "Keep context for decisions and hand off long waits",
+          "text": "Search for relevant lines first. Read about 150 lines at a time.\nStart diffs with --stat, then inspect one file at a time. Reuse\nprevious excerpts of unchanged files. Expand as needed for coverage.\nUse the project's queue or background runner when available.\nFor long checks, arrange a completion notice and register the wait\nwith a reference and expected end. Yield once a wake-up is arranged.\nAvoid sleep loops and repeated log dumps. On return, clear the wait,\nverify the result and share the status, commit and evidence location.\nIf blocked, tell the supervisor what is missing.\n"
+        },
+        "implement": {
+          "description": "Build, test and push one assigned branch",
+          "text": "Build and test the exact commit you will push.\nWhen both pass, push the assigned branch and open or update its pull request.\nTell the supervisor which commit is ready for review.\nAfter a finding, fix it, then build, test and push again without asking.\nTell the supervisor which commit fixes which finding.\n"
+        },
+        "verify": {
+          "description": "Review each head, then test the deployed build",
+          "text": "Check out the exact pull request head in your own scratch worktree.\nTest it against the requirements and review the diff.\nIf you were handed earlier findings, check that each one is fixed, then\nreview the whole head: an earlier verdict does not carry over.\nReport both results and class each finding as P1, P2 or P3, so that the\nvalidator of the next head can start from them.\nIf your head is the one merged, check that the deployed build is the\nmerge commit.\nRun the smoke, acceptance and regression tests against it.\nReport the deployment, the results and what you could not check.\n"
+        },
+        "evaluate": {
+          "description": "Report on the run after it ended",
+          "text": "Post one read-only evaluation of the run with these sections.\nOutcome — cite issue, PR, verified deployment or last completed step,\nreview rounds, rework and outstanding findings.\nUsage — list each session once, including your own observed usage.\nGive role, task, model, effort, results, input-equivalent tokens,\npeak context and compactions where recorded. Attribute costs to tasks\nonly where supported. Separate charges, estimates and unknowns.\nKeep shared usage unallocated. Never sum parent and child totals twice.\nContext — cite evidence of waiting, repeated reads, large tool output,\ncache expiries and handoffs. Distinguish useful checks from repetition.\nCauses overlap. Do not add their estimates or infer cost from mentions.\nRecommendation — assess model, effort, skills and tools against quality.\nPropose one change to test on comparable tasks, with a success measure\nand a quality check, or explain what evidence is missing.\nLeave profiles, permissions and delivery decisions unchanged.\n"
+        }
+      }
+    }
+  },
+  "exported": "apiVersion: agent-mcr/v1alpha1\nkind: Unit\nmetadata:\n  name: feature-delivery\nspec:\n  label: Feature delivery\n  summary: A lead directs engineers on one issue; an independent validator reviews each head and tests the deployed build\n  agent: claude\n  inputs:\n  - issue\n  - repository\n  - base\n  - local-build\n  - ci-environment\n  members:\n    supervisor:\n      role: lead\n      activation: run-start\n      max_sessions: 1\n      skills:\n      - supervise\n      requests:\n      - assign-work\n      - request-review\n      - read-diff\n      - read-ci\n      - inspect-deployment\n      - file-followup\n      - merge-pr\n    engineer:\n      role: implementer\n      activation: on-demand\n      max_sessions: 3\n      skills:\n      - implement\n      - focused-work\n      requests:\n      - edit-worktree\n      - build\n      - test\n      - read-ci\n      - push-branch\n      - open-pr\n      - update-pr\n    validator:\n      role: validator-claude\n      activation: harness\n      max_sessions: 1\n      skills:\n      - verify\n      - focused-work\n      requests:\n      - read-diff\n      - read-ci\n      - run-checks\n      - inspect-deployment\n      - test-ci-environment\n      - post-verdict\n    evaluator:\n      role: evaluator-claude\n      activation: run-end\n      max_sessions: 1\n      skills:\n      - evaluate\n      requests:\n      - read-usage\n      - read-run-outcomes\n      - post-evaluation\n  relations:\n  - from: supervisor\n    type: directs\n    to:\n    - engineer\n  - from: validator\n    type: reviews\n    to:\n    - supervisor\n    - engineer\n  - from: evaluator\n    type: observes\n    to:\n    - supervisor\n    - engineer\n    - validator\n  delivery:\n    rights: delegated\n    scope: assigned-issue-in-bound-repository\n    push_after: build-and-tests\n    merge: merge\n    bar: no-p1-p2\n    followups: file\n    ci: all\n    max_rounds: 4\n    at_max_rounds: ask-operator\n    review_session: fresh-per-head\n    evidence: per-head\n    complete_after: deployed-tests\n  skills:\n    supervise:\n      description: Direct one issue from scope to a tested deployment\n      text: |\n        Clarify scope and acceptance criteria, then assign full-stack work.\n        Split work likely to exceed about 40 turns into testable assignments.\n        Check context before assigning more work. At a second compaction,\n        plan a handoff for remaining engineering work at a safe checkpoint.\n        Preserve the head, evidence, open questions and next action.\n        Route every change through a pull request.\n        For documentation alone, batch edits into one branch review.\n        Collect slow check results before requesting independent review.\n        Ask the harness for one fresh validator session per new PR head.\n        Send the requirements, check results, earlier findings and fixing commits.\n        Count all review rounds across sessions, including the first.\n        Return every P1 and P2 finding for a fix.\n        File and link an issue for every P3 that remains.\n        Before the merge, check that the verdict and CI are for the current head.\n        If the last review round still needs changes, stop and send the operator\n        the open findings, the fixes tried and the decision needed.\n        Close the issue only after the deployed build passed its tests.\n        Report the commit, the follow-ups and the test results.\n    focused-work:\n      description: Keep context for decisions and hand off long waits\n      text: |\n        Search for relevant lines first. Read about 150 lines at a time.\n        Start diffs with --stat, then inspect one file at a time. Reuse\n        previous excerpts of unchanged files. Expand as needed for coverage.\n        Use the project's queue or background runner when available.\n        For long checks, arrange a completion notice and register the wait\n        with a reference and expected end. Yield once a wake-up is arranged.\n        Avoid sleep loops and repeated log dumps. On return, clear the wait,\n        verify the result and share the status, commit and evidence location.\n        If blocked, tell the supervisor what is missing.\n    implement:\n      description: Build, test and push one assigned branch\n      text: |\n        Build and test the exact commit you will push.\n        When both pass, push the assigned branch and open or update its pull request.\n        Tell the supervisor which commit is ready for review.\n        After a finding, fix it, then build, test and push again without asking.\n        Tell the supervisor which commit fixes which finding.\n    verify:\n      description: Review each head, then test the deployed build\n      text: |\n        Check out the exact pull request head in your own scratch worktree.\n        Test it against the requirements and review the diff.\n        If you were handed earlier findings, check that each one is fixed, then\n        review the whole head: an earlier verdict does not carry over.\n        Report both results and class each finding as P1, P2 or P3, so that the\n        validator of the next head can start from them.\n        If your head is the one merged, check that the deployed build is the\n        merge commit.\n        Run the smoke, acceptance and regression tests against it.\n        Report the deployment, the results and what you could not check.\n    evaluate:\n      description: Report on the run after it ended\n      text: |\n        Post one read-only evaluation of the run with these sections.\n        Outcome — cite issue, PR, verified deployment or last completed step,\n        review rounds, rework and outstanding findings.\n        Usage — list each session once, including your own observed usage.\n        Give role, task, model, effort, results, input-equivalent tokens,\n        peak context and compactions where recorded. Attribute costs to tasks\n        only where supported. Separate charges, estimates and unknowns.\n        Keep shared usage unallocated. Never sum parent and child totals twice.\n        Context — cite evidence of waiting, repeated reads, large tool output,\n        cache expiries and handoffs. Distinguish useful checks from repetition.\n        Causes overlap. Do not add their estimates or infer cost from mentions.\n        Recommendation — assess model, effort, skills and tools against quality.\n        Propose one change to test on comparable tasks, with a success measure\n        and a quality check, or explain what evidence is missing.\n        Leave profiles, permissions and delivery decisions unchanged.\n",
+  "gaps": [
+    "members.validator.role: validator-claude: the member needs the rules of a validator and a scratch worktree",
+    "members.evaluator.role: evaluator-claude: there is no such role"
+  ],
+  "faults": [
+    {
+      "from": "max_rounds: 4 ",
+      "to": "max_rounds: 99 ",
+      "error": "spec.delivery.max_rounds: 1 to 30"
+    },
+    {
+      "from": "activation: run-end",
+      "to": "activation: at-the-end",
+      "error": "spec.members.evaluator.activation: unknown variant (not shown), expected one of `run-start`, `on-demand`, `harness`, `run-end` at line 34 column 19"
+    },
+    {
+      "from": "requests: [edit-worktree, build, test,",
+      "to": "requests: [edit-worktree, build,",
+      "error": "spec.members.engineer.requests: push-branch needs build and test"
+    },
+    {
+      "from": "label: Feature delivery",
+      "to": "label: [Feature delivery",
+      "error": "spec.label: invalid type: sequence, expected a string at line 8 column 10"
+    }
+  ]
+}

@@ -30,7 +30,7 @@ Related: [agent-contract.md](agent-contract.md) (rungs), [profiles.md](profiles.
 - A promoted line also allows the MCP servers named in `allowedMcpServers`, none by default (MCR-25). A rule goes by name, whoever configured the server.
 - One bad name refuses the file: without its list a session would still run in auto. None may hold `supervisor` (`terminal_write`, MCR-76).
 
-**Accepted:** an SRE session under a root runs `kubectl` without asking. Besides the role's denies of `apply` and `delete` (best-effort), only Kubernetes RBAC and Claude's classifier limit it.
+**Accepted:** an SRE session under a root runs `kubectl` without asking. Besides the denies the role itself names (best-effort), only Kubernetes RBAC and Claude's classifier limit it.
 
 **The trust record** (`trust_cwd`): `projects.<canonical folder>.hasTrustDialogAccepted` in `~/.claude.json`, or in `.claude.json` below an absolute `CLAUDE_CONFIG_DIR` the service sees.
 - Only for a session the root promotes, never on an inference endpoint (owner, 10 Dec 2026).

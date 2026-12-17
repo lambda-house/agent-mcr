@@ -15303,6 +15303,8 @@ mod tests {
         let config = home.join(".claude.json");
         std::fs::write(&config, br#"{"projects":{"/other":{"hasTrustDialogAccepted":false}},"existing":42}"#).unwrap();
         std::fs::write(dir.join("auto-mode.json"), br#"{"roots":["~/work"],"allowedMcpServers":["atlassian","home-assistant"]}"#).unwrap();
+        // The seed has no SRE role (MCR-25); this person saved theirs
+        crate::roles::save(&dir, crate::roles::SAVED_BEFORE).unwrap();
         let listener = Listener::bind(dir.join("runner.sock")).unwrap();
         let spawned = Arc::new(Mutex::new(Vec::<(Value, bool)>::new()));
         let seen = spawned.clone();

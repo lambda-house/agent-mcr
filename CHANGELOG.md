@@ -36,6 +36,12 @@
 - **Install and open this version first, then add the key.** The old service runs on until you open the new app, and an earlier version refuses a file with a key it does not know, the roots included: new Claude Code sessions then do not start in any folder, and Codex sessions start without what the root gives them. Before you go back to an earlier version, take the key out.
 - A name that is not valid refuses the whole file in the same way, and so does one that contains `supervisor` or is a server of Agent MCR's own (MCR-25).
 
+### The roles the app brings
+
+- The built-in roles no longer name things only the makers of Agent MCR have: the skills `main-line`, `discovered-work` and `close-out`, the MCP servers `atlassian` and `kubernetes`, and the reservations `mac-gate` and `mermaid`. The SRE role is no longer built in. The other eight roles start with the same model, mode and permissions as before (MCR-25).
+- **If you use the roles as they are and never saved them, save them before you install this version:** open Settings → Roles and press **Save**. That writes `roles.yaml`, and this version leaves a saved file as it is, the SRE role included. The tab says "Not saved yet" while there is no file.
+- Without a saved file, the SRE role and those names are gone after the update. A session that runs as SRE keeps its role when you restart it; only a Supervisor's restart that asks for the role as it is now is refused. You can add a role with the rules `sre` yourself in Settings → Roles.
+
 ### Codex approval review under an auto-mode root
 
 - In a configured auto-mode root such as `~/work`, eligible Codex sessions start with automatic approval review. Codex can review a request to read a remote Git ref on your behalf. The workspace sandbox and its network rules still apply. The session row in Live shows its launch mode and the reason when the harness requests operator review.
@@ -45,7 +51,8 @@
 ### Links for tickets and pull requests: the cockpit and the Live list (Beta)
 
 - A reference in the cockpit (a track's refs, a task's ref and the refs of a decision it asks for) is now a link when the Settings → **Links** of the folder of the agent that published it name where it goes. A click shows where it goes first, as an action's link does, and opens it in your browser only after you confirm. A full address an agent wrote is shown as the agent's, with a warning when Settings → Links does not name its site or project. A list shows six references and folds the rest behind **N more**. The cockpit opens only public `https://` addresses: a reference on a self-hosted GitLab over http, on a port or on a local host stays text there, and is still a link in the terminal.
-- The cockpit and the "N need you" list no longer know any Jira site of their own accord. They trust the ones you named in Settings → Links: a link there asks first, as every link does, but without the stronger warning. If you have no Jira site in Settings → Links, Jira links show that warning until you add yours (MCR-25).
+- The cockpit and the "N need you" list no longer know any Jira site of their own accord. A link to an issue page (`/browse/MCR-417`) on a Jira site you named in Settings → Links asks first, as every link does, but without the stronger warning. Every other page there, such as a board, a filter, a project or a sign-in page, shows that warning, and so does every Jira link until you name your site (MCR-25, MCR-592).
+- The Work pane no longer knows a Jira site of its own accord either. A work item's Jira key opens the site that Settings → Links names for its project, and its address shows under the mouse. A key with no site there is plain text (MCR-25).
 - A row in the Live list shows the tickets, pull requests and commits it names (in what it asks you, in what it waits for, and in its work) as links under the row. **Tickets**, under Session in the session's Profile pane, links the keys you named. A click opens the browser, as a link in the terminal does, and does not select the row.
 - Agents may now write the short forms in a cockpit's refs. Elsewhere outside the terminal they still write the full address.
 

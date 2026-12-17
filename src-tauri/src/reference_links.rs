@@ -390,6 +390,12 @@ fn below(base: &str, url: &tauri::Url) -> Option<String> {
     Some(format!("/{}", parts.collect::<Vec<_>>().join("/")))
 }
 
+/// The page of one issue, as a site sees its path: `/browse/KEY-N` whole, the
+/// key and the number as a reference has them, and nothing after it
+pub fn issue_page(path: &str) -> bool {
+    path.strip_prefix("/browse/").and_then(|issue| issue.split_once('-')).is_some_and(|(key, n)| project_key(key) && number(n))
+}
+
 /// A path written plainly: letters, digits and `/ . _ ~ -`, no empty part. No
 /// `%` or `;`, so a server reads it as it is written here
 pub fn plain_path(path: &str) -> bool {

@@ -1,0 +1,36 @@
+/* The Units screen (MCR-576). Colours and sizes are the tokens' */
+.units { display: flex; flex-direction: column; height: 100%; min-width: 0; color: var(--text); font-size: var(--fs-13); }
+.units-bar { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2); padding: var(--sp-1) var(--sp-4); border-bottom: 1px solid var(--line); }
+/* Two tabs always fit: no scroller, and the bar has the line */
+.units .units-tabs { overflow: visible; border-bottom: 0; }
+.units-actions { display: flex; flex-wrap: wrap; gap: var(--sp-2); margin-left: auto; }
+.units-status { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-1) var(--sp-2); min-height: 32px; padding: var(--sp-1) var(--sp-4); font-size: var(--fs-12); color: var(--text-muted); overflow-wrap: anywhere; }
+.units-error { color: var(--danger); }
+.units-panel { flex: 1; min-height: 0; overflow: auto; padding: var(--sp-2) var(--sp-4) var(--sp-4); }
+.units-panel[hidden] { display: none; }
+.units-panel:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+
+.units-yaml { display: block; width: 100%; height: 100%; min-height: 200px; resize: none; padding: var(--sp-2); border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface-1); font-family: var(--font-mono); font-size: var(--fs-12); line-height: 1.5; tab-size: 2; white-space: pre; }
+.units-yaml:focus { border-color: var(--focus); }
+.units-yaml[aria-invalid="true"] { border-color: var(--danger-line); }
+
+.units-preview { display: flex; flex-direction: column; gap: var(--sp-5); max-width: 1100px; }
+.units-preview code, .units-skill pre { font-family: var(--font-mono); font-size: var(--fs-12); }
+.units-preview ul { list-style: none; }
+.units-head h2 { display: inline; margin-right: var(--sp-2); font-size: var(--fs-16); }
+.units-preview h3 { margin-bottom: var(--sp-2); font-size: var(--fs-13); }
+.units-hint { margin-bottom: var(--sp-2); font-size: var(--fs-12); color: var(--text-muted); }
+.units-gaps { margin-bottom: var(--sp-2); overflow-wrap: anywhere; }
+.units-gaps + p { margin-bottom: var(--sp-2); }
+
+.units-members { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr)); gap: var(--sp-3); }
+.units-member { min-width: 0; padding: var(--sp-3); border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface-1); }
+.units-member h4 { display: flex; align-items: center; gap: var(--sp-2); margin-bottom: var(--sp-2); font-size: var(--fs-13); overflow-wrap: anywhere; }
+.units-gap { display: block; font-size: var(--fs-12); color: var(--warn); }
+.units-words { display: flex; flex-wrap: wrap; gap: var(--sp-1); }
+.units-relations { display: flex; flex-direction: column; gap: var(--sp-2); overflow-wrap: anywhere; }
+
+.units-skill { padding: var(--sp-2) 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.units-skill summary { cursor: pointer; }
+.units-skill .units-hint { margin: var(--sp-2) 0; }
+.units-skill pre { padding: var(--sp-2); border-radius: var(--r-md); background: var(--surface-1); white-space: pre-wrap; }

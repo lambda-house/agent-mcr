@@ -13,10 +13,6 @@ effort = "high"
 [permissions]
 mode = "acceptEdits"
 
-[context]
-skills = ["main-line", "discovered-work", "close-out"]
-mcp.require = ["atlassian"]
-
 [contract]
 done = ["refs"]
 report_status_every_min = 60

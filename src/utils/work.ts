@@ -1,7 +1,10 @@
+import { referenceFor, type ReferenceRules } from './terminalLinks';
+
 // The Work pane's data (MCR-426): a work-graph project of teob memory as the
 // service reads it (`work.rs`), and how the pane groups it. Everything here
 // came from memory: text to show, never a command, a link or a click, except a
-// `jira:KEY` label whose key passes `jiraKey`: `jiraUrl` makes its one link.
+// `jira:KEY` label whose key passes `jiraKey`: `jiraUrl` makes its one link,
+// on the site the person's setting names for that key.
 
 /** An item as a row shows it: never its body (the service leaves it out) */
 export interface WorkRow {
@@ -146,8 +149,6 @@ export function waitsFor(why: WorkWhy): string {
  * of a label goes into the link.
  */
 export const JIRA_KEY = /^[A-Z][A-Z0-9]{1,9}-[0-9]{1,7}$/;
-/** The fixed Jira site; a link is this and a key that passes `JIRA_KEY`, never anything memory wrote */
-export const JIRA_BROWSE = 'https://teob.atlassian.net/browse/';
 
 /** The Jira key of a row's first `jira:KEY` label that is a key, if any */
 export function jiraKey(labels: readonly string[]): string | undefined {
@@ -161,10 +162,14 @@ export function jiraKey(labels: readonly string[]): string | undefined {
 /** The first `jira:` label, whatever it holds: shown as text when it is no key */
 export const jiraLabel = (labels: readonly string[]) => labels.find(l => l.startsWith('jira:'));
 
-/** The one link a row may have: the fixed Jira site and its strict key, else none */
-export function jiraUrl(labels: readonly string[]): string | undefined {
+/**
+ * The one link a row may have: its strict key on the Jira site that Settings →
+ * Links names for the key's project (MCR-25), built by the terminal's resolver.
+ * No site, no link: the app knows none of its own accord.
+ */
+export function jiraUrl(labels: readonly string[], rules: ReferenceRules | null): string | undefined {
   const key = jiraKey(labels);
-  return key ? JIRA_BROWSE + key : undefined;
+  return (key && rules && referenceFor(key, rules)) || undefined;
 }
 
 /**
