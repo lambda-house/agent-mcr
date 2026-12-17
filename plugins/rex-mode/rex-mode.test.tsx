@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act } from 'react';
+import { act, useEffect, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { pluginRegistry, harnessApi, type HarnessStatus, type Hosted } from '@agent-mcr/host';
@@ -22,6 +22,18 @@ vi.mock('@agent-mcr/host', async (importOriginal) => ({
   DocumentsPane: ({ folder }: { folder: string }) => <div data-testid="documents-pane">{folder}</div>,
   SessionProfile: ({ session }: { session: Hosted }) => <div data-testid="profile-pane">{session.id}</div>,
   AppCountersList: () => <div data-testid="all-stats-view">Stats</div>,
+  // The real hook polls the host's own harnessApi, which this mock replaces: read the mock instead
+  useHostedSessions: () => {
+    const [list, setList] = useState<Hosted[] | null>(null);
+    useEffect(() => {
+      let on = true;
+      void harnessApi.listSince('').then((a) => on && a.sessions && setList(a.sessions));
+      return () => {
+        on = false;
+      };
+    }, []);
+    return list;
+  },
   harnessApi: {
     status: vi.fn(),
     listSince: vi.fn(),
@@ -97,6 +109,7 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
+  pluginRegistry.setEnabled(plugin.id, false); // clears the plugin's host-owned state
   pluginRegistry.unregister(plugin.id);
 });
 
@@ -209,5 +222,34 @@ describe('rex-mode plugin', () => {
     expect(rows[0].textContent).toContain('feat-oauth');
     expect(rows[0].textContent).toContain('my-app');
     expect(list.textContent).not.toContain('Old done task');
+  });
+
+  it('keeps the open tab, split, drawer and sidebar across a hot swap and does not auto-open again', async () => {
+    pluginRegistry.setEnabled(plugin.id, true);
+    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await flush();
+    const ids = () => [...host.querySelectorAll('[data-testid="terminal-pane"]')].map((e) => e.getAttribute('data-session-id'));
+    expect(ids()).toEqual(['sess-1']);
+
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Split right"]')!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Control panel"]')!.click());
+    const item = [...host.querySelectorAll<HTMLButtonElement>('[role="option"]')].find((b) =>
+      b.textContent?.includes('Changes (Git diff)'),
+    )!;
+    await act(async () => item.click());
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Toggle sidebar"]')!.click());
+    expect(ids()).toEqual(['sess-1', 'sess-2']);
+    expect(host.querySelector('[data-testid="changes-pane"]')).not.toBeNull();
+    expect(host.querySelector('.rex-sidebar')).toBeNull();
+
+    // A swap unmounts the tree and mounts the new one while the plugin stays enabled
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await flush();
+
+    expect(ids()).toEqual(['sess-1', 'sess-2']);
+    expect(host.querySelector('[data-testid="changes-pane"]')).not.toBeNull();
+    expect(host.querySelector('.rex-sidebar')).toBeNull();
   });
 });

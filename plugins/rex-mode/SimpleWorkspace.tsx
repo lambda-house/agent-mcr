@@ -25,7 +25,7 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
-import { Button, Menu, keepSame } from '@lambda-house/ui';
+import { Button, Menu } from '@lambda-house/ui';
 import { JournalProvider, JournalView, refreshJournal, type Journal } from '@lambda-house/journal';
 import {
   AgentMark,
@@ -56,6 +56,8 @@ import {
   subagentActive,
   tildePath,
   topRowProps,
+  useHostedSessions,
+  usePluginState,
   useStore,
   type HarnessStatus,
   type Hosted,
@@ -66,7 +68,7 @@ import { flattenActiveSessions } from './projects';
 import './rex-mode.css';
 
 const PINNED_KEY = 'agent-mcr-simple-folders';
-const POLL_MS = 2000;
+const PLUGIN_ID = 'rex-mode';
 
 function readPinned(): string[] {
   try {
@@ -134,24 +136,33 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
   const setSettingsOpen = useStore((s) => s.setSettingsOpen);
 
   const [status, setStatus] = useState<HarnessStatus | null>(null);
-  const [hosted, setHosted] = useState<Hosted[]>([]);
+  // The host's shared list (null until its first read) plus sessions started here that it has not listed yet
+  const live = useHostedSessions();
+  const [added, setHosted] = useState<Hosted[]>([]);
+  useEffect(() => {
+    if (live) setHosted((prev) => (prev.some((a) => live.some((l) => l.id === a.id)) ? prev.filter((a) => !live.some((l) => l.id === a.id)) : prev));
+  }, [live]);
+  const hosted = useMemo(
+    () => (live ? [...added.filter((a) => !live.some((l) => l.id === a.id)), ...live] : added),
+    [live, added],
+  );
   const [resumable, setResumable] = useState<Resumable[]>([]);
   const [pinned, setPinned] = useState<string[]>(readPinned);
   const [consentNeeded, setConsentNeeded] = useState(false);
   const [error, setError] = useState('');
   const [starting, setStarting] = useState(false);
 
-  // Rex layout state
-  const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [tabs, setTabs] = useState<string[]>([]);
-  const [primaryId, setPrimaryId] = useState<string | null>(null);
-  const [splitDir, setSplitDir] = useState<'row' | 'col' | null>(null);
-  const [splitId, setSplitId] = useState<string | null>(null);
-  const [focusedSlot, setFocusedSlot] = useState<'primary' | 'split'>('primary');
+  // Rex layout state lives in the host (usePluginState) so a hot swap of this plugin keeps it
+  const [sidebarOpen, setSidebarOpen] = usePluginState(PLUGIN_ID, 'sidebarOpen', true);
+  const [tabs, setTabs] = usePluginState<string[]>(PLUGIN_ID, 'tabs', []);
+  const [primaryId, setPrimaryId] = usePluginState<string | null>(PLUGIN_ID, 'primaryId', null);
+  const [splitDir, setSplitDir] = usePluginState<'row' | 'col' | null>(PLUGIN_ID, 'splitDir', null);
+  const [splitId, setSplitId] = usePluginState<string | null>(PLUGIN_ID, 'splitId', null);
+  const [focusedSlot, setFocusedSlot] = usePluginState<'primary' | 'split'>(PLUGIN_ID, 'focusedSlot', 'primary');
 
   // On-demand session drawer & full-mode overlay views (all driven from Control Panel)
-  const [drawer, setDrawer] = useState<SideDrawer>('');
-  const [overlay, setOverlay] = useState<OverlayView>('');
+  const [drawer, setDrawer] = usePluginState<SideDrawer>(PLUGIN_ID, 'drawer', '');
+  const [overlay, setOverlay] = usePluginState<OverlayView>(PLUGIN_ID, 'overlay', '');
 
   // Control Panel (Cmd+K / Cmd+Shift+P)
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -162,7 +173,6 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
   const [spawnMenu, setSpawnMenu] = useState<{ cwd: string; top: number; left: number } | null>(null);
 
   const mounted = useRef(true);
-  const stamp = useRef('');
   const paletteInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -179,10 +189,6 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
       setStatus(s);
       setConsentNeeded(false);
       setError('');
-      const { sessions, stamp: next } = await harnessApi.listSince('');
-      if (!mounted.current) return;
-      stamp.current = next;
-      if (sessions) setHosted((prev) => keepSame(prev, sessions));
     } catch (e) {
       if (!mounted.current) return;
       if (notAllowed(e)) {
@@ -196,29 +202,6 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
   useEffect(() => {
     void refresh();
   }, [refresh]);
-
-  // Poll live sessions
-  useEffect(() => {
-    if (consentNeeded) return;
-    let busy = false;
-    const poll = async () => {
-      if (busy || document.hidden) return;
-      busy = true;
-      try {
-        const { sessions, stamp: next } = await harnessApi.listSince(stamp.current);
-        if (mounted.current && sessions) {
-          stamp.current = next;
-          setHosted((prev) => keepSame(prev, sessions));
-        }
-      } catch {
-        /* keep current list on transient poll error */
-      } finally {
-        busy = false;
-      }
-    };
-    const timer = setInterval(() => void poll(), POLL_MS);
-    return () => clearInterval(timer);
-  }, [consentNeeded]);
 
   // Load recent resumable sessions when Control Panel opens or on empty state
   const loadResumable = useCallback(() => {
@@ -240,6 +223,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
 
   // Drop stale tab / pane references if a session was forgotten
   useEffect(() => {
+    if (!live) return; // not read yet: a swap must not drop tabs against an empty list
     setTabs((prev) => {
       const next = prev.filter((id) => hostedById.has(id));
       return next.length === prev.length ? prev : next;
@@ -253,19 +237,19 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
       setSplitDir(null);
       setFocusedSlot('primary');
     }
-  }, [hosted, hostedById, primaryId, splitId]);
+  }, [live, hosted, hostedById, primaryId, splitId, setTabs, setPrimaryId, setSplitId, setSplitDir, setFocusedSlot]);
 
-  // Auto-open the first running session on initial load if no tab is open yet
-  const autoOpened = useRef(false);
+  // Auto-open the first running session on the plugin's first mount only, never after a hot swap
+  const [autoOpened, setAutoOpened] = usePluginState(PLUGIN_ID, 'autoOpened', false);
   useEffect(() => {
-    if (autoOpened.current || hosted.length === 0) return;
-    autoOpened.current = true;
+    if (autoOpened || hosted.length === 0) return;
+    setAutoOpened(true);
     const first = hosted.find((h) => !h.exit) ?? hosted[0];
     if (first) {
       setTabs((prev) => (prev.includes(first.id) ? prev : [...prev, first.id]));
       setPrimaryId((prev) => prev ?? first.id);
     }
-  }, [hosted]);
+  }, [hosted, autoOpened, setAutoOpened, setTabs, setPrimaryId]);
 
   const focusedSessionId = focusedSlot === 'split' && splitId ? splitId : primaryId;
   const focusedSession = focusedSessionId ? hostedById.get(focusedSessionId) ?? null : null;
