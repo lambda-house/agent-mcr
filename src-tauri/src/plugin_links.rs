@@ -10,6 +10,11 @@
 //!   operator's login-shell environment with `MCR_PLUGINS_DIR` pointing at
 //!   `<config_dir>/plugins`. At most one build runs per plugin at a time, and
 //!   edits during an active build queue at most one follow-up build.
+//! - **Lifecycle & safety.** Builds run in an isolated process group (Unix) or
+//!   Job Object (Windows) that is terminated on leader exit, timeout, unlink,
+//!   command edit, or manager drop. Output keeps the last 256 KiB (40 lines).
+//!   Deleted or moved source folders are reported as errors and reattached
+//!   automatically when recreated.
 
 use crate::inference::Unreadable;
 use crate::ui_plugins::{is_valid_plugin_id, plugins_dir};
@@ -17,11 +22,11 @@ use notify::event::ModifyKind;
 use notify::{Config as NotifyConfig, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -35,6 +40,8 @@ pub(crate) const MAX_OUTPUT_LINES: usize = 40;
 const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(300);
 const BUILD_TIMEOUT: Duration = Duration::from_secs(120);
+const RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
+const DROP_WAIT: Duration = Duration::from_secs(5);
 #[cfg(unix)]
 const ENV_CACHE_TTL: Duration = Duration::from_secs(60);
 #[cfg(unix)]
@@ -112,8 +119,117 @@ pub struct BuildOutcome {
     pub duration_ms: u64,
 }
 
+/// Rolling byte-capped tail buffer keeping the LAST `max_bytes` bytes of output.
+pub(crate) struct TailBuffer {
+    max_bytes: usize,
+    buf: VecDeque<u8>,
+}
+
+impl TailBuffer {
+    pub(crate) fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            buf: VecDeque::with_capacity(max_bytes.min(8192)),
+        }
+    }
+
+    pub(crate) fn push(&mut self, bytes: &[u8]) {
+        if self.max_bytes == 0 || bytes.is_empty() {
+            return;
+        }
+        if bytes.len() >= self.max_bytes {
+            self.buf.clear();
+            self.buf
+                .extend(&bytes[bytes.len() - self.max_bytes..]);
+            return;
+        }
+        let overflow = (self.buf.len() + bytes.len()).saturating_sub(self.max_bytes);
+        if overflow > 0 {
+            self.buf.drain(..overflow);
+        }
+        self.buf.extend(bytes);
+    }
+
+    pub(crate) fn to_string_lossy(&self) -> String {
+        let mut raw: Vec<u8> = Vec::with_capacity(self.buf.len());
+        let (front, back) = self.buf.as_slices();
+        raw.extend_from_slice(front);
+        raw.extend_from_slice(back);
+        // If front-trimming split a multi-byte UTF-8 character, drop leading continuation bytes.
+        let mut start = 0;
+        while start < raw.len() && (raw[start] & 0xC0) == 0x80 {
+            start += 1;
+        }
+        String::from_utf8_lossy(&raw[start..]).into_owned()
+    }
+}
+
+/// Cancellation handle attached to an active build's process group / job object.
+#[derive(Default)]
+pub struct BuildCancel {
+    cancelled: AtomicBool,
+    #[cfg(unix)]
+    pgid: Mutex<Option<libc::pid_t>>,
+    #[cfg(windows)]
+    job: Mutex<Option<crate::runner::WinJob>>,
+}
+
+impl BuildCancel {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    #[cfg(unix)]
+    pub fn register_pgid(&self, pgid: libc::pid_t) {
+        let mut guard = lock_or_recover(&self.pgid);
+        *guard = Some(pgid);
+        if self.cancelled.load(Ordering::SeqCst) {
+            // SAFETY: `pgid` was just created as a new process group leader and is not yet reaped.
+            unsafe { libc::killpg(pgid, libc::SIGKILL) };
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn clear_pgid(&self) {
+        let mut guard = lock_or_recover(&self.pgid);
+        *guard = None;
+    }
+
+    #[cfg(windows)]
+    pub fn register_job(&self, job: crate::runner::WinJob) {
+        let mut guard = lock_or_recover(&self.job);
+        if self.cancelled.load(Ordering::SeqCst) {
+            job.terminate();
+        }
+        *guard = Some(job);
+    }
+
+    #[cfg(windows)]
+    pub fn clear_job(&self) {
+        let mut guard = lock_or_recover(&self.job);
+        *guard = None;
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        #[cfg(unix)]
+        if let Some(pgid) = *lock_or_recover(&self.pgid) {
+            // SAFETY: `pgid` is cleared before `wait()` reaps the leader, so this group still exists or is a zombie awaiting our own wait.
+            unsafe { libc::killpg(pgid, libc::SIGKILL) };
+        }
+        #[cfg(windows)]
+        if let Some(job) = lock_or_recover(&self.job).as_ref() {
+            job.terminate();
+        }
+    }
+}
+
 pub trait BuildRunner: Send + Sync {
-    fn run(&self, link: &PluginLink, plugins_dir: &Path) -> BuildOutcome;
+    fn run(&self, link: &PluginLink, plugins_dir: &Path, cancel: &BuildCancel) -> BuildOutcome;
 }
 
 impl PluginLinksFile {
@@ -211,9 +327,29 @@ fn validate_abs_path(label: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Canonicalize `path`, falling back to canonicalizing its nearest existing ancestor
+/// and re-attaching the non-existent suffix (so e.g. `/tmp/cfg/plugins` before creation
+/// still resolves `/private/tmp/cfg/plugins` on macOS).
+pub fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canon) = dunce::canonicalize(path) {
+        return canon;
+    }
+    let mut cur = path.parent();
+    while let Some(anc) = cur {
+        if let Ok(canon_anc) = dunce::canonicalize(anc) {
+            if let Ok(rel) = path.strip_prefix(anc) {
+                return canon_anc.join(rel);
+            }
+            return canon_anc;
+        }
+        cur = anc.parent();
+    }
+    path.to_path_buf()
+}
+
 /// Resolve initial id and build command defaults from a picked plugin source folder.
 pub fn resolve_link_defaults(source_dir: &Path) -> LinkDefaults {
-    let canon_source = dunce::canonicalize(source_dir).unwrap_or_else(|_| source_dir.to_path_buf());
+    let canon_source = canonicalize_best_effort(source_dir);
     let manifest_id = crate::features::read_capped(&canon_source.join("manifest.json"), MAX_FILE)
         .ok()
         .flatten()
@@ -341,15 +477,44 @@ pub fn strip_ansi_and_tail_lines(raw: &str, max_lines: usize) -> String {
 #[cfg(unix)]
 type EnvCache = Option<(Instant, Vec<(String, String)>)>;
 
-#[derive(Default)]
 pub struct ShellBuildRunner {
+    timeout: Duration,
     #[cfg(unix)]
     env_cache: Mutex<EnvCache>,
+    #[cfg(test)]
+    fixed_env: Option<Vec<(String, String)>>,
+}
+
+impl Default for ShellBuildRunner {
+    fn default() -> Self {
+        Self {
+            timeout: BUILD_TIMEOUT,
+            #[cfg(unix)]
+            env_cache: Mutex::new(None),
+            #[cfg(test)]
+            fixed_env: None,
+        }
+    }
 }
 
 impl ShellBuildRunner {
+    #[cfg(test)]
+    pub fn with_test_config(timeout: Duration, fixed_env: Vec<(String, String)>) -> Self {
+        Self {
+            timeout,
+            #[cfg(unix)]
+            env_cache: Mutex::new(None),
+            fixed_env: Some(fixed_env),
+        }
+    }
+
     #[cfg(unix)]
     fn resolved_env(&self, force_refresh: bool) -> (Vec<(String, String)>, bool) {
+        #[cfg(test)]
+        if let Some(env) = &self.fixed_env {
+            return (env.clone(), false);
+        }
+
         if !force_refresh {
             if let Ok(guard) = self.env_cache.lock() {
                 if let Some((at, env)) = guard.as_ref() {
@@ -426,11 +591,77 @@ fn parse_probed_env(out: &str, nonce: &str) -> Option<Vec<(String, String)>> {
 }
 
 #[cfg(unix)]
+fn set_nonblocking(fd: std::os::fd::RawFd) {
+    // SAFETY: `fd` is a valid pipe file descriptor owned by the child stdout/stderr handle.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn drain_nonblocking_fd<R: std::io::Read>(pipe: &mut Option<R>, tail: &mut TailBuffer) {
+    let Some(reader) = pipe.as_mut() else { return };
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => {
+                *pipe = None;
+                break;
+            }
+            Ok(n) => tail.push(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                *pipe = None;
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn poll_and_drain<R1: std::io::Read + std::os::fd::AsRawFd, R2: std::io::Read + std::os::fd::AsRawFd>(
+    stdout: &mut Option<R1>,
+    stderr: &mut Option<R2>,
+    tail: &mut TailBuffer,
+    wait_ms: i32,
+) {
+    let mut fds = [libc::pollfd {
+        fd: -1,
+        events: libc::POLLIN,
+        revents: 0,
+    }; 2];
+    let mut count = 0;
+    if let Some(out) = stdout.as_ref() {
+        fds[count].fd = out.as_raw_fd();
+        count += 1;
+    }
+    if let Some(err) = stderr.as_ref() {
+        fds[count].fd = err.as_raw_fd();
+        count += 1;
+    }
+    if count > 0 {
+        // SAFETY: `fds[..count]` holds valid open pipe fds for the duration of `poll`.
+        unsafe { libc::poll(fds.as_mut_ptr(), count as libc::nfds_t, wait_ms) };
+    } else if wait_ms > 0 {
+        thread::sleep(Duration::from_millis(wait_ms as u64));
+    }
+    drain_nonblocking_fd(stdout, tail);
+    drain_nonblocking_fd(stderr, tail);
+}
+
+#[cfg(unix)]
 fn run_shell_command_once(
     link: &PluginLink,
     plugins_dir: &Path,
     env: &[(String, String)],
+    timeout: Duration,
+    cancel: &BuildCancel,
 ) -> (Option<i32>, BuildOutcome) {
+    use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
@@ -464,53 +695,91 @@ fn run_shell_command_once(
     };
 
     let pid = child.id() as libc::pid_t;
-    let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
-    let out_reader = child
-        .stdout
-        .take()
-        .map(|pipe| spawn_pipe_reader(pipe, Arc::clone(&buf)));
-    let err_reader = child
-        .stderr
-        .take()
-        .map(|pipe| spawn_pipe_reader(pipe, Arc::clone(&buf)));
+    cancel.register_pgid(pid);
 
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    if let Some(out) = stdout.as_ref() {
+        set_nonblocking(out.as_raw_fd());
+    }
+    if let Some(err) = stderr.as_ref() {
+        set_nonblocking(err.as_raw_fd());
+    }
+
+    let mut tail = TailBuffer::new(MAX_OUTPUT_BYTES);
     let mut timed_out = false;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {
-                if started.elapsed() >= BUILD_TIMEOUT {
-                    timed_out = true;
-                    // SAFETY: `pid` is the leader of process group `pid` created via `process_group(0)` and not yet reaped.
-                    unsafe { libc::killpg(pid, libc::SIGKILL) };
-                    break child.wait().ok();
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(_) => break None,
+    let mut cancelled = false;
+    let mut status = None;
+
+    loop {
+        poll_and_drain(&mut stdout, &mut stderr, &mut tail, 20);
+
+        if cancel.is_cancelled() {
+            cancelled = true;
+            // SAFETY: `pid` is our own process group leader, not yet reaped.
+            unsafe { libc::killpg(pid, libc::SIGKILL) };
+            let _ = child.wait();
+            break;
         }
-    };
 
-    if let Some(h) = out_reader {
-        let _ = h.join();
-    }
-    if let Some(h) = err_reader {
-        let _ = h.join();
+        if started.elapsed() >= timeout {
+            timed_out = true;
+            // SAFETY: `pid` is our own process group leader, not yet reaped.
+            unsafe { libc::killpg(pid, libc::SIGKILL) };
+            let drain_deadline = Instant::now() + Duration::from_millis(50);
+            while (stdout.is_some() || stderr.is_some()) && Instant::now() < drain_deadline {
+                poll_and_drain(&mut stdout, &mut stderr, &mut tail, 10);
+            }
+            let _ = child.wait();
+            break;
+        }
+
+        match child.try_wait() {
+            Ok(Some(s)) => {
+                status = Some(s);
+                // Kill any backgrounded/orphan descendants that might still hold stdout/stderr open.
+                // SAFETY: `pid` is our process group id; killing remaining members closes orphan pipe ends.
+                unsafe { libc::killpg(pid, libc::SIGKILL) };
+                let drain_deadline = Instant::now() + Duration::from_millis(100);
+                while (stdout.is_some() || stderr.is_some()) && Instant::now() < drain_deadline {
+                    poll_and_drain(&mut stdout, &mut stderr, &mut tail, 10);
+                }
+                break;
+            }
+            Ok(None) => {}
+            Err(_) => {
+                // SAFETY: `pid` is our process group leader.
+                unsafe { libc::killpg(pid, libc::SIGKILL) };
+                let _ = child.wait();
+                break;
+            }
+        }
     }
 
-    let raw = buf
-        .lock()
-        .map(|guard| String::from_utf8_lossy(&guard).into_owned())
-        .unwrap_or_default();
+    cancel.clear_pgid();
+
+    let raw = tail.to_string_lossy();
     let output = strip_ansi_and_tail_lines(&raw, MAX_OUTPUT_LINES);
     let duration_ms = started.elapsed().as_millis() as u64;
+
+    if cancelled {
+        return (
+            None,
+            BuildOutcome {
+                ok: false,
+                error: Some("Build cancelled".to_string()),
+                output,
+                duration_ms,
+            },
+        );
+    }
 
     if timed_out {
         return (
             None,
             BuildOutcome {
                 ok: false,
-                error: Some(format!("Build timed out after {}s", BUILD_TIMEOUT.as_secs())),
+                error: Some(format!("Build timed out after {}s", timeout.as_secs())),
                 output,
                 duration_ms,
             },
@@ -546,7 +815,13 @@ fn run_shell_command_once(
 }
 
 #[cfg(not(unix))]
-fn run_shell_command_windows(link: &PluginLink, plugins_dir: &Path) -> BuildOutcome {
+fn run_shell_command_windows(
+    link: &PluginLink,
+    plugins_dir: &Path,
+    timeout: Duration,
+    cancel: &BuildCancel,
+) -> BuildOutcome {
+    use std::io::Read;
     use std::process::{Command, Stdio};
 
     let started = Instant::now();
@@ -571,50 +846,106 @@ fn run_shell_command_windows(link: &PluginLink, plugins_dir: &Path) -> BuildOutc
         }
     };
 
-    let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
-    let out_reader = child
-        .stdout
-        .take()
-        .map(|pipe| spawn_pipe_reader(pipe, Arc::clone(&buf)));
-    let err_reader = child
-        .stderr
-        .take()
-        .map(|pipe| spawn_pipe_reader(pipe, Arc::clone(&buf)));
+    #[cfg(windows)]
+    if let Ok(job) = crate::runner::assign_job(Some(child.id())) {
+        cancel.register_job(job);
+    }
+
+    let tail = Arc::new(Mutex::new(TailBuffer::new(MAX_OUTPUT_BYTES)));
+    let pipe_state = Arc::new((Mutex::new(0usize), Condvar::new()));
+
+    let spawn_reader = |pipe: Option<impl Read + Send + 'static>| {
+        let Some(mut pipe) = pipe else { return };
+        {
+            let mut open = lock_or_recover(&pipe_state.0);
+            *open += 1;
+        }
+        let tail = Arc::clone(&tail);
+        let pipe_state = Arc::clone(&pipe_state);
+        thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        lock_or_recover(&tail).push(&chunk[..n]);
+                    }
+                }
+            }
+            let mut open = lock_or_recover(&pipe_state.0);
+            *open = open.saturating_sub(1);
+            pipe_state.1.notify_all();
+        });
+    };
+
+    spawn_reader(child.stdout.take());
+    spawn_reader(child.stderr.take());
 
     let mut timed_out = false;
+    let mut cancelled = false;
     let status = loop {
+        if cancel.is_cancelled() {
+            cancelled = true;
+            cancel.cancel();
+            let _ = child.kill();
+            break child.wait().ok();
+        }
         match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
+            Ok(Some(status)) => {
+                // Terminate entire job tree so orphan descendants holding pipes don't wedge reader threads.
+                cancel.cancel();
+                break Some(status);
+            }
             Ok(None) => {
-                if started.elapsed() >= BUILD_TIMEOUT {
+                if started.elapsed() >= timeout {
                     timed_out = true;
+                    cancel.cancel();
                     let _ = child.kill();
                     break child.wait().ok();
                 }
                 thread::sleep(Duration::from_millis(20));
             }
-            Err(_) => break None,
+            Err(_) => {
+                cancel.cancel();
+                break None;
+            }
         }
     };
 
-    if let Some(h) = out_reader {
-        let _ = h.join();
+    // Bounded wait for pipe readers after killing process tree (never block forever).
+    let drain_deadline = Instant::now() + Duration::from_millis(200);
+    let mut open = lock_or_recover(&pipe_state.0);
+    while *open > 0 {
+        let left = drain_deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let (g, _) = match pipe_state.1.wait_timeout(open, left) {
+            Ok(res) => res,
+            Err(p) => p.into_inner(),
+        };
+        open = g;
     }
-    if let Some(h) = err_reader {
-        let _ = h.join();
-    }
+    drop(open);
 
-    let raw = buf
-        .lock()
-        .map(|guard| String::from_utf8_lossy(&guard).into_owned())
-        .unwrap_or_default();
+    #[cfg(windows)]
+    cancel.clear_job();
+
+    let raw = lock_or_recover(&tail).to_string_lossy();
     let output = strip_ansi_and_tail_lines(&raw, MAX_OUTPUT_LINES);
     let duration_ms = started.elapsed().as_millis() as u64;
 
-    if timed_out {
+    if cancelled {
         BuildOutcome {
             ok: false,
-            error: Some(format!("Build timed out after {}s", BUILD_TIMEOUT.as_secs())),
+            error: Some("Build cancelled".to_string()),
+            output,
+            duration_ms,
+        }
+    } else if timed_out {
+        BuildOutcome {
+            ok: false,
+            error: Some(format!("Build timed out after {}s", timeout.as_secs())),
             output,
             duration_ms,
         }
@@ -640,32 +971,16 @@ fn run_shell_command_windows(link: &PluginLink, plugins_dir: &Path) -> BuildOutc
     }
 }
 
-fn spawn_pipe_reader<R: Read + Send + 'static>(
-    mut pipe: R,
-    buf: Arc<Mutex<Vec<u8>>>,
-) -> JoinHandle<()> {
-    thread::spawn(move || {
-        let mut chunk = [0u8; 4096];
-        loop {
-            match pipe.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let mut guard = match buf.lock() {
-                        Ok(g) => g,
-                        Err(p) => p.into_inner(),
-                    };
-                    if guard.len() < MAX_OUTPUT_BYTES {
-                        let take = (MAX_OUTPUT_BYTES - guard.len()).min(n);
-                        guard.extend_from_slice(&chunk[..take]);
-                    }
-                }
-            }
-        }
-    })
-}
-
 impl BuildRunner for ShellBuildRunner {
-    fn run(&self, link: &PluginLink, plugins_dir: &Path) -> BuildOutcome {
+    fn run(&self, link: &PluginLink, plugins_dir: &Path, cancel: &BuildCancel) -> BuildOutcome {
+        if cancel.is_cancelled() {
+            return BuildOutcome {
+                ok: false,
+                error: Some("Build cancelled".to_string()),
+                output: String::new(),
+                duration_ms: 0,
+            };
+        }
         if !Path::new(&link.source_dir).is_dir() {
             return BuildOutcome {
                 ok: false,
@@ -694,17 +1009,19 @@ impl BuildRunner for ShellBuildRunner {
         #[cfg(unix)]
         {
             let (env, from_cache) = self.resolved_env(false);
-            let (code, outcome) = run_shell_command_once(link, plugins_dir, &env);
-            if !outcome.ok && code == Some(127) && from_cache {
+            let (code, outcome) =
+                run_shell_command_once(link, plugins_dir, &env, self.timeout, cancel);
+            if !cancel.is_cancelled() && !outcome.ok && code == Some(127) && from_cache {
                 self.invalidate_cache();
                 let (fresh_env, _) = self.resolved_env(true);
-                return run_shell_command_once(link, plugins_dir, &fresh_env).1;
+                return run_shell_command_once(link, plugins_dir, &fresh_env, self.timeout, cancel)
+                    .1;
             }
             outcome
         }
         #[cfg(not(unix))]
         {
-            run_shell_command_windows(link, plugins_dir)
+            run_shell_command_windows(link, plugins_dir, self.timeout, cancel)
         }
     }
 }
@@ -712,6 +1029,9 @@ impl BuildRunner for ShellBuildRunner {
 struct PluginRuntime {
     link: PluginLink,
     canon_source: PathBuf,
+    missing: bool,
+    #[cfg(unix)]
+    source_id: Option<(u64, u64)>,
     debounce_until: Option<Instant>,
     building: bool,
     queued: bool,
@@ -722,8 +1042,11 @@ struct PluginRuntime {
 #[derive(Default)]
 struct ManagerState {
     entries: BTreeMap<String, PluginRuntime>,
+    active_builds: BTreeMap<String, (u64, Arc<BuildCancel>)>,
     next_generation: u64,
     load_error: Option<String>,
+    watcher_error: Option<String>,
+    needs_resync: bool,
     stopped: bool,
 }
 
@@ -735,6 +1058,7 @@ pub struct PluginLinkManager {
     plugins_dir: PathBuf,
     debounce: Duration,
     runner: Arc<dyn BuildRunner>,
+    save_lock: Mutex<()>,
     state: Arc<(Mutex<ManagerState>, Condvar)>,
     watcher: Mutex<Option<RecommendedWatcher>>,
     dispatcher: Mutex<Option<JoinHandle<()>>>,
@@ -772,12 +1096,15 @@ impl PluginLinkManager {
             plugins_dir: plugins_dir(dir),
             debounce,
             runner,
+            save_lock: Mutex::new(()),
             state: Arc::new((Mutex::new(initial), Condvar::new())),
             watcher: Mutex::new(None),
             dispatcher: Mutex::new(None),
         });
 
+        mgr.sync_watcher();
         let handle = spawn_dispatcher(
+            Arc::downgrade(&mgr),
             Arc::clone(&mgr.state),
             Arc::clone(&mgr.runner),
             mgr.plugins_dir.clone(),
@@ -785,7 +1112,6 @@ impl PluginLinkManager {
         if let Ok(mut guard) = mgr.dispatcher.lock() {
             *guard = Some(handle);
         }
-        mgr.sync_watcher();
         mgr
     }
 
@@ -795,10 +1121,16 @@ impl PluginLinkManager {
         !state.entries.is_empty()
     }
 
+    #[cfg(test)]
+    pub fn has_watcher(&self) -> bool {
+        lock_or_recover(&self.watcher).is_some()
+    }
+
     pub fn snapshot(&self) -> Result<PluginLinksSnapshot, String> {
         if let Err(Unreadable::Io(err)) = PluginLinksFile::read(&self.dir) {
             return Err(err);
         }
+        self.reconcile_source_dirs();
         let (lock, _) = &*self.state;
         let state = lock_or_recover(lock);
         Ok(snapshot_from(&state))
@@ -809,13 +1141,16 @@ impl PluginLinkManager {
         links: Vec<PluginLink>,
         rebuild_id: Option<&str>,
     ) -> Result<PluginLinksSnapshot, String> {
+        let _save_guard = lock_or_recover(&self.save_lock);
         let file = PluginLinksFile { links };
         file.save(&self.dir)?;
 
+        let mut to_cancel: Vec<Arc<BuildCancel>> = Vec::new();
         {
             let (lock, cvar) = &*self.state;
             let mut state = lock_or_recover(lock);
             state.load_error = None;
+            state.watcher_error = None;
             let mut next_entries = BTreeMap::new();
 
             for link in file.links {
@@ -826,12 +1161,28 @@ impl PluginLinkManager {
                     } else {
                         state.next_generation += 1;
                         existing.link = link;
-                        existing.canon_source = canonical_or_raw(&existing.link.source_dir);
+                        existing.canon_source = canonicalize_best_effort(Path::new(&existing.link.source_dir));
+                        let exists = Path::new(&existing.link.source_dir).is_dir();
+                        existing.missing = !exists;
+                        #[cfg(unix)]
+                        {
+                            existing.source_id = dir_identity(Path::new(&existing.link.source_dir));
+                        }
                         existing.generation = state.next_generation;
                         existing.debounce_until = None;
                         existing.queued = false;
-                        existing.building = false;
+                        // Keep `building` true if an old worker is still unwinding; cancel it now.
+                        let still_building = if let Some((_, cancel)) = state.active_builds.get(&id) {
+                            to_cancel.push(Arc::clone(cancel));
+                            true
+                        } else {
+                            false
+                        };
+                        existing.building = still_building;
                         existing.status = initial_status_for(&existing.link.source_dir);
+                        if still_building && rebuild_id == Some(id.as_str()) {
+                            existing.status.state = BuildState::Building;
+                        }
                         next_entries.insert(id, existing);
                     }
                 } else {
@@ -840,12 +1191,24 @@ impl PluginLinkManager {
                     next_entries.insert(id, runtime);
                 }
             }
+
+            // Remaining entries in `state.entries` were unlinked: cancel any in-flight build.
+            for removed_id in state.entries.keys() {
+                if let Some((_, cancel)) = state.active_builds.get(removed_id) {
+                    to_cancel.push(Arc::clone(cancel));
+                }
+            }
+
             state.entries = next_entries;
 
             if let Some(id) = rebuild_id {
                 trigger_rebuild_locked(&mut state, id)?;
             }
             cvar.notify_all();
+        }
+
+        for cancel in to_cancel {
+            cancel.cancel();
         }
 
         self.sync_watcher();
@@ -856,6 +1219,7 @@ impl PluginLinkManager {
         if !is_valid_plugin_id(id) {
             return Err(format!("Invalid plugin id {id:?}"));
         }
+        self.reconcile_source_dirs();
         {
             let (lock, cvar) = &*self.state;
             let mut state = lock_or_recover(lock);
@@ -878,19 +1242,198 @@ impl PluginLinkManager {
         }
     }
 
+    fn reconcile_source_dirs(&self) {
+        #[derive(Clone)]
+        struct ProbeTarget {
+            id: String,
+            source_dir: String,
+            old_canon: PathBuf,
+            #[cfg(unix)]
+            old_id: Option<(u64, u64)>,
+        }
+
+        let targets: Vec<ProbeTarget> = {
+            let (lock, _) = &*self.state;
+            let state = lock_or_recover(lock);
+            if state.stopped || state.entries.is_empty() {
+                return;
+            }
+            state
+                .entries
+                .values()
+                .map(|rt| ProbeTarget {
+                    id: rt.link.id.clone(),
+                    source_dir: rt.link.source_dir.clone(),
+                    old_canon: rt.canon_source.clone(),
+                    #[cfg(unix)]
+                    old_id: rt.source_id,
+                })
+                .collect()
+        };
+
+        struct ProbeResult {
+            id: String,
+            exists: bool,
+            canon: PathBuf,
+            #[cfg(unix)]
+            dir_id: Option<(u64, u64)>,
+        }
+
+        let results: Vec<ProbeResult> = targets
+            .iter()
+            .map(|t| {
+                let path = Path::new(&t.source_dir);
+                let exists = path.is_dir();
+                let canon = canonicalize_best_effort(path);
+                #[cfg(unix)]
+                let dir_id = if exists { dir_identity(path) } else { None };
+                ProbeResult {
+                    id: t.id.clone(),
+                    exists,
+                    canon,
+                    #[cfg(unix)]
+                    dir_id,
+                }
+            })
+            .collect();
+
+        let mut resync = false;
+        let mut to_cancel: Vec<Arc<BuildCancel>> = Vec::new();
+        {
+            let (lock, cvar) = &*self.state;
+            let mut state = lock_or_recover(lock);
+            if state.stopped {
+                return;
+            }
+            state.needs_resync = false;
+
+            for (target, res) in targets.iter().zip(results) {
+                let active_cancel = state
+                    .active_builds
+                    .get(&res.id)
+                    .map(|(_, cancel)| Arc::clone(cancel));
+                let Some(rt) = state.entries.get_mut(&res.id) else {
+                    continue;
+                };
+                if rt.link.source_dir != target.source_dir {
+                    continue;
+                }
+                if !res.exists {
+                    if !rt.missing {
+                        rt.missing = true;
+                        rt.debounce_until = None;
+                        rt.queued = false;
+                        rt.canon_source = res.canon;
+                        #[cfg(unix)]
+                        {
+                            rt.source_id = None;
+                        }
+                        if let Some(cancel) = active_cancel {
+                            to_cancel.push(cancel);
+                        }
+                        rt.status.state = BuildState::Error;
+                        rt.status.error = Some(format!("Source folder not found: {}", rt.link.source_dir));
+                        resync = true;
+                    }
+                } else {
+                    #[cfg(unix)]
+                    let id_changed = target.old_id != res.dir_id;
+                    #[cfg(not(unix))]
+                    let id_changed = false;
+
+                    if rt.missing || target.old_canon != res.canon || id_changed {
+                        let was_missing = rt.missing;
+                        rt.missing = false;
+                        rt.canon_source = res.canon;
+                        #[cfg(unix)]
+                        {
+                            rt.source_id = res.dir_id;
+                        }
+                        if was_missing
+                            && rt.status.state == BuildState::Error
+                            && rt
+                                .status
+                                .error
+                                .as_deref()
+                                .is_some_and(|e| e.starts_with("Source folder not found:") || e.starts_with("Cannot watch source folder"))
+                        {
+                            rt.status.state = BuildState::Idle;
+                            rt.status.error = None;
+                        }
+                        resync = true;
+                    }
+                }
+            }
+            if resync {
+                cvar.notify_all();
+            }
+        }
+
+        for cancel in to_cancel {
+            cancel.cancel();
+        }
+        if resync {
+            self.sync_watcher();
+        }
+    }
+
     fn sync_watcher(&self) {
-        let sources: Vec<(String, PathBuf, PathBuf)> = {
+        #[derive(Clone)]
+        struct WatchEntry {
+            id: String,
+            raw_src: PathBuf,
+            canon_src: PathBuf,
+            watch_target: PathBuf,
+            recursive: bool,
+            parent_watch: Option<PathBuf>,
+        }
+
+        let sources: Vec<WatchEntry> = {
             let (lock, _) = &*self.state;
             let state = lock_or_recover(lock);
             state
                 .entries
                 .values()
                 .map(|rt| {
-                    (
-                        rt.link.id.clone(),
-                        PathBuf::from(&rt.link.source_dir),
-                        rt.canon_source.clone(),
-                    )
+                    let raw_src = PathBuf::from(&rt.link.source_dir);
+                    let canon_src = rt.canon_source.clone();
+                    if canon_src.is_dir() {
+                        WatchEntry {
+                            id: rt.link.id.clone(),
+                            raw_src: raw_src.clone(),
+                            canon_src: canon_src.clone(),
+                            watch_target: canon_src.clone(),
+                            recursive: true,
+                            parent_watch: canon_src
+                                .parent()
+                                .filter(|p| p.is_dir())
+                                .map(Path::to_path_buf),
+                        }
+                    } else if raw_src.is_dir() {
+                        WatchEntry {
+                            id: rt.link.id.clone(),
+                            raw_src: raw_src.clone(),
+                            canon_src,
+                            watch_target: raw_src.clone(),
+                            recursive: true,
+                            parent_watch: raw_src
+                                .parent()
+                                .filter(|p| p.is_dir())
+                                .map(Path::to_path_buf),
+                        }
+                    } else {
+                        let ancestor = nearest_existing_dir(&canon_src)
+                            .or_else(|| nearest_existing_dir(&raw_src))
+                            .unwrap_or_else(|| PathBuf::from("/"));
+                        WatchEntry {
+                            id: rt.link.id.clone(),
+                            raw_src,
+                            canon_src,
+                            watch_target: ancestor,
+                            recursive: false,
+                            parent_watch: None,
+                        }
+                    }
                 })
                 .collect()
         };
@@ -905,71 +1448,111 @@ impl PluginLinkManager {
         let state_ref = Arc::clone(&self.state);
         let debounce = self.debounce;
         let raw_plugins_dir = self.plugins_dir.clone();
-        let canon_plugins_dir = dunce::canonicalize(&self.plugins_dir).ok();
+        let canon_plugins_dir = canonicalize_best_effort(&self.plugins_dir);
         let match_sources = sources.clone();
 
-        let Ok(mut watcher) = RecommendedWatcher::new(
-            move |res: notify::Result<Event>| {
-                let Ok(event) = res else { return };
-                let relevant = match event.kind {
-                    EventKind::Create(_) | EventKind::Remove(_) => true,
-                    EventKind::Modify(ModifyKind::Metadata(_)) => false,
-                    EventKind::Modify(_) => true,
-                    _ => false,
-                };
-                if !relevant {
-                    return;
+        let watcher_res = RecommendedWatcher::new(
+            move |res: notify::Result<Event>| match res {
+                Err(err) => {
+                    let (lock, cvar) = &*state_ref;
+                    let mut state = lock_or_recover(lock);
+                    if !state.stopped {
+                        state.watcher_error = Some(format!("Watcher error: {err}"));
+                        state.needs_resync = true;
+                        cvar.notify_all();
+                    }
                 }
-                let mut matched_ids = BTreeSet::new();
-                for event_path in &event.paths {
-                    for (id, raw_src, canon_src) in &match_sources {
-                        if !should_ignore_event_path(
-                            canon_src,
-                            raw_src,
-                            canon_plugins_dir.as_deref(),
-                            &raw_plugins_dir,
-                            event_path,
-                        ) {
-                            matched_ids.insert(id.clone());
+                Ok(event) => {
+                    let relevant = match event.kind {
+                        EventKind::Create(_) | EventKind::Remove(_) => true,
+                        EventKind::Modify(ModifyKind::Metadata(_)) => false,
+                        EventKind::Modify(_) => true,
+                        _ => false,
+                    };
+                    if !relevant {
+                        return;
+                    }
+                    let mut matched_ids = BTreeSet::new();
+                    let mut needs_resync = false;
+                    for event_path in &event.paths {
+                        for entry in &match_sources {
+                            let is_root_or_ancestor = event_path == &entry.raw_src
+                                || event_path == &entry.canon_src
+                                || entry.raw_src.starts_with(event_path)
+                                || entry.canon_src.starts_with(event_path);
+                            if is_root_or_ancestor {
+                                needs_resync = true;
+                            }
+                            if !should_ignore_event_path(
+                                &entry.canon_src,
+                                &entry.raw_src,
+                                Some(canon_plugins_dir.as_path()),
+                                &raw_plugins_dir,
+                                event_path,
+                            ) {
+                                matched_ids.insert(entry.id.clone());
+                            }
                         }
                     }
-                }
-                if matched_ids.is_empty() {
-                    return;
-                }
-                let (lock, cvar) = &*state_ref;
-                let mut state = lock_or_recover(lock);
-                if state.stopped {
-                    return;
-                }
-                let deadline = Instant::now() + debounce;
-                for id in matched_ids {
-                    if let Some(rt) = state.entries.get_mut(&id) {
-                        rt.debounce_until = Some(deadline);
+                    if matched_ids.is_empty() && !needs_resync {
+                        return;
                     }
+                    let (lock, cvar) = &*state_ref;
+                    let mut state = lock_or_recover(lock);
+                    if state.stopped {
+                        return;
+                    }
+                    if needs_resync {
+                        state.needs_resync = true;
+                    }
+                    let deadline = Instant::now() + debounce;
+                    for id in matched_ids {
+                        if let Some(rt) = state.entries.get_mut(&id) {
+                            if !rt.missing {
+                                rt.debounce_until = Some(deadline);
+                            }
+                        }
+                    }
+                    cvar.notify_all();
                 }
-                cvar.notify_all();
             },
             NotifyConfig::default(),
-        ) else {
-            return;
-        };
+        );
 
-        for (id, raw_src, canon_src) in &sources {
-            let target = if canon_src.is_dir() {
-                canon_src.as_path()
-            } else {
-                raw_src.as_path()
-            };
-            if let Err(err) = watcher.watch(target, RecursiveMode::Recursive) {
+        let mut watcher = match watcher_res {
+            Ok(w) => w,
+            Err(err) => {
                 let (lock, _) = &*self.state;
                 let mut state = lock_or_recover(lock);
-                if let Some(rt) = state.entries.get_mut(id) {
+                state.watcher_error = Some(format!("Cannot start plugin source watcher: {err}"));
+                return;
+            }
+        };
+
+        let mut watched_nonrec = BTreeSet::new();
+        for entry in &sources {
+            let mode = if entry.recursive {
+                RecursiveMode::Recursive
+            } else {
+                if !watched_nonrec.insert(entry.watch_target.clone()) {
+                    continue;
+                }
+                RecursiveMode::NonRecursive
+            };
+            if let Err(err) = watcher.watch(&entry.watch_target, mode) {
+                let (lock, _) = &*self.state;
+                let mut state = lock_or_recover(lock);
+                if let Some(rt) = state.entries.get_mut(&entry.id) {
                     rt.status.state = BuildState::Error;
                     rt.status.error = Some(format!(
                         "Cannot watch source folder {}: {err}",
-                        raw_src.display()
+                        entry.raw_src.display()
                     ));
+                }
+            }
+            if let Some(parent) = &entry.parent_watch {
+                if watched_nonrec.insert(parent.clone()) {
+                    let _ = watcher.watch(parent, RecursiveMode::NonRecursive);
                 }
             }
         }
@@ -983,26 +1566,79 @@ impl Drop for PluginLinkManager {
         if let Ok(mut w) = self.watcher.lock() {
             *w = None;
         }
-        {
+        let cancels: Vec<Arc<BuildCancel>> = {
             let (lock, cvar) = &*self.state;
             let mut state = lock_or_recover(lock);
             state.stopped = true;
+            let list = state
+                .active_builds
+                .values()
+                .map(|(_, c)| Arc::clone(c))
+                .collect();
             cvar.notify_all();
+            list
+        };
+        for cancel in cancels {
+            cancel.cancel();
         }
         if let Ok(mut guard) = self.dispatcher.lock() {
             if let Some(handle) = guard.take() {
                 let _ = handle.join();
             }
         }
+        // Wait briefly for cancelled build workers to finish unwinding so nothing outlives Drop.
+        let deadline = Instant::now() + DROP_WAIT;
+        let (lock, cvar) = &*self.state;
+        let mut state = lock_or_recover(lock);
+        while !state.active_builds.is_empty() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let (g, _) = match cvar.wait_timeout(state, left) {
+                Ok(res) => res,
+                Err(p) => p.into_inner(),
+            };
+            state = g;
+        }
     }
 }
 
+#[cfg(unix)]
+fn dir_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(path).ok()?;
+    meta.is_dir().then(|| (meta.dev(), meta.ino()))
+}
+
+fn nearest_existing_dir(path: &Path) -> Option<PathBuf> {
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir.is_dir() {
+            return Some(dir.to_path_buf());
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
 fn new_runtime(link: PluginLink, generation: u64) -> PluginRuntime {
-    let canon_source = canonical_or_raw(&link.source_dir);
+    let source_path = Path::new(&link.source_dir);
+    let canon_source = canonicalize_best_effort(source_path);
+    let missing = !source_path.is_dir();
+    #[cfg(unix)]
+    let source_id = if missing {
+        None
+    } else {
+        dir_identity(source_path)
+    };
     let status = initial_status_for(&link.source_dir);
     PluginRuntime {
         link,
         canon_source,
+        missing,
+        #[cfg(unix)]
+        source_id,
         debounce_until: None,
         building: false,
         queued: false,
@@ -1023,10 +1659,6 @@ fn initial_status_for(source_dir: &str) -> LinkBuildStatus {
     }
 }
 
-fn canonical_or_raw(path: &str) -> PathBuf {
-    dunce::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path))
-}
-
 fn trigger_rebuild_locked(state: &mut ManagerState, id: &str) -> Result<(), String> {
     let rt = state
         .entries
@@ -1034,6 +1666,7 @@ fn trigger_rebuild_locked(state: &mut ManagerState, id: &str) -> Result<(), Stri
         .ok_or_else(|| format!("Plugin {id:?} is not linked"))?;
     rt.debounce_until = None;
     rt.queued = true;
+    rt.status.state = BuildState::Building;
     Ok(())
 }
 
@@ -1047,99 +1680,166 @@ fn snapshot_from(state: &ManagerState) -> PluginLinksSnapshot {
                 status: rt.status.clone(),
             })
             .collect(),
-        error: state.load_error.clone(),
+        error: state.load_error.clone().or_else(|| state.watcher_error.clone()),
     }
 }
 
 fn spawn_dispatcher(
+    weak_mgr: std::sync::Weak<PluginLinkManager>,
     state_ref: Arc<(Mutex<ManagerState>, Condvar)>,
     runner: Arc<dyn BuildRunner>,
     plugins_dir: PathBuf,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
+        let mut last_reconcile = Instant::now();
         let (lock, cvar) = &*state_ref;
         loop {
-            let to_run: Vec<(String, u64, PluginLink)> = {
+            let mut should_reconcile = false;
+            let to_run: Vec<(String, u64, PluginLink, Arc<BuildCancel>)> = {
                 let mut state = lock_or_recover(lock);
                 loop {
                     if state.stopped {
                         return;
                     }
+                    if state.needs_resync
+                        || (!state.entries.is_empty()
+                            && last_reconcile.elapsed() >= RECONCILE_INTERVAL)
+                    {
+                        should_reconcile = true;
+                        break Vec::new();
+                    }
+
                     let now = Instant::now();
                     let mut ready = Vec::new();
                     let mut next_deadline: Option<Instant> = None;
 
+                    let active_ids: BTreeSet<String> =
+                        state.active_builds.keys().cloned().collect();
+
                     for (id, rt) in state.entries.iter_mut() {
+                        let active = active_ids.contains(id);
                         if let Some(deadline) = rt.debounce_until {
                             if deadline <= now {
                                 rt.debounce_until = None;
-                                if rt.building {
+                                if rt.missing {
+                                    continue;
+                                }
+                                if active || rt.building {
                                     rt.queued = true;
                                 } else {
                                     rt.building = true;
                                     rt.queued = false;
                                     rt.status.state = BuildState::Building;
-                                    ready.push((id.clone(), rt.generation, rt.link.clone()));
+                                    ready.push((
+                                        id.clone(),
+                                        rt.generation,
+                                        rt.link.clone(),
+                                        BuildCancel::new(),
+                                    ));
                                 }
                             } else {
                                 next_deadline =
                                     Some(next_deadline.map_or(deadline, |cur| cur.min(deadline)));
                             }
-                        } else if !rt.building && rt.queued {
+                        } else if !active && !rt.building && rt.queued {
                             rt.queued = false;
                             rt.building = true;
                             rt.status.state = BuildState::Building;
-                            ready.push((id.clone(), rt.generation, rt.link.clone()));
+                            ready.push((
+                                id.clone(),
+                                rt.generation,
+                                rt.link.clone(),
+                                BuildCancel::new(),
+                            ));
                         }
                     }
 
                     if !ready.is_empty() {
+                        for (id, gen, _, cancel) in &ready {
+                            state
+                                .active_builds
+                                .insert(id.clone(), (*gen, Arc::clone(cancel)));
+                        }
                         break ready;
                     }
 
-                    match next_deadline {
+                    let wait_for = match next_deadline {
+                        None if state.entries.is_empty() => None,
+                        None => Some(
+                            RECONCILE_INTERVAL.saturating_sub(last_reconcile.elapsed()),
+                        ),
+                        Some(deadline) => {
+                            let til_debounce = deadline.saturating_duration_since(Instant::now());
+                            let til_reconcile =
+                                RECONCILE_INTERVAL.saturating_sub(last_reconcile.elapsed());
+                            Some(til_debounce.min(til_reconcile))
+                        }
+                    };
+
+                    match wait_for {
                         None => {
                             state = match cvar.wait(state) {
                                 Ok(g) => g,
                                 Err(p) => p.into_inner(),
                             };
                         }
-                        Some(deadline) => {
-                            let wait_for = deadline.saturating_duration_since(Instant::now());
-                            if !wait_for.is_zero() {
-                                let (g, _) = match cvar.wait_timeout(state, wait_for) {
-                                    Ok(res) => res,
-                                    Err(p) => p.into_inner(),
-                                };
-                                state = g;
-                            }
+                        Some(dur) if !dur.is_zero() => {
+                            let (g, _) = match cvar.wait_timeout(state, dur) {
+                                Ok(res) => res,
+                                Err(p) => p.into_inner(),
+                            };
+                            state = g;
                         }
+                        Some(_) => {}
                     }
                 }
             };
 
-            for (id, generation, link) in to_run {
+            if should_reconcile {
+                let Some(mgr) = weak_mgr.upgrade() else {
+                    return;
+                };
+                mgr.reconcile_source_dirs();
+                last_reconcile = Instant::now();
+                continue;
+            }
+
+            for (id, generation, link, cancel) in to_run {
                 let state_clone = Arc::clone(&state_ref);
                 let runner_clone = Arc::clone(&runner);
                 let plugins_dir_clone = plugins_dir.clone();
                 thread::spawn(move || {
-                    let outcome = runner_clone.run(&link, &plugins_dir_clone);
+                    let outcome = runner_clone.run(&link, &plugins_dir_clone, &cancel);
                     let (lock, cvar) = &*state_clone;
                     let mut state = lock_or_recover(lock);
+                    if state
+                        .active_builds
+                        .get(&id)
+                        .is_some_and(|(active_gen, _)| *active_gen == generation)
+                    {
+                        state.active_builds.remove(&id);
+                    }
+                    let has_active = state.active_builds.contains_key(&id);
                     if let Some(rt) = state.entries.get_mut(&id) {
                         if rt.generation == generation {
                             rt.building = false;
-                            rt.status = LinkBuildStatus {
-                                state: if outcome.ok {
-                                    BuildState::Ok
-                                } else {
-                                    BuildState::Error
-                                },
-                                last_build_at: Some(crate::runner::now_ms()),
-                                duration_ms: Some(outcome.duration_ms),
-                                error: outcome.error,
-                                output: outcome.output,
-                            };
+                            if !cancel.is_cancelled() && !rt.missing {
+                                rt.status = LinkBuildStatus {
+                                    state: if outcome.ok {
+                                        BuildState::Ok
+                                    } else {
+                                        BuildState::Error
+                                    },
+                                    last_build_at: Some(crate::runner::now_ms()),
+                                    duration_ms: Some(outcome.duration_ms),
+                                    error: outcome.error,
+                                    output: outcome.output,
+                                };
+                            }
+                        } else if !has_active {
+                            // An edit occurred mid-build and cancelled this generation; release building flag
+                            // so the queued/new generation can start now.
+                            rt.building = false;
                         }
                     }
                     cvar.notify_all();
@@ -1236,12 +1936,19 @@ mod tests {
     fn resolves_default_command_and_id_from_nearest_package_json() {
         let tmp = TempDir::new().unwrap();
         let repo = tmp.path().join("repo");
-        let plugin = repo.join("plugins").join("custom-ui");
+        let plugins_pkg = repo.join("plugins");
+        let plugin = plugins_pkg.join("custom-ui");
         fs::create_dir_all(&plugin).unwrap();
 
         fs::write(
             repo.join("package.json"),
             r#"{"name":"app","scripts":{"plugin:build":"node scripts/build-plugin.mjs build"}}"#,
+        )
+        .unwrap();
+        // Intermediate package.json without `plugin:build` must be skipped in favor of outer ancestor
+        fs::write(
+            plugins_pkg.join("package.json"),
+            r#"{"name":"plugins-workspace","scripts":{"lint":"eslint ."}}"#,
         )
         .unwrap();
         fs::write(
@@ -1336,6 +2043,48 @@ mod tests {
         assert_eq!(lines[39], "line 50");
     }
 
+    #[test]
+    fn tail_buffer_keeps_last_256kib_and_final_40_lines() {
+        let mut tail = TailBuffer::new(MAX_OUTPUT_BYTES);
+        let mut big = Vec::new();
+        for i in 1..=12_000 {
+            big.extend_from_slice(format!("log-line-{i:05}-padding-padding-padding\n").as_bytes());
+        }
+        assert!(big.len() > MAX_OUTPUT_BYTES + 100_000);
+        for chunk in big.chunks(1024) {
+            tail.push(chunk);
+        }
+        let s = tail.to_string_lossy();
+        let out = strip_ansi_and_tail_lines(&s, MAX_OUTPUT_LINES);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 40);
+        assert!(lines[39].starts_with("log-line-12000-"));
+        assert!(lines[0].starts_with("log-line-11961-"));
+
+        #[cfg(unix)]
+        {
+            let tmp = TempDir::new().unwrap();
+            let src = tmp.path().join("src");
+            let out_dir = tmp.path().join("plugins");
+            fs::create_dir_all(&src).unwrap();
+            let link = PluginLink {
+                id: "verbose".into(),
+                source_dir: src.display().to_string(),
+                build_command: "awk 'BEGIN{for(i=1;i<=12000;i++) printf \"build-line-%05d-xxxxxxxxxxxxxxxxxxxxxxxx\\n\", i; exit 1}'".into(),
+                build_cwd: src.display().to_string(),
+            };
+            let runner = ShellBuildRunner::with_test_config(
+                Duration::from_secs(5),
+                vec![("PATH".into(), "/usr/bin:/bin".into())],
+            );
+            let outcome = runner.run(&link, &out_dir, &BuildCancel::new());
+            assert!(!outcome.ok);
+            let out_lines: Vec<&str> = outcome.output.lines().collect();
+            assert_eq!(out_lines.len(), 40);
+            assert!(out_lines[39].starts_with("build-line-12000-"));
+        }
+    }
+
     struct BlockingTestRunner {
         started: mpsc::Sender<usize>,
         release: Mutex<Option<mpsc::Receiver<()>>>,
@@ -1344,7 +2093,7 @@ mod tests {
     }
 
     impl BuildRunner for BlockingTestRunner {
-        fn run(&self, link: &PluginLink, _plugins_dir: &Path) -> BuildOutcome {
+        fn run(&self, link: &PluginLink, _plugins_dir: &Path, _cancel: &BuildCancel) -> BuildOutcome {
             let n = self.count.fetch_add(1, Ordering::SeqCst) + 1;
             let _ = self.started.send(n);
             if n == 1 {
@@ -1435,6 +2184,445 @@ mod tests {
         );
         assert!(snap.links[0].status.output.contains("error on run 2"));
         assert!(snap.links[0].status.last_build_at.is_some());
+
+        // Synchronous rebuild snapshot immediately reports Building
+        let rebuilding = mgr.rebuild("alpha").unwrap();
+        assert_eq!(rebuilding.links[0].status.state, BuildState::Building);
+        assert_eq!(started_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 3);
+    }
+
+    #[test]
+    fn unlink_cancels_inflight_and_queued_builds_and_releases_watcher() {
+        struct CancelAwareRunner {
+            started: mpsc::Sender<()>,
+            cancelled: Arc<AtomicBool>,
+        }
+        impl BuildRunner for CancelAwareRunner {
+            fn run(&self, _link: &PluginLink, _plugins_dir: &Path, cancel: &BuildCancel) -> BuildOutcome {
+                let _ = self.started.send(());
+                let start = Instant::now();
+                while !cancel.is_cancelled() && start.elapsed() < Duration::from_secs(5) {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                self.cancelled.store(cancel.is_cancelled(), Ordering::SeqCst);
+                BuildOutcome {
+                    ok: false,
+                    error: Some("cancelled".into()),
+                    output: String::new(),
+                    duration_ms: 1,
+                }
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let cfg = tmp.path().join("cfg");
+        let src = tmp.path().join("src").join("alpha");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(&src).unwrap();
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let runner = Arc::new(CancelAwareRunner {
+            started: started_tx,
+            cancelled: Arc::clone(&cancelled),
+        });
+        let mgr = PluginLinkManager::open_with_runner(&cfg, Duration::from_millis(30), runner);
+        let link = PluginLink {
+            id: "alpha".into(),
+            source_dir: src.display().to_string(),
+            build_command: "echo hi".into(),
+            build_cwd: src.display().to_string(),
+        };
+
+        let saved = mgr.save_links(vec![link], Some("alpha")).unwrap();
+        assert_eq!(saved.links[0].status.state, BuildState::Building);
+        assert!(mgr.has_watcher());
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Queue another change while building, then immediately unlink
+        mgr.notify_change("alpha");
+        let unlinked = mgr.save_links(vec![], None).unwrap();
+        assert!(unlinked.links.is_empty());
+        assert!(!mgr.has_links());
+        assert!(!mgr.has_watcher(), "last unlink must drop watcher handle");
+        assert!(wait_until(Duration::from_secs(2), || cancelled.load(Ordering::SeqCst)));
+        assert!(wait_until(Duration::from_secs(2), || {
+            lock_or_recover(&mgr.state.0).active_builds.is_empty()
+        }));
+    }
+
+    #[test]
+    fn edit_mid_build_cancels_old_build_without_concurrent_runs() {
+        struct ConcurrencyTrackingRunner {
+            active: AtomicUsize,
+            max_active: AtomicUsize,
+            commands: Mutex<Vec<String>>,
+            first_started: mpsc::Sender<()>,
+            release_v2: Mutex<Option<mpsc::Receiver<()>>>,
+        }
+        impl BuildRunner for ConcurrencyTrackingRunner {
+            fn run(&self, link: &PluginLink, _plugins_dir: &Path, cancel: &BuildCancel) -> BuildOutcome {
+                let now_active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_active.fetch_max(now_active, Ordering::SeqCst);
+                self.commands.lock().unwrap().push(link.build_command.clone());
+                if link.build_command == "v1" {
+                    let _ = self.first_started.send(());
+                    let start = Instant::now();
+                    while !cancel.is_cancelled() && start.elapsed() < Duration::from_secs(5) {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                } else if let Some(rx) = self.release_v2.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+                self.active.fetch_sub(1, Ordering::SeqCst);
+                BuildOutcome {
+                    ok: !cancel.is_cancelled(),
+                    error: None,
+                    output: link.build_command.clone(),
+                    duration_ms: 2,
+                }
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let cfg = tmp.path().join("cfg");
+        let src = tmp.path().join("src").join("alpha");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(&src).unwrap();
+
+        let (first_tx, first_rx) = mpsc::channel();
+        let (release_v2_tx, release_v2_rx) = mpsc::channel();
+        let runner = Arc::new(ConcurrencyTrackingRunner {
+            active: AtomicUsize::new(0),
+            max_active: AtomicUsize::new(0),
+            commands: Mutex::new(Vec::new()),
+            first_started: first_tx,
+            release_v2: Mutex::new(Some(release_v2_rx)),
+        });
+        let mgr = PluginLinkManager::open_with_runner(&cfg, Duration::from_millis(20), runner.clone());
+        let v1 = PluginLink {
+            id: "alpha".into(),
+            source_dir: src.display().to_string(),
+            build_command: "v1".into(),
+            build_cwd: src.display().to_string(),
+        };
+        mgr.save_links(vec![v1.clone()], Some("alpha")).unwrap();
+        first_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Edit command mid-build and request rebuild immediately
+        let v2 = PluginLink {
+            build_command: "v2".into(),
+            ..v1
+        };
+        let snap = mgr.save_links(vec![v2], Some("alpha")).unwrap();
+        assert_eq!(snap.links[0].status.state, BuildState::Building);
+        release_v2_tx.send(()).unwrap();
+
+        assert!(wait_until(Duration::from_secs(2), || {
+            mgr.snapshot().unwrap().links[0].status.state == BuildState::Ok
+        }));
+        assert_eq!(runner.max_active.load(Ordering::SeqCst), 1);
+        let ran = runner.commands.lock().unwrap().clone();
+        assert_eq!(ran, vec!["v1".to_string(), "v2".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drop_cancels_and_kills_inflight_build() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = tmp.path().join("cfg");
+        let src = tmp.path().join("src").join("slow");
+        let marker = tmp.path().join("pid.txt");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(&src).unwrap();
+
+        let runner = Arc::new(ShellBuildRunner::with_test_config(
+            Duration::from_secs(30),
+            vec![("PATH".into(), "/usr/bin:/bin".into())],
+        ));
+        let mgr = PluginLinkManager::open_with_runner(&cfg, Duration::from_millis(20), runner);
+        let link = PluginLink {
+            id: "slow".into(),
+            source_dir: src.display().to_string(),
+            build_command: format!("echo $$ > '{}' ; sleep 30", marker.display()),
+            build_cwd: src.display().to_string(),
+        };
+        mgr.save_links(vec![link], Some("slow")).unwrap();
+        assert!(wait_until(Duration::from_secs(2), || marker.exists()));
+        let pid: libc::pid_t = fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
+
+        let start = Instant::now();
+        drop(mgr);
+        assert!(start.elapsed() < Duration::from_secs(3), "Drop must cancel and return quickly");
+
+        // Child process must be dead/reaped after Drop
+        assert!(wait_until(Duration::from_secs(2), || {
+            // SAFETY: kill(..., 0) only probes process existence.
+            unsafe { libc::kill(pid, 0) != 0 }
+        }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_runner_handles_timeout_orphan_pipe_holder_and_cross_plugin_isolation() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = tmp.path().join("cfg");
+        let src_a = tmp.path().join("src").join("a");
+        let src_b = tmp.path().join("src").join("b");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(&src_a).unwrap();
+        fs::create_dir_all(&src_b).unwrap();
+
+        let runner = Arc::new(ShellBuildRunner::with_test_config(
+            Duration::from_millis(250),
+            vec![("PATH".into(), "/usr/bin:/bin".into())],
+        ));
+
+        // 1. Orphan pipe-holder spawned by leader must NOT wedge build completion
+        let orphan_link = PluginLink {
+            id: "orphan".into(),
+            source_dir: src_a.display().to_string(),
+            build_command: "sleep 30 & echo leader-done".into(),
+            build_cwd: src_a.display().to_string(),
+        };
+        let t0 = Instant::now();
+        let orphan_out = runner.run(&orphan_link, &cfg.join("plugins"), &BuildCancel::new());
+        assert!(orphan_out.ok, "{orphan_out:?}");
+        assert!(orphan_out.output.contains("leader-done"));
+        assert!(t0.elapsed() < Duration::from_secs(2));
+
+        // 2. Cross-plugin isolation: plugin A hangs and times out while plugin B succeeds quickly
+        let mgr = PluginLinkManager::open_with_runner(&cfg, Duration::from_millis(20), runner);
+        mgr.save_links(
+            vec![
+                PluginLink {
+                    id: "a".into(),
+                    source_dir: src_a.display().to_string(),
+                    build_command: "sleep 10".into(),
+                    build_cwd: src_a.display().to_string(),
+                },
+                PluginLink {
+                    id: "b".into(),
+                    source_dir: src_b.display().to_string(),
+                    build_command: "echo fast-b".into(),
+                    build_cwd: src_b.display().to_string(),
+                },
+            ],
+            None,
+        )
+        .unwrap();
+        mgr.rebuild("a").unwrap();
+        mgr.rebuild("b").unwrap();
+
+        assert!(wait_until(Duration::from_secs(2), || {
+            let snap = mgr.snapshot().unwrap();
+            snap.links[1].status.state == BuildState::Ok
+        }));
+        assert!(wait_until(Duration::from_secs(2), || {
+            let snap = mgr.snapshot().unwrap();
+            snap.links[0].status.state == BuildState::Error
+                && snap.links[0]
+                    .status
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("timed out"))
+        }));
+    }
+
+    #[test]
+    fn reports_missing_and_moved_source_dir_and_resumes_when_recreated() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = tmp.path().join("cfg");
+        let parent = tmp.path().join("workspace");
+        let moved_parent = tmp.path().join("workspace-moved");
+        let src = parent.join("my-plugin");
+        let missing_src = tmp.path().join("never-existed");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("index.ts"), "v1").unwrap();
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let runner = Arc::new(BlockingTestRunner {
+            started: started_tx,
+            release: Mutex::new(None),
+            count: AtomicUsize::new(0),
+            fail_after: None,
+        });
+
+        // Startup with a missing source folder reports Error without crashing
+        PluginLinksFile {
+            links: vec![
+                PluginLink {
+                    id: "missing-at-start".into(),
+                    source_dir: missing_src.display().to_string(),
+                    build_command: "echo ok".into(),
+                    build_cwd: cfg.display().to_string(),
+                },
+                PluginLink {
+                    id: "moving".into(),
+                    source_dir: src.display().to_string(),
+                    build_command: "echo ok".into(),
+                    build_cwd: cfg.display().to_string(),
+                },
+            ],
+        }
+        .save(&cfg)
+        .unwrap();
+
+        let mgr = PluginLinkManager::open_with_runner(&cfg, Duration::from_millis(40), runner.clone());
+        let initial = mgr.snapshot().unwrap();
+        assert_eq!(initial.links[0].status.state, BuildState::Error);
+        assert!(initial.links[0].status.error.as_deref().unwrap().contains("Source folder not found"));
+        assert_eq!(initial.links[1].status.state, BuildState::Idle);
+
+        // Move ancestor folder away -> snapshot reports Error
+        fs::rename(&parent, &moved_parent).unwrap();
+        let after_move = mgr.snapshot().unwrap();
+        assert_eq!(after_move.links[1].status.state, BuildState::Error);
+        assert!(after_move.links[1].status.error.as_deref().unwrap().contains("Source folder not found"));
+
+        // Recreate source folder -> watching resumes and new edit triggers build
+        fs::create_dir_all(&src).unwrap();
+        let after_recreate = mgr.snapshot().unwrap();
+        assert_eq!(after_recreate.links[1].status.state, BuildState::Idle);
+        thread::sleep(Duration::from_millis(150));
+
+        fs::write(src.join("index.ts"), "v2").unwrap();
+        assert_eq!(started_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+        assert!(wait_until(Duration::from_secs(2), || {
+            mgr.snapshot().unwrap().links[1].status.state == BuildState::Ok
+        }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writing_to_plugins_dir_inside_watched_tree_causes_no_build_loop() {
+        let tmp = TempDir::new().unwrap();
+        let real_root = tmp.path().join("real");
+        let link_root = tmp.path().join("sym");
+        fs::create_dir_all(&real_root).unwrap();
+        std::os::unix::fs::symlink(&real_root, &link_root).unwrap();
+
+        // `cfg` goes through symlinked root AND `cfg/plugins` does not exist yet at watch setup
+        let cfg = link_root.join("cfg");
+        let src = real_root.join("repo");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("index.ts"), "v1").unwrap();
+
+        struct OutputWritingRunner {
+            count: AtomicUsize,
+        }
+        impl BuildRunner for OutputWritingRunner {
+            fn run(&self, link: &PluginLink, plugins_dir: &Path, _cancel: &BuildCancel) -> BuildOutcome {
+                self.count.fetch_add(1, Ordering::SeqCst);
+                let out = plugins_dir.join(&link.id);
+                fs::create_dir_all(&out).unwrap();
+                fs::write(out.join("index.js"), "export default {};").unwrap();
+                BuildOutcome {
+                    ok: true,
+                    error: None,
+                    output: "wrote bundle".into(),
+                    duration_ms: 5,
+                }
+            }
+        }
+
+        let runner = Arc::new(OutputWritingRunner {
+            count: AtomicUsize::new(0),
+        });
+        let mgr = PluginLinkManager::open_with_runner(&cfg, Duration::from_millis(40), runner.clone());
+        // Link the ancestor `real_root` which CONTAINS `cfg/plugins`
+        mgr.save_links(
+            vec![PluginLink {
+                id: "loop-check".into(),
+                source_dir: real_root.display().to_string(),
+                build_command: "echo ok".into(),
+                build_cwd: src.display().to_string(),
+            }],
+            None,
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(150));
+
+        fs::write(src.join("index.ts"), "v2").unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            mgr.snapshot().unwrap().links[0].status.state == BuildState::Ok
+        }));
+        thread::sleep(Duration::from_millis(250));
+        assert_eq!(runner.count.load(Ordering::SeqCst), 1, "output write must not trigger loop");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paths_with_spaces_quotes_and_metacharacters_are_safe() {
+        let tmp = TempDir::new().unwrap();
+        let pwned = tmp.path().join("pwned");
+        let dir = tmp
+            .path()
+            .join(format!("dir with spaces 'quote' $(touch {})", pwned.display()));
+        let out_dir = tmp.path().join("plugins 'out' $(id)");
+        fs::create_dir_all(&dir).unwrap();
+
+        let link = PluginLink {
+            id: "quoted-plugin".into(),
+            source_dir: dir.display().to_string(),
+            build_command: "pwd && printf '%s' \"$MCR_PLUGINS_DIR\"".into(),
+            build_cwd: dir.display().to_string(),
+        };
+        let runner = ShellBuildRunner::with_test_config(
+            Duration::from_secs(5),
+            vec![("PATH".into(), "/usr/bin:/bin".into())],
+        );
+        let outcome = runner.run(&link, &out_dir, &BuildCancel::new());
+        assert!(outcome.ok, "{outcome:?}");
+        assert!(!pwned.exists(), "metacharacters in path must never execute");
+        assert!(outcome.output.contains(&out_dir.display().to_string()));
+    }
+
+    #[test]
+    fn concurrent_save_links_keep_disk_and_memory_in_sync() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = tmp.path().join("cfg");
+        let src = tmp.path().join("src");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(&src).unwrap();
+
+        let (started_tx, _started_rx) = mpsc::channel();
+        let runner = Arc::new(BlockingTestRunner {
+            started: started_tx,
+            release: Mutex::new(None),
+            count: AtomicUsize::new(0),
+            fail_after: None,
+        });
+        let mgr = PluginLinkManager::open_with_runner(&cfg, Duration::from_millis(50), runner);
+
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let mgr = Arc::clone(&mgr);
+                let src = src.clone();
+                scope.spawn(move || {
+                    let link = PluginLink {
+                        id: format!("p-{i}"),
+                        source_dir: src.display().to_string(),
+                        build_command: format!("echo {i}"),
+                        build_cwd: src.display().to_string(),
+                    };
+                    mgr.save_links(vec![link], None).unwrap();
+                });
+            }
+        });
+
+        let on_disk = PluginLinksFile::read(&cfg).unwrap().links;
+        let in_mem: Vec<PluginLink> = mgr
+            .snapshot()
+            .unwrap()
+            .links
+            .into_iter()
+            .map(|s| s.link)
+            .collect();
+        assert_eq!(in_mem, on_disk);
+        assert_eq!(on_disk.len(), 1);
     }
 
     #[test]
