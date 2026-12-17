@@ -50,4 +50,25 @@ describe('@agent-mcr/host and plugin shims', () => {
       expect(hostShimNames.has(key), `host.js missing host export ${key}`).toBe(true);
     }
   });
+
+  it('scopes @agent-mcr/host v0 exports strictly to what plugins/rex-mode imports', () => {
+    const globals = initPluginHost();
+    const rexDir = join(process.cwd(), 'plugins', 'rex-mode');
+    const rexSources = ['index.tsx', 'SimpleWorkspace.tsx', 'projects.ts']
+      .map((f) => readFileSync(join(rexDir, f), 'utf8'))
+      .join('\n');
+
+    const imported = new Set<string>();
+    for (const match of rexSources.matchAll(/import\s*\{([^}]*)\}\s*from\s*['"]@agent-mcr\/host['"]/g)) {
+      for (const part of match[1].split(',')) {
+        const cleaned = part.trim().replace(/^type\s+/, '').split(/\s+as\s+/)[0].trim();
+        if (cleaned) imported.add(cleaned);
+      }
+    }
+
+    for (const key of Object.keys(globals.host)) {
+      if (key === 'HOST_API_VERSION') continue;
+      expect(imported.has(key), `@agent-mcr/host exports unused symbol ${key}`).toBe(true);
+    }
+  });
 });

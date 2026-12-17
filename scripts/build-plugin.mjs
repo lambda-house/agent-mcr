@@ -132,8 +132,38 @@ async function main() {
   const entry = findEntry(srcDir);
   const stagingDir = fs.mkdtempSync(path.join(os.tmpdir(), `mcr-plugin-${initialManifest.id}-`));
 
+  const hostSrcRoot = `${path.resolve(repoRoot, 'src')}${path.sep}`;
+  const externalSet = new Set(SHARED_EXTERNALS);
+
+  const boundaryPlugin = {
+    name: 'mcr-plugin-boundary',
+    async resolveId(source, importer, resolveOptions) {
+      if (externalSet.has(source)) {
+        return { id: source, external: true };
+      }
+      if (source.startsWith('@/')) {
+        this.error(`Plugin cannot import host alias "${source}"; use "@agent-mcr/host" instead`);
+      }
+      const resolved = await this.resolve(source, importer, { ...resolveOptions, skipSelf: true });
+      if (!resolved) {
+        if (!source.startsWith('.') && !path.isAbsolute(source) && !source.startsWith('\0')) {
+          this.error(`Unresolved bare specifier "${source}"; only shared host specifiers may be externalized`);
+        }
+        return null;
+      }
+      const cleanId = resolved.id.split('?')[0];
+      if (!cleanId.startsWith('\0') && cleanId.startsWith(hostSrcRoot)) {
+        this.error(`Plugin cannot import host source "${source}" (${cleanId}); use "@agent-mcr/host"`);
+      }
+      return resolved;
+    },
+  };
+
   const atomicEmitPlugin = {
     name: 'mcr-atomic-plugin-emit',
+    buildStart() {
+      this.addWatchFile(manifestPath);
+    },
     writeBundle() {
       emitOutputs(stagingDir, manifestPath, outRoot, prod);
     },
@@ -143,13 +173,7 @@ async function main() {
     configFile: false,
     root: srcDir,
     logLevel: 'warn',
-    plugins: [react(), atomicEmitPlugin],
-    resolve: {
-      alias: {
-        '@': path.resolve(repoRoot, 'src'),
-        '@agent-mcr/host': path.resolve(repoRoot, 'src/plugins/host.ts'),
-      },
-    },
+    plugins: [boundaryPlugin, react(), atomicEmitPlugin],
     build: {
       outDir: stagingDir,
       emptyOutDir: true,
@@ -181,21 +205,7 @@ async function main() {
   const destDir = path.join(outRoot, initialManifest.id);
   console.log(`[plugin:${initialManifest.id}] watching ${srcDir} -> ${destDir}`);
 
-  let manifestTimer = null;
-  const manifestWatcher = fs.watch(manifestPath, () => {
-    if (manifestTimer) clearTimeout(manifestTimer);
-    manifestTimer = setTimeout(() => {
-      try {
-        emitOutputs(stagingDir, manifestPath, outRoot, prod);
-      } catch (err) {
-        console.error(`[plugin:${name}] manifest emit failed:`, err);
-      }
-    }, 100);
-  });
-
   const shutdown = async () => {
-    manifestWatcher.close();
-    if (manifestTimer) clearTimeout(manifestTimer);
     if (watcher && typeof watcher.close === 'function') {
       await watcher.close();
     }

@@ -39,5 +39,4 @@ export const {
   useStore,
   createPlugin,
   pluginRegistry,
-  usePluginVersion,
 } = m;

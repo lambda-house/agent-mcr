@@ -26,8 +26,6 @@ import { startRuntimePlugins } from './plugins/runtime';
 initPluginHost();
 if ('__TAURI_INTERNALS__' in window) void startRuntimePlugins();
 
-initPluginHost();
-
 // Apply the persisted theme before the first paint (no dark flash in light
 // mode), and follow later changes
 const applyTheme = (theme: string) => {

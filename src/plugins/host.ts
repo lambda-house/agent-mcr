@@ -51,7 +51,6 @@ import { FEATURE } from '../utils/features';
 import { journal } from '../journal';
 import { useStore } from '../store';
 import { createPlugin, pluginRegistry } from './sdk';
-import { usePluginVersion } from './usePlugins';
 
 /** Current unstable host API version matching `manifest.json`'s `hostApi`. */
 export const HOST_API_VERSION = '0';
@@ -118,7 +117,6 @@ export {
   useStore,
   createPlugin,
   pluginRegistry,
-  usePluginVersion,
 };
 
 const hostExports = {
@@ -159,7 +157,6 @@ const hostExports = {
   useStore,
   createPlugin,
   pluginRegistry,
-  usePluginVersion,
 };
 
 export interface McrHostGlobals {
