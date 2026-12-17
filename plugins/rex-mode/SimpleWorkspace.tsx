@@ -27,42 +27,42 @@ import {
 } from 'lucide-react';
 import { Button, Menu, keepSame } from '@lambda-house/ui';
 import { JournalProvider, JournalView, refreshJournal, type Journal } from '@lambda-house/journal';
-import '@lambda-house/journal/journal.css';
-import TerminalPane from '../../components/TerminalPane';
-import ChangesPane from '../../components/ChangesPane';
-import { DocumentsPane } from '../../components/SessionDocuments';
-import SessionProfile from '../../components/SessionProfile';
-import { AppCountersList } from '../../components/AllSessionStats';
-import { boardPanes } from '../../components/BoardView';
-import PanesView from '../../components/PanesView';
-import { FeatureGate } from '../../components/FeaturesSettings';
-import AgentMark from '../../components/AgentMark';
-import { needsYou } from '../../components/SessionRow';
 import {
+  AgentMark,
+  AppCountersList,
+  ChangesPane,
+  DocumentsPane,
+  FEATURE,
+  FeatureGate,
+  NO_DRAG,
+  PLATFORM,
+  PanesView,
+  STATE_LABEL,
+  SessionProfile,
+  TerminalPane,
   agentProfileLabel,
+  boardPanes,
   harnessApi,
   hostedState,
+  journal,
   liveSessionLabel,
+  needsYou,
   notAllowed,
+  pickDirectory,
+  pluginRegistry,
   runningFor,
   sessionSummary,
   shortPath,
-  STATE_LABEL,
   subagentActive,
   tildePath,
+  topRowProps,
+  useStore,
   type HarnessStatus,
   type Hosted,
   type Resumable,
-} from '../../utils/harness';
+  type TitleBar,
+} from '@agent-mcr/host';
 import { flattenActiveSessions } from './projects';
-import { NO_DRAG, topRowProps, type TitleBar } from '../../utils/windowChrome';
-import { pickDirectory } from '../../utils/tauri';
-import { PLATFORM } from '../../utils/platform';
-import { FEATURE } from '../../utils/features';
-import { journal } from '../../journal';
-import { useStore } from '../../store';
-import { pluginRegistry } from '../sdk';
-import '../../styles/harness.css';
 import './rex-mode.css';
 
 const PINNED_KEY = 'agent-mcr-simple-folders';

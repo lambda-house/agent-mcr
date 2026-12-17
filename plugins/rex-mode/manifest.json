@@ -1,0 +1,9 @@
+{
+  "id": "rex-mode",
+  "name": "Simple Mode (Rex)",
+  "version": "1.0.0",
+  "hostApi": "0",
+  "dev": false,
+  "description": "Minimalist Rex-style workspace (sidebar + tabs + split terminals + Control Panel). Enable this plugin to use Simple Mode; disable it to return to the full Workbench UI.",
+  "defaultDisabled": true
+}

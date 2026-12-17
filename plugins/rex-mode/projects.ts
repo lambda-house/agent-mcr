@@ -1,4 +1,4 @@
-import { pathBelow, sectionFolders, subfolderTag, type Hosted } from '../../utils/harness';
+import { pathBelow, sectionFolders, subfolderTag, type Hosted } from '@agent-mcr/host';
 
 const WORKTREE_RE = /^(.+?)\/(?:\.worktrees|\.claude\/worktrees|\.codex\/worktrees|worktrees)\/([^/]+)(?:\/.*)?$/;
 

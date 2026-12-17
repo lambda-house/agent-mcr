@@ -2,42 +2,26 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { pluginRegistry } from '../index';
+import { pluginRegistry, harnessApi, type HarnessStatus, type Hosted } from '@agent-mcr/host';
 import SimpleWorkspace from './SimpleWorkspace';
 import { plugin } from './index';
 import { flattenActiveSessions } from './projects';
-import { harnessApi, type HarnessStatus, type Hosted } from '../../utils/harness';
 
-vi.mock('../../components/TerminalPane', () => ({
-  default: ({ id, name }: { id: string; name?: string }) => (
+vi.mock('@agent-mcr/host', async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  TerminalPane: ({ id, name }: { id: string; name?: string }) => (
     <div data-testid="terminal-pane" data-session-id={id}>
       {name}
     </div>
   ),
-}));
-
-vi.mock('../../components/ChangesPane', () => ({
-  default: ({ session }: { session: Hosted }) => (
+  ChangesPane: ({ session }: { session: Hosted }) => (
     <div data-testid="changes-pane" data-session-id={session.id}>
       Changes
     </div>
   ),
-}));
-
-vi.mock('../../components/SessionDocuments', () => ({
   DocumentsPane: ({ folder }: { folder: string }) => <div data-testid="documents-pane">{folder}</div>,
-}));
-
-vi.mock('../../components/SessionProfile', () => ({
-  default: ({ session }: { session: Hosted }) => <div data-testid="profile-pane">{session.id}</div>,
-}));
-
-vi.mock('../../components/AllSessionStats', () => ({
+  SessionProfile: ({ session }: { session: Hosted }) => <div data-testid="profile-pane">{session.id}</div>,
   AppCountersList: () => <div data-testid="all-stats-view">Stats</div>,
-}));
-
-vi.mock('../../utils/harness', async (importOriginal) => ({
-  ...(await importOriginal<object>()),
   harnessApi: {
     status: vi.fn(),
     listSince: vi.fn(),
@@ -93,7 +77,7 @@ const flush = async () => {
 beforeEach(() => {
   vi.resetAllMocks();
   localStorage.clear();
-  pluginRegistry.setEnabled(plugin.id, false);
+  pluginRegistry.register(plugin);
   vi.mocked(harnessApi.status).mockResolvedValue(makeStatus());
   vi.mocked(harnessApi.listSince).mockResolvedValue({
     stamp: '1',
@@ -113,7 +97,7 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
-  pluginRegistry.setEnabled(plugin.id, false);
+  pluginRegistry.unregister(plugin.id);
 });
 
 describe('rex-mode plugin', () => {

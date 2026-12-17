@@ -1,10 +1,13 @@
 import { useMemo, type ReactNode } from 'react';
 import { SettingsDialog, appearanceTab, shortcutsTab, usePlugins, type SettingsTab } from '@lambda-house/workbench';
-import { createPlugin, pluginRegistry } from '../sdk';
-import { documentWindowPath } from '../../utils/documentWindow';
-import { useTitleBar } from '../../utils/windowChrome';
-import { appMenu } from '../../utils/commands';
-import { useStore } from '../../store';
+import {
+  appMenu,
+  createPlugin,
+  documentWindowPath,
+  pluginRegistry,
+  useStore,
+  useTitleBar,
+} from '@agent-mcr/host';
 import SimpleWorkspace from './SimpleWorkspace';
 import './rex-mode.css';
 
