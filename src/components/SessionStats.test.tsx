@@ -36,12 +36,12 @@ describe('Session usage pane', () => {
     await act(async () => root.render(<SessionStats session={hosted('claude', 'c1')} active/>)); await flush();
     expect(sessionApi.stats).toHaveBeenCalledWith('claude', 'c1');
     // Claude records no limit: 200K is assumed and marked
-    expect(host.querySelector('.hs-stats-big')?.textContent).toBe('120K of ~200K · 60%');
+    expect(host.querySelector('.hs-stats-figure')?.textContent).toBe('120K of ~200K · 60%');
     expect(host.querySelector('.hs-cache-warm, .hs-cache-cold')).toBeNull();
     const text = host.textContent ?? '';
     expect(text).toContain('At start30K');
     expect(text).toContain('Compactions2');
-    expect(text).toContain('from cache1.5M · 75%');
+    expect(text).toContain('Cached1.5M · 75%');
     // The tool that put most into the context comes first, whatever its call count
     const rows = [...host.querySelectorAll('section:nth-of-type(3) li')].map(li => li.textContent);
     expect(rows).toEqual(['Read12879 KB', 'Bash3039 KB', 'Skill10 B']);
@@ -53,18 +53,21 @@ describe('Session usage pane', () => {
     vi.mocked(sessionApi.stats).mockResolvedValue(withCache(Date.now() - 20 * 60_000));
     await act(async () => root.render(<SessionStats session={hosted('claude', 'c1')} active/>)); await flush();
     // Past 200K the session can only be on the long window
-    expect(host.querySelector('.hs-stats-big')?.textContent).toBe('120K of ~1M · 12%');
+    expect(host.querySelector('.hs-stats-figure')?.textContent).toBe('120K of ~1M · 12%');
     const warm = host.querySelector('.hs-cache-warm')?.textContent ?? '';
-    expect(warm).toMatch(/Warm · (39|40)m left/);
+    expect(warm).toMatch(/^CacheWarm (39|40)m left, until \d/);
+    // What that means for the next message is the heading's tooltip
+    expect(host.querySelector('.hs-cache-warm h4')?.getAttribute('title')).toMatch(/A message before .+ reads the context from the cache\.$/);
     expect(warm).toContain('Lifetime1 h');
     expect(warm).toContain('Cold wakeups3');
-    expect(warm).toContain('read uncached400K · 20%');
+    expect(warm).toContain('Read uncached400K · 20% of input');
     await act(async () => root.unmount()); root = createRoot(host);
     vi.mocked(sessionApi.stats).mockResolvedValue(withCache(Date.now() - 3 * 3600_000));
     await act(async () => root.render(<SessionStats session={hosted('claude', 'c1')} active/>)); await flush();
     const cold = host.querySelector('.hs-cache-cold')?.textContent ?? '';
-    expect(cold).toContain('Cold · for 2h 0m');
-    expect(cold).toContain('writes about 120K tokens to the cache again');
+    // What waking it costs is readable without the tooltip
+    expect(cold).toContain('Cold for 2h 0m, wakes with 120K');
+    expect(host.querySelector('.hs-cache-cold h4')?.getAttribute('title')).toContain('Waking it up writes about 120K tokens to the cache again.');
   });
 
   it('reads a Qwen Code session like the others: its context window is recorded', async () => {
@@ -79,10 +82,10 @@ describe('Session usage pane', () => {
     expect(sessionApi.stats).toHaveBeenCalledWith('qwen', 'q1');
     expect(host.textContent).not.toContain('Usage is not read for Qwen Code sessions yet');
     // The window is recorded, not assumed
-    expect(host.querySelector('.hs-stats-big')?.textContent).toBe('120K of 1M · 12%');
+    expect(host.querySelector('.hs-stats-figure')?.textContent).toBe('120K of 1M · 12%');
     const text = host.textContent ?? '';
-    expect(text).toContain('from cache90K · 30%');
-    expect(text).toContain('reasoning12K');
+    expect(text).toContain('Cached90K · 30%');
+    expect(text).toContain('Reasoning12K');
     expect(text).toContain('deploy1');
     const rows = [...host.querySelectorAll('section:nth-of-type(3) li')].map(li => li.textContent);
     expect(rows).toEqual(['read_file12879 KB', 'skill10 B']);
@@ -102,10 +105,11 @@ describe('Session usage pane', () => {
     const text = host.textContent ?? '';
     expect(text).not.toContain('Usage is not read for OpenCode');
     // OpenCode records no context limit: the size, without a share of one
-    expect(host.querySelector('.hs-stats-big')?.textContent).toBe('20.3K tokens now');
-    expect(text).toContain('from cache20.6K · 65%');
-    expect(text).toContain('reasoning34');
-    expect(text).not.toContain('Estimated cost');
+    expect(host.querySelector('.hs-stats-figure')?.textContent).toBe('20.3K tokens now');
+    expect(text).toContain('Cached20.6K · 65%');
+    expect(text).toContain('Reasoning34');
+    expect(text).not.toContain('≈ $');
+    expect(host.querySelector('[title^="Estimated at"]')).toBeNull();
     expect(text).toContain("From OpenCode's session database, as of the last reply.");
     const rows = [...host.querySelectorAll('section:nth-of-type(3) li')].map(li => li.textContent);
     expect(rows).toEqual(['read34 KB', 'shell230 B']);
@@ -131,25 +135,29 @@ describe('Session usage pane', () => {
     expect(text()).toContain('Average220K');
     expect(text()).toContain('Above 200K55% of responses · 75% of input');
     const start = host.querySelector('.hs-stats-start')!;
-    expect(start.querySelector('h4')?.textContent).toBe('At start · 42 KB');
+    expect(start.querySelector('h4')?.textContent).toBe('At start42 KB');
     // Largest first; a part with more inside it opens, the system prompt is one figure
     const groups = () => [...start.querySelectorAll(':scope > ul > li')].map(li => li.textContent);
-    expect(groups()).toEqual(['System prompt19 KB', 'Instruction files18 KB', 'Tool definitions26 KB', 'Skill listing34 KB', 'Tool names1044 KB', 'MCP instructions11 KB']);
-    expect(start.textContent).toContain('Tool definitions now: 5 · 10 KB');
+    expect(groups()).toEqual(['System prompt19 KB', 'Instruction files18 KB', 'Tool definitions26 KB', 'Skill listing34 KB', 'Tool names1044 KB', 'MCP instructions11 KB', 'Tool definitions now510 KB', 'MCP servers not called25 KB']);
     const button = (label: string) => [...host.querySelectorAll<HTMLButtonElement>('button.hs-stats-toggle')].find(b => b.textContent?.startsWith(label))!;
+    // The whole row is the button that opens it, and says whether it is open
+    expect(button('Tool names').getAttribute('aria-expanded')).toBe('false');
+    expect(button('Tool names').textContent).toBe('Tool names1044 KB');
     await act(async () => button('Tool names').click());
+    expect(button('Tool names').getAttribute('aria-expanded')).toBe('true');
     expect([...start.querySelectorAll('li.hs-stats-sub')].map(li => li.textContent)).toEqual(['home-assistant703 KB', 'mcr341 KB']);
     // Servers whose tools were never called, with what they put into the start
-    await act(async () => button('2 MCP servers not called yet').click());
-    expect(start.textContent).toContain('2 MCP servers not called yet · 5 KB');
-    expect([...start.querySelectorAll(':scope > ul:last-of-type li')].map(li => li.textContent)).toEqual(['home-assistant3 KB', 'claude-artifacts2 KB']);
+    await act(async () => button('MCP servers not called').click());
+    expect([...start.querySelectorAll(':scope > ul > li:last-child li')].map(li => li.textContent)).toEqual(['home-assistant3 KB', 'claude-artifacts2 KB']);
     // Tools by what their output cost to read again, not by what they returned
-    const tools = [...host.querySelectorAll('li.hs-stats-wide')].map(li => li.textContent);
+    const table = host.querySelector('.hs-stats-start')!.nextElementSibling!.nextElementSibling!;
+    const tools = [...table.querySelectorAll('li')].map(li => li.textContent);
     expect(tools).toEqual(['Bash3039 KB2.0 MB', 'Read12879 KB1000 KB', 'mcp__mcr__whoami20 B0 B', 'Skill10 B0 B']);
-    expect(text()).toContain('Tools · calls · returned · read again');
-    expect(text()).toContain('3 listed · 4 KB · sent 3 times, 12 KB');
-    await act(async () => button('2 never invoked').click());
-    expect(text()).toContain('2 never invoked · 3 KB');
+    expect([...table.querySelectorAll('h4 > span')].map(span => span.textContent)).toEqual(['Tools', 'calls', 'returned', 'read again']);
+    expect(text()).toContain('Listed34 KB');
+    expect(text()).toContain('Listing sent3 times12 KB');
+    expect(button('Never invoked').textContent).toBe('Never invoked23 KB');
+    await act(async () => button('Never invoked').click());
     expect(text()).toContain('atlassian:catch-up2 KB');
   });
 
@@ -168,7 +176,7 @@ describe('Session usage pane', () => {
     const table = host.querySelector('.hs-usage-all')!;
     // Closed until asked for; an ended session and a shell are no rows
     const head = table.querySelector<HTMLButtonElement>('h4 button')!;
-    expect(head.textContent).toBe('All sessions · 2 · ≈ $17.70');
+    expect(head.textContent).toBe('All sessions · 2≈ $17.70');
     expect(table.querySelector('li')).toBeNull();
     await act(async () => head.click());
     expect([...table.querySelectorAll('li')].map(li => li.textContent)).toEqual([
@@ -220,7 +228,8 @@ describe('Session usage pane', () => {
     vi.mocked(sessionApi.stats).mockResolvedValue(detailed);
     await act(async () => root.render(<SessionStats session={hosted('claude', 'c2')} active/>)); await flush();
     const text = host.textContent ?? '';
-    expect(text).toContain('Estimated cost≈ $2.67');
+    expect(text).toContain('Tokens≈ $2.67');
+    expect(host.querySelector('[title^="Estimated at standard API rates"]')?.textContent).toBe('≈ $2.67');
     expect(text).toContain('claude-opus-4-61M');
     expect(text).toContain('Efforthigh');
     expect(text).toContain('Events42');

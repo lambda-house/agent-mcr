@@ -213,42 +213,72 @@
 .hs-stats { flex: 0 0 clamp(220px, 25%, 320px); min-height: 0; overflow: auto; padding: 8px 12px 12px; border-left: 1px solid var(--line); background: var(--surface-1); font-size: 12px; }
 .hs-stats section:where(:not(.markdown-body *)) { padding: 6px 0 10px; border-bottom: 1px solid var(--line); }
 .hs-stats h4:where(:not(.markdown-body *)) { margin: 0 0 6px; font-size: 10px; font-weight: 600; letter-spacing: .05em; text-transform: uppercase; color: var(--text-muted); }
-.hs-stats-big { margin: 0 0 6px; font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
-.hs-stats-big small { font-size: 11px; font-weight: 400; color: var(--text-muted); }
-.hs-stats-bar { height: 4px; margin-bottom: 8px; border-radius: 2px; background: var(--surface-2); overflow: hidden; }
-.hs-stats-bar span { display: block; height: 100%; background: var(--accent); }
 .hs-stats dl:where(:not(.markdown-body *)) { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 3px 10px; margin: 0; }
-.hs-stats dl:where(:not(.markdown-body *)) + dl { margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--line); }
-.hs-stats-row { display: contents; }
 .hs-stats dt:where(:not(.markdown-body *)) { color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hs-stats dd:where(:not(.markdown-body *)) { margin: 0; text-align: right; font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 160px; }
 .hs-stats ul:where(:not(.markdown-body *)) { list-style: none; margin: 0; padding: 0; }
 .hs-stats li:where(:not(.markdown-body *)) { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto 58px; gap: 8px; padding: 2px 0 4px; font-variant-numeric: tabular-nums; }
 .hs-stats li:where(:not(.markdown-body *)) span:not(.hs-stats-name) { text-align: right; color: var(--text-muted); }
 .hs-stats-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.hs-stats li:where(:not(.markdown-body *)) i { position: absolute; left: 0; bottom: 0; height: 2px; border-radius: 1px; background: var(--accent); opacity: .7; }
 .hs-stats li.hs-stats-more { display: block; color: var(--text-muted); }
-.hs-stats li.hs-stats-wide { grid-template-columns: minmax(0, 1fr) auto 58px 58px; }
-.hs-stats li.hs-stats-group > ul { grid-column: 1 / -1; padding: 0 0 0 var(--sp-3); }
-.hs-stats li.hs-stats-sub { color: var(--text-muted); font-size: var(--fs-11); }
-.hs-stats li.hs-stats-sub i { opacity: .4; }
-.hs-stats li:where(:not(.markdown-body *)) .hs-stats-toggle.hs-stats-name { font-size: inherit; color: inherit; }
-.hs-stats-start .hs-stats-note + ul { padding-left: var(--sp-3); }
-.hs-usage-all h4 { margin-bottom: 0; }
-.hs-usage-all h4 .hs-stats-toggle { font-size: inherit; font-weight: inherit; letter-spacing: inherit; text-transform: inherit; }
-.hs-usage-all ul { margin-top: var(--sp-2); }
-.hs-stats .hs-usage-all li { grid-template-columns: minmax(0, 1fr) auto; gap: 0 var(--sp-2); }
-.hs-usage-all li small { grid-column: 1 / -1; color: var(--text-muted); font-size: var(--fs-11); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.hs-usage-all li[aria-current] .hs-stats-name { font-weight: 600; }
-.hs-stats-toggle { padding: 0; border: 0; background: transparent; color: var(--accent); font: inherit; font-size: 11px; cursor: pointer; text-align: left; }
-.hs-stats-toggle:hover { text-decoration: underline; }
+/* A plain button of a pane is written `.session-cockpit .its-class`. The Journal's `.session-cockpit button:where(…)`
+   (packages/journal/journal.css) weighs (0,1,1) and comes later in the built sheet, so a class alone, or a class
+   and `button`, gets the Journal's border, padding and colours instead (MCR-557; plainButtons.test.ts) */
+.session-cockpit .hs-stats-toggle { display: inline-block; padding: 0; border: 0; border-radius: 0; background: transparent; color: var(--accent); font-size: var(--fs-11); cursor: pointer; text-align: left; }
+.session-cockpit .hs-stats-toggle:hover { text-decoration: underline; }
 .hs-stats-note { margin: 8px 0 0; color: var(--text-muted); font-size: 11px; line-height: 1.4; }
 
-/* The Profile pane (MCR-495): the launch profile of the focused session, then its Usage, folded or not */
-.hs-profile-name { margin: 0 0 var(--sp-1); font-size: var(--fs-13); font-weight: 600; overflow-wrap: anywhere; }
-.hs-profile-agent { margin: 0 0 var(--sp-2); color: var(--text-muted); font-size: var(--fs-11); }
-.hs-stats .hs-profile-usage { display: flex; align-items: center; gap: var(--sp-1); width: 100%; margin: var(--sp-2) 0 0; font-size: 10px; font-weight: 600; letter-spacing: .05em; text-transform: uppercase; color: var(--text-muted); }
-.hs-stats .hs-profile-usage:hover { color: var(--text); text-decoration: none; }
+/* The Profile pane (MCR-495), compact since MCR-557: the launch profile of the focused session, then what it
+   used. A heading carries its main figure, small figures stand two to a line, a row's share is a fill behind it.
+   Text on the fill is --text: --text-muted is too faint there in both themes */
+.hs-profile { container: hs-profile / inline-size; }
+.hs-profile-head { padding-bottom: var(--sp-1); color: var(--text-muted); font-size: var(--fs-11); overflow-wrap: anywhere; }
+.hs-profile section { padding: 6px 0; border-top: 1px solid var(--line-subtle); border-bottom: 0; }
+.hs-profile h4 { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; column-gap: var(--sp-2); margin: 0 0 3px; }
+.hs-stats-figure { margin-left: auto; text-align: right; font-size: var(--fs-11); font-weight: 400; letter-spacing: normal; text-transform: none; font-variant-numeric: tabular-nums; }
+.hs-stats-figure b { font-size: var(--fs-13); font-weight: 600; color: var(--text); }
+.hs-stats-bar { height: 3px; margin-bottom: var(--sp-1); border-radius: 2px; background: var(--surface-2); overflow: hidden; }
+.hs-stats-bar span { display: block; height: 100%; background: var(--accent); }
+/* A label and figure that do not fit side by side take a line each: no figure is cut */
+.hs-stats.hs-profile dl { grid-template-columns: repeat(auto-fit, minmax(min(100%, 116px), 1fr)); gap: 0 var(--sp-4); line-height: 18px; }
+.hs-profile dl > div { display: flex; flex-wrap: wrap; justify-content: space-between; column-gap: var(--sp-2); min-width: 0; }
+.hs-profile dl > .hs-stats-whole { grid-column: 1 / -1; }
+.hs-stats.hs-profile dd { max-width: 100%; margin-left: auto; overflow: visible; white-space: normal; overflow-wrap: anywhere; }
+.hs-profile dl > div:has(> .hs-stats-model) { flex-wrap: nowrap; }
+.hs-stats.hs-profile dd.hs-stats-model { flex: none; }
+.hs-stats.hs-profile dd.hs-stats-quiet { color: var(--text-muted); }
+.hs-stats.hs-profile li { display: block; padding: 0; }
+.hs-stats-line { --size: 50px; --gap: var(--sp-2); }
+.hs-profile .hs-stats-line { display: grid; gap: var(--gap); align-items: baseline; box-sizing: border-box; width: calc(100% + 2 * var(--sp-1)); margin: 0 calc(-1 * var(--sp-1)) 1px; padding: 0 var(--sp-1); border-radius: var(--r-sm); background: linear-gradient(var(--accent-bg), var(--accent-bg)) 0 0 / var(--share, 0) 100% no-repeat; color: var(--text); font-size: inherit; line-height: 19px; text-align: left; }
+.hs-profile .hs-stats-cols-0 { display: block; }
+.hs-profile .hs-stats-cols-2 { grid-template-columns: minmax(0, 1fr) auto minmax(var(--size), auto); }
+.hs-profile .hs-stats-cols-3 { grid-template-columns: minmax(0, 1fr) minmax(32px, auto) minmax(52px, auto) minmax(58px, auto); }
+.hs-stats.hs-profile li .hs-stats-line > span { color: inherit; white-space: nowrap; }
+.hs-profile h4.hs-stats-line { margin-bottom: 3px; background: none; color: var(--text-muted); font-size: 10px; line-height: inherit; }
+.hs-profile h4.hs-stats-line > span + span { text-align: right; font-size: var(--fs-11); font-weight: 400; letter-spacing: normal; text-transform: none; white-space: nowrap; }
+.hs-profile .hs-stats-line:is(button):hover { background-color: var(--hover); text-decoration: none; }
+.hs-profile .hs-stats-line:is(button):focus-visible { outline-offset: -2px; }
+.hs-profile button svg { flex: none; margin: 0 2px 0 -2px; vertical-align: -2px; color: var(--text-muted); }
+.hs-profile .hs-stats-minor > .hs-stats-line { color: var(--text-muted); }
+.hs-profile li > ul { padding: 0 0 var(--sp-1) var(--sp-3); }
+.hs-profile .hs-stats-sub { font-size: var(--fs-11); }
+.hs-profile .hs-stats-note { margin: 2px 0 0; }
+.hs-profile .hs-usage > .hs-stats-note { margin-bottom: 6px; }
+.hs-profile .hs-usage-all { padding: 2px 0; }
+.hs-profile .hs-usage-all h4 { margin: 0; }
+.hs-profile .hs-usage-all h4 button { display: flex; align-items: center; gap: 0; width: 100%; color: var(--text-muted); font-weight: 400; letter-spacing: normal; line-height: 20px; text-transform: none; font-variant-numeric: tabular-nums; }
+.hs-profile .hs-usage-all h4 button:hover { color: var(--text); text-decoration: none; }
+.hs-profile .hs-usage-all h4 button > span:last-child:not(:first-of-type) { margin-left: auto; }
+.hs-stats.hs-profile .hs-usage-all li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 var(--sp-2); padding: 2px 0; }
+.hs-profile .hs-usage-all li button { color: inherit; font-size: inherit; }
+.hs-usage-all li small { grid-column: 1 / -1; color: var(--text-muted); font-size: var(--fs-11); }
+.hs-usage-all li[aria-current] .hs-stats-name { font-weight: 600; }
+@container hs-profile (max-width: 240px) {
+  .hs-stats-line { --size: 44px; --gap: var(--sp-1); }
+  .hs-stats.hs-profile .hs-stats-minor .hs-stats-line > .hs-stats-name { white-space: normal; }
+  .hs-profile .hs-stats-cols-3 { grid-template-columns: minmax(0, 1fr) minmax(24px, auto) minmax(46px, auto) minmax(55px, auto); }
+}
+.hs-profile-name { color: var(--text); font-size: var(--fs-13); font-weight: 600; }
 
 /* All session stats (MCR-495): the app's own counters, under the chart button of the top bar */
 .hs-stats.hs-allstats { position: fixed; z-index: 1100; width: 260px; max-height: min(420px, calc(100vh - 64px)); padding: var(--sp-2) var(--sp-3) var(--sp-3); border: 1px solid var(--line); border-radius: var(--r-md); box-shadow: var(--shadow-md); outline: none; }
@@ -272,7 +302,8 @@
 .hs-stats .hs-changes-commits li span { text-align: left; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hs-changes-commits code { font-size: 11px; color: var(--text-muted); }
 .hs-stats .hs-changes-files li { display: block; padding: 0; }
-.hs-changes-files button { width: 100%; display: grid; grid-template-columns: 14px minmax(0, 1fr) auto; gap: 6px; align-items: baseline; padding: 2px 4px; border: 0; border-radius: 3px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+/* The file rows of Changes. Those of Memory (.hs-docs-list) still get the Journal's box: MCR-557 leaves Memory as it is */
+.hs-changes-files button, .session-cockpit .hs-changes-files:where(:not(.hs-docs-list)) button { width: 100%; display: grid; grid-template-columns: 14px minmax(0, 1fr) auto; gap: 6px; align-items: baseline; padding: 2px 4px; border: 0; border-radius: 3px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
 .hs-changes-files button:hover { background: var(--hover); }
 .hs-changes-files button[aria-pressed='true'] { background: var(--hover); box-shadow: inset 2px 0 0 var(--accent); }
 .hs-changes-status { font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); }
@@ -464,8 +495,8 @@ textarea.hs-local-ids { resize: vertical; line-height: 1.4; }
 .hs-list li.cache-cold:not(.selected) > .hs-item { filter: grayscale(1); opacity: .5; }
 .hs-list li.cache-cold:not(.selected):hover > .hs-item { opacity: .8; }
 .hs-list li.cache-cold:not(.selected) { background-image: repeating-linear-gradient(135deg, color-mix(in srgb, var(--text-muted) 7%, transparent) 0 2px, transparent 2px 6px); }
-.hs-cache-warm .hs-stats-big { color: var(--cat-orange); }
-.hs-cache-cold .hs-stats-big { color: var(--text-muted); }
+.hs-profile .hs-cache-warm .hs-stats-figure b { color: var(--cat-orange); }
+.hs-profile .hs-cache-cold .hs-stats-figure b { color: var(--text-muted); }
 
 /* Sidebar actions share one visual hierarchy. */
 .session-cockpit .hs-supervisor-open, .session-cockpit .cmd-trigger-btn { width: 100%; min-height: 36px; justify-content: flex-start; gap: 8px; padding: 6px 8px; font-size: 12px; }
@@ -573,7 +604,7 @@ textarea.hs-local-ids { resize: vertical; line-height: 1.4; }
 /* MCR-427: the work items a session holds or works on, text only */
 /* A Live row's references (MCR-457): links on a line of their own after the row's button, never inside it */
 .hs-list p.hs-row-refs { flex: 0 0 calc(100% - 22px); display: flex; flex-wrap: wrap; gap: 2px 8px; margin: 0 0 4px 22px; min-width: 0; font-size: 10.5px; }
-.hs-row-ref { padding: 0; border: 0; background: transparent; color: var(--accent); font: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; height: auto; min-width: 0; }
+.session-cockpit .hs-row-ref { padding: 0; border: 0; background: transparent; color: var(--accent); font: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; height: auto; min-width: 0; }
 .hs-row-ref-failed { color: var(--danger); }
 /* Session details → Tickets: each key a whole click target, the list wraps instead of clipping (review of efec9c5) */
 .hs-stats dd.hs-stats-tickets { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0 4px; white-space: normal; overflow: visible; }
@@ -628,7 +659,7 @@ textarea.hs-local-ids { resize: vertical; line-height: 1.4; }
 .session-cockpit .ck-session, .ck-session { padding: 0; border: 0; background: transparent; color: var(--accent); font-size: 12px; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; white-space: nowrap; height: auto; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; padding-bottom: 2px; }
 .ck-session.gone, .ck-session.you { color: var(--text-muted); text-decoration: none; cursor: default; }
 /* A reference a session published that opens (MCR-457): a link-style button of its own, the address in its title */
-.ck-ref { padding: 0; border: 0; background: transparent; color: var(--accent); font: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; height: auto; min-width: 0; }
+.session-cockpit .ck-ref { padding: 0; border: 0; background: transparent; color: var(--accent); font: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; height: auto; min-width: 0; }
 .ck-ref:disabled { cursor: default; opacity: .6; }
 .ck-ref.ck-ref-more { color: var(--text-muted); }
 .ck-live { padding: 0 6px; border: 1px solid var(--line); border-radius: 8px; font-size: 10.5px; color: var(--text-muted); white-space: nowrap; }
@@ -754,7 +785,7 @@ textarea.hs-local-ids { resize: vertical; line-height: 1.4; }
 
 /* The colour picker under a row: none, then iTerm2's seven */
 .hs-tile-colours { flex: 0 0 100%; display: flex; gap: 6px; padding: 2px 6px 6px 22px; box-sizing: border-box; }
-.hs-tile-colours button { display: inline-flex; padding: 2px; border: 0; border-radius: 50%; background: transparent; cursor: pointer; }
+.session-cockpit .hs-tile-colours button { display: inline-flex; padding: 2px; border: 0; border-radius: 50%; background: transparent; cursor: pointer; }
 .hs-tile-colours button[aria-checked='true'] { box-shadow: 0 0 0 2px var(--accent); }
 .hs-tile-colours button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .hs-swatch { display: block; width: 14px; height: 14px; border-radius: 50%; background: var(--swatch, transparent); border: 1px solid color-mix(in srgb, var(--text) 18%, transparent); box-sizing: border-box; }
