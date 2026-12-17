@@ -578,7 +578,7 @@ it('draws a session\'s board from its own read, without the prompt in that sessi
   await board('b1'); await flush();
   expect(harnessApi.cockpit).toHaveBeenCalledWith('b1');
   const panel = host.querySelector('.ck-panel.ck-board')!;
-  expect(panel.getAttribute('aria-label')).toBe('Session board');
+  expect(panel.getAttribute('aria-label')).toBe('Session cockpit');
   expect(panel.querySelector('.ck-scope')!.textContent).toBe('this session');
   expect([...panel.querySelectorAll('.ck-action')].map(a => a.getAttribute('data-action'))).toEqual(['prompt:r1', 'word']);
   // Its own collapse: the Supervisor's cockpit stays as it was

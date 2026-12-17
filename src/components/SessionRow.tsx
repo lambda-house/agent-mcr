@@ -55,7 +55,7 @@ export function ProgramLine({ hosted, compact = false }: { hosted: Hosted; compa
  * agent's status). On the right its meters, in one fixed column so they line
  * up down the list: the state mark (working filled, done outlined with a
  * check), the context bar, cache, compactions and cost, and a mark when the
- * session's board holds anything (`board`, from `boardCounts`).
+ * session's cockpit holds anything (`board`, from `boardCounts`).
  */
 export function HostedRow({ hosted: h, label, tooltip = label, session, detail = hostedDetail(h), before, after, under, board }: {
   hosted: Hosted; label: string;
@@ -68,7 +68,7 @@ export function HostedRow({ hosted: h, label, tooltip = label, session, detail =
   before?: ReactNode; after?: ReactNode;
   /** A line right under the name */
   under?: ReactNode;
-  /** What its board holds; no mark without it or when it is empty */
+  /** What its cockpit holds; no mark without it or when it is empty */
   board?: BoardCount;
 }) {
   const now = Date.now();
@@ -98,8 +98,8 @@ export function HostedRow({ hosted: h, label, tooltip = label, session, detail =
       </span>
       {session && <SessionFigures session={session} cache={!h.exit}/>}
       {!!board?.entries && <span className={`hs-board-mark${board.needs ? ' needs' : ''}`}
-        title={`Its board holds ${board.entries} ${board.entries > 1 ? 'entries' : 'entry'}${board.needs ? `, ${board.needs} for you to act on` : ''}: over its terminal`}>
-        <SquareKanban size={11} aria-hidden="true"/>Board {board.entries}
+        title={`Its cockpit holds ${board.entries} ${board.entries > 1 ? 'entries' : 'entry'}${board.needs ? `, ${board.needs} for you to act on` : ''}: over its terminal`}>
+        <SquareKanban size={11} aria-hidden="true"/>Cockpit {board.entries}
         {board.needs > 0 && <span className="hs-board-needs" aria-label={`${board.needs} for you`}><BellRing size={10} aria-hidden="true"/>{board.needs}</span>}
       </span>}
     </span>

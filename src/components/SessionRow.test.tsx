@@ -54,13 +54,14 @@ it('labels a program that names itself as one of ours as a program, in plain wei
   expect(host.querySelector('strong')!.textContent).not.toContain('Supervisor');
 });
 
-it('draws the meters in their own column: working filled, done with a check, the board only when it holds anything', async () => {
+it('draws the meters in their own column: working filled, done with a check, the cockpit only when it holds anything', async () => {
   await act(async () => root.render(<HostedRow hosted={hosted({ harness: { ...hosted().harness!, status: 'running tests' } })} label="build" board={{ entries: 3, needs: 1 }}/>));
   const meters = host.querySelector('.hs-meters')!;
   // The state and since when stand in the mark, once: the status line is the agent's words alone
   expect(meters.querySelector('.hs-state.working')?.textContent).toMatch(/^Working /);
   expect(host.querySelector('.hs-status')?.textContent).toBe('running tests');
-  expect(meters.querySelector('.hs-board-mark.needs')?.textContent).toBe('Board 31');
+  expect(meters.querySelector('.hs-board-mark.needs')?.textContent).toBe('Cockpit 31');
+  expect(meters.querySelector('.hs-board-mark')?.getAttribute('title')).toBe('Its cockpit holds 3 entries, 1 for you to act on: over its terminal');
   expect(meters.querySelector('.hs-board-needs')?.getAttribute('aria-label')).toBe('1 for you');
   // Nothing in the row is a control of its own: the row is one button
   expect(host.querySelector('button, a, input')).toBeNull();

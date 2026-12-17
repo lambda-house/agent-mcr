@@ -14,9 +14,9 @@ These files and directories are isolated from upstream core files:
 When pulling or moving to a newer version of `agent-mcr`, only these core files carry integration hooks:
 
 1. **`src/components/SessionWorkspace.tsx`**
-   - Subscribes via `usePluginVersion()` and draws the views of `sessions` (`useViews`: its own, contributed by `src/documents.tsx`, and the plugins' top tabs) with `ShellViews`, which puts the switch into the window's top bar. A top tab's `order` places it: Live is 10, the Journal 200, Board 210, Slack 220, a plugin's 100 by default.
+   - Subscribes via `usePluginVersion()` and draws the views of `sessions` (`useViews`: its own, contributed by `src/documents.tsx`, and the plugins' top tabs) with `ShellViews`, which puts the switch into the window's top bar. A top tab's `order` places it: Live is 10, Past 200, Integrations 220, a plugin's 100 by default.
 2. **`src/components/LiveWorkspace.tsx`** (+ **`src/styles/harness.css`**)
-   - Hosts Live's workbench layout (`src/sessionsLayout.ts`; the operations in `utils/paneLayout.ts`), drawn by the workbench `LayoutView` (`@lambda-house/workbench`): the list, the panes sessions open in (session panes are kept alive there), plugin panes (`custom`), empty panes and Board's and Slack's panels. `controller.layout` is that layout (`LayoutNode`).
+   - Hosts Live's workbench layout (`src/sessionsLayout.ts`; the operations in `utils/paneLayout.ts`), drawn by the workbench `LayoutView` (`@lambda-house/workbench`): the list, the panes sessions open in (session panes are kept alive there), plugin panes (`custom`), empty panes and the panels (Reports, Bulletin board, Work and Slack's). `controller.layout` is that layout (`LayoutNode`).
    - Calls `pluginRegistry.getSidebarSections()`, `getPaneType()`, `getEmptyActions()`, `getSessionEnrichers()`, `getOverride('live:*')`, and `emitEvent(...)`.
 3. **`src-tauri/src/agents.rs` & `src-tauri/src/harness.rs`** (optional Rust backend enrichment)
    - `transcript_summary` (`title`, `role`, `tags` on `Resumable`) and `antigravity` harness support.

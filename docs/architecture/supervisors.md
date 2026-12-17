@@ -23,7 +23,7 @@ Related: [tools.md](tools.md) (callers, messages), [profiles.md](profiles.md) (w
 
 **To know**
 - An interrupted turn can leave a task open, and then `may_end` refuses. Either the executor finishes a turn that closes the task, or the operator closes the session in Live, which fails the task.
-- An executor's `done` report stays on the Board when it ends; only its mark goes.
+- An executor's `done` report stays in Reports when it ends; only its mark goes.
 
 ### Making a worktree
 

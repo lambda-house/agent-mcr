@@ -3,7 +3,7 @@
 ## What it does
 
 - Hosted sessions publish tracks, items and actions for the operator (`cockpit_publish`), or ask a question with `report` (a need). `cockpit.rs` checks and stores it and joins it, at every read, with what the harness knows (epic MCR-94).
-- The panel over the Supervisor's terminal shows all tracks. What needs the operator is in the list behind "N need you" above the sessions (owner, 17 Dec 2026, MCR-568). Every other agent's pane has a board: what that session and the sessions below it published.
+- The panel over the Supervisor's terminal shows all tracks. What needs the operator is in the list behind "N need you" above the sessions (owner, 17 Dec 2026, MCR-568). Every other agent's pane has a board ("Cockpit"): what it and the sessions below it published.
 - A click puts a line in an input box, unsent, copies a command, or opens a link after a question.
 - Copy as task and Ask in a sub-session start from a passage selected in a terminal (MCR-125).
 
@@ -29,7 +29,7 @@ Related: [typing-holds.md](typing-holds.md) (unsent lines), [supervisors.md](sup
 **Rules**
 - Published text is plain text with who said it and when; what the harness knows is a chip (`ck-live`). Nothing may look like a button while it is none.
 - The harness's own rows come first and never fold. A publisher's urgency never ranks above the harness's (`harnessUrgency`), and one session can't fill the view (`ROWS_PER_PUBLISHER`).
-- "Nothing needs you" is a claim of two reads, cockpit and sessions. One that hangs or fails is an error on the button, the list and the panel, never the last good one shown as now. After one, no terminal text is a need link and no list row carries a board mark.
+- "Nothing needs you" is a claim of two reads, cockpit and sessions. One that hangs or fails is an error on the button, the list and the panel, never the last good one shown as now. After one, no terminal text is a need link and no row carries a cockpit mark.
 - There is one whole read of the cockpit (`useCockpit`): the button, its list, the panel, the need links. Add no second poller, no read per row. One `needsList` gives number and rows: no second count.
 - A need link in a terminal (`need:<part>/<id>`) opens the list at its card. It answers and places nothing. No terminal takes the keyboard while it is open.
 - Rows move under the pointer: a mouse click around a move of the layout is dropped (`useSettleGuard`).

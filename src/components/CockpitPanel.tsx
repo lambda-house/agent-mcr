@@ -546,7 +546,7 @@ export default function CockpitPanel({ read, hosted, label, onSession, scope }: 
   const count = error ? 'could not be read' : !cockpit ? 'reading…' : !scope ? '' : open ? `${open} need${open === 1 ? 's' : ''} you` : actions.length ? 'nothing new needs you' : 'nothing needs you';
   return (
     <>
-      <section ref={box} className={`ck-panel${closed ? ' closed' : ''}${scope ? ' ck-board' : ''}`} aria-label={scope ? 'Session board' : 'Cockpit'} style={closed ? undefined : { height }}>
+      <section ref={box} className={`ck-panel${closed ? ' closed' : ''}${scope ? ' ck-board' : ''}`} aria-label={scope ? 'Session cockpit' : 'Cockpit'} style={closed ? undefined : { height }}>
         <header className="ck-head">
           <button type="button" className="ck-expand" aria-expanded={!closed} aria-label={closed ? 'Show the cockpit' : 'Hide the cockpit'} onClick={toggle}>
             {closed ? <ChevronRight size={12}/> : <ChevronDown size={12}/>}

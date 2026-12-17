@@ -57,14 +57,14 @@ A track's `refs`, an item's `ref` and a need's `refs` are agent text that become
 - Each question, also for an entry's own link, has its own number (`AskedRefs`), opens once, and opens only while a fresh look-up gives the same link. So a setting rewritten in between opens nothing unseen, and two open questions can't swap addresses.
 - `cockpitOpens` on the page only saves a click that would be refused. It is no check: the service decides.
 
-## On the Board
+## On a Live row
 
 A Live row shows the references of what it asks, its waits and its work (`RowReferences.tsx`); Tickets in Session usage links its keys (`TicketKeys`). The session's own folder decides.
 
-- The Board takes the terminal's rule, not the cockpit's: a plain click opens the link, and only a host outside ASCII is asked about. The same text stood in the session's terminal, where a plain click opens it too.
+- A Live row takes the terminal's rule, not the cockpit's: a plain click opens the link, and only a host outside ASCII is asked about. The same text stood in the session's terminal, where a plain click opens it too.
 - The links sit outside the row's button, so that a click doesn't select the session.
 - `HostedRow` draws no links: it is also the cockpit's lead row, the Journal's and the palette's, where a link would open without the cockpit's question.
-- Accepted risk: a program of the person's that rewrites the setting can send a Board click elsewhere, as it can a terminal's, with the address under the mouse. The cockpit asks first.
+- Accepted risk: a program of the person's that rewrites the setting can send a click on a row elsewhere, as it can a terminal's, with the address under the mouse. The cockpit asks first.
 
 ## Agents
 
