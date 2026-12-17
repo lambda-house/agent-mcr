@@ -15,6 +15,7 @@ Related: [agent-contract.md](agent-contract.md) (what each agent can be told, th
 - No agent or supervisor tool writes a role. Only Save in the app does, on the person's click.
 - A role that fails `check` costs only itself and is listed with its reason. A file that can't be read leaves the compiled Supervisor, so there is always one.
 - The ids of the former built-in profiles still find the role each became (`roles::OLD_IDS`), because stored sessions name them.
+- The seed and the compiled Supervisor are for everyone: they name no skill, server, reservation, host or tool of ours (MCR-25). SRE is only in a saved file.
 
 **Decision: no approval of the file** (owner, 2026-12-08; it replaced an approval by content hash). Any program of the owner's user can write the file, so an approval stopped only accidents. What bounds a role is `check` and `lower_of`.
 

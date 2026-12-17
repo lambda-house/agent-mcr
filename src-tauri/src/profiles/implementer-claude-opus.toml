@@ -18,9 +18,6 @@ push = "none"
 [tools]
 deny = ["Bash(git push:*)", "Bash(gh pr merge:*)"]
 
-[context]
-skills = ["discovered-work", "close-out"]
-
 [contract]
 done = ["refs", "gates", "unverified"]
 report_status_every_min = 60
@@ -28,4 +25,3 @@ report_status_every_min = 60
 [limits]
 max_executors = 2
 tokens_soft = 8_000_000
-reservations = ["mac-gate", "mermaid"]

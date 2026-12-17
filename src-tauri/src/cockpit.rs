@@ -561,8 +561,9 @@ pub fn copyable(s: &str) -> Result<(), String> {
 }
 
 /// Hosts whose links open after the plain question, for everyone. The owner's
-/// list (MCR-97): change it here only. The person's own Jira sites come from
-/// Settings → Links (`on_sites`). Every other host gets the stronger warning.
+/// list (MCR-97): change it here only. The issue pages of the person's own Jira
+/// sites come from Settings → Links (`on_sites`). Every other link gets the
+/// stronger warning.
 pub const PLAIN_HOSTS: [&str; 1] = ["github.com"];
 
 /// Paths on those hosts that still get the stronger warning: where one signs
@@ -578,8 +579,9 @@ pub struct Link {
     pub host: String,
     pub path: String,
     pub query: String,
-    /// No stronger warning: the host is one of `PLAIN_HOSTS`, or the link is
-    /// on a Jira site the person named (`on_sites`), and the path is not guarded
+    /// No stronger warning: the host is one of `PLAIN_HOSTS`, or the link is an
+    /// issue page of a Jira site the person named (`on_sites`), and the path is
+    /// not guarded
     pub known: bool,
 }
 
@@ -630,9 +632,12 @@ fn guarded(path: &str) -> bool {
 }
 
 /// `link` with what Settings → Links says of it (MCR-25): on a Jira site named
-/// there it is `known`, unless its path is guarded, counted from the host or
-/// from any such site it is below (`/jira/login`), or is not written plainly,
-/// as a server may read `/%6Cogin` or `//login` as `/login`. Elsewhere, or
+/// there it is `known` only as the page of one issue, `/browse/KEY-N` below that
+/// site (owner, MCR-592). A list of the pages to guard is always behind
+/// Atlassian's, so a board, a filter, a project and any other page there get the
+/// stronger warning. So does an issue page whose path is guarded, counted from
+/// the host or from any such site it is below, or is not written plainly, as a
+/// server may read `/%6Cogin` or `//login` as `/login`. Elsewhere, or
 /// with a setting that cannot be read or is not valid, `known` stays as it
 /// came, and on `PLAIN_HOSTS` always: a Jira row there vouches for no other
 /// repository. Any same-user program can write the setting, so it can make a
@@ -641,7 +646,8 @@ fn guarded(path: &str) -> bool {
 pub fn on_sites(mut link: Link, settings: &Result<crate::reference_links::Settings, String>) -> Link {
     let below = settings.as_ref().map(|s| s.below_jira(&link.href)).unwrap_or_default();
     if !below.is_empty() && !PLAIN_HOSTS.contains(&link.host.as_str()) {
-        link.known = crate::reference_links::plain_path(&link.path) && !guarded(&link.path) && !below.iter().any(|path| guarded(path));
+        let issue = below.iter().any(|path| crate::reference_links::issue_page(path));
+        link.known = issue && crate::reference_links::plain_path(&link.path) && !guarded(&link.path) && !below.iter().any(|path| guarded(path));
     }
     link
 }
@@ -661,8 +667,8 @@ pub enum RefOn {
 /// builds for `cwd`, the folder of the session that published it. Either way
 /// the address passes `web_link` unchanged: a configured host that is not a
 /// public https one links in the terminal and is refused here. For a written
-/// address too, `known` holds only on a Jira site the setting names
-/// (`on_sites`), or on one of `PLAIN_HOSTS` in a project it names, so
+/// address too, `known` holds only on an issue page of a Jira site the setting
+/// names (`on_sites`), or on one of `PLAIN_HOSTS` in a project it names, so
 /// `owner/repo#1` or the address of another repository there gets the stronger
 /// warning (review c19520, P3-2; review of c712990). A repository never makes
 /// its host known
@@ -3399,7 +3405,7 @@ mod tests {
         assert!(!at("/work/mcr", "https://github.com/attacker/repo/issues/1").unwrap().known);
         assert!(!at("/work/mcr", "https://github.com/lambda-house/agent-mcr-evil/issues/1").unwrap().known);
         // The project's own page is one the setting names (review of 63e70f2); a name that only starts the same is not
-        for (page, named) in [("https://github.com/lambda-house/agent-mcr", true), ("https://github.com/lambda-house/agent-mcr?tab=readme", true), ("https://github.com/lambda-house/agent-mcr-evil", false), ("https://github.com./lambda-house/agent-mcr", false), ("https://acme.atlassian.net/", true), ("https://acme.atlassian.net/login", false), ("https://acme.atlassian.net.evil.example/", false)] {
+        for (page, named) in [("https://github.com/lambda-house/agent-mcr", true), ("https://github.com/lambda-house/agent-mcr?tab=readme", true), ("https://github.com/lambda-house/agent-mcr-evil", false), ("https://github.com./lambda-house/agent-mcr", false), ("https://acme.atlassian.net/browse/MCR-1", true), ("https://acme.atlassian.net/", false), ("https://acme.atlassian.net/login", false), ("https://acme.atlassian.net.evil.example/", false)] {
             assert_eq!(at("/", page).unwrap().known, named, "{page}");
         }
         let unreadable: Result<Settings, String> = Err("unreadable".into());
@@ -3409,9 +3415,9 @@ mod tests {
         assert!(reference_link(&unreadable, std::path::Path::new("/"), "https://192.168.1.5/x").unwrap_err().contains("number address"));
     }
 
-    /// MCR-25: the sites of Settings → Links, and nothing beside them
+    /// MCR-25, MCR-592: the issue pages of the sites of Settings → Links, and nothing beside them
     #[test]
-    fn a_link_on_a_jira_site_of_the_setting_is_known_unless_its_path_is_guarded() {
+    fn only_an_issue_page_of_a_jira_site_of_the_setting_is_known() {
         use crate::reference_links::{Jira, Kind, Repo, Settings};
         // Absolute on the system the test runs on: `validate` refuses the whole setting otherwise
         let folder = if cfg!(windows) { "C:\\work" } else { "/work" };
@@ -3426,8 +3432,21 @@ mod tests {
         };
         let known = |settings: &Result<Settings, String>, address: &str| on_sites(web_link(address).unwrap(), settings).known;
         let cloud = sites(&["https://acme.atlassian.net"]);
-        for on in ["https://acme.atlassian.net", "https://acme.atlassian.net/browse/AC-1", "https://ACME.Atlassian.NET/browse/AC-1", "https://acme.atlassian.net:443/browse/AC-1", "https://acme.atlassian.net/issues/?jql=text%20~%20a", "https://acme.atlassian.net/browse/AC-1-login"] {
+        // Any project of the site: the setting's keys say what a short form opens, not which issues are the person's
+        for on in ["https://acme.atlassian.net/browse/P0-1", "https://acme.atlassian.net/browse/AC-1", "https://acme.atlassian.net/browse/A_2-1234567", "https://ACME.Atlassian.NET/browse/AC-1", "https://acme.atlassian.net:443/browse/AC-1", "https://acme.atlassian.net/browse/AC-1?focusedCommentId=10", "https://acme.atlassian.net/login/../browse/AC-1"] {
             assert!(known(&cloud, on), "{on}");
+        }
+        // Every other page of the site
+        for page in [
+            "", "/", "/browse", "/browse/", "/issues/?jql=text%20~%20a", "/issues/AC-1", "/issues/?filter=10000", "/secure/IssueNavigator.jspa?requestId=10000", "/browse/AC", "/projects/AC", "/projects/AC/issues/AC-1", "/jira/software/projects/AC/boards/1", "/jira/software/projects/AC/boards/1?selectedIssue=AC-1",
+            "/secure/RapidBoard.jspa?rapidView=1", "/secure/Dashboard.jspa", "/jira/your-work", "/wiki/spaces/AC/pages/1", "/servicedesk/customer/portal/1/AC-1",
+            // Where one signs in, grants access or administers, of the review of MCR-25
+            "/rest/oauth2/latest/authorize?client_id=x", "/plugins/servlet/oauth/authorize", "/secure/admin", "/secure/admin/ViewApplicationProperties.jspa", "/jira/settings/apps", "/servicedesk/customer/user/login", "/wiki/login.action", "/jira/login", "/logout", "/secure/Logout!default.jspa",
+            // What only looks like an issue page
+            "/browse/AC-1/", "/browse/AC-1/login", "/browse/AC-1-login", "/browse/AC-1.jsp", "/browse/AC-1;x", "/browse/AC-0", "/browse/AC-01", "/browse/AC-12345678", "/browse/AC-", "/browse/-1", "/browse/A-1", "/browse/1C-1", "/browse/ac-1", "/browse/ABCDEFGHIJKLM-1", "/browse/AC-١", "/BROWSE/AC-1", "/browse//AC-1", "/browse/x/AC-1", "/browsex/AC-1",
+            "/x/browse/AC-1", "//browse/AC-1", "/browse/%41C-1", "/browse%2FAC-1", "/browse/AC-1%2F..%2F..%2Flogin", "/browse/AC-1/../../login", "/login?os_destination=/browse/AC-1", "/secure/admin?x=/browse/AC-1",
+        ] {
+            assert!(!known(&cloud, &format!("https://acme.atlassian.net{page}")), "{page}");
         }
         for off in [
             // Names that only look like the site's, and the host with a dot at its end
@@ -3443,10 +3462,11 @@ mod tests {
         }
         // A site with a path of its own: what lies below it, and its own sign-in
         let server = sites(&["https://jira.example.com/jira"]);
-        for on in ["https://jira.example.com/jira", "https://jira.example.com/jira/", "https://jira.example.com/jira/browse/AC-1", "https://jira.example.com/jira?a=b"] {
+        for on in ["https://jira.example.com/jira/browse/AC-1", "https://jira.example.com/jira/browse/AC-1?a=b"] {
             assert!(known(&server, on), "{on}");
         }
         for off in [
+            "https://jira.example.com/jira", "https://jira.example.com/jira/", "https://jira.example.com/jira?a=b", "https://jira.example.com/jira/secure/admin", "https://jira.example.com/browse/AC-1", "https://jira.example.com/jira/jira/browse/AC-1",
             "https://jira.example.com/", "https://jira.example.com/jira-evil/browse/AC-1", "https://jira.example.com/jirax", "https://jira.example.com/wiki/jira", "https://jira.example.com/JIRA/browse/AC-1", "https://jira.example.com/jira/../admin", "https://jira.example.com/jira/%2e%2e/admin",
             "https://jira.example.com/jira/login", "https://jira.example.com/jira/Login.jsp", "https://jira.example.com/jira/settings", "https://jira.example.com/jira//login", "https://jira.example.com/jira/..%2Fadmin", "https://jira.example.com/login",
         ] {
@@ -3457,8 +3477,9 @@ mod tests {
             assert!(known(&sites(&both), "https://jira.example.com/jira/browse/AC-1"));
             assert!(!known(&sites(&both), "https://jira.example.com/jira/login"), "{both:?}");
         }
-        // A site below a guarded path warns, and so does all of it
+        // A site below a guarded path warns, and so does all of it, its issue pages too
         assert!(!known(&sites(&["https://tools.example.com/apps/jira"]), "https://tools.example.com/apps/jira/browse/AC-1"));
+        assert!(!known(&sites(&["https://tools.example.com/x", "https://tools.example.com/x/login"]), "https://tools.example.com/x/login/browse/AC-1"));
         // A Jira row on a host of the list changes nothing there
         let hub = sites(&["https://github.com"]);
         assert!(!reference_link(&hub, std::path::Path::new("/"), "https://github.com/x/y/pull/1").unwrap().known);
