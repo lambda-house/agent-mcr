@@ -8,6 +8,7 @@ export default defineConfig({
   resolve: {
     alias: {
       '@': resolve(import.meta.dirname, 'src'),
+      '@agent-mcr/host': resolve(import.meta.dirname, 'src/plugins/host.ts'),
     },
   },
   clearScreen: false,

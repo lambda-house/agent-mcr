@@ -1,0 +1,27 @@
+const m = globalThis.__MCR_HOST__?.ui;
+if (!m) throw new Error('Agent MCR plugin host is not initialized (@lambda-house/ui)');
+export const {
+  cx,
+  PLATFORM,
+  ACTION_BUTTON_FIRST,
+  Button,
+  Kbd,
+  Badge,
+  Notice,
+  SettingRow,
+  DescList,
+  StatusDot,
+  ScrollArea,
+  EmptyState,
+  Dialog,
+  ConfirmDialog,
+  SplitHandle,
+  HANDLE_STEP,
+  Segmented,
+  Tabs,
+  Menu,
+  PaneFrame,
+  useSmoothWheelScroll,
+  formatAge,
+  keepSame,
+} = m;

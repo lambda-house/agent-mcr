@@ -20,6 +20,9 @@ import '@lambda-house/agents/agents.css';
 import './styles/index.css';
 import { watchWindowActivity } from './utils/motion';
 import { loadAgents } from './utils/agents';
+import { initPluginHost } from './plugins/host';
+
+initPluginHost();
 
 // Apply the persisted theme before the first paint (no dark flash in light
 // mode), and follow later changes
