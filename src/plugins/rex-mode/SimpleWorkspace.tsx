@@ -151,7 +151,6 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
 
   // On-demand session drawer & full-mode overlay views (all driven from Control Panel)
   const [drawer, setDrawer] = useState<SideDrawer>('');
-  const [usageOpen, setUsageOpen] = useState(true);
   const [overlay, setOverlay] = useState<OverlayView>('');
 
   // Control Panel (Cmd+K / Cmd+Shift+P)
@@ -1193,7 +1192,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
                 {drawer === 'changes' && <ChangesPane session={focusedSession} active={true} />}
                 {drawer === 'documents' && <DocumentsPane folder={focusedSession.cwd} active={true} />}
                 {drawer === 'profile' && (
-                  <SessionProfile session={focusedSession} active={true} usageOpen={usageOpen} onUsageOpen={setUsageOpen} />
+                  <SessionProfile session={focusedSession} active={true} />
                 )}
               </div>
             </aside>
