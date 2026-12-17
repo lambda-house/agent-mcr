@@ -157,7 +157,7 @@ it('asks before a link is opened, with Cancel as the default, and shows where it
   expect(dialog.closest('.ui-dialog__backdrop')!.parentElement).toBe(document.body);
   expect(host.contains(dialog)).toBe(false);
   expect([...dialog.querySelectorAll('.ck-link dd')].map(d => d.textContent)).toEqual(['example.com', '/a', 'token=abc']);
-  expect(dialog.querySelector('.ck-link-warn')!.textContent).toContain('neither GitHub nor a Jira site you named in Settings → Links');
+  expect(dialog.querySelector('.ck-link-warn')!.textContent).toContain('neither GitHub nor the page of one issue on a Jira site you named in Settings → Links');
   // Cancel has the focus: Enter cancels, and only the link's parts were asked for
   expect((document.activeElement as HTMLElement).textContent).toBe('Cancel');
   await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })); }); await flush();
