@@ -620,6 +620,49 @@ pub async fn harness_reference_links(settings: Option<Value>) -> Result<Value, S
     blocking(move || service(json!({"op": "reference_links", "settings": settings}))).await
 }
 
+/// Settings → Plugins linked sources (MCR-610): read, or save and read back.
+#[tauri::command]
+pub async fn harness_plugin_links(
+    links: Option<Value>,
+    rebuild_id: Option<String>,
+) -> Result<Value, String> {
+    blocking(move || {
+        service(json!({"op": "plugin_links", "links": links, "rebuildId": rebuild_id}))
+    })
+    .await
+}
+
+/// Trigger an immediate rebuild for one linked plugin source (MCR-610).
+#[tauri::command]
+pub async fn harness_plugin_links_rebuild(id: String) -> Result<Value, String> {
+    if !crate::ui_plugins::is_valid_plugin_id(&id) {
+        return Err(format!("Invalid plugin id {id:?}"));
+    }
+    blocking(move || service(json!({"op": "plugin_links_rebuild", "id": id}))).await
+}
+
+/// Pick a plugin source folder and suggest default id/command/cwd without granting document access.
+#[tauri::command]
+pub async fn plugin_links_pick_source(app: tauri::AppHandle) -> Result<Option<Value>, String> {
+    use tauri::Manager;
+    use tauri_plugin_dialog::DialogExt;
+
+    let dialog = app.dialog().file().set_title("Link plugin source…");
+    #[cfg(any(windows, target_os = "macos"))]
+    let dialog = match app.get_webview_window("main") {
+        Some(window) => dialog.set_parent(&window),
+        None => dialog,
+    };
+    let Some(picked) = dialog.blocking_pick_folder() else {
+        return Ok(None);
+    };
+    let path = picked.into_path().map_err(|e| e.to_string())?;
+    let canonical = dunce::canonicalize(&path).map_err(|e| e.to_string())?;
+    serde_json::to_value(crate::plugin_links::resolve_link_defaults(&canonical))
+        .map(Some)
+        .map_err(|e| e.to_string())
+}
+
 /// What Settings → Links may offer for a running session's folder: the
 /// folder, and the project pages its git remotes name. The page sends a
 /// session id, never a path: the folder is the runner's. Reads the remotes

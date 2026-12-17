@@ -70,6 +70,7 @@ mod transcript_stats;
 mod transcripts;
 mod fonts;
 mod ui_plugins;
+mod plugin_links;
 
 // ============================================================
 // Types
@@ -1528,6 +1529,9 @@ fn main() {
             mark_read,
             ui_plugins::ui_plugins_list,
             ui_plugins::ui_plugin_read,
+            harness_commands::harness_plugin_links,
+            harness_commands::harness_plugin_links_rebuild,
+            harness_commands::plugin_links_pick_source,
         ])
         .build(tauri::generate_context!());
     #[cfg(windows)]
