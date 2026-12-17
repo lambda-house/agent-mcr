@@ -3,7 +3,7 @@ use notify::{Config as NotifyConfig, Event, EventKind, RecommendedWatcher, Recur
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -85,6 +85,15 @@ fn read_contained_file(
     canon_plugin: &Path,
     filename: &str,
 ) -> Result<Option<String>, String> {
+    read_contained_file_with_limit(canon_root, canon_plugin, filename, MAX_PLUGIN_FILE_BYTES)
+}
+
+fn read_contained_file_with_limit(
+    canon_root: &Path,
+    canon_plugin: &Path,
+    filename: &str,
+    max_bytes: u64,
+) -> Result<Option<String>, String> {
     if filename.is_empty()
         || filename.contains('/')
         || filename.contains('\\')
@@ -111,18 +120,19 @@ fn read_contained_file(
         return Err(format!("{filename} is not a regular file"));
     }
 
-    let meta =
-        fs::metadata(&canon_file).map_err(|e| format!("cannot stat {filename}: {e}"))?;
-    if meta.len() > MAX_PLUGIN_FILE_BYTES {
-        return Err(format!(
-            "{filename} exceeds {} byte limit",
-            MAX_PLUGIN_FILE_BYTES
-        ));
+    let file =
+        fs::File::open(&canon_file).map_err(|e| format!("cannot open {filename}: {e}"))?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("cannot read {filename}: {e}"))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!("{filename} exceeds {max_bytes} byte limit"));
     }
 
-    fs::read_to_string(&canon_file)
+    String::from_utf8(buf)
         .map(Some)
-        .map_err(|e| format!("cannot read {filename}: {e}"))
+        .map_err(|e| format!("{filename} is not valid UTF-8: {e}"))
 }
 
 /// Load a single plugin bundle by id from `plugins_root`, ensuring strict directory containment.
@@ -276,17 +286,14 @@ pub fn extract_changed_plugin_id(
     }
 
     if let Some(second) = components.next() {
+        if components.next().is_some() {
+            return None;
+        }
         let Component::Normal(file) = second else {
             return None;
         };
         let name = file.to_str()?;
-        if name.starts_with('.') || name.ends_with(".tmp") || name.ends_with('~') {
-            return None;
-        }
-        // Only react to the plugin's runtime files (or subpaths if a directory swap occurred)
-        if components.next().is_none()
-            && !matches!(name, "manifest.json" | "index.js" | "style.css")
-        {
+        if !matches!(name, "manifest.json" | "index.js" | "style.css") {
             return None;
         }
     }
@@ -294,9 +301,14 @@ pub fn extract_changed_plugin_id(
     Some(id.to_string())
 }
 
+fn is_plugins_root_event(canon_root: &Path, raw_root: &Path, event_path: &Path) -> bool {
+    event_path == canon_root || event_path == raw_root
+}
+
 #[derive(Default)]
 struct DebounceState {
     pending: HashMap<String, Instant>,
+    needs_reattach: bool,
     stopped: bool,
 }
 
@@ -310,13 +322,22 @@ impl Debouncer {
     fn new(
         debounce: Duration,
         on_ready: impl Fn(String) + Send + 'static,
+        on_reattach: impl Fn(&Debouncer) + Send + 'static,
     ) -> (Self, JoinHandle<()>) {
         let shared = Arc::new((Mutex::new(DebounceState::default()), Condvar::new()));
-        let worker_shared = Arc::clone(&shared);
+        let debouncer = Self {
+            debounce,
+            shared: Arc::clone(&shared),
+        };
+        let worker_debouncer = debouncer.clone();
         let handle = thread::spawn(move || {
-            let (lock, cvar) = &*worker_shared;
+            let (lock, cvar) = &*worker_debouncer.shared;
             loop {
-                let due: Vec<String> = {
+                enum Action {
+                    Reattach,
+                    Ready(Vec<String>),
+                }
+                let action = {
                     let mut state = match lock.lock() {
                         Ok(guard) => guard,
                         Err(poisoned) => poisoned.into_inner(),
@@ -324,6 +345,10 @@ impl Debouncer {
                     loop {
                         if state.stopped {
                             return;
+                        }
+                        if state.needs_reattach {
+                            state.needs_reattach = false;
+                            break Action::Reattach;
                         }
                         let now = Instant::now();
                         let next_deadline = state.pending.values().copied().min();
@@ -352,17 +377,22 @@ impl Debouncer {
                                 for id in &ready_ids {
                                     state.pending.remove(id);
                                 }
-                                break ready_ids;
+                                break Action::Ready(ready_ids);
                             }
                         }
                     }
                 };
-                for id in due {
-                    on_ready(id);
+                match action {
+                    Action::Reattach => on_reattach(&worker_debouncer),
+                    Action::Ready(due) => {
+                        for id in due {
+                            on_ready(id);
+                        }
+                    }
                 }
             }
         });
-        (Self { debounce, shared }, handle)
+        (debouncer, handle)
     }
 
     fn push(&self, id: String) {
@@ -378,6 +408,19 @@ impl Debouncer {
         cvar.notify_one();
     }
 
+    fn request_reattach(&self) {
+        let (lock, cvar) = &*self.shared;
+        let mut state = match lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if state.stopped {
+            return;
+        }
+        state.needs_reattach = true;
+        cvar.notify_one();
+    }
+
     fn stop(&self) {
         let (lock, cvar) = &*self.shared;
         let mut state = match lock.lock() {
@@ -390,8 +433,9 @@ impl Debouncer {
 }
 
 /// Watches `<config_dir>/plugins` recursively and notifies on settled changes per plugin id.
+/// Also watches `<config_dir>` non-recursively so deleting and recreating `plugins/` re-attaches.
 pub struct UiPluginWatcher {
-    _watcher: RecommendedWatcher,
+    _watcher: Arc<Mutex<Option<RecommendedWatcher>>>,
     debouncer: Debouncer,
     worker: Option<JoinHandle<()>>,
 }
@@ -401,13 +445,49 @@ impl UiPluginWatcher {
         plugins_root: &Path,
         on_change: impl Fn(String) + Send + 'static,
     ) -> Result<Self, String> {
+        Self::start_with_debounce(plugins_root, WATCH_DEBOUNCE, on_change)
+    }
+
+    pub fn start_with_debounce(
+        plugins_root: &Path,
+        debounce: Duration,
+        on_change: impl Fn(String) + Send + 'static,
+    ) -> Result<Self, String> {
         fs::create_dir_all(plugins_root)
             .map_err(|e| format!("cannot create plugins folder: {e}"))?;
         let canon_root = dunce::canonicalize(plugins_root)
             .map_err(|e| format!("cannot resolve plugins folder: {e}"))?;
         let raw_root = plugins_root.to_path_buf();
+        let canon_parent = canon_root.parent().map(Path::to_path_buf);
 
-        let (debouncer, worker) = Debouncer::new(WATCH_DEBOUNCE, on_change);
+        let watcher_slot: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
+        let watcher_for_reattach = Arc::clone(&watcher_slot);
+        let reattach_raw = raw_root.clone();
+        let reattach_canon = canon_root.clone();
+
+        let (debouncer, worker) = Debouncer::new(debounce, on_change, move |deb| {
+            if !reattach_raw.is_dir() {
+                return;
+            }
+            let target = dunce::canonicalize(&reattach_raw)
+                .unwrap_or_else(|_| reattach_canon.clone());
+            if let Ok(mut guard) = watcher_for_reattach.lock() {
+                if let Some(w) = guard.as_mut() {
+                    let _ = w.unwatch(&reattach_canon);
+                    let _ = w.unwatch(&target);
+                    let _ = w.watch(&target, RecursiveMode::Recursive);
+                }
+            }
+            if let Ok(entries) = fs::read_dir(&target) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if is_valid_plugin_id(&name) && entry.path().is_dir() {
+                        deb.push(name);
+                    }
+                }
+            }
+        });
+
         let push_debouncer = debouncer.clone();
         let watch_canon = canon_root.clone();
         let watch_raw = raw_root.clone();
@@ -425,7 +505,11 @@ impl UiPluginWatcher {
                     return;
                 }
                 for path in &event.paths {
-                    if let Some(id) = extract_changed_plugin_id(&watch_canon, &watch_raw, path) {
+                    if is_plugins_root_event(&watch_canon, &watch_raw, path) {
+                        push_debouncer.request_reattach();
+                    } else if let Some(id) =
+                        extract_changed_plugin_id(&watch_canon, &watch_raw, path)
+                    {
                         push_debouncer.push(id);
                     }
                 }
@@ -434,12 +518,19 @@ impl UiPluginWatcher {
         )
         .map_err(|e| format!("cannot start plugin watcher: {e}"))?;
 
+        if let Some(parent) = canon_parent.as_deref() {
+            let _ = watcher.watch(parent, RecursiveMode::NonRecursive);
+        }
         watcher
             .watch(&canon_root, RecursiveMode::Recursive)
             .map_err(|e| format!("cannot watch plugins folder: {e}"))?;
 
+        if let Ok(mut guard) = watcher_slot.lock() {
+            *guard = Some(watcher);
+        }
+
         Ok(Self {
-            _watcher: watcher,
+            _watcher: watcher_slot,
             debouncer,
             worker: Some(worker),
         })
@@ -717,6 +808,35 @@ mod tests {
             extract_changed_plugin_id(canon, raw, Path::new("/tmp/plugins/.DS_Store")),
             None
         );
+        assert_eq!(
+            extract_changed_plugin_id(canon, raw, Path::new("/tmp/plugins/rex-mode/sub/foo.txt")),
+            None
+        );
+        assert_eq!(
+            extract_changed_plugin_id(canon, raw, Path::new("/tmp/plugins/rex-mode/sub/index.js")),
+            None
+        );
+    }
+
+    #[test]
+    fn rejects_files_exceeding_size_limit_via_bounded_read() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("plugins");
+        let plugin = root.join("bounded");
+        fs::create_dir_all(&plugin).unwrap();
+        let canon_root = dunce::canonicalize(&root).unwrap();
+        let canon_plugin = dunce::canonicalize(&plugin).unwrap();
+
+        fs::write(plugin.join("index.js"), "12345").unwrap();
+        let ok = read_contained_file_with_limit(&canon_root, &canon_plugin, "index.js", 5)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ok, "12345");
+
+        fs::write(plugin.join("index.js"), "123456").unwrap();
+        let err = read_contained_file_with_limit(&canon_root, &canon_plugin, "index.js", 5)
+            .unwrap_err();
+        assert!(err.contains("exceeds"), "unexpected err: {err}");
     }
 
     #[test]
@@ -726,10 +846,14 @@ mod tests {
         let count_cb = Arc::clone(&count);
         let last_cb = Arc::clone(&last);
 
-        let (debouncer, handle) = Debouncer::new(Duration::from_millis(60), move |id| {
-            count_cb.fetch_add(1, Ordering::SeqCst);
-            *last_cb.lock().unwrap() = id;
-        });
+        let (debouncer, handle) = Debouncer::new(
+            Duration::from_millis(60),
+            move |id| {
+                count_cb.fetch_add(1, Ordering::SeqCst);
+                *last_cb.lock().unwrap() = id;
+            },
+            |_| {},
+        );
 
         for _ in 0..5 {
             debouncer.push("rex-mode".to_string());
@@ -742,5 +866,107 @@ mod tests {
 
         debouncer.stop();
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn watcher_emits_on_plugin_edit_and_subfolder_recreate() {
+        use std::sync::mpsc;
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("plugins");
+        fs::create_dir_all(&root).unwrap();
+
+        let (tx, rx) = mpsc::channel::<String>();
+        let _watcher = UiPluginWatcher::start_with_debounce(
+            &root,
+            Duration::from_millis(50),
+            move |id| {
+                let _ = tx.send(id);
+            },
+        )
+        .unwrap();
+
+        // Allow FSEvents/watcher registration to settle
+        thread::sleep(Duration::from_millis(150));
+
+        write_plugin(
+            &root,
+            "alpha",
+            &valid_manifest("alpha", true),
+            Some("export const v = 1;"),
+            None,
+        );
+        let got = rx.recv_timeout(Duration::from_secs(5)).expect("create event");
+        assert_eq!(got, "alpha");
+        while rx.try_recv().is_ok() {}
+
+        fs::write(root.join("alpha").join("index.js"), "export const v = 2;").unwrap();
+        let got = rx.recv_timeout(Duration::from_secs(5)).expect("edit event");
+        assert_eq!(got, "alpha");
+        while rx.try_recv().is_ok() {}
+
+        fs::remove_dir_all(root.join("alpha")).unwrap();
+        let got = rx.recv_timeout(Duration::from_secs(5)).expect("remove subfolder event");
+        assert_eq!(got, "alpha");
+        while rx.try_recv().is_ok() {}
+
+        write_plugin(
+            &root,
+            "alpha",
+            &valid_manifest("alpha", true),
+            Some("export const v = 3;"),
+            None,
+        );
+        let got = rx.recv_timeout(Duration::from_secs(5)).expect("recreate subfolder event");
+        assert_eq!(got, "alpha");
+    }
+
+    #[test]
+    fn watcher_reattaches_after_plugins_root_deleted_and_recreated() {
+        use std::sync::mpsc;
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("plugins");
+        fs::create_dir_all(&root).unwrap();
+
+        let (tx, rx) = mpsc::channel::<String>();
+        let _watcher = UiPluginWatcher::start_with_debounce(
+            &root,
+            Duration::from_millis(50),
+            move |id| {
+                let _ = tx.send(id);
+            },
+        )
+        .unwrap();
+
+        thread::sleep(Duration::from_millis(150));
+
+        // Delete the entire watched root directory, then recreate it with a plugin
+        fs::remove_dir_all(&root).unwrap();
+        thread::sleep(Duration::from_millis(150));
+        while rx.try_recv().is_ok() {}
+
+        write_plugin(
+            &root,
+            "beta",
+            &valid_manifest("beta", true),
+            Some("export const v = 1;"),
+            None,
+        );
+        let got = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("recreate root event for beta");
+        assert_eq!(got, "beta");
+
+        // Drain any follow-up events from initial creation before testing subsequent edit
+        thread::sleep(Duration::from_millis(200));
+        while rx.try_recv().is_ok() {}
+
+        // A later edit inside the recreated root must also be observed (proves recursive watch re-attached)
+        fs::write(root.join("beta").join("index.js"), "export const v = 2;").unwrap();
+        let got = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("edit after root recreate");
+        assert_eq!(got, "beta");
     }
 }
