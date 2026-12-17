@@ -47,6 +47,7 @@
 - The cockpit and the "N need you" list no longer know any Jira site of their own accord. They trust the ones you named in Settings → Links: a link there asks first, as every link does, but without the stronger warning. If you have no Jira site in Settings → Links, Jira links show that warning until you add yours (MCR-25).
 - A row in the Live list shows the tickets, pull requests and commits it names (in what it asks you, in what it waits for, and in its work) as links under the row. **Tickets**, under Session in the session's Profile pane, links the keys you named. A click opens the browser, as a link in the terminal does, and does not select the row.
 - Agents may now write the short forms in a cockpit's refs. Elsewhere outside the terminal they still write the full address.
+- An executor that ended without a failure and still holds its worktree no longer stays among the sessions in Live. It is under "Ended executors" at the end of the list, with its folder and the same Close session, and nothing is closed or removed by itself. One that failed, has an open report, or that you started yourself stays where it was (MCR-600).
 
 ## Agent MCR 202612.13.1 (2026-12-13)
 
