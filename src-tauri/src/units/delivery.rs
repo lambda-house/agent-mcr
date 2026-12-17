@@ -502,7 +502,12 @@ impl Delivery {
             Ok(None) => {}
             Ok(Some(failure)) => return Completion::CorrectivePullRequest(failure),
             Err(blocker) => {
-                if let Some(lost) = self.lost(&merge.head, Step::DeliveryTest) {
+                // Once the validator has finished its test only the deployment
+                // is waited for, and that takes no person
+                let tested = self.tested(merge).is_ok();
+                if let Some(lost) =
+                    self.lost(&merge.head, Step::DeliveryTest).filter(|_| !tested)
+                {
                     return Completion::Escalate(lost);
                 }
                 found.push(blocker);
@@ -514,25 +519,27 @@ impl Delivery {
     /// What became of `merge`: it works, it failed, or it is not known yet. A
     /// failure of another commit or in another environment says nothing of it.
     fn after_merge(&self, merge: &Merge) -> Result<Option<Failure>, Blocker> {
-        let here = |environment: &str, commit: &Commit| {
-            environment == self.assignment.first_environment && *commit == merge.commit
-        };
         let deployment = self.deployment.as_ref().ok_or(Blocker::NotDeployed)?;
-        if !here(&deployment.environment, &deployment.commit) {
+        if !self.first_run_of(merge, &deployment.environment, &deployment.commit) {
             return Err(Blocker::DeploymentMismatch);
         }
         match deployment.outcome {
-            Outcome::Pending => return Err(Blocker::DeploymentPending),
-            Outcome::Failed => return Ok(Some(Failure::Deployment)),
-            Outcome::Passed => {}
+            Outcome::Pending => Err(Blocker::DeploymentPending),
+            Outcome::Failed => Ok(Some(Failure::Deployment)),
+            Outcome::Passed => self.tested(merge),
         }
+    }
+
+    /// What the finished test of `merge` says, whatever is known of the
+    /// deployment it ran on
+    fn tested(&self, merge: &Merge) -> Result<Option<Failure>, Blocker> {
         let test = self.delivery_test.as_ref().ok_or(Blocker::NotTested)?;
         let by_validator =
             |round: &Round| round.commit == merge.head && round.session == test.session;
         if !self.rounds.iter().any(by_validator) {
             return Err(Blocker::TestByOther);
         }
-        if !here(&test.environment, &test.commit) {
+        if !self.first_run_of(merge, &test.environment, &test.commit) {
             return Err(Blocker::TestMismatch);
         }
         match test.outcome {
@@ -540,6 +547,10 @@ impl Delivery {
             Outcome::Failed => Ok(Some(Failure::DeliveryTest)),
             Outcome::Passed => Ok(None),
         }
+    }
+
+    fn first_run_of(&self, merge: &Merge, environment: &str, commit: &Commit) -> bool {
+        environment == self.assignment.first_environment && *commit == merge.commit
     }
 
     fn authority(&self, action: Action, actor: &Session, role: &Session) -> Vec<Blocker> {
@@ -1450,8 +1461,14 @@ mod tests {
     fn a_validator_lost_before_its_delivery_test_needs_a_person() {
         type Change = fn(&mut Delivery);
         let cases: [(Change, Blocker); 6] = [
-            (|d| d.deployment = None, Blocker::NotDeployed),
-            (|d| d.deployment.as_mut().unwrap().outcome = Pending, Blocker::DeploymentPending),
+            (|d| (d.deployment, d.delivery_test) = (None, None), Blocker::NotDeployed),
+            (
+                |d| {
+                    d.deployment.as_mut().unwrap().outcome = Pending;
+                    d.delivery_test.as_mut().unwrap().outcome = Pending;
+                },
+                Blocker::DeploymentPending,
+            ),
             (|d| d.delivery_test = None, Blocker::NotTested),
             (|d| d.delivery_test.as_mut().unwrap().outcome = Pending, Blocker::TestPending),
             // Evidence of another commit or by another session is none
@@ -1479,5 +1496,53 @@ mod tests {
         d.delivery_test = None;
         d.deployment.as_mut().unwrap().outcome = Failed;
         assert_eq!(d.completion(), Completion::CorrectivePullRequest(Failure::Deployment));
+    }
+
+    #[test]
+    fn a_finished_test_waits_for_its_deployment_after_its_validator_is_gone() {
+        type Change = fn(&mut Delivery);
+        fn deployment(d: &mut Delivery) -> &mut Deployment {
+            d.deployment.as_mut().unwrap()
+        }
+        fn test(d: &mut Delivery) -> &mut DeliveryTest {
+            d.delivery_test.as_mut().unwrap()
+        }
+        let not_known: [(Change, Blocker); 4] = [
+            (|d| d.deployment = None, Blocker::NotDeployed),
+            (|d| deployment(d).outcome = Pending, Blocker::DeploymentPending),
+            (|d| deployment(d).commit = commit('d'), Blocker::DeploymentMismatch),
+            (|d| deployment(d).environment = "prod".into(), Blocker::DeploymentMismatch),
+        ];
+        let not_a_test: [Change; 5] = [
+            |d| d.delivery_test = None,
+            |d| test(d).outcome = Pending,
+            |d| test(d).commit = commit('d'),
+            |d| test(d).environment = "prod".into(),
+            |d| test(d).session = session("another"),
+        ];
+        let failed = Completion::CorrectivePullRequest(Failure::DeliveryTest);
+        for (change, waiting) in not_known {
+            for (outcome, end) in [(Passed, Completion::Complete), (Failed, failed.clone())] {
+                let mut d = delivered();
+                d.lost_validators.push(validator('a'));
+                test(&mut d).outcome = outcome;
+                change(&mut d);
+                assert_eq!(d.completion(), open(waiting.clone()));
+                // The late record decides, with the test as it was left
+                d.deployment = delivered().deployment;
+                assert_eq!(d.completion(), end);
+                deployment(&mut d).outcome = Failed;
+                let undeployed = Completion::CorrectivePullRequest(Failure::Deployment);
+                assert_eq!(d.completion(), undeployed);
+            }
+            for left in not_a_test {
+                let mut d = delivered();
+                d.lost_validators.push(validator('a'));
+                change(&mut d);
+                left(&mut d);
+                let escalate = Completion::Escalate(lost('a', Step::DeliveryTest));
+                assert_eq!(d.completion(), escalate);
+            }
+        }
     }
 }

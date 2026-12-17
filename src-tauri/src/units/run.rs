@@ -908,6 +908,18 @@ mod tests {
     }
 
     #[test]
+    fn a_deployment_repeated_after_the_validator_left_is_waited_for() {
+        let mut run = merged_run();
+        run.add(deployed('e', Passed));
+        run.add(tested('a', 'e', Failed));
+        run.add(Evidence::ValidatorLost(validator('a')));
+        assert_eq!(run.add(deployed('e', Pending)), Phase::DeployedValidation);
+        assert_eq!(run.add(deployed('e', Passed)), Phase::Engineering);
+        let completion = run.delivery().unwrap().completion();
+        assert_eq!(completion, Completion::CorrectivePullRequest(Failure::DeliveryTest));
+    }
+
+    #[test]
     fn a_promotion_before_the_test_arrives_changes_nothing() {
         let mut run = merged_run();
         run.add(deployed('e', Passed));
