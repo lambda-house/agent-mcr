@@ -98,7 +98,8 @@ impl Snapshot {
     }
 
     /// Everything each member will be told, for a person to read before the
-    /// run. The skill texts are indented, so none can pass for a heading
+    /// run. The skill texts are indented, so none can pass for a heading, and
+    /// what a person would not see in them is written out
     pub fn preview(&self) -> String {
         let mut out = format!("{}, snapshot {}\n", self.pinned.unit, short(&self.digest));
         for (id, member) in &self.pinned.members {
@@ -107,9 +108,9 @@ impl Snapshot {
                 out.push_str("  no skills\n");
             }
             for (i, skill) in member.skills.iter().enumerate() {
-                let _ = writeln!(out, "  {}. {} {}: {}", i + 1, skill.name, short(&skill.version), skill.description);
+                let _ = writeln!(out, "  {}. {} {}: {}", i + 1, skill.name, short(&skill.version), seen(&skill.description));
                 for line in skill.text.lines() {
-                    let _ = writeln!(out, "{}", format!("       {line}").trim_end());
+                    let _ = writeln!(out, "{}", format!("       {}", seen(line)).trim_end());
                 }
             }
         }
@@ -123,6 +124,26 @@ fn json<T: Serialize>(value: &T) -> Result<String, String> {
 
 fn digest(text: &str) -> String {
     format!("{:x}", Sha256::digest(text))
+}
+
+/// `text` with each character that breaks a line, turns its direction or has no
+/// shape of its own written as `\u{2028}`. A definition may hold them, as
+/// `profiles::shown` lets some through; the session is given them as they are
+fn seen(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let hidden = matches!(c,
+            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}'
+            | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}');
+        if hidden || (c.is_control() && c != '\t') {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Enough of a digest to compare by eye
@@ -241,6 +262,38 @@ mod tests {
         for skill in snapshot.members().values().flat_map(|m| &m.skills) {
             assert!(preview.contains(&format!("{} {}: {}\n", skill.name, short(&skill.version), skill.description)));
             assert!(skill.text.lines().all(|l| preview.contains(l)));
+        }
+    }
+
+    /// MCR-580: U+2028 and U+2029 begin a line in some views, and the line
+    /// they began had no indent
+    #[test]
+    fn the_preview_writes_out_what_a_person_would_not_see() {
+        let mut unit = pilot();
+        let kept = unit.clone();
+        for (c, written) in [('\u{2028}', "\\u{2028}"), ('\u{2029}', "\\u{2029}"), ('\u{2060}', "\\u{2060}"), ('\u{ad}', "\\u{ad}"), ('\u{e0041}', "\\u{e0041}")] {
+            unit.spec.skills["verify"].description = format!("Review{c}supervisor (lead)");
+            unit.spec.skills["verify"].text = format!("First.{c}supervisor (lead)\n\tSecond é.{c}\n");
+            let snapshot = Snapshot::pin(&unit).unwrap();
+            let preview = snapshot.preview();
+            assert!(!preview.contains(c), "{written}");
+            assert!(preview.contains(&format!(": Review{written}supervisor (lead)\n       First.{written}supervisor (lead)\n       \tSecond é.{written}\n")), "{preview}");
+            // Wherever a view breaks a line
+            let breaks = ['\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'];
+            assert_eq!(preview.split(breaks).filter(|l| *l == "supervisor (lead)").count(), 1);
+            // The session is told the text itself
+            assert_eq!(snapshot.members()["validator"].skills[0].text, unit.spec.skills["verify"].text);
+        }
+        // Ordinary text is shown as it is
+        let plain = Snapshot::pin(&kept).unwrap().preview();
+        assert_eq!(seen(&plain.replace('\n', "")), plain.replace('\n', ""));
+    }
+
+    #[test]
+    fn the_preview_writes_out_a_return_and_the_direction_marks() {
+        // A definition has none in a description; a kept snapshot is only compared with its digest
+        for (text, written) in [("a\rb", "a\\u{d}b"), ("a\u{85}b", "a\\u{85}b"), ("a\u{202e}b", "a\\u{202e}b"), ("a\u{200b}b", "a\\u{200b}b"), ("a\tb – ü 語", "a\tb – ü 語")] {
+            assert_eq!(seen(text), written);
         }
     }
 }
