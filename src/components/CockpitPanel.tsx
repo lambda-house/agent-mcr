@@ -75,7 +75,7 @@ function LinkQuestion({ link, from, reference, written, onCancel, onOpen }: { li
   const short = reference !== undefined && !written;
   return createPortal(
     <ConfirmDialog title="Open this link in your browser?" confirmLabel="Open link" cancelIsDefault onCancel={onCancel} onConfirm={onOpen}>
-      {!link.known && <p className="ck-link-warn" role="alert">Look twice: this is neither GitHub nor a Jira site you named in Settings → Links, or the path is one where you sign in, grant an app access or change an account, or is written in an unusual way{reference !== undefined ? ', or it names a project Settings → Links does not name' : ''}. Open it only if you know this address and expected it.</p>}
+      {!link.known && <p className="ck-link-warn" role="alert">Look twice: this is neither GitHub nor the page of one issue on a Jira site you named in Settings → Links, or the path is one where you sign in, grant an app access or change an account, or is written in an unusual way{reference !== undefined ? ', or it names a project Settings → Links does not name' : ''}. Open it only if you know this address and expected it.</p>}
       <dl className="ck-link">
         <dt>Host</dt><dd>{link.host}</dd>
         <dt>Path</dt><dd>{link.path || '/'}</dd>
