@@ -40,3 +40,5 @@
   text-align: left;
   cursor: pointer;
 }
+/* The view is switched off and a draft of this session is kept (MCR-567) */
+.hs-draft-kept { margin: 0; padding: 4px 8px; border-top: 1px solid var(--line); background: var(--canvas); color: var(--text-muted); font-size: var(--fs-12); }

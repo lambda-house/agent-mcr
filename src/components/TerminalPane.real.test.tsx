@@ -9,7 +9,8 @@ import type { Terminal as Headless } from '@xterm/headless';
 import LiveWorkspace from './LiveWorkspace';
 import * as conversation from '../utils/liveConversation';
 import TerminalPane, { keep } from './TerminalPane';
-import { harnessApi, type Hosted } from '../utils/harness';
+import { harnessApi, type Hosted, type Tracked } from '../utils/harness';
+import { useFeatures } from '../utils/features';
 import { MAX_KEPT } from '../utils/terminalKeep';
 import { useSessionsLayout } from '../sessionsLayout';
 import { attachCounts, attachKind, attachLine, attachTitle } from '../utils/attachCount';
@@ -75,7 +76,7 @@ beforeEach(() => {
   vi.mocked(harnessApi.attach).mockImplementation((id, since, on) => { views.push({ id, since, on }); return Promise.resolve(++handle); });
   host = document.createElement('div'); document.body.appendChild(host); root = createRoot(host);
 });
-afterEach(async () => { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+afterEach(async () => { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); vi.restoreAllMocks(); useFeatures.setState({ status: null }); });
 
 describe('Enter in a visible terminal with no attached input stream', () => {
   it('reaches the session during attach', async () => {
@@ -204,11 +205,14 @@ it('keeps the selected terminal focused when a different pane mounts', async () 
   expect(document.activeElement).toBe(selected);
 });
 
-it.each(['claude', 'codex'] as const)('keeps the %s terminal attached and input intact through Conversation and prompt handoff', async provider => {
+const offerConversation = (on: boolean) => useFeatures.setState({ status: { preset: 'beta', chosen: true, features: [{ id: 'conversation-view', channel: 'beta', label: '', summary: '', on, inUse: false, own: null }] } });
+/** Live with one session that has a conversation, its Conversation view offered */
+async function showReading(provider: 'claude' | 'codex', attention: Tracked['attention']) {
+  offerConversation(true);
   const session: Hosted = { id: 'reading', pid: 7, argv: [], cwd: '/work/repo', started: 1, cols: 80, rows: 24,
     title: 'Reading', exit: null, meta: { profile: provider },
-    harness: { profile: provider, name: '', state: 'waiting', since: 1, precise: true, agentSession: 'chat',
-      attention: { kind: 'permission', text: 'Allow?', since: 1 }, lastMessage: null } };
+    harness: { profile: provider, name: '', state: attention ? 'waiting' : 'idle', since: 1, precise: true, agentSession: 'chat',
+      attention, lastMessage: null } };
   vi.mocked(harnessApi.status).mockResolvedValue({ runner: { protocol: 1, pid: 8, version: 'test', exe: '/x' }, profiles: [], home: '/work' });
   vi.mocked(harnessApi.listSince).mockResolvedValue({ stamp: 'reading', sessions: [session] });
   vi.mocked(harnessApi.resumable).mockResolvedValue([]);
@@ -223,7 +227,11 @@ it.each(['claude', 'codex'] as const)('keeps the %s terminal attached and input 
     takeRecords() { return []; }
   });
   await act(async () => root.render(<LiveWorkspace active sessionAccess recentDirectories={[]}/>));
-  const click = async (selector: string) => { await act(async () => host.querySelector<HTMLButtonElement>(selector)!.click()); };
+}
+const click = async (selector: string) => { await act(async () => host.querySelector<HTMLButtonElement>(selector)!.click()); };
+
+it.each(['claude', 'codex'] as const)('keeps the %s terminal attached and input intact through Conversation and prompt handoff', async provider => {
+  await showReading(provider, { kind: 'permission', text: 'Allow?', since: 1 });
   await click('button.hs-item');
   await frame();
   await answer('before\r\n', 0);
@@ -246,6 +254,35 @@ it.each(['claude', 'codex'] as const)('keeps the %s terminal attached and input 
   expect(made.terms).toEqual([term]);
   expect(harnessApi.detach).not.toHaveBeenCalled();
   expect(harnessApi.input).toHaveBeenCalledExactlyOnceWith(1, 'draft');
+});
+
+it('gives the pane back to the same attached terminal when the Conversation view is switched off while open (MCR-567)', async () => {
+  await showReading('claude', null);
+  await click('button.hs-item');
+  await frame();
+  await answer('before\r\n', 0);
+  const term = last();
+  const textarea = host.querySelector('textarea')!;
+  await act(async () => term.input('unsent', true));
+  await click('.hs-view-switch button:nth-child(2)');
+  const editor = host.querySelector<HTMLTextAreaElement>('.hs-composer textarea')!;
+  editor.value = 'a draft';
+  act(() => { editor.dispatchEvent(new InputEvent('input', { bubbles: true })); });
+  expect(textarea.closest('[inert]')).not.toBeNull();
+  await act(async () => offerConversation(false));
+  await frame();
+  expect(host.querySelector('.hs-view-switch, .hs-composer, .hs-conversation')).toBeNull();
+  expect(host.querySelector('.hs-draft-kept')).not.toBeNull();
+  expect(textarea.isConnected).toBe(true);
+  expect(textarea.closest('[inert]')).toBeNull();
+  await act(async () => views[0].on.data(bytes('after\r\n')));
+  await parsed();
+  expect(lines(term)).toEqual(['before', 'after']);
+  expect(views).toHaveLength(1);
+  expect(made.terms).toEqual([term]);
+  expect(harnessApi.detach).not.toHaveBeenCalled();
+  // Only what was typed before: nothing is typed, sent or cleared by the switch
+  expect(harnessApi.input).toHaveBeenCalledExactlyOnceWith(1, 'unsent');
 });
 
 it('detaches zero-height and clipped panes, drops late frames, and reuses the xterm', async () => {
