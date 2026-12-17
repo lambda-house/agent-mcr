@@ -328,7 +328,8 @@ interface LivePane { id: string; item: PaneItem | null }
  * Agent terminals hosted by the runner. They keep running when this view, the
  * Sessions workspace or the whole app closes (docs/AGENT_HARNESS_DESIGN.md, D1).
  */
-export default function LiveWorkspace({ active, recentDirectories, titles: indexTitles = EMPTY_TITLES, sessionAccess = false, onSearch, focus }: {
+export default function LiveWorkspace({ passive = false, active, recentDirectories, titles: indexTitles = EMPTY_TITLES, sessionAccess = false, onSearch, focus }: {
+  passive?: boolean;
   active: boolean; recentDirectories: string[];
   sessionAccess?: boolean;
   /** A session to show, asked for from another view; `at` makes a repeated ask count */
@@ -1837,7 +1838,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                       const selectedPane = selected === h.id && focusedItem?.kind === 'session' && focusedItem.id === h.id;
                       return <LiveSession key={h.id} session={h} granted={sessionAccess} offered={conversationOn} places={readingPlaces.current} drafts={conversationDrafts.current} references={referencesOf(h.cwd)}
                         linked={selectedPane && linked?.id === h.id} focusTerminal={() => setLinked({ id: h.id, at: Date.now() })}>
-                        {reading => <TerminalPane id={h.id} name={sessionLabel(h)} active={active} newLineOnShiftEnter={newLineOnShiftEnter(h)} focusOnMount={!reading && selectedPane && !needsOpen} onQuit={() => quit(h)} isSession={isSession} onSession={follow} onEnded={followEnded} needs={needsOf(h.id)} onNeed={followNeed} references={referencesOf(h.cwd)} focusAt={selectedPane && linked?.id === h.id ? linked.at : undefined} onFocused={() => setLinked(l => l?.id === h.id ? null : l)} ask={askSetup(h)}/>}
+                        {reading => <TerminalPane id={h.id} name={sessionLabel(h)} active={active} newLineOnShiftEnter={newLineOnShiftEnter(h)} focusOnMount={!passive && !reading && selectedPane && !needsOpen} onQuit={() => quit(h)} isSession={isSession} onSession={follow} onEnded={followEnded} needs={needsOf(h.id)} onNeed={followNeed} references={referencesOf(h.cwd)} focusAt={selectedPane && linked?.id === h.id ? linked.at : undefined} onFocused={() => setLinked(l => l?.id === h.id ? null : l)} ask={askSetup(h)}/>}
                       </LiveSession>;
                     }}>
                       {() => <>

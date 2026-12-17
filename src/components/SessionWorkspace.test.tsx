@@ -235,6 +235,8 @@ describe('the Integrations tab', () => {
     await act(async () => root.render(<SessionWorkspace/>)); await flush();
     expect(button('integrations')).toBeUndefined();
     expect(savedView()).toBe('slack');
+    expect(host.textContent).toContain('Waiting for Slack settings');
+    expect(host.querySelector('[data-view="live"]:not([hidden])')).toBeNull();
     await act(async () => slack(true)); await flush();
     expect(button('integrations').textContent).toContain('Experimental');
     expect(host.querySelector('[data-view="slack"]:not([hidden])')).not.toBeNull();
