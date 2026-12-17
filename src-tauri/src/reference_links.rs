@@ -178,12 +178,18 @@ impl Settings {
         written
     }
 
-    /// The address is on a Jira site, or is a project page the setting names
-    /// or below it: for the cockpit's question, where `owner/repo#1` of
-    /// another repository is not one of the person's (MCR-457)
-    pub fn names(&self, address: &str) -> bool {
-        let under = |base: &str| address.strip_prefix(base.trim_end_matches('/')).is_some_and(|rest| rest.is_empty() || rest.starts_with('/') || rest.starts_with('?'));
-        self.jira.iter().any(|j| under(&j.site)) || self.repos.iter().any(|r| under(&r.url))
+    /// The address is a project page the setting names or below it: for the
+    /// cockpit's question, where `owner/repo#1` of another repository is not
+    /// one of the person's (MCR-457)
+    pub fn names_repo(&self, address: &str) -> bool {
+        tauri::Url::parse(address).is_ok_and(|url| self.repos.iter().any(|r| below(&r.url, &url).is_some()))
+    }
+
+    /// For each Jira site the address lies at or below, its path as that site
+    /// sees it: `/login` for `/jira/login` of `https://jira.example.com/jira`.
+    /// Sites can overlap, and each has a say (MCR-25)
+    pub fn below_jira(&self, address: &str) -> Vec<String> {
+        tauri::Url::parse(address).map_or_else(|_| Vec::new(), |url| self.jira.iter().filter_map(|j| below(&j.site, &url)).collect())
     }
 
     /// Something is set (the feature list's "in use"). A file that cannot be
@@ -366,6 +372,30 @@ fn origin(url: &str) -> String {
     url.split('/').take(3).collect::<Vec<_>>().join("/")
 }
 
+/// The path of `url` below `base`, `/` at `base` itself, or None when it lies
+/// elsewhere. Compared as the parser reads both, the path part by part, so a
+/// longer host name and a sibling folder are elsewhere. So is the host written
+/// with a dot at its end: nobody named that one
+fn below(base: &str, url: &tauri::Url) -> Option<String> {
+    let base = tauri::Url::parse(base).ok()?;
+    if base.host_str().is_none() || (base.scheme(), base.host_str(), base.port_or_known_default()) != (url.scheme(), url.host_str(), url.port_or_known_default()) {
+        return None;
+    }
+    let mut parts = url.path().split('/').skip(1);
+    for part in base.path().split('/').filter(|p| !p.is_empty()) {
+        if parts.next() != Some(part) {
+            return None;
+        }
+    }
+    Some(format!("/{}", parts.collect::<Vec<_>>().join("/")))
+}
+
+/// A path written plainly: letters, digits and `/ . _ ~ -`, no empty part. No
+/// `%` or `;`, so a server reads it as it is written here
+pub fn plain_path(path: &str) -> bool {
+    path.chars().all(|c| c.is_ascii_alphanumeric() || "/._~-".contains(c)) && !path.contains("//")
+}
+
 /// A site's or a project's address: http(s), a host, no user or password, no
 /// query or fragment, written as the browser would show it, nothing that
 /// looks like a credential. Returns the parts of its path
@@ -389,7 +419,7 @@ fn address(s: &str) -> Result<Vec<String>, String> {
     if url.host_str().is_none_or(str::is_empty) {
         return Err("names no host".into());
     }
-    if !url.path().chars().all(|c| c.is_ascii_alphanumeric() || "/._~-".contains(c)) || url.path().contains("//") {
+    if !plain_path(url.path()) {
         return Err("a path of letters, digits and / . _ ~ - only".into());
     }
     // What is kept is what is opened: no other spelling of the same address

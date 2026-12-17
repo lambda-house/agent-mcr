@@ -588,7 +588,7 @@ export type CockpitRefOn = 'track' | 'item' | 'need';
 export interface CockpitActed { placed?: string; link?: CockpitLink; opened?: string; copied?: boolean;
   /** `ref_link` (MCR-457): the agent wrote the address itself, rather than the setting building it */
   written?: boolean;
-  /** `ref_link`: the question's number, which its `ref_open` sends back */
+  /** `link`, `ref_link`: the question's number, which its `open` or `ref_open` sends back */
   question?: number }
 
 /** What the service knows of a session the cockpit names. The details only where the reader may see them. */

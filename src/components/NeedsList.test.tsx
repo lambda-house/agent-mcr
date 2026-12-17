@@ -4,9 +4,10 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import NeedsList, { NeedsButton, TARGET_MARK_MS, TARGET_WAIT_MS } from './NeedsList';
 import { SETTLE_MS } from './useSettleGuard';
-import { CLOSED_POLL_MS, OPEN_POLL_MS, EXTRA_READ_GAP_MS, READ_TIMEOUT_MS, useCockpit } from './CockpitPanel';
+import CockpitPanel, { CLOSED_POLL_MS, OPEN_POLL_MS, EXTRA_READ_GAP_MS, READ_TIMEOUT_MS, useCockpit } from './CockpitPanel';
 import { needsList } from '../utils/needs';
-import { harnessApi, type Cockpit, type CockpitAction, type Hosted } from '../utils/harness';
+import { harnessApi, type Cockpit, type CockpitAction, type CockpitLink, type Hosted } from '../utils/harness';
+import { useReferenceLinks } from '../utils/referenceLinks';
 
 vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { cockpit: vi.fn(), cockpitAct: vi.fn(), clearDraft: vi.fn() } }));
 const age = vi.hoisted(() => ({ text: 'a while ago' }));
@@ -251,6 +252,80 @@ describe('a row', () => {
 });
 
 // The lead's point 4: a click lands on the card it was aimed at, or nowhere
+// MCR-25: a link opens only as its question showed it, and the question is the cockpit's own
+describe('a link in the list', () => {
+  const at = (path: string, host: string, known: boolean): CockpitLink => ({ href: `https://${host}${path}`, host, path, query: '', known });
+  const trusted = at('/browse/AC-1', 'acme.atlassian.net', true);
+  // An action's own link, a need's own link, and a need's reference
+  const actions = [
+    need('look', 'b1', { need: undefined, kind: 'external', options: undefined, where: { session: 'b1', url: trusted.href } }),
+    need('own', 'b1', { kind: 'external', options: undefined, where: { session: 'b1', url: trusted.href } }),
+    need('ref', 'b1', { refs: ['AC-1'] }),
+  ];
+  const ways = [['look', 'Open link…', 'link', 'open', undefined, undefined], ['own', 'Open link…', 'link', 'open', undefined, undefined], ['ref', 'AC-1', 'ref_link', 'ref_open', 0, 'need']] as const;
+  const dialog = () => document.querySelector<HTMLElement>('[role="alertdialog"]');
+  const press = async (el: HTMLElement) => { await act(async () => el.click()); await flush(); };
+  const card = (id: string, inside: ParentNode = box()) => inside.querySelector<HTMLElement>(`[data-action="${id}"]`)!;
+
+  /** The app's side (`link_question`, `link_to_open`): each question has a number, answers once, and only while the link is what it showed */
+  let now: CockpitLink;
+  const asked = new Map<number, string>();
+  const opened: string[] = [];
+  beforeEach(() => {
+    now = trusted; asked.clear(); opened.length = 0;
+    let next = 0;
+    vi.mocked(harnessApi.cockpitAct).mockImplementation(async (_by, _id, _updated, what, _option, _on, question) => {
+      if (what === 'link' || what === 'ref_link') { asked.set(++next, JSON.stringify(now)); return { link: now, question: next }; }
+      const shown = asked.get(question!);
+      asked.delete(question!);
+      if (!shown) throw 'Click the link again: its question is no longer known here';
+      if (shown !== JSON.stringify(now)) throw 'The address changed, or Settings → Links did, since you were asked: click the link again';
+      opened.push(now.href);
+      return { opened: now.host };
+    });
+    useReferenceLinks.getState().loaded({ settings: { jira: [{ site: 'https://acme.atlassian.net', projects: ['AC'] }], repos: [] } });
+  });
+  afterEach(() => useReferenceLinks.getState().loaded({ settings: { jira: [], repos: [] } }));
+
+  it.each(ways)('of %s opens by its question\'s number, and not once the link or its warning changed', async (id, button, ask, open, option, on) => {
+    await show(cockpit(...actions), [builder]);
+    await press(text(button, card(id)));
+    await press(text('Open link', dialog()!));
+    expect(vi.mocked(harnessApi.cockpitAct).mock.calls.map(c => [c[1], c[3], c[4], c[5], c[6]])).toEqual([[id, ask, option, on, undefined], [id, open, option, on, 1]]);
+    expect(opened).toEqual([trusted.href]);
+    expect(card(id).querySelector('.ck-said')!.textContent).toContain('Opened acme.atlassian.net');
+    // The site left Settings → Links while the question stood; then another address
+    for (const changed of [{ ...trusted, known: false }, at('/browse/AC-1', 'other.example.com', true)]) {
+      now = trusted;
+      await press(text(button, card(id)));
+      now = changed;
+      await press(text('Open link', dialog()!));
+      expect(opened).toEqual([trusted.href]);
+      expect(card(id).querySelector('.ck-said.bad')!.textContent).toContain('click the link again');
+    }
+  });
+
+  it.each([['a trusted site', trusted, false], ['a site nobody named', at('/browse/AC-1', 'other.example.com', false), true], ['a guarded path', at('/login', 'acme.atlassian.net', false), true]] as const)('to %s asks the same as in the cockpit', async (_name, link, warns) => {
+    now = link;
+    const questions = async (draw: () => Promise<void>, inside: () => ParentNode) => {
+      vi.mocked(harnessApi.cockpitAct).mockClear();
+      await draw();
+      const seen: string[] = [];
+      for (const [id, button] of ways) {
+        await press(text(button, card(id, inside())));
+        expect(!!dialog()!.querySelector('.ck-link-warn')).toBe(warns);
+        seen.push(dialog()!.querySelector('.ui-dialog__body')!.innerHTML);
+        await press(text('Cancel', dialog()!));
+      }
+      return { seen, calls: vi.mocked(harnessApi.cockpitAct).mock.calls.map(c => [...c]) };
+    };
+    const list = await questions(() => show(cockpit(...actions), [builder]), box);
+    const board = await questions(async () => { await act(async () => root.render(<CockpitPanel read={{ cockpit: cockpit(...actions), error: '', closed: false, toggle: () => {} }} scope={{ session: 'b1', below: 0 }} hosted={[builder]} label={label} onSession={() => {}}/>)); await flush(); }, () => host);
+    expect(list.seen).toHaveLength(3);
+    expect(list).toEqual(board);
+  });
+});
+
 describe('when the list is sorted again under the pointer', () => {
   it('drops a mouse click that comes just after the rows moved, and takes the next', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });

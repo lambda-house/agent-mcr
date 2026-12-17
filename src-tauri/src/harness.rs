@@ -8298,7 +8298,8 @@ impl Harness {
             store.cockpit.act(by, id, updated, act, &facts)?
         };
         match deed {
-            cockpit::Deed::Link(link) => Ok(json!({ "link": link })),
+            // The person's Jira sites, read with the store unlocked (MCR-25)
+            cockpit::Deed::Link(link) => Ok(json!({ "link": cockpit::on_sites(link, &crate::reference_links::Settings::load(&self.dir)) })),
             cockpit::Deed::Copy(text) => Ok(json!({ "copy": text })),
             cockpit::Deed::Type { session, text } => {
                 // Named after the action resolved: nothing of the request is taken before (review 17271)
@@ -24971,6 +24972,39 @@ mod tests {
         }
         assert!(harness.tool("cockpit_act", &json!({"by": "lead", "id": "word", "updated": stamp, "act": "place"})).is_err());
         assert!(harness.agent_tool("lead", "cockpit_act", &json!({"by": "lead", "id": "word", "updated": stamp, "act": "place"})).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-25: an action's and a need's own link ask the setting, at each click
+    #[test]
+    fn a_cockpit_link_to_a_jira_site_of_the_setting_is_known_and_to_no_other() {
+        use crate::reference_links::{Jira, Settings, FILE};
+        let (dir, harness, stamp) = clickable("cockpit-site");
+        harness.update(|s| {
+            let facts = s.cockpit_facts(stamp);
+            let who = cockpit::Who { id: "lead", root: false };
+            s.cockpit.patch(&who, &facts, &json!({"action": {"id": "ticket", "track": "t", "title": "Read it", "kind": "external", "risk": "reversible", "where": {"url": "https://acme.atlassian.net/browse/AC-1"}}}), stamp).unwrap();
+            s.cockpit.declare(&who, &facts, &json!({"id": "ask", "ask": "external", "where": {"url": "https://acme.atlassian.net/browse/AC-2"}}), "Look at it", stamp).unwrap();
+        });
+        let known = || ["ticket", "ask"].map(|id| {
+            let out = harness.cockpit_act(None, "lead", id, stamp, cockpit::Act::Link).unwrap();
+            assert_eq!(out["link"]["host"], "acme.atlassian.net");
+            out["link"]["known"].as_bool().unwrap()
+        });
+        // Nothing set: the link is answered, with the stronger warning
+        assert_eq!(known(), [false, false]);
+        std::fs::create_dir_all(&dir).unwrap();
+        let site = |site: &str| Settings { jira: vec![Jira { site: site.into(), projects: vec!["AC".into()] }], repos: vec![] }.save(&dir).unwrap();
+        site("https://acme.atlassian.net");
+        assert_eq!(known(), [true, true]);
+        site("https://other.atlassian.net");
+        assert_eq!(known(), [false, false]);
+        // Not JSON, and not valid: one bad entry refuses the good one beside it
+        for bad in ["{", r#"{"jira": [{"site": "https://acme.atlassian.net", "projects": ["AC"]}, {"site": "https://u:p@x.example", "projects": ["X1"]}]}"#] {
+            std::fs::write(dir.join(FILE), bad).unwrap();
+            assert_eq!(known(), [false, false], "{bad}");
+        }
+        assert!(typed_so_far(&harness).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -28,24 +28,24 @@ pub struct HarnessState {
     told: Told,
     /// Sessions whose input box may hold a line the person has not sent (MCR-85)
     drafts: std::sync::Arc<Mutex<BTreeMap<String, Draft>>>,
-    /// The address each cockpit reference question showed (MCR-457):
-    /// `ref_open` opens only that one
+    /// The address each cockpit link question showed (MCR-457, MCR-25):
+    /// `ref_open` and `open` open only that one
     asked_refs: std::sync::Arc<Mutex<AskedRefs>>,
 }
 
-/// The reference questions the page shows, each by a number of its own, used
-/// once: two questions for the same reference (two panels, or a click again
+/// The link questions the page shows, each by a number of its own, used
+/// once: two questions for the same link (two panels, or a click again
 /// after Settings → Links changed) are two entries, so an Open never opens
 /// what another question showed (review of c712990)
 #[derive(Default)]
 struct AskedRefs {
     next: u64,
-    /// Question → (the reference's ids, the link it showed)
+    /// Question → (the ids of the reference, action or need, the link it showed)
     shown: BTreeMap<u64, (String, Value)>,
 }
 
 impl AskedRefs {
-    /// A new question for the reference `key` that showed `link`: its number. The oldest go past `MAX_ASKED_REFS`.
+    /// A new question for the link `key` that showed `link`: its number. The oldest go past `MAX_ASKED_REFS`.
     fn ask(&mut self, key: String, link: Value) -> u64 {
         while self.shown.len() >= MAX_ASKED_REFS {
             self.shown.pop_first();
@@ -55,26 +55,44 @@ impl AskedRefs {
         self.next
     }
 
-    /// What `question` showed, once, if it was asked for the reference `key`
+    /// What `question` showed, once, if it was asked for the link `key`
     fn answer(&mut self, question: Option<u64>, key: &str) -> Option<Value> {
         let (asked_for, shown) = self.shown.remove(&question?)?;
         (asked_for == key).then_some(shown)
     }
 }
 
-/// At most this many reference questions are remembered; the oldest is
+/// At most this many link questions are remembered; the oldest is
 /// forgotten, and its Open says to click again
 const MAX_ASKED_REFS: usize = 32;
 
-/// The address `ref_open` opens: that of `link`, the service's answer now, if
+/// The address `ref_open` or `open` opens: that of `link`, the service's answer now, if
 /// it is in every part what the question showed (host, path, query and whether
 /// it warned). Anything else is refused
 fn still_shown<'a>(shown: &Value, link: &'a Value) -> Result<&'a str, String> {
     let href = link["href"].as_str().ok_or("The service named no link")?;
     if link != shown {
-        return Err("The address changed since you were asked (Settings → Links): click the reference again".into());
+        return Err("The address changed, or Settings → Links did, since you were asked: click the link again".into());
     }
     Ok(href)
+}
+
+/// The answer to `link` and `ref_link`: what the service `found`, and the
+/// number of the question that shows it. Opens nothing
+fn link_question(asked: &Mutex<AskedRefs>, key: String, found: &Value) -> Result<Value, String> {
+    let link = &found["link"];
+    link["href"].as_str().ok_or("The service named no link")?;
+    let question = runner::lock(asked).ask(key, link.clone());
+    Ok(json!({ "link": link, "written": found["written"].as_bool().unwrap_or(false), "question": question }))
+}
+
+/// The link `open` and `ref_open` may open: what `question` showed for `key`,
+/// and what the service, asked again, still `finds`
+fn link_to_open(asked: &Mutex<AskedRefs>, question: Option<u64>, key: &str, finds: impl FnOnce() -> Result<Value, String>) -> Result<Value, String> {
+    let shown = runner::lock(asked).answer(question, key).ok_or("Click the link again: its question is no longer known here")?;
+    let link = finds()?["link"].clone();
+    still_shown(&shown, &link)?;
+    Ok(link)
 }
 
 /// Whether a session's input box may hold text the person typed and has not
@@ -1100,16 +1118,18 @@ pub async fn harness_cockpit(session: Option<String>) -> Result<Value, String> {
 /// * `place`, `choose`, `ask`: the service puts a line in a session's input
 ///   box, unsent. Answers `{placed: session}`.
 /// * `link`: answers the link's parts as the parser reads them, for the
-///   question the page shows. Opens nothing.
-/// * `open`: asks the service for the same link again and opens the
-///   parser's own serialisation in the browser. Answers `{opened: host}`.
+///   question the page shows, and that question's number. Opens nothing.
+/// * `open`, with the number: asks the service for the link again and opens
+///   the parser's own serialisation in the browser, only while the answer is
+///   what that question showed for the same ids. The stamp holds the address,
+///   not whether the person's setting knows its site (MCR-25). Answers
+///   `{opened: host}`.
 /// * `copy`: puts the stored command on the clipboard. Answers `{copied: true}`.
 /// * `ref_link`, `ref_open` (MCR-457): as `link` and `open`, for a reference
 ///   on a track, an item or a need (`on`; `option` is its place in the
 ///   list). The service builds its address from the person's setting, which
-///   has no stamp: `ref_link` answers a `question` number, and `ref_open`
-///   with it opens only the link that question showed, for the same ids, and
-///   only if the service answers it again (review c19520, P3-1).
+///   has no stamp, so the number is needed there for the address too (review
+///   c19520, P3-1).
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn harness_cockpit_act(app: tauri::AppHandle, state: tauri::State<'_, HarnessState>, by: String, id: String, updated: u64, act: String, option: Option<u64>, on: Option<String>, question: Option<u64>) -> Result<Value, String> {
@@ -1120,19 +1140,12 @@ pub async fn harness_cockpit_act(app: tauri::AppHandle, state: tauri::State<'_, 
         let ask = |act: &str| service(json!({"op": "cockpit_act", "by": by, "id": id, "updated": updated, "act": act, "option": option}));
         let reference = || service(json!({"op": "cockpit_ref", "by": by, "on": on, "id": id, "updated": updated, "option": option}));
         let key = json!([by, on, id, updated, option]).to_string();
+        let found = |act: &str| if act.starts_with("ref_") { reference() } else { ask("link") };
         match act.as_str() {
-            "ref_link" => {
-                let found = reference()?;
-                let link = found["link"].clone();
-                link["href"].as_str().ok_or("The service named no link")?;
-                let question = runner::lock(&asked).ask(key, link.clone());
-                Ok(json!({ "link": link, "written": found["written"].as_bool().unwrap_or(false), "question": question }))
-            }
-            "ref_open" => {
-                let again = "Click the reference again: its question is no longer known here";
-                let shown = runner::lock(&asked).answer(question, &key).ok_or(again)?;
-                let link = reference()?["link"].clone();
-                let href = still_shown(&shown, &link)?;
+            "link" | "ref_link" => link_question(&asked, key, &found(&act)?),
+            "open" | "ref_open" => {
+                let link = link_to_open(&asked, question, &key, || found(&act))?;
+                let href = link["href"].as_str().ok_or("The service named no link")?;
                 app.opener().open_url(href, None::<&str>).map_err(|e| format!("The link could not be opened: {e}"))?;
                 Ok(json!({ "opened": link["host"] }))
             }
@@ -1145,13 +1158,6 @@ pub async fn harness_cockpit_act(app: tauri::AppHandle, state: tauri::State<'_, 
                     runner::lock(&drafts).entry(session.to_string()).or_default().unknown = true;
                 }
                 Ok(json!({ "placed": out["placed"] }))
-            }
-            "link" => Ok(json!({ "link": ask("link")?["link"] })),
-            "open" => {
-                let link = ask("link")?["link"].clone();
-                let href = link["href"].as_str().ok_or("The service named no link")?;
-                app.opener().open_url(href, None::<&str>).map_err(|e| format!("The link could not be opened: {e}"))?;
-                Ok(json!({ "opened": link["host"] }))
             }
             "copy" => {
                 let out = ask("copy")?;
@@ -3063,5 +3069,28 @@ mod tests {
         assert_eq!(still_shown(&shown, &none), Err("The service named no link".into()));
         assert_eq!(still_shown(&none, &none), Err("The service named no link".into()));
         assert!(still_shown(&shown, &Value::Null).is_err());
+    }
+
+    /// MCR-25: an action's or a need's own link opens by its question too. The
+    /// address is the stamp's, but whether it warned is the setting's
+    #[test]
+    fn a_link_opens_once_and_only_as_its_question_showed_it() {
+        let found = |known: bool| json!({"link": {"href": "https://acme.atlassian.net/browse/AC-1", "host": "acme.atlassian.net", "path": "/browse/AC-1", "query": "", "known": known}});
+        let asked = Mutex::new(AskedRefs::default());
+        let question = |known: bool| link_question(&asked, "k".into(), &found(known)).unwrap()["question"].as_u64();
+        let open = |question: Option<u64>, key: &str, known: bool| link_to_open(&asked, question, key, || Ok(found(known)));
+        let shown = question(true);
+        assert_eq!(open(shown, "k", true).unwrap()["href"], "https://acme.atlassian.net/browse/AC-1");
+        // Once; never without a question, nor for another entry's
+        assert!(open(shown, "k", true).unwrap_err().contains("no longer known"));
+        assert!(open(None, "k", true).unwrap_err().contains("no longer known"));
+        assert!(open(question(true), "other", true).unwrap_err().contains("no longer known"));
+        // The site left Settings → Links while the question stood: it showed no warning, so nothing opens. Nor the other way round
+        assert!(open(question(true), "k", false).unwrap_err().contains("Settings → Links did"));
+        assert!(open(question(false), "k", true).unwrap_err().contains("Settings → Links did"));
+        // A refusal of the service stands
+        assert_eq!(link_to_open(&asked, question(true), "k", || Err("Refused: gone".into())), Err("Refused: gone".into()));
+        // No address, no question
+        assert!(link_question(&asked, "k".into(), &json!({})).is_err());
     }
 }
