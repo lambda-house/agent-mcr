@@ -103,9 +103,9 @@ function useCommandKeys<C>(menu: MenuItem<C>[], surface: string): void {
 
 /**
  * At the right end of the bar, on every surface (spec §5.1): the palette,
- * Settings, the theme. Their tooltips are the menu's commands (with their keys).
+ * the plugins' window tools, Settings, the theme. Their tooltips are the menu's commands (with their keys).
  */
-function WindowTools<C>({ menu, palette, settings, appearance }: Pick<WorkbenchProps<C>, 'menu' | 'palette' | 'settings' | 'appearance'>) {
+function WindowTools<C>({ registry, menu, palette, settings, appearance }: Pick<WorkbenchProps<C>, 'registry' | 'menu' | 'palette' | 'settings' | 'appearance'>) {
   const commands = menuCommands(menu);
   const title = (id: string, fallback: string) => {
     const command = commands.find((c) => c.id === id);
@@ -119,6 +119,7 @@ function WindowTools<C>({ menu, palette, settings, appearance }: Pick<WorkbenchP
           <Search size={16} />
         </button>
       )}
+      {registry.items('workbench:window-tool').map((tool) => <Fragment key={tool.id}>{tool.render()}</Fragment>)}
       <button type="button" className="wb-tool" onClick={() => settings.onOpenChange(true)} title={title(WINDOW_COMMANDS.settings, 'Settings')}>
         <Settings size={16} />
       </button>
@@ -184,7 +185,7 @@ export function Workbench<C>({
         status={status}
         titleBar={titleBar}
         menu={<MainMenu items={menu} useCommandContext={useCommandContext} onOpen={onMenuOpen} surface={surface} />}
-        end={<WindowTools menu={menu} palette={palette} settings={settings} appearance={appearance} />}
+        end={<WindowTools registry={registry} menu={menu} palette={palette} settings={settings} appearance={appearance} />}
       />
       <SettingsDialog open={settings.open} onClose={() => settings.onOpenChange(false)} tabs={tabs} />
       {palette?.open && palette.enabled !== false && (

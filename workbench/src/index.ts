@@ -30,7 +30,7 @@ export { StatusItem } from './StatusBar';
 export {
   PluginRegistry, createPlugin, usePlugins,
   type Plugin, type PluginApi, type PluginStorage, type WorkbenchEvents, type WorkbenchPoints, type WorkbenchSlots,
-  type WorkbenchOverlay, type WorkbenchPaneType, type WorkbenchSurface, type WorkbenchView, type WorkbenchWrapper,
+  type WorkbenchOverlay, type WorkbenchPaneType, type WorkbenchWindowTool, type WorkbenchSurface, type WorkbenchView, type WorkbenchWrapper,
 } from './plugins';
 export { PANE_ZOOM, layoutCommands, stepPaneZoom, zoomCommands, type ZoomFallback } from './paneCommands';
 export {

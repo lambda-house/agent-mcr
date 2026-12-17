@@ -25,6 +25,8 @@ export interface WorkbenchView extends ShellView { surface: string; order?: numb
 export interface WorkbenchPaneType { view: string; type: PaneType }
 /** Drawn once beside the shell: a dialog, an overlay, or a component that only runs effects. */
 export interface WorkbenchOverlay { id: string; order?: number; render: () => ReactNode }
+/** A button at the end of the top bar, on every surface: after the palette's, before Settings, by `order`. It renders a `wb-tool`. */
+export interface WorkbenchWindowTool { id: string; order?: number; render: () => ReactNode }
 /** Wraps the whole window: a context provider. The first by `order` is the outermost. */
 export interface WorkbenchWrapper { id: string; order?: number; wrap: (children: ReactNode) => ReactNode }
 
@@ -36,6 +38,7 @@ export interface WorkbenchPoints {
   'workbench:palette-provider': PaletteProvider;
   'workbench:settings-tab': SettingsTab;
   'workbench:overlay': WorkbenchOverlay;
+  'workbench:window-tool': WorkbenchWindowTool;
   'workbench:wrapper': WorkbenchWrapper;
 }
 /** Override slots: name → the render function a plugin may put in. */

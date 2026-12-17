@@ -87,6 +87,20 @@ describe('Workbench', () => {
     expect(host.querySelector('[data-panes]')?.textContent).toBe('documents');
   });
 
+  it('draws the plugins’ window tools after the palette, right before Settings, by order', () => {
+    const registry = new PluginRegistry();
+    registry.register({
+      id: 'tools', name: 'Tools', required: true,
+      setup(api) {
+        api.contribute('workbench:window-tool', { id: 'late', order: 20, render: () => <button type="button" className="wb-tool">Late</button> });
+        api.contribute('workbench:window-tool', { id: 'early', order: 10, render: () => <button type="button" className="wb-tool">Early</button> });
+      },
+    });
+    render(registry, { palette: { open: false, onOpenChange: () => {} }, appearance: { theme: 'dark', setTheme: () => {} } });
+    const tools = [...host.querySelectorAll<HTMLButtonElement>('.wb-topbar .wb-tool-group:last-child > .wb-tool')].map((b) => b.textContent || b.title);
+    expect(tools).toEqual(['Command Palette', 'Early', 'Late', 'Settings', 'Switch to light theme']);
+  });
+
   it('lists the workbench’s tabs, then the plugins’, in its Settings dialog', () => {
     const registry = new PluginRegistry();
     registry.register(feature(registry));
