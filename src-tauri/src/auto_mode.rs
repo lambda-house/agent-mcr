@@ -17,12 +17,55 @@ const ACCEPTED: &str = "hasTrustDialogAccepted";
 #[serde(default, deny_unknown_fields)]
 struct Settings {
     roots: Vec<String>,
+    /// MCP servers a Claude session under a root may use without asking
+    /// (MCR-25). None by default: a rule goes by the name alone, whoever
+    /// configured the server, so each name is the operator's to write
+    #[serde(rename = "allowedMcpServers")]
+    allowed_servers: Vec<String>,
+}
+
+const MAX_SERVERS: usize = 32;
+const MAX_SERVER_NAME: usize = 64;
+
+/// Why the operator's list of servers is refused, for the service's log: the
+/// entry's place and never its text. One bad entry refuses the whole file, as
+/// a relative root does: a launch without the list would still run in auto
+fn refused_servers(names: &[String]) -> Option<String> {
+    if names.len() > MAX_SERVERS {
+        return Some(format!("more than {MAX_SERVERS} names"));
+    }
+    names.iter().enumerate().find_map(|(i, name)| refused_server(name).map(|why| format!("name {}: {why}", i + 1)))
+}
+
+/// `mcp__<name>` must be one whole server to Claude Code, which reads `__` as
+/// the separator before a tool and any other character as `_`. An underscore
+/// at either end would join a separator
+fn refused_server(name: &str) -> Option<&'static str> {
+    let own = |server: &str| name.eq_ignore_ascii_case(server);
+    if name.is_empty() || name.len() > MAX_SERVER_NAME {
+        Some("empty or too long")
+    } else if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        Some("a character that is not a letter, a digit, - or _")
+    } else if name.contains("__") || name.starts_with('_') || name.ends_with('_') {
+        Some("__ within it, or _ at an end")
+    } else if name.to_ascii_lowercase().contains(crate::harness::SUPERVISOR_SERVER) {
+        // `terminal_write` asks at each call (MCR-76). Any name with the word:
+        // an outside agent has the same tools as `agent-mcr-supervisor`
+        Some("the Supervisor's tools")
+    } else if own(crate::harness::AGENT_SERVER) || own(crate::memory::SERVER) {
+        // Allowed by the launch itself, the memory server only while it is on (MCR-246)
+        Some("a server of Agent MCR's own")
+    } else {
+        None
+    }
 }
 
 #[derive(Default)]
 pub struct RootMatch {
     pub root: Option<String>,
     pub rejected: Vec<String>,
+    /// The operator's `allowedMcpServers`, only with a matched root
+    pub allowed_servers: Vec<String>,
 }
 
 /// `cwd` is the canonical path given to the runner. Keep the operator's
@@ -51,6 +94,9 @@ pub fn matching_root(
         return Ok(matched);
     };
     let settings: Settings = serde_json::from_slice(&bytes).map_err(|e| told(INVALID, &e))?;
+    if let Some(why) = refused_servers(&settings.allowed_servers) {
+        return Err(told(INVALID_SERVER, &why));
+    }
     if settings.roots.is_empty() {
         return Ok(matched);
     }
@@ -85,11 +131,15 @@ pub fn matching_root(
             matched.root = Some(root);
         }
     }
+    if matched.root.is_some() {
+        matched.allowed_servers = settings.allowed_servers;
+    }
     Ok(matched)
 }
 
 pub const CANNOT_READ: &str = "Cannot read auto-mode.json";
-pub const INVALID: &str = "Invalid auto-mode.json: it must be {\"roots\": [paths]}";
+pub const INVALID: &str = "Invalid auto-mode.json: it must be {\"roots\": [paths], \"allowedMcpServers\": [names]}, each part optional";
+pub const INVALID_SERVER: &str = "Invalid allowedMcpServers in auto-mode.json: at most 32 names, each of at most 64 letters, digits, - and _, without __ or an _ at an end, none of them a server of Agent MCR's own or a name with \"supervisor\" in it";
 pub const RELATIVE_ROOT: &str = "Invalid root in auto-mode.json: use an absolute path or ~/";
 pub const UNRESOLVED_ROOT: &str = "Cannot resolve a root in auto-mode.json";
 
@@ -346,7 +396,7 @@ mod tests {
         let outside = home.join("workshop");
         fs::create_dir_all(&worktree).unwrap();
         fs::create_dir(&outside).unwrap();
-        fs::write(home.join(CONFIG), br#"{"roots":["~/work"]}"#).unwrap();
+        fs::write(home.join(CONFIG), br#"{"roots":["~/work"],"allowedMcpServers":["atlassian","Home-2_b"]}"#).unwrap();
 
         let lead = crate::profiles::choose(&home, "lead@claude-opus").unwrap();
         let implementer = crate::profiles::choose(&home, "implementer@claude-opus").unwrap();
@@ -373,7 +423,7 @@ mod tests {
         ] {
             let matched = matching_root(&home, &home, cwd, "claude", false).unwrap();
             assert_eq!(matched.root.is_some(), cwd == &worktree);
-            let launch = Launch { profile: "claude", agent: profile, auto_root: matched.root.as_deref(), settings: "claude-hooks.json", memory: true, ..Default::default() };
+            let launch = Launch { profile: "claude", agent: profile, auto_root: matched.root.as_deref(), allowed_servers: &matched.allowed_servers, settings: "claude-hooks.json", memory: true, ..Default::default() };
             let args = windows_args(&launch).unwrap();
             assert_eq!(&args[1..3], ["--permission-mode", mode]);
             let reason = match mode {
@@ -390,10 +440,10 @@ mod tests {
                 expected.extend(["Bash(git push origin *)", "Bash(gh pr merge --merge -- *)"]);
                 assert!(args.iter().any(|arg| arg == "Bash(git push * --exec*)"));
             }
-            // The harness rules on every launch (MCR-414), the root's after them
+            // The harness rules on every launch (MCR-414), the operator's servers after them
             expected.extend(["mcp__mcr", "mcp__mcr-memory"]);
             if mode == "auto" {
-                expected.extend(["mcp__teob-memory", "mcp__teob-harness", "mcp__atlassian"]);
+                expected.extend(["mcp__atlassian", "mcp__Home-2_b"]);
             }
             assert_eq!(allowed, expected);
             if let Some(profile) = profile {
@@ -402,6 +452,116 @@ mod tests {
             // While memory is off its server is not allowed either (MCR-246)
             let off = windows_args(&Launch { memory: false, ..launch }).unwrap();
             assert!(!off.iter().any(|a| a.contains("mcr-memory")), "{off:?}");
+        }
+    }
+
+    /// MCR-25: the code trusts no server by name. Without the key, or with an
+    /// empty list, a launch under a root allows the harness's own and no other
+    #[test]
+    fn a_root_alone_allows_only_the_harness_servers() {
+        use crate::agents::{command_line, windows_args, Launch};
+        let fixture = tempfile::tempdir().unwrap();
+        let home = dunce::canonicalize(fixture.path()).unwrap();
+        let work = home.join("work");
+        fs::create_dir(&work).unwrap();
+        let loaded = crate::profiles::load(&home);
+        let agents: Vec<_> = std::iter::once(None)
+            .chain(loaded.profiles.iter().map(|e| &e.profile).filter(|p| p.adapter == "claude" && p.role != crate::profiles::Role::Supervisor).map(Some))
+            .collect();
+        assert!(agents.len() > 3);
+        for settings in [r#"{"roots":["~/work"]}"#, r#"{"roots":["~/work"],"allowedMcpServers":[]}"#] {
+            fs::write(home.join(CONFIG), settings).unwrap();
+            let matched = matching_root(&home, &home, &work, "claude", false).unwrap();
+            assert!(matched.root.is_some() && matched.allowed_servers.is_empty());
+            for agent in &agents {
+                let launch = Launch { profile: "claude", agent: *agent, auto_root: matched.root.as_deref(), allowed_servers: &matched.allowed_servers, settings: "/cfg/claude-hooks.json", memory: true, ..Default::default() };
+                assert!(launch.claude_uses_auto());
+                let args = windows_args(&launch).unwrap();
+                assert_eq!(args.iter().filter(|a| a.starts_with("mcp__")).collect::<Vec<_>>(), ["mcp__mcr", "mcp__mcr-memory"]);
+                let line = command_line(&launch).unwrap();
+                assert!(line.matches("mcp__").count() == 2 && line.contains(" 'mcp__mcr' 'mcp__mcr-memory' "), "{line}");
+            }
+        }
+    }
+
+    /// The operator's servers go to a Claude launch under a root and nowhere
+    /// else: not outside a root, not to the root Supervisor, no other agent
+    #[test]
+    fn allowed_servers_reach_only_a_claude_launch_under_a_root() {
+        use crate::agents::{command_line, windows_args, Launch};
+        let fixture = tempfile::tempdir().unwrap();
+        let home = dunce::canonicalize(fixture.path()).unwrap();
+        let (work, outside) = (home.join("work"), home.join("workshop"));
+        fs::create_dir(&work).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(home.join(CONFIG), br#"{"roots":["~/work"],"allowedMcpServers":["atlassian"]}"#).unwrap();
+        let allowed = |cwd: &Path, supervisor| matching_root(&home, &home, cwd, "claude", supervisor).unwrap().allowed_servers;
+        assert_eq!(allowed(&work, false), ["atlassian"]);
+        assert!(allowed(&outside, false).is_empty() && allowed(&work, true).is_empty());
+        // Nor with a root that is refused, or none
+        for settings in [r#"{"roots":["~"],"allowedMcpServers":["atlassian"]}"#, r#"{"allowedMcpServers":["atlassian"]}"#] {
+            fs::write(home.join(CONFIG), settings).unwrap();
+            assert!(allowed(&work, false).is_empty(), "{settings}");
+        }
+        let servers = ["atlassian".to_string()];
+        let mut others = 0;
+        for id in crate::agents::profiles().iter().map(|p| p.id) {
+            for root in [None, Some("~/work")] {
+                let plain = Launch { profile: id, exe: "/x/mcr", auto_root: root, settings: "/cfg/claude-hooks.json", mcp: "/cfg/claude-mcp.json", ..Default::default() };
+                let given = Launch { allowed_servers: &servers, ..plain };
+                let takes = id == "claude" && root.is_some();
+                others += usize::from(!takes);
+                assert_eq!(command_line(&given) != command_line(&plain), takes, "{id} {root:?}");
+                assert_eq!(windows_args(&given) != windows_args(&plain), takes, "{id} {root:?}");
+            }
+        }
+        assert!(others > 5);
+    }
+
+    /// A name that is not one whole server of somebody else's refuses the
+    /// file, whatever the folder, in fixed words. The Supervisor's tools can
+    /// type into a terminal, so no spelling of its server passes (MCR-76)
+    #[test]
+    fn a_bad_server_name_refuses_the_file() {
+        let fixture = tempfile::tempdir().unwrap();
+        let home = dunce::canonicalize(fixture.path()).unwrap();
+        let work = home.join("work");
+        fs::create_dir(&work).unwrap();
+        let read = |roots: serde_json::Value, servers: serde_json::Value, agent: &str| {
+            fs::write(home.join(CONFIG), serde_json::json!({"roots": roots, "allowedMcpServers": servers}).to_string()).unwrap();
+            matching_root(&home, &home, &work, agent, false)
+        };
+        let refused = |servers: serde_json::Value| {
+            for (roots, agent) in [(serde_json::json!(["~/work"]), "claude"), (serde_json::json!(["~/work"]), "codex"), (serde_json::json!([]), "claude")] {
+                assert_eq!(read(roots, servers.clone(), agent).err().as_deref(), Some(INVALID_SERVER), "{servers}");
+            }
+        };
+        let longest = "a".repeat(MAX_SERVER_NAME);
+        let many: Vec<String> = (0..=MAX_SERVERS).map(|i| format!("s{i}")).collect();
+        for name in [
+            "", "*", "atl*", "a b", "a.b", "a:b", "a/b", "a,b", "a(b)", "a'b", "a\"b", "a%b", "a\nb", "é",
+            "atlassian__getJiraIssue", "mcp__atlassian", "_a", "a_", "_", &format!("{longest}a"),
+            "supervisor", "Supervisor", "SUPERVISOR", "agent-mcr-supervisor", "Agent_MCR_Supervisor", "supervisor__terminal_write", "plugin_x_supervisor",
+            crate::harness::SUPERVISOR_SERVER, "mcr", "MCR", crate::harness::AGENT_SERVER, "mcr-memory", "Mcr-Memory", crate::memory::SERVER,
+        ] {
+            // One bad name among good ones is enough
+            refused(serde_json::json!([name]));
+            refused(serde_json::json!(["atlassian", name]));
+        }
+        refused(serde_json::json!(many));
+        for wrong in [serde_json::json!("atlassian"), serde_json::json!(null), serde_json::json!([1])] {
+            assert_eq!(read(serde_json::json!(["~/work"]), wrong, "claude").err().as_deref(), Some(INVALID));
+        }
+        // The operator's text names every limit, with the numbers the check uses
+        for limit in [format!("at most {MAX_SERVERS} names"), format!("at most {MAX_SERVER_NAME} letters"), format!("\"{}\"", crate::harness::SUPERVISOR_SERVER)] {
+            assert!(INVALID_SERVER.contains(&limit), "{limit}");
+        }
+        // The service's log names the place, never the text
+        let told = refused_servers(&["atlassian".into(), "private name".into()]).unwrap();
+        assert_eq!(told, "name 2: a character that is not a letter, a digit, - or _");
+
+        for good in [serde_json::json!(["atlassian", "claude_ai_Home", "home-assistant", "mcr-docs", "s3"]), serde_json::json!([longest]), serde_json::json!(many[1..])] {
+            assert_eq!(serde_json::json!(read(serde_json::json!(["~/work"]), good.clone(), "claude").unwrap().allowed_servers), good);
         }
     }
 
@@ -417,14 +577,15 @@ mod tests {
         assert_eq!(lead.profile.permissions.mode.as_deref(), Some("acceptEdits"));
         let delivery = ["Bash(git push origin *)", "Bash(gh pr merge --merge -- *)"];
         let harness = ["mcp__mcr", "mcp__mcr-memory"];
-        let root_rules = ["mcp__teob-memory", "mcp__teob-harness", "mcp__atlassian"];
+        let servers = ["atlassian".to_string()];
+        let root_rules = ["mcp__atlassian"];
         for (agent, root, reason, expected) in [
             (None, None, "at start, adapter default", harness.to_vec()),
             (None, Some("~/work"), "at start, root ~/work", [harness.as_slice(), root_rules.as_slice()].concat()),
             (Some(&lead.profile), None, "at start, profile", [delivery.as_slice(), harness.as_slice()].concat()),
             (Some(&lead.profile), Some("~/work"), "at start, root ~/work", [delivery.as_slice(), harness.as_slice(), root_rules.as_slice()].concat()),
         ] {
-            let launch = Launch { profile: "claude", agent, auto_root: root, plan_first: true, settings: "claude-hooks.json", memory: true, ..Default::default() };
+            let launch = Launch { profile: "claude", agent, auto_root: root, allowed_servers: if root.is_some() { &servers } else { &[] }, plan_first: true, settings: "claude-hooks.json", memory: true, ..Default::default() };
             let args = windows_args(&launch).unwrap();
             assert_eq!(&args[1..3], ["--permission-mode", "plan"]);
             assert_eq!(args.iter().filter(|arg| *arg == "--permission-mode").count(), 1);

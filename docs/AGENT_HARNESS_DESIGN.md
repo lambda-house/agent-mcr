@@ -209,7 +209,7 @@ Every agent's envelope names its rungs (`Surface::rungs`), the rung its bare lin
 
 | Agent | ReadOnly | Ask | Edit (bare) | Auto (refused) | Never a rung | Tool lists | Guard of the config folder | Pre-approves by name |
 |---|---|---|---|---|---|---|---|---|
-| Claude Code | `plan` | `manual` | `acceptEdits` | `auto`: a root promotes manual and acceptEdits to it (MCR-152) | `bypassPermissions` | deny and only | `--disallowedTools Edit(//<dir>/**)` | `mcp__mcr`, `mcp__mcr-memory`; under a root also the MCR-152 servers |
+| Claude Code | `plan` | `manual` | `acceptEdits` | `auto`: a root promotes manual and acceptEdits to it (MCR-152) | `bypassPermissions` | deny and only | `--disallowedTools Edit(//<dir>/**)` | `mcp__mcr`, `mcp__mcr-memory`; under a root also the servers named in `allowedMcpServers`, none by default (MCR-25) |
 | Codex | `read-only` | — | `workspace-write` | — | `danger-full-access`, approvals `never` | none | its sandbox: workspace-write writes the session's folder and temporary folders only | nothing (unchanged) |
 | Qwen Code | `plan` | `default` | `auto-edit` | `auto` (its classifier) | `yolo`, `-y` | deny (`--exclude-tools`, Claude Code's rule syntax, 0.29.4); no only list | `--exclude-tools=Edit(//<dir>/**)` | `mcp__mcr`, `mcp__mcr-memory` |
 | Antigravity | `plan` | — | `accept-edits` | `auto` | `--dangerously-skip-permissions` | none | **none**: `agy` takes no deny rule on its line (a documented limit, owner 10 Dec 2026) | no MCP |

@@ -178,6 +178,9 @@ fn record() -> String {
         launch(&mut out, "plan first", &Launch { plan_first: true, ..base });
         let codex_review = base.codex_could_auto_review().then_some(Ok(()));
         launch(&mut out, "root", &Launch { auto_root: Some("~/work"), codex_socket_granted: true, codex_review, cwd: Some(CWD), ..base });
+        if !a.envelope().surface.promotes_under_root.is_empty() {
+            launch(&mut out, "root, allowed server", &Launch { auto_root: Some("~/work"), allowed_servers: &["atlassian".into()], ..base });
+        }
         launch(&mut out, "root, ports", &Launch { auto_root: Some("~/work"), codex_socket_granted: true, codex_ports: true, ..base });
         launch(&mut out, "root, sockets refused", &Launch { auto_root: Some("~/work"), sockets_refused: Some("refused"), network_off_checked: true, ..base });
         launch(&mut out, "tmpdir", &Launch { tmpdir: Some("/tmp/mcr-s"), ..base });

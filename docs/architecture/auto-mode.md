@@ -13,21 +13,22 @@ Related: [agent-contract.md](agent-contract.md) (rungs), [profiles.md](profiles.
 `{"roots":["~/work"]}` in the Agent MCR config directory: `~/Library/Application Support/agent-mcr`, `%LOCALAPPDATA%\agent-mcr` or `${XDG_CONFIG_HOME:-~/.config}/agent-mcr`. No file or an empty list: no roots.
 
 **Rules**
-- Only the operator edits the file. The harness reads it at each launch.
+- Only the operator edits the file; each launch reads it.
 - A root is absolute or starts with `~/`. One that resolves to the home folder, to a folder above it, or to one that holds Agent MCR's config directory is logged and ignored: it would cover everything, the file itself included.
 - The first root left that holds the canonical folder of the session, by whole path components, counts.
 - Never the root Supervisor, and only an agent whose envelope says what a root does to it (`Surface::uses_auto_root`).
-- An error about the file is fixed words; details go to the service's log.
+- An error about it is fixed words; details go to the service's log.
 - A file that can't be read or is invalid refuses a Claude launch. A Codex launch keeps its plain line and says so in `effectiveMode`, and it reads the file only where a root could change its line.
 - `effectiveMode` (`whoami`, `overview`, the Live row) describes the launch, with failures and, of the file, only roots, matched or ignored. The operator can change a running session's mode. It is null for a session older than the field.
 
 ## Claude Code under a root
 
 **Rules**
-- A root promotes the rungs in `Surface::promotes_under_root`, Ask and Edit, to `auto` (MCR-407). Validators, `sre` and `backlog` profiles and bare sessions are included.
-- A `plan` profile keeps its mode. A session that plans first starts in `plan` with the root's allow rules and folder trust in place, for the mode the operator picks after the plan.
+- A root promotes the rungs in `Surface::promotes_under_root`, Ask and Edit, to `auto` (MCR-407). Bare sessions too.
+- A `plan` profile keeps its mode. A session that plans first starts in `plan` with the allowed servers and folder trust in place, for the mode picked after the plan.
 - Profile validation, pins, tool denies, delivery rules and owner words still apply.
-- A promoted line also allows `mcp__teob-memory`, `mcp__teob-harness` and `mcp__atlassian`. `mcp__teob-harness` names no server the harness passes; it stays because the operator's own settings name it.
+- A promoted line also allows the MCP servers named in `allowedMcpServers`, none by default (MCR-25). A rule goes by name, whoever configured the server.
+- One bad name refuses the file: without its list a session would still run in auto. None may hold `supervisor` (`terminal_write`, MCR-76).
 
 **Accepted:** an SRE session under a root runs `kubectl` without asking. Besides the role's denies of `apply` and `delete` (best-effort), only Kubernetes RBAC and Claude's classifier limit it.
 
