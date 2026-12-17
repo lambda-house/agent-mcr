@@ -66,6 +66,43 @@ describe('needsList', () => {
     expect(needs[0].action.options).toBeUndefined();
   });
 
+  describe('with an ended session that left a question and its report', () => {
+    const gone = session('gone', asks, { exit });
+    const rows = (c: Cockpit, hosted: Hosted[]) => needsList(c, hosted).needs.map(n => [n.action.id, n.ended?.id]);
+    const asked = (id: string, over: Partial<CockpitAction> = {}) => decision(id, 'gone', { title: 'Which way?', ...over });
+
+    it('has one row, the question\'s card, also when its answer goes to a session that runs', () => {
+      const list = needsList(cockpit(asked('q', { sessionEnded: true })), [gone]);
+      expect(list.needs).toEqual([{ action: asked('q', { sessionEnded: true }), word: 'Decide', ended: gone }]);
+      expect(list.behind).toEqual([]);
+      expect(rows(cockpit(asked('q', { where: { session: 'b' } })), [gone, session('b')])).toEqual([['q', 'gone']]);
+      expect(rows(cockpit(asked('q', { where: { session: 'b' }, ownerTyped: 9 })), [gone, session('b')])).toEqual([['q', 'gone']]);
+    });
+
+    it('keeps the question once the report was seen: counted while it still awaits, else apart', () => {
+      const seen = session('gone', null, { exit });
+      const past = needsList(cockpit(asked('q', { sessionEnded: true })), [seen]);
+      expect([past.needs, past.behind.map(a => a.id)]).toEqual([[], ['q']]);
+      expect(rows(cockpit(asked('q', { where: { session: 'b' } })), [seen, session('b')])).toEqual([['q', undefined]]);
+    });
+
+    it('has two rows when they ask different things, or when another session asked the question', () => {
+      expect(rows(cockpit(asked('q', { title: 'Which host?', where: { session: 'b' }, live: { reportOpen: true } })), [gone, session('b')])).toEqual([['report:gone:4', 'gone'], ['q', undefined]]);
+      expect(rows(cockpit(decision('q', 'b', { title: 'Which way?' })), [gone, session('b')])).toEqual([['report:gone:4', 'gone'], ['q', undefined]]);
+    });
+
+    it('puts a report on one card only, the one that names it, at the rank a report has', () => {
+      const other = decision('first', 'b', { urgency: 'now', since: 1 });
+      const c = cockpit(other, asked('q1', { where: { session: 'b' }, live: { reportOpen: false } }), asked('q2', { where: { session: 'b' }, live: { reportOpen: true } }));
+      expect(rows(c, [gone, session('b')])).toEqual([['q2', 'gone'], ['first', undefined], ['q1', undefined]]);
+    });
+
+    it('never puts two reports on one card of the Supervisor\'s part', () => {
+      const past = (id: string) => session(id, asks, { exit, meta: { profile: 'claude', role: 'supervisor' } });
+      expect(rows(cockpit(decision('q', 'supervisor', { title: 'Which way?' })), [past('s1'), past('s2')]).sort()).toEqual([['q', 's1'], ['report:s2:4', 's2']]);
+    });
+  });
+
   it('keeps what the person typed for already apart, and never counts it', () => {
     const list = needsList(cockpit(decision('old', 'a', { ownerTyped: 9 }), decision('open', 'a')), [session('a')]);
     expect(list.needs.map(n => n.action.id)).toEqual(['open']);

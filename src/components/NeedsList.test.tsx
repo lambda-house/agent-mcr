@@ -113,6 +113,37 @@ describe('a row', () => {
     expect(calls.seen).toEqual([[{ id: 'g1', since: 7 }]]);
   });
 
+  it('of a question an ended session left holds its report too, and "Mark as seen" takes the report alone', async () => {
+    const title = 'the key is gone, and nobody can deploy';
+    await show(cockpit(need('q1', 'g1', { title, sessionEnded: true, updated: 5 })), [gone]);
+    expect(opener().textContent).toBe('1 needs you');
+    const rows = box().querySelectorAll('[data-action]');
+    expect([...rows].map(r => r.getAttribute('data-action'))).toEqual(['q1']);
+    expect(rows[0].textContent).toContain(`Old lead ended with this report open: ${title}`);
+    expect(rows[0].textContent).toContain('No buttons: the session to answer in has ended.');
+    expect([...rows[0].querySelectorAll('button')].map(b => b.textContent)).toEqual(['Mark as seen']);
+    await mouse(text('Mark as seen', rows[0]));
+    expect(calls.seen).toEqual([[{ id: 'g1', since: 7 }]]);
+    expect(harnessApi.cockpitAct).not.toHaveBeenCalled();
+    // Seen: the question itself is still there, apart and not counted
+    await show(cockpit(need('q1', 'g1', { title, sessionEnded: true, updated: 5 })), [{ ...gone, harness: { ...gone.harness!, attention: null } }]);
+    expect(opener().textContent).toBe('0 need you');
+    expect(box().querySelector('[aria-label="Answered or ended since"] [data-action="q1"]')!.textContent).not.toContain('Mark as seen');
+  });
+
+  it('of such a question keeps its choices and opens the session that answers, and never folds away', async () => {
+    vi.mocked(harnessApi.cockpitAct).mockResolvedValue({ placed: 'b1' });
+    const left = Array.from({ length: 5 }, (_, i) => need(`q${i}`, 'g1', { where: { session: 'b1' } }));
+    await show(cockpit(...left, need('z', 'g1', { title: 'the key is gone, and nobody can deploy', where: { session: 'b1' } })), [builder, gone]);
+    expect(opener().textContent).toBe('6 need you');
+    const row = box().querySelector('[data-action="z"]')!;
+    expect(text('2 more from Old lead')).toBeTruthy();
+    await mouse(row.querySelector('.nl-open')!);
+    expect(calls.open).toEqual(['b1']);
+    await mouse(text('No', row));
+    expect(vi.mocked(harnessApi.cockpitAct).mock.calls).toEqual([['g1', 'z', 5, 'choose', 1]]);
+  });
+
   it('places a choice by ids only, opens nothing by itself, and tells where the line stands', async () => {
     vi.mocked(harnessApi.cockpitAct).mockResolvedValue({ placed: 'b1' });
     await show(cockpit(need('q1', 'b1')), [builder]);
@@ -167,6 +198,18 @@ describe('when the list is sorted again under the pointer', () => {
       expect(aimed.isConnected).toBe(true);
       await mouse(aimed);
       expect(vi.mocked(harnessApi.cockpitAct).mock.calls).toEqual([['b1', 'q1', 5, 'choose', 0]]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('drops a mouse click just after a report came onto a card: its button moved what stands below', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const c = cockpit(need('q1', 'g1', { title: 'the key is gone, and nobody can deploy', where: { session: 'b1' } }), need('q2', 'b1'));
+      await show(c, [builder, { ...gone, harness: { ...gone.harness!, attention: null } }]);
+      vi.setSystemTime(Date.now() + SETTLE_MS);
+      await show(c, [builder, gone]);
+      await mouse(text('Yes', box().querySelector('[data-action="q2"]')!));
+      expect(harnessApi.cockpitAct).not.toHaveBeenCalled();
     } finally { vi.useRealTimers(); }
   });
 

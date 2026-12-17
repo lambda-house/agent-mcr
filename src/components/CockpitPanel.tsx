@@ -6,7 +6,7 @@ import { HostedRow } from './SessionRow';
 import { formatAge } from '../utils/agent';
 import { ACTION_KIND, ROOT_PART, actionSource, ageTitle, belowCount, clickable, hasEntries, ownBoard, harnessChips, harnessSaw, isOld, liveFacts, named, oneView, shownUrgency, staleMarks, stillAwaits, trackPublisher, trackStateShown, trackWaits, type Named, type NeedGroup } from '../utils/cockpit';
 import { harnessApi, isSupervisor, type Cockpit, type CockpitAct, type CockpitAction, type CockpitLink, type CockpitRefOn, type CockpitTrack, type Hosted } from '../utils/harness';
-import type { ActionWord } from '../utils/needs';
+import { markText, type ActionWord } from '../utils/needs';
 import { useReferenceResolver } from '../utils/referenceLinks';
 import { cockpitOpens } from '../utils/terminalLinks';
 
@@ -169,7 +169,7 @@ function holdRepeatedEnter() {
 /** How the "N need you" list draws a row (MCR-568): its word first, and the session with the title as one button. */
 export interface InList {
   word: ActionWord;
-  /** The ended session whose report this is: a click shows its text instead of opening a session */
+  /** The ended session whose report this row holds. On a row of its own a click shows the text instead of opening a session; a need's card says it under its title */
   ended?: Hosted;
 }
 
@@ -232,7 +232,8 @@ export function ActionRow({ action: a, cockpit, hosted, label, onSession, onPlac
   const needKey = a.need && a.by ? `${a.by}/${a.id}` : undefined;
   // In the list a row opens the session it is about: where the answer goes, else who asked
   const opens = (at ?? publisher)?.hosted;
-  const ended = inList?.ended;
+  const ended = a.derived ? inList?.ended : undefined;
+  const left = a.derived ? undefined : inList?.ended;
   const name = ended ? label(ended) : (at ?? publisher)?.name;
   const heading = <>{name && <span className="nl-session">{name}</span>} <strong>{a.title}</strong></>;
   return (
@@ -256,6 +257,7 @@ export function ActionRow({ action: a, cockpit, hosted, label, onSession, onPlac
       </div>
       {a.derived && a.detail && <p className={ended && !explain ? 'ck-fact nl-cut' : 'ck-fact'}>{a.derived === 'wait' ? 'It registered: ' : ''}{a.detail}</p>}
       {a.where?.session && heldSince && <p className="ck-buttons"><Button variant="ghost" size="xs" wrap className="ck-do quiet" disabled={busy} onClick={clearHold}>Clear hold for empty input</Button></p>}
+      {left && <p className="ck-fact">{label(left)} ended with this report open: {markText(left.harness?.attention?.text ?? '')}</p>}
       {!a.derived && a.live?.report && <p className="ck-fact">{at ? at.name : 'The session'} reported: {a.live.report.text}</p>}
       {!a.derived && a.live?.waits?.map(w => <p key={w.id} className="ck-fact">{at ? at.name : 'The session'} waits for you, past its time. It registered: {w.on}</p>)}
       {a.why && <p>{a.why}</p>}
@@ -285,7 +287,7 @@ export function ActionRow({ action: a, cockpit, hosted, label, onSession, onPlac
           ) : (
             <>
               <ul className="ck-options" aria-label="Options">{a.options.map(o => <li key={o}>{o}{o === a.recommended ? ' (recommended by its publisher)' : ''}</li>)}</ul>
-              <p className="ck-source">{a.unclickable?.includes('options') ? 'No buttons: an option holds characters that are not placed by a click.' : !awaits ? 'No buttons: this is behind what happened since.' : a.live?.prompt ? `No buttons while ${at ? at.name : 'that session'} asks at a prompt: answer it there first.` : 'No buttons: the session to answer in does not run.'} Answer in {choiceBox ? choiceBox.name : 'the publishing session'} yourself.</p>
+              <p className="ck-source">{a.unclickable?.includes('options') ? 'No buttons: an option holds characters that are not placed by a click.' : a.sessionEnded ? 'No buttons: the session to answer in has ended.' : !awaits ? 'No buttons: this is behind what happened since.' : a.live?.prompt ? `No buttons while ${at ? at.name : 'that session'} asks at a prompt: answer it there first.` : 'No buttons: the session to answer in does not run.'}{!a.sessionEnded && ` Answer in ${choiceBox ? choiceBox.name : 'the publishing session'} yourself.`}</p>
             </>
           )}
         </div>

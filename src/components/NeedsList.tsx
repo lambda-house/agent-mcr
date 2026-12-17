@@ -160,7 +160,7 @@ export default function NeedsList({ list, read, hosted, label, anchor, focus, on
 
   // What stands where. A button names its own row's action, so a click cannot reach another's text; but a read may
   // put another row under the pointer just before the press, and that press was not meant for it
-  const standing = useMemo(() => [read.error ? '!' : '', ...[...needs.map(n => n.action), ...behind].map(a => `${keyOf(a)}:${a.live?.prompt ? 1 : 0}`), ...done.map(h => `${h.id}:${h.harness!.attention!.since}`)].join(' '), [read.error, needs, behind, done]);
+  const standing = useMemo(() => [read.error ? '!' : '', ...[...needs, ...behind.map((action): Pick<Need, 'action' | 'ended'> => ({ action }))].map(({ action: a, ended }) => `${keyOf(a)}:${a.live?.prompt ? 1 : 0}:${ended ? 1 : 0}`), ...done.map(h => `${h.id}:${h.harness!.attention!.since}`)].join(' '), [read.error, needs, behind, done]);
   const stood = useRef(standing);
   const moved = useRef(0);
   useLayoutEffect(() => { if (stood.current !== standing) { stood.current = standing; moved.current = Date.now(); } }, [standing]);
@@ -177,8 +177,9 @@ export default function NeedsList({ list, read, hosted, label, anchor, focus, on
       .finally(() => { if (alive.current) setBusy(false); });
   };
 
-  const { shown, folded } = foldRows(needs.map(n => n.action), unfolded);
-  const of = new Map(needs.map(n => [n.action, n]));
+  // A card that holds an ended session's report never folds away, as no row of the harness's own does
+  const { shown, folded } = foldRows(needs.filter(n => !n.ended).map(n => n.action), unfolded);
+  const open = new Set(shown);
   const row = (a: CockpitAction, n?: Need) => (
     <ActionRow key={keyOf(a)} action={a} cockpit={cockpit} hosted={hosted} label={label} onSession={onOpen} onPlaced={onPlaced} target={target?.key ?? null} inList={n}>
       {n?.ended && <p className="ck-buttons"><Button variant="ghost" size="xs" wrap className="ck-do quiet" disabled={busy} onClick={() => seen([n.ended!])}>Mark as seen</Button></p>}
@@ -192,7 +193,7 @@ export default function NeedsList({ list, read, hosted, label, anchor, focus, on
       <section aria-label="Needs you">
         <h3>Needs you{needs.length > 0 && ` · ${needs.length}`}</h3>
         {!needs.length && !read.error && <p className="ck-empty">{read.cockpit ? 'Nothing needs you.' : 'Reading…'}</p>}
-        <ul className="ck-actions">{shown.map(a => row(a, of.get(a)))}</ul>
+        <ul className="ck-actions">{needs.filter(n => n.ended || open.has(n.action)).map(n => row(n.action, n))}</ul>
         {[...folded].map(([by, n]) => <Button key={by} variant="ghost" size="xs" wrap className="ck-do quiet ck-more" onClick={() => unfold(by)}>{n} more from {named(by, cockpit, hosted, label).name}</Button>)}
       </section>
       {behind.length > 0 && <section aria-label="Answered or ended since">

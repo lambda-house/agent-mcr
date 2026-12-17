@@ -30,14 +30,14 @@ export function actionWord(a: CockpitAction): ActionWord {
 export interface Need {
   action: CockpitAction;
   word: ActionWord;
-  /** The ended session whose open report this is: its text is shown, and nothing can be answered there */
+  /** The ended session whose open report this row holds: a row of its own, or the card of the need that asks the same */
   ended?: Hosted;
 }
 
 export interface NeedsList {
   /** Waits for the operator, in the order of `needsYouRows`. The button counts exactly these. */
   needs: Need[];
-  /** Published, but behind what happened since (`stillAwaits`): shown apart, never counted */
+  /** Published, but behind what happened since (`stillAwaits`), and without an unseen report: shown apart, never counted */
   behind: CockpitAction[];
   /** Sessions with a done report or a plain notice, newest first */
   done: Hosted[];
@@ -45,6 +45,18 @@ export interface NeedsList {
 
 /** The report's own words: the mark carries "Needs you: " before them, which the list's heading says already. */
 export const markText = (text: string) => text.replace(/^(Needs you|Done): /, '');
+
+/**
+ * The published card that asks what an ended session's open report asks, or
+ * none. Its own, and in the same words: a need asked with a report carries the
+ * report's text as its question. Any other card is another question, and its
+ * report keeps a row of its own, or one of the two would go unread.
+ */
+function cardOf(h: Hosted, published: CockpitAction[]): CockpitAction | undefined {
+  const text = markText(h.harness!.attention!.text).trim();
+  const same = published.filter(a => (a.by === h.id || (a.by === ROOT_PART && isSupervisor(h))) && !a.derived && a.title.trim() === text);
+  return same.find(a => a.live?.reportOpen) ?? same[0];
+}
 
 export function needsList(cockpit: Cockpit | null, hosted: Hosted[]): NeedsList {
   const root = hosted.find(h => !h.exit && isSupervisor(h))?.id;
@@ -54,15 +66,19 @@ export function needsList(cockpit: Cockpit | null, hosted: Hosted[]): NeedsList 
   // Whose state the harness has put into a row already: that session's own mark says the same once more
   const seen = new Set(published.filter(a => harnessSaw(a) && stillAwaits(a)).map(about));
 
-  const ended = new Map<string, Hosted>();
+  const ended = new Map<CockpitAction, Hosted>();
+  // An ended session's report and the card that asks the same: one row, at the place of the first of the two
+  const card = new Map<CockpitAction, CockpitAction>();
   const marks: CockpitAction[] = [];
   for (const h of hosted) {
     if (attentionLevel(h) !== 'act') continue;
     const { kind, report, since, text, untaken } = h.harness!.attention!;
     if (h.exit) {
-      const id = `report:${h.id}:${since}`;
-      ended.set(id, h);
-      marks.push({ id, title: 'It ended with an open report for you', kind: 'report', derived: 'report', where: { session: h.id }, since, detail: markText(text) });
+      const row: CockpitAction = { id: `report:${h.id}:${since}`, title: 'It ended with an open report for you', kind: 'report', derived: 'report', where: { session: h.id }, since, detail: markText(text) };
+      const same = cardOf(h, published.filter(a => !ended.has(a)));
+      if (same) card.set(row, same);
+      ended.set(same ?? row, h);
+      marks.push(row);
       continue;
     }
     // The cockpit has a running session's prompt and report, also cited by what it published. Without a read the mark is all there is
@@ -78,10 +94,12 @@ export function needsList(cockpit: Cockpit | null, hosted: Hosted[]): NeedsList 
     const mark = a.derived === 'prompt' && !a.detail ? byId.get(about(a) ?? '')?.harness?.attention : null;
     return mark?.kind === 'permission' ? { ...a, detail: mark.text } : a;
   };
-  const ranked = needsYouRows({ actions: [...published, ...marks] } as Cockpit);
+  const ranked = [...new Set(needsYouRows({ actions: [...published, ...marks] } as Cockpit).map(a => card.get(a) ?? a))];
+  // A card that is behind still waits for the operator while it holds a report that was not seen
+  const waits = (a: CockpitAction) => stillAwaits(a) || ended.has(a);
   return {
-    needs: ranked.filter(stillAwaits).map(a => ({ action: reason(a), word: actionWord(a), ...(ended.has(a.id) ? { ended: ended.get(a.id) } : {}) })),
-    behind: ranked.filter(a => !stillAwaits(a)),
+    needs: ranked.filter(waits).map(a => ({ action: reason(a), word: actionWord(a), ...(ended.has(a) ? { ended: ended.get(a) } : {}) })),
+    behind: ranked.filter(a => !waits(a)),
     done: hosted.filter(h => attentionLevel(h) === 'notice').sort((a, b) => b.harness!.attention!.since - a.harness!.attention!.since || a.id.localeCompare(b.id)),
   };
 }
