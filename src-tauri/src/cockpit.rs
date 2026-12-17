@@ -3413,10 +3413,16 @@ mod tests {
     #[test]
     fn a_link_on_a_jira_site_of_the_setting_is_known_unless_its_path_is_guarded() {
         use crate::reference_links::{Jira, Kind, Repo, Settings};
+        // Absolute on the system the test runs on: `validate` refuses the whole setting otherwise
+        let folder = if cfg!(windows) { "C:\\work" } else { "/work" };
+        // A setting meant to be good is one, or every "not known" below would pass for the wrong reason
         let sites = |sites: &[&str]| -> Result<Settings, String> {
             let jira = sites.iter().enumerate().map(|(i, site)| Jira { site: site.to_string(), projects: vec![format!("P{i}")] }).collect();
-            let settings = Settings { jira, repos: vec![Repo { folder: "/work".into(), kind: Kind::Gitlab, url: "https://gitlab.example.com/team/app".into() }] };
-            settings.validate().map(|()| settings)
+            let settings = Settings { jira, repos: vec![Repo { folder: folder.into(), kind: Kind::Gitlab, url: "https://gitlab.example.com/team/app".into() }] };
+            if let Err(why) = settings.validate() {
+                panic!("the setting with {sites:?} is refused: {why}");
+            }
+            Ok(settings)
         };
         let known = |settings: &Result<Settings, String>, address: &str| on_sites(web_link(address).unwrap(), settings).known;
         let cloud = sites(&["https://acme.atlassian.net"]);
