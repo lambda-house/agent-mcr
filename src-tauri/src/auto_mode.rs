@@ -398,6 +398,8 @@ mod tests {
         fs::create_dir(&outside).unwrap();
         fs::write(home.join(CONFIG), br#"{"roots":["~/work"],"allowedMcpServers":["atlassian","Home-2_b"]}"#).unwrap();
 
+        // The seed has no SRE role (MCR-25); this person saved theirs
+        crate::roles::save(&home, crate::roles::SAVED_BEFORE).unwrap();
         let lead = crate::profiles::choose(&home, "lead@claude-opus").unwrap();
         let implementer = crate::profiles::choose(&home, "implementer@claude-opus").unwrap();
         let (executor, _) = crate::profiles::lower_of(&implementer, &lead.profile).unwrap();

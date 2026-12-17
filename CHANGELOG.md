@@ -35,6 +35,12 @@
 - **Install and open this version first, then add the key.** The old service runs on until you open the new app, and an earlier version refuses a file with a key it does not know, the roots included: new Claude Code sessions then do not start in any folder, and Codex sessions start without what the root gives them. Before you go back to an earlier version, take the key out.
 - A name that is not valid refuses the whole file in the same way, and so does one that contains `supervisor` or is a server of Agent MCR's own (MCR-25).
 
+### The roles the app brings
+
+- The built-in roles no longer name things only the makers of Agent MCR have: the skills `main-line`, `discovered-work` and `close-out`, the MCP servers `atlassian` and `kubernetes`, and the reservations `mac-gate` and `mermaid`. The SRE role is no longer built in. The other eight roles start with the same model, mode and permissions as before (MCR-25).
+- **If you use the roles as they are and never saved them, save them before you install this version:** open Settings → Roles and press **Save**. That writes `roles.yaml`, and this version leaves a saved file as it is, the SRE role included. The tab says "Not saved yet" while there is no file.
+- Without a saved file, the SRE role and those names are gone after the update. A session that runs as SRE keeps its role when you restart it; only a Supervisor's restart that asks for the role as it is now is refused. You can add a role with the rules `sre` yourself in Settings → Roles.
+
 ### Codex approval review under an auto-mode root
 
 - In a configured auto-mode root such as `~/work`, eligible Codex sessions start with automatic approval review. Codex can review a request to read a remote Git ref on your behalf. The workspace sandbox and its network rules still apply. The session row in Live shows its launch mode and the reason when the harness requests operator review.
