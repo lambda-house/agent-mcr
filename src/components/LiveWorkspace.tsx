@@ -1514,7 +1514,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
             {supervisorSummary && <small className="hs-status" title={supervisorSummary.full || undefined}>{supervisorSummary.lead && <span className="hs-lead">{supervisorSummary.lead}</span>}{supervisorSummary.text && <span>{supervisorSummary.text}</span>}</small>}
           </span>
         </button>
-        {supervisionOn && <span className="hs-actions">
+        {supervisionOn && <span className="hs-actions hs-supervisor-settings">
           <button type="button" aria-label="Customise Supervisor role" title="Customise Supervisor role in Settings → Roles"
             onClick={() => useStore.getState().setSettingsOpen(true, 'supervisor')}><Settings size={15} aria-hidden="true"/></button>
         </span>}

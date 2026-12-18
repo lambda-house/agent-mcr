@@ -114,6 +114,8 @@
 .hs-subs .hs-item-text strong { font-weight: 500; font-size: 11px; }
 .hs-subs li:not(.active) .hs-item-text strong { color: var(--text-muted); }
 .hs-actions { display: flex; flex: 0 0 auto; padding-right: 4px; opacity: 0.45; transition: opacity .12s ease; }
+.hs-supervisor-settings { opacity: 1; }
+.session-cockpit .hs-supervisor-settings > button { min-width: 28px; min-height: 28px; }
 .hs-list li:hover .hs-actions, .hs-list li.selected .hs-actions, .hs-supervisor:hover .hs-actions, .hs-actions:focus-within { opacity: 1; }
 .hs-supervisor-open strong .hs-dot { display: inline-block; margin: 0 0 1px 7px; }
 /* A session's row: its words on the left, its meters in one fixed column on the right, so they line up down the list.
