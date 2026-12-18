@@ -54,8 +54,13 @@ impl Store {
 
 // A missing table, a stale PID, or an unreadable descendant cannot prove
 // that the member is quiet. Require a fresh sample even if Live cached [].
+fn readable(command: &str) -> bool {
+    // When arguments cannot be read, ps can show only (name) or [name].
+    !command.trim().is_empty() && !command.trim_start().starts_with(['(', '['])
+}
+
 fn quiet_tree(table: &[Process], root: i32) -> bool {
-    if root <= 0 || !table.iter().any(|p| p.pid == root && !p.command.trim().is_empty()) {
+    if root <= 0 || !table.iter().any(|p| p.pid == root && readable(&p.command)) {
         return false;
     }
     let mut seen = std::collections::BTreeSet::from([root]);
@@ -63,8 +68,8 @@ fn quiet_tree(table: &[Process], root: i32) -> bool {
     while let Some(parent) = pending.pop() {
         for child in table.iter().filter(|p| p.parent == parent) {
             if !seen.insert(child.pid)
-                || child.command.trim().is_empty()
-                || crate::harness::shell_kind(&child.command).is_some()
+                || !readable(&child.command)
+                || crate::harness::shell_kind(child.command.trim_start().trim_start_matches('-')).is_some()
             {
                 return false;
             }
@@ -227,7 +232,7 @@ mod tests {
         let mut busy = row.clone();
         busy["shells"] = json!([{}]);
         assert!(!matches(&busy, table));
-        for cmd in ["", "/bin/sh -c build", "cmd.exe /c build", "pwsh.exe"] {
+        for cmd in ["", "(bash)", "[bash]", "-zsh", "/bin/sh -c build", "cmd.exe /c build", "pwsh.exe"] {
             assert!(!matches(&row, &[root.clone(), process(11, 10, "helper"), process(12, 11, cmd)]));
         }
     }

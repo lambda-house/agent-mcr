@@ -1197,23 +1197,23 @@ mod tests {
                 .iter()
                 .any(|row| row["id"] == validator && row["exit"].is_null())
         };
+        let quiet = || vec![super::super::Process { pid: 123456789, command: "claude".into(), ..Default::default() }];
+        h.close_units_with(runner::now_ms() + 6000, quiet);
+        assert!(still_live()); // runner has not supplied a PID
+        h.runner(json!({"op":"test-pid","id":validator,"pid":123456789})).unwrap();
         h.close_finished_units();
         assert!(still_live());
         h.control(&json!({"op":"operator_input","id":validator,"draft":false}))
             .unwrap();
         assert!(lock(&h.store).sessions[validator].unit_handoff.is_none());
-        h.close_units_at(runner::now_ms() + 6000);
+        h.close_units_with(runner::now_ms() + 6000, quiet);
         assert!(still_live());
         h.hook(validator, "UserPromptSubmit", &json!({}));
         finish();
         h.update(|s| s.sessions.get_mut(validator).unwrap().draft = true);
-        h.close_units_at(runner::now_ms() + 6000);
+        h.close_units_with(runner::now_ms() + 6000, quiet);
         assert!(still_live());
         h.update(|s| s.sessions.get_mut(validator).unwrap().draft = false);
-        let quiet = || vec![super::super::Process { pid: 123456789, command: "claude".into(), ..Default::default() }];
-        h.close_units_with(runner::now_ms() + 6000, quiet);
-        assert!(still_live()); // runner has not supplied a PID
-        h.runner(json!({"op":"test-pid","id":validator,"pid":123456789})).unwrap();
         h.close_units_with(runner::now_ms() + 6000, Vec::new);
         assert!(still_live()); // unavailable process table
         h.close_units_with(runner::now_ms() + 6000, quiet);
