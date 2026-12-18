@@ -8,7 +8,7 @@ Related [typing holds](typing-holds.md), [sequence numbers](sequence-numbers.md)
 
 ## Experimental Feature Delivery
 
-Confirm opt-in, charter and launches natively. Reconnect clears consent, edits void approval. Vault history preserves limits. Replacement leads inherit active engineers. Only live engineers count. Missing launches block until verified or closed by the operator. Every validator attempt spends a round. Pinned roles and skills grant no delivery rights. No SHA attestation or verdict automation. Conversation hashes bar resume. Final done closes idle members, lead last. Opt-out blocks launches but existing members still close.
+Native consent covers opt-in, charter and launches. Reconnect clears consent, edits void approval. Revoke on damage blocks the project. Restore only a receipt-matching backup with fresh consent required. Replacement leads inherit live engineers. Missing launches need verification or closure. Every validator attempt counts. No delivery rights, SHA attestation or automatic verdicts. Conversation hashes bar resume. Final done closes idle members, lead last, even after opt-out.
 
 ## Hooks and state
 

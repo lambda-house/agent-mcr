@@ -16,7 +16,8 @@ interface Status {
   limitations: string[];
   runs: Run[];
 }
-type Action = 'status' | 'optIn' | 'revoke' | 'approve' | 'start' | 'engineer' | 'validate' | 'replaceLead' | 'replaceValidator' | 'reconcile' | 'closeMissing';
+interface Recovery { digest: string; backup: string }
+type Action = 'recover' | 'status' | 'optIn' | 'revoke' | 'approve' | 'start' | 'engineer' | 'validate' | 'replaceLead' | 'replaceValidator' | 'reconcile' | 'closeMissing';
 
 const fields = { project: 'Work project', base: 'Base branch', localBuild: 'Local build', ciEnvironment: 'CI environment' };
 
@@ -28,7 +29,8 @@ export default function UnitProject({ revision, busy }: { revision: string; busy
   const [head, setHead] = useState('');
   const [status, setStatus] = useState<Status>();
   const [pending, setPending] = useState(false);
-  const [revoked, setRevoked] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [recovery, setRecovery] = useState<Recovery>();
   const [error, setError] = useIncidentState('units.project.failed', '');
   const ready = status?.optedIn && status.approved && !status.blockers.length;
   const latest = new Map<string, Run>();
@@ -38,11 +40,11 @@ export default function UnitProject({ revision, busy }: { revision: string; busy
     if (!run.confirmed && !run.closed) uncertain.add(run.runId);
   }
   const update = (patch: Partial<typeof binding>) => {
-    setStatus(undefined); setRevoked(false); setError(''); setBinding({ ...binding, ...patch });
+    setStatus(undefined); setRecovery(undefined); setNotice(''); setError(''); setBinding({ ...binding, ...patch });
   };
   const perform = async (action: Action | 'choose', run?: Run) => {
     if (busy || pending) return;
-    setRevoked(false); setPending(true); setError('');
+    setNotice(''); setPending(true); setError('');
     try {
       if (action === 'choose') {
         const repository = await pickDirectory();
@@ -51,12 +53,16 @@ export default function UnitProject({ revision, busy }: { revision: string; busy
       }
       const request = { ...binding, revision, action, runId: run?.runId,
         target: ['replaceLead', 'replaceValidator', 'reconcile', 'closeMissing'].includes(action) ? run?.session : undefined,
-        digest: action === 'status' ? undefined : status?.digest,
+        digest: action === 'recover' ? recovery?.digest : action === 'status' ? undefined : status?.digest,
         issue: action === 'start' ? issue : undefined,
         head: action === 'validate' ? head : action === 'replaceValidator' ? run?.head : undefined };
-      const next = await invoke<Status>('unit_runtime', { request });
+      const next = await invoke<Status | { revision: string; recovery: Recovery } | { revision: string; restored: true }>('unit_runtime', { request });
       if (next.revision !== revision) throw new Error('The saved preset changed. Reopen Units.');
-      if (action === 'revoke') { setStatus(undefined); setRevoked(true); }
+      setStatus(undefined);
+      setRecovery(undefined);
+      if ('recovery' in next) setRecovery(next.recovery);
+      else if ('restored' in next) setNotice('History restored. Check the project and opt in again before approving the charter.');
+      else if (action === 'revoke') setNotice('Project opt-in revoked.');
       else setStatus(next);
     } catch (reason) { setStatus(undefined); setError(String(reason)); }
     finally { setPending(false); }
@@ -71,8 +77,13 @@ export default function UnitProject({ revision, busy }: { revision: string; busy
         <input value={binding[field as keyof typeof fields]} onChange={e => update({ [field]: e.target.value })}/>
       </label>)}
       <Button disabled={Object.values(binding).some(v => !v.trim())} onClick={() => void perform('status')}>Check project</Button>
-      {(status?.optedIn || error) && <Button onClick={() => void perform('revoke')}>Revoke opt-in…</Button>}
-      {revoked && <p>Project opt-in revoked.</p>}
+      {!recovery && (status?.optedIn || error) && <Button onClick={() => void perform('revoke')}>Revoke opt-in…</Button>}
+      {notice && <p role="status">{notice}</p>}
+      {recovery && <div>
+        <p>Project opt-in revoked. Restore the verified backup to keep all runs and review counts. You must opt in and approve again.</p>
+        <p>If the local backup is unavailable, place an exact copy of the last saved history in the Agent MCR config folder as <code style={{ overflowWrap: 'anywhere' }}>{recovery.backup}</code>. Keep the original file.</p>
+        <Button onClick={() => void perform('recover')}>Restore verified history…</Button>
+      </div>}
       {status && <>
         <p>Project charter <code>{status.digest}</code></p>
         <p>{status.optedIn ? 'Project opted in' : 'Opt-in required'} · {status.approved ? 'Charter approved' : 'Approval required'}</p>
