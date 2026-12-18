@@ -430,9 +430,16 @@ pub fn should_ignore_event_path(
     raw_plugins_dir: &Path,
     event_path: &Path,
 ) -> bool {
-    if event_path.starts_with(raw_plugins_dir)
-        || canon_plugins_dir.is_some_and(|p| event_path.starts_with(p))
-    {
+    // A linked folder can contain the app's config directory. FSEvents
+    // may deliver our own link save after the watcher has registered.
+    let generated = |plugins: &Path| {
+        event_path.starts_with(plugins)
+            || (event_path.parent() == plugins.parent()
+                && event_path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    matches!(n, FILE | crate::ui_plugins::APPROVALS_FILE)
+                }))
+    };
+    if generated(raw_plugins_dir) || canon_plugins_dir.is_some_and(generated) {
         return true;
     }
     let Ok(rel) = event_path
@@ -1402,8 +1409,8 @@ impl PluginLinkManager {
     }
 }
 
-/// The only code that touches linked source folders, on threads of its own:
-/// a call on a share that went away may never return.
+/// Run source checks and watcher registration on dedicated threads.
+/// A call on a disconnected share may never return.
 #[derive(Clone)]
 struct SourceChecker {
     state: SharedState,
@@ -2179,6 +2186,22 @@ mod tests {
             Path::new(&standalone_defaults.build_cwd),
             dunce::canonicalize(&standalone).unwrap().as_path()
         );
+    }
+
+    #[test]
+    fn saving_links_or_approvals_inside_a_source_tree_is_not_an_edit() {
+        let canon = Path::new("/private/repo");
+        let raw = Path::new("/repo");
+        let ignore = |path: &Path| should_ignore_event_path(
+            canon, raw, Some(&canon.join("cfg/plugins")), &raw.join("cfg/plugins"), path,
+        );
+        for root in [raw, canon] {
+            for file in [FILE, crate::ui_plugins::APPROVALS_FILE] {
+                assert!(ignore(&root.join("cfg").join(file)));
+                assert!(!ignore(&root.join("src").join(file)));
+            }
+            assert!(!ignore(&root.join("cfg/index.ts")));
+        }
     }
 
     #[test]

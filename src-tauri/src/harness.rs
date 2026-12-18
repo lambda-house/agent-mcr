@@ -15241,6 +15241,8 @@ mod tests {
         use crate::plugin_links::{stall, PluginLink, PluginLinksFile};
         for step in [stall::Step::Check, stall::Step::Watch] {
             let dir = crate::ipc::test_socket_dir(&format!("mcr610-{}", runner::random_id()));
+            // Create the service directory with its protected ACL before adding fixtures.
+            ipc::private_dir(&dir).unwrap();
             let src = dir.join("share");
             std::fs::create_dir_all(&src).unwrap();
             let link = PluginLink { id: "share".into(), source_dir: src.display().to_string(), build_command: "echo ok".into(), build_cwd: src.display().to_string() };
