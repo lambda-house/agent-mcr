@@ -111,7 +111,31 @@ it('shows the Codex launch permissions and reviewer reason in Live', async () =>
   const effectiveMode = 'workspace-write + unix sockets · automatic approval review (root ~/work)';
   const session = hosted({ harness: { ...base.harness!, profile: 'codex', effectiveMode } });
   await act(async () => root.render(<HostedRow hosted={session} label="Codex"/>));
-  expect(host.querySelector('small[title^="Permissions at launch"]')?.textContent).toBe(effectiveMode);
+  const group = host.querySelector('.hs-permissions')!;
+  expect(group.getAttribute('aria-label')).toBe('Permissions at launch · ' + effectiveMode);
+  expect([...group.children].map(c => c.getAttribute('title')?.split('\n')[0])).toEqual([
+    'Workspace write access', 'Unix sockets enabled', 'Automatic approval review',
+  ]);
+  expect(group.closest('.hs-meters')).toBeTruthy();
+  expect(host.querySelector('.hs-permission-detail')?.textContent).toContain(effectiveMode);
+  expect(host.querySelector('[tabindex], button, a')).toBeNull();
   await act(async () => root.render(<HostedRow hosted={hosted({ harness: { ...base.harness!, effectiveMode: 'acceptEdits (adapter default)' } })} label="Claude"/>));
-  expect(host.querySelector('small[title^="Permissions at launch"]')).toBeNull();
+  expect(host.querySelector('.hs-permissions')).toBeNull();
+});
+
+it('keeps the folder and permission icons together without inferring access from the reason', async () => {
+  const render = (effectiveMode: string, ended = false) => act(async () => root.render(
+    <HostedRow hosted={hosted({ harness: { ...hosted().harness!, profile: 'codex', effectiveMode },
+      exit: ended ? { at: now, code: 0, signal: null } : null })} label="Codex" under={<small>folder</small>}/>));
+  await render('workspace-write · operator review requested (root ~/work + ports, unix sockets refused: policy refused)');
+  const hints = () => [...host.querySelectorAll('.hs-permissions > span')].map(e => e.getAttribute('title')?.split('\n')[0]);
+  expect(hints()).toEqual(['Workspace write access', 'Operator review requested', 'Launch restriction']);
+  expect(host.querySelector('.hs-permission-line > small')?.textContent).toBe('folder');
+  await render('workspace-write + unix sockets + ports (root ~/work)');
+  expect(hints()).toHaveLength(3);
+  expect(hints()[2]).toContain('TCP');
+  await render('read-only (profile)');
+  expect(hints()).toEqual(['Read-only access']);
+  await render('read-only (profile)', true);
+  expect(hints()).toEqual([]);
 });
