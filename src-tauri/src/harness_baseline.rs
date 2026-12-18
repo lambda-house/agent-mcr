@@ -94,6 +94,9 @@ fn row(profile: &str, state: &str) -> Tracked {
 fn trace(dir: &Path) -> Vec<Value> {
     let h = Harness::open(dir);
     *lock(&h.typed) = Some(Vec::new());
+    for id in ["a", "b"] {
+        lock(&h.shown).insert(id.into(), super::tests::claude_idle_screen());
+    }
     let mut t = Trace { h, dir: dir.to_path_buf(), steps: Vec::new(), ids: BTreeMap::new() };
     t.h.update(|s| {
         s.sessions.insert("a".into(), row("claude", "starting"));
@@ -104,7 +107,15 @@ fn trace(dir: &Path) -> Vec<Value> {
     t.hook("a", "SessionStart", json!({"source": "startup"}));
     t.hook("a", "UserPromptSubmit", json!({"prompt": "go"}));
     t.hook("a", "Notification", json!({"notification_type": "permission_prompt", "message": "Claude needs your permission to use Bash"}));
-    t.hook("a", "PostToolUse", json!({"tool_name": "Bash"}));
+    // MCR-539: this step now includes the proof of an empty composer.
+    // Keep the original write count by recording both in the same update.
+    let ret = t.h.update(|s| {
+        let ret = apply_hook(s, "a", "PostToolUse", &json!({"tool_name": "Bash"}));
+        let mark = super::prompt_mark(&s.sessions["a"]).unwrap().clone();
+        super::finish_claude_prompt(s, "a", &mark);
+        ret
+    });
+    t.record("a PostToolUse", json!(ret));
     t.hook("a", "Stop", json!({"last_assistant_message": "done"}));
     t.hook("a", "Stop", json!({}));
     t.hook("q", "SessionStart", json!({"source": "startup"}));

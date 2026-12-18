@@ -1239,6 +1239,28 @@ fn claude_input_box_with_text(screen: &str) -> bool {
     !text.is_empty() && !menu && at >= 1 && named_rule(lines[at - 1]) && low - at <= 8 && !lines[at + 1..low].iter().any(|l| named_rule(l))
 }
 
+/// After a bracketed paste, require the composer frame and the submitted
+/// words (allow terminal line wrapping), or Claude's collapsed paste label.
+/// A generic draft or a highlighted choice cannot authorize Enter.
+pub(crate) fn claude_paste_visible(screen: &str, sent: &str) -> bool {
+    if !claude_input_box_with_text(screen) {
+        return false;
+    }
+    let Some((_, tail)) = screen.rsplit_once("\n❯") else { return false };
+    let Some((body, _)) = tail.rsplit_once("\n────────────────────") else { return false };
+    let body = body.trim();
+    let words = |s: &str| s.chars().filter(|c| !c.is_whitespace() && *c != '\x1b').collect::<String>();
+    if !body.is_empty() && words(body) == words(sent) {
+        return true;
+    }
+    let Some(label) = body.strip_prefix("[Pasted text #").and_then(|s| s.strip_suffix(']')) else { return false };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    match label.split_once(" +") {
+        None => digits(label),
+        Some((id, count)) => digits(id) && count.strip_suffix(" lines").is_some_and(digits),
+    }
+}
+
 /// The main checkout of a linked worktree, from its `.git` file: the
 /// folder holding the common git folder its `gitdir` names (through
 /// `commondir`, as git reads it). None for a `.git` file of another kind (a
@@ -3174,6 +3196,20 @@ mod tests {
             assert!(!line.contains("env -i") && !line.contains("/h/e") && !line.contains("--setting-sources"), "{}: {line}", a.id());
             assert!(a.env(&l).iter().all(|(_, v)| !v.contains("/h/e")), "{}", a.id());
         }
+    }
+
+    #[test]
+    fn claude_enter_needs_the_paste_in_a_bottom_frame() {
+        let rule = "─".repeat(80);
+        let frame = |body: &str| format!("{rule}\n❯ {body}\n{rule}\nmode\n");
+        assert!(claude_paste_visible(&frame("run the\n  tests"), "run the tests"));
+        assert!(claude_paste_visible(&frame("[Pasted text #2 +12 lines]"), &"check\n".repeat(12)));
+        for body in ["", "another draft", "1. Yes", "[Pasted text #x]", "[Pasted text #1] extra"] {
+            assert!(!claude_paste_visible(&frame(body), "run the tests"), "{body}");
+        }
+        assert!(!claude_paste_visible(&frame("1. Yes"), "1. Yes"));
+        assert!(!claude_paste_visible(&format!("{}❯ 1. Yes\n", frame("run")), "run"));
+        assert!(!claude_paste_visible("❯ run", "run"));
     }
 
     #[test]

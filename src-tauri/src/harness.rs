@@ -5540,6 +5540,22 @@ fn flag(args: &Value, name: &str) -> Result<bool, String> {
     }
 }
 
+/// Recheck the same permission after reading the screen outside the store lock.
+/// Return true if queued work can run again.
+fn finish_claude_prompt(s: &mut Store, id: &str, mark: &Attention) -> bool {
+    let Some(t) = s.sessions.get_mut(id) else { return false };
+    if t.state != "waiting" || prompt_mark(t) != Some(mark) || !t.child_asks.is_empty() {
+        return false;
+    }
+    let was = match mark.was.as_str() {
+        "idle" | "starting" | "working" | "unknown" => mark.was.as_str(),
+        _ => "working",
+    };
+    drop_prompt(t, None);
+    s.set_state_as(id, was, seq::Source::Screen);
+    was == "idle"
+}
+
 /// What a hook event does to a session. Returns true when the session became
 /// ready for its next queued task.
 fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) -> bool {
@@ -5900,8 +5916,13 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
     // While Codex's title asks, a tool that ran can be another one, beside the
     // prompt: the mark stays until the title stops or `look` finds no prompt
     // on the screen (MCR-187)
+    // Claude's permission notification carries no call id. A foreground read
+    // or even Stop can run beside a background approval (MCR-539). Remember
+    // the new foreground state behind the mark until the composer returns.
+    let claude_waits = adapter(&tracked.profile).id() == "claude"
+        && prompt_mark(tracked).is_some_and(|a| !a.child && !a.guess && !a.plan);
     let beside = tracked.attention.as_mut().filter(|a| event == "PostToolUse" && payload["title-asks"] == true && a.kind == "permission" && a.report.is_none());
-    let asked_since = asked_since || beside.is_some();
+    let asked_since = asked_since || beside.is_some() || claude_waits;
     if let Some(mark) = beside {
         (mark.ahead, mark.tool_ran) = (true, Some(now_ms()));
     }
@@ -5911,6 +5932,11 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
             // A new process has none of the old one's subagents, nor their dialogs
             if payload["source"].as_str() == Some("startup") {
                 tracked.child_asks.clear();
+            }
+            if claude_waits {
+                let busy = store.tasks.values().any(|t| t.session == session && t.state == "working");
+                store.moved_to(session, if busy { "working" } else { "idle" }, seq::Source::Start, true);
+                return false;
             }
             if asked_since {
                 return false;
@@ -5970,7 +5996,12 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
                 let plan = tracked.attention.as_ref().is_some_and(|a| a.kind == "permission" && a.plan) && payload["message"].as_str().is_some_and(names_plan);
                 let message = if plan { PLAN_ASKS.into() } else { said.unwrap_or_else(|| "The agent is waiting for your answer".into()) };
                 keep_behind_prompt(tracked, &open);
-                tracked.attention = Some(Attention { kind: "permission".into(), text: message, since: now_ms(), plan, ..Attention::default() });
+                let was = if adapter(&tracked.profile).id() == "claude" {
+                    prompt_mark(tracked).map_or_else(|| tracked.state.clone(), |a| a.was.clone())
+                } else {
+                    String::new()
+                };
+                tracked.attention = Some(Attention { kind: "permission".into(), text: message, since: now_ms(), plan, was, ..Attention::default() });
                 tracked.tags.mark = Some(seq::Source::Dialog);
                 store.set_state_as(session, "waiting", seq::Source::Dialog);
             }
@@ -8552,6 +8583,10 @@ impl Harness {
         // scrollback. Any other program says so on its screen: without a
         // whole screen nothing is typed (MCR-362), not even unbracketed
         let agent = lock(&self.store).sessions.get(session).is_some_and(|t| adapter(&t.profile).is_agent());
+        let claude = self.is_claude(session);
+        if claude && !matches!(self.input_box(session), BoxSeen::Ready) {
+            return Err(PROMPT_LINE.into());
+        }
         let bracketed = agent || wants_bracketed_paste(&self.snapshot(session)?);
         // An untracked agent's old approval mark was passed over for what its
         // screen showed: that is read again too (MCR-339)
@@ -8589,9 +8624,14 @@ impl Harness {
             // start that answers the Enter at once is not lost (17958, 2), and
             // one during the paste and its delay, which is not this Enter's, takes nothing
             if i == enter {
+                // A dialog can replace the composer after the paste but before
+                // Claude notifies us. Leave the text unsent in that case.
+                let box_missing = claude && !self.screen_now(session, LOOK_LINES).is_ok_and(|views| {
+                    views.iter().all(|view| if i == 0 { adapter("claude").input_box(view) } else { crate::agents::claude_paste_visible(view, text) })
+                });
                 armed = self.update(|s| {
                     let now = now_ms();
-                    let refused = write_refusal(s, session).or_else(|| prompt_refusal(s, session, standing));
+                    let refused = write_refusal(s, session).or_else(|| prompt_refusal(s, session, standing)).or(box_missing.then_some(PROMPT_LINE));
                     let Some(t) = s.sessions.get_mut(session) else { return Ok(None) };
                     // A prompt opened since the text (D6, MCR-339): this Enter
                     // could approve it, and a key that clears the text would
@@ -8641,6 +8681,10 @@ impl Harness {
         written
     }
 
+    fn is_claude(&self, session: &str) -> bool {
+        lock(&self.store).sessions.get(session).is_some_and(|t| adapter(&t.profile).id() == "claude")
+    }
+
     /// Raw input for a session, as `terminal_write` without `submit` sends
     /// it (a key, an Enter). Under the writer's lock, and not while the
     /// operator has an unsent line there: asked with the lock held, because
@@ -8650,9 +8694,10 @@ impl Harness {
         let writer = self.writer(session);
         let _typing = lock(&writer);
         let keys = self.keys_so_far(session)?;
+        let missing_box = self.is_claude(session) && !matches!(self.input_box(session), BoxSeen::Ready);
         let refused = {
             let store = lock(&self.store);
-            write_refusal(&store, session).or_else(|| prompt_refusal(&store, session, None))
+            write_refusal(&store, session).or_else(|| prompt_refusal(&store, session, None)).or(missing_box.then_some(PROMPT_LINE))
         };
         if let Some(why) = refused {
             return Err(why.into());
@@ -8735,6 +8780,15 @@ impl Harness {
     /// its word not here yet), the box is the operator's again: the hold
     /// comes back and nothing is written
     fn type_into(&self, session: &str, data: &str, keys: Option<u64>) -> Result<(), String> {
+        let result = self.write_checked(session, data, keys);
+        #[cfg(test)]
+        if result.is_ok() {
+            tests::echo_in_claude_fixture(self, session, data);
+        }
+        result
+    }
+
+    fn write_checked(&self, session: &str, data: &str, keys: Option<u64>) -> Result<(), String> {
         let held_line = |e: String| if e.contains(runner::INPUT_MOVED) { HELD_LINE.to_string() } else { e };
         // Nothing to write is no input: the runner asks no mark for it, so it spends none (review r11, 4)
         if data.is_empty() {
@@ -9072,7 +9126,7 @@ impl Harness {
         // Before the claim, or the task would go to `working` and back at every
         // tick while the operator types (MCR-170). Asked again before the text
         let takes = (!unproven || at_prompt) && lock(&self.store).takes(session, at_prompt);
-        if takes && self.keys_so_far(session).is_err() {
+        if takes && (self.keys_so_far(session).is_err() || (self.is_claude(session) && !matches!(self.input_box(session), BoxSeen::Ready))) {
             return;
         }
         // The claim, the state and the old mark's end are one step: between
@@ -11405,6 +11459,28 @@ impl Harness {
             (t.profile.clone(), t.hooked, t.own_hooks && !t.codex_auto_review, prompt_mark(t).cloned(), t.state.clone())
         };
         let agent = adapter(&profile);
+        if agent.id() == "claude" && state == "waiting" && output.is_some() {
+            if let Some(mark) = prompt.as_ref().filter(|a| !a.guess && !a.child && !a.plan) {
+                // A failed or partial read is no answer. Bound snapshot traffic
+                // even while a parallel tool is producing terminal output.
+                let now = now_ms();
+                {
+                    let mut tries = lock(&self.look_tried);
+                    if tries.get(id).is_some_and(|at| now.saturating_sub(*at) <= LOOK_AGAIN_MS) {
+                        return;
+                    }
+                    tries.insert(id.into(), now);
+                }
+                if matches!(self.input_box(id), BoxSeen::Ready) {
+                    let idle = self.update(|s| finish_claude_prompt(s, id, mark));
+                    if idle {
+                        self.pump(id);
+                        self.nudge(id);
+                    }
+                }
+                return;
+            }
+        }
         let titled = agent.title_asks(title);
         let unreported = agent.is_agent() && !hooked;
         // Antigravity reports turn hooks via its plugin, but permission dialogs
@@ -16196,6 +16272,7 @@ mod tests {
         }
         h.update(|s| s.set_state(executor, "idle"));
         *lock(&h.typed) = Some(Vec::new());
+        lock(&h.shown).insert(executor.into(), claude_idle_screen());
         let text = "INFRA-243 round 5. Apply the validator's changes.\n\nKeep the full task together.";
         h.agent_tool("lead", "task_assign", &json!({"session": executor, "text": text})).unwrap();
         let writes = typed_so_far(&h);
@@ -18515,6 +18592,7 @@ mod tests {
         });
         let h = Harness::open(&dir);
         *lock(&h.typed) = Some(Vec::new());
+        lock(&h.shown).insert("lead".into(), claude_idle_screen());
         h.update(|s| {
             for id in ["lead", "root"] {
                 s.sessions.insert(id.into(), Tracked { profile: "claude".into(), state: "working".into(), hooked: true, precise: true, ..Tracked::default() });
@@ -18563,6 +18641,7 @@ mod tests {
         assert_eq!(open(&h).1, Some(rid.clone()));
         assert_eq!(shown(&h), listed);
         h.hook("lead", "PostToolUse", &json!({}));
+        h.look("lead", "", Some(now_ms()));
         assert_eq!((open(&h), shown(&h)), (standing, listed));
         // The owner's Enter in the session answers it, also while a prompt
         // stands in front of it: the prompt stays marked, and once it is gone
@@ -18860,8 +18939,12 @@ mod tests {
             assert_eq!((mark.kind.as_str(), mark.text.as_str(), mark.plan, s.sessions["a"].state.as_str()), ("permission", said, false, "waiting"));
             assert_eq!((plans(&s)[0].approved, open(&s, true)), (None, 0));
         }
-        // That prompt is any prompt: the next tool the agent ran answers it
+        // A parallel tool cannot answer the new permission request.
         apply_hook(&mut s, "a", "PostToolUse", &json!({"tool_name": "Bash", "tool_use_id": "toolu_E"}));
+        assert_eq!(s.sessions["a"].state, "waiting");
+        assert_eq!(prompt_mark(&s.sessions["a"]).unwrap().was, "working");
+        let mark = prompt_mark(&s.sessions["a"]).unwrap().clone();
+        assert!(!finish_claude_prompt(&mut s, "a", &mark));
         assert_eq!((s.sessions["a"].state.as_str(), s.sessions["a"].attention.is_none()), ("working", true));
 
         // No plan's text is written to disk: it is the tool's input and may
@@ -19076,6 +19159,10 @@ mod tests {
         assert_eq!(s.sessions["a"].attention.as_ref().unwrap().kind, "permission");
         assert!(s.next("a", false).is_none());
         apply_hook(&mut s, "a", "PostToolUse", &json!({}));
+        assert_eq!(s.sessions["a"].state, "waiting");
+        assert_eq!(prompt_mark(&s.sessions["a"]).unwrap().was, "working");
+        let mark = prompt_mark(&s.sessions["a"]).unwrap().clone();
+        assert!(!finish_claude_prompt(&mut s, "a", &mark));
         assert_eq!((s.sessions["a"].state.as_str(), s.sessions["a"].attention.is_none()), ("working", true));
 
         assert!(apply_hook(&mut s, "a", "Stop", &json!({"last_assistant_message": "done"})));
@@ -19115,7 +19202,7 @@ mod tests {
 
         // A start-up question (no hook fires for it) clears when the session starts
         let mut s = store_with("b", "waiting");
-        s.sessions.get_mut("b").unwrap().attention = Some(Attention { kind: "permission".into(), text: "trust?".into(), since: 1, ..Attention::default() });
+        s.sessions.get_mut("b").unwrap().attention = Some(Attention { kind: "permission".into(), text: "trust?".into(), guess: true, since: 1, ..Attention::default() });
         task(&mut s, "t3", "b", "working", 1);
         assert!(!apply_hook(&mut s, "b", "SessionStart", &json!({})), "the first task is already in flight");
         assert_eq!((s.sessions["b"].state.as_str(), s.sessions["b"].attention.is_none(), s.sessions["b"].hooked), ("working", true, true));
@@ -22228,6 +22315,7 @@ mod tests {
                 let id = runner.last_spawned();
                 // Another conversation is on Codex's screen, at its input box
                 lock(&h.shown).insert(id.clone(), screen(&folder, "\u{203a} resume\n\u{2022} Ran git status"));
+                if profile == "claude" { lock(&h.shown).insert(id.clone(), claude_idle_screen()); }
                 let given: Vec<_> = ["One", "Two"].into_iter().map(|text| {
                     let (waiting, _) = hold_at(h, "unrecorded");
                     let to = id.clone();
@@ -22365,6 +22453,7 @@ mod tests {
                     _ => h.tool(way, &json!({"session": old, "force": true})),
                 }.unwrap());
                 spawned.recv_timeout(crate::memory::tests::HEARD).unwrap();
+                lock(&h.shown).insert(runner.last_spawned(), claude_idle_screen());
                 report(&h, &runner, "SessionStart", json!({"source": "startup"}));
                 std::thread::sleep(RECORD_WAIT + RECORD_LOOK);
                 go.send(()).unwrap();
@@ -22404,6 +22493,7 @@ mod tests {
             applying.recv_timeout(crate::memory::tests::HEARD).unwrap();
             assert!(h.worktree_lifecycle.try_lock().is_ok(), "applied under the launches' lock");
             let id = runner.last_spawned();
+            lock(&h.shown).insert(id.clone(), claude_idle_screen());
             assert_eq!(h.tool("task_assign", &json!({"session": id, "text": "One"})).unwrap()["state"], "queued");
             let (applying, prompt) = hold_at(h, "applying");
             start.send(()).unwrap();
@@ -22420,6 +22510,7 @@ mod tests {
             launch.join().unwrap();
             id
         });
+        h.look(&id, "", Some(now_ms()));
         assert_eq!(typed_lines(&h, &id), ["One"]);
         let store = lock(&h.store);
         assert_eq!((store.sessions[&id].state.as_str(), store.sessions[&id].attention.is_none()), ("working", true));
@@ -22447,6 +22538,7 @@ mod tests {
             let launch = scope.spawn(|| h.tool("session_create", &json!({"profile": "claude", "cwd": cwd})).unwrap());
             spawned.recv_timeout(crate::memory::tests::HEARD).unwrap();
             let id = runner.last_spawned();
+            lock(&h.shown).insert(id.clone(), claude_idle_screen());
             report(h, runner, "SessionStart", json!({"source": "startup"}));
             report(h, runner, "UserPromptSubmit", json!({}));
             report(h, runner, "Stop", json!({"last_assistant_message": "The turn before"}));
@@ -22473,6 +22565,9 @@ mod tests {
         };
         stands("waiting");
         report(&h, &runner, "Stop", json!({"last_assistant_message": "done"}));
+        stands("waiting");
+        lock(&h.shown).insert(id.clone(), claude_idle_screen());
+        h.look(&id, "", Some(now_ms()));
         stands("idle");
         assert_eq!(typed_lines(&h, &id), ["One"]);
         drop(h);
@@ -22506,6 +22601,7 @@ mod tests {
             let launch = scope.spawn(|| h.agent_tool("lead", "executor_create", &json!({"profile": "claude", "name": "worker"})).unwrap());
             spawned.recv_timeout(crate::memory::tests::HEARD).unwrap();
             let id = runner.last_spawned();
+            lock(&h.shown).insert(id.clone(), claude_idle_screen());
             report(h, runner, "SessionStart", json!({"source": "startup"}));
             report(h, runner, "Notification", json!({"notification_type": "permission_prompt", "message": "Claude needs your permission to use Bash"}));
             starting(&input(&id));
@@ -22531,6 +22627,7 @@ mod tests {
         assert!(input(&id).iter().all(|why| why.contains("Only the human answers permission prompts")));
         assert_eq!(typed_lines(&h, &id), Vec::<String>::new());
         report(&h, &runner, "Stop", json!({"last_assistant_message": "done"}));
+        h.look(&id, "", Some(now_ms()));
         h.tool("terminal_write", &json!({"session": id, "input": "1"})).unwrap();
         h.tool("session_interrupt", &json!({"session": id})).unwrap();
         assert_eq!(typed_lines(&h, &id).last().map(String::as_str), Some("1"), "behind the notice of its supervisor");
@@ -22579,6 +22676,7 @@ mod tests {
                 Opens::Own => {
                     h.hook("p", "PostToolUse", &json!({"session_id": PROMPTED, "tool_name": "Bash"}));
                     h.hook("p", "Stop", &json!({"session_id": PROMPTED, "last_assistant_message": "The operator's turn"}));
+                    if h.is_claude("p") { show_claude_answer(h); }
                 }
                 Opens::Child => h.hook("p", "SubagentStop", &child_hook("SubagentStop", PROMPTED, Some("sub-1"))),
                 Opens::Screen => {
@@ -22594,11 +22692,94 @@ mod tests {
     #[cfg(unix)]
     fn prompted_rig(profile: &str) -> (PathBuf, HeldRunner, Harness) {
         let (dir, cwd, runner, h) = unrecorded_rig();
+        if profile == "claude" { lock(&h.shown).insert("p".into(), claude_idle_screen()); }
         runner.spawned.lock().unwrap().push(json!({"id": "p", "cwd": cwd, "meta": {"profile": profile}}));
         h.update(|s| {
             s.sessions.insert("p".into(), Tracked { profile: profile.into(), state: "idle".into(), hooked: true, precise: true, tools: true, cwd, agent_session: Some(PROMPTED.into()), launch_conversation: Some(PROMPTED.into()), launched: now_ms(), ..Tracked::default() })
         });
         (dir, runner, h)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_waits_through_parallel_reads_and_stop_until_the_composer_returns() {
+        let (dir, runner, h) = prompted_rig("claude");
+        let question = "Bash command
+Do you want to proceed?
+❯ 1. Yes
+  4. No
+Esc to cancel";
+        lock(&h.shown).insert("p".into(), question.into());
+        h.hook("p", "UserPromptSubmit", &json!({"session_id": PROMPTED}));
+        h.update(|s| s.add_task_for_test("p", "later"));
+        Opens::Own.ask(&h);
+        for event in ["PostToolUse", "PostToolUse", "Stop"] {
+            h.hook("p", event, &json!({"session_id": PROMPTED, "tool_name": "Read"}));
+            h.look("p", "", Some(now_ms()));
+            let t = lock(&h.store).sessions["p"].clone();
+            assert_eq!(t.state, "waiting");
+            assert!(prompt_mark(&t).is_some());
+            assert_eq!(only_task(&h), ("queued".into(), false));
+            assert!(lock(&h.typed).as_ref().unwrap().is_empty());
+        }
+        // The parallel Stop still counts. Only the return of the empty box
+        // ends Waiting, even if a refusal sent no further tool hook.
+        lock(&h.shown).insert("p".into(), claude_idle_screen());
+        *lock(&h.on_screen) = Some(Box::new(|h| {
+            h.update(|s| s.sessions.get_mut("p").unwrap().attention.as_mut().unwrap().since += 1);
+        }));
+        lock(&h.look_tried).clear();
+        h.look("p", "", Some(now_ms()));
+        assert_eq!(lock(&h.store).sessions["p"].state, "waiting");
+        assert!(lock(&h.typed).as_ref().unwrap().is_empty());
+        lock(&h.look_tried).clear();
+        h.look("p", "", Some(now_ms()));
+        let t = lock(&h.store).sessions["p"].clone();
+        assert_eq!(t.state, "working");
+        assert!(prompt_mark(&t).is_none());
+        h.pump("p");
+        assert_eq!(typed_lines(&h, "p"), ["later"]);
+        assert_eq!(lock(&h.typed).as_ref().unwrap().len(), 2);
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_dialog_before_notification_blocks_paste_and_delayed_enter() {
+        let (dir, runner, h) = prompted_rig("claude");
+        let menu = "Do you want to proceed?\n❯ 1. Yes\n  4. No";
+        lock(&h.shown).insert("p".into(), menu.into());
+        h.update(|s| s.add_task_for_test("p", "later"));
+        h.pump("p");
+        assert_eq!(only_task(&h), ("queued".into(), false));
+        assert_eq!(h.write_raw("p", "1"), Err(PROMPT_LINE.into()));
+        assert!(lock(&h.typed).as_ref().unwrap().is_empty());
+        lock(&h.shown).insert("p".into(), claude_idle_screen());
+        *lock(&h.on_screen) = Some(Box::new(move |h| {
+            *lock(&h.on_screen) = Some(Box::new(move |h| {
+                *lock(&h.on_screen) = Some(Box::new(move |h| {
+                    lock(&h.shown).insert("p".into(), menu.into());
+                }));
+            }));
+        }));
+        h.pump("p");
+        assert_eq!(typed_lines(&h, "p"), ["later"]);
+        assert_eq!(lock(&h.typed).as_ref().unwrap().len(), 1);
+        assert!(lock(&h.store).sessions["p"].unsent.is_some());
+        h.pump("p");
+        assert_eq!(lock(&h.typed).as_ref().unwrap().len(), 1);
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn show_claude_answer(h: &Harness) {
+        lock(&h.shown).insert("p".into(), claude_idle_screen());
+        lock(&h.look_tried).clear();
+        h.look("p", "", Some(now_ms()));
     }
 
     /// Until a thread waits for the writer's lock, which the test holds: the
@@ -22982,6 +23163,7 @@ mod tests {
             after_the_quiet(&h);
             held_now(&h, false);
             h.control(&json!({"op": "operator_input", "id": "p"})).unwrap();
+            if profile == "claude" { lock(&h.shown).insert("p".into(), claude_idle_screen()); }
             let p = stored(&h);
             assert_eq!((p["unsent"].is_null(), p["draft"].as_bool(), hold_row(&h)), (true, Some(false), None), "{what}");
             after_the_quiet(&h);
@@ -23018,6 +23200,7 @@ mod tests {
             let t = lock(&h.store).sessions["p"].clone();
             assert_eq!((t.state.as_str(), t.awaits.len(), typed_lines(&h, "p").len(), enters(&h)), ("idle", 0, 1, 0), "{what}");
             h.control(&json!({"op": "operator_input", "id": "p"})).unwrap();
+            if profile == "claude" { lock(&h.shown).insert("p".into(), claude_idle_screen()); }
             after_the_quiet(&h);
             assert_eq!(typed_lines(&h, "p").len(), 1, "{what}: told once");
             post("again");
@@ -23134,6 +23317,7 @@ mod tests {
         for profile in ["claude", "codex", "qwen", "antigravity", "opencode", "pi", "shell"] {
             let (dir, runner, h) = prompted_rig(profile);
             lock(&h.shown).insert("p".into(), "> \n? for shortcuts  auto \u{b7} Gemini".into());
+            if profile == "claude" { lock(&h.shown).insert("p".into(), claude_idle_screen()); }
             *lock(&h.during_write) = Some(Box::new(|s: &mut Store, _: &str| {
                 s.sessions.get_mut("p").unwrap().attention = Some(Attention { kind: "permission".into(), text: "Approve the command?".into(), since: now_ms(), ..Attention::default() });
                 s.set_state_as("p", "waiting", seq::Source::Dialog);
@@ -23701,6 +23885,7 @@ mod tests {
                     drop(spawned);
                     lock(&h.shown).insert(id.clone(), String::new());
                     h.stalled();
+                    lock(&h.shown).insert(id.clone(), claude_idle_screen());
                 } else if profile == "claude" {
                     lock(&h.shown).insert(id.clone(), "Do you want to proceed?\n\u{276f} 1. Yes\n  2. No".into());
                     h.look(&id, "", Some(now_ms()));
@@ -23754,6 +23939,7 @@ mod tests {
                 launch.join().unwrap();
             });
             let id = runner.last_spawned();
+            lock(&h.shown).insert(id.clone(), claude_idle_screen());
             let t = lock(&h.store).sessions[&id].clone();
             assert_eq!((t.state.as_str(), t.hooked), if over { ("starting", false) } else { ("idle", true) });
             h.tool("task_assign", &json!({"session": id, "text": "One"})).unwrap();
@@ -26139,8 +26325,23 @@ mod tests {
         format!("\u{2022} Done.\n{rule}\n\u{203a}{text}\n{rule}\n  GPT-6.2-Astra high \u{b7} ~/work/repo\n  \u{2190} for agents \u{b7} ? for shortcuts\n")
     }
 
+    // A recording runner has no TUI. Only update the exact synthetic idle
+    // fixture on paste and Enter. Any supplied dialog or stale screen stands.
+    pub(super) fn echo_in_claude_fixture(h: &Harness, session: &str, data: &str) {
+        let mut shown = lock(&h.shown);
+        let Some(screen) = shown.get_mut(session) else { return };
+        let empty = claude_idle_screen();
+        if let Some(body) = data.strip_prefix("\x1b[200~").and_then(|d| d.strip_suffix("\x1b[201~")) {
+            if *screen == empty {
+                *screen = empty.replace("❯\n", &format!("❯ {body}\n"));
+            }
+        } else if data == "\r" && screen.starts_with("(text)\n✻ Worked for 29s\n") {
+            *screen = empty;
+        }
+    }
+
     /// Claude Code's idle screen with an empty input box, as recorded on 2026-11-19.
-    fn claude_idle_screen() -> String {
+    pub(super) fn claude_idle_screen() -> String {
         let rule = "\u{2500}".repeat(80);
         format!("(text)\n\u{273b} Worked for 29s\n{rule}\n\u{276f}\n{rule}\n  \u{23f5}\u{23f5} auto mode on (shift+tab to cycle)\n")
     }
@@ -26889,6 +27090,7 @@ mod tests {
             }
         });
         let harness = Harness::open(&dir);
+        for id in ["notice", "task"] { lock(&harness.shown).insert(id.into(), claude_idle_screen()); }
         let task = |id: &str, session: &str| Task {
             id: id.into(),
             session: session.into(),
@@ -29554,6 +29756,7 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("agent-mcr-child-holds-{}", runner::random_id()));
             let harness = Harness::open(&dir);
             *lock(&harness.typed) = Some(Vec::new());
+            lock(&harness.shown).insert("s".into(), claude_idle_screen());
             // Qwen's foreground is still working when the child asks, and its turn ends during the dialog
             let start = if profile == "qwen" { "working" } else { "idle" };
             harness.update(|h| {
@@ -29593,6 +29796,7 @@ mod tests {
                 // Answered: the foreground's turn goes on, and the task waits for its end
                 harness.hook("s", "PostToolUse", &json!({"session_id": conversation, "tool_name": "edit"}));
                 harness.hook("s", "Stop", &json!({"session_id": conversation}));
+                harness.look("s", "", Some(now_ms()));
                 assert_eq!((writes(), delivered()), (2, 1));
                 std::fs::remove_dir_all(&dir).ok();
                 continue;
@@ -29628,6 +29832,7 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let mut harness = Harness::open(&dir);
             *lock(&harness.typed) = Some(Vec::new());
+            lock(&harness.shown).insert("s".into(), claude_idle_screen());
             harness.update(|h| {
                 h.sessions.insert("s".into(), Tracked { profile: "claude".into(), state: "idle".into(), hooked: true, precise: true, agent_session: Some(conversation.into()), launch_conversation: Some(conversation.into()), launched: now_ms(), ..Tracked::default() });
             });
@@ -29643,6 +29848,7 @@ mod tests {
                 drop(harness);
                 harness = Harness::open(&dir);
                 *lock(&harness.typed) = Some(Vec::new());
+                lock(&harness.shown).insert("s".into(), claude_idle_screen());
             }
             let tracked = || lock(&harness.store).sessions["s"].clone();
             let writes = || lock(&harness.typed).as_ref().unwrap().len();
@@ -30418,6 +30624,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("agent-mcr-{name}-{}", runner::random_id()));
         let harness = Harness::open(&dir);
         *lock(&harness.typed) = Some(Vec::new());
+        lock(&harness.shown).insert("ex".into(), claude_idle_screen());
         harness.update(|s| {
             s.sessions.insert("ex".into(), Tracked { profile: "claude".into(), state: "idle".into(), hooked: true, precise: true, agent_session: Some("T".into()), ..Tracked::default() });
         });
@@ -35037,6 +35244,7 @@ mod tests {
     #[cfg(unix)]
     fn typed_at_the_turns_end(h: &Harness) -> (Vec<String>, usize) {
         h.hook("p", "Stop", &json!({"session_id": PROMPTED}));
+        if h.is_claude("p") { show_claude_answer(h); }
         h.update(|s| {
             let t = s.sessions.get_mut("p").unwrap();
             t.typed = t.typed.min(now_ms() - DRAFT_QUIET_MS - 1);
@@ -35224,6 +35432,7 @@ mod tests {
                     assert_eq!(word(&h, "operator_draft", true, after), (true, false), "{what}");
                 }
                 h.hook("p", "PostToolUse", &json!({"session_id": PROMPTED, "tool_name": "Bash"}));
+                if profile == "claude" { show_claude_answer(&h); }
                 assert_eq!((p(&h).draft, p(&h).attention), (line, None), "{what}");
                 over(dir, runner, h);
             }
@@ -35558,6 +35767,7 @@ mod tests {
                 assert_eq!(word(&h, "operator_draft", true, Some(true)), (true, false), "{profile}");
             }
             h.hook("p", "PostToolUse", &json!({"session_id": PROMPTED, "tool_name": "Bash"}));
+            if profile == "claude" { show_claude_answer(&h); }
             assert_eq!((p(&h).draft, p(&h).attention), (true, None), "{profile}");
             over(dir, runner, h);
         }

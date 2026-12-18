@@ -21,9 +21,9 @@ Native consent covers opt-in, charter and launches. Reconnect clears consent, ed
 - `tell_waiting` tells the operator and the session's supervisor that it waits, also when no input box was seen for a task or notice. That mark (`Attention::own`) keeps D6 but asks nothing: a key there starts a line ([typing-holds.md](typing-holds.md)).
 
 **Reading the terminal (`look`, MCR-71)**
-- `look` is for what no hook reports: Codex's `notify` says nothing of an approval request, and nothing at all before the first turn ends.
-- A mark is taken back only when that mark made the session wait, and the session returns to `Attention.was`, never blindly to `working`: an idle session would never get its queued tasks.
-- What Codex announced itself is taken back by the title only when it asked at the look before, under that mark (`titled`). A title that never asks, or asked only before the mark, proves nothing, and D6 must keep holding.
+- Codex’s notify hook misses approval requests and the entire first turn until it ends.
+- Removing a mark restores `Attention.was` so idle sessions can drain their queues. A Codex title clears a reported mark only if it asked at the previous look under that mark.
+- Claude (MCR-539) can ask in the background. Reads and Stop update the state behind the mark. Only an empty composer clears it. Check again before pasting and require the pasted composer before Enter.
 - Rejected: making Codex announce always (`tui.notification_condition`). It then announces every turn end too.
 
 **Codex's own hooks (MCR-74)**
@@ -43,7 +43,7 @@ Codex's folder question offers "Back to Agent Command Center", a list of every C
 - Before a Codex session named its conversation, and later for an idle one without hooks of its own (`conversation_unwatched`), text is typed only on proof (`own_conversation_shown`): a fresh screen in its own folder, or its own rollout open in its process and no other but its subagents'. The proof is read again under the writer lock just before the text.
 - The harness doesn't trust folders for Codex (MCR-181, the owner's decision).
 
-**Known limits**: the 250 ms between text and Enter aren't proved again, because the pasted text changes the box. `open_files` works on macOS and Linux only.
+**Known limits**: an ambiguous Claude screen can delay delivery. `open_files` works on macOS and Linux only.
 
 ## The state file and session ends
 

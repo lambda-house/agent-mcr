@@ -378,7 +378,8 @@
           "attention": {
             "kind": "permission",
             "since": 0,
-            "text": "Claude needs your permission to use Bash"
+            "text": "Claude needs your permission to use Bash",
+            "was": "working"
           },
           "createdBy": null,
           "cwd": "",
