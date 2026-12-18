@@ -86,7 +86,7 @@ export function appSettingsTabs(): SettingsTab[] {
     { id: 'about', label: 'About', icon: <Info size={15} />, group: 'Application', order: 90, render: () => <About /> },
     { id: 'agents', label: 'Agents', icon: <Bot size={15} />, group: 'Workspace & Agent', order: 69, render: () => <AgentsSettings /> },
     { id: 'harnesses', label: 'Harnesses', icon: <Terminal size={15} />, group: 'Workspace & Agent', order: 70, render: () => <HarnessSettingsSection /> },
-    { id: 'roles', label: 'Roles', icon: <Users size={15} />, group: 'Workspace & Agent', order: 71, render: () => <FeatureGate id={FEATURE.supervision}><RolesSettings /></FeatureGate> },
+    { id: 'roles', label: 'Roles', icon: <Users size={15} />, group: 'Workspace & Agent', order: 71, render: () => <FeatureGate id={FEATURE.supervision}><RolesSettings initialRole={useStore.getState().settingsTarget} /></FeatureGate> },
     { id: 'inference', label: 'Inference', icon: <Server size={15} />, group: 'Workspace & Agent', order: 72, render: () => <FeatureGate id={FEATURE.localModel}><InferenceSettingsPage /></FeatureGate> },
     { id: 'links', label: 'Links', icon: <Link2 size={15} />, group: 'Workspace & Agent', order: 73, render: () => <FeatureGate id={FEATURE.referenceLinks}><ReferenceLinksSettings /></FeatureGate> },
     // A memory window has no terminals, and the main window would not see a change made there

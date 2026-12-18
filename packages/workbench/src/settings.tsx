@@ -66,6 +66,13 @@ export function SettingsDialog({ open, onClose, tabs, initialTab }: SettingsDial
   const groups = useMemo(() => grouped(tabs), [tabs]);
   const first = groups[0]?.tabs[0]?.id ?? '';
   const [active, setActive] = useState(initialTab ?? first);
+  // Apply a shortcut on entry, before mounting any other tab. Navigation
+  // inside the dialog and ordinary reopens still remember the user's choice.
+  const [wasOpen, setWasOpen] = useState(open);
+  if (wasOpen !== open) {
+    setWasOpen(open);
+    if (open && initialTab) setActive(initialTab);
+  }
   const shown = tabs.find((tab) => tab.id === active) ?? tabs.find((tab) => tab.id === first);
 
   useEffect(() => {

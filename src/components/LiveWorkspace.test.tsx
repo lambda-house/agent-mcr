@@ -534,6 +534,11 @@ describe('Live workspace', () => {
     await act(async () => window.dispatchEvent(new Event(HARNESS_PREFERENCES_CHANGED))); await flush();
     expect(button('Start a session in /work/repo').disabled).toBe(true);
     expect((host.querySelector('.hs-supervisor-open') as HTMLButtonElement).disabled).toBe(true);
+    await act(async () => button('Customise Supervisor role').click());
+    expect(useStore.getState()).toMatchObject({ settingsOpen: true, settingsTarget: 'supervisor' });
+    expect(harnessApi.supervisor).not.toHaveBeenCalled();
+    useStore.getState().setSettingsOpen(false);
+    expect(useStore.getState().settingsTarget).toBeUndefined();
     expect(host.textContent).toContain('Fixing tests');
   });
 
