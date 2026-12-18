@@ -1210,7 +1210,13 @@ mod tests {
         h.close_units_at(runner::now_ms() + 6000);
         assert!(still_live());
         h.update(|s| s.sessions.get_mut(validator).unwrap().draft = false);
-        h.close_units_at(runner::now_ms() + 6000);
+        let quiet = || vec![super::super::Process { pid: 123456789, command: "claude".into(), ..Default::default() }];
+        h.close_units_with(runner::now_ms() + 6000, quiet);
+        assert!(still_live()); // runner has not supplied a PID
+        h.runner(json!({"op":"test-pid","id":validator,"pid":123456789})).unwrap();
+        h.close_units_with(runner::now_ms() + 6000, Vec::new);
+        assert!(still_live()); // unavailable process table
+        h.close_units_with(runner::now_ms() + 6000, quiet);
         let rows = h.runner_sessions().unwrap();
         assert!(rows.iter().any(|row| row["id"] == validator && !row["exit"].is_null()));
         assert!(rows.iter().any(|row| row["id"] == worker && row["exit"].is_null()));

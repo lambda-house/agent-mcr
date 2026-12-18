@@ -973,6 +973,7 @@ fn clock_seconds(text: &str) -> f64 {
 #[cfg(unix)]
 pub fn process_table() -> Vec<Process> {
     let Ok(out) = std::process::Command::new("ps").args(["-axo", "pid=,ppid=,etime=,time=,state=,command="]).output() else { return Vec::new() };
+    if !out.status.success() { return Vec::new() }
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|line| {
@@ -16131,6 +16132,10 @@ mod tests {
                 });
                 let out = match req["op"].as_str().unwrap() {
                     "stop-test" => break,
+                    "test-pid" => {
+                        sessions.get_mut(req["id"].as_str().unwrap()).unwrap()["pid"] = req["pid"].clone();
+                        json!({})
+                    }
                     "hello" => json!({"protocol": runner::PROTOCOL}),
                     "list" => json!({"sessions": sessions.values().collect::<Vec<_>>()}),
                     "spawn" => {
