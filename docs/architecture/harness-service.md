@@ -23,7 +23,7 @@ Native consent covers opt-in, charter and launches. Reconnect clears consent, ed
 **Reading the terminal (`look`, MCR-71)**
 - Codex’s notify hook misses approval requests and the entire first turn until it ends.
 - Removing a mark restores `Attention.was` so idle sessions can drain their queues. A Codex title clears a reported mark only if it asked at the previous look under that mark.
-- Claude (MCR-539) can ask in the background. Reads and Stop update the state behind the mark. Only an empty composer clears it. Check again before pasting and require the pasted composer before Enter.
+- Claude (MCR-539) can ask in the background. Reads and Stop update the state behind the mark. Only an empty composer clears it. Check for it before a claim (or the session flaps between working and idle) and again before pasting. Before Enter the box must show the sent words or the paste label, within a bounded wait; compare the words before any menu or size rule, because a task may look like a menu. Work that waits for the composer raises the harness’s own mark.
 - Rejected: making Codex announce always (`tui.notification_condition`). It then announces every turn end too.
 
 **Codex's own hooks (MCR-74)**
@@ -43,7 +43,7 @@ Codex's folder question offers "Back to Agent Command Center", a list of every C
 - Before a Codex session named its conversation, and later for an idle one without hooks of its own (`conversation_unwatched`), text is typed only on proof (`own_conversation_shown`): a fresh screen in its own folder, or its own rollout open in its process and no other but its subagents'. The proof is read again under the writer lock just before the text.
 - The harness doesn't trust folders for Codex (MCR-181, the owner's decision).
 
-**Known limits**: an ambiguous Claude screen can delay delivery. `open_files` works on macOS and Linux only.
+**Known limits**: the 250 ms between text and Enter aren't proved again for any agent but Claude, because the pasted text changes the box. A Claude screen the parser does not know delays a task or notice, keeps an answered prompt’s mark even after Stop, and, if it comes after the paste, fails the task and holds the session with the text unsent. `open_files` works on macOS and Linux only.
 
 ## The state file and session ends
 

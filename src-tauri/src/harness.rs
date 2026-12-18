@@ -4556,6 +4556,18 @@ const UNPROVEN_TASK: &str = "A task or a message notice waits for it, but the ha
 const NO_BOX_TASK: &str = "A task is queued, but the terminal is not at the agent's prompt: it may be asking something. Look at its terminal. \
      If its input box is empty, press Enter there or use Clear hold";
 
+/// The mark of work that waits because Claude Code's empty input box is not seen (MCR-539).
+const NO_COMPOSER_TASK: &str = "A task or a message notice waits for it, but the harness cannot see an empty input box on its screen: it may show a menu, \
+     a question or text that was not sent. Nothing is typed until the box is seen. Look at its terminal";
+
+/// How long work waits for an input box before the operator is told.
+const BOX_TELL_MS: u64 = 15_000;
+
+/// How long Claude Code may take to draw a pasted text before its Enter is
+/// left out (MCR-539), and how often the screen is read for it.
+const REDRAW_WAIT: Duration = Duration::from_secs(3);
+const REDRAW_LOOK: Duration = Duration::from_millis(150);
+
 /// How long a typed notice or task waits for the session's own sign that it
 /// took it (MCR-292), unless the operator set another time. Generous: a
 /// model that thinks long before its first tool call is a slow start, not a
@@ -4751,6 +4763,10 @@ fn folder_shown(cwd: &str, home: &str, separator: char) -> String {
 /// Why nothing is typed at a permission prompt that opened since the caller
 /// looked (D6, MCR-339); asked under the writer's lock.
 const PROMPT_LINE: &str = "Refused: the session is waiting for the operator. Only the human answers permission prompts";
+
+/// Why nothing is typed where Claude Code's input box is not seen (MCR-539):
+/// no prompt is known there, so it claims none.
+const NO_COMPOSER_LINE: &str = "Refused: the harness cannot see that session's input box ready on its screen. It may show a menu, a question or other text, and only the operator answers there. Nothing was typed; look at its terminal";
 
 /// The session's permission mark stops a write too (D6, MCR-339). Not the
 /// mark in `standing`, which stood when a notice was claimed and is no open
@@ -8584,8 +8600,8 @@ impl Harness {
         // whole screen nothing is typed (MCR-362), not even unbracketed
         let agent = lock(&self.store).sessions.get(session).is_some_and(|t| adapter(&t.profile).is_agent());
         let claude = self.is_claude(session);
-        if claude && !matches!(self.input_box(session), BoxSeen::Ready) {
-            return Err(PROMPT_LINE.into());
+        if claude && self.composer_ready(session) != Some(true) {
+            return Err(prompt_refusal(&lock(&self.store), session, standing).unwrap_or(NO_COMPOSER_LINE).into());
         }
         let bracketed = agent || wants_bracketed_paste(&self.snapshot(session)?);
         // An untracked agent's old approval mark was passed over for what its
@@ -8626,12 +8642,10 @@ impl Harness {
             if i == enter {
                 // A dialog can replace the composer after the paste but before
                 // Claude notifies us. Leave the text unsent in that case.
-                let box_missing = claude && !self.screen_now(session, LOOK_LINES).is_ok_and(|views| {
-                    views.iter().all(|view| if i == 0 { adapter("claude").input_box(view) } else { crate::agents::claude_paste_visible(view, text) })
-                });
+                let box_missing = claude && !if i == 0 { self.composer_ready(session) == Some(true) } else { self.paste_shown(session, text, standing) };
                 armed = self.update(|s| {
                     let now = now_ms();
-                    let refused = write_refusal(s, session).or_else(|| prompt_refusal(s, session, standing)).or(box_missing.then_some(PROMPT_LINE));
+                    let refused = write_refusal(s, session).or_else(|| prompt_refusal(s, session, standing)).or(box_missing.then_some(NO_COMPOSER_LINE));
                     let Some(t) = s.sessions.get_mut(session) else { return Ok(None) };
                     // A prompt opened since the text (D6, MCR-339): this Enter
                     // could approve it, and a key that clears the text would
@@ -8685,19 +8699,56 @@ impl Harness {
         lock(&self.store).sessions.get(session).is_some_and(|t| adapter(&t.profile).id() == "claude")
     }
 
+    /// Whether a Claude session shows its empty input box, so that text may be
+    /// typed there (MCR-539). None: its screen could not be read, which decides
+    /// nothing (MCR-362), or it has no record any more: a read can end that.
+    /// Any other agent has its own checks: always true.
+    fn composer_ready(&self, session: &str) -> Option<bool> {
+        let claude = lock(&self.store).sessions.get(session).map(|t| adapter(&t.profile).id() == "claude")?;
+        if !claude {
+            return Some(true);
+        }
+        let now = self.screen_now(session, LOOK_LINES).ok()?;
+        Some(now.iter().all(|view| adapter("claude").input_box(view)))
+    }
+
+    /// Wait until Claude Code shows the pasted `text` in its input box, at most
+    /// `REDRAW_WAIT`: under load it draws late (MCR-539). What refuses a write
+    /// ends the wait at once. The caller asks that again in the step before
+    /// its Enter, which goes only onto the keys counted before the paste.
+    fn paste_shown(&self, session: &str, text: &str, standing: Option<&Attention>) -> bool {
+        let began = Instant::now();
+        loop {
+            if self.screen_now(session, LOOK_LINES).is_ok_and(|views| views.iter().all(|view| crate::agents::claude_paste_visible(view, text))) {
+                return true;
+            }
+            let refused = {
+                let store = lock(&self.store);
+                let gone = store.sessions.get(session).is_none_or(|t| t.state == ENDED);
+                gone || write_refusal(&store, session).is_some() || prompt_refusal(&store, session, standing).is_some()
+            };
+            if refused || began.elapsed() >= REDRAW_WAIT {
+                return false;
+            }
+            std::thread::sleep(REDRAW_LOOK);
+        }
+    }
+
     /// Raw input for a session, as `terminal_write` without `submit` sends
     /// it (a key, an Enter). Under the writer's lock, and not while the
     /// operator has an unsent line there: asked with the lock held, because
     /// `place` sets the draft under the same lock. Nor into a permission
-    /// prompt that opened while this waited for the lock (D6, MCR-339).
+    /// prompt that opened while this waited for the lock (D6, MCR-339). Into
+    /// Claude Code only where its input box is seen, empty or with text: an
+    /// Enter may follow text typed before. A key to a menu is refused (MCR-539).
     fn write_raw(&self, session: &str, input: &str) -> Result<(), String> {
         let writer = self.writer(session);
         let _typing = lock(&writer);
         let keys = self.keys_so_far(session)?;
-        let missing_box = self.is_claude(session) && !matches!(self.input_box(session), BoxSeen::Ready);
+        let missing_box = self.is_claude(session) && matches!(self.input_box(session), BoxSeen::NotFound);
         let refused = {
             let store = lock(&self.store);
-            write_refusal(&store, session).or_else(|| prompt_refusal(&store, session, None)).or(missing_box.then_some(PROMPT_LINE))
+            write_refusal(&store, session).or_else(|| prompt_refusal(&store, session, None)).or(missing_box.then_some(NO_COMPOSER_LINE))
         };
         if let Some(why) = refused {
             return Err(why.into());
@@ -9126,7 +9177,7 @@ impl Harness {
         // Before the claim, or the task would go to `working` and back at every
         // tick while the operator types (MCR-170). Asked again before the text
         let takes = (!unproven || at_prompt) && lock(&self.store).takes(session, at_prompt);
-        if takes && (self.keys_so_far(session).is_err() || (self.is_claude(session) && !matches!(self.input_box(session), BoxSeen::Ready))) {
+        if takes && (self.keys_so_far(session).is_err() || !self.composer_takes(session, queued)) {
             return;
         }
         // The claim, the state and the old mark's end are one step: between
@@ -9147,7 +9198,7 @@ impl Harness {
         };
         let claimed = if unproven && !at_prompt { None } else { self.update(claim) };
         let Some((task, turn_end)) = claimed else {
-            if (unsure || unproven) && !at_prompt && now_ms().saturating_sub(queued) > 15_000 {
+            if (unsure || unproven) && !at_prompt && now_ms().saturating_sub(queued) > BOX_TELL_MS {
                 self.raise_own_mark(session, if unproven { UNPROVEN_TASK } else { NO_BOX_TASK });
             }
             return;
@@ -9160,7 +9211,7 @@ impl Harness {
             // The operator got a line there in the moment between the look and
             // the typing, or a prompt opened (MCR-339): the task goes back to
             // the queue, as if `held` had said so
-            Err(e) if [HELD_LINE, UNREAD_LINE, UNSENT_LINE, FOREIGN_LINE, UNPROVEN_LINE, PROMPT_LINE].contains(&e.as_str()) => self.update(|s| s.requeue(session)),
+            Err(e) if [HELD_LINE, UNREAD_LINE, UNSENT_LINE, FOREIGN_LINE, UNPROVEN_LINE, PROMPT_LINE, NO_COMPOSER_LINE].contains(&e.as_str()) => self.update(|s| s.requeue(session)),
             // Its text stands in the box: never queued again, and no turn of the
             // session's completes it. The claim ends as for a task not typed (MCR-339)
             Err(e) if e == NOT_SENT => self.update(|s| {
@@ -9176,6 +9227,18 @@ impl Harness {
                 }
             }),
         }
+    }
+
+    /// Whether work that waits since `since` may be claimed, by Claude Code's
+    /// input box (`composer_ready`). Where it is not seen for a while the
+    /// operator is told: a wait is never silent (MCR-539). The claim or the
+    /// next turn takes that mark away.
+    fn composer_takes(&self, session: &str, since: u64) -> bool {
+        let ready = self.composer_ready(session);
+        if ready == Some(false) && now_ms().saturating_sub(since) > BOX_TELL_MS {
+            self.raise_own_mark(session, NO_COMPOSER_TASK);
+        }
+        ready == Some(true)
     }
 
     /// Mark a session whose input box was not seen while a task or a notice
@@ -9230,17 +9293,17 @@ impl Harness {
         // notice claimed or typed, no mark, no notice; the timer comes back
         // (MCR-362). The operator is not told (MCR-376)
         let Some(at_prompt) = at_prompt else { return };
+        let since = lock(&self.store).messages.values().filter(|m| m.to == session && m.read == 0 && !m.notified).map(|m| m.created).min().unwrap_or(u64::MAX);
         if unproven && !at_prompt {
             // A message that waits so says on the session, as a task does (review 17361, 5)
-            let since = lock(&self.store).messages.values().filter(|m| m.to == session && m.read == 0 && !m.notified).map(|m| m.created).min().unwrap_or(u64::MAX);
-            if now_ms().saturating_sub(since) > 15_000 {
+            if now_ms().saturating_sub(since) > BOX_TELL_MS {
                 self.raise_own_mark(session, UNPROVEN_TASK);
             }
             return;
         }
         // Before the claim, as for a task (`pump`)
         let ready = lock(&self.store).sessions.get(session).is_some_and(|t| notice_ready(untracked, unsure, at_prompt, &t.state));
-        if !ready || self.keys_so_far(session).is_err() {
+        if !ready || self.keys_so_far(session).is_err() || !self.composer_takes(session, since) {
             return;
         }
         let from = self.update(|s| {
@@ -12967,7 +13030,7 @@ fn supervisor_tools() -> Value {
         tool("task_status", "A task's state: queued, working, completed (with the agent's last message as result), delivered (the session reports no turn end) or failed.", json!({"task": {"type": "string"}}), &["task"]),
         tool("task_wait", "Wait until a task ends or the time is up, then return it.", json!({"task": {"type": "string"}, "timeout_seconds": wait}), &["task"]),
         tool("terminal_read", "The session's terminal as text (last lines).", json!({"session": session, "lines": {"type": "integer", "description": "Default 60, at most 2000"}}), &["session"]),
-        tool("terminal_write", "Type raw input into a session's terminal. Escape sequences in input are not interpreted: to press Enter, set submit to true (a trailing \\r or \\n written out as two characters counts as submit too). Refused while the session waits on a permission prompt.", json!({"session": session, "input": {"type": "string"}, "submit": {"type": "boolean", "description": "Press Enter after the text, as a separate key 250 ms later; the text goes in as a paste when the program asked for that"}}), &["session", "input"]),
+        tool("terminal_write", "Type raw input into a session's terminal. Escape sequences in input are not interpreted: to press Enter, set submit to true (a trailing \\r or \\n written out as two characters counts as submit too). Refused while the session waits on a permission prompt, and for Claude Code while its input box is not on the screen (a menu, a question).", json!({"session": session, "input": {"type": "string"}, "submit": {"type": "boolean", "description": "Press Enter after the text, as a separate key 250 ms later; the text goes in as a paste when the program asked for that"}}), &["session", "input"]),
         tool("session_interrupt", "Stop the current turn (Esc for Claude, Ctrl-C otherwise).", json!({"session": session}), &["session"]),
         tool("session_restart", "End a session's agent and continue its conversation in a new process, so it loads its settings, MCP servers and the harness tools as they are now. Returns the new session: its id changes, the name, queued tasks and messages move over. Refused in the middle of a turn unless force is true. Without a saved conversation it starts fresh in the same folder (resumed: false).", json!({"session": session, "force": {"type": "boolean", "description": "Restart even while a turn is running; the turn is cut off"}, "refresh_profile": {"type": "boolean", "description": "A session started from an agent profile restarts with the version it ran; true takes the profile as it is now"}}), &["session"]),
         tool("session_end", "End a session by sending HUP. A managed worktree is checked after exit, with estimated bytes freed or the reason it was kept. Terminal output stays until session_forget.", json!({"session": session}), &["session"]),
@@ -22754,7 +22817,7 @@ Esc to cancel";
         h.update(|s| s.add_task_for_test("p", "later"));
         h.pump("p");
         assert_eq!(only_task(&h), ("queued".into(), false));
-        assert_eq!(h.write_raw("p", "1"), Err(PROMPT_LINE.into()));
+        assert_eq!(h.write_raw("p", "1"), Err(NO_COMPOSER_LINE.into()));
         assert!(lock(&h.typed).as_ref().unwrap().is_empty());
         lock(&h.shown).insert("p".into(), claude_idle_screen());
         *lock(&h.on_screen) = Some(Box::new(move |h| {
@@ -22770,6 +22833,182 @@ Esc to cancel";
         assert!(lock(&h.store).sessions["p"].unsent.is_some());
         h.pump("p");
         assert_eq!(lock(&h.typed).as_ref().unwrap().len(), 1);
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-539: what Claude Code draws for an ordinary task is no menu and no
+    /// other text: a numbered list, a line that wraps onto many rows, the label
+    /// of a collapsed paste. Each gets its one Enter
+    #[cfg(unix)]
+    #[test]
+    fn claude_takes_numbered_wrapped_and_collapsed_tasks() {
+        let long = "word ".repeat(145).trim().to_string();
+        assert_eq!(long.len(), 724);
+        for text in ["1. Fix the test".to_string(), "1. Fix it\n2. Run it\n3. Say so".into(), long, "word ".repeat(200).trim().into(), "line\n".repeat(6) + "end"] {
+            let (dir, runner, h) = prompted_rig("claude");
+            h.update(|s| s.add_task_for_test("p", &text));
+            h.pump("p");
+            assert_eq!((only_task(&h), enters(&h)), (("working".into(), true), 1), "{text}");
+            assert!(lock(&h.store).sessions["p"].unsent.is_none(), "{text}");
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The idle Claude screen, but not the one the fixture echoes a paste into:
+    /// what it shows next is the test's
+    #[cfg(unix)]
+    fn still_claude_screen() -> String {
+        claude_idle_screen().replace("29s", "31s")
+    }
+
+    /// Run `then` at the `n`th read of a screen from now (1: the next)
+    #[cfg(unix)]
+    fn at_read(h: &Harness, n: usize, then: Box<dyn FnOnce(&Harness) + Send>) {
+        *lock(&h.on_screen) = Some(match n {
+            1 => Box::new(then),
+            _ => Box::new(move |h: &Harness| at_read(h, n - 1, then)),
+        });
+    }
+
+    /// MCR-539: a redraw that comes late gets its Enter. One that never comes
+    /// gets none, after a bounded wait, and what refuses a write ends the
+    /// wait at once: a prompt, the operator's line
+    #[cfg(unix)]
+    #[test]
+    fn claude_enter_waits_for_a_late_redraw_and_for_nothing_else() {
+        // Reads: the pump's, the one before the paste, then those before the Enter
+        fn late(h: &Harness) {
+            lock(&h.shown).insert("p".into(), claude_screen_with("later"));
+        }
+        fn prompt(h: &Harness) {
+            late(h);
+            Opens::Own.ask(h);
+        }
+        fn line(h: &Harness) {
+            late(h);
+            h.control(&json!({"op": "operator_draft", "id": "p", "draft": true})).unwrap();
+        }
+        type Then = fn(&Harness);
+        let cases: [(&str, Then, bool); 4] = [("late", late, true), ("never", |_| {}, false), ("prompt", prompt, false), ("line", line, false)];
+        for (what, then, sent) in cases {
+            let (dir, runner, h) = prompted_rig("claude");
+            lock(&h.shown).insert("p".into(), still_claude_screen());
+            h.update(|s| s.add_task_for_test("p", "later"));
+            at_read(&h, 5, Box::new(then));
+            let began = Instant::now();
+            h.pump("p");
+            assert!(began.elapsed() < Duration::from_secs(60), "{what}: bounded");
+            assert_eq!((typed_lines(&h, "p"), enters(&h)), (vec!["later".into()], usize::from(sent)), "{what}");
+            let state = if sent { "working" } else { "failed" };
+            assert_eq!((only_task(&h).0.as_str(), lock(&h.store).sessions["p"].unsent.is_some()), (state, !sent), "{what}");
+            h.pump("p");
+            assert_eq!(typed_lines(&h, "p").len(), 1, "{what}: never typed twice");
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// MCR-539: no notice is claimed while Claude Code's box is not seen, or
+    /// the session would go to `working` and back at every tick (MCR-170)
+    #[cfg(unix)]
+    #[test]
+    fn claude_notice_is_not_claimed_before_its_box_is_seen() {
+        let (dir, runner, h) = prompted_rig("claude");
+        lock(&h.shown).insert("p".into(), claude_idle_screen() + "  one\n  two\n");
+        h.update(|s| s.post(Message { from: "lead".into(), to: "p".into(), text: "hello".into(), ..Message::default() }));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        for _ in 0..3 {
+            let saw = seen.clone();
+            at_read(&h, 1, Box::new(move |h| {
+                let store = lock(&h.store);
+                saw.lock().unwrap().push((store.sessions["p"].state.clone(), store.messages.values().any(|m| m.notified)));
+            }));
+            h.nudge("p");
+        }
+        assert_eq!(*seen.lock().unwrap(), vec![("idle".to_string(), false); 3]);
+        assert!(lock(&h.typed).as_ref().unwrap().is_empty());
+        lock(&h.shown).insert("p".into(), claude_idle_screen());
+        h.nudge("p");
+        assert_eq!((typed_lines(&h, "p").len(), enters(&h)), (1, 1));
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-539: work that waits because Claude Code's box is not seen says so
+    /// on the session, after a while. A screen that could not be read says
+    /// nothing (MCR-362). Once the box is back the work goes in
+    #[cfg(unix)]
+    #[test]
+    fn claude_work_that_waits_for_its_box_is_not_silent() {
+        for notice in [false, true] {
+            let (dir, runner, h) = prompted_rig("claude");
+            h.update(|s| match notice {
+                true => drop(s.post(Message { from: "lead".into(), to: "p".into(), text: "hello".into(), ..Message::default() })),
+                false => s.add_task_for_test("p", "later"),
+            });
+            let tick = || {
+                h.pump("p");
+                h.nudge("p");
+                let t = lock(&h.store).sessions["p"].clone();
+                (t.state, t.attention.map(|a| (a.kind, a.own)))
+            };
+            let menu = "Select model\n\u{276f} 1. Opus\n  2. Sonnet";
+            lock(&h.shown).insert("p".into(), menu.into());
+            assert_eq!(tick(), ("idle".into(), None), "{notice}: not at once");
+            h.update(|s| {
+                s.tasks.values_mut().for_each(|t| t.created -= 20_000);
+                s.messages.values_mut().for_each(|m| m.created -= 20_000);
+            });
+            lock(&h.shown).remove("p");
+            *runner.fails.lock().unwrap() = "snapshot";
+            assert_eq!((h.composer_ready("p"), h.composer_takes("p", 0)), (None, false), "{notice}");
+            assert!(lock(&h.store).sessions["p"].attention.is_none(), "{notice}: not read");
+            *runner.fails.lock().unwrap() = "";
+            assert_eq!((h.composer_ready("gone"), h.composer_takes("gone", 0)), (None, false), "{notice}: no record");
+            lock(&h.shown).insert("p".into(), menu.into());
+            for _ in 0..2 {
+                assert_eq!(tick(), ("idle".into(), Some(("permission".into(), true))), "{notice}");
+            }
+            assert!(lock(&h.typed).as_ref().unwrap().is_empty(), "{notice}");
+            lock(&h.shown).insert("p".into(), claude_idle_screen());
+            tick();
+            assert_eq!((typed_lines(&h, "p").len(), enters(&h)), (1, 1), "{notice}");
+            h.hook("p", "UserPromptSubmit", &json!({"session_id": PROMPTED}));
+            assert!(lock(&h.store).sessions["p"].attention.is_none(), "{notice}");
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// MCR-539: the Supervisor's raw input goes into Claude Code's box, also
+    /// when text of its own stands there. Into a menu it does not, and the
+    /// refusal claims no permission prompt
+    #[cfg(unix)]
+    #[test]
+    fn claude_raw_input_needs_its_box_but_not_an_empty_one() {
+        let (dir, runner, h) = prompted_rig("claude");
+        let write = |input: &str| h.tool("terminal_write", &json!({"session": "p", "input": input}));
+        write("/compact").unwrap();
+        write("\r").unwrap();
+        assert_eq!(lock(&h.typed).as_ref().unwrap().iter().map(|(_, d)| d.as_str()).collect::<Vec<_>>(), ["/compact", "\r"]);
+        // The operator's line there is refused as ever
+        h.control(&json!({"op": "operator_draft", "id": "p", "draft": true})).unwrap();
+        lock(&h.shown).insert("p".into(), claude_screen_with("theirs"));
+        assert_eq!(h.write_raw("p", "\r"), Err(HELD_LINE.into()));
+        h.control(&json!({"op": "operator_draft", "id": "p", "draft": false})).unwrap();
+        for screen in ["Select model\n\u{276f} 1. Opus\n  2. Sonnet".to_string(), claude_screen_with("theirs") + "\u{276f} 1. Yes\n"] {
+            lock(&h.shown).insert("p".into(), screen);
+            let why = write("1").unwrap_err();
+            assert!(why.contains("input box") && !why.contains("waiting for the operator"), "{why}");
+        }
+        assert_eq!(lock(&h.typed).as_ref().unwrap().len(), 2);
         drop(h);
         drop(runner);
         let _ = std::fs::remove_dir_all(&dir);
@@ -26326,18 +26565,55 @@ Esc to cancel";
     }
 
     // A recording runner has no TUI. Only update the exact synthetic idle
-    // fixture on paste and Enter. Any supplied dialog or stale screen stands.
+    // fixture on input and Enter. Any supplied dialog or stale screen stands.
     pub(super) fn echo_in_claude_fixture(h: &Harness, session: &str, data: &str) {
         let mut shown = lock(&h.shown);
         let Some(screen) = shown.get_mut(session) else { return };
-        let empty = claude_idle_screen();
-        if let Some(body) = data.strip_prefix("\x1b[200~").and_then(|d| d.strip_suffix("\x1b[201~")) {
-            if *screen == empty {
-                *screen = empty.replace("❯\n", &format!("❯ {body}\n"));
+        let pasted = data.strip_prefix("\x1b[200~").and_then(|d| d.strip_suffix("\x1b[201~"));
+        if data == "\r" {
+            if screen.starts_with("(text)\n\u{273b} Worked for 29s\n") {
+                *screen = claude_idle_screen();
             }
-        } else if data == "\r" && screen.starts_with("(text)\n✻ Worked for 29s\n") {
-            *screen = empty;
+        } else if *screen == claude_idle_screen() && (pasted.is_some() || !data.contains(char::is_control)) {
+            *screen = claude_screen_with(pasted.unwrap_or(data));
         }
+    }
+
+    /// `claude_idle_screen` with `text` in its box, by the rules reported for
+    /// Claude Code 2.1.337 (MCR-539): above 800 characters or 2 line breaks a
+    /// label, else the words wrapped to the width, and a list under a slash
+    /// command. The wrapping and the list are a model, not a recorded screen.
+    pub(super) fn claude_screen_with(text: &str) -> String {
+        let breaks = text.matches('\n').count();
+        let shown = match (text.chars().count() > 800 || breaks > 2, breaks) {
+            (true, 0) => "[Pasted text #1]".to_string(),
+            (true, _) => format!("[Pasted text #1 +{breaks} lines]"),
+            _ => text.to_string(),
+        };
+        let mut rows: Vec<String> = Vec::new();
+        for line in shown.split('\n') {
+            rows.push(String::new());
+            for word in line.split(' ') {
+                let row = rows.last().unwrap().chars().count();
+                if row > 0 && row + 1 + word.chars().count() > 77 {
+                    rows.push(String::new());
+                } else if row > 0 {
+                    rows.last_mut().unwrap().push(' ');
+                }
+                for c in word.chars() {
+                    if rows.last().unwrap().chars().count() == 77 {
+                        rows.push(String::new());
+                    }
+                    rows.last_mut().unwrap().push(c);
+                }
+            }
+        }
+        let screen = claude_idle_screen().replace("\u{276f}\n", &format!("\u{276f} {}\n", rows.join("\n  ")));
+        if !shown.starts_with('/') || shown.contains(char::is_whitespace) {
+            return screen;
+        }
+        let mode = screen.trim_end().rfind('\n').unwrap() + 1;
+        format!("{}  {shown}   What it does\n  /config   Open the settings\n  /context  Show the context\n  /cost     Show the cost\n", &screen[..mode])
     }
 
     /// Claude Code's idle screen with an empty input box, as recorded on 2026-11-19.
