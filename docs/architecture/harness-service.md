@@ -8,7 +8,16 @@ Related [typing holds](typing-holds.md), [sequence numbers](sequence-numbers.md)
 
 ## Experimental Feature Delivery
 
-Native consent covers opt-in, charter and launches. Reconnect clears consent, edits void approval. Revoke on damage blocks the project. Restore only a receipt-matching backup with fresh consent required. Replacement leads inherit live engineers. Missing launches need verification or closure. Every validator attempt counts. No delivery rights, SHA attestation or automatic verdicts. Conversation hashes bar resume. Final done closes idle members, lead last, even after opt-out.
+Native consent covers opt-in, charter and launches. Reconnect clears consent, edits void approval. Revoke on damage blocks the project. Restore only a receipt-matching backup with fresh consent required. Replacement leads inherit live engineers. Missing launches need verification or closure. Conversation hashes bar resume. Final done closes idle members, lead last, even after opt-out.
+
+After the operator starts a run, its members go on with the `unit` tool (MCR-666, owner 18 Dec 2026). The lead starts engineers and asks for a review of a head an engineer recorded as built and tested. The harness starts one fresh validator per head, and that validator records one verdict. Only the lead keeps its role's delivery (MCR-136): it pushes the unit branches, opens the one pull request and merges. Engineers and validators are denied push and merge.
+
+- Who calls, and for which run, comes from the session's own launch record, never from an argument. Every call checks the sign-in, the opt-in and the approved charter again, so a revoke or an edited role stops the tool for all members.
+- The records are the members' word. The harness asks neither git nor GitHub: a head, a pull request and green CI are attested, not verified. `check` compares the records (`units/delivery.rs`) and stops no command. Branch protection and the operator's prompts are the wall.
+- A round is a recorded verdict, four at most. A validator that ended without one is lost, spends no round, and four lost end the reviews too. An approval is refused while a P1 or P2 is open; an open P3 needs a filed issue before `check` allows the merge.
+- A finding's title and place are one plain line each, kept as data of the tool's answer and the Units pane. They are never typed into a task (`plain_prompt` rule). A message to the lead holds fixed words and ids only.
+- Members run without auto mode. No evaluator is started and no deployment is tested: a run ends at the recorded merge.
+- A build before MCR-666 refuses a history that holds such records.
 
 ## Hooks and state
 

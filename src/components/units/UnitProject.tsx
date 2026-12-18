@@ -6,6 +6,10 @@ import { pickDirectory } from '../../utils/tauri';
 import { useSessionsView } from '../../sessionsView';
 
 interface Run { confirmed: boolean; closed?: boolean; replaces?: string; runId: string; digest: string; issue: string; member: string; session: string; head: string | null }
+interface Finding { id: string; severity: string; title: string; where: string }
+interface Round { round: number; validator: string; head: string; verdict: string; findings: Finding[]; resolved: string[] }
+/** What a run's members recorded with the `unit` tool: their word, not checked against git or GitHub. */
+interface Delivery { runId: string; pullRequest: number | null; head: string | null; rounds: Round[]; open: Record<string, string>; followUps: Record<string, string>; checked: string | null; merged: string | null }
 interface Status {
   revision: string;
   digest: string;
@@ -15,6 +19,7 @@ interface Status {
   blockers: string[];
   limitations: string[];
   runs: Run[];
+  delivery?: Delivery[];
 }
 interface Recovery { digest: string; backup: string }
 type Action = 'recover' | 'status' | 'optIn' | 'revoke' | 'approve' | 'start' | 'engineer' | 'validate' | 'replaceLead' | 'replaceValidator' | 'reconcile' | 'closeMissing';
@@ -69,7 +74,7 @@ export default function UnitProject({ revision, busy }: { revision: string; busy
   };
   return <details className="units-skill">
     <summary>Project charter and sessions</summary>
-    <p className="units-hint">Check the saved preset for one repository. Starting a session does not delegate delivery. Units closes idle members after their final done report and closes the lead last. Reports and unmerged work are kept.</p>
+    <p className="units-hint">Check the saved preset for one repository. An approved charter lets the lead start engineers and reviews, push, open the pull request and merge it. Units closes idle members after their final done report and closes the lead last. Reports and unmerged work are kept.</p>
     <fieldset className="units-project" disabled={busy || pending}>
       <Button onClick={() => void perform('choose')}>Choose repository…</Button>
       <code>{binding.repository}</code>
@@ -94,8 +99,22 @@ export default function UnitProject({ revision, busy }: { revision: string; busy
         {ready && <>
           <label>Backlog issue<input value={issue} onChange={e => setIssue(e.target.value)}/></label>
           <Button disabled={!issue.trim()} onClick={() => void perform('start')}>Start supervisor…</Button>
+          <p className="units-hint">The lead starts its engineers and each review itself. Start engineer and Start validator are for recovery.</p>
           <label>Commit for validation<input value={head} onChange={e => setHead(e.target.value)}/></label>
         </>}
+        {(status.delivery ?? []).filter(d => d.pullRequest !== null || d.rounds.length > 0).map(d => {
+          const open = Object.entries(d.open);
+          return <div key={d.runId} className="units-delivery">
+            <p>Run {d.runId.slice(0, 8)} · {d.pullRequest === null ? 'No pull request recorded' : `Pull request #${d.pullRequest}`}
+              {d.merged ? ` · Merged as ${d.merged.slice(0, 12)}` : d.checked ? ` · Merge allowed for ${d.checked.slice(0, 12)}` : ''} · as the members recorded it</p>
+            {d.rounds.map(round => <div key={round.round}>
+              <p>Round {round.round} · {round.verdict} · {round.head.slice(0, 12)} · validator {round.validator}</p>
+              {round.findings.map(f => <p key={f.id}>{f.id} · {f.severity} · {f.title} · {f.where}</p>)}
+              {round.resolved.length > 0 && <p>Resolved: {round.resolved.join(', ')}</p>}
+            </div>)}
+            {open.length > 0 && <p className="units-gap">Open: {open.map(([id, severity]) => `${id} (${severity}${d.followUps[id] ? ', filed as ' + d.followUps[id] : ''})`).join(', ')}</p>}
+          </div>;
+        })}
         {status.runs.map(run => {
           const available = ready && latest.get(run.runId + '/' + run.member) === run && !uncertain.has(run.runId);
           const current = run.digest === status.charter;

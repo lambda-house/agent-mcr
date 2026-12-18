@@ -1,20 +1,37 @@
-//! Operator-driven Feature Delivery. Unit approval covers the constrained
-//! launches below only. No delivery operation, verdict or evidence writer.
+//! Feature Delivery under an approved charter (MCR-666). The operator starts
+//! a run. Its lead starts engineers and asks for reviews with the `unit` tool,
+//! the harness starts a fresh validator per head, and the lead alone pushes,
+//! opens the pull request and merges, with its role's own delivery right.
+//!
+//! What members record with the tool is their word: the harness asks neither
+//! git nor GitHub, so a head, a pull request and green CI are attested, never
+//! verified. The merge gate compares those records and stops no command.
 use super::{agent_found, Facts, Harness, Origin};
 mod cleanup;
 use crate::profiles::{self, digest, Launchable};
-use crate::units::{self, charter, definition::Definition, resolve, skills::Snapshot};
+use crate::units::{self, charter, definition::Definition, delivery, resolve, skills::Snapshot};
 use crate::{features, refs, runner, vault::Vault};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, path::Path, sync::Mutex};
 
-const LIMIT: &str = "Local sessions only. No delegated operations, push, PR, merge, deployment, external writes or issue closure. Owner words and permission prompts still apply. The operator starts each member and supplies the review head. No automatic evidence collection or evaluation. Use status for progress. Report done only at your final handoff when you are no longer needed. Units automatically ends your idle session after that turn. The lead reports done last, after processing all member handoffs. Report done again after any follow-up.";
+const LIMIT: &str = "Delivery for this run's issue only. The lead alone pushes unit branches, opens one pull request against the base and merges it with gh pr merge --merge, and only after the unit tool's check allows that head. Engineers build, test and commit on their unit branch, record the commit with the unit tool and never push. The harness starts one fresh validator per head, and the validator records its verdict with the unit tool. No release, tag, deployment, force push, issue closure or evaluation. Other owner words and permission prompts still apply. Use status for progress. Report done only at your final handoff when you are no longer needed. Units automatically ends your idle session after that turn. The lead reports done last, after it recorded the merge and processed all member handoffs. Report done again after any follow-up.";
+/// How each member uses the `unit` tool. Typed into its task, so fixed text only
+fn tool_guide(member: &str) -> &'static str {
+    match member {
+        "supervisor" => " Use the unit tool. engineer starts an engineer on its own unit branch. When an engineer has recorded a commit as ready, push its branch and open or update the pull request, then call review with that head and the pull request number: the harness starts a fresh validator. status shows verdicts and findings. followup records the issue you filed for a P3 finding. When CI is green for the head, call check with it, and merge only if it allows. After the merge call merged with the merge commit.",
+        "engineer" => " When the build and the tests pass on a commit, call the unit tool with action ready and the full commit id, then tell the lead.",
+        _ => " Record your verdict with the unit tool, action verdict: approve, request-changes or reject, each finding with a severity P1, P2 or P3, a title and where. List in resolved the earlier finding ids this head fixes.",
+    }
+}
+/// Engineers one run may start in all, whoever asks
+const ENGINEERS: usize = 12;
+const FINDINGS: usize = 40;
 const STALE: &str = "The project, preset, sign-in or roles changed. Review the current charter again.";
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
 static SERIAL: Mutex<()> = Mutex::new(());
 
-#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 enum Action {
     Status,
@@ -31,7 +48,7 @@ enum Action {
     CloseMissing,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Request {
     action: Action,
@@ -145,7 +162,7 @@ impl Request {
             Action::OptIn => "Opt this project into Feature Delivery".to_string(),
             Action::Revoke => "Revoke approval for future launches and opt out. If history cannot be read, block this entire Work project until verified recovery".into(),
             Action::Recover => "Restore the exact saved history for this Work project from its local backup, keeping all runs and limits. Leave the project opted out and require new approval".into(),
-            Action::Approve => "Approve the saved charter for local Claude launches".into(),
+            Action::Approve => "Approve the saved charter: Claude members that start each other, and a lead that pushes, opens the pull request and merges".into(),
             Action::Start => format!("Start the Claude lead for {}", self.issue.as_deref()?),
             Action::Engineer => format!("Start a Claude engineer for run {}", self.run_id.as_deref()?),
             Action::ReplaceLead => format!(
@@ -154,13 +171,13 @@ impl Request {
                 self.run_id.as_deref()?
             ),
             Action::ReplaceValidator => format!(
-                "Replace ended validator {} without a verdict in run {} at {} and spend another review round",
+                "Replace ended validator {} without a verdict in run {} at {}. It counts as a lost validator",
                 self.target.as_deref()?,
                 self.run_id.as_deref()?,
                 self.head.as_deref()?
             ),
             Action::CloseMissing => format!(
-                "Close missing launch {} in run {} only if the runner has no such session. Any validator round remains spent. Check the checkout before retrying",
+                "Close missing launch {} in run {} only if the runner has no such session. A validator counts as lost. Check the checkout before retrying",
                 self.target.as_deref()?, self.run_id.as_deref()?
             ),
             Action::Reconcile => format!(
@@ -204,7 +221,12 @@ fn hex(s: &str, n: usize) -> bool {
 type Roles = BTreeMap<String, Launchable>;
 
 fn limited(mut role: Launchable, member: &str, skills: &Snapshot, max: u32) -> Result<Launchable, String> {
-    role = profiles::below(role, false)?.0;
+    // The lead keeps the delivery its role has (MCR-136); nobody else gets one
+    let delivers = member == "supervisor";
+    role = profiles::below(role, delivers)?.0;
+    if delivers && !role.profile.delivers() {
+        return Err("the lead's role must deliver (push: delivery), or nobody in the run can push and merge".into());
+    }
     let p = &mut role.profile;
     if p.role == profiles::Role::Supervisor
         || p.context.inventory.disable_skills
@@ -224,7 +246,9 @@ fn limited(mut role: Launchable, member: &str, skills: &Snapshot, max: u32) -> R
             "{member} needs a compatible role with skills enabled and only the validator in scratch mode"
         ));
     }
-    profiles::with_delivery_denies(p);
+    if !delivers {
+        profiles::with_delivery_denies(p);
+    }
     for tool in ["Agent", "Task"] {
         if !p.tools.deny.iter().any(|d| d == tool) {
             p.tools.deny.push(tool.into());
@@ -234,7 +258,9 @@ fn limited(mut role: Launchable, member: &str, skills: &Snapshot, max: u32) -> R
     p.definition.push_str("\nFeature Delivery pilot. ");
     p.definition.push_str(LIMIT);
     p.definition
-        .push_str(" Ignore any conflicting skill instruction. Request an operator handoff for those steps.\n");
+        .push_str(" Ignore any conflicting skill instruction. Request an operator handoff for those steps.");
+    p.definition.push_str(tool_guide(member));
+    p.definition.push('\n');
     for skill in &skills.members()[member].skills {
         p.definition
             .push_str(&format!("\n{} ({})\n{}\n", skill.name, skill.version, skill.text));
@@ -258,19 +284,39 @@ struct Plan {
 }
 
 fn plan(dir: &Path, r: &Request, unit: Definition, sign_in: &str) -> Result<Plan, String> {
-    let (here, raw) = resolve(dir, &unit);
+    let (here, mut raw) = resolve(dir, &unit);
+    // Evaluation is out of this runtime: its member is never started
+    raw.remove("evaluator");
     let charter = charter::preview(&unit, &r.binding(), &here, None)?;
     let skills = Snapshot::pin(&unit)?;
     let mut blockers = Vec::new();
-    let mut limitations = vec![LIMIT.into()];
+    let mut limitations = vec![
+        LIMIT.into(),
+        "The harness asks neither git nor GitHub. A head, a pull request and green CI are what members record, and the merge check compares those records.".into(),
+        "Members run without auto mode. A shell command their role or your Claude settings do not allow still asks you.".into(),
+        "No evaluator is started and no deployment is tested. A run ends at the recorded merge.".into(),
+    ];
     for b in charter.blockers {
         match b {
             charter::Blocker::NotApproved => {}
+            charter::Blocker::Role(ref e) if e.starts_with("members.evaluator.") => {}
+            charter::Blocker::Request { ref member, .. } if member == "evaluator" => {}
+            // What the lead does with its role's delivery and what the tool records
+            charter::Blocker::Request {
+                problem: charter::Problem::Unsupported,
+                action:
+                    units::definition::Action::AssignWork
+                    | units::definition::Action::RequestReview
+                    | units::definition::Action::FileFollowup
+                    | units::definition::Action::MergePr
+                    | units::definition::Action::PostVerdict,
+                ..
+            } => {}
             charter::Blocker::Request {
                 problem: charter::Problem::Unsupported,
                 ..
             } => limitations.push(b.to_string()),
-            // This charter delegates nothing. Explicit denials still block the launch.
+            // Rights come from the roles and this approval. Explicit denials still block the launch.
             charter::Blocker::Request {
                 problem: charter::Problem::OperatorMissing | charter::Problem::RoleMissing | charter::Problem::NoRole,
                 ..
@@ -320,7 +366,7 @@ fn plan(dir: &Path, r: &Request, unit: Definition, sign_in: &str) -> Result<Plan
     };
     let charter = digest(
         &serde_json::to_vec(&(
-            "local-only-v1",
+            "delivery-v1",
             &r.project,
             &r.revision,
             &charter.digest,
@@ -355,6 +401,89 @@ struct Book {
     approved: Option<String>,
     records: Vec<Record>,
     pins: BTreeMap<String, Value>,
+    // A build before MCR-666 refuses a history that holds any (unknown field)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    facts: Vec<Fact>,
+}
+
+/// What a member recorded with the `unit` tool, kept with the session the
+/// kernel named. Its word: nothing in it was checked against git or GitHub
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Fact {
+    run_id: String,
+    session: String,
+    at: u64,
+    what: What,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+enum What {
+    /// An engineer: the build and the tests passed on this commit
+    Ready { head: String },
+    /// The lead: the pull request is open with this head
+    Opened { head: String, pr: u64 },
+    /// A validator, for the head it was started at
+    Verdict {
+        head: String,
+        verdict: Verdict,
+        findings: Vec<Found>,
+        resolved: Vec<String>,
+    },
+    /// The lead: the issue it filed for a P3 finding
+    FollowUp { finding: String, issue: String },
+    /// The lead said CI is green for this head, and the gate allowed its merge
+    Checked { head: String, pr: u64 },
+    Merged { head: String, pr: u64, commit: String },
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+enum Verdict {
+    Approve,
+    RequestChanges,
+    Reject,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+enum Severity {
+    P1,
+    P2,
+    P3,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Found {
+    /// Round and place in it, as `2.1`: given here, never by the validator
+    id: String,
+    severity: Severity,
+    title: String,
+    #[serde(rename = "where")]
+    place: String,
+}
+
+/// A line a validator wrote. Shown as data by the tool and the app, never typed
+fn line(v: &Value, name: &str) -> Result<String, String> {
+    v.as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 300 && !s.chars().any(char::is_control))
+        .filter(|s| !crate::secret_shape::looks_secret(s))
+        .map(str::to_owned)
+        .ok_or_else(|| format!("{name}: one plain line of up to 300 characters"))
+}
+
+fn why(b: &delivery::Blocker) -> String {
+    use delivery::Blocker as B;
+    match b {
+        B::NotReviewed => "No verdict yet".into(),
+        B::ReviewStale => "The latest verdict is for another head. Ask for a review of this one.".into(),
+        B::ReviewNotPassed(_) | B::ValidationNotPassed(_) => "The latest verdict does not approve this head".into(),
+        B::FindingOpen(id) => format!("Finding {id} is open"),
+        B::FollowUpMissing(id) => format!("P3 finding {id} has no filed issue. Record it with followup."),
+        other => format!("{other:?}"),
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -396,9 +525,13 @@ impl Journal<'_> {
     // Revocation must survive a restart and even the original file reappearing.
     // The vault keeps the exact receipt. A missing image is never an empty run.
     fn open(&self, r: &Request) -> Result<Opened, String> {
+        self.open_for(r.action, r.digest.as_deref(), &r.revision)
+    }
+
+    fn open_for(&self, action: Action, asked: Option<&str>, revision: &str) -> Result<Opened, String> {
         let receipt = self.vault.get(&self.account).map_err(|e| e.0)?;
         let Some(receipt) = receipt else {
-            if r.action == Action::Recover {
+            if action == Action::Recover {
                 return Err(STALE.into());
             }
             return Ok(Opened::Ready(Book::default()));
@@ -409,13 +542,13 @@ impl Journal<'_> {
             return Err("Invalid Units receipt".into());
         }
         if blocked.is_none() {
-            if r.action == Action::Recover {
+            if action == Action::Recover {
                 return Err(STALE.into());
             }
             if let Ok(book) = self.read_image(hash, "json") {
                 return Ok(Opened::Ready(book));
             }
-            if r.action != Action::Revoke {
+            if action != Action::Revoke {
                 return Err("Units history is missing or damaged. Revoke opt-in to block the project and recover from a verified backup.".into());
             }
             self.vault
@@ -423,8 +556,8 @@ impl Journal<'_> {
                 .map_err(|e| e.0)?;
         }
         let backup = format!("{}-{hash}.backup", self.account);
-        if r.action == Action::Recover {
-            if r.digest.as_deref() != Some(hash) {
+        if action == Action::Recover {
+            if asked != Some(hash) {
                 return Err(STALE.into());
             }
             let mut book = self.read_image(hash, "backup").map_err(|_| format!(
@@ -435,14 +568,14 @@ impl Journal<'_> {
             book.recovered_from = Some(hash.into());
             self.save(&book)?;
             return Ok(Opened::Recovery(
-                json!({"revision":r.revision,"restored":true,"optedIn":false,"approved":false,"runs":[]}),
+                json!({"revision":revision,"restored":true,"optedIn":false,"approved":false,"runs":[]}),
             ));
         }
-        if !matches!(r.action, Action::Status | Action::Revoke) {
+        if !matches!(action, Action::Status | Action::Revoke) {
             return Err("Project revoked. Restore verified Units history first.".into());
         }
         Ok(Opened::Recovery(
-            json!({"revision":r.revision,"recovery":{"digest":hash,"backup":backup},"optedIn":false,"approved":false,"runs":[]}),
+            json!({"revision":revision,"recovery":{"digest":hash,"backup":backup},"optedIn":false,"approved":false,"runs":[]}),
         ))
     }
     fn save(&self, book: &Book) -> Result<(), String> {
@@ -472,6 +605,298 @@ impl Book {
         self.pins
             .get(&e.digest)
             .is_some_and(|pin| pin["binding"] == json!(r.binding()) && pin["project"] == r.project)
+    }
+
+    fn facts<'a>(&'a self, run: &'a str) -> impl Iterator<Item = &'a Fact> {
+        self.facts.iter().filter(move |f| f.run_id == run)
+    }
+
+    fn judged(&self, run: &str, validator: &str) -> bool {
+        self.facts(run)
+            .any(|f| f.session == validator && matches!(f.what, What::Verdict { .. }))
+    }
+
+    fn merged(&self, run: &str) -> bool {
+        self.facts(run).any(|f| matches!(f.what, What::Merged { .. }))
+    }
+
+    /// The findings no later round resolved, and the verdicts so far
+    fn open(&self, run: &str) -> (BTreeMap<String, Severity>, usize) {
+        let (mut open, mut rounds) = (BTreeMap::new(), 0);
+        for f in self.facts(run) {
+            if let What::Verdict { findings, resolved, .. } = &f.what {
+                rounds += 1;
+                for id in resolved {
+                    open.remove(id);
+                }
+                open.extend(findings.iter().map(|x| (x.id.clone(), x.severity)));
+            }
+        }
+        (open, rounds)
+    }
+
+    /// One run as its members and the app read it
+    fn state(&self, run: &str) -> Value {
+        let (mut ready, mut rounds, mut follow_ups) = (Vec::new(), Vec::new(), BTreeMap::new());
+        let (mut pr, mut head, mut checked, mut merged) = (Value::Null, Value::Null, Value::Null, Value::Null);
+        for f in self.facts(run) {
+            match &f.what {
+                What::Ready { head } => ready.push(
+                    json!({"head":head,"engineer":f.session,"branch":format!("unit-{}",f.session)}),
+                ),
+                What::Opened { head: at, pr: number } => (pr, head) = (json!(number), json!(at)),
+                What::Verdict {
+                    head,
+                    verdict,
+                    findings,
+                    resolved,
+                } => rounds.push(json!({"round":rounds.len()+1,"validator":f.session,"head":head,
+                    "verdict":verdict,"findings":findings,"resolved":resolved})),
+                What::FollowUp { finding, issue } => {
+                    follow_ups.insert(finding, issue);
+                }
+                What::Checked { head, .. } => checked = json!(head),
+                What::Merged { commit, .. } => merged = json!(commit),
+            }
+        }
+        json!({"runId":run,"pullRequest":pr,"head":head,"ready":ready,"rounds":rounds,"open":self.open(run).0,
+            "followUps":follow_ups,"checked":checked,"merged":merged})
+    }
+
+    fn ready(&mut self, run: &str, engineer: &str, head: String) {
+        let known = |f: &Fact| f.session == engineer && matches!(&f.what, What::Ready { head: h } if *h == head);
+        if !self.facts(run).any(known) {
+            self.note(run, engineer, What::Ready { head });
+        }
+    }
+
+    fn note(&mut self, run: &str, session: &str, what: What) {
+        self.facts.push(Fact {
+            run_id: run.into(),
+            session: session.into(),
+            at: runner::now_ms(),
+            what,
+        });
+    }
+
+    /// The pull request and the head the lead asks a review for
+    fn opened(&mut self, run: &str, lead: &str, head: &str, pr: u64) -> Result<(), String> {
+        if self.merged(run) {
+            return Err("This run's pull request is merged".into());
+        }
+        if !self
+            .facts(run)
+            .any(|f| matches!(&f.what, What::Ready { head: h } if h == head))
+        {
+            return Err(format!("No engineer recorded {head} as built and tested"));
+        }
+        let last = self.facts(run).filter_map(|f| match &f.what {
+            What::Opened { head, pr } => Some((head.clone(), *pr)),
+            _ => None,
+        });
+        match last.last() {
+            Some((_, known)) if known != pr => Err(format!("This run's pull request is #{known}")),
+            Some((known, _)) if known == head => Ok(()),
+            _ => {
+                self.note(run, lead, What::Opened { head: head.into(), pr });
+                Ok(())
+            }
+        }
+    }
+
+    fn verdict(&mut self, run: &str, validator: &str, head: &str, args: &Value) -> Result<Value, String> {
+        if self.judged(run, validator) {
+            return Err("Your verdict is recorded. A new head gets a new validator.".into());
+        }
+        let verdict: Verdict = serde_json::from_value(args["verdict"].clone())
+            .map_err(|_| "verdict: approve, request-changes or reject")?;
+        let (mut open, rounds) = self.open(run);
+        let resolved: Vec<String> = match &args["resolved"] {
+            Value::Null => Vec::new(),
+            listed => serde_json::from_value(listed.clone()).map_err(|_| "resolved: a list of finding ids")?,
+        };
+        if let Some(unknown) = resolved.iter().find(|id| open.remove(*id).is_none()) {
+            return Err(format!("resolved: {unknown} is not an open finding"));
+        }
+        let listed = match &args["findings"] {
+            Value::Null => &[][..],
+            Value::Array(listed) if listed.len() <= FINDINGS => listed,
+            _ => return Err(format!("findings: a list of up to {FINDINGS}")),
+        };
+        let mut findings = Vec::new();
+        for (n, x) in listed.iter().enumerate() {
+            let known = x
+                .as_object()
+                .is_some_and(|o| o.keys().all(|k| ["severity", "title", "where"].contains(&k.as_str())));
+            let severity = serde_json::from_value(x["severity"].clone()).ok().filter(|_| known);
+            findings.push(Found {
+                id: format!("{}.{}", rounds + 1, n + 1),
+                severity: severity.ok_or("findings: each has a severity P1, P2 or P3, a title and where")?,
+                title: line(&x["title"], "title")?,
+                place: line(&x["where"], "where")?,
+            });
+        }
+        open.extend(findings.iter().map(|x| (x.id.clone(), x.severity)));
+        let grave: Vec<_> = open
+            .iter()
+            .filter(|(_, s)| **s != Severity::P3)
+            .map(|(id, _)| id.as_str())
+            .collect();
+        if verdict == Verdict::Approve && !grave.is_empty() {
+            return Err(format!(
+                "approve leaves {} open. List in resolved each one this head fixes, or give another verdict.",
+                grave.join(", ")
+            ));
+        }
+        self.note(
+            run,
+            validator,
+            What::Verdict {
+                head: head.into(),
+                verdict,
+                findings,
+                resolved,
+            },
+        );
+        Ok(json!({"recorded":true,"round":rounds + 1}))
+    }
+
+    fn follow_up(&mut self, run: &str, lead: &str, finding: &str, issue: String) -> Result<(), String> {
+        if self.open(run).0.get(finding) != Some(&Severity::P3) {
+            return Err("finding: an open P3 finding of this run".into());
+        }
+        self.note(
+            run,
+            lead,
+            What::FollowUp {
+                finding: finding.into(),
+                issue,
+            },
+        );
+        Ok(())
+    }
+
+    /// Why the records do not allow `lead` the merge of `head`; empty: they do.
+    /// The caller has established the approval, which is the person's grant,
+    /// and takes the lead's word that CI is green for this head.
+    #[allow(clippy::too_many_arguments)]
+    fn gate(&self, run: &str, lead: &str, r: &Request, issue: &str, head: &str, pr: u64, max: usize) -> Vec<String> {
+        use delivery::{Commit, Outcome, Session};
+        let Some(at) = Commit::parse(head) else {
+            return vec!["head: a full lowercase Git commit id".into()];
+        };
+        let (mut opened, mut engineer, mut rounds, mut follow_ups) = (None, None, Vec::new(), BTreeMap::new());
+        for f in self.facts(run) {
+            match &f.what {
+                What::Ready { head: h } if h == head => engineer = Some(f.session.clone()),
+                What::Opened { pr, .. } => opened = Some(*pr),
+                What::Verdict {
+                    head,
+                    verdict,
+                    findings,
+                    resolved,
+                } => {
+                    let outcome = match verdict {
+                        Verdict::Approve => Outcome::Passed,
+                        _ => Outcome::Failed,
+                    };
+                    let mut all: BTreeMap<_, _> = resolved
+                        .iter()
+                        .map(|id| (id.clone(), delivery::Finding::Resolved))
+                        .collect();
+                    all.extend(findings.iter().map(|x| {
+                        let severity = match x.severity {
+                            Severity::P1 => delivery::Severity::P1,
+                            Severity::P2 => delivery::Severity::P2,
+                            Severity::P3 => delivery::Severity::P3,
+                        };
+                        (x.id.clone(), delivery::Finding::Open(severity))
+                    }));
+                    let Some(commit) = Commit::parse(head) else {
+                        return vec!["Unreadable verdict".into()];
+                    };
+                    rounds.push(delivery::Round {
+                        number: rounds.len() + 1,
+                        session: Session(f.session.clone()),
+                        commit,
+                        review: outcome,
+                        validation: outcome,
+                        findings: all,
+                    });
+                }
+                What::FollowUp { finding, issue } => {
+                    follow_ups.insert(finding.clone(), issue.clone());
+                }
+                _ => {}
+            }
+        }
+        match opened {
+            Some(known) if known == pr => {}
+            Some(known) => return vec![format!("This run's pull request is #{known}")],
+            None => return vec!["No pull request recorded. Call review first.".into()],
+        }
+        let Some(engineer) = engineer else {
+            return vec![format!("No engineer recorded {head} as built and tested")];
+        };
+        let branch = format!("unit-{engineer}");
+        let ci = "ci".to_string();
+        let evidence = delivery::Delivery {
+            assignment: delivery::Assignment {
+                repository: r.repository.clone(),
+                issue: issue.into(),
+                branch: branch.clone(),
+                base: r.base.clone(),
+                engineer: Session(engineer.clone()),
+                supervisor: Session(lead.into()),
+                max_rounds: max,
+                required_ci: [ci.clone()].into(),
+                first_environment: r.ci_environment.clone(),
+            },
+            delegation: Some(delivery::Delegation {
+                by: delivery::Grantor::Human,
+                repository: r.repository.clone(),
+                issue: issue.into(),
+                actions: [
+                    delivery::Action::Push,
+                    delivery::Action::OpenPullRequest,
+                    delivery::Action::Merge,
+                ]
+                .into(),
+            }),
+            local_check: Some(delivery::LocalCheck {
+                session: Session(engineer),
+                commit: at.clone(),
+                build: Outcome::Passed,
+                tests: Outcome::Passed,
+            }),
+            pull_request: Some(delivery::PullRequest {
+                repository: r.repository.clone(),
+                branch,
+                base: r.base.clone(),
+                head: at.clone(),
+                open: true,
+            }),
+            rounds,
+            follow_ups,
+            ci: vec![delivery::CiRun {
+                name: ci,
+                commit: at,
+                outcome: Outcome::Passed,
+            }],
+            merge: None,
+            deployment: None,
+            delivery_test: None,
+            lost_validators: Vec::new(),
+        };
+        let mut found: Vec<String> = match evidence.may_merge(&Session(lead.into())) {
+            delivery::Gate::Allowed => Vec::new(),
+            delivery::Gate::Blocked(blockers) => blockers.iter().map(why).collect(),
+            delivery::Gate::Escalate(_) => {
+                vec!["The review rounds are used and this head is not approved. Escalate to the operator.".into()]
+            }
+        };
+        found.dedup();
+        found
     }
 
     fn reconcile(&mut self, r: &Request, live: &[Value]) -> Result<(), String> {
@@ -547,6 +972,9 @@ impl Book {
                     live.iter()
                         .any(|s| s["id"] == e.session && runner::Exit::deserialize(&s["exit"]).is_err())
                 };
+                if r.action != Action::ReplaceLead && self.merged(id) {
+                    return Err("This run's pull request is merged".into());
+                }
                 let member = if r.action == Action::ReplaceLead {
                     if r.target.as_ref() != Some(&lead.session)
                         || records().any(|e| e.member == "supervisor" && active(e))
@@ -570,28 +998,49 @@ impl Book {
                         if records().filter(|e| e.member == "engineer" && active(e)).count() >= max as usize {
                             return Err("Engineer limit reached".into());
                         }
+                        if records().filter(|e| e.member == "engineer").count() >= ENGINEERS {
+                            return Err("This run started twelve engineers. Escalate to the operator.".into());
+                        }
                         up = Some(&lead.session);
                         "engineer"
                     } else {
                         let mut latest = None;
+                        // A round is a recorded verdict. A validator that left
+                        // none is lost, and counted apart, so it spends no round.
+                        let mut lost = 0;
                         for v in records().filter(|e| e.member == "validator") {
                             if active(v) {
                                 return Err("Finish the previous validator first".into());
+                            }
+                            let judged = self.judged(id, &v.session);
+                            if v.head == r.head && judged {
+                                return Err("That head already has a verdict. Review a new commit.".into());
                             }
                             if v.head == r.head && r.action == Action::Validate {
                                 return Err("That head already has a validator".into());
                             }
                             latest = Some(v);
-                            previous.push(format!("{} at {}", v.session, v.head.as_deref().ok_or("Missing head")?));
+                            if judged {
+                                previous.push(v.session.clone());
+                            } else {
+                                lost += 1;
+                            }
                         }
                         if r.action == Action::ReplaceValidator
                             && !latest.is_some_and(|v| Some(&v.session) == r.target.as_ref() && v.head == r.head)
                         {
                             return Err("Only the latest ended validator on the same head can be replaced".into());
                         }
-                        if previous.len() >= p.unit.spec.delivery.max_rounds.min(4) as usize {
+                        let max = p.unit.spec.delivery.max_rounds.min(4) as usize;
+                        if previous.len() >= max {
                             return Err(
                                 "Four review rounds reached. Escalate to the operator before any further review."
+                                    .into(),
+                            );
+                        }
+                        if lost >= max {
+                            return Err(
+                                "Four validators left no verdict. Escalate to the operator before any further review."
                                     .into(),
                             );
                         }
@@ -605,7 +1054,8 @@ impl Book {
         let reference = r.reference(&issue)?;
         let head = if member == "validator" { r.head.clone() } else { None };
         let mut task = format!(
-            "Feature Delivery run {run_id}, {member}, only {reference}. Read the pinned role guide and skills. {LIMIT}"
+            "Feature Delivery run {run_id}, {member}, only {reference}. Read the pinned role guide and skills. {LIMIT}{}",
+            tool_guide(member)
         );
         if r.action == Action::ReplaceLead {
             task.push_str(&format!(" Replacing lead {}. Review the earlier handoff and inspect existing engineer checkouts before assigning work.", r.target.as_deref().ok_or(STALE)?));
@@ -619,10 +1069,10 @@ impl Book {
         }
         let tree = if let Some(commit) = &head {
             task.push_str(&format!(
-                " Review the whole head {commit} independently. Report findings with this run and SHA."
+                " Review the whole head {commit} independently and record your verdict with the unit tool."
             ));
             if !previous.is_empty() {
-                task.push_str(&format!(" Obtain earlier findings and fixing commits from the operator before review. Prior validators: {}.",previous.join(", ")))
+                task.push_str(&format!(" {} earlier rounds left verdicts. Read them with the unit tool, action status, before the review, and say for each open finding whether this head resolves it.", previous.len()))
             }
             json!({"repo":r.repository,"commit":commit})
         } else {
@@ -746,20 +1196,246 @@ impl Harness {
         self.check_unit_identity(sign_in)
     }
 
+    /// One reserved launch of a member, for the operator or for the run's lead.
+    /// The caller has established the opt-in and the approval of `p`.
+    #[allow(clippy::too_many_arguments)]
+    fn unit_launch(
+        &self,
+        r: &Request,
+        value: Value,
+        p: &Plan,
+        book: &mut Book,
+        journal: &Journal,
+        sign_in: &str,
+        under: &refs::Entered,
+    ) -> Result<String, String> {
+        let repo = Path::new(&r.repository);
+        if self.resolve(repo).as_deref().ok() != Some(repo) || !agent_found("claude", repo) {
+            return Err("Check the repository folder and Claude installation".into());
+        }
+        let mut req = book.reserve(r, p, &self.runner_sessions()?)?;
+        req["unitRequest"] = value;
+        let declared = refs::Declared::of(&req, under)?;
+        if let Some((project, id)) = refs::work_item(&declared.refs[0]) {
+            let item = crate::work::item(&self.memory, &json!({"project":project,"id":id,"signIn":sign_in}))?;
+            if item["state"] != "ok" || item["signIn"] != *sign_in || item["item"]["id"] != id {
+                return Err("Work could not verify this item".into());
+            }
+        }
+        self.check_unit_identity(sign_in)?;
+        // Commit the attempt first. A lost spawn reply never frees a
+        // slot, manufactures a successful start or permits a retry.
+        journal.save(book)?;
+        let record = book.records.last_mut().ok_or("Missing reservation")?;
+        let sent = std::cell::Cell::new(false);
+        let result = match self.create_as(
+            &req,
+            false,
+            Some(p.roles[&record.member].clone()),
+            Origin::Unit(&sent),
+            &declared,
+        ) {
+            Ok(result) => result,
+            Err(error) if !sent.get() => {
+                book.records.pop();
+                journal.save(book)?;
+                return Err(error);
+            }
+            Err(error) => {
+                return Err(format!(
+                    "{error}. Unit launch unconfirmed. Check Live for {} before proceeding.",
+                    record.session
+                ))
+            }
+        };
+        if result["id"] != record.session {
+            return Err("Unexpected unit session identity".into());
+        }
+        record.confirmed = true;
+        self.attach_unit_lead(book.records.last().ok_or(STALE)?, book);
+        journal.save(book)?;
+        Ok(book.records.last().ok_or(STALE)?.session.clone())
+    }
+
+    fn unit_journal(&self, project: &str) -> Result<Journal<'_>, String> {
+        let account = format!(
+            "unit-{}",
+            digest(&serde_json::to_vec(&(&self.dir, project)).map_err(|e| e.to_string())?)
+        );
+        Ok(Journal {
+            dir: &self.dir,
+            vault: self.roles_known.as_ref(),
+            account,
+        })
+    }
+
+    /// The `unit` tool of a member. Who asks and for which run comes from the
+    /// session's own launch record, never from an argument, and every call is
+    /// checked against the charter the operator approved, as it is now.
+    pub(super) fn unit_tool(&self, me: &str, args: &Value, under: &refs::Entered) -> Result<Value, String> {
+        const GONE: &str = "This run's charter or its approval changed. Stop and ask the operator.";
+        let seat = super::lock(&self.store)
+            .sessions
+            .get(me)
+            .and_then(|t| Some((t.unit_run.clone()?, t.unit_member.clone()?, t.unit_project.clone()?)));
+        let (run, member, project) = seat.ok_or("Only a member of a Feature Delivery run has this tool")?;
+        let act = args["action"].as_str().ok_or("action is required")?;
+        let sign_in = refs::Declared::of(&json!({}), under)?.under;
+        self.check_unit_identity(&sign_in)?;
+        let _guard = SERIAL.lock().map_err(|_| "Units state unavailable")?;
+        let journal = self.unit_journal(&project)?;
+        let Opened::Ready(mut book) = journal.open_for(Action::Status, None, "")? else {
+            return Err(GONE.into());
+        };
+        let seat = book
+            .records
+            .iter()
+            .rfind(|e| e.session == me && e.run_id == run && e.member == member && e.confirmed && !e.closed)
+            .ok_or(GONE)?;
+        let (charter, issue, seat_head) = (seat.digest.clone(), seat.issue.clone(), seat.head.clone());
+        let pin = book.pins.get(&charter).filter(|pin| pin["project"] == json!(project)).ok_or(GONE)?;
+        let word = |v: &Value| v.as_str().map(str::to_owned).ok_or(GONE);
+        let mut r = Request {
+            action: Action::Status,
+            revision: word(&pin["revision"])?,
+            project,
+            repository: word(&pin["binding"]["repository"])?,
+            base: word(&pin["binding"]["base"])?,
+            local_build: word(&pin["binding"]["local_build"])?,
+            ci_environment: word(&pin["binding"]["ci_environment"])?,
+            digest: None,
+            issue: None,
+            run_id: Some(run.clone()),
+            target: None,
+            head: None,
+        };
+        let binding = digest(&serde_json::to_vec(&(&sign_in, r.binding())).map_err(|e| e.to_string())?);
+        let (yaml, revision) = units::load_revision(&self.dir)?;
+        let p = plan(&self.dir, &r, units::parse_pilot(&yaml)?, &sign_in)?;
+        if revision != r.revision || book.binding.as_ref() != Some(&binding) || !book.approved(&p) || charter != p.charter
+        {
+            return Err(GONE.into());
+        }
+        r.digest = Some(p.digest.clone());
+        self.check_unit_identity(&sign_in)?;
+        let commit = |key: &str| {
+            args[key]
+                .as_str()
+                .filter(|s| hex(s, 40) || hex(s, 64))
+                .map(str::to_owned)
+                .ok_or_else(|| format!("{key}: a full lowercase Git commit id"))
+        };
+        let number = || args["pr"].as_u64().filter(|n| *n > 0).ok_or("pr: the pull request's number");
+        let max = p.unit.spec.delivery.max_rounds.min(4) as usize;
+        let lead = book
+            .records
+            .iter()
+            .rfind(|e| e.run_id == run && e.member == "supervisor" && e.confirmed && !e.closed)
+            .map(|e| e.session.clone());
+        // Fixed words and ids only: a member reads the rest with `status`
+        let tell = |text: String| {
+            if let Some(lead) = lead.as_deref().filter(|lead| *lead != me) {
+                let _ = self.send(me, lead, &text, false, None, 0);
+            }
+        };
+        // The same request the operator's button sends, for the run of the caller
+        let launch = |r: &mut Request, book: &mut Book, action: Action| -> Result<String, String> {
+            r.action = action;
+            let value = serde_json::to_value(&*r).map_err(|e| e.to_string())?;
+            *r = Request::parse(value.clone())?;
+            self.unit_launch(r, value, &p, book, &journal, &sign_in, under)
+        };
+        let mut out = match (member.as_str(), act) {
+            (_, "status") => json!({}),
+            ("supervisor", "engineer") => {
+                let session = launch(&mut r, &mut book, Action::Engineer)?;
+                json!({"started":session,"branch":format!("unit-{session}")})
+            }
+            ("engineer", "ready") => {
+                let head = commit("head")?;
+                book.ready(&run, me, head.clone());
+                journal.save(&book)?;
+                tell(format!(
+                    "Feature Delivery run {run}: engineer {me} recorded {head} on unit-{me} as built and tested."
+                ));
+                json!({"recorded":true})
+            }
+            ("supervisor", "review") => {
+                let head = commit("head")?;
+                book.opened(&run, me, &head, number()?)?;
+                // A validator that ended without a verdict on this head is replaced
+                let lost = book
+                    .records
+                    .iter()
+                    .rfind(|e| e.run_id == run && e.member == "validator")
+                    .filter(|e| e.head.as_ref() == Some(&head) && !book.judged(&run, &e.session))
+                    .map(|e| e.session.clone());
+                let action = if lost.is_some() { Action::ReplaceValidator } else { Action::Validate };
+                (r.head, r.target) = (Some(head), lost);
+                let session = launch(&mut r, &mut book, action)?;
+                json!({"validator":session})
+            }
+            ("validator", "verdict") => {
+                let head = seat_head.ok_or(GONE)?;
+                let recorded = book.verdict(&run, me, &head, args)?;
+                journal.save(&book)?;
+                tell(format!(
+                    "Feature Delivery run {run}: validator {me} recorded its verdict for {head}. Read it with the unit tool, action status."
+                ));
+                recorded
+            }
+            ("supervisor", "followup") => {
+                let filed = args["issue"].as_str().ok_or("issue: the issue you filed")?;
+                let finding = args["finding"].as_str().ok_or("finding: the finding's id")?;
+                book.follow_up(&run, me, finding, r.reference(filed)?)?;
+                journal.save(&book)?;
+                json!({"recorded":true})
+            }
+            ("supervisor", "check") => {
+                let (head, pr) = (commit("head")?, number()?);
+                if book.merged(&run) {
+                    return Err("This run's pull request is merged".into());
+                }
+                let blockers = book.gate(&run, me, &r, &issue, &head, pr, max);
+                if blockers.is_empty() {
+                    book.note(&run, me, What::Checked { head, pr });
+                    journal.save(&book)?;
+                    json!({"allowed":true,"merge":format!("gh pr merge --merge -- {pr}")})
+                } else {
+                    json!({"allowed":false,"blockers":blockers})
+                }
+            }
+            ("supervisor", "merged") => {
+                let commit = commit("commit")?;
+                if book.merged(&run) {
+                    return Err("The merge is recorded".into());
+                }
+                let checked = book.facts(&run).filter_map(|f| match &f.what {
+                    What::Checked { head, pr } => Some((head.clone(), *pr)),
+                    _ => None,
+                });
+                let (head, pr) = checked.last().ok_or("No check allowed a merge in this run")?;
+                book.note(&run, me, What::Merged { head, pr, commit });
+                journal.save(&book)?;
+                json!({"recorded":true})
+            }
+            _ => return Err(format!("A {member} has no unit action {act}")),
+        };
+        let state = book.state(&run);
+        for (key, value) in state.as_object().into_iter().flatten() {
+            out[key] = value.clone();
+        }
+        out["member"] = json!(member);
+        out["issue"] = json!(issue);
+        Ok(out)
+    }
+
     pub(super) fn unit_runtime(&self, value: Value, under: &refs::Entered) -> Result<Value, String> {
         let r = Request::parse(value.clone())?;
         let sign_in = refs::Declared::of(&json!({}), under)?.under;
         self.check_unit_identity(&sign_in)?;
         let _guard = SERIAL.lock().map_err(|_| "Units state unavailable")?;
-        let account = format!(
-            "unit-{}",
-            digest(&serde_json::to_vec(&(&self.dir, &r.project)).map_err(|e| e.to_string())?)
-        );
-        let journal = Journal {
-            dir: &self.dir,
-            vault: self.roles_known.as_ref(),
-            account,
-        };
+        let journal = self.unit_journal(&r.project)?;
         self.check_unit_identity(&sign_in)?;
         let mut book = match journal.open(&r)? {
             Opened::Ready(book) => book,
@@ -830,51 +1506,7 @@ impl Harness {
                 if !opted || !book.approved(&p) {
                     return Err("Approve this project and charter first".into());
                 }
-                let repo = Path::new(&r.repository);
-                if self.resolve(repo).as_deref().ok() != Some(repo) || !agent_found("claude", repo) {
-                    return Err("Check the repository folder and Claude installation".into());
-                }
-                let mut req = book.reserve(&r, &p, &self.runner_sessions()?)?;
-                req["unitRequest"] = value;
-                let declared = refs::Declared::of(&req, under)?;
-                if let Some((project, id)) = refs::work_item(&declared.refs[0]) {
-                    let item = crate::work::item(&self.memory, &json!({"project":project,"id":id,"signIn":sign_in}))?;
-                    if item["state"] != "ok" || item["signIn"] != sign_in || item["item"]["id"] != id {
-                        return Err("Work could not verify this item".into());
-                    }
-                }
-                self.check_unit_identity(&sign_in)?;
-                // Commit the attempt first. A lost spawn reply never frees a
-                // slot, manufactures a successful start or permits a retry.
-                journal.save(&book)?;
-                let record = book.records.last_mut().ok_or("Missing reservation")?;
-                let sent = std::cell::Cell::new(false);
-                let result = match self.create_as(
-                    &req,
-                    false,
-                    Some(p.roles[&record.member].clone()),
-                    Origin::Unit(&sent),
-                    &declared,
-                ) {
-                    Ok(result) => result,
-                    Err(error) if !sent.get() => {
-                        book.records.pop();
-                        journal.save(&book)?;
-                        return Err(error);
-                    }
-                    Err(error) => {
-                        return Err(format!(
-                            "{error}. Unit launch unconfirmed. Check Live for {} before proceeding.",
-                            record.session
-                        ))
-                    }
-                };
-                if result["id"] != record.session {
-                    return Err("Unexpected unit session identity".into());
-                }
-                record.confirmed = true;
-                self.attach_unit_lead(book.records.last().ok_or(STALE)?, &book);
-                journal.save(&book)?;
+                self.unit_launch(&r, value, &p, &mut book, &journal, &sign_in, under)?;
             }
         }
         self.check_unit_identity(&sign_in)?;
@@ -884,9 +1516,16 @@ impl Harness {
         if opted && book.uncertain(&p) {
             blockers.push("Check the unconfirmed launch before starting another session".into());
         }
+        let mut delivery: Vec<Value> = Vec::new();
+        for e in &runs {
+            if !delivery.iter().any(|d| d["runId"] == e.run_id) {
+                delivery.push(book.state(&e.run_id));
+            }
+        }
         Ok(
             json!({"revision":revision,"digest":p.digest,"charter":p.charter,"optedIn":opted,
-            "approved":opted && book.approved(&p),"blockers":blockers,"limitations":p.limitations,"roles":p.details,"runs":runs}),
+            "approved":opted && book.approved(&p),"blockers":blockers,"limitations":p.limitations,"roles":p.details,"runs":runs,
+            "delivery":delivery}),
         )
     }
 }
@@ -942,19 +1581,28 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
         let mut r = Request::parse(request(dir)).unwrap();
-        assert!(plan(dir, &r, units::parse_pilot(FEATURE_DELIVERY).unwrap(), "first")
-            .unwrap()
-            .blockers
-            .iter()
-            .any(|e| e.contains("evaluator")));
+        // The shipped preset names a role for the evaluator that nobody has:
+        // no run starts that member, so it blocks nothing and is no role here
+        let shipped = plan(dir, &r, units::parse_pilot(FEATURE_DELIVERY).unwrap(), "first").unwrap();
+        assert!(shipped.blockers.is_empty(), "{:?}", shipped.blockers);
         let p = prepare(dir, &r, "first");
         assert!(p.blockers.is_empty(), "{:?}", p.blockers);
-        assert!(p.limitations.iter().any(|e| e.contains("merge-pr")));
+        assert_eq!(p.roles.keys().collect::<Vec<_>>(), ["engineer", "supervisor", "validator"]);
+        // What the tool and the lead's own right carry is no limit any more;
+        // an engineer's push still is one, and so is everything of the evaluator
+        let limits = p.limitations.join("\n");
+        assert!(limits.contains("push-branch") && !limits.contains("merge-pr") && !limits.contains("post-verdict"));
+        assert!(!limits.contains("evaluator ·") && !limits.contains("post-evaluation"), "{limits}");
         for (id, l) in &p.roles {
-            assert!(!l.profile.delivers());
-            assert!(profiles::NO_DELIVERY_DENIES
-                .iter()
-                .all(|d| l.profile.tools.deny.iter().any(|x| x == d)));
+            // Only the lead delivers; an engineer and a validator can neither push nor merge
+            assert_eq!(l.profile.delivers(), id == "supervisor");
+            assert_eq!(
+                profiles::NO_DELIVERY_DENIES
+                    .iter()
+                    .all(|d| l.profile.tools.deny.iter().any(|x| x == d)),
+                id != "supervisor"
+            );
+            assert!(l.profile.definition.contains(tool_guide(id).trim()));
             assert_eq!(
                 l.profile.limits.max_executors,
                 Some(if id == "supervisor" { 3 } else { 0 })
@@ -985,6 +1633,11 @@ mod tests {
             .tools
             .deny
             .contains(&"WebFetch".into()));
+        // A lead that cannot push leaves nobody who can deliver: no approval
+        file.roles["lead"].permissions.push = crate::profiles::Push::None;
+        std::fs::write(dir.join("roles.yaml"), crate::roles::render(&file).unwrap()).unwrap();
+        let undelivered = prepare(dir, &r, "first");
+        assert!(undelivered.blockers.iter().any(|b| b.contains("must deliver")), "{:?}", undelivered.blockers);
     }
 
     #[test]
@@ -1024,14 +1677,22 @@ mod tests {
             let v = book.reserve(&r, &p, &live).unwrap();
             assert!(v["supervisor"].is_null());
             assert_eq!(v["worktree"]["commit"], json!(r.head));
+            // Finding text is data of the tool, never part of a typed task
+            assert!(!v["task"].to_string().contains("Broken"));
+            assert_eq!(v["task"].to_string().contains("earlier rounds"), n > 1);
             book.records.last_mut().unwrap().confirmed = true;
-            assert!(book.reserve(&r, &p, &live).is_err());
+            assert!(book.reserve(&r, &p, &live).unwrap_err().contains("already has a validator"));
+            let (run, session, head) = (r.run_id.clone().unwrap(), v["unitSession"].as_str().unwrap(), r.head.clone().unwrap());
+            let found = json!({"verdict":"request-changes","findings":[{"severity":"P2","title":"Broken","where":"a.rs:1"}]});
+            assert_eq!(book.verdict(&run, session, &head, &found).unwrap()["round"], n);
+            assert!(book.reserve(&r, &p, &live).unwrap_err().contains("already has a verdict"));
             r.head = Some("a".repeat(40));
             assert!(book
                 .reserve(&r, &p, &[lead.clone(), json!({"id":v["unitSession"]})])
                 .is_err());
         }
-        assert!(book.reserve(&r, &p, &live).unwrap_err().contains("Four"));
+        // Four recorded verdicts are the four rounds
+        assert!(book.reserve(&r, &p, &live).unwrap_err().contains("Four review rounds"));
         r.action = Action::Start;
         r.issue = Some("MCR-501".into());
         let second = book.reserve(&r, &p, &live).unwrap();
@@ -1088,7 +1749,104 @@ mod tests {
             assert!(book.reconcile(&r, &live).is_err());
             r.action = Action::ReplaceValidator;
         }
-        assert!(book.reserve(&r, &p, &live).unwrap_err().contains("Four"));
+        // None left a verdict: no round is spent, and four lost stop the run all the same
+        assert!(book.reserve(&r, &p, &live).unwrap_err().contains("Four validators left no verdict"));
+    }
+
+    #[test]
+    fn a_merge_is_allowed_only_by_the_latest_verdict_on_that_head() {
+        let temp = tempfile::tempdir().unwrap();
+        let r = Request::parse(request(temp.path())).unwrap();
+        let (run, lead, issue) = ("run", "lead", "jira:MCR-1");
+        let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+        let mut book = Book::default();
+        let gate = |book: &Book, head: &str, pr| book.gate(run, lead, &r, issue, head, pr, 4);
+        // No review without an engineer's word for that commit, and one pull request per run
+        assert!(book.opened(run, lead, &a, 7).unwrap_err().contains("built and tested"));
+        assert!(gate(&book, &a, 7)[0].contains("review first"));
+        book.ready(run, "eng", a.clone());
+        book.ready(run, "eng", a.clone());
+        assert_eq!(book.facts.len(), 1);
+        book.opened(run, lead, &a, 7).unwrap();
+        book.opened(run, lead, &a, 7).unwrap();
+        assert_eq!(book.facts.len(), 2);
+        assert!(book.opened(run, lead, &a, 8).unwrap_err().contains("#7"));
+        assert_eq!(gate(&book, &a, 7), ["No verdict yet"]);
+        assert!(gate(&book, &a, 8)[0].contains("#7"));
+        assert!(gate(&book, "HEAD", 7)[0].contains("commit id"));
+        // What a validator may not record
+        let verdict = |book: &mut Book, who: &str, head: &str, v: Value| book.verdict(run, who, head, &v);
+        let finding = |severity: &str, title: &str| json!({"severity":severity,"title":title,"where":"src/a.rs:3"});
+        for bad in [
+            json!({"verdict":"fine"}),
+            json!({"verdict":"approve","findings":[finding("P1","Loses data")]}),
+            json!({"verdict":"approve","findings":[finding("P2","Wrong total")]}),
+            json!({"verdict":"reject","findings":[finding("P4","Unknown")]}),
+            json!({"verdict":"reject","findings":[finding("P1","two\nlines")]}),
+            json!({"verdict":"reject","findings":[finding("P1","")]}),
+            json!({"verdict":"reject","findings":[finding("P1",&"x".repeat(301))]}),
+            json!({"verdict":"reject","findings":[{"severity":"P1","title":"t","where":"w","id":"9.9"}]}),
+            json!({"verdict":"reject","findings":vec![finding("P3","Many"); FINDINGS + 1]}),
+            json!({"verdict":"reject","resolved":["1.1"]}),
+            json!({"verdict":"reject","findings":"all of it"}),
+        ] {
+            assert!(verdict(&mut book, "v1", &a, bad.clone()).is_err(), "{bad}");
+        }
+        assert_eq!(book.facts.len(), 2);
+        let first = json!({"verdict":"request-changes","findings":[finding("P1","Loses data"),finding("P3","Slow list")]});
+        assert_eq!(verdict(&mut book, "v1", &a, first.clone()).unwrap()["round"], 1);
+        assert!(verdict(&mut book, "v1", &a, first).unwrap_err().contains("recorded"));
+        let blocked = gate(&book, &a, 7);
+        assert!(blocked.iter().any(|b| b.contains("does not approve")) && blocked.iter().any(|b| b.contains("1.1")), "{blocked:?}");
+        // The next head: an approval has to say that the P1 is fixed
+        book.ready(run, "eng", b.clone());
+        book.opened(run, lead, &b, 7).unwrap();
+        assert!(gate(&book, &b, 7).iter().any(|w| w.contains("another head")));
+        let open = verdict(&mut book, "v2", &b, json!({"verdict":"approve"})).unwrap_err();
+        assert!(open.contains("1.1") && !open.contains("1.2"), "{open}");
+        verdict(&mut book, "v2", &b, json!({"verdict":"approve","resolved":["1.1"]})).unwrap();
+        assert!(verdict(&mut book, "v3", &b, json!({"verdict":"reject","resolved":["1.1"]})).is_err());
+        // The open P3 needs a filed issue, of this run's findings only
+        assert_eq!(gate(&book, &b, 7), ["P3 finding 1.2 has no filed issue. Record it with followup."]);
+        assert!(book.follow_up(run, lead, "1.1", "jira:MCR-2".into()).is_err());
+        assert!(book.follow_up("other", lead, "1.2", "jira:MCR-2".into()).is_err());
+        book.follow_up(run, lead, "1.2", "jira:MCR-2".into()).unwrap();
+        assert_eq!(gate(&book, &b, 7), Vec::<String>::new());
+        // An approval is for its own head, never for the one before or a later one
+        assert!(!gate(&book, &a, 7).is_empty());
+        book.ready(run, "eng", c.clone());
+        assert!(!gate(&book, &c, 7).is_empty());
+        // Another run's records count for nothing here
+        assert!(book.gate("other", lead, &r, issue, &b, 7, 4)[0].contains("review first"));
+        let state = book.state(run);
+        assert_eq!(state["pullRequest"], 7);
+        assert_eq!(state["rounds"][1]["verdict"], "approve");
+        assert_eq!(state["rounds"][0]["findings"][0]["where"], "src/a.rs:3");
+        assert_eq!(state["open"], json!({"1.2":"P3"}));
+        assert_eq!(state["followUps"], json!({"1.2":"jira:MCR-2"}));
+        // And the history reads back as it was written, facts included
+        let text = serde_json::to_string(&book).unwrap();
+        let back: Book = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.state(run), state);
+        assert!(!serde_json::to_string(&Book::default()).unwrap().contains("facts"));
+    }
+
+    #[test]
+    fn the_review_rounds_end_in_an_escalation_not_in_a_merge() {
+        let temp = tempfile::tempdir().unwrap();
+        let r = Request::parse(request(temp.path())).unwrap();
+        let mut book = Book::default();
+        let head = |n: usize| n.to_string().repeat(40);
+        for n in 1..=3 {
+            book.ready("run", "eng", head(n));
+            book.opened("run", "lead", &head(n), 7).unwrap();
+            let found = json!({"verdict":"request-changes","findings":[{"severity":"P2","title":"Again","where":"a.rs"}],
+                "resolved": if n > 1 { json!([format!("{}.1", n - 1)]) } else { json!([]) }});
+            book.verdict("run", &format!("v{n}"), &head(n), &found).unwrap();
+        }
+        let blocked = book.gate("run", "lead", &r, "jira:MCR-1", &head(3), 7, 3);
+        assert!(blocked[0].contains("Escalate"), "{blocked:?}");
+        assert!(book.gate("run", "lead", &r, "jira:MCR-1", &head(3), 7, 4)[0].contains("does not approve"));
     }
 
     #[test]
@@ -1327,6 +2085,137 @@ mod tests {
         assert_ne!(next["digest"], signed["digest"]);
     }
 
+    /// MCR-666: after the operator's start the members go on by themselves.
+    #[cfg(unix)]
+    #[test]
+    fn members_deliver_with_the_unit_tool() {
+        use crate::runner::lock;
+        use std::sync::Arc;
+        let base = crate::ipc::test_socket_dir("mcr666");
+        std::fs::create_dir_all(&base).unwrap();
+        let temp = tempfile::tempdir_in(base).unwrap();
+        let dir = dunce::canonicalize(temp.path()).unwrap();
+        let repo = dir.join("track/repo");
+        let commit = crate::worktrees::tests::init(&repo);
+        runner::set_consent(&dir, true).unwrap();
+        std::fs::write(dir.join("features.json"), r#"{"preset":"alpha"}"#).unwrap();
+        let (spawned, server) = super::super::tests::recording_runner(
+            &dir,
+            Arc::new(Mutex::new(Vec::new())),
+            std::time::Duration::ZERO,
+            false,
+        );
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+        let rig = crate::memory::tests::Rig::signed_in();
+        h.memory = rig.memory.clone();
+        let mut req = request(&repo);
+        let call = |req: &Value| h.control(&json!({"op":"unit_runtime","request":req}));
+        // The shipped preset as it is: the evaluator's missing role blocks nothing
+        let status = call(&req).unwrap();
+        assert_eq!(status["blockers"], json!([]));
+        req["digest"] = status["digest"].clone();
+        for action in ["optIn", "approve"] {
+            req["action"] = json!(action);
+            call(&req).unwrap();
+        }
+        req["issue"] = json!("MCR-666");
+        req["action"] = json!("start");
+        let started = call(&req).unwrap();
+        let run = started["runs"][0]["runId"].clone();
+        let lead = started["runs"][0]["session"].as_str().unwrap();
+        let unit = |who: &str, args: Value| h.agent_tool(who, "unit", &args);
+        let inbox = |who: &str| h.agent_tool(who, "read_inbox", &json!({})).unwrap().to_string();
+        // Who asks is the session the kernel named: nobody else has a run
+        assert!(unit("nobody", json!({"action":"status"})).unwrap_err().contains("Only a member"));
+        let first = unit(lead, json!({"action":"status"})).unwrap();
+        assert_eq!((&first["member"], &first["issue"], &first["runId"]), (&json!("supervisor"), &json!("MCR-666"), &run));
+        assert!(unit(lead, json!({"action":"verdict","verdict":"approve"})).unwrap_err().contains("no unit action"));
+        assert!(unit(lead, json!({})).is_err());
+        // The lead starts its engineer, below itself and without delivery
+        let made = unit(lead, json!({"action":"engineer"})).unwrap();
+        let engineer = made["started"].as_str().unwrap();
+        assert_eq!(made["branch"], format!("unit-{engineer}"));
+        assert_eq!(lock(&h.store).sessions[engineer].supervisor.as_deref(), Some(lead));
+        assert!(unit(engineer, json!({"action":"engineer"})).is_err());
+        assert!(unit(engineer, json!({"action":"review","head":commit,"pr":7})).is_err());
+        // No review of a commit no engineer vouched for
+        assert!(unit(lead, json!({"action":"review","head":commit,"pr":7})).unwrap_err().contains("built and tested"));
+        assert!(unit(engineer, json!({"action":"ready","head":"HEAD"})).is_err());
+        unit(engineer, json!({"action":"ready","head":commit})).unwrap();
+        assert!(inbox(lead).contains("built and tested"));
+        assert!(unit(lead, json!({"action":"review","head":commit})).is_err());
+        let early = unit(lead, json!({"action":"check","head":commit,"pr":7})).unwrap();
+        assert_eq!(early["allowed"], false);
+        assert!(early["blockers"][0].as_str().unwrap().contains("review first"));
+        // The harness starts the validator: independent, at that head
+        let review = unit(lead, json!({"action":"review","head":commit,"pr":7})).unwrap();
+        let lost = review["validator"].as_str().unwrap().to_string();
+        assert!(lock(&h.store).sessions[&lost].supervisor.is_none());
+        assert!(unit(lead, json!({"action":"review","head":commit,"pr":7})).unwrap_err().contains("previous validator"));
+        // One that ends without a verdict is replaced by the same call, and spends no round
+        h.runner(json!({"op":"signal","id":lost,"signal":"HUP"})).unwrap();
+        let again = unit(lead, json!({"action":"review","head":commit,"pr":7})).unwrap();
+        let validator = again["validator"].as_str().unwrap();
+        assert_ne!(validator, lost);
+        req["runId"] = run.clone();
+        req["action"] = json!("status");
+        let seen = call(&req).unwrap();
+        assert_eq!(seen["runs"][3]["replaces"], json!(lost));
+        assert_eq!(seen["delivery"][0]["pullRequest"], 7);
+        assert_eq!(unit(lead, json!({"action":"check","head":commit,"pr":7})).unwrap()["blockers"], json!(["No verdict yet"]));
+        // Only the validator of that head records its verdict, and once
+        let verdict = json!({"action":"verdict","verdict":"approve","findings":[{"severity":"P3","title":"Slow list","where":"src/list.rs:4"}]});
+        assert!(unit(engineer, verdict.clone()).is_err());
+        assert_eq!(unit(validator, verdict.clone()).unwrap()["round"], 1);
+        assert!(unit(validator, verdict).is_err());
+        let told = inbox(lead);
+        assert!(told.contains("recorded its verdict") && !told.contains("Slow list"), "{told}");
+        // Its text is data of the tool's answer
+        let read = unit(lead, json!({"action":"status"})).unwrap();
+        assert_eq!(read["rounds"][0]["findings"][0]["title"], "Slow list");
+        assert_eq!(read["rounds"][0]["validator"], validator);
+        // The P3 needs its issue; then the records allow this head and no other
+        let check = json!({"action":"check","head":commit,"pr":7});
+        assert!(unit(lead, check.clone()).unwrap()["blockers"][0].as_str().unwrap().contains("1.1"));
+        assert!(unit(lead, json!({"action":"merged","commit":commit})).unwrap_err().contains("No check"));
+        assert!(unit(lead, json!({"action":"followup","finding":"1.1","issue":"not an issue"})).is_err());
+        assert!(unit(validator, json!({"action":"followup","finding":"1.1","issue":"MCR-667"})).is_err());
+        unit(lead, json!({"action":"followup","finding":"1.1","issue":"MCR-667"})).unwrap();
+        assert_eq!(unit(lead, json!({"action":"check","head":"f".repeat(40),"pr":7})).unwrap()["allowed"], false);
+        assert_eq!(unit(lead, json!({"action":"check","head":commit,"pr":8})).unwrap()["allowed"], false);
+        assert!(unit(engineer, check.clone()).is_err());
+        let allowed = unit(lead, check).unwrap();
+        assert_eq!((&allowed["allowed"], &allowed["merge"]), (&json!(true), &json!("gh pr merge --merge -- 7")));
+        assert!(unit(lead, json!({"action":"merged","commit":"main"})).is_err());
+        let done = unit(lead, json!({"action":"merged","commit":"e".repeat(40)})).unwrap();
+        assert_eq!(done["merged"], "e".repeat(40));
+        // A merged run starts nobody and records no second merge
+        for more in [json!({"action":"engineer"}), json!({"action":"merged","commit":"e".repeat(40)})] {
+            assert!(unit(lead, more).unwrap_err().contains("merge"));
+        }
+        assert_eq!(call(&req).unwrap()["delivery"][0]["merged"], "e".repeat(40));
+        // Only the lead was launched with delivery
+        assert_eq!(lock(&spawned).len(), 4);
+        for row in lock(&spawned).iter() {
+            let id = row["id"].as_str().unwrap();
+            let tracked = lock(&h.store).sessions[id].clone();
+            assert_eq!(tracked.unit_project.as_deref(), Some("sample"));
+            let pin = profiles::pinned(&dir, &tracked.agent_profile.unwrap()).unwrap();
+            assert_eq!(pin.profile.delivers(), id == lead);
+            let argv = row["argv"].to_string();
+            assert_eq!(argv.contains("'Bash(gh pr merge --merge -- *)'"), id == lead);
+            assert_eq!(argv.contains("'Bash(git push:*)' 'Bash(gh pr merge:*)'"), id != lead);
+        }
+        // Without the approval the tool answers nothing, to anybody
+        req["action"] = json!("revoke");
+        call(&req).unwrap();
+        for who in [lead, engineer, validator] {
+            assert!(unit(who, json!({"action":"status"})).unwrap_err().contains("approval changed"));
+        }
+        super::super::tests::stop_test_runner(&dir, server);
+    }
+
     #[cfg(unix)]
     #[test]
     fn operator_control_uses_real_worktrees_and_a_recording_runner() {
@@ -1361,7 +2250,7 @@ mod tests {
         assert!(call(&h, &req).is_err());
         std::fs::write(dir.join("features.json"), r#"{"preset":"alpha"}"#).unwrap();
         let shipped = call(&h, &req).unwrap();
-        assert!(shipped["blockers"].to_string().contains("evaluator-claude"));
+        assert_eq!(shipped["blockers"], json!([]));
         let rev = units::save(&dir, with_backlog(), "shipped").unwrap();
         req["revision"] = json!(rev);
         let status = call(&h, &req).unwrap();
@@ -1440,7 +2329,7 @@ mod tests {
             let resume = json!({"op":"create","resume":tracked.launch_conversation});
             assert!(h.control(&resume).unwrap_err().contains("outside its run"));
             let pin = profiles::pinned(&dir, &tracked.agent_profile.unwrap()).unwrap();
-            assert!(!pin.profile.delivers());
+            assert_eq!(pin.profile.delivers(), tracked.unit_member.as_deref() == Some("supervisor"));
             assert!(pin.profile.definition.contains(LIMIT));
         }
         assert_eq!(lock(&spawned).len(), 3);
@@ -1509,7 +2398,14 @@ mod tests {
         h.update(|s| s.sessions.get_mut(validator).unwrap().draft = false);
         h.close_units_with(runner::now_ms() + 6000, Vec::new);
         assert!(still_live()); // unavailable process table
-        h.close_units_with(runner::now_ms() + 6000, quiet);
+        // A close defers to a launch, and another test's launch may hold that lock
+        for _ in 0..400 {
+            h.close_units_with(runner::now_ms() + 6000, quiet);
+            if !still_live() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
         let rows = h.runner_sessions().unwrap();
         assert!(rows.iter().any(|row| row["id"] == validator && !row["exit"].is_null()));
         assert!(rows.iter().any(|row| row["id"] == worker && row["exit"].is_null()));

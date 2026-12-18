@@ -2,6 +2,8 @@
 //! binding can be read from YAML or written by these commands.
 pub mod charter;
 pub mod definition;
+#[allow(dead_code)] // The run reads the merge gate; deployment and its test stay unrecorded (MCR-666).
+pub mod delivery;
 #[allow(dead_code)] // The run store consumes the snapshot accessors.
 pub mod skills;
 
@@ -132,7 +134,7 @@ fn preview(dir: &Path, text: &str) -> Result<Preview, String> {
         && !here.roles.contains_key("evaluator-claude")
         && dir.join("roles.yaml").symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
     {
-        gaps.push("With the shipped roles, open YAML and change only the evaluator’s role from evaluator-claude to backlog. Choose Save preset, then Preview → Project charter and sessions. The Claude Backlog role denies edits. Automatic evaluation is unavailable.".into());
+        gaps.push("The evaluator's role evaluator-claude is not among your roles. A run starts no evaluator, so nothing is needed: automatic evaluation is unavailable.".into());
     }
     Ok(Preview::Valid {
         definition: Box::new(unit),
@@ -255,7 +257,7 @@ mod tests {
         opt_in(dir);
         let read = |text: &str| serde_json::to_value(preview(dir, text).unwrap()).unwrap();
         let first = read(FEATURE_DELIVERY);
-        assert!(first["gaps"].to_string().contains("evaluator-claude to backlog"));
+        assert!(first["gaps"].to_string().contains("starts no evaluator"));
         let lines = first["blockers"].to_string();
         assert!(lines.contains("not opted in") && lines.contains("not approved"));
         assert!(first["skills"].as_str().unwrap().contains("engineer (implementer)"));

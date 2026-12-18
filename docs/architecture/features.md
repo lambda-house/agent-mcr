@@ -47,7 +47,7 @@ In this order (`on`, `resolve`):
 
 ### Agent Units
 
-`work-units` requires explicit backend support. Rust rechecks after native dialogs. Imports are drafts. No rights without project opt-in and explicit charter approval.
+`work-units` requires explicit backend support. Rust rechecks after native dialogs. Imports are drafts. No rights without project opt-in and explicit charter approval. An approved charter lets the run's lead start members, push, open the pull request and merge (MCR-666); the dialog says so.
 
 ## Update history
 
