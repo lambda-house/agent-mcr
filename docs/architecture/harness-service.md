@@ -8,7 +8,7 @@ Related [typing holds](typing-holds.md), [sequence numbers](sequence-numbers.md)
 
 ## Experimental Feature Delivery
 
-Only the app confirms opt-in, approval and each local launch. The vault authenticates the project journal for one Work sign-in. A service restart or sign-in change requires fresh consent. Every save changes the charter identity. Profiles and skills stay pinned. An uncertain spawn consumes its slot. Validators run outside the author tree on operator-supplied commits. No delegated delivery, verified PR heads or automatic verdicts.
+Native dialogs confirm opt-in, charter and launches. Reconnect or restart expires consent. The vault authenticates project history across sign-ins. Each save invalidates approval. Replacing an ended lead or same-head validator keeps the run and its limits. Each review attempt costs a round. Uncertain starts block run and charter until the runner confirms them. Roles and skills stay pinned. No delivery grants, PR head verification or automatic verdicts. Resume stays barred by conversation hashes after expiry.
 
 ## Hooks and state
 

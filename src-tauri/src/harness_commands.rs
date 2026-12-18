@@ -397,7 +397,14 @@ pub async fn unit_runtime(app: tauri::AppHandle, request: Value, access: State<'
         if !crate::features::on(&config, None, crate::features::WORK_UNITS) || runner::consent(&config) != Some(true) {
             return Err("Enable Agent Units and background processes first".into());
         }
-        if let Some(message) = checked.question() {
+        if let Some(mut message) = checked.question() {
+            if checked.approving() {
+                let mut preview = request.clone();
+                preview["action"] = json!("status");
+                let status = service(json!({"op":"unit_runtime","request":preview}))?;
+                message.push_str("\n\n");
+                message.push_str(&checked.approval_details(&status)?);
+            }
             if !confirmed(&app, "Experimental Agent Units", message, "Confirm", true) {
                 return Err("Cancelled".into());
             }
