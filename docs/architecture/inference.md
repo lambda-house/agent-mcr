@@ -31,7 +31,7 @@ Related: [agent-contract.md](agent-contract.md) (`Envelope::inference`, the guar
 - `profiles::check` reads no file, so it checks a role's `endpoint` by its form only. The Roles screen (`roles::view`) checks it against the settings as a launch will.
 
 **Restart and resume**
-- A restart runs where its session ran, never on today's default. `restart_route` takes the endpoint from the record (`Tracked::endpoint_home`) or from the runner's metadata (`endpointHome`, told before the spawn, for a session whose spawn reply was lost). It refuses when neither says, or when the two disagree.
+- A restart runs where its session ran, never on today's default. `restart_route` takes the endpoint from the required session record (`Tracked::endpoint_home`) and refuses if the runner's metadata (`endpointHome`) disagrees.
 - A restart looks for the conversation only where the session ran (`find_resumable_of`). A copy of the transcript in another home must never move a session to the vendor or onto an endpoint.
 - An explicit resume asks the person's home first, then each endpoint home (`find_resumable_anywhere`), and runs where the conversation was found. A profile that names another endpoint is refused.
 - What reads an agent's config or records for a session reads the session's home: Codex's socket check, `takes_note`, `top_level_thread`, `conversation_evidence`, subagents and context figures. If the endpoint home is gone or fails its check there is no home, never the person's in its place.

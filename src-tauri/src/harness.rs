@@ -7016,7 +7016,11 @@ impl Harness {
     /// a runner restart can resume it after its runner is gone.
     fn restart_plan(&self, id: &str, force: bool, refresh: bool) -> Result<Resume, String> {
         let old = self.session(id)?;
-        let recorded = lock(&self.store).sessions.get(id).and_then(|t| t.agent_profile.clone());
+        // Runner metadata knows the adapter and endpoint, but cannot prove
+        // a bare launch or restore a pin and its permission ceiling.
+        let (recorded, above, creator) = lock(&self.store).sessions.get(id).filter(|t| registered(t))
+            .map(|t| (t.agent_profile.clone(), t.supervisor.clone(), t.created_by.clone()))
+            .ok_or("Cannot restart without the session record. Agent MCR cannot verify its profile and permissions.")?;
         // A Supervisor started bare by an earlier build restarts as the
         // supervisor role: no Supervisor is a bare launch (MCR-406)
         let bare_root = recorded.is_none() && old["meta"]["role"] == "supervisor";
@@ -7031,7 +7035,6 @@ impl Harness {
         // deliver, whatever its pin or the profile now say (MCR-136)
         let launch = match launch {
             Some(l) => {
-                let (above, creator) = lock(&self.store).sessions.get(id).map(|t| (t.supervisor.clone(), t.created_by.clone())).unwrap_or_default();
                 // The root by its record, also while it is not running
                 let all = self.sessions()?;
                 let root = |up: &String| all.iter().any(|s| s["id"] == up.as_str() && s["meta"]["role"] == "supervisor");
@@ -13458,6 +13461,26 @@ mod tests {
             assert!(s.waits["w"].cleared != 0, "launch failed: {launch_failed}");
             assert!(s.messages["q1"].answered && s.messages.values().any(|m| m.to == "asker" && m.in_reply_to.as_deref() == Some("q1")), "launch failed: {launch_failed}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restart_without_a_record_cannot_turn_a_role_into_a_bare_agent() {
+        let t = UnderRoot::new("mcr-513-");
+        let id = t.start("implementer@codex", json!({}));
+        let old = t.h.session(&id).unwrap();
+        assert_eq!(old["meta"]["endpointHome"], "");
+        let record = t.h.update(|s| s.sessions.remove(&id)).unwrap();
+        assert!(record.agent_profile.is_some());
+        assert_eq!(t.h.restart_route(&id, &old), Ok(None));
+        for refresh in [false, true] {
+            let error = t.h.restart(&id, true, refresh).unwrap_err();
+            assert!(error.contains("session record"), "{error}");
+        }
+        assert!(t.h.session(&id).unwrap()["exit"].is_null());
+        assert_eq!(lock(&t.spawned).len(), 1);
+        assert!(lock(&t.h.store).restarting.is_empty());
+        t.stop();
     }
 
     /// MCR-251 S3, review 17801 P2-2: while a session is being restarted the
