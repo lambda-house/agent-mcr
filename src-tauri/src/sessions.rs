@@ -688,8 +688,19 @@ struct Indexed {
     #[serde(skip)]
     parked: bool,
 }
+
+#[derive(Clone, Copy, PartialEq)]
+enum RefreshSource {
+    Discovery,
+    Live,
+}
+
 impl Indexed {
     fn new(path: &Path, provider: &str) -> Self {
+        // Two resets of the same path can share a clock tick.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_REVISION: AtomicU64 = AtomicU64::new(0);
+        let serial = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
         let stem = path
             .file_stem()
             .unwrap_or_default()
@@ -716,7 +727,7 @@ impl Indexed {
                 live_revision: format!(
                     "{}{}",
                     live::revision_prefix(provider),
-                    digest(&format!("{path:?}:{:?}", SystemTime::now()))
+                    digest(&format!("{path:?}:{:?}:{serial}", SystemTime::now()))
                 ),
                 id: stem,
                 provider: provider.into(),
@@ -1352,17 +1363,17 @@ impl Indexed {
 
     /// Both a discovery scan and a Live poll must checkpoint a reset
     /// even when the replacement has the same size and timestamp.
-    fn refresh(&mut self, path: &Path, db: Option<&mut Database>, counted: &mut ScanCounters) -> Result<u64, String> {
+    fn refresh(&mut self, path: &Path, db: Option<&mut Database>, counted: &mut ScanCounters, source: RefreshSource) -> Result<u64, String> {
         let state = |i: &Self| (i.offset, i.modified, i.observed_size, i.caught_up);
         let old = state(self);
-        let result = self.read(path, db, counted);
+        let result = self.read(path, db, counted, source);
         self.dirty |= self.reset || state(self) != old;
         result
     }
 
     /// `counted` gets the metadata calls made, the file opened and the
     /// checkpoint reloaded (MCR-332).
-    fn read(&mut self, path: &Path, db: Option<&mut Database>, counted: &mut ScanCounters) -> Result<u64, String> {
+    fn read(&mut self, path: &Path, db: Option<&mut Database>, counted: &mut ScanCounters, source: RefreshSource) -> Result<u64, String> {
         if self.parser_version != PARSER_VERSION {
             *self = Self::new(path, &self.session.provider);
             self.reset = true;
@@ -1388,20 +1399,21 @@ impl Indexed {
             .unwrap_or(0);
         let identity = transcript_identity(&file, &meta);
         let replaced = !self.identity.is_empty() && self.identity != identity;
-        if !replaced
-            && modified == self.modified
-            && meta.len() == self.observed_size
-            && self.caught_up
+        // A selected transcript can be rewritten within one filesystem clock
+        // tick. Check its bounded anchors even when metadata matches. Discovery
+        // must still skip content reads across the rest of the session list.
+        let same_time = modified == self.modified;
+        let anchors_changed = if !replaced && self.offset > 0 && self.offset <= meta.len()
+            && (!same_time || source == RefreshSource::Live)
         {
+            let (prefix, tail) = anchors(&mut file, self.offset)?;
+            prefix != self.prefix_hash || tail != self.tail_hash
+        } else {
+            false
+        };
+        if !replaced && !anchors_changed && same_time && meta.len() == self.observed_size && self.caught_up {
             return Ok(0);
         }
-        let anchors_changed =
-            if self.offset > 0 && self.offset <= meta.len() && modified != self.modified {
-                let (prefix, tail) = anchors(&mut file, self.offset)?;
-                prefix != self.prefix_hash || tail != self.tail_hash
-            } else {
-                false
-            };
         if replaced
             || meta.len() < self.offset
             || anchors_changed
@@ -2078,7 +2090,7 @@ impl Index {
                 .entry(path.clone())
                 .or_insert_with(|| Indexed::new(&path, provider));
             if began.elapsed() < std::time::Duration::from_millis(750) {
-                match item.refresh(&path, self.database.as_mut(), &mut self.counters) {
+                match item.refresh(&path, self.database.as_mut(), &mut self.counters, RefreshSource::Discovery) {
                     Ok(bytes) => bytes_read += bytes,
                     Err(e) => errors.push(format!("{}: {e}", path.display())),
                 }
@@ -3085,7 +3097,7 @@ mod tests {
         let text: String = rows.iter().map(|r| format!("{r}\n")).collect();
         fs::write(&path, text).unwrap();
         let mut i = Indexed::new(&path, "claude");
-        i.read(&path, None, &mut ScanCounters::default()).unwrap();
+        i.read(&path, None, &mut ScanCounters::default(), RefreshSource::Discovery).unwrap();
         let ctx = &i.session.context;
         assert_eq!((ctx.start.system, ctx.start.tools.len(), ctx.start.skills.get("deploy")), (6, 1, Some(&18)));
         assert_eq!((ctx.now, ctx.peak, ctx.compactions, ctx.responses), (700, 9_010, 1, 1), "the boundary's size, not the one before the compaction");
@@ -3100,19 +3112,19 @@ mod tests {
         ));
         fs::write(&path, b"{\"type\":\"user\"").unwrap();
         let mut i = Indexed::new(&path, "claude");
-        i.read(&path, None, &mut ScanCounters::default()).unwrap();
+        i.read(&path, None, &mut ScanCounters::default(), RefreshSource::Discovery).unwrap();
         assert_eq!(i.offset, 0);
         fs::write(
             &path,
             b"{\"type\":\"user\",\"message\":{\"content\":\"CORE-123 hello\"}}\n",
         )
         .unwrap();
-        i.read(&path, None, &mut ScanCounters::default()).unwrap();
-        i.read(&path, None, &mut ScanCounters::default()).unwrap();
+        i.read(&path, None, &mut ScanCounters::default(), RefreshSource::Discovery).unwrap();
+        i.read(&path, None, &mut ScanCounters::default(), RefreshSource::Discovery).unwrap();
         assert_eq!(i.session.event_count, 1);
         assert!(i.session.tickets.contains("CORE-123"));
         fs::write(&path, b"{}\n").unwrap();
-        i.read(&path, None, &mut ScanCounters::default()).unwrap();
+        i.read(&path, None, &mut ScanCounters::default(), RefreshSource::Discovery).unwrap();
         assert_eq!(i.session.event_count, 0);
         fs::remove_file(path).unwrap();
     }
@@ -3131,7 +3143,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut index = Indexed::new(&pipe, "claude");
-            let _ = tx.send((index.read(&pipe, None, &mut ScanCounters::default()).is_err(), events_before(&pipe, "claude", 1).is_err()));
+            let _ = tx.send((index.read(&pipe, None, &mut ScanCounters::default(), RefreshSource::Discovery).is_err(), events_before(&pipe, "claude", 1).is_err()));
         });
         assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the index waited on a pipe"), (true, true));
     }
@@ -3590,7 +3602,7 @@ mod tests {
         let line = fs::metadata(&path).unwrap().len();
         // As 0.2.3 (v0.2.3, sessions.rs:1045-1056) made it, with its checkpoint of that line
         let mut reading = Indexed::new(&path, "claude");
-        reading.read(&path, None, &mut ScanCounters::default()).unwrap();
+        reading.read(&path, None, &mut ScanCounters::default(), RefreshSource::Discovery).unwrap();
         let mut old = serde_json::to_value(&reading).unwrap();
         old["session"]["events"] = json!([]);
         for field in ["conversationId", "mixedIds", "liveRevision"] {

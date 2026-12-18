@@ -81,6 +81,7 @@ Use a narrow split layout and both themes. Seed conversations with tool calls, l
 | A16 | Click issue and PR links on a Live report row. | The correct target opens without selecting the row. Explicit links appear once. |
 | A17 | Switch Conversation and Terminal using title controls (MCR-530). | Controls precede Changes, Memory and Profile. Terminal content and immediate keyboard input survive. |
 | A18 | Narrow both columns, hover the truncated name, open the menu and tab through the title. | Icons fit, tooltip shows the full name, menu stays anchored and focus is visible in both themes. |
+| A19 | In a disposable selected Claude or Codex transcript, overwrite the last complete message in place with equal-length text, restoring the modification time before polling (MCR-500). | Live resets the cursor and shows the new message once. Another poll without changes keeps the revision. |
 
 ## B · Launch, review and cleanup
 
