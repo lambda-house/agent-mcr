@@ -16,8 +16,9 @@ export default function LaunchPermissions({ mode }: { mode: string }) {
   if (review === 'automatic approval review') icons.push([ShieldCheck, 'Automatic approval review']);
   else if (review === 'operator review requested') icons.push([UserRound, 'Operator review requested']);
   else if (review) icons.push([ShieldQuestion, review]);
-  // agents.rs emits the operator-review marker for all probe failures, irrespective of the reason.
-  if (review === 'operator review requested' || mode.includes('unix sockets refused:') || mode.includes('auto-mode roots not used:')) {
+  // Operator review is required by design on an implementer, even with no launch failure.
+  const routine = mode.endsWith(", implementers always ask the operator). Codex's managed policy can override this");
+  if ((review === 'operator review requested' && !routine) || mode.includes('unix sockets refused:') || mode.includes('auto-mode roots not used:')) {
     icons.push([ShieldAlert, 'Launch restriction']);
   }
   return <span className="hs-permissions" role="img" aria-label={full} title={full}>

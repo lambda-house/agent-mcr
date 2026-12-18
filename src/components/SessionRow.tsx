@@ -78,11 +78,10 @@ export function HostedRow({ hosted: h, label, tooltip = label, session, detail =
   const summary = sessionSummary(h, now);
   const mode = !h.exit && h.harness?.effectiveMode && agentInfo(h.harness.profile)?.guard === 'sandbox'
     ? h.harness.effectiveMode : undefined;
-  const heading = <strong title={tooltip}>{before}<AgentMark profile={h.harness?.profile || h.meta.profile || ''}/> {label}{after}</strong>;
   return <>
     <span className="hs-item-text">
-      {heading}
-      {mode && under ? <span className="hs-permission-line">{under}<LaunchPermissions mode={mode}/></span> : under}
+      <strong title={tooltip}>{before}<AgentMark profile={h.harness?.profile || h.meta.profile || ''}/> {label}{after}</strong>
+      {under}
       {mode && <small className="hs-permission-detail" aria-hidden="true">Permissions at launch · {mode}</small>}
       {detail && <small>{detail}</small>}
       {needsYou(h) && <small className="hs-needs">{h.harness?.attention?.text}</small>}
@@ -99,7 +98,7 @@ export function HostedRow({ hosted: h, label, tooltip = label, session, detail =
         <span className="hs-state-text">{mark.label}</span>
       </span>
       {session && <SessionFigures session={session} cache={!h.exit}/>}
-      {mode && !under && <LaunchPermissions mode={mode}/>}
+      {mode && <LaunchPermissions mode={mode}/>}
       {!!board?.entries && <span className={`hs-board-mark${board.needs ? ' needs' : ''}`}
         title={`Its cockpit holds ${board.entries} ${board.entries > 1 ? 'entries' : 'entry'}${board.needs ? `, ${board.needs} for you to act on` : ''}: over its terminal`}>
         <SquareKanban size={11} aria-hidden="true"/>Cockpit {board.entries}
