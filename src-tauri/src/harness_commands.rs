@@ -620,6 +620,52 @@ pub async fn harness_reference_links(settings: Option<Value>) -> Result<Value, S
     blocking(move || service(json!({"op": "reference_links", "settings": settings}))).await
 }
 
+/// Settings → Plugins linked sources (MCR-610): read, or save and read back.
+#[tauri::command]
+pub async fn harness_plugin_links(
+    links: Option<Value>,
+    rebuild_id: Option<String>,
+) -> Result<Value, String> {
+    blocking(move || {
+        service(json!({"op": "plugin_links", "links": links, "rebuildId": rebuild_id}))
+    })
+    .await
+}
+
+/// Trigger an immediate rebuild for one linked plugin source (MCR-610).
+#[tauri::command]
+pub async fn harness_plugin_links_rebuild(id: String) -> Result<Value, String> {
+    if !crate::ui_plugins::is_valid_plugin_id(&id) {
+        return Err(format!("Invalid plugin id {id:?}"));
+    }
+    blocking(move || service(json!({"op": "plugin_links_rebuild", "id": id}))).await
+}
+
+/// Pick a plugin source folder and suggest default id/command/cwd without granting document access.
+#[tauri::command]
+pub async fn plugin_links_pick_source(app: tauri::AppHandle) -> Result<Option<Value>, String> {
+    blocking(move || {
+        use tauri::Manager;
+        use tauri_plugin_dialog::DialogExt;
+
+        let dialog = app.dialog().file().set_title("Link plugin source…");
+        #[cfg(any(windows, target_os = "macos"))]
+        let dialog = match app.get_webview_window("main") {
+            Some(window) => dialog.set_parent(&window),
+            None => dialog,
+        };
+        let Some(picked) = dialog.blocking_pick_folder() else {
+            return Ok(None);
+        };
+        let path = picked.into_path().map_err(|e| e.to_string())?;
+        let canonical = crate::plugin_links::canonicalize_best_effort(&path);
+        serde_json::to_value(crate::plugin_links::resolve_link_defaults(&canonical))
+            .map(Some)
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
 /// What Settings → Links may offer for a running session's folder: the
 /// folder, and the project pages its git remotes name. The page sends a
 /// session id, never a path: the folder is the runner's. Reads the remotes
@@ -703,7 +749,7 @@ fn confirmed(app: &tauri::AppHandle, title: &str, message: String, ok: &str, war
 /// units: Settings → Harnesses → Background processes. It promises nothing
 /// about updates until a changed service is restarted on its own (S3).
 fn background_question() -> String {
-    format!("Two helper processes keep your agent sessions running when the window is closed. The runner holds their terminals. The harness service tracks the sessions.\n\nThey never listen on the network, and stop ten minutes after the last session ends. {start}\n\nYou can stop and remove them at any time in Settings \u{2192} Harnesses \u{2192} Background processes.", start = if cfg!(windows) { "They are ordinary processes of your user that Agent MCR starts itself; nothing is installed in Windows." } else { "macOS starts them through two files in ~/Library/LaunchAgents and shows a \"Background Items Added\" notice." })
+    format!("Two helper processes keep your agent sessions running when the window is closed. The runner holds their terminals. The harness service tracks the sessions and watches any linked plugin sources.\n\nThey never listen on the network, and stop ten minutes after the last session ends unless linked plugin sources are active. {start}\n\nYou can stop and remove them at any time in Settings \u{2192} Harnesses \u{2192} Background processes.", start = if cfg!(windows) { "They are ordinary processes of your user that Agent MCR starts itself; nothing is installed in Windows." } else { "macOS starts them through two files in ~/Library/LaunchAgents and shows a \"Background Items Added\" notice." })
 }
 
 /// Allow the runner and the harness service to be installed and started.
@@ -788,8 +834,30 @@ fn moved_ids(moved: &Value) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// Quit from the menu. Sessions keep running by design: say so when there are
-/// any, and offer to stop them. Nothing is asked when none runs.
+fn quit_dialog_message(live: usize, linked: usize) -> Option<String> {
+    match (live, linked) {
+        (0, 0) => None,
+        (live, 0) => Some(format!(
+            "{} in the background after Agent MCR quits. Open the app again to see {}.",
+            if live == 1 { "1 session keeps running".to_string() } else { format!("{live} sessions keep running") },
+            if live == 1 { "it" } else { "them" }
+        )),
+        (0, linked) => Some(format!(
+            "{} being watched and rebuilt in the background after Agent MCR quits. Open the app again to manage {}.",
+            if linked == 1 { "1 linked plugin source keeps".to_string() } else { format!("{linked} linked plugin sources keep") },
+            if linked == 1 { "it" } else { "them" }
+        )),
+        (live, linked) => Some(format!(
+            "{} and {} keep running in the background after Agent MCR quits. Open the app again to see them.",
+            if live == 1 { "1 session".to_string() } else { format!("{live} sessions") },
+            if linked == 1 { "1 linked plugin source".to_string() } else { format!("{linked} linked plugin sources") },
+        )),
+    }
+}
+
+/// Quit from the menu. Sessions and active plugin-link watching keep running by
+/// design: say so when there are any, and offer to stop them. Nothing is asked
+/// when neither runs.
 pub fn quit(app: tauri::AppHandle) {
     std::thread::spawn(move || {
         use tauri::Manager;
@@ -798,12 +866,13 @@ pub fn quit(app: tauri::AppHandle) {
         const STOP: &str = "Quit and Stop Them";
         let dir = config_dir().ok();
         let live = dir.as_deref().map(|d| harness::live_sessions(d).len()).unwrap_or(0);
-        if live > 0 {
-            let message = format!(
-                "{} in the background after Agent MCR quits. Open the app again to see {}.",
-                if live == 1 { "1 session keeps running".to_string() } else { format!("{live} sessions keep running") },
-                if live == 1 { "it" } else { "them" }
-            );
+        let linked = dir
+            .as_deref()
+            .filter(|d| harness::is_running(d))
+            .and_then(|d| crate::plugin_links::PluginLinksFile::read(d).ok())
+            .map(|f| f.links.len())
+            .unwrap_or(0);
+        if let Some(message) = quit_dialog_message(live, linked) {
             let mut dialog = app
                 .dialog()
                 .message(message)
@@ -2162,6 +2231,17 @@ pub fn terminal_save_image(request: Request<'_>) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quit_dialog_prompts_for_sessions_or_linked_plugins() {
+        assert_eq!(quit_dialog_message(0, 0), None);
+        assert!(quit_dialog_message(1, 0).unwrap().contains("1 session keeps running"));
+        assert!(quit_dialog_message(0, 1).unwrap().contains("1 linked plugin source keeps"));
+        assert!(quit_dialog_message(0, 2).unwrap().contains("2 linked plugin sources keep"));
+        let both = quit_dialog_message(2, 1).unwrap();
+        assert!(both.contains("2 sessions") && both.contains("1 linked plugin source"));
+        assert!(background_question().contains("unless linked plugin sources are active"));
+    }
 
     /// MCR-548: the dialog names the session by folder and id too, and says
     /// what is not known of the conversation, with no silence where no record is left
