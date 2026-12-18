@@ -35,6 +35,8 @@
   "settings.inference.invalid",
   "settings.links.failed",
   "settings.links.invalid",
+  "settings.plugins.failed",
+  "settings.plugins.invalid",
   "settings.preset.failed",
   "settings.runner.failed",
   "slack.open.failed",

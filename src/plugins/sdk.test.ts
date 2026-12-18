@@ -70,4 +70,40 @@ describe('plugin system', () => {
     pluginRegistry.setEnabled('test-plugin', true);
     expect(pluginRegistry.getTopTabs().some(t => t.id === 'custom-tab')).toBe(true);
   });
+
+  it('invokes optional setup cleanup on disable and unregister', () => {
+    const cleanup = vi.fn();
+    pluginRegistry.register(createPlugin({
+      id: 'test-plugin',
+      name: 'Cleanup Test',
+      setup: () => cleanup,
+    }));
+
+    expect(cleanup).not.toHaveBeenCalled();
+    pluginRegistry.setEnabled('test-plugin', false);
+    expect(cleanup).toHaveBeenCalledTimes(1);
+
+    pluginRegistry.setEnabled('test-plugin', true);
+    pluginRegistry.unregister('test-plugin');
+    expect(cleanup).toHaveBeenCalledTimes(2);
+  });
+
+  it('rolls back partial registrations when setup throws without breaking other plugins', () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      pluginRegistry.register(createPlugin({
+        id: 'test-plugin',
+        name: 'Broken Plugin',
+        setup(api) {
+          api.registerTopTab({ id: 'broken-tab', label: 'Broken', icon: null, render: () => null });
+          throw new Error('boom');
+        },
+      }));
+
+      expect(pluginRegistry.getTopTabs().some(t => t.id === 'broken-tab')).toBe(false);
+      expect(pluginRegistry.listPlugins().some(p => p.id === 'command-panel' && p.enabled)).toBe(true);
+    } finally {
+      errSpy.mockRestore();
+    }
+  });
 });

@@ -1,7 +1,7 @@
 import type React from 'react';
 import { createElement } from 'react';
 import { Puzzle } from 'lucide-react';
-import { PluginRegistry, useSurfaceShown, type LayoutNode, type PaletteProvider, type PluginApi as WorkbenchPluginApi, type WorkbenchView } from '@lambda-house/workbench';
+import { PluginRegistry, useSurfaceShown, type LayoutNode, type PaletteProvider, type PluginApi as WorkbenchPluginApi, type WorkbenchView, type WorkbenchWindowTool } from '@lambda-house/workbench';
 import { SESSIONS_VIEWS } from '../sessionsView';
 import type { LayoutPreset, PaneItem } from '../utils/paneLayout';
 import type { HarnessStatus, Hosted, Resumable } from '../utils/harness';
@@ -197,6 +197,7 @@ export interface PluginApi {
   registerEmptyAction: (action: EmptyActionPlugin) => void;
   registerSessionEnricher: (enricher: SessionEnricher) => void;
   registerAppWrapper: (wrapper: AppWrapperPlugin) => void;
+  registerWindowTool: (tool: WorkbenchWindowTool) => void;
   registerGlobalOverlay: (overlay: GlobalOverlayPlugin) => void;
   registerSettingsTab: (tab: SettingsTabPlugin) => void;
   overrideComponent: <K extends OverrideSlot>(slot: K, render: ComponentOverrideMap[K]) => void;
@@ -251,6 +252,7 @@ function mcrApi(api: WorkbenchPluginApi): PluginApi {
     registerEmptyAction: action => api.contribute('live:empty-action', action),
     registerSessionEnricher: enricher => api.contribute('live:session-enricher', enricher),
     registerAppWrapper: wrapper => api.contribute('workbench:wrapper', wrapper),
+    registerWindowTool: tool => api.contribute('workbench:window-tool', tool),
     registerGlobalOverlay: overlay => api.contribute('sessions:overlay', overlay),
     // A plugin's tab without a group or icon goes under Workspace & Agent, with the puzzle
     registerSettingsTab: tab => api.contribute('workbench:settings-tab', {

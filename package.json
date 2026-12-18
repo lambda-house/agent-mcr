@@ -15,7 +15,9 @@
     "tauri": "tauri",
     "test": "vitest run",
     "build:app": "tauri build --bundles app",
-    "build:win": "tauri build --bundles nsis"
+    "build:win": "tauri build --bundles nsis",
+    "plugin:build": "node scripts/build-plugin.mjs build",
+    "plugin:dev": "node scripts/build-plugin.mjs dev"
   },
   "dependencies": {
     "@codemirror/commands": "^6.11.1",

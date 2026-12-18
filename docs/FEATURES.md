@@ -52,7 +52,7 @@ Every agent is on (MCR-406): an installed one is offered, and Settings → Agent
 | Claude Code, Codex, Terminal | none (stable) | |
 | Qwen Code | Beta | A live run with the real `qwen` is still owed (MCR-286). Open: MCR-303 and MCR-312. Not a Supervisor. |
 | OpenCode | Beta | Usage has no cost or context limit, and there is no restart. |
-| Antigravity | Experimental | Read from the screen only, with no hooks, MCP or tasks; starts in `accept-edits`. Slices 5–6 are unmerged (MCR-319). |
+| Antigravity | Beta | Active `agent-mcr` plugin (`agy-hook`), MCP (`mcp(agent-mcr_mcr/*)`), tasks/supervision, screen prompts, History/Usage indexing, and `--settings` config-folder guard (`MCR-319`, `MCR-460`); live end-to-end plugin run in the app and a live check of the guard pending. |
 | Pi | Experimental | A terminal (MCR-406): hosted, with no tasks, roles or supervisor seat. |
 
 ## Beta
@@ -70,6 +70,7 @@ Every agent is on (MCR-406): an installed one is offered, and Settings → Agent
 | Feature (flag) | Why experimental | Gate points |
 |---|---|---|
 | Agent Units (`work-units`) | Claude Feature Delivery pilot (MCR-501, MCR-482). No live verification yet. | Settings → Features, the Units tab in SessionWorkspace and all preset commands in Rust. Drafts and imports carry no approval. |
+| Runtime plugins (`runtime-plugins`) | Plugins run with the app's full access, and no sandbox limits them (MCR-596); a live check of approving and revoking is owed | Settings → Plugins, and `ui_plugins.rs`, which gives the page no plugin code while it is off. On, each plugin still waits for the person's approval of exactly its files |
 | Memory for agents (`memory`) | D16 is unsigned; no live sign-in run against the real service | Settings → Memories (`App.tsx`). The Live card shows only while memory is on. Live's Work pane (MCR-426) shows its off note in place of its body. |
 | Slack (`slack`) | Many paths have not been run live (HD §Slack); gaps MCR-29 to MCR-37 | The Integrations tab (`SessionWorkspace`) is hidden while Slack is off. On Stable the tab requires an explicit Slack opt-in, even with a connected account. For a connected account, choose Show Integrations tab in Settings → Features. Connected accounts remain accessible in Live. A selected Integrations view returns to Live. Slack panes in Live keep their off notice (`SlackPane`). |
 | Inference endpoints (`local-model`) | Shared by every agent that speaks their API since MCR-408 (was the 0.3.0 local model server); keyless; live check owed (MCR-417) | Settings → Inference |
@@ -87,7 +88,6 @@ Every agent is on (MCR-406): an installed one is offered, and Settings → Agent
 
 ## Built but dormant, or not built
 
-- Antigravity plugin slices 2–4: on main but dormant. Slices 5–6 are on branch `mcr-319-plugin-tree`.
 - herdr communication (epic MCR-290):
   - Built: `ask` with wait (MCR-291) and the not-taken mark (MCR-292).
   - Storage only: MCR-293.

@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
+import { useIncidentState } from '../utils/incidents';
 import { SettingRow } from '@lambda-house/ui';
 import { SettingsSection } from '@lambda-house/workbench';
-import { harnessApi, type AgentCheck, AGENTS_CHECKED } from '../utils/harness';
+import { harnessApi, type AgentCheck, ANTIGRAVITY_PLUGIN_INSTALL, AGENTS_CHECKED } from '../utils/harness';
 import { BEST_EFFORT_GUARD, useAgents, type AgentInfo } from '../utils/agents';
 import { openExternal } from '../utils/tauri';
 import { ChannelBadge } from './ChannelBadge';
@@ -59,20 +60,69 @@ export const AgentsSettings: React.FC = () => {
   const agents = useAgents();
   const [check, setCheck] = useState<AgentCheck | null>(null);
   const [checking, setChecking] = useState(true);
+  const [pluginBusy, setPluginBusy] = useState(false);
+  const [pluginError, setPluginError] = useIncidentState('agents.install.failed', '');
+  const refreshCheck = (active = () => true) =>
+    Promise.resolve()
+      .then(() => harnessApi.agentCheck())
+      .then(c => {
+        if (active()) setCheck(c ?? null);
+        if (c?.checked === 'done' && active()) window.dispatchEvent(new CustomEvent(AGENTS_CHECKED, { detail: c }));
+      })
+      .catch(() => {});
   useEffect(() => {
     // Only this effect's own run speaks: a tab closed meanwhile, or StrictMode's first run, says nothing (review r22, 4; r23, 3)
     let live = true;
-    Promise.resolve().then(() => harnessApi.agentCheck())
-      .then(c => { if (live) setCheck(c ?? null); if (c?.checked === 'done' && live) window.dispatchEvent(new CustomEvent(AGENTS_CHECKED, { detail: c })); })
-      .catch(() => {})
-      .finally(() => { if (live) setChecking(false); });
+    refreshCheck(() => live).finally(() => { if (live) setChecking(false); });
     return () => { live = false; };
   }, []);
+  const installPlugin = async () => {
+    if (pluginBusy) return;
+    setPluginBusy(true);
+    setPluginError('');
+    try {
+      await harnessApi.install(ANTIGRAVITY_PLUGIN_INSTALL, '', 100, 24);
+      setTimeout(() => { void refreshCheck(); }, 1500);
+    } catch (e) {
+      setPluginError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setPluginBusy(false);
+    }
+  };
   const done = check?.checked === 'done';
+  const plugin = check?.antigravityPlugin ?? null;
+  const pluginControl = () => {
+    if (!plugin) return null;
+    if (plugin.state === 'current') {
+      return <span title={`Installed at ${plugin.installedPath}. Remove before downgrading with: ${plugin.uninstallCommand}`}> · Plugin active</span>;
+    }
+    if (plugin.state === 'foreign') {
+      return <span title={`Existing folder at ${plugin.installedPath} is not managed by Agent MCR`}> · Custom agent-mcr plugin present</span>;
+    }
+    const label = plugin.state === 'stale' ? 'Update plugin' : 'Install plugin';
+    const note = plugin.state === 'stale' ? 'Plugin update available' : 'Plugin not installed';
+    return (
+      <>
+        {' · '}
+        <span>{note}</span>{' '}
+        <button type="button" className="btn-secondary" disabled={pluginBusy} onClick={() => void installPlugin()} title={plugin.installCommand}>
+          {pluginBusy ? 'Installing…' : label}
+        </button>
+        {pluginError && <span className="settings-error"> {pluginError}</span>}
+      </>
+    );
+  };
   const state = (a: AgentInfo) => {
     if (!a.program) return <span>Always there</span>;
     const found = check?.agents.find(f => f.id === a.id);
-    if (found && (found.path || found.function)) return <span title={found.path ?? 'a zsh function'}>Installed{found.version ? ` ${found.version}` : ''}</span>;
+    if (found && (found.path || found.function)) {
+      return (
+        <>
+          <span title={found.path ?? 'a zsh function'}>Installed{found.version ? ` ${found.version}` : ''}</span>
+          {a.id === 'antigravity' && pluginControl()}
+        </>
+      );
+    }
     // PATH reads the working folder, or is longer than the check reads: a miss here may be found where the
     // session starts (review r7, 3), so this comes before any copy off PATH, kept as detail (review r8)
     const offPath = found?.elsewhere ? (check?.profile ? `Add this line to ${check.profile}: ${found.elsewhere.line}` : `Run this once in PowerShell: ${found.elsewhere.line}`) : '';

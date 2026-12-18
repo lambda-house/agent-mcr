@@ -60,3 +60,85 @@
   gap: 12px;
   justify-content: flex-end;
 }
+
+.settings-plugin-errors {
+  margin-top: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--r-md);
+  border: 1px solid var(--danger-line);
+  background: var(--danger-bg);
+  color: var(--danger);
+  font-size: var(--fs-12);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+}
+
+.settings-plugin-link-card {
+  padding: var(--sp-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+
+.settings-plugin-link-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+}
+
+.settings-plugin-link-title {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+}
+
+.settings-plugin-link-time {
+  font-size: var(--fs-12);
+  color: var(--text-muted);
+}
+
+.settings-plugin-link-meta {
+  font-size: var(--fs-12);
+  color: var(--text-muted);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  word-break: break-all;
+}
+
+.settings-plugin-link-label {
+  color: var(--text-muted);
+}
+
+.settings-plugin-link-actions {
+  display: flex;
+  gap: var(--sp-2);
+  margin-top: var(--sp-1);
+}
+
+.settings-plugin-link-output {
+  margin: var(--sp-1) 0 0;
+  padding: var(--sp-2);
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.4;
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.settings-plugin-link-log-toggle {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--sp-1);
+}

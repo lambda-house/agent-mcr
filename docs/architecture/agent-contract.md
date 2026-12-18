@@ -41,7 +41,7 @@ Related: [qwen.md](qwen.md), [antigravity.md](antigravity.md) and [opencode.md](
 
 **Known limits**
 - OpenCode's block is best-effort (owner, 11 Dec 2026; MCR-442). It appends a project's own agent rules after the block and takes the last match, so a project can widen any rung, read-only included. It also checks a write inside the session's folder by its relative path, which the absolute deny misses.
-- Antigravity has no guard: `agy` takes no deny rule.
+- Antigravity's guard is a deny rule in its documented form, not yet seen to hold in a live run, and it has none on Windows ([antigravity.md](antigravity.md), "Deny rules").
 - `config_guard` is Unix only. It doesn't catch a shell command that writes to the folder; the command asks.
 
 **Facts (OpenCode 2.4.5, Qwen Code 0.29.4, probed)**

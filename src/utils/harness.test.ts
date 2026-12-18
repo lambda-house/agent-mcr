@@ -399,12 +399,12 @@ describe('clearableHold', () => {
   const unsent = { what: 'task', at };
   const session = (profile: string, harness: object = {}, over: Partial<Hosted> = {}) => hosted({ harness: { name: '', profile, state: 'idle', draft: true, typed: at, ...harness } as Hosted['harness'], ...over });
   it("is a person's line only in an agent, once it has stood as long as the cockpit asks", () => {
-    for (const profile of ['claude', 'codex', 'qwen']) {
+    for (const profile of ['claude', 'codex', 'qwen', 'antigravity']) {
       expect(clearableHold(session(profile), at + 29_999)).toBeUndefined();
       expect(clearableHold(session(profile), at + 30_000)).toBe(at);
     }
     // Not where the keys may go to a program that runs there; the Supervisor's own line is not offered in the cockpit either
-    for (const profile of ['shell', 'antigravity', 'pi', 'opencode']) expect(clearableHold(session(profile), at + 60_000)).toBeUndefined();
+    for (const profile of ['shell', 'pi', 'opencode']) expect(clearableHold(session(profile), at + 60_000)).toBeUndefined();
     expect(clearableHold(session('claude', {}, { meta: { role: 'supervisor' } }), at + 60_000)).toBeUndefined();
   });
   it("is the harness's own unsent text in any session, at once", () => {

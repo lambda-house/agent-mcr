@@ -496,11 +496,15 @@ pub async fn features_status() -> Result<Value, String> {
 /// A preset, or one feature's switch. What it changes is what the app offers;
 /// a feature that changes what the service does keeps its own confirmation
 #[tauri::command]
-pub async fn features_set(change: crate::features::Change) -> Result<Value, String> {
+pub async fn features_set(app: tauri::AppHandle, change: crate::features::Change) -> Result<Value, String> {
     blocking(move || {
+        use tauri::Emitter;
         let dir = config_dir()?;
         let settings = settings_if_running();
-        crate::features::set(&dir, &change, settings.as_ref())
+        let status = crate::features::set(&dir, &change, settings.as_ref())?;
+        // Each window runs plugins of its own: all of them load or unload now
+        let _ = app.emit(crate::ui_plugins::PLUGINS_POLICY_EVENT, ());
+        Ok(status)
     })
     .await
 }
@@ -650,6 +654,53 @@ pub async fn harness_reference_links(settings: Option<Value>) -> Result<Value, S
     blocking(move || service(json!({"op": "reference_links", "settings": settings}))).await
 }
 
+/// Settings → Plugins linked sources (MCR-610): read, or save and read back.
+#[tauri::command]
+pub async fn harness_plugin_links(
+    links: Option<Value>,
+    rebuild_id: Option<String>,
+) -> Result<Value, String> {
+    blocking(move || {
+        service(json!({"op": "plugin_links", "links": links, "rebuildId": rebuild_id}))
+    })
+    .await
+}
+
+/// Trigger an immediate rebuild for one linked plugin source (MCR-610).
+#[tauri::command]
+pub async fn harness_plugin_links_rebuild(id: String) -> Result<Value, String> {
+    if !crate::ui_plugins::is_valid_plugin_id(&id) {
+        return Err(format!("Invalid plugin id {id:?}"));
+    }
+    blocking(move || service(json!({"op": "plugin_links_rebuild", "id": id}))).await
+}
+
+/// Pick a plugin source folder and suggest default id/command/cwd without granting document access.
+#[tauri::command]
+pub async fn plugin_links_pick_source(app: tauri::AppHandle) -> Result<Option<Value>, String> {
+    blocking(move || {
+        #[cfg(any(windows, target_os = "macos"))]
+        use tauri::Manager;
+        use tauri_plugin_dialog::DialogExt;
+
+        let dialog = app.dialog().file().set_title("Link plugin source…");
+        #[cfg(any(windows, target_os = "macos"))]
+        let dialog = match app.get_webview_window("main") {
+            Some(window) => dialog.set_parent(&window),
+            None => dialog,
+        };
+        let Some(picked) = dialog.blocking_pick_folder() else {
+            return Ok(None);
+        };
+        let path = picked.into_path().map_err(|e| e.to_string())?;
+        let canonical = crate::plugin_links::canonicalize_best_effort(&path);
+        serde_json::to_value(crate::plugin_links::resolve_link_defaults(&canonical))
+            .map(Some)
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
 /// What Settings → Links may offer for a running session's folder: the
 /// folder, and the project pages its git remotes name. The page sends a
 /// session id, never a path: the folder is the runner's. Reads the remotes
@@ -679,9 +730,33 @@ pub async fn harness_background() -> Result<Value, String> {
 /// The welcome card's "On this Mac" line (MCR-251 S2): which agents a
 /// session could start, from the login shell as a session runs it. Asked by
 /// the app before the background processes run; reads no project folder.
+fn antigravity_plugin_status() -> Option<Value> {
+    let home = dirs::home_dir()?;
+    let exe = crate::peer::current_exe().ok()?.display().to_string();
+    let cfg = config_dir().ok()?;
+    let staged = crate::agent_plugin::staged(&cfg);
+    let installed = crate::agent_plugin::installed(&home);
+    let state = crate::agent_plugin::state(&home, &exe);
+    let install_command = crate::agent_plugin::install_line(&staged).unwrap_or_default();
+    Some(json!({
+        "state": state,
+        "installCommand": install_command,
+        "uninstallCommand": crate::agent_plugin::uninstall_line(),
+        "installedPath": installed.display().to_string(),
+        "stagedPath": staged.display().to_string(),
+    }))
+}
+
 #[tauri::command]
-pub async fn harness_agent_check() -> Result<crate::agent_check::Check, String> {
-    blocking(|| Ok(crate::agent_check::check())).await
+pub async fn harness_agent_check() -> Result<Value, String> {
+    blocking(|| {
+        let mut check = serde_json::to_value(crate::agent_check::check()).map_err(|e| e.to_string())?;
+        if let Some(plugin) = antigravity_plugin_status() {
+            check["antigravityPlugin"] = plugin;
+        }
+        Ok(check)
+    })
+    .await
 }
 
 /// Whether an agent of `agent_check::AGENTS` may start (MCR-281): asked by the
@@ -713,7 +788,7 @@ pub fn harness_notifications_ask() {
     crate::banner::ask();
 }
 
-fn confirmed(app: &tauri::AppHandle, title: &str, message: String, ok: &str, warn: bool) -> bool {
+pub(crate) fn confirmed(app: &tauri::AppHandle, title: &str, message: String, ok: &str, warn: bool) -> bool {
     use tauri::Manager;
     use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
     let mut dialog = app
@@ -733,7 +808,7 @@ fn confirmed(app: &tauri::AppHandle, title: &str, message: String, ok: &str, war
 /// units: Settings → Harnesses → Background processes. It promises nothing
 /// about updates until a changed service is restarted on its own (S3).
 fn background_question() -> String {
-    format!("Two helper processes keep your agent sessions running when the window is closed. The runner holds their terminals. The harness service tracks the sessions.\n\nThey never listen on the network, and stop ten minutes after the last session ends. {start}\n\nYou can stop and remove them at any time in Settings \u{2192} Harnesses \u{2192} Background processes.", start = if cfg!(windows) { "They are ordinary processes of your user that Agent MCR starts itself; nothing is installed in Windows." } else { "macOS starts them through two files in ~/Library/LaunchAgents and shows a \"Background Items Added\" notice." })
+    format!("Two helper processes keep your agent sessions running when the window is closed. The runner holds their terminals. The harness service tracks the sessions and watches any linked plugin sources.\n\nThey never listen on the network, and stop ten minutes after the last session ends unless linked plugin sources are active. {start}\n\nYou can stop and remove them at any time in Settings \u{2192} Harnesses \u{2192} Background processes.", start = if cfg!(windows) { "They are ordinary processes of your user that Agent MCR starts itself; nothing is installed in Windows." } else { "macOS starts them through two files in ~/Library/LaunchAgents and shows a \"Background Items Added\" notice." })
 }
 
 /// Allow the runner and the harness service to be installed and started.
@@ -818,8 +893,30 @@ fn moved_ids(moved: &Value) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// Quit from the menu. Sessions keep running by design: say so when there are
-/// any, and offer to stop them. Nothing is asked when none runs.
+fn quit_dialog_message(live: usize, linked: usize) -> Option<String> {
+    match (live, linked) {
+        (0, 0) => None,
+        (live, 0) => Some(format!(
+            "{} in the background after Agent MCR quits. Open the app again to see {}.",
+            if live == 1 { "1 session keeps running".to_string() } else { format!("{live} sessions keep running") },
+            if live == 1 { "it" } else { "them" }
+        )),
+        (0, linked) => Some(format!(
+            "{} being watched and rebuilt in the background after Agent MCR quits. Open the app again to manage {}.",
+            if linked == 1 { "1 linked plugin source keeps".to_string() } else { format!("{linked} linked plugin sources keep") },
+            if linked == 1 { "it" } else { "them" }
+        )),
+        (live, linked) => Some(format!(
+            "{} and {} keep running in the background after Agent MCR quits. Open the app again to see them.",
+            if live == 1 { "1 session".to_string() } else { format!("{live} sessions") },
+            if linked == 1 { "1 linked plugin source".to_string() } else { format!("{linked} linked plugin sources") },
+        )),
+    }
+}
+
+/// Quit from the menu. Sessions and active plugin-link watching keep running by
+/// design: say so when there are any, and offer to stop them. Nothing is asked
+/// when neither runs.
 pub fn quit(app: tauri::AppHandle) {
     std::thread::spawn(move || {
         use tauri::Manager;
@@ -828,12 +925,13 @@ pub fn quit(app: tauri::AppHandle) {
         const STOP: &str = "Quit and Stop Them";
         let dir = config_dir().ok();
         let live = dir.as_deref().map(|d| harness::live_sessions(d).len()).unwrap_or(0);
-        if live > 0 {
-            let message = format!(
-                "{} in the background after Agent MCR quits. Open the app again to see {}.",
-                if live == 1 { "1 session keeps running".to_string() } else { format!("{live} sessions keep running") },
-                if live == 1 { "it" } else { "them" }
-            );
+        let linked = dir
+            .as_deref()
+            .filter(|d| harness::is_running(d))
+            .and_then(|d| crate::plugin_links::PluginLinksFile::read(d).ok())
+            .map(|f| f.links.len())
+            .unwrap_or(0);
+        if let Some(message) = quit_dialog_message(live, linked) {
             let mut dialog = app
                 .dialog()
                 .message(message)
@@ -1425,7 +1523,9 @@ pub async fn harness_spawn(
     // terminal; the service checks it again and the table gives what runs
     let install = install.filter(|i| !i.is_empty());
     if let Some(id) = &install {
-        crate::agent_install::runnable(id, crate::agent_install::System::here())?;
+        if id != crate::agent_plugin::INSTALL_ID {
+            crate::agent_install::runnable(id, crate::agent_install::System::here())?;
+        }
         if !crate::agents::known_adapter(&profile).is_some_and(crate::agents::Facts::is_shell) || resume.as_deref().is_some_and(|r| !r.is_empty()) || supervisor.as_deref().is_some_and(|s| !s.is_empty()) {
             return Err("An install runs in a plain terminal of its own".into());
         }
@@ -1446,6 +1546,11 @@ pub async fn harness_spawn(
         })
         .await;
     }
+    let cwd = if install.is_some() && cwd.is_empty() {
+        dirs::home_dir().ok_or("Home directory unavailable")?.display().to_string()
+    } else {
+        cwd
+    };
     let dir = dunce::canonicalize(&cwd).map_err(|e| format!("{cwd}: {e}"))?;
     if !dir.is_dir() {
         return Err(format!("Not a folder: {cwd}"));
@@ -2198,6 +2303,17 @@ pub fn terminal_save_image(request: Request<'_>) -> Result<String, String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn quit_dialog_prompts_for_sessions_or_linked_plugins() {
+        assert_eq!(quit_dialog_message(0, 0), None);
+        assert!(quit_dialog_message(1, 0).unwrap().contains("1 session keeps running"));
+        assert!(quit_dialog_message(0, 1).unwrap().contains("1 linked plugin source keeps"));
+        assert!(quit_dialog_message(0, 2).unwrap().contains("2 linked plugin sources keep"));
+        let both = quit_dialog_message(2, 1).unwrap();
+        assert!(both.contains("2 sessions") && both.contains("1 linked plugin source"));
+        assert!(background_question().contains("unless linked plugin sources are active"));
+    }
+
     /// MCR-548: the dialog names the session by folder and id too, and says
     /// what is not known of the conversation, with no silence where no record is left
     #[test]
@@ -2364,7 +2480,7 @@ mod tests {
         // Nothing about updates until S3 restarts a changed service by itself
         assert!(!text.contains("update"), "{text}");
         // The owner's words of 17765: no claim about who may connect (a memory sign-in opens a loopback port)
-        assert!(text.contains("They never listen on the network, and stop ten minutes after the last session ends."), "{text}");
+        assert!(text.contains("They never listen on the network, and stop ten minutes after the last session ends unless linked plugin sources are active."), "{text}");
         assert!(!text.contains("your own user"), "{text}");
     }
 

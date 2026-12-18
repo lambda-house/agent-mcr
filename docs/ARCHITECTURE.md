@@ -8,6 +8,7 @@ How to use it: read the index, then only the file for the code you touch. A chan
 
 - [build.md](architecture/build.md): The commands; the signed, notarized and release builds; the profiling build
 - [frontend.md](architecture/frontend.md): Frontend (`src/`): stores, components, commands, Markdown processing; Shared packages (`packages/`)
+- [runtime-plugins.md](architecture/runtime-plugins.md): Runtime UI plugins & hot reload (`MCR-596`): consent and approval per plugin, import map shims, `@agent-mcr/host` v0, loader, watcher, dev workflow
 - [terminal-font.md](architecture/terminal-font.md): Terminal font and size (`terminalFont.ts`, `fonts.rs`): the list, how a font is measured, known limits
 - [backend.md](architecture/backend.md): Backend (`src-tauri/`): the Tauri commands, the allowlist of paths
 - [sessions-workspace.md](architecture/sessions-workspace.md): Sessions workspace: the main window's views, the Journal (Past), panes

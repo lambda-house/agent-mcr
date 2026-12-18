@@ -100,6 +100,7 @@ export type UpdateCheck = { via: null; running: string } | { via: 'brew'; runnin
   notes?: string | null };
 /** The fixed install-table lines that update Agent MCR through Homebrew (`agent_install::UPDATE`, `REINSTALL`) */
 export const UPDATE_INSTALL = 'agent-mcr-update';
+export const ANTIGRAVITY_PLUGIN_INSTALL = 'antigravity-plugin';
 export const isUpdateInstall = (id: string | undefined) => id === UPDATE_INSTALL || id === 'agent-mcr-reinstall';
 /** `outside`: whether roles.yaml changed since it was last saved from Settings → Roles, as the service keeps it (MCR-400) */
 export interface RolesRead { text?: string; saved: boolean; error?: string; unreadable?: boolean; view?: RolesView; agents: RoleAgent[]; outside?: { changed?: boolean; unknown?: string } }
@@ -449,6 +450,14 @@ export interface Background {
   serviceUpdate?: ServiceUpdate | null;
 }
 
+export interface AntigravityPluginStatus {
+  state: 'absent' | 'current' | 'stale' | 'foreign';
+  installCommand: string;
+  uninstallCommand: string;
+  installedPath: string;
+  stagedPath: string;
+}
+
 /** One agent as the welcome card's check found it (MCR-251 S2, `agent_check.rs`) */
 export interface AgentFound {
   id: string;
@@ -490,6 +499,8 @@ export interface AgentCheck {
   byFolder?: boolean;
   /** The order of the question this answers, strictly increasing in the app; the highest wins, whenever it arrives (review r23) */
   order?: number;
+  /** Global Antigravity `agent-mcr` plugin state and install/uninstall commands */
+  antigravityPlugin?: AntigravityPluginStatus;
 }
 
 /** Whether `next` is an answer to a question asked no earlier than `held`'s, so it may replace it (MCR-406 review r23) */
@@ -941,6 +952,7 @@ export const harnessApi = {
    */
   agentReady: (agent: string, folder: string, fresh = false) => invoke<{ ready: boolean; check: AgentCheck }>('harness_agent_ready', { agent, folder: folder || null, fresh }),
   /** Runs an install command of the fixed table, by its id, in a plain terminal of its own in `cwd`, the home folder (MCR-281) */
+  /** Run a curated installer (`agent_install.rs`) or the Antigravity plugin installer (`antigravity-plugin`) in a plain terminal */
   install: (id: string, cwd: string, cols: number, rows: number) => invoke<Hosted>('harness_spawn', { profile: 'shell', cwd, cols, rows, resume: null, supervisor: null, install: id }),
   /** macOS's notification question, asked right after consent; returns at once */
   askNotifications: () => invoke<void>('harness_notifications_ask'),

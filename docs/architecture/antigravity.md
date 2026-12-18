@@ -2,20 +2,26 @@
 
 ## What it does
 
-Antigravity (`agy`, MCR-319) is hosted today as an agent the harness reads from its screen only (`agents/plugins/antigravity.rs`): no hooks, no MCP server, no tasks. It starts as `agy --mode accept-edits`. A plugin that makes it a tracked agent is partly built and dormant (`agent_plugin.rs`): nothing starts a session with it and nothing offers its install.
+Antigravity (`agy`, MCR-319) is a C3 agent. Its adapter supports model and effort settings, permission prompts and transcript indexing. Settings → Agents installs the global plugin for hooks and MCP.
 
-Related: [agent-contract.md](agent-contract.md) (rungs, gaps), [consent.md](consent.md) (a missing agent), [harness-service.md](harness-service.md) (hooks and state).
+See [agent contract](agent-contract.md), [installation](consent.md) and [harness service](harness-service.md).
 
 ## How it starts
 
 **Decisions**
-- The bare line is on the edit rung (owner, 10 Dec 2026), not on `auto` as the owner chose on 7 Dec. `auto` is `agy`'s own default, runs file edits and the commands `agy` judges safe, and is refused until D18a. The mode doesn't depend on the folder: Antigravity has no part in the auto-mode roots.
-- `agy` takes no deny rule on its line, so the config folder's guard doesn't reach it: a documented limit.
+- Start in `accept-edits` in every folder (10 Dec 2026). Refuse `auto` until D18a. Auto-mode roots do not apply.
+- `--settings` allows `mcp(agent-mcr_mcr/*)` and denies `write_file(<config_dir>)` plus role restrictions. Windows has no guard and refuses roles with denies.
 
-**When `agy` is missing** (MCR-320, owner, 6 Dec 2026: the person must get enough to act on)
-- The install panel shows as for the other agents (see [consent.md](consent.md), "A missing agent"). The program's name is not the agent's id: ask `agent_check::program` (`agentProgram` in the page).
-- Google's scripts are copy-only: each ends in `agy install`, which edits the shell profile and purges aliases, and `install.sh` refuses the `--skip-path` flag that would stop it. Homebrew's cask is what Install for me runs. On Windows nothing runs on a click (MCR-321): `--skip-path` is untried there.
-- A check never runs `agy --version` (`install.version: false`), so the panel gives no number.
+**Deny rules** (MCR-460, `translate_deny_rule`)
+- Require a [documented equivalent](https://antigravity.google/docs/permissions/?tab=cli) for every rule, including inherited rules, or refuse launch.
+- Translate `Bash(git push:*)` to `command(git push)`. Refuse exact commands and embedded wildcards.
+- Translate `Edit(//work/data/**)` to `write_file(/work/data)`. Reject relative paths and other globs.
+- Refuse `Read` (agy also denies writes), `Write`, regex, unsandboxed and download_url.
+- Live checks pending for file and shell writes to the config folder, push denial and settings precedence.
+
+**Installation (MCR-320)**
+- Resolve the program via `agent_check::program` (`agentProgram` on the page).
+- Use Homebrew's `antigravity-cli` cask and check `agy --version`. Google scripts edit shell profiles and aliases and refuse `--skip-path`. Offer copy only, also on Windows (MCR-321).
 
 ## The plugin (MCR-319, owner, 6 Dec 2026)
 
@@ -39,27 +45,27 @@ Related: [agent-contract.md](agent-contract.md) (rungs, gaps), [consent.md](cons
 **What a hook may say**
 - `trim_agy` is a list of what is kept (`AGY_FACTS` and the tool's name), never of what is dropped. The person's prompt, a tool's arguments, paths and any field a later Antigravity adds stay in the hook's process.
 - The service checks the same again (`agy_payload`), so a caller can add nothing. No path is taken from a hook: the transcript's place is to be computed from the id.
-- A copy of `agy` that the session's agent starts inherits the variables and loads the same plugin. The kernel's depth tells them apart: the service writes `hook-depth` itself and drops a caller's (`served_payload`). Like the ancestry it is no wall between same-user programs.
-- Until the rules of slice 5 exist, `Harness::hook` returns at an `agy-hook`, so a plugin somebody installed by hand reaches none of the generic rules.
+- The service supplies kernel ancestry depth, discarding caller-provided depth. Same-user programs are outside this protection.
+- Filter nested hooks via `ANTIGRAVITY_AGENT` and `hook-depth`. Allow 3 s for `agy-hook`. Detect prompts and interrupts on screen.
 
 ## What the probe showed
 
 `agy` 1.5.25, signed in, 7 Dec 2026, with a logging plugin. These are observations of that version, not promises. Where they differ from Google's docs, they hold.
 
 **Install**
-- `agy plugin install` copies the files byte for byte into `~/.gemini/config/plugins/<name>/`, adds nothing there, and records it in `~/.gemini/config/import_manifest.json`. `uninstall` removes both and leaves the tool-schema cache `~/.gemini/antigravity-cli/mcp/<plugin>_<server>/`. So `state`'s rule (our three files and nothing else) holds, and it could compare bytes where it compares JSON values.
+- `agy plugin install` copies the three files byte for byte into `~/.gemini/config/plugins/<name>/` and records it in `~/.gemini/config/import_manifest.json`; `uninstall` removes both and leaves `~/.gemini/antigravity-cli/mcp/<plugin>_<server>/`. So `state` could compare bytes too.
 - `agy plugin validate <dir>` checks a folder as the loader reads it.
 
 **Events**
 - The loader knows six: `SessionStart`, `PreInvocation`, `PostInvocation`, `Stop`, `PreToolUse`, `PostToolUse`. None reports a permission prompt, so prompts come from the screen only.
 - `SessionStart` comes at the first prompt of a new conversation, not at the program's start; after `/clear` at the next prompt, with a new `conversationId`. A start with `--conversation` fires none: the first hook is `PreInvocation`.
 - `PreInvocation` fires per model call; with `invocationNum` 0 it is a turn's start. A turn that ends by itself ends with `Stop` (`fullyIdle` true, `terminationReason` `NO_TOOL_CALL`).
-- Esc during a turn and a rejected permission dialog end it with no `Stop`: the screen shows `⎿  Interrupted · What should Antigravity CLI do instead?`. So a turn's end must also be read from the screen. Ctrl+C twice exits with no hook, and print mode ends without `Stop` at a tool it may not ask for.
+- Esc during a turn or a rejected dialog ends it with no `Stop` (`⎿  Interrupted · What should Antigravity CLI do instead?`), so turn ends are also read from the screen. Ctrl+C twice exits with no hook; print mode ends without `Stop` at a blocked tool.
 - `PreToolUse` fires before a permission dialog; `PostToolUse` only after the tool ran, with its whole result.
 
 **Process and time**
 - A hook and the server are direct children of `agy` and inherit its environment, so `AGENT_MCR_SESSION` and `AGENT_MCR_HARNESS` reach both. The working folder is the plugin's; the payload's `cwd` is the workspace.
-- An `agy` that another hosted agent starts inherits that session's `AGENT_MCR_SESSION`: its hooks name a session of another agent, which slice 5 must ignore.
+- A nested `agy` started by another hosted agent inherits its `AGENT_MCR_SESSION`; the service ignores it via `ANTIGRAVITY_AGENT` / `hook-depth`.
 - A shell tool's command gets `ANTIGRAVITY_AGENT=1`, which a top-level `agy`'s hooks don't have. That a nested copy carries it is inferred, not run: test it before relying on it.
 - Empty stdout and exit 0 are accepted for all six events, `PreToolUse` included.
 - Hooks run in line with the agent, and one that outlives its `timeout` (5 s in `hooks.json`) is killed. `send_hook` can take about 10 s at worst, so a slow service delays every turn.
@@ -78,5 +84,6 @@ Related: [agent-contract.md](agent-contract.md) (rungs, gaps), [consent.md](cons
 
 ## Known limits and not built
 
-- Slice 5 (the rules that read the hooks), slice 7 (the settings row that offers the install) and slice 8 (prompts from the screen) are not on main; slices 5 and 6 are on branch `mcr-319-plugin-tree`.
+- Command matching is best-effort. Redirection and command substitution can trigger whole-line matching and a prompt.
+- Inherited force-push wildcards prevent delivery leads from launching Antigravity executors.
 - An installed plugin names the program's path, so after a return to an earlier build that program runs as its hook and server and knows neither rule. The plugin must be removed first (`agy plugin uninstall agent-mcr`), and the settings row has to say so.

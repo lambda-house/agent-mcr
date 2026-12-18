@@ -71,6 +71,8 @@ mod sessions;
 mod transcript_stats;
 mod transcripts;
 mod fonts;
+mod ui_plugins;
+mod plugin_links;
 
 // ============================================================
 // Types
@@ -105,7 +107,7 @@ pub struct AppError {
 }
 
 impl AppError {
-    fn new(code: &str, message: &str) -> Self {
+    pub(crate) fn new(code: &str, message: &str) -> Self {
         Self {
             code: code.to_string(),
             message: message.to_string(),
@@ -113,7 +115,7 @@ impl AppError {
         }
     }
 
-    fn with_details(code: &str, message: &str, details: &str) -> Self {
+    pub(crate) fn with_details(code: &str, message: &str, details: &str) -> Self {
         Self {
             code: code.to_string(),
             message: message.to_string(),
@@ -130,6 +132,8 @@ impl AppError {
 pub struct AppState {
     /// Agent files watcher, while the agent workspace is on.
     pub agent_watch: Arc<Mutex<Option<agent::Watch>>>,
+    /// Runtime UI plugins watcher (`<config_dir>/plugins`), active for the app lifetime.
+    pub ui_plugin_watch: Arc<Mutex<Option<ui_plugins::UiPluginWatcher>>>,
 }
 
 // ============================================================
@@ -607,7 +611,7 @@ fn config_dir_from(
     (if windows { data_local } else { config }).map(|p| p.join("agent-mcr"))
 }
 
-fn get_config_dir() -> Result<PathBuf, AppError> {
+pub(crate) fn get_config_dir() -> Result<PathBuf, AppError> {
     let dir = config_dir_from(dirs::config_dir(), dirs::data_local_dir(), cfg!(windows))
         .ok_or_else(|| AppError::new("CONFIG_ERROR", "Cannot determine config directory"))?;
     ipc::private_dir(&dir)
@@ -1388,6 +1392,25 @@ fn main() {
             harness_commands::window_opened();
             incidents::start();
             session_analysis_commands::start_scanner(app.handle().clone());
+            if let Ok(config_dir) = get_config_dir() {
+                let handle = app.handle().clone();
+                let plugins_root = ui_plugins::plugins_dir(&config_dir);
+                match ui_plugins::UiPluginWatcher::start(&plugins_root, move |id| {
+                    let _ = handle.emit(
+                        ui_plugins::PLUGIN_CHANGED_EVENT,
+                        ui_plugins::UiPluginChangedPayload { id },
+                    );
+                }) {
+                    Ok(watcher) => {
+                        if let Ok(mut guard) = app.state::<AppState>().ui_plugin_watch.lock() {
+                            *guard = Some(watcher);
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Failed to start UI plugin watcher: {err}");
+                    }
+                }
+            }
             // The bench's profiling build only (MCR-155): never in the default or release build
             #[cfg(feature = "profiling")]
             if let Some(window) = app.get_webview_window("main") {
@@ -1514,6 +1537,13 @@ fn main() {
             disable_agent_workspace,
             read_snapshot,
             mark_read,
+            ui_plugins::ui_plugins_list,
+            ui_plugins::ui_plugin_read,
+            ui_plugins::ui_plugin_approve,
+            ui_plugins::ui_plugin_revoke,
+            harness_commands::harness_plugin_links,
+            harness_commands::harness_plugin_links_rebuild,
+            harness_commands::plugin_links_pick_source,
         ])
         .build(tauri::generate_context!());
     #[cfg(windows)]

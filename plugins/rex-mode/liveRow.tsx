@@ -1,0 +1,366 @@
+import type { ReactNode } from 'react';
+import { Check, Flame, Hourglass } from 'lucide-react';
+import { formatAge } from '@lambda-house/ui';
+import { cacheState, compact, contextWindow, type Session } from '@lambda-house/journal';
+import { AgentMark, STATE_LABEL, hostedState, needsYou, runningFor, type Hosted } from '@agent-mcr/host';
+
+type HostedShell = NonNullable<Hosted['shells']>[number];
+type ProgramRecord = NonNullable<NonNullable<Hosted['program']>['records']>[number];
+type StateMarkKind = 'working' | 'done' | 'idle' | 'waiting' | 'starting' | 'running' | 'exited' | 'failed';
+
+const SHELL_QUIET_MS = 120_000;
+const STALE_MS = 5 * 60_000;
+
+const RATES: Record<string, [number, number, number]> = {
+  'claude-opus-4-5': [5, 25, 0.5],
+  'claude-opus-4-6': [5, 25, 0.5],
+  'claude-opus-4-7': [5, 25, 0.5],
+  'claude-opus-4-8': [5, 25, 0.5],
+  'claude-opus-5': [5, 25, 0.5],
+  'claude-opus-5-5': [4, 20, 0.2],
+  'claude-sonnet-4-5': [3, 15, 0.3],
+  'claude-sonnet-4-6': [3, 15, 0.3],
+  'claude-sonnet-5': [2, 10, 0.2],
+  'claude-sonnet-5-5': [2, 10, 0.1],
+  'claude-haiku-4-5': [1, 5, 0.1],
+};
+
+function estimatedCost(s: Session): number | null {
+  if (!s.usageKnown || s.provider !== 'claude' || !s.models || !Object.keys(s.models).length) return null;
+  let total = 0;
+  for (const [model, u] of Object.entries(s.models)) {
+    const r = RATES[model.replace(/-\d{8}$/, '')];
+    if (!r || [u.input, u.output, u.cached, u.cacheWrite].some((n) => !Number.isFinite(n) || n < 0) || u.cached + u.cacheWrite > u.input) {
+      return null;
+    }
+    total += ((u.input - u.cached - u.cacheWrite) * r[0] + u.cached * r[2] + u.cacheWrite * r[0] * 1.25 + u.output * r[1]) / 1_000_000;
+  }
+  return total;
+}
+
+/** Rows that are dimmed: idle or ended, unless something asks for the person. */
+export const rowIdle = (h: Hosted): boolean =>
+  !needsYou(h) && (hostedState(h) === 'idle' || !!h.exit) && !(!h.exit && h.shells?.length);
+
+/** Alive, quiet or suspended shell command state. */
+export function shellHealth(sh: HostedShell, now: number): 'active' | 'quiet' | 'stopped' {
+  if (sh.stopped) return 'stopped';
+  return sh.quietSince !== undefined && now - sh.quietSince >= SHELL_QUIET_MS ? 'quiet' : 'active';
+}
+
+/** The row class of a live session by its prompt cache: glowing while warm, ashes once cold. */
+export function cacheClass(hosted: Hosted, session: Session | undefined, now: number): string {
+  const cache = !hosted.exit && session && cacheState(session, now);
+  if (!cache) return '';
+  if (cache.warm || hosted.harness?.state === 'working') return cache.cooling ? 'cache-warm cache-cooling' : 'cache-warm';
+  return cache.assumed ? '' : 'cache-cold';
+}
+
+function formatUntil(ms: number, now: number): string {
+  const minutes = Math.round((ms - now) / 60_000);
+  if (minutes < 1) return 'now';
+  if (minutes < 60) return `in ${minutes} min`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 48) return `in ${hours} h`;
+  return `in ${Math.round(hours / 24)} days`;
+}
+
+function formatAgo(at: number, now: number): string {
+  const s = Math.max(0, Math.round((now - at) / 1000));
+  return s < 60 ? `${s}s ago` : s < 3600 ? `${Math.floor(s / 60)}m ago` : `${Math.floor(s / 3600)}h ago`;
+}
+
+function hungUp(exit: NonNullable<Hosted['exit']>): boolean {
+  return exit.signal ? /^(SIG)?HUP\b|^Hangup\b/i.test(exit.signal) : exit.code === 129;
+}
+
+function heldNote(h: Hosted): string {
+  if (h.harness?.unsent && !h.exit) {
+    return 'held: text was typed here but not sent, a prompt opened or a key was pressed here; look at the input box';
+  }
+  return h.harness?.draft && !h.exit && (h.unread || h.openTasks) ? 'held: you have an unsent line here' : '';
+}
+
+function hostedDetail(h: Hosted): string {
+  if (h.exit) {
+    const how = hungUp(h.exit) ? 'ended' : h.exit.signal ? `exited by ${h.exit.signal}` : `exited with ${h.exit.code}`;
+    return `${how} · ${formatAge(h.exit.at)}`;
+  }
+  return [
+    h.openTasks ? `${h.openTasks} task${h.openTasks > 1 ? 's' : ''}` : '',
+    h.unread ? `${h.unread} unread` : '',
+    heldNote(h),
+  ]
+    .filter(Boolean)
+    .join(' · ');
+}
+
+function stateMark(h: Hosted, now: number): { kind: StateMarkKind; label: string } {
+  const state = hostedState(h);
+  const t = h.harness;
+  if (state === 'working' && t) return { kind: 'working', label: `Working ${runningFor(t.since, now)}` };
+  if (state === 'idle' && t) {
+    return t.lastMessage?.trim()
+      ? { kind: 'done', label: `Stopped ${runningFor(t.lastMessageAt || t.since, now)} ago` }
+      : { kind: 'idle', label: `Idle ${runningFor(t.since, now)}` };
+  }
+  if (state === 'waiting') return { kind: 'waiting', label: 'Waiting for you' };
+  return { kind: state, label: state[0].toUpperCase() + state.slice(1) };
+}
+
+const PROGRAM_SOURCE =
+  "Reported by the program in this terminal (OSC 7501, 133 or 9;4). Not checked: any output can print this, a file shown in the terminal too. It never answers a prompt and never changes the session's state.";
+
+function recordWords(r: ProgramRecord): string {
+  const state = r.state === 'blocked' ? `blocked${r.kind ? ` (${r.kind})` : ''}` : r.state;
+  return [`${state}${r.progress !== undefined ? ` ${r.progress}%` : ''}`, r.title, r.msg].filter(Boolean).join(' · ');
+}
+
+function disagreement(program: ProgramRecord['state'], hooks: string): boolean {
+  if (program === 'blocked') return hooks !== 'waiting';
+  if (program === 'working') return hooks === 'idle' || hooks === 'waiting';
+  if (program === 'idle') return hooks === 'working' || hooks === 'waiting';
+  return false;
+}
+
+function programHint(h: Hosted, now: number) {
+  const p = h.program;
+  if (!p || h.exit) return null;
+  const records = p.records ?? [];
+  const fromHooks = !!(h.harness?.precise && h.harness?.hooked);
+  const hooks = fromHooks ? `The agent's hooks say ${STATE_LABEL[hostedState(h)].toLowerCase()}, and the hooks rank first.` : '';
+  const main = records.find((r) => !r.id) ?? records[records.length - 1];
+  if (main) {
+    const more = records.length - 1;
+    const lines = records.slice().reverse().map((r) => `${r.id || '(root)'}: ${recordWords(r)} · ${formatAgo(r.at, now)}`);
+    return {
+      lead: ['program', main.app || records.find((r) => r.app)?.app].filter(Boolean).join(' '),
+      text: `${recordWords(main)}${more > 0 ? ` · +${more} more` : ''}`,
+      full: [PROGRAM_SOURCE, hooks, ...lines].filter(Boolean).join('\n'),
+      progress: main.state === 'working' || main.state === 'blocked' ? main.progress : undefined,
+      disagrees: fromHooks && disagreement(main.state, hostedState(h)),
+    };
+  }
+  if (p.progress) {
+    const g = p.progress;
+    const text = g.state === 'indeterminate' ? 'busy' : `${g.state === 'normal' ? 'progress' : g.state}${g.value !== undefined ? ` ${g.value}%` : ''}`;
+    return {
+      lead: 'program',
+      text,
+      full: [PROGRAM_SOURCE, hooks, `OSC 9;4 · ${formatAgo(g.at, now)}`].filter(Boolean).join('\n'),
+      progress: g.state === 'indeterminate' ? undefined : g.value,
+      disagrees: false,
+    };
+  }
+  if (p.prompt) {
+    const m = p.prompt;
+    const text = m.mark === 'C' ? 'a command runs' : m.mark === 'D' ? `command finished${m.exit !== undefined ? ` with ${m.exit}` : ''}` : 'at a prompt';
+    return {
+      lead: 'shell',
+      text,
+      full: [PROGRAM_SOURCE, hooks, `OSC 133 ${m.mark} · ${formatAgo(m.at, now)}`].filter(Boolean).join('\n'),
+      progress: undefined,
+      disagrees: false,
+    };
+  }
+  return null;
+}
+
+function metricsTooltip(s: Session, cost: number | null, now: number): string {
+  const c = s.context;
+  const lines: string[] = [];
+  if (c && c.now > 0) {
+    const limit = contextWindow(s);
+    lines.push(
+      `Context: ${compact(c.now)}${
+        limit
+          ? ` of ${compact(limit.size)} tokens (${Math.round((100 * c.now) / limit.size)}%)${
+              limit.assumed ? '; the limit is assumed, Claude Code does not record it (200K, or 1M once a session has held more)' : ''
+            }`
+          : ' tokens; the context limit is not reported'
+      }`,
+    );
+    lines.push(
+      `  input of the latest reply, not lifetime usage${c.first > 0 ? ` · at start ${compact(c.first)}` : ''}${
+        c.peak > 0 ? ` · peak ${compact(c.peak)}` : ''
+      }`,
+    );
+  } else {
+    lines.push('Context: not recorded yet');
+  }
+  if (c) lines.push(`Compactions: ${c.compactions} (seen in the indexed transcript; missing or copied history can affect the count)`);
+  const cache = cacheState(s, now);
+  if (cache) {
+    const life = cache.ttl >= 3600 ? `${cache.ttl / 3600} h` : `${cache.ttl / 60} min`;
+    if (cache.assumed) {
+      lines.push(
+        cache.warm
+          ? `Cache: probably warm for another ${runningFor(now, cache.until)}. Codex records no cache lifetime; a request within ${life} of the last one is usually still served from the cache`
+          : `Cache: unknown. Codex records no cache lifetime, and the last request was over ${life} ago; after hours of pause the cache is often gone`,
+      );
+    } else {
+      lines.push(
+        cache.warm
+          ? `Cache: warm for another ${runningFor(now, cache.until)} (${life} cache, refreshed by every request)`
+          : `Cache: cold for ${runningFor(cache.until, now)}. Waking the session up writes about ${compact(c?.now ?? 0)} tokens to the cache again`,
+      );
+    }
+    if (c?.coldWakeups) lines.push(`Cold wakeups so far: ${c.coldWakeups} · ${compact(c.coldTokens ?? 0)} tokens read uncached`);
+  }
+  if (s.usageKnown && s.usage) {
+    lines.push(`Lifetime tokens: ${compact(s.usage.input)} in${s.usage.cached > 0 ? ` (${compact(s.usage.cached)} cached)` : ''} · ${compact(s.usage.output)} out`);
+  }
+  lines.push(
+    cost === null
+      ? 'Cost: no estimate (usage or model pricing is not supported)'
+      : `Cost: ≈ $${cost.toFixed(2)} at standard API rates, across compactions; not a subscription bill`,
+  );
+  if (s.model) lines.push(`Model: ${s.model}`);
+  if (now - s.modified > STALE_MS) lines.push('Transcript last changed over 5 minutes ago: the figures may be old');
+  return lines.join('\n');
+}
+
+function SessionFigures({ session: s, cache: withCache = true }: { session: Session; cache?: boolean }) {
+  const c = s.context;
+  const known = !!c && c.now > 0;
+  const limit = known ? contextWindow(s) : null;
+  const pct = known && limit ? Math.round((100 * c.now) / limit.size) : null;
+  const cost = estimatedCost(s);
+  const now = Date.now();
+  const cache = withCache ? cacheState(s, now) : null;
+  const shownCache = !!cache && (cache.warm || !cache.assumed);
+  if (!known && cost === null && !c?.compactions && !cache) return null;
+  return (
+    <span className="hs-metrics" aria-label="Session metrics" title={metricsTooltip(s, cost, now)}>
+      {known && (
+        <span
+          className={`hs-ctx${pct !== null && pct >= 80 ? ' high' : ''}`}
+          style={{ ['--used' as string]: `${Math.min(100, pct ?? 0)}%` }}
+        >
+          {compact(c.now)}
+        </span>
+      )}
+      {(shownCache || !!c?.compactions || cost !== null) && (
+        <span className="hs-figures">
+          {cache &&
+            (cache.warm ? (
+              <span className="hs-metric-cache">
+                <Flame size={10} aria-label={cache.assumed ? 'cache probably warm for' : 'cache warm for'} />
+                {cache.assumed ? '~' : ''}
+                {runningFor(now, cache.until)}
+              </span>
+            ) : (
+              !cache.assumed && <span className="hs-metric-cache cold">cold</span>
+            ))}
+          {!!c?.compactions && <span>↻ {c.compactions}</span>}
+          {cost !== null && <span>${cost.toFixed(2)}</span>}
+        </span>
+      )}
+    </span>
+  );
+}
+
+/**
+ * Mirrors `HostedRow` (`src/components/SessionRow.tsx`) using only exports available
+ * in `@agent-mcr/host` v0 (`07c10783`), so updated plugin bundles run in the installed app without a host rebuild.
+ */
+export function RexHostedRow({
+  hosted: h,
+  label,
+  tooltip = label,
+  session,
+  summary,
+  before,
+  after,
+  under,
+}: {
+  hosted: Hosted;
+  label: string;
+  tooltip?: string;
+  session?: Session;
+  summary?: { lead: string; text: string; full: string } | null;
+  before?: ReactNode;
+  after?: ReactNode;
+  under?: ReactNode;
+}) {
+  const now = Date.now();
+  const state = hostedState(h);
+  const mark = stateMark(h, now);
+  const detail = hostedDetail(h);
+  const refs = h.harness?.refs ?? [];
+  const hint = programHint(h, now);
+  return (
+    <>
+      <span className="hs-item-text">
+        <strong title={tooltip}>
+          {before}
+          <AgentMark profile={h.harness?.profile || h.meta.profile || ''} /> {label}
+          {after}
+        </strong>
+        {under}
+        {!h.exit && h.harness?.effectiveMode && h.harness.profile === 'codex' && (
+          <small title={`Permissions at launch · ${h.harness.effectiveMode}`}>{h.harness.effectiveMode}</small>
+        )}
+        {detail && <small>{detail}</small>}
+        {needsYou(h) && <small className="hs-needs">{h.harness?.attention?.text}</small>}
+        {!h.exit &&
+          (h.waits ?? []).map((w) => (
+            <small
+              key={w.id}
+              className={`hs-wait${w.overdue ? ' overdue' : ''}`}
+              title={`Registered by the session ${formatAge(w.since)}: ${w.kind}${w.ref ? ` · ${w.ref}` : ''}\n${
+                w.overdue
+                  ? `Expected to be over ${formatAge(w.expectBy)}${
+                      w.escalated ? `; ${w.escalated === 'operator' ? 'you were' : 'its supervisor was'} told` : ''
+                    }`
+                  : `Expected to be over ${formatUntil(w.expectBy, now)}`
+              }`}
+            >
+              <Hourglass size={10} /> waits for {w.on}
+              {w.overdue ? ' · late' : ''}
+            </small>
+          ))}
+        {!h.exit && refs.length > 0 && (
+          <small className="hs-work-refs" title={`Work items of this session: ${refs.join(', ')}`}>
+            on {refs.join(', ')}
+          </small>
+        )}
+        {summary?.text && (
+          <small className="hs-status" title={summary.full || undefined}>
+            {summary.text}
+          </small>
+        )}
+        {hint && (
+          <small className={`hs-program${hint.disagrees ? ' disagrees' : ''}`} title={hint.full}>
+            <span className="hs-program-lead">{hint.lead}</span>
+            <span className="hs-program-says">reports</span>
+            {hint.progress !== undefined && (
+              <span
+                className="hs-program-bar"
+                role="progressbar"
+                aria-label={`${hint.lead} reports ${hint.progress}%`}
+                aria-valuenow={hint.progress}
+                aria-valuemin={0}
+                aria-valuemax={100}
+              >
+                <span style={{ width: `${hint.progress}%` }} />
+              </span>
+            )}
+            <span className="hs-program-text">{hint.text}</span>
+          </small>
+        )}
+      </span>
+      <span className="hs-meters">
+        <span className={`hs-state ${mark.kind}`}>
+          {mark.kind === 'done' ? (
+            <Check size={10} strokeWidth={3} aria-label={STATE_LABEL[state]} />
+          ) : (
+            <span className={`hs-dot ${state}`} aria-label={STATE_LABEL[state]} />
+          )}
+          <span className="hs-state-text">{mark.label}</span>
+        </span>
+        {session && <SessionFigures session={session} cache={!h.exit} />}
+      </span>
+    </>
+  );
+}

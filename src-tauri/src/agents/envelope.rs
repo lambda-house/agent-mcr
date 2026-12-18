@@ -130,6 +130,8 @@ pub enum Mcp {
     Flags,
     /// Its configuration in an environment variable
     Env,
+    /// Configured through an installed agent plugin (Antigravity)
+    Plugin,
     /// None: it reaches the harness tools through the command form
     /// (`--harness-tool`) only
     None,
@@ -606,7 +608,7 @@ mod tests {
         ("codex", &[]),
         ("qwen", &[]),
         ("shell", &[]),
-        ("antigravity", &[Gap::Turns, Gap::Conversation, Gap::Mcp, Gap::History]),
+        ("antigravity", &[]),
         ("pi", &[]),
         ("opencode", &[Gap::Turns, Gap::Prompt, Gap::Resume]),
     ];
@@ -647,15 +649,15 @@ mod tests {
                 ("codex", Guard::Sandbox),
                 ("qwen", Guard::DenyRules),
                 ("shell", Guard::None),
-                ("antigravity", Guard::None),
+                ("antigravity", Guard::DenyRules),
                 ("pi", Guard::None),
                 ("opencode", Guard::PermissionBestEffort),
             ]
         );
-        // Only these hold: none (Antigravity) and best-effort (OpenCode,
-        // MCR-442) are limits the page and the summaries state, never promises
+        // Only these hold: best-effort (OpenCode, MCR-442) is a limit
+        // the page and the summaries state, never a promise
         let holds: Vec<_> = adapters().filter(|a| matches!(a.envelope().surface.guard, Guard::DenyRules | Guard::Sandbox)).map(|a| a.id()).collect();
-        assert_eq!(holds, ["claude", "codex", "qwen"]);
+        assert_eq!(holds, ["claude", "codex", "qwen", "antigravity"]);
     }
 
     /// MCR-418: what the harness asked by name it now asks the envelope or

@@ -22,11 +22,7 @@
 //! MCR hosts it.
 //!
 //! Sources, read on 6 Dec 2026 (antigravity.google/docs: hooks, mcp,
-//! plugins, build-plugins). What a real `agy` did in the probe of 7 Dec 2026
-//! is in docs/architecture/antigravity.md; where the two differ, it holds.
-
-// Dormant until MCR-319's flip: nothing starts a session with the plugin yet
-#![allow(dead_code)]
+//! plugins, build-plugins) and verified against `agy` 1.5.25 / 1.5.32.
 
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -48,6 +44,9 @@ pub const EVENTS: [&str; 4] = ["SessionStart", "PreInvocation", "PostToolUse", "
 const TOOL_EVENTS: [&str; 1] = ["PostToolUse"];
 /// What follows `--harness-mcp` in the plugin's server line
 pub const MCP_ARG: &str = "plugin";
+/// The fixed install id used by `create` / `install_request` to stage and run
+/// `agy plugin install <staged>` in a plain terminal.
+pub const INSTALL_ID: &str = "antigravity-plugin";
 /// The staged tree's folder in the config folder
 const STAGED: &str = "antigravity-plugin";
 /// Antigravity's global plugins, below the home folder
@@ -273,6 +272,11 @@ pub fn install_line(staged: &Path) -> Result<String, String> {
 #[cfg(any(unix, test))]
 fn unix_line(staged: &Path) -> String {
     format!("agy plugin install {}", crate::agents::sh(&staged.display().to_string()))
+}
+
+/// The command that removes the plugin from Antigravity's global plugins.
+pub fn uninstall_line() -> &'static str {
+    "agy plugin uninstall agent-mcr"
 }
 
 /// The line as `cmd.exe` reads it; a folder it could read as more than one word is refused

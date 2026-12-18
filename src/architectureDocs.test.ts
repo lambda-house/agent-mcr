@@ -32,6 +32,7 @@ const LIMITS: Record<string, number> = {
   'qwen.md': 10_240,
   'reference-links.md': 7_936,
   'runner.md': 10_496,
+  'runtime-plugins.md': 5_120,
   'sequence-numbers.md': 13_568,
   'session-analysis.md': 3_840,
   'sessions-workspace.md': 9_472,

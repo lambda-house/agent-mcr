@@ -1683,11 +1683,11 @@ mod tests {
     #[test]
     fn levels_are_computed_from_the_adapters() {
         let of = |id: &str| level(crate::agents::adapter(id));
-        // 16647 L3: shell, pi, opencode C0; antigravity C1; codex C2; claude C3
+        // shell, pi, opencode C0; codex C2; claude, qwen, antigravity C3
         assert_eq!(of("shell"), Level::C0);
         assert_eq!(of("pi"), Level::C0);
         assert_eq!(of("opencode"), Level::C0);
-        assert_eq!(of("antigravity"), Level::C1);
+        assert_eq!(of("antigravity"), Level::C3);
         assert_eq!(of("codex"), Level::C2);
         assert_eq!(of("claude"), Level::C3);
         // Qwen Code reports through hooks from its start, as Claude Code does (MCR-285)
@@ -1764,7 +1764,7 @@ mod tests {
         assert!(parse(&base("codex", "lead", "workspace-write"), Origin::Operator).is_ok());
         assert!(refused(&base("opencode", "lead", "x")).contains("lead needs C2"));
         assert!(refused(&base("opencode", "implementer", "x")).contains("needs C2"));
-        assert!(refused(&base("antigravity", "validator", "x")).contains("needs C2"));
+        assert!(refused(&base("opencode", "validator", "x")).contains("needs C2"));
         // An agent below C2 can only be custom, and its mode is one of its rungs (MCR-407)
         assert!(refused(&base("opencode", "custom", "x")).contains("opencode takes read-only, ask or edit"));
         assert!(parse(&base("opencode", "custom", "ask"), Origin::Operator).is_ok());

@@ -68,7 +68,7 @@ fn time(s: &str) -> Result<i64, String> {
 fn select(all: &[Session], c: &Cohort) -> Result<Vec<Session>, String> {
     if c.provider
         .as_ref()
-        .is_some_and(|p| !["codex", "claude", "qwen"].contains(&p.as_str()))
+        .is_some_and(|p| !["codex", "claude", "qwen", "antigravity"].contains(&p.as_str()))
     {
         return Err("Unknown provider".into());
     }
@@ -522,7 +522,7 @@ pub fn query(index: &mut Index, grant: &Grant, name: &str, args: Value) -> Resul
 }
 
 pub fn tools() -> Value {
-    let cohort = json!({"type":"object","additionalProperties":false,"properties":{"provider":{"type":"string","enum":["codex","claude","qwen"]},"model":{"type":"string"},"role":{"type":"string","enum":["human","subagent","automation","unknown"]},"directory":{"type":"string"},"ticket":{"type":"string"},"skill":{"type":"string"},"skillObservation":{"type":"string","enum":["explicit_invocation","definition_requested","reference"]},"session":{"type":"string"},"descendants":{"type":"boolean"},"activeSince":{"type":"string","format":"date-time"},"inactiveSince":{"type":"string","format":"date-time"}}});
+    let cohort = json!({"type":"object","additionalProperties":false,"properties":{"provider":{"type":"string","enum":["codex","claude","qwen","antigravity"]},"model":{"type":"string"},"role":{"type":"string","enum":["human","subagent","automation","unknown"]},"directory":{"type":"string"},"ticket":{"type":"string"},"skill":{"type":"string"},"skillObservation":{"type":"string","enum":["explicit_invocation","definition_requested","reference"]},"session":{"type":"string"},"descendants":{"type":"boolean"},"activeSince":{"type":"string","format":"date-time"},"inactiveSince":{"type":"string","format":"date-time"}}});
     let specs=[("analysis_status","Index freshness, coverage, shared scope and limits."),("find_sessions","Find session metadata and hierarchy. Dates select last activity; tokens are lifetime."),("get_session","Session detail and paginated evidence references; session is provider:id."),("analyze_tools","Observed calls, matched results, explicit errors, repeated inputs and elapsed distributions. Max 200 sessions / 20000 events; inspect truncation."),("analyze_skills","Explicit skill invocations and direct definition-read observations. Wrapper references are not proof of execution. Versions may be unknown."),("compare_cohorts","Descriptive cohort comparison; exposes model composition, overlap and missing task outcomes. No causal inference."),("get_evidence","Retrieve 1–20 bounded untrusted transcript excerpts. Requires detailed evidence permission.")];
     json!({"tools":specs.into_iter().map(|(name,description)| {
         let mut props=serde_json::Map::new();let mut required=vec![];
@@ -909,5 +909,43 @@ mod tests {
         assert!(!g.permits(&s));
         s.cwd = "/work/demo-other".into();
         assert!(!g.permits(&s));
+    }
+
+    #[test]
+    fn antigravity_sessions_are_found_and_analyzed_by_provider() {
+        let root = std::env::temp_dir().join(format!("amcr-sa-agy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let id = "33333333-2222-4333-8444-555555555555";
+        let logs = root.join("home/.gemini/antigravity-cli/brain").join(id).join(".system_generated/logs");
+        fs::create_dir_all(&logs).unwrap();
+        let rows = [
+            json!({"type":"USER_INPUT","created_at":"2026-12-15T10:00:00Z","content":"Run check"}),
+            json!({"type":"PLANNER_RESPONSE","step_index":0,"created_at":"2026-12-15T10:00:02Z","model":"gemini-4-hydrogen-low","input_tokens":40,"cache_read_tokens":60,"output_tokens":15,"tool_calls":[{"id":"c1","name":"read_file","args":{"path":"lib.rs"}}]}),
+            json!({"type":"GENERIC","created_at":"2026-12-15T10:00:03Z","content":"ok","exit_code":0}),
+        ];
+        fs::write(
+            logs.join("transcript_full.jsonl"),
+            rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
+        )
+        .unwrap();
+        let mut db = crate::session_db::Database::open(&root.join("home/.gemini/antigravity-cli/conversation_summaries.db"), false, false).unwrap();
+        db.batch("CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT, parent_conversation_id TEXT, status TEXT, not_fully_idle INTEGER, last_modified_time TEXT);").unwrap();
+        db.execute("INSERT INTO conversation_summaries VALUES(?1,?2,?3,?4,?5,?6,?7)", &[id, "Agy Task", "[\"file:///work/demo\"]", "", "CASCADE_RUN_STATUS_IDLE", "0", "2026-12-15 10:00:04+00:00"]).unwrap();
+        drop(db);
+
+        let mut i = Index::default();
+        i.open_cache(&root.join("cache/index.sqlite")).unwrap();
+        i.scan(&root.join("home"), None);
+
+        let found = query(&mut i, &grant(), "find_sessions", json!({"cohort":{"provider":"antigravity"}})).unwrap();
+        assert_eq!(found["data"]["total"], 1);
+        assert_eq!(found["data"]["sessions"][0]["session"], format!("antigravity:{id}"));
+        assert_eq!(found["data"]["sessions"][0]["lifetimeUsage"]["input"], 100);
+
+        let tools = query(&mut i, &grant(), "analyze_tools", json!({"cohort":{"provider":"antigravity"}})).unwrap();
+        assert_eq!(tools["data"]["tools"]["read_file"]["calls"], 1);
+        assert_eq!(tools["data"]["tools"]["read_file"]["matchedResults"], 1);
+        drop(i);
+        let _ = fs::remove_dir_all(root);
     }
 }

@@ -21,6 +21,11 @@ import '@lambda-house/agents/agents.css';
 import './styles/index.css';
 import { watchWindowActivity } from './utils/motion';
 import { loadAgents } from './utils/agents';
+import { initPluginHost } from './plugins/host';
+import { startRuntimePlugins } from './plugins/runtime';
+
+initPluginHost();
+if ('__TAURI_INTERNALS__' in window) void startRuntimePlugins();
 
 if ('__TAURI_INTERNALS__' in window) startIncidentLog();
 

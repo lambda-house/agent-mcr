@@ -496,28 +496,36 @@ history: records=None transcripts=None interrupt=signal INT working=signal INT i
     env: []
     mode: macos=None linux=None
 == antigravity
-profile: id=antigravity label="Antigravity" command="agy --mode accept-edits" can_supervise=false task_tracking=false plan_first=false
-signals: is_agent=false plain_terminal=false names_conversation=false reports_from_start=false silent_until_first_turn=false detects_prompt=true sees_prompt=true shows_empty_input_box=false faint_placeholder=false child_dialogs_outlive_turn=false
-intake: takes_mcp=false takes_note=true nested_marker=None conversation_hook=None title_prefix=None file_names=("", "")/("", "")
-permissions: asks_before_terminal_write=false private_tmpdir=false expresses: model=false fallback=false efforts=[] plan_first=false
-ladder: rungs=[("plan", ReadOnly), ("accept-edits", Edit), ("auto", Auto)] bare=Some(Edit) mode_optional=true tools=Tools { deny: false, only: false } mcp_preapprove=false guard=None sandbox=false promotes_under_root=[] under_root=Nothing
-history: records=None transcripts=None interrupt=key "\u{1b}" working=key "\u{1b}" idle=key "\u{1b}" level=C1
+profile: id=antigravity label="Antigravity" command="agy --mode accept-edits" can_supervise=false task_tracking=true plan_first=false
+signals: is_agent=true plain_terminal=false names_conversation=false reports_from_start=true silent_until_first_turn=false detects_prompt=true sees_prompt=true shows_empty_input_box=false faint_placeholder=false child_dialogs_outlive_turn=false
+intake: takes_mcp=true takes_note=true nested_marker=Some("ANTIGRAVITY_AGENT") conversation_hook=None title_prefix=None file_names=("antigravity-settings.json", "")/("antigravity-settings.json", "")
+permissions: asks_before_terminal_write=false private_tmpdir=false expresses: model=true fallback=false efforts=["low", "medium", "high", "xhigh", "max"] plan_first=false
+ladder: rungs=[("plan", ReadOnly), ("accept-edits", Edit), ("auto", Auto)] bare=Some(Edit) mode_optional=true tools=Tools { deny: true, only: false } mcp_preapprove=true guard=DenyRules sandbox=false promotes_under_root=[] under_root=Nothing
+history: records=Some(Antigravity) transcripts=Some((".gemini/antigravity-cli/brain", 3)) interrupt=key "\u{1b}" working=key "\u{1b}" idle=key "\u{1b}" level=C3
+  file macos sup=false mem=false antigravity-settings.json: 76 bytes, fnv ecbb26c0fd838d7b
+  file macos sup=false mem=true antigravity-settings.json: 76 bytes, fnv ecbb26c0fd838d7b
+  file macos sup=true mem=false antigravity-settings.json: 76 bytes, fnv ecbb26c0fd838d7b
+  file macos sup=true mem=true antigravity-settings.json: 76 bytes, fnv ecbb26c0fd838d7b
+  file windows sup=false mem=false antigravity-settings.json: 76 bytes, fnv ecbb26c0fd838d7b
+  file windows sup=false mem=true antigravity-settings.json: 76 bytes, fnv ecbb26c0fd838d7b
+  file windows sup=true mem=false antigravity-settings.json: 76 bytes, fnv ecbb26c0fd838d7b
+  file windows sup=true mem=true antigravity-settings.json: 76 bytes, fnv ecbb26c0fd838d7b
   [bare]
-    unix: Ok("exec agy --mode accept-edits --prompt-interactive '<PEER_NOTE>\nUse the shell to call Agent MCR tools: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nfix '\\''quoted'\\'' input'")
-    windows: Ok(["agy", "--mode", "accept-edits"])
-    cmd: Ok((["cmd.exe", "/d", "/v:off", "/c", "%AMCR_LAUNCH%"], ["AMCR_LAUNCH=\"agy\" \"--mode\" \"accept-edits\""]))
+    unix: Ok("exec agy --mode accept-edits --settings '{\"permissions\":{\"allow\":[\"mcp(agent-mcr_mcr/*)\"],\"deny\":[\"write_file(/cfg)\"]}}' --prompt-interactive '<PEER_NOTE>\nIf the mcr MCP tools are not loaded, use the shell to call them: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nfix '\\''quoted'\\'' input'")
+    windows: Ok(["agy", "--mode", "accept-edits", "--settings", "/cfg/antigravity-settings.json"])
+    cmd: Ok((["cmd.exe", "/d", "/v:off", "/c", "%AMCR_LAUNCH%"], ["AMCR_LAUNCH=\"agy\" \"--mode\" \"accept-edits\" \"--settings\" \"/cfg/antigravity-settings.json\""]))
     env: []
     mode: macos=Some("accept-edits (adapter default)") linux=Some("accept-edits (adapter default)")
   [no task, no note, memory off]
-    unix: Ok("exec agy --mode accept-edits")
-    windows: Ok(["agy", "--mode", "accept-edits"])
-    cmd: Ok((["cmd.exe", "/d", "/v:off", "/c", "%AMCR_LAUNCH%"], ["AMCR_LAUNCH=\"agy\" \"--mode\" \"accept-edits\""]))
+    unix: Ok("exec agy --mode accept-edits --settings '{\"permissions\":{\"allow\":[\"mcp(agent-mcr_mcr/*)\"],\"deny\":[\"write_file(/cfg)\"]}}'")
+    windows: Ok(["agy", "--mode", "accept-edits", "--settings", "/cfg/antigravity-settings.json"])
+    cmd: Ok((["cmd.exe", "/d", "/v:off", "/c", "%AMCR_LAUNCH%"], ["AMCR_LAUNCH=\"agy\" \"--mode\" \"accept-edits\" \"--settings\" \"/cfg/antigravity-settings.json\""]))
     env: []
     mode: macos=Some("accept-edits (adapter default)") linux=Some("accept-edits (adapter default)")
   [resume]
-    unix: Ok("exec agy --mode accept-edits --conversation 11111111-2222-3333-4444-555555555555 --prompt-interactive '<PEER_NOTE>\nUse the shell to call Agent MCR tools: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nfix '\\''quoted'\\'' input'")
-    windows: Ok(["agy", "--mode", "accept-edits", "--conversation", "11111111-2222-3333-4444-555555555555"])
-    cmd: Ok((["cmd.exe", "/d", "/v:off", "/c", "%AMCR_LAUNCH%"], ["AMCR_LAUNCH=\"agy\" \"--mode\" \"accept-edits\" \"--conversation\" \"11111111-2222-3333-4444-555555555555\""]))
+    unix: Ok("exec agy --mode accept-edits --settings '{\"permissions\":{\"allow\":[\"mcp(agent-mcr_mcr/*)\"],\"deny\":[\"write_file(/cfg)\"]}}' --conversation 11111111-2222-3333-4444-555555555555 --prompt-interactive '<PEER_NOTE>\nIf the mcr MCP tools are not loaded, use the shell to call them: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nfix '\\''quoted'\\'' input'")
+    windows: Ok(["agy", "--mode", "accept-edits", "--settings", "/cfg/antigravity-settings.json", "--conversation", "11111111-2222-3333-4444-555555555555"])
+    cmd: Ok((["cmd.exe", "/d", "/v:off", "/c", "%AMCR_LAUNCH%"], ["AMCR_LAUNCH=\"agy\" \"--mode\" \"accept-edits\" \"--settings\" \"/cfg/antigravity-settings.json\" \"--conversation\" \"11111111-2222-3333-4444-555555555555\""]))
     env: []
     mode: macos=Some("accept-edits (adapter default)") linux=Some("accept-edits (adapter default)")
   [fork]
@@ -533,45 +541,45 @@ history: records=None transcripts=None interrupt=key "\u{1b}" working=key "\u{1b
     env: []
     mode: macos=Some("accept-edits (adapter default)") linux=Some("accept-edits (adapter default)")
   [own hooks]
-    unix: Ok("exec agy --mode accept-edits --prompt-interactive '<PEER_NOTE>\nUse the shell to call Agent MCR tools: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nfix '\\''quoted'\\'' input'")
-    windows: Ok(["agy", "--mode", "accept-edits"])
-    cmd: Ok((["cmd.exe", "/d", "/v:off", "/c", "%AMCR_LAUNCH%"], ["AMCR_LAUNCH=\"agy\" \"--mode\" \"accept-edits\""]))
+    unix: Ok("exec agy --mode accept-edits --settings '{\"permissions\":{\"allow\":[\"mcp(agent-mcr_mcr/*)\"],\"deny\":[\"write_file(/cfg)\"]}}' --prompt-interactive '<PEER_NOTE>\nIf the mcr MCP tools are not loaded, use the shell to call them: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nfix '\\''quoted'\\'' input'")
+    windows: Ok(["agy", "--mode", "accept-edits", "--settings", "/cfg/antigravity-settings.json"])
+    cmd: Ok((["cmd.exe", "/d", "/v:off", "/c", "%AMCR_LAUNCH%"], ["AMCR_LAUNCH=\"agy\" \"--mode\" \"accept-edits\" \"--settings\" \"/cfg/antigravity-settings.json\""]))
     env: []
     mode: macos=Some("accept-edits (adapter default)") linux=Some("accept-edits (adapter default)")
   [plan first]
-    unix: Ok("exec agy --mode accept-edits --prompt-interactive '<PEER_NOTE>\nUse the shell to call Agent MCR tools: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nfix '\\''quoted'\\'' input'")
-    windows: Ok(["agy", "--mode", "accept-edits"])
-    cmd: Ok((["cmd.exe", "/d", "/v:off", "/c", "%AMCR_LAUNCH%"], ["AMCR_LAUNCH=\"agy\" \"--mode\" \"accept-edits\""]))
+    unix: Ok("exec agy --mode accept-edits --settings '{\"permissions\":{\"allow\":[\"mcp(agent-mcr_mcr/*)\"],\"deny\":[\"write_file(/cfg)\"]}}' --prompt-interactive '<PEER_NOTE>\nIf the mcr MCP tools are not loaded, use the shell to call them: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nfix '\\''quoted'\\'' input'")
+    windows: Ok(["agy", "--mode", "accept-edits", "--settings", "/cfg/antigravity-settings.json"])
+    cmd: Ok((["cmd.exe", "/d", "/v:off", "/c", "%AMCR_LAUNCH%"], ["AMCR_LAUNCH=\"agy\" \"--mode\" \"accept-edits\" \"--settings\" \"/cfg/antigravity-settings.json\""]))
     env: []
     mode: macos=Some("accept-edits (adapter default)") linux=Some("accept-edits (adapter default)")
   [root]
-    unix: Ok("exec agy --mode accept-edits --prompt-interactive '<PEER_NOTE>\nUse the shell to call Agent MCR tools: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nfix '\\''quoted'\\'' input'")
-    windows: Ok(["agy", "--mode", "accept-edits"])
-    cmd: Ok((["cmd.exe", "/d", "/v:off", "/c", "%AMCR_LAUNCH%"], ["AMCR_LAUNCH=\"agy\" \"--mode\" \"accept-edits\""]))
+    unix: Ok("exec agy --mode accept-edits --settings '{\"permissions\":{\"allow\":[\"mcp(agent-mcr_mcr/*)\"],\"deny\":[\"write_file(/cfg)\"]}}' --prompt-interactive '<PEER_NOTE>\nIf the mcr MCP tools are not loaded, use the shell to call them: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nfix '\\''quoted'\\'' input'")
+    windows: Ok(["agy", "--mode", "accept-edits", "--settings", "/cfg/antigravity-settings.json"])
+    cmd: Ok((["cmd.exe", "/d", "/v:off", "/c", "%AMCR_LAUNCH%"], ["AMCR_LAUNCH=\"agy\" \"--mode\" \"accept-edits\" \"--settings\" \"/cfg/antigravity-settings.json\""]))
     env: []
     mode: macos=Some("accept-edits (profile mode kept under root ~/work)") linux=Some("accept-edits (profile mode kept under root ~/work)")
   [root, ports]
-    unix: Ok("exec agy --mode accept-edits --prompt-interactive '<PEER_NOTE>\nUse the shell to call Agent MCR tools: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nfix '\\''quoted'\\'' input'")
-    windows: Ok(["agy", "--mode", "accept-edits"])
-    cmd: Ok((["cmd.exe", "/d", "/v:off", "/c", "%AMCR_LAUNCH%"], ["AMCR_LAUNCH=\"agy\" \"--mode\" \"accept-edits\""]))
+    unix: Ok("exec agy --mode accept-edits --settings '{\"permissions\":{\"allow\":[\"mcp(agent-mcr_mcr/*)\"],\"deny\":[\"write_file(/cfg)\"]}}' --prompt-interactive '<PEER_NOTE>\nIf the mcr MCP tools are not loaded, use the shell to call them: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nfix '\\''quoted'\\'' input'")
+    windows: Ok(["agy", "--mode", "accept-edits", "--settings", "/cfg/antigravity-settings.json"])
+    cmd: Ok((["cmd.exe", "/d", "/v:off", "/c", "%AMCR_LAUNCH%"], ["AMCR_LAUNCH=\"agy\" \"--mode\" \"accept-edits\" \"--settings\" \"/cfg/antigravity-settings.json\""]))
     env: []
     mode: macos=Some("accept-edits (profile mode kept under root ~/work)") linux=Some("accept-edits (profile mode kept under root ~/work)")
   [root, sockets refused]
-    unix: Ok("exec agy --mode accept-edits --prompt-interactive '<PEER_NOTE>\nUse the shell to call Agent MCR tools: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nfix '\\''quoted'\\'' input'")
-    windows: Ok(["agy", "--mode", "accept-edits"])
-    cmd: Ok((["cmd.exe", "/d", "/v:off", "/c", "%AMCR_LAUNCH%"], ["AMCR_LAUNCH=\"agy\" \"--mode\" \"accept-edits\""]))
+    unix: Ok("exec agy --mode accept-edits --settings '{\"permissions\":{\"allow\":[\"mcp(agent-mcr_mcr/*)\"],\"deny\":[\"write_file(/cfg)\"]}}' --prompt-interactive '<PEER_NOTE>\nIf the mcr MCP tools are not loaded, use the shell to call them: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nfix '\\''quoted'\\'' input'")
+    windows: Ok(["agy", "--mode", "accept-edits", "--settings", "/cfg/antigravity-settings.json"])
+    cmd: Ok((["cmd.exe", "/d", "/v:off", "/c", "%AMCR_LAUNCH%"], ["AMCR_LAUNCH=\"agy\" \"--mode\" \"accept-edits\" \"--settings\" \"/cfg/antigravity-settings.json\""]))
     env: []
     mode: macos=Some("accept-edits (profile mode kept under root ~/work)") linux=Some("accept-edits (profile mode kept under root ~/work)")
   [tmpdir]
-    unix: Ok("exec agy --mode accept-edits --prompt-interactive '<PEER_NOTE>\nUse the shell to call Agent MCR tools: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nfix '\\''quoted'\\'' input'")
-    windows: Ok(["agy", "--mode", "accept-edits"])
-    cmd: Ok((["cmd.exe", "/d", "/v:off", "/c", "%AMCR_LAUNCH%"], ["AMCR_LAUNCH=\"agy\" \"--mode\" \"accept-edits\""]))
+    unix: Ok("exec agy --mode accept-edits --settings '{\"permissions\":{\"allow\":[\"mcp(agent-mcr_mcr/*)\"],\"deny\":[\"write_file(/cfg)\"]}}' --prompt-interactive '<PEER_NOTE>\nIf the mcr MCP tools are not loaded, use the shell to call them: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nfix '\\''quoted'\\'' input'")
+    windows: Ok(["agy", "--mode", "accept-edits", "--settings", "/cfg/antigravity-settings.json"])
+    cmd: Ok((["cmd.exe", "/d", "/v:off", "/c", "%AMCR_LAUNCH%"], ["AMCR_LAUNCH=\"agy\" \"--mode\" \"accept-edits\" \"--settings\" \"/cfg/antigravity-settings.json\""]))
     env: []
     mode: macos=Some("accept-edits (adapter default)") linux=Some("accept-edits (adapter default)")
   [custom@bare-antigravity]
-    unix: Ok("exec agy --mode accept-edits --prompt-interactive '<PEER_NOTE>\nUse the shell to call Agent MCR tools: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nfix '\\''quoted'\\'' input'")
-    windows: Ok(["agy", "--mode", "accept-edits"])
-    cmd: Ok((["cmd.exe", "/d", "/v:off", "/c", "%AMCR_LAUNCH%"], ["AMCR_LAUNCH=\"agy\" \"--mode\" \"accept-edits\""]))
+    unix: Ok("exec agy --mode accept-edits --settings '{\"permissions\":{\"allow\":[\"mcp(agent-mcr_mcr/*)\"],\"deny\":[\"write_file(/cfg)\"]}}' --prompt-interactive '<PEER_NOTE>\nIf the mcr MCP tools are not loaded, use the shell to call them: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nfix '\\''quoted'\\'' input'")
+    windows: Ok(["agy", "--mode", "accept-edits", "--settings", "/cfg/antigravity-settings.json"])
+    cmd: Ok((["cmd.exe", "/d", "/v:off", "/c", "%AMCR_LAUNCH%"], ["AMCR_LAUNCH=\"agy\" \"--mode\" \"accept-edits\" \"--settings\" \"/cfg/antigravity-settings.json\""]))
     env: []
     mode: macos=Some("accept-edits (profile)") linux=Some("accept-edits (profile)")
 == pi
