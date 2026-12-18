@@ -917,14 +917,18 @@ fn run_shell_command_windows(
     let tail = Arc::new(Mutex::new(TailBuffer::new(MAX_OUTPUT_BYTES)));
     let pipe_state = Arc::new((Mutex::new(0usize), Condvar::new()));
 
-    let spawn_reader = |pipe: Option<impl Read + Send + 'static>| {
+    fn spawn_reader<R: Read + Send + 'static>(
+        pipe: Option<R>,
+        tail: &Arc<Mutex<TailBuffer>>,
+        pipe_state: &Arc<(Mutex<usize>, Condvar)>,
+    ) {
         let Some(mut pipe) = pipe else { return };
         {
             let mut open = lock_or_recover(&pipe_state.0);
             *open += 1;
         }
-        let tail = Arc::clone(&tail);
-        let pipe_state = Arc::clone(&pipe_state);
+        let tail = Arc::clone(tail);
+        let pipe_state = Arc::clone(pipe_state);
         thread::spawn(move || {
             let mut chunk = [0u8; 4096];
             loop {
@@ -939,10 +943,10 @@ fn run_shell_command_windows(
             *open = open.saturating_sub(1);
             pipe_state.1.notify_all();
         });
-    };
+    }
 
-    spawn_reader(child.stdout.take());
-    spawn_reader(child.stderr.take());
+    spawn_reader(child.stdout.take(), &tail, &pipe_state);
+    spawn_reader(child.stderr.take(), &tail, &pipe_state);
 
     let (status, timed_out, cancelled) =
         match wait_for_child_with_tree_cleanup(&mut child, started, timeout, cancel) {

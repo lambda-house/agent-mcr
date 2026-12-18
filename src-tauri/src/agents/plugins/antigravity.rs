@@ -2,10 +2,10 @@ use super::super::envelope::{
     Conversation, Envelope, Guard, History, Install, Intake, Kind, Mcp, Note, Prompt, Rung, Screen, Signals, State, Store, Surface, Tools, UnderRoot,
 };
 use super::super::{
-    asked, guarded_dir, is_uuid, modified_ms, transcript_summary, Adapter, Expresses, Interrupt, Launch, Records, Resumable, Subagent,
+    asked, is_uuid, modified_ms, transcript_summary, Adapter, Expresses, Interrupt, Launch, Records, Resumable, Subagent,
 };
 #[cfg(any(unix, test))]
-use super::super::sh;
+use super::super::{guarded_dir, sh};
 #[cfg(any(unix, test))]
 use super::cli_prompt;
 use crate::features::Channel;
@@ -317,6 +317,7 @@ fn is_placeholder_or_empty(text: &str) -> bool {
         || text.starts_with("Type your message")
 }
 
+#[cfg(any(unix, test))]
 fn guard_dir(l: &Launch) -> Result<Option<String>, String> {
     if l.settings.is_empty() {
         return Ok(None);

@@ -675,6 +675,7 @@ pub async fn harness_plugin_links_rebuild(id: String) -> Result<Value, String> {
 #[tauri::command]
 pub async fn plugin_links_pick_source(app: tauri::AppHandle) -> Result<Option<Value>, String> {
     blocking(move || {
+        #[cfg(any(windows, target_os = "macos"))]
         use tauri::Manager;
         use tauri_plugin_dialog::DialogExt;
 
@@ -2475,7 +2476,7 @@ mod tests {
         // Nothing about updates until S3 restarts a changed service by itself
         assert!(!text.contains("update"), "{text}");
         // The owner's words of 17765: no claim about who may connect (a memory sign-in opens a loopback port)
-        assert!(text.contains("They never listen on the network, and stop ten minutes after the last session ends."), "{text}");
+        assert!(text.contains("They never listen on the network, and stop ten minutes after the last session ends unless linked plugin sources are active."), "{text}");
         assert!(!text.contains("your own user"), "{text}");
     }
 
