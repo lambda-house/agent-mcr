@@ -1453,6 +1453,10 @@ mod tests {
         hook(h, "t", "SessionStart", json!({"source": "startup"}));
         dialog(h, "t");
         hook(h, "t", "UserPromptSubmit", json!({}));
+        // MCR-539: the hook alone cannot end the dialog. The next screen
+        // restores working (6) before the turn end publishes idle (7).
+        lock(&h.shown).insert("t".into(), super::super::tests::claude_idle_screen());
+        h.look("t", "", Some(1));
         hook(h, "t", "Stop", json!({}));
         let n = nums(h, "t");
         assert_eq!((n.born, n.entered, n.idle, n.waiting, n.source), (3, 7, 7, 5, Source::TurnEnd));
