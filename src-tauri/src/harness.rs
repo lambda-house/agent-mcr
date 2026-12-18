@@ -6243,8 +6243,7 @@ impl crate::upgrade::RunnerRestart for Harness {
         started.map(|new| new["id"].as_str().unwrap_or("").to_string())
     }
     fn give_up(&self, id: &str) {
-        // As if it had ended now, whoever took it out of `restarting` (a
-        // failed launch does so itself): its queue fails, its askers are
+        // As if it had ended now: its queue fails, its askers are
         // told, its until-end notes go, and its waits close, although
         // `end` already ran while it was restarting
         self.update(|s| s.restarting.remove(id));
@@ -6986,6 +6985,19 @@ impl Harness {
             return Err("That session is already being restarted".into());
         }
         let started = self.restart_launch(plan);
+        if started.is_err() {
+            // stop_for_restart observes the exit through runner_sessions,
+            // which calls Store::end even if the exit event hasn't arrived.
+            // Remove the mark and check that evidence together. A later exit
+            // will then do its own cleanup. A refused stop keeps the queue.
+            let ended = self.update(|s| {
+                s.restarting.remove(id);
+                s.sessions.get(id).is_some_and(|t| t.state == ENDED)
+            });
+            if ended {
+                crate::upgrade::RunnerRestart::give_up(self, id);
+            }
+        }
         self.launched(lifecycle);
         started
     }
@@ -7097,15 +7109,14 @@ impl Harness {
         let id = id.as_str();
         let checked = req["cwd"].as_str().map(Path::new);
         let started = self.launch_as(&req, checked, supervisor, launch, Some(id), None, Origin::Agent, &crate::refs::Declared::default());
-        let new = match started {
-            Ok(new) => new,
-            Err(e) => {
-                self.update(|s| s.restarting.remove(id));
-                return Err(e);
-            }
-        };
+        let new = started?;
         let new_id = new["id"].as_str().unwrap_or("").to_string();
         self.update(|s| {
+            // The replacement can exit between registration and handover.
+            // Its exit would never see work moved onto it afterwards.
+            if s.sessions.get(&new_id).is_none_or(|t| t.state == ENDED) {
+                return Err("The replacement session ended before it could take over".to_string());
+            }
             s.restarting.remove(id);
             for task in s.tasks.values_mut().filter(|t| t.session == id && t.state == "queued") {
                 task.session = new_id.clone();
@@ -7159,7 +7170,8 @@ impl Harness {
             for t in s.sessions.values_mut().filter(|t| t.created_by.as_deref() == Some(id)) {
                 t.created_by = Some(new_id.clone());
             }
-        });
+            Ok(())
+        })?;
         // Slack routes, threads and open posts follow the session to its new id
         self.slack.moved(id, &new_id);
         let _ = self.runner(json!({"op": "forget", "id": id}));
@@ -13486,7 +13498,7 @@ mod tests {
                 assert!(s.tasks.values().all(|t| t.state == "queued") && s.waits["w"].cleared == 0 && !s.messages["q1"].answered);
             }
             if launch_failed {
-                // `restart_launch` takes it out itself when its launch fails
+                // A single-session restart clears the mark when checking for exit
                 h.update(|s| s.restarting.remove("gone"));
             }
             h.give_up("gone");
@@ -13574,6 +13586,51 @@ mod tests {
         assert_eq!(lock(&t.spawned).len(), 1);
         assert!(lock(&t.h.store).restarting.is_empty());
         t.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_restart_closes_work_only_after_the_old_process_ended() {
+        for failure in ["signal", "spawn", "handover"] {
+            let (dir, work, runner, mut h) = folder_rig();
+            Arc::get_mut(&mut h).unwrap().launch_home = Some(dir.clone());
+            let old = h.control(&json!({"op":"create", "profile":"claude", "cwd":work})).unwrap()["id"].as_str().unwrap().to_string();
+            h.update(|s| {
+                s.add_task_for_test(&old, "next");
+                s.tasks.get_mut("t1").unwrap().by = "lead".into();
+                s.waits.insert("w".into(), Wait { id: "w".into(), session: old.clone(), ..Wait::default() });
+                s.messages.insert("q".into(), Message { id:"q".into(), from:"lead".into(), to:old.clone(), expects_reply:true, ..Message::default() });
+            });
+            let restart = || h.restart(&old, true, false).unwrap_err();
+            if failure == "handover" {
+                let (heard, go) = hold_at(&h, "registered");
+                std::thread::scope(|scope| {
+                    let go = go;
+                    let result = scope.spawn(restart);
+                    heard.recv_timeout(crate::memory::tests::HEARD).unwrap();
+                    let new = runner.last_spawned();
+                    assert_ne!(new, old);
+                    h.runner_event(&json!({"event":"exited", "id":new}));
+                    go.send(()).unwrap();
+                    assert!(result.join().unwrap().contains("before it could take over"));
+                });
+            } else {
+                *lock(&runner.fails) = failure;
+                let error = restart();
+                assert!(error.contains("no answer"), "{error}");
+            }
+            let ended = failure != "signal";
+            assert_eq!(!h.session(&old).unwrap()["exit"].is_null(), ended);
+            let s = lock(&h.store);
+            assert!(s.restarting.is_empty());
+            assert_eq!(s.tasks["t1"].session, old);
+            assert_eq!(s.tasks["t1"].state, if ended { "failed" } else { "queued" });
+            assert_eq!(s.waits["w"].cleared != 0, ended);
+            assert_eq!(s.messages["q"].answered, ended);
+            drop(s);
+            drop(runner);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     /// MCR-251 S3, review 17801 P2-2: while a session is being restarted the
