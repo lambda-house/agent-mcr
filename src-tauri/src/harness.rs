@@ -13063,8 +13063,9 @@ fn start(dir: &Path) -> Result<Started, String> {
         }
         std::fs::remove_file(&path).map_err(|e| e.to_string())?;
     }
-    // Open Harness (including PluginLinkManager watchers) before binding the
-    // socket so readiness on harness.sock implies watchers are registered.
+    // The store and the plugin links are read before the socket is bound. The
+    // linked source folders are checked and watched in the background: an
+    // answer on the socket says nothing about them, `plugin_links` does.
     let harness = Arc::new(Harness::open(dir));
     // State and logs hold session names, messages and folders: the user's alone,
     // also when the folder's own mode is changed later
@@ -15233,6 +15234,40 @@ mod tests {
         drop(h2);
         drop(h);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_service_starts_and_answers_while_a_linked_source_does_not() {
+        use crate::plugin_links::{stall, PluginLink, PluginLinksFile};
+        for step in [stall::Step::Check, stall::Step::Watch] {
+            let dir = crate::ipc::test_socket_dir(&format!("mcr610-{}", runner::random_id()));
+            let src = dir.join("share");
+            std::fs::create_dir_all(&src).unwrap();
+            let link = PluginLink { id: "share".into(), source_dir: src.display().to_string(), build_command: "echo ok".into(), build_cwd: src.display().to_string() };
+            PluginLinksFile { links: vec![link] }.save(&dir).unwrap();
+            let held = stall::Stall::hold(&src, step);
+
+            let at = dir.clone();
+            let started = stall::returns("the service's start", move || start(&at)).unwrap();
+            held.wait_reached();
+            assert!(is_running(&dir), "{step:?}");
+            // What `serve` asks in its idle loop, and what any client asks first
+            assert!(started.harness.plugin_links.has_links());
+            assert!(started.harness.control(&json!({"op": "hello"})).is_ok());
+            let h = started.harness.clone();
+            let links = stall::returns("plugin_links", move || h.control(&json!({"op": "plugin_links"}))).unwrap();
+            // The folder answered before its watcher was asked for
+            let error = links["links"][0]["status"]["error"].as_str().unwrap_or_default();
+            assert_eq!(error.contains("not answering"), step == stall::Step::Check, "{links}");
+
+            drop(held);
+            let until = Instant::now() + Duration::from_secs(5);
+            while started.harness.control(&json!({"op": "plugin_links"})).unwrap()["links"][0]["status"]["state"] == "error" {
+                assert!(Instant::now() < until, "{step:?}: the source answered and is still reported");
+            }
+            drop(started);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

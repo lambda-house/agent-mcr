@@ -43,5 +43,7 @@ Each plugin folder `<plugins>/<id>/` (`id`: 1–64 chars `[a-z0-9][a-z0-9_-]*`) 
 
 ## Linked Plugin Sources (`MCR-610`)
 
-- **Config (`src-tauri/src/plugin_links.rs`)**: `plugin-links.json` in `<config_dir>` holds `[{ id, sourceDir, buildCommand, buildCwd }]`; app-only, never exposed to MCP/agent tools.
-- **Service watcher & builder**: `PluginLinkManager` runs in `--harness` (opened before `harness.sock` binds) and keeps it alive while links exist only with background consent. Builds run in a process group/job killed on exit, 120 s timeout, unlink, edit, or `Drop`, with <=1 active + 1 queued per id.
+- **Config (`src-tauri/src/plugin_links.rs`)**: `plugin-links.json` in `<config_dir>`; app-only (`plugin_links` / `plugin_links_rebuild`), never exposed to MCP/agent tools.
+- **Service**: `PluginLinkManager` runs in `--harness` and keeps it alive while links exist only with background consent. Builds run in a process group/job killed on exit, timeout, unlink, edit, or `Drop`.
+- **A source folder may never answer** (a share that went away), and the service must still start, serve and stop. Only `SourceChecker`'s threads touch one, never with the state locked: one check and one watcher per folder, as a shared watcher would stop every link. An answer on `harness.sock` therefore does not mean that edits are watched. After 2 s the status says so; builds wait for the folder, not for its watcher (FSEvents can take seconds).
+- **Limits**: a hung check keeps its thread until the share answers; a `buildCwd` on a dead share can hang that link's build thread.
