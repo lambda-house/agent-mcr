@@ -127,10 +127,14 @@ it('keeps the folder and permission icons together without inferring access from
   const render = (effectiveMode: string, ended = false) => act(async () => root.render(
     <HostedRow hosted={hosted({ harness: { ...hosted().harness!, profile: 'codex', effectiveMode },
       exit: ended ? { at: now, code: 0, signal: null } : null })} label="Codex" under={<small>folder</small>}/>));
-  await render('workspace-write · operator review requested (root ~/work + ports, unix sockets refused: policy refused)');
+  await render("workspace-write + unix sockets · operator review requested (root ~/work, Codex management policy restricts automatic approval review). Codex's managed policy can override this");
   const hints = () => [...host.querySelectorAll('.hs-permissions > span')].map(e => e.getAttribute('title')?.split('\n')[0]);
-  expect(hints()).toEqual(['Workspace write access', 'Operator review requested', 'Launch restriction']);
+  expect(hints()).toEqual(['Workspace write access', 'Unix sockets enabled', 'Operator review requested', 'Launch restriction']);
   expect(host.querySelector('.hs-permission-line > small')?.textContent).toBe('folder');
+  await render('workspace-write (root ~/work + ports, network not checked, unix sockets refused: timed out)');
+  expect(hints()).toEqual(['Workspace write access', 'Launch restriction']);
+  await render('workspace-write (adapter default, auto-mode roots not used: invalid file)');
+  expect(hints()).toEqual(['Workspace write access', 'Launch restriction']);
   await render('workspace-write + unix sockets + ports (root ~/work)');
   expect(hints()).toHaveLength(3);
   expect(hints()[2]).toContain('TCP');

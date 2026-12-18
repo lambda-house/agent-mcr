@@ -16,7 +16,8 @@ export default function LaunchPermissions({ mode }: { mode: string }) {
   if (review === 'automatic approval review') icons.push([ShieldCheck, 'Automatic approval review']);
   else if (review === 'operator review requested') icons.push([UserRound, 'Operator review requested']);
   else if (review) icons.push([ShieldQuestion, review]);
-  if (mode.includes('unix sockets refused:') || mode.includes('policy refused')) {
+  // agents.rs emits the operator-review marker for all probe failures, irrespective of the reason.
+  if (review === 'operator review requested' || mode.includes('unix sockets refused:') || mode.includes('auto-mode roots not used:')) {
     icons.push([ShieldAlert, 'Launch restriction']);
   }
   return <span className="hs-permissions" role="img" aria-label={full} title={full}>
