@@ -246,6 +246,19 @@ describe('the Integrations tab', () => {
     expect(savedView()).toBe('live');
   });
 
+  it('keeps a connected Slack account out of Stable unless explicitly requested', async () => {
+    vi.mocked(slackApi.waiting).mockResolvedValue(0);
+    const connected = (own: boolean | null) => useFeatures.setState({ status: { preset: 'stable', chosen: true, features: [{ id: 'slack', channel: 'alpha', label: 'Slack', summary: '', on: true, inUse: true, own }] } });
+    useSessionsView.getState().show('slack');
+    connected(null);
+    await act(async () => root.render(<SessionWorkspace/>)); await flush();
+    expect(savedView()).toBe('live');
+    expect(button('integrations')).toBeUndefined();
+    expect(slackApi.waiting).not.toHaveBeenCalled();
+    await act(async () => connected(true)); await flush();
+    expect(button('integrations')).toBeDefined();
+  });
+
   it('restores Live when the first response disables Slack', async () => {
     useSessionsView.getState().show('slack');
     slack(false);

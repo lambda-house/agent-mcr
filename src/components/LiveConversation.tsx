@@ -419,9 +419,10 @@ export function ViewSwitchPlace() {
   return <div className="hs-view-switch-place" ref={useContext(SwitchPlace).setPlace}/>;
 }
 
-export function LiveSession({ session, granted, offered = true, linked, places, references = null, drafts, focusTerminal, children }: {
+export function LiveSession({ session, granted, offered = true, enableConversation, linked, places, references = null, drafts, focusTerminal, children }: {
   session: Hosted; granted: boolean; linked: boolean; places: ReadingPlaces; drafts?: ConversationDrafts;
-  /** The Conversation view's feature (MCR-567). Off: no switch, and the pane shows its terminal */
+  /** The Beta opt-in can show the switch while transcript reads remain gated. */
+  enableConversation?: () => Promise<boolean>;
   offered?: boolean;
   /** The short forms of the session's folder that are links (MCR-455), the same as its terminal gets */
   references?: ReferenceMatcher | null;
@@ -429,7 +430,7 @@ export function LiveSession({ session, granted, offered = true, linked, places, 
 }) {
   const localDrafts = useRef<ConversationDrafts>(new Map());
   const known = session.exit || session.harness?.state === 'exited' ? null : conversationOf(session, granted);
-  const identity = offered ? known : null;
+  const identity = offered || enableConversation ? known : null;
   // The draft stays in the map for when the view comes back; with the view off nothing else would say so
   const draftKept = !offered && !!known && !!drafts?.has(JSON.stringify(known));
   const [reviewing, review] = useState(false);
@@ -446,7 +447,7 @@ export function LiveSession({ session, granted, offered = true, linked, places, 
     document.addEventListener('visibilitychange', visibility);
     return () => document.removeEventListener('visibilitychange', visibility);
   }, []);
-  const composing = !!identity && !!key && selected === key && !linked;
+  const composing = offered && !!identity && !!key && selected === key && !linked;
   const attention = session.harness?.attention;
   const prompt = attention?.text || (attention || session.harness?.state === 'waiting' ? 'Check Terminal' : '');
   // The editor only mounts after validation. A terminal draft or prompt
@@ -460,9 +461,9 @@ export function LiveSession({ session, granted, offered = true, linked, places, 
     if (composing && needsTerminal) review(true);
   }, [composing, needsTerminal]);
   useLayoutEffect(() => {
-    if (linked || selected !== key) select(null);
+    if (!offered || linked || selected !== key) select(null);
     setError(false);
-  }, [key, linked]);
+  }, [key, linked, offered]);
   useLayoutEffect(() => {
     const focused = document.activeElement;
     if (reading && focused instanceof HTMLElement && terminalHost.current?.contains(focused)) focused.blur();
@@ -476,8 +477,9 @@ export function LiveSession({ session, granted, offered = true, linked, places, 
     {/* In the title only its icon shows (conversation.css): the words would push the name and the ⋯ menu out */}
     {error && <span role="status" title="Transcript unavailable"><TriangleAlert size={14} aria-hidden="true"/><span>Transcript unavailable</span></span>}
     <Button variant="ghost" size="xs" icon={<SquareTerminal size={14}/>} aria-label="Terminal" title="Terminal" aria-pressed={!reading} onClick={terminal}/>
-    <Button ref={switchButton} variant="ghost" size="xs" icon={<MessagesSquare size={14}/>} aria-label="Conversation" title="Conversation: the session's messages, to read" aria-pressed={reading} onClick={e => {
+    <Button ref={switchButton} variant="ghost" size="xs" icon={<MessagesSquare size={14}/>} aria-label="Conversation" title={enableConversation ? 'Enable Conversation (Beta) for all sessions and open it here' : "Conversation (Beta): the session's messages, to read"} aria-pressed={reading} onClick={async e => {
       e.currentTarget.focus();
+      if (enableConversation && !await enableConversation()) return;
       setError(false);
       review(needsTerminal);
       select(key);

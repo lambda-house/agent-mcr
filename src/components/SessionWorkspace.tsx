@@ -62,12 +62,22 @@ function JournalViewBody() {
   </HostedByConversation.Provider>;
 }
 
+// A connected Slack account keeps its panes available in Live. On Stable
+// the top-level tab needs an explicit opt-in.
+function useIntegrationsTab() {
+  const on = useFeature(FEATURE.slack);
+  return useFeatures(({ status }) => {
+    const slack = status?.features.find(f => f.id === FEATURE.slack);
+    return on && (status?.preset !== 'stable' || slack?.own === true);
+  });
+}
+
 /** Slack posts that wait for the person's approval, on the Integrations tab from every view (Slack is its only integration for now). */
 function IntegrationsLabel() {
   // While Slack is off there is no count, whatever a reply that was on its way still writes (features.rs)
-  const slackOn = useFeature(FEATURE.slack);
+  const showIntegrations = useIntegrationsTab();
   const count = useSlack(s => s.waiting);
-  const slackWaiting = slackOn ? count : 0;
+  const slackWaiting = showIntegrations ? count : 0;
   return <>Integrations <ChannelBadge channel="alpha"/>{slackWaiting > 0 && <span className="hs-slack-badge" aria-label={`${slackWaiting} Slack posts waiting for your approval`}>{slackWaiting}</span>}</>;
 }
 
@@ -99,22 +109,22 @@ export default function SessionWorkspace({ active = true }: { active?: boolean }
   const view = useSessionsView(s => s.view);
   const { show, openLive, openMissing } = useSessionsView.getState();
   // Posts that wait for the person's approval: shown on the Integrations tab from every view; Slack's panes read them while shown
-  const slackOn = useFeature(FEATURE.slack);
+  const showIntegrations = useIntegrationsTab();
   const loaded = useFeatures(s => s.status !== null);
   const showingSlack = view === 'slack';
   // Slack is the only integration. Keep a saved selection until the first feature response.
-  const fallback = showingSlack && !slackOn;
+  const fallback = showingSlack && !showIntegrations;
   useEffect(() => {
     if (loaded && fallback && useSessionsView.getState().view === 'slack') show('live', true);
   }, [loaded, fallback, show]);
   useEffect(() => {
-    if (!slackOn || !active || showingSlack || !isTauri()) return;
+    if (!showIntegrations || !active || showingSlack || !isTauri()) return;
     let live = true;
     const look = () => { if (!document.hidden) slackApi.waiting().then(count => { if (live) setSlackWaiting(count); }).catch(() => {}); };
     look();
     const timer = setInterval(look, 4000);
     return () => { live = false; clearInterval(timer); };
-  }, [active, showingSlack, slackOn]);
+  }, [active, showingSlack, showIntegrations]);
 
   const { store } = journal;
   const enabled = useZustand(store, s => s.enabled);
@@ -152,7 +162,7 @@ export default function SessionWorkspace({ active = true }: { active?: boolean }
   return <section className="session-cockpit">
     <SessionsContext.Provider value={shared}>
       {/* The view switch goes into the window's top bar, and each view's tools while it is shown */}
-      <ShellViews label="Sessions view" views={slackOn ? views : views.filter(v => v.id !== 'slack')} value={view} onChange={show}/>
+      <ShellViews label="Sessions view" views={showIntegrations ? views : views.filter(v => v.id !== 'slack')} value={view} onChange={show}/>
       {fallback && !loaded && <p role="status">Waiting for Slack settings. You can select Live or Past.</p>}
     </SessionsContext.Provider>
     {/* Only while Sessions is shown: an overlay may listen for keys, and over Documents those are the editor's */}
