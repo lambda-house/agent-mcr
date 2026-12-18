@@ -1,10 +1,12 @@
 # CLAUDE.md
 
-Agent MCR hosts coding-agent sessions on the owner's Mac. Decisions, rules, limits: read `docs/ARCHITECTURE.md` (the index), then your module's file; edit that file. Harness design, signed decisions and delivery sequence: `docs/AGENT_HARNESS_DESIGN.md`; read it before changing harness code.
+Agent MCR hosts coding agents on the owner's Mac. Read `docs/ARCHITECTURE.md`, then your module's file. Before changing harness code read `docs/AGENT_HARNESS_DESIGN.md` for signed decisions and delivery order.
 
 **Keep this file short: a test fails above 8,192 bytes.** No design detail here. A module's file changes, in the code's PR, only when a decision, a rule or a known limit does; an ordinary fix adds nothing (MCR-509). It says what code can't: why, what must hold, what failed. Edge cases and review history stay in tests, commits and Jira. Delete or correct a sentence your change made false; a review reports one only if it would mislead someone.
 
 ## Build and gate
+
+Maintain the regression and pre-release suite in `docs/TESTING_PLAN.md`.
 
 ```bash
 npm install
@@ -15,7 +17,7 @@ scripts/rebuild.sh  # macOS: pull main, build, restart service and window
 scripts/release-version.sh 202612.12.1  # set the release and package versions
 ```
 
-- Full gate: `npm run build`, `npm test`, and in `src-tauri` `cargo clippy --all-targets -- -D warnings` and `cargo test`. A frontend-only or Rust-only change runs its own checks; a merge runs all.
+- Full gate (G1–G3): version checks, `npm run build`, `npm test`, then in `src-tauri` `cargo clippy --all-targets -- -D warnings` and `cargo test`. Branches run affected checks. Merges run all.
 - Windows compile gate (in `src-tauri`): `PATH="/opt/homebrew/opt/llvm/bin:$PATH" cargo xwin clippy --target x86_64-pc-windows-msvc --all-targets -- -D warnings`.
 
 ## Owner-only steps
