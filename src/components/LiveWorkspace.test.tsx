@@ -159,7 +159,7 @@ it('shares no class between Back and Forward and the update history, so neither 
   expect(classes(document.querySelector('[aria-label="Session history"]')!).filter(c => history.includes(c))).toEqual([]);
 });
 
-it('offers the Conversation view only while its feature is on (MCR-567)', async () => {
+it('offers a Beta opt-in on Stable and respects an explicit off (MCR-567)', async () => {
   const chat: Hosted = { ...running, harness: { ...withReport(running, 'done', '').harness!, agentSession: 'c1', attention: null } };
   vi.mocked(harnessApi.list).mockResolvedValue([chat]);
   await act(async () => root.render(<LiveWorkspace active recentDirectories={[]} sessionAccess/>)); await flush();
@@ -170,6 +170,10 @@ it('offers the Conversation view only while its feature is on (MCR-567)', async 
   act(() => offerConversation(true));
   expect(views()).toBe(1);
   act(() => offerConversation(false));
+  expect(views()).toBe(1);
+  expect(host.querySelector('button[aria-label="Conversation"]')?.getAttribute('title')).toContain('Enable Conversation (Beta)');
+  const status = useFeatures.getState().status!;
+  act(() => useFeatures.setState({ status: { ...status, features: [{ ...status.features[0], own: false }] } }));
   expect(views()).toBe(0);
 });
 
@@ -178,8 +182,13 @@ it("links the short forms of a session's own folder in its Conversation view, an
   vi.mocked(harnessApi.list).mockResolvedValue([chat]);
   const setting = (url: string) => ({ jira: [], repos: [{ folder: '/work', kind: 'github' as const, url: 'https://github.test/o/all' }, { folder: '/work/repo', kind: 'github' as const, url }] });
   useReferenceLinks.setState({ settings: setting('https://github.test/o/repo') });
-  offerConversation(true);
+  offerConversation(false);
   mockIPC((command, args) => {
+    if (command === 'features_set') {
+      expect(args).toEqual({ change: { id: 'conversation-view', on: true } });
+      const status = useFeatures.getState().status!;
+      return { ...status, features: [{ ...status.features[0], on: true, own: true }] };
+    }
     if (command !== 'live_conversation') throw new Error(command);
     const { sessionId, provider, id } = args as Record<string, string>;
     return { sessionId, provider, id, revision: 'r', reset: true, hasOlder: false, hasNewer: false, events: [{ seq: 1, at: '', kind: 'assistant', text: 'See #88', tool: null, truncated: false, fact: null }] };
