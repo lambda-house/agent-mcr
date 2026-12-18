@@ -222,7 +222,7 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
   // An http(s) address in the output opens in the browser. One that may not go
   // where it looks (utils/terminalLinks.ts) is asked about first
   const [link, setLink] = useState<WebTarget | null>(null);
-  const browse = (href: string) => { openExternal(href).catch(e => say(incident('terminal.connection.failed', err(e), id))); };
+  const browse = (href: string) => { openExternal(href).catch(e => say(incident('terminal.open.failed', err(e), id))); };
   const openWeb = (url: string, shown?: string) => {
     const target = webTarget(url, shown);
     if (!target) return;
@@ -239,7 +239,7 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
   newLine.current = newLineOnShiftEnter;
   const takeFocus = useRef(focusOnMount);
   takeFocus.current = focusOnMount;
-  const copyText = (text: string) => { harnessApi.copyText(text).catch(e => setNotice(incident('terminal.connection.failed', err(e), id))); };
+  const copyText = (text: string) => { harnessApi.copyText(text).catch(e => setNotice(incident('terminal.copy.failed', err(e), id))); };
 
   useEffect(() => () => {
     if (pendingEnter.current?.id === id) pendingEnter.current = null;

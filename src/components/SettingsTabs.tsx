@@ -41,7 +41,7 @@ const About: React.FC = () => {
     harnessApi.status().then(s => startUpdate(offer, s.home)).then(id => {
       useStore.getState().setSettingsOpen(false);
       useSessionsView.getState().openLive(id);
-    }).catch(e => { setSaid(incident('updates.check.failed', String(e))); setStarting(false); });
+    }).catch(e => { setSaid(incident('updates.start.failed', String(e))); setStarting(false); });
   };
   useEffect(() => { getAppVersion().then(setVersion).catch(() => {}); }, []);
   const check = () => {

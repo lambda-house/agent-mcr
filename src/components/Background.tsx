@@ -1,4 +1,4 @@
-import { useIncidentState } from '../utils/incidents';
+import { useIncidentState, useVisibleIncident } from '../utils/incidents';
 import { useEffect, useState } from 'react';
 import { PLATFORM } from '../utils/platform';
 import { SESSIONS_MOVED, harnessApi, type Background, type BackgroundUnit, type ServiceUpdate } from '../utils/harness';
@@ -69,6 +69,7 @@ export function serviceLine(update: ServiceUpdate | null | undefined): string | 
  */
 export function BackgroundPanel({ onStopped }: { onStopped: () => void }) {
   const [background, setBackground] = useState<Background | null>(null);
+  useVisibleIncident('service.restart.failed', background?.serviceUpdate?.kind === 'failed');
   const [error, setError] = useIncidentState('settings.runner.failed', '');
   const [busy, setBusy] = useState(false);
   useEffect(() => {

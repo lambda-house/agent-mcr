@@ -1,4 +1,4 @@
-import { incident, useIncidentState } from '../utils/incidents';
+import { incident, useIncidentState, useVisibleIncident } from '../utils/incidents';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, ArrowLeft, Bot, Brain, RotateCw } from 'lucide-react';
 import { Button } from '@lambda-house/ui';
@@ -183,6 +183,11 @@ function MemoryAbout({ entry, content }: { entry: SessionDoc; content: string | 
 }
 
 /** One document, rendered as the reader renders it; its links to the folder's other documents open here. */
+function RenderFailure() {
+  useVisibleIncident('documents.render.failed', true);
+  return <div className="render-error"><AlertCircle size={24}/><p>This document could not be rendered.</p></div>;
+}
+
 function DocumentView({ entry, folder, listed, open, back }: {
   entry: SessionDoc; folder: string; listed: AgentEntry[]; open: (path: string) => void; back: () => void;
 }) {
@@ -261,7 +266,7 @@ function DocumentView({ entry, folder, listed, open, back }: {
         ? <p className="hs-stats-note">Reading {titleOf(entry)}…</p>
         : <div className="document-content hs-docs-content" onClick={follow}>
           <div className="document-content-inner">
-            <ErrorBoundary fallback={<div className="render-error"><AlertCircle size={24}/><p>This document could not be rendered.</p></div>}>
+            <ErrorBoundary fallback={<RenderFailure/>}>
               <ReaderProvider reader={viewer}>
                 <MarkdownViewer group={SESSION_DOCS_GROUP} content={text} documentPath={entry.path}/>
               </ReaderProvider>

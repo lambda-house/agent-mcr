@@ -67,11 +67,12 @@ fn read(dir: &Path) -> Vec<Entry> {
 }
 
 fn merge(rows: &mut Vec<Entry>, events: impl IntoIterator<Item = Event>, now: u64) {
-    rows.retain(|r| {
-        r.last <= now
-            && now - r.last < WEEK
-            && r.first <= r.last
-            && now - r.first < WEEK
+    // Expire inactive groups. A backward clock adjustment must not discard
+    // every group or leave future timestamps that prevent expiry.
+    rows.retain_mut(|r| {
+        r.last = r.last.min(now);
+        r.first = r.first.min(r.last);
+        now - r.last < WEEK
             && known(&r.site)
             && session_ok(&r.session)
             && r.version.len() <= 32
@@ -187,6 +188,19 @@ mod tests {
             session: None,
             count: 1,
         }
+    }
+    #[test]
+    fn active_groups_survive_clock_corrections_and_expire_after_inactivity() {
+        let mut rows = vec![];
+        for now in [2, 1, WEEK, WEEK + 2] {
+            merge(&mut rows, [event()], now);
+        }
+        assert_eq!(
+            (rows[0].first, rows[0].last, rows[0].count),
+            (1, WEEK + 2, 4)
+        );
+        merge(&mut rows, [], 2 * WEEK + 2);
+        assert!(rows.is_empty());
     }
     #[test]
     fn offline_repeats_are_bounded_and_expire() {

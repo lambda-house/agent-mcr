@@ -44,3 +44,13 @@ it('catches page errors and rejections, even if logging fails', async () => {
     { site: 'terminal.input.failed', count: 1 },
   ] }]]);
 });
+
+it('passes History failures to the UI unchanged and records only the category', async () => {
+  const { journalHost } = await import('../journal');
+  const error = new Error('index unreadable at /private/transcript');
+  vi.mocked(invoke).mockRejectedValueOnce(error);
+  await expect(journalHost.journalSince!('')).rejects.toBe(error);
+  expect(vi.mocked(invoke).mock.calls.filter(([name]) => name === 'record_incidents')).toEqual([
+    ['record_incidents', { events: [{ site: 'history.request.failed', count: 1 }] }],
+  ]);
+});

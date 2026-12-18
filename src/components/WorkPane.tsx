@@ -155,7 +155,7 @@ function Opened({ project, id, signIn }: { project: string; id: string; signIn?:
         return;
       }
       setShown(r);
-    }).catch(e => { if (live) setError(incident('work.refresh.failed', err(e))); });
+    }).catch(e => { if (live) setError(err(e)); });
     return () => { live = false; };
   }, [project, id, signIn]);
   if (error) return <div className="hs-error" role="alert">{error}</div>;

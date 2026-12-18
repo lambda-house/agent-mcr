@@ -152,7 +152,7 @@ export function SlackWaitingPanel() {
 export function SlackPostsPanel() {
   const status = useSlack(s => s.status);
   const earlier = useMemo(() => (status?.posts ?? []).filter(p => p.state !== 'waiting').slice(0, 30), [status]);
-  const openLink = (url: string) => { void import('@tauri-apps/api/core').then(({ invoke }) => invoke('open_external', { url })).catch(e => useSlack.setState({ error: incident('slack.update.failed', err(e)) })); };
+  const openLink = (url: string) => { void import('@tauri-apps/api/core').then(({ invoke }) => invoke('open_external', { url })).catch(e => useSlack.setState({ error: incident('slack.open.failed', err(e)) })); };
   return <SlackPane label="Posts" title="Posts" about="What sessions asked to post, newest first">
     {() => <>
       {!earlier.length && <p className="hs-empty">No posts yet.</p>}
