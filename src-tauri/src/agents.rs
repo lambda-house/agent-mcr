@@ -4725,7 +4725,7 @@ mod tests {
                             if a.id() == "antigravity" {
                                 let at = words.iter().position(|w| w == "--settings").unwrap();
                                 let s: serde_json::Value = serde_json::from_str(&words[at + 1]).unwrap();
-                                assert_eq!(s["permissions"]["deny"], serde_json::json!(["write_file(/cfg/**)"]), "{words:?}");
+                                assert_eq!(s["permissions"]["deny"], serde_json::json!(["write_file(/cfg)"]), "{words:?}");
                             } else {
                                 let guard: Vec<_> = words.iter().filter(|w| w.contains("(//cfg/**)")).collect();
                                 assert_eq!(guard, [&flag("Edit(//cfg/**)")], "{}: {words:?}", a.id());

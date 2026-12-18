@@ -52,7 +52,7 @@ Every agent is on (MCR-406): an installed one is offered, and Settings → Agent
 | Claude Code, Codex, Terminal | none (stable) | |
 | Qwen Code | Beta | A live run with the real `qwen` is still owed (MCR-286). Open: MCR-303 and MCR-312. Not a Supervisor. |
 | OpenCode | Beta | Usage has no cost or context limit, and there is no restart. |
-| Antigravity | Beta | Active `agent-mcr` plugin (`agy-hook`), MCP (`mcp(agent-mcr_mcr/*)`), tasks/supervision, screen prompts, History/Usage indexing, and `--settings` config-folder guard (`MCR-319`, `MCR-460`); live end-to-end plugin run in the app pending. |
+| Antigravity | Beta | Active `agent-mcr` plugin (`agy-hook`), MCP (`mcp(agent-mcr_mcr/*)`), tasks/supervision, screen prompts, History/Usage indexing, and `--settings` config-folder guard (`MCR-319`, `MCR-460`); live end-to-end plugin run in the app and a live check of the guard pending. |
 | Pi | Experimental | A terminal (MCR-406): hosted, with no tasks, roles or supervisor seat. |
 
 ## Beta

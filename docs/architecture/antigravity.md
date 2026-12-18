@@ -2,7 +2,7 @@
 
 ## What it does
 
-Antigravity (`agy`, MCR-319) is a C3 agent (`agents/plugins/antigravity.rs`, profile `antigravity`): started as `agy --mode accept-edits` with `--model`, `--effort` (`low`..`max`), `--settings` (`permissions.allow` for `mcp(agent-mcr_mcr/*)`, `permissions.deny` for `write_file(<config_dir>/**)` plus profile denies), turn hooks (`SessionStart`, `PreInvocation`, `PostToolUse`, `Stop`), `mcr` MCP via the global `agent-mcr` plugin (`agent_plugin.rs`, Settings → Agents), screen prompt/interrupt detection, and transcript indexing (`sessions/antigravity.rs` + `conversation_summaries.db`). Verified against `agy` 1.5.25 / 1.5.32 ("What the probe showed", below).
+Antigravity (`agy`, MCR-319) is a C3 agent (`agents/plugins/antigravity.rs`, profile `antigravity`): started as `agy --mode accept-edits` with `--model`, `--effort` (`low`..`max`), `--settings` (`permissions.allow` for `mcp(agent-mcr_mcr/*)`, `permissions.deny` for `write_file(<config_dir>)` plus profile denies), turn hooks (`SessionStart`, `PreInvocation`, `PostToolUse`, `Stop`), `mcr` MCP via the global `agent-mcr` plugin (`agent_plugin.rs`, Settings → Agents), screen prompt/interrupt detection, and transcript indexing (`sessions/antigravity.rs` + `conversation_summaries.db`). What was run against `agy` is under "What the probe showed"; no deny rule was ("Deny rules").
 
 Related: [agent-contract.md](agent-contract.md) (rungs, gaps), [consent.md](consent.md) (a missing agent), [harness-service.md](harness-service.md) (hooks and state).
 
@@ -10,7 +10,14 @@ Related: [agent-contract.md](agent-contract.md) (rungs, gaps), [consent.md](cons
 
 **Decisions**
 - The bare line is on the edit rung (owner, 10 Dec 2026), not on `auto` as the owner chose on 7 Dec. `auto` is `agy`'s own default, runs file edits and the commands `agy` judges safe, and is refused until D18a. The mode doesn't depend on the folder: Antigravity has no part in the auto-mode roots.
-- `--settings` passes `permissions.allow` for `mcp(agent-mcr_mcr/*)` and `permissions.deny` for `write_file(<config_dir>/**)` plus profile denies (`hooks`/`mcpServers` are refused by `--settings`).
+- `--settings` passes `permissions.allow` for `mcp(agent-mcr_mcr/*)` and `permissions.deny` for `write_file(<config_dir>)` plus profile denies (`hooks`/`mcpServers` are refused by `--settings`). On Windows there is no guard, and a profile with a deny rule is refused.
+
+**Deny rules** (MCR-460, `translate_deny_rule`)
+- A rule passes only where `agy`'s documented matching denies the same thing; any other refuses the profile, the executor that inherits it and the launch. Never pass one on as written: a rule that can't match looks like a guard and denies nothing.
+- A command target is a literal word prefix, and a `*` inside it is a literal star. So `Bash(git push:*)` becomes `command(git push)`, while `Bash(git push * --force*)` and an exact `Bash(git push)` (which `agy` would widen) are refused.
+- A file target is a path and covers everything below it; no glob form is documented. So `Edit(//work/data/**)` becomes `write_file(/work/data)`. A path relative to the project or the home is refused: nothing shows that `agy` reads it from the same folder.
+- `Read(...)` is refused, as `agy`'s `read_file` deny also denies writes. `regex:`, `unsandboxed` and `download_url` rules are refused as unverified or without effect.
+- The source is Google's page, https://antigravity.google/docs/permissions/?tab=cli (read 18 Dec 2026), and nothing else. **No deny was seen to hold in a live `agy`**, the config guard included. Still to run: the guard against the file tools and against a shell command that writes there, `command(git push)` against a push, and whether a project's or the user's settings can widen either.
 
 **When `agy` is missing** (MCR-320, owner, 6 Dec 2026: the person must get enough to act on)
 - The install panel shows as for the other agents (see [consent.md](consent.md), "A missing agent"). The program's name is not the agent's id: ask `agent_check::program` (`agentProgram` in the page).
@@ -77,4 +84,6 @@ Related: [agent-contract.md](agent-contract.md) (rungs, gaps), [consent.md](cons
 
 ## Known limits and not built
 
+- A command deny is best-effort. By Google's page, `agy` matches the prefix through pipelines and wrappers such as `env`, but a line with `$(...)`, a redirection or a flag that runs a program (`git -c core.pager=`) is compared only as a whole and otherwise asks.
+- A creator whose denies hold a wildcard can't start an Antigravity executor, as the executor inherits them. A delivering lead with the force-push denies is one.
 - An installed plugin names the program's path, so after a return to an earlier build that program runs as its hook and server and knows neither rule. The plugin must be removed first (`agy plugin uninstall agent-mcr`), and the settings row has to say so.

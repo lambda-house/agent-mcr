@@ -18,9 +18,9 @@ pub struct Antigravity;
 /// directly on `--settings`, and whose parent gives Unix the config folder).
 pub const SETTINGS_FILE: &str = "antigravity-settings.json";
 
-/// Characters Antigravity's `write_file(...)` glob syntax could read as more
-/// than a directory path.
-#[cfg(any(unix, test))]
+/// What a file target may not hold: the rule's own parentheses and quotes,
+/// and glob characters. `agy` documents a target as a path with everything
+/// below it and no glob form, so a glob there may deny nothing.
 pub const AGY_RULE_REFUSED: &[char] = &['"', '\'', '\\', '*', '?', '[', ']', '{', '}', '(', ')'];
 
 /// Antigravity (`agy`, MCR-319): hooks from first prompt via the `agent-mcr`
@@ -127,7 +127,7 @@ impl Adapter for Antigravity {
         }
         let mut deny = Vec::new();
         if let Some(dir) = guard_dir(l)? {
-            deny.push(format!("write_file({dir}/**)"));
+            deny.push(format!("write_file({dir})"));
         }
         if let Some(p) = l.line_profile() {
             for r in &p.tools.deny {
@@ -327,50 +327,114 @@ fn guard_dir(l: &Launch) -> Result<Option<String>, String> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or("An Antigravity launch names its settings in Agent MCR's config folder")?;
-    guarded_dir(dir, AGY_RULE_REFUSED, "Antigravity", false)
+    match guarded_dir(dir, AGY_RULE_REFUSED, "Antigravity", false)? {
+        Some(d) if d.is_empty() => Err("Agent MCR's config folder cannot be the root folder: no deny rule for Antigravity can name it".into()),
+        d => Ok(d),
+    }
 }
 
-/// Translates a shared profile deny rule (`Bash(...)`, `Edit(...)`, `Write(...)`,
-/// `Read(...)`) or a native Antigravity permission rule (`command(...)`,
-/// `write_file(...)`, `read_file(...)`, `mcp(...)`) into Antigravity syntax.
+/// A profile's deny rule as Antigravity takes it, or why it is refused
+/// (MCR-460). A rule in Claude Code's syntax passes only where `agy`'s
+/// documented matching denies the same thing; one in `agy`'s own syntax only
+/// in a documented form. Everything else is refused, as a rule that can never
+/// match would look like a guard (docs/architecture/antigravity.md, "Deny
+/// rules").
 pub fn translate_deny_rule(rule: &str) -> Result<String, String> {
-    let rule = rule.trim();
-    if rule.is_empty() || rule.starts_with('-') || rule.chars().any(char::is_control) {
-        return Err(format!("Invalid deny rule for Antigravity: {rule:?}"));
+    let refuse = |why: &str| Err(format!("tools.deny: Antigravity cannot take {rule:?}: {why}"));
+    if rule.trim() != rule || rule.chars().any(char::is_control) {
+        return refuse("it has space around it or a control character");
     }
-    if let Some(inner) = rule.strip_prefix("Bash(").and_then(|s| s.strip_suffix(')')) {
-        let cmd = inner
-            .strip_suffix(":*")
-            .or_else(|| inner.strip_suffix(" *"))
-            .unwrap_or(inner)
-            .trim();
-        if cmd.is_empty() {
-            return Err(format!("Empty Bash deny rule for Antigravity: {rule:?}"));
-        }
-        return Ok(format!("command({cmd})"));
-    }
-    for (src, dst) in [("Edit(", "write_file"), ("Write(", "write_file"), ("Read(", "read_file")] {
-        if let Some(inner) = rule.strip_prefix(src).and_then(|s| s.strip_suffix(')')) {
-            let path = inner.strip_prefix("//").map(|r| format!("/{r}")).unwrap_or_else(|| inner.to_string());
-            if path.trim().is_empty() {
-                return Err(format!("Empty file deny rule for Antigravity: {rule:?}"));
+    let Some((action, target)) = rule.strip_suffix(')').and_then(|r| r.split_once('(')) else {
+        return refuse("a rule is written as action(target)");
+    };
+    // One of agy's own rules: the whole namespace, or a target without a fault
+    let own = |fault: fn(&str) -> Option<&'static str>| match fault(target).filter(|_| target != "*") {
+        Some(why) => refuse(why),
+        None => Ok(rule.to_string()),
+    };
+    match action {
+        "Bash" if target == "*" => Ok("command(*)".into()),
+        "Bash" => match target.strip_suffix(":*").or_else(|| target.strip_suffix(" *")) {
+            None => refuse("it denies one exact command, and agy's rule would deny every command that starts with it; end it with \":*\" for that"),
+            Some(words) => match command_fault(words) {
+                Some(why) => refuse(why),
+                None => Ok(format!("command({words})")),
+            },
+        },
+        "Edit" => {
+            let Some(path) = target.strip_prefix('/').filter(|p| p.starts_with('/')) else {
+                return refuse("only an absolute path (\"//folder/**\") means the same there; a path relative to the project or the home does not");
+            };
+            let path = path.strip_suffix("/**").unwrap_or(path);
+            match path_fault(path) {
+                Some(why) => refuse(why),
+                None => Ok(format!("write_file({path})")),
             }
-            return Ok(format!("{dst}({path})"));
         }
+        "Write" => refuse("Claude Code never matches a Write rule with a path; write it as Edit(//folder/**)"),
+        "Read" => refuse("agy's read_file rule denies writes too; write read_file(/folder) if you want both"),
+        "command" => own(command_fault),
+        "write_file" | "read_file" => own(path_fault),
+        "mcp" => own(mcp_fault),
+        "read_url" | "execute_url" => own(host_fault),
+        "unsandboxed" => refuse("agy ignores unsandboxed rules outside business accounts; use command(...)"),
+        _ => refuse("no Antigravity rule is known to deny the same"),
     }
-    if ["command(", "write_file(", "read_file(", "mcp(", "read_url(", "execute_url(", "download_url(", "unsandboxed("]
-        .iter()
-        .any(|prefix| rule.starts_with(prefix))
-        && rule.ends_with(')')
-    {
-        let open = rule.find('(').unwrap_or(0);
-        let inner = &rule[open + 1..rule.len() - 1];
-        if inner.trim().is_empty() {
-            return Err(format!("Empty Antigravity deny rule: {rule:?}"));
-        }
-        return Ok(rule.to_string());
+}
+
+/// First words that `agy` or the shell looks through or reads as syntax, so a
+/// rule that starts with one may never match
+const NOT_A_COMMAND: &[&str] = &[
+    "time", "timeout", "nohup", "nice", "env", "stdbuf", "xargs", "command", "builtin", "exec", "if", "then", "else", "elif", "fi", "for", "while",
+    "until", "do", "done", "case", "esac", "in", "select", "function", "coproc",
+];
+
+/// Why `words` is not a literal word prefix for `command(...)`: `agy` matches
+/// word by word and knows no wildcard inside a target
+fn command_fault(words: &str) -> Option<&'static str> {
+    if words.contains('*') {
+        return Some("agy matches a command's words literally, so a \"*\" among them would deny nothing");
     }
-    Err(format!("Antigravity does not support deny rule {rule:?}"))
+    if words.starts_with("regex:") {
+        return Some("what its regex: rules match is not verified");
+    }
+    let plain = |w: &str| !w.is_empty() && w.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:@+,=".contains(c));
+    if !words.split(' ').all(plain) {
+        return Some("a command is plain words with one space between them, without shell syntax");
+    }
+    let first = words.split(' ').next().unwrap_or_default();
+    if first.contains(['=', ':']) || NOT_A_COMMAND.contains(&first) {
+        return Some("its first word is not a command agy matches by name");
+    }
+    None
+}
+
+/// Why `path` is not one absolute path, which `agy` matches with everything
+/// below it
+fn path_fault(path: &str) -> Option<&'static str> {
+    let Some(rest) = path.strip_prefix('/') else {
+        return Some("only an absolute path is sure to name the same files");
+    };
+    if path.contains(AGY_RULE_REFUSED) {
+        return Some("agy documents no wildcard, quote or bracket in a path, so the rule may deny nothing");
+    }
+    if path.trim() != path || rest.split('/').any(|part| matches!(part, "" | "." | "..")) {
+        return Some("the path has to be written out, with no empty, \".\" or \"..\" part");
+    }
+    None
+}
+
+/// Why `target` is not `server/tool` or `server/*`
+fn mcp_fault(target: &str) -> Option<&'static str> {
+    let name = |n: &str| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    let ok = target.split_once('/').is_some_and(|(server, tool)| name(server) && (tool == "*" || name(tool)));
+    (!ok).then_some("an MCP rule is server/tool or server/*")
+}
+
+/// Why `target` is not a plain host name
+fn host_fault(target: &str) -> Option<&'static str> {
+    let ok = target.split('.').all(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+    (!ok).then_some("a URL rule names a host only, such as example.com")
 }
 
 /// The `--mode` word of the launch: its profile's, or the bare profile's
@@ -380,4 +444,119 @@ fn mode(l: &Launch) -> Result<&'static str, String> {
     l.rung_word()
         .filter(|w| ENVELOPE.surface.rung(w).is_some_and(|r| r < Rung::Auto))
         .ok_or_else(|| "Antigravity starts in plan or accept-edits".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents::{command_line, with_host_os};
+    use crate::profiles::{bare, check, lower_of, Origin, FORCE_PUSH_DENIES, NO_DELIVERY_DENIES};
+
+    fn line_of(l: &Launch) -> Result<String, String> {
+        with_host_os("macos", || command_line(l))
+    }
+
+    fn denied(l: &Launch) -> serde_json::Value {
+        let line = line_of(l).unwrap();
+        let json = line.split_once(" --settings '").unwrap().1.split_once('\'').unwrap().0;
+        serde_json::from_str::<serde_json::Value>(json).unwrap()["permissions"]["deny"].take()
+    }
+
+    #[test]
+    fn a_deny_rule_passes_only_where_agy_denies_the_same() {
+        for (rule, agy) in [
+            ("Bash(git push:*)", "command(git push)"),
+            ("Bash(git push *)", "command(git push)"),
+            ("Bash(gh pr merge:*)", "command(gh pr merge)"),
+            ("Bash(npm run build --out=x:*)", "command(npm run build --out=x)"),
+            ("Bash(*)", "command(*)"),
+            // agy's path rule covers everything below it and knows no `**`
+            ("Edit(//work/data/**)", "write_file(/work/data)"),
+            ("Edit(//work/my notes.md)", "write_file(/work/my notes.md)"),
+        ] {
+            assert_eq!(translate_deny_rule(rule).as_deref(), Ok(agy), "{rule}");
+        }
+        for own in [
+            "command(rm -rf)", "command(*)", "write_file(/a/b)", "write_file(*)", "read_file(/a/b)", "mcp(linter/*)", "mcp(sql/run)", "mcp(*)",
+            "read_url(example.com)", "execute_url(*)",
+        ] {
+            assert_eq!(translate_deny_rule(own).as_deref(), Ok(own));
+        }
+    }
+
+    #[test]
+    fn a_command_wildcard_is_refused_never_passed_as_a_literal_star() {
+        for rule in FORCE_PUSH_DENIES {
+            assert!(translate_deny_rule(rule).is_err(), "{rule}");
+        }
+        for rule in [
+            "Bash(git push*)", "Bash(git * main:*)", "Bash(* --force)", "Bash(git push **)", "command(git push *)", "command(git push:*)", "command(git*)",
+        ] {
+            assert!(translate_deny_rule(rule).is_err(), "{rule}");
+        }
+    }
+
+    #[test]
+    fn a_path_that_is_not_one_absolute_path_is_refused() {
+        for path in [
+            "src/**", "/src/**", "./src", "../x", "~/.ssh/**", "*", "**", "**/.env", ".env", "", "//", "//**", "///a", "//a/../b", "//a/./b", "//a//b",
+            "//a/", "//a/*", "//a/**/b", "//a/*.rs", "//a/[b]", "//a/{b,c}", "//a/**/**", "//a ",
+        ] {
+            assert!(translate_deny_rule(&format!("Edit({path})")).is_err(), "Edit({path})");
+        }
+        for path in ["src", "./src", "~/.ssh", "/", "/a/**", "/a/*", "/a/../b", "/a/", "C:\\x", ""] {
+            for action in ["write_file", "read_file"] {
+                assert!(translate_deny_rule(&format!("{action}({path})")).is_err(), "{action}({path})");
+            }
+        }
+    }
+
+    #[test]
+    fn any_other_rule_is_refused() {
+        for rule in [
+            // One exact command: agy would deny every command that starts so
+            "Bash(git push)",
+            "Bash(:*)", "Bash( *)", "Bash()", "Bash(git  push:*)", "Bash(git push :*)", "Bash(a; b:*)", "Bash($(x):*)", "Bash(git push # x:*)",
+            "Bash(FOO=1 git:*)", "Bash(time:*)", "Bash(env git push:*)", "Bash(regex:git:*)", "command(regex:git .+)", "command()", "command(time)",
+            "Write(//a/**)", "Read(//a/**)", "Edit", "Write", "Read", "Bash", "WebFetch(domain:example.com)", "mcp__mcr__report",
+            "unsandboxed(git)", "download_url(example.com)", "mcp(server)", "mcp(*/x)", "mcp(a/b/c)", "read_url(https://example.com/x)", "read_url()",
+            "", " ", "--yes", " Bash(rm:*)", "Bash(rm:*) ", "Bash(rm\n:*)", "Bash(rm:*", "command(rm) command(x)",
+        ] {
+            let refused = translate_deny_rule(rule).unwrap_err();
+            assert!(refused.starts_with("tools.deny: Antigravity cannot take"), "{rule}: {refused}");
+        }
+    }
+
+    /// A refused rule stops a role, an executor that inherits it and the
+    /// launch of an older pin; it is never dropped
+    #[test]
+    fn a_refused_rule_refuses_the_role_the_executor_and_the_launch() {
+        for rule in ["Bash(git push * --force*)", "Edit(src/**)"] {
+            let mut p = bare("antigravity").unwrap().profile;
+            p.tools.deny = vec![rule.into()];
+            assert!(check(&p, Origin::Operator).unwrap_err().contains("Antigravity cannot take"), "{rule}");
+            assert!(Antigravity.profile_words(&p).is_err(), "{rule}");
+            let l = Launch { profile: "antigravity", exe: "/x/mcr", settings: "/cfg/antigravity-settings.json", agent: Some(&p), ..Default::default() };
+            assert!(line_of(&l).unwrap_err().contains("Antigravity cannot take"), "{rule}");
+            let mut creator = bare("claude").unwrap().profile;
+            creator.tools.deny = vec![rule.into()];
+            let refused = lower_of(&bare("antigravity").unwrap(), &creator).unwrap_err();
+            assert!(refused.contains("lowered profile is refused") && refused.contains("Antigravity cannot take"), "{refused}");
+        }
+    }
+
+    #[test]
+    fn the_guard_names_the_config_folder_as_agy_matches_it() {
+        let mut p = bare("antigravity").unwrap().profile;
+        p.tools.deny = NO_DELIVERY_DENIES.iter().map(|r| r.to_string()).chain(["Edit(//cfg/**)".to_string()]).collect();
+        let at = |settings| Launch { profile: "antigravity", exe: "/x/mcr", settings, ..Default::default() };
+        let settings = "/cfg/antigravity-settings.json";
+        assert_eq!(denied(&at(settings)), json!(["write_file(/cfg)"]));
+        let with_profile = Launch { agent: Some(&p), ..at(settings) };
+        assert_eq!(denied(&with_profile), json!(["write_file(/cfg)", "command(git push)", "command(gh pr merge)"]));
+        // No rule can name the folder: no launch without its guard
+        for settings in ["/antigravity-settings.json", "/c*g/antigravity-settings.json", "/c(g/antigravity-settings.json", "cfg/antigravity-settings.json"] {
+            assert!(line_of(&at(settings)).is_err(), "{settings}");
+        }
+    }
 }
