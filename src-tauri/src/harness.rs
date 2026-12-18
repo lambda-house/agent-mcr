@@ -6211,15 +6211,18 @@ pub struct Resume {
 /// The runner restart's parts for this service (`upgrade::restart_runner`).
 impl crate::upgrade::RunnerRestart for Harness {
     type Plan = Resume;
-    fn plan(&self) -> Vec<crate::upgrade::Planned<Resume>> {
+    fn plan(&self, preview: &Value) -> Result<Vec<crate::upgrade::Planned<Resume>>, String> {
         let _lifecycle = lock(&self.worktree_lifecycle);
-        self.runner_plans(live_sessions(&self.dir))
-            .into_iter()
-            .map(|mut entry| {
-                entry.plan = entry.plan.filter(|_| self.update(|s| s.restarting.insert(entry.id.clone())));
-                entry
-            })
-            .collect()
+        let planned = self.runner_plans(live_sessions(&self.dir));
+        // A cache can expire or a slow transcript can finish loading while
+        // the dialog is open. Check identities too, before marking any session.
+        if &Self::restart_preview(&planned) != preview {
+            return Err("The sessions to resume changed. Nothing was stopped. Open Restart Runner again to review the new counts.".into());
+        }
+        Ok(planned.into_iter().map(|mut entry| {
+            entry.plan = entry.plan.filter(|_| self.update(|s| s.restarting.insert(entry.id.clone())));
+            entry
+        }).collect())
     }
     fn end_sessions(&self) {
         end_sessions(&self.dir);
@@ -7163,6 +7166,10 @@ impl Harness {
         }).collect()
     }
 
+    fn restart_preview(plans: &[crate::upgrade::Planned<Resume>]) -> Value {
+        json!(plans.iter().map(|p| (&p.id, p.plan.is_some())).collect::<BTreeMap<_, _>>())
+    }
+
     fn cold_for_restart(&self, id: &str, context: &Value) -> bool {
         // Match Live's cold indication. An assumed lifetime is not evidence
         // of expiry. A working agent can be refreshing its cache right now.
@@ -7170,7 +7177,7 @@ impl Harness {
             return false;
         }
         let store = lock(&self.store);
-        store.sessions.get(id).is_some_and(|t| t.state != "working" && t.child_was.as_deref() != Some("working"))
+        store.sessions.get(id).is_some_and(|t| t.state == "idle" && t.child_was.is_none() && t.child_asks.is_empty() && t.attention.is_none())
     }
 
     /// The person's runner restart (MCR-251 S3, owner's answer 4 of Jira
@@ -7181,12 +7188,13 @@ impl Harness {
     /// whose resume fails, simply ends and is listed under Earlier. With
     /// `dry_run` it only says how many sessions run. It takes longer than
     /// the control client's ten seconds: the app waits for it longer.
-    fn runner_restart(&self, dry_run: bool) -> Result<Value, String> {
+    fn runner_restart(&self, dry_run: bool, preview: &Value) -> Result<Value, String> {
         let live = live_sessions(&self.dir);
         if dry_run {
             // How many would resume: the same plan, without marking anything
-            let resuming = self.runner_plans(live.clone()).iter().filter(|p| p.plan.is_some()).count();
-            return Ok(json!({"sessions": live.len(), "resuming": resuming}));
+            let plans = self.runner_plans(live);
+            let resuming = plans.iter().filter(|p| p.plan.is_some()).count();
+            return Ok(json!({"sessions": plans.len(), "resuming": resuming, "preview": Self::restart_preview(&plans)}));
         }
         if self.runner_restarting.swap(true, Ordering::SeqCst) {
             return Err("The runner is already being restarted".into());
@@ -7199,7 +7207,7 @@ impl Harness {
             }
         }
         let _down = Down(&self.runner_restarting);
-        let outcome = crate::upgrade::restart_runner(self);
+        let outcome = crate::upgrade::restart_runner(self, preview)?;
         let mut moved = serde_json::Map::new();
         for (id, result) in outcome {
             match result {
@@ -11324,7 +11332,7 @@ impl Harness {
             "supervisor" => self.supervisor(req),
             "restart" => self.restart(req["id"].as_str().unwrap_or(""), req["force"] == true, req["refreshProfile"] == true),
             // The person's runner restart, after the app's native dialog (MCR-251 S3)
-            "runner_restart" => self.runner_restart(req["dryRun"] == true),
+            "runner_restart" => self.runner_restart(req["dryRun"] == true, &req["preview"]),
             // `close`: Live's Close session, the one forget that checks a managed worktree (MCR-233)
             "forget_ended" => self.forget_ended(id()?, req["close"] == true),
             "settings" => {
@@ -27125,7 +27133,15 @@ mod tests {
         ex.shows(QUESTION);
         ex.hook("PermissionRequest", "git fetch");
         ex.title(ASKS[0]);
-        h.update(|s| s.sessions.get_mut("ex").unwrap().state = "idle".into());
+        h.update(|s| s.sessions.get_mut("ex").unwrap().state = "waiting".into());
+        assert!(!h.cold_for_restart("ex", &c));
+        h.update(|s| {
+            let t = s.sessions.get_mut("ex").unwrap();
+            t.state = "idle".into();
+            t.child_was = Some("working".into());
+        });
+        assert!(!h.cold_for_restart("ex", &c));
+        h.update(|s| s.sessions.get_mut("ex").unwrap().child_was = None);
         for _ in 0..2 {
             ex.hook("PostToolUse", "");
             std::thread::sleep(Duration::from_millis(5));
@@ -27684,9 +27700,6 @@ mod tests {
             "usage": {"input_tokens": input, "cache_read_input_tokens": read, "cache_creation_input_tokens": written_1h, "cache_creation": {"ephemeral_1h_input_tokens": written_1h}, "output_tokens": output}}})
     }
 
-    /// MCR-149: the context figures of a hosted Claude executor come from its
-    /// transcript (responses deduplicated, read on from where the last read
-    /// stopped) and its rounds from the tasks it was given.
     #[cfg(unix)]
     #[test]
     fn cold_sessions_stay_stopped_only_on_a_runner_restart() {
@@ -27707,18 +27720,31 @@ mod tests {
             s.sessions.insert("idle".into(), Tracked { profile: "claude".into(), state: "idle".into(), transcript: Some(transcript.display().to_string()), agent_session: Some(conversation.into()), ..Tracked::default() });
         });
         assert!(h.restart_plan("idle", false, false).unwrap().resumed);
-        assert_eq!(h.runner_restart(true).unwrap(), json!({"sessions": 1, "resuming": 0}));
-        assert!(h.plan()[0].plan.is_none());
+        let (tx, rx) = std::sync::mpsc::channel();
+        *lock(&h.contexts.stall) = Some(("idle".into(), rx));
+        let pending = h.runner_restart(true, &Value::Null).unwrap();
+        assert_eq!(pending["resuming"], 1);
+        tx.send(()).unwrap();
+        let cold = h.runner_restart(true, &Value::Null).unwrap();
+        assert_eq!(cold["resuming"], 0);
+        assert!(h.plan(&pending["preview"]).is_err());
+        assert!(lock(&h.store).restarting.is_empty());
+        assert!(h.plan(&cold["preview"]).unwrap()[0].plan.is_none());
         assert!(lock(&h.store).restarting.is_empty());
         append_rows(&transcript, &[claude_response("after", now_ms(), 10, 0, 1000, 50)]);
-        assert_eq!(h.runner_restart(true).unwrap()["resuming"], 1);
+        let warm = h.runner_restart(true, &Value::Null).unwrap();
+        assert_eq!(warm["resuming"], 1);
+        assert!(h.plan(&cold["preview"]).is_err());
         assert!(lock(&h.store).restarting.is_empty());
-        assert!(h.plan()[0].plan.is_some());
+        assert!(h.plan(&warm["preview"]).unwrap()[0].plan.is_some());
         assert!(lock(&h.store).restarting.contains("idle"));
         stop_test_runner(&dir, server);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// MCR-149: the context figures of a hosted Claude executor come from its
+    /// transcript (responses deduplicated, read on from where the last read
+    /// stopped) and its rounds from the tasks it was given.
     #[test]
     fn context_figures_come_from_the_transcript_and_the_tasks() {
         let dir = state_dir(None);

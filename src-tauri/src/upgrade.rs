@@ -5,8 +5,7 @@
 //! program. The app restarts the harness service by itself when it is
 //! another build (`settle`, once per app process: D7 a), and restarts the
 //! runner only after the person's native dialog (`restart_runner`), which
-//! afterwards resumes each agent conversation, of whichever agent, that the
-//! service can find again (`restart_plan` in `harness.rs`).
+//! afterwards resumes eligible conversations from the confirmed plan (`restart_plan` in `harness.rs`).
 //!
 //! "Another build" is another version number or another program file: two
 //! builds of main carry the same version, so every unit says which file it
@@ -198,7 +197,7 @@ pub struct Planned<P> {
 pub trait RunnerRestart {
     type Plan;
     /// Record what to resume, before anything is ended
-    fn plan(&self) -> Vec<Planned<Self::Plan>>;
+    fn plan(&self, preview: &Value) -> Result<Vec<Planned<Self::Plan>>, String>;
     /// Hang up every session, then kill what is left
     fn end_sessions(&self);
     fn stop_runner(&self) -> Result<(), String>;
@@ -218,8 +217,8 @@ pub type Outcome = Vec<(String, Result<String, String>)>;
 /// end the sessions, stop the runner, start it, and resume each recorded
 /// conversation only after the new runner answers. A resume that fails, or
 /// a runner that does not come back, leaves that session ended.
-pub fn restart_runner<R: RunnerRestart>(r: &R) -> Outcome {
-    let planned = r.plan();
+pub fn restart_runner<R: RunnerRestart>(r: &R, preview: &Value) -> Result<Outcome, String> {
+    let planned = r.plan(preview)?;
     r.end_sessions();
     let back = r.stop_runner().and_then(|_| r.start_runner());
     let mut out = Vec::new();
@@ -234,7 +233,7 @@ pub fn restart_runner<R: RunnerRestart>(r: &R) -> Outcome {
         }
         out.push((id, result));
     }
-    out
+    Ok(out)
 }
 
 /// The native dialog's text before a runner restart (17780 section 1, with
@@ -434,13 +433,13 @@ mod tests {
 
     impl RunnerRestart for Restart {
         type Plan = String;
-        fn plan(&self) -> Vec<Planned<String>> {
+        fn plan(&self, _: &Value) -> Result<Vec<Planned<String>>, String> {
             self.calls.borrow_mut().push("plan".into());
-            vec![
+            Ok(vec![
                 Planned { id: "claude".into(), plan: Some("claude-conv".into()) },
                 Planned { id: "shell".into(), plan: None },
                 Planned { id: "codex".into(), plan: Some("codex-conv".into()) },
-            ]
+            ])
         }
         fn end_sessions(&self) {
             self.calls.borrow_mut().push("end".into());
@@ -465,7 +464,7 @@ mod tests {
     #[test]
     fn the_runner_restart_records_first_and_resumes_after_the_new_runner_answers() {
         let r = Restart { calls: RefCell::default(), runner_back: true, refuse: "codex-conv" };
-        let out = restart_runner(&r);
+        let out = restart_runner(&r, &Value::Null).unwrap();
         assert_eq!(
             *r.calls.borrow(),
             ["plan", "end", "stop", "start", "resume claude-conv", "give up shell", "resume codex-conv", "give up codex"]
@@ -477,7 +476,7 @@ mod tests {
     #[test]
     fn a_runner_that_does_not_come_back_resumes_nothing() {
         let r = Restart { calls: RefCell::default(), runner_back: false, refuse: "" };
-        let out = restart_runner(&r);
+        let out = restart_runner(&r, &Value::Null).unwrap();
         assert!(!r.calls.borrow().iter().any(|c| c.starts_with("resume")));
         assert_eq!(r.calls.borrow().iter().filter(|c| c.starts_with("give up")).count(), 3);
         assert!(out[0].1.as_ref().unwrap_err().contains("did not come back"));
