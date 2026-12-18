@@ -634,13 +634,14 @@ impl Book {
     }
 
     /// The head and pull request the last check allowed, unless the lead
-    /// recorded the pull request at another head since
+    /// recorded the pull request at another head since, or a verdict came
     fn checked(&self, run: &str) -> Option<(String, u64)> {
         let mut last = None;
         for f in self.facts(run) {
             match &f.what {
                 What::Checked { head, pr } => last = Some((head.clone(), *pr)),
                 What::Opened { head, .. } if last.as_ref().is_some_and(|(at, _)| at != head) => last = None,
+                What::Verdict { .. } => last = None,
                 _ => {}
             }
         }
@@ -716,6 +717,10 @@ impl Book {
             .any(|f| matches!(&f.what, What::Ready { head: h } if h == head))
         {
             return Err(format!("No engineer recorded {head} as built and tested"));
+        }
+        // One pull request holds one run's work
+        if self.facts.iter().any(|f| f.run_id != run && matches!(f.what, What::Opened { pr: n, .. } if n == pr)) {
+            return Err(format!("Pull request #{pr} belongs to another run of this project"));
         }
         let last = self.facts(run).filter_map(|f| match &f.what {
             What::Opened { head, pr } => Some((head.clone(), *pr)),
@@ -862,7 +867,7 @@ impl Book {
             // The merge command merges whatever the pull request holds
             Some((known, _)) if known != head => {
                 return vec![format!(
-                    "The pull request was last recorded at {known}. Check that head, or ask for a review of this one."
+                    "The pull request was last recorded at {known}, and a merge would merge that head. Check that one. Only if this commit is the pull request's head again, call review with it."
                 )]
             }
             Some(_) => {}
@@ -1326,8 +1331,8 @@ impl Harness {
             .rfind(|e| e.session == me && e.run_id == run && e.member == member && e.confirmed && !e.closed)
             .ok_or(GONE)?;
         let (charter, issue, seat_head) = (seat.digest.clone(), seat.issue.clone(), seat.head.clone());
-        // A full record still takes the merge, so that a run can end
-        if !matches!(act, "status" | "merged") && book.full(&run) {
+        // A full record still takes the check and the merge, so that a run can end
+        if !matches!(act, "status" | "check" | "merged") && book.full(&run) {
             return Err("This run's record is full. Escalate to the operator.".into());
         }
         let pin = book.pins.get(&charter).filter(|pin| pin["project"] == json!(project)).ok_or(GONE)?;
@@ -1399,12 +1404,22 @@ impl Harness {
             }
             ("supervisor", "review") => {
                 let head = commit("head")?;
+                let judged: Vec<bool> = book
+                    .facts(&run)
+                    .filter_map(|f| match &f.what {
+                        What::Verdict { head: at, .. } => Some(*at == head),
+                        _ => None,
+                    })
+                    .collect();
+                // A head gets one verdict, and only the latest verdict counts
+                if judged.contains(&true) && judged.last() != Some(&true) {
+                    return Err("This head has its verdict and a later head has one too. Review a new commit.".into());
+                }
                 book.opened(&run, me, &head, number()?)?;
                 // Kept even when the launch is refused: the pull request is at this head now
                 journal.save(&book)?;
-                if book.facts(&run).any(|f| matches!(&f.what, What::Verdict { head: at, .. } if *at == head)) {
-                    // Back at a head that has its verdict: a head gets one
-                    json!({"validator":null,"recorded":"This head has its verdict. The pull request is recorded at it again."})
+                if judged.contains(&true) {
+                    json!({"validator":null,"recorded":"This head has its verdict, and the pull request is recorded at it again. That is right only if this commit is the pull request's head: a merge merges whatever it holds."})
                 } else {
                     // A validator that ended without a verdict on this head is replaced
                     let lost = book
@@ -1871,6 +1886,14 @@ mod tests {
         book.opened(run, lead, &b, 7).unwrap();
         assert_eq!(gate(&book, &b, 7), Vec::<String>::new());
         assert_eq!(book.checked(run), None);
+        // A verdict that comes after an allowed check ends it as well
+        book.note(run, lead, What::Checked { head: b.clone(), pr: 7 });
+        verdict(&mut book, "v3", &c, json!({"verdict":"reject"})).unwrap();
+        assert_eq!(book.checked(run), None);
+        assert!(gate(&book, &b, 7)[0].contains("another head"));
+        // And no other run takes this one's pull request
+        book.ready("other", "eng", a.clone());
+        assert!(book.opened("other", lead, &a, 7).unwrap_err().contains("another run"));
         // Another run's records count for nothing here
         assert!(book.gate("other", lead, &r, issue, &b, 7, 4)[0].contains("review first"));
         for n in 0..FACTS {
@@ -2249,7 +2272,11 @@ mod tests {
         assert_eq!(allowed["head"], commit);
         // The pull request moves to a head no validator saw: that allowance is over,
         // though the review of the new head could not start
-        let newer = "d".repeat(40);
+        let next = |message: &str| {
+            crate::worktrees::tests::git(&repo, &["commit", "--allow-empty", "-qm", message]);
+            crate::worktrees::tests::git(&repo, &["rev-parse", "HEAD"])
+        };
+        let newer = next("newer");
         unit(engineer, json!({"action":"ready","head":newer})).unwrap();
         assert!(unit(lead, json!({"action":"review","head":newer,"pr":7})).unwrap_err().contains("previous validator"));
         let stale = unit(lead, check.clone()).unwrap();
@@ -2260,7 +2287,24 @@ mod tests {
         let back = unit(lead, json!({"action":"review","head":commit,"pr":7})).unwrap();
         assert_eq!(back["validator"], Value::Null);
         assert!(unit(lead, json!({"action":"merged","commit":"e".repeat(40)})).unwrap_err().contains("No check"));
-        assert_eq!(unit(lead, check).unwrap()["allowed"], true);
+        assert_eq!(unit(lead, check.clone()).unwrap()["allowed"], true);
+        // The newer head gets its validator once the first one ended, and is rejected.
+        // That ends the allowance, and the earlier head cannot come back.
+        h.runner(json!({"op":"signal","id":validator,"signal":"HUP"})).unwrap();
+        let second = unit(lead, json!({"action":"review","head":newer,"pr":7})).unwrap();
+        let second = second["validator"].as_str().unwrap();
+        assert_eq!(unit(second, json!({"action":"verdict","verdict":"reject"})).unwrap()["round"], 2);
+        assert!(unit(lead, json!({"action":"merged","commit":"e".repeat(40)})).unwrap_err().contains("No check"));
+        assert!(unit(lead, json!({"action":"review","head":commit,"pr":7})).unwrap_err().contains("new commit"));
+        assert_eq!(unit(lead, check).unwrap()["allowed"], false);
+        // A third head, approved, is the one that merges
+        let third = next("third");
+        unit(engineer, json!({"action":"ready","head":third})).unwrap();
+        h.runner(json!({"op":"signal","id":second,"signal":"HUP"})).unwrap();
+        let last = unit(lead, json!({"action":"review","head":third,"pr":7})).unwrap();
+        let last = last["validator"].as_str().unwrap();
+        assert_eq!(unit(last, json!({"action":"verdict","verdict":"approve"})).unwrap()["round"], 3);
+        assert_eq!(unit(lead, json!({"action":"check","head":third,"pr":7})).unwrap()["head"], third);
         assert!(unit(lead, json!({"action":"merged","commit":"main"})).is_err());
         let done = unit(lead, json!({"action":"merged","commit":"e".repeat(40)})).unwrap();
         assert_eq!(done["merged"], "e".repeat(40));
@@ -2270,7 +2314,7 @@ mod tests {
         }
         assert_eq!(call(&req).unwrap()["delivery"][0]["merged"], "e".repeat(40));
         // Only the lead was launched with delivery
-        assert_eq!(lock(&spawned).len(), 4);
+        assert_eq!(lock(&spawned).len(), 6);
         for row in lock(&spawned).iter() {
             let id = row["id"].as_str().unwrap();
             let tracked = lock(&h.store).sessions[id].clone();
@@ -2299,7 +2343,7 @@ mod tests {
         let mut file = crate::roles::read(&dir).roles.unwrap();
         file.roles["lead"].permissions.deny.push("WebFetch".into());
         std::fs::write(dir.join("roles.yaml"), crate::roles::render(&file).unwrap()).unwrap();
-        for who in [lead, engineer, validator, other.as_str()] {
+        for who in [lead, engineer, last, other.as_str()] {
             assert!(unit(who, json!({"action":"status"})).unwrap_err().contains("approval changed"));
         }
         match roles {
@@ -2310,7 +2354,7 @@ mod tests {
         // Without the approval the tool answers nothing, to anybody
         req["action"] = json!("revoke");
         call(&req).unwrap();
-        for who in [lead, engineer, validator] {
+        for who in [lead, engineer, last] {
             assert!(unit(who, json!({"action":"status"})).unwrap_err().contains("approval changed"));
         }
         super::super::tests::stop_test_runner(&dir, server);
