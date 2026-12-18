@@ -17,6 +17,23 @@ afterEach(() => { act(() => root.unmount()); host.remove(); });
 const tab = (id: string, group: string, order?: number): SettingsTab => ({ id, label: id, group, order, render: () => <p data-tab={id}>{id} content</p> });
 
 describe('the Settings dialog', () => {
+  it('targets a tab on each shortcut open and still allows normal navigation', () => {
+    const tabs = [tab('general', 'App'), tab('roles', 'App')];
+    const show = (open: boolean, initialTab?: string) =>
+      act(() => root.render(<SettingsDialog open={open} initialTab={initialTab} tabs={tabs} onClose={() => {}} />));
+    const active = () => host.querySelector('[aria-current="page"]')?.textContent;
+    show(false);
+    for (let i = 0; i < 2; i++) {
+      show(true, 'roles');
+      expect(active()).toBe('roles');
+      act(() => host.querySelector<HTMLButtonElement>('.settings-nav-item')!.click());
+      expect(active()).toBe('general');
+      show(false);
+    }
+    show(true);
+    expect(active()).toBe('general');
+  });
+
   it('lists the tabs by group and order, and shows the chosen one', () => {
     const tabs = [tab('folders', 'Documents', 41), tab('appearance', 'Application', 10), tab('documents', 'Documents', 40), tab('updates', 'Application', 90)];
     act(() => root.render(<SettingsDialog open onClose={() => {}} tabs={tabs} />));

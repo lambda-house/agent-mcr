@@ -9,13 +9,13 @@ export const ROLES_DESCRIPTION = 'Every role the app offers, in one file, roles.
 type Info = RolesView['roles'][number];
 
 /** Settings → Roles (MCR-400): the lineup with the selected role's form, and the whole file as YAML; one Save. */
-export default function RolesSettings() {
+export default function RolesSettings({ initialRole }: { initialRole?: string }) {
   const [read, setRead] = useState<RolesRead | null>(null);
   const [savedText, setSavedText] = useState<string | null>(null);
   const [text, setText] = useState('');
   const [file, setFile] = useState<RolesFile | null>(null);
   const [info, setInfo] = useState<Info[]>([]);
-  const [selected, setSelected] = useState('');
+  const [selected, setSelected] = useState(initialRole ?? '');
   const [view, setView] = useState<'form' | 'yaml'>('form');
   const [yamlError, setYamlError] = useState('');
   const [busy, setBusy] = useState(false);

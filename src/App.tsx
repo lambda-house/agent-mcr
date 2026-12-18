@@ -55,6 +55,7 @@ const App: React.FC = () => {
   const statusBarPinned = useStore((s) => s.statusBarPinned);
   const setStatusBarPinned = useStore((s) => s.setStatusBarPinned);
   const settingsOpen = useStore((s) => s.settingsOpen);
+  const settingsTarget = useStore((s) => s.settingsTarget);
   const setSettingsOpen = useStore((s) => s.setSettingsOpen);
   const theme = useStore((s) => s.theme);
   const setTheme = useStore((s) => s.setTheme);
@@ -82,7 +83,7 @@ const App: React.FC = () => {
         open: paletteOpen, onOpenChange: setPaletteOpen, enabled: surface === 'sessions',
         label: 'Control panel', placeholder: 'Search sessions, tickets, models, or commands…',
       }}
-      settings={{ open: settingsOpen, onOpenChange: setSettingsOpen }}
+      settings={{ open: settingsOpen, initialTab: settingsTarget === 'supervisor' ? 'roles' : undefined, onOpenChange: setSettingsOpen }}
       appearance={{ theme, setTheme }}
     />
   );

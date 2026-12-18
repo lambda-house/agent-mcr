@@ -56,6 +56,7 @@ export interface AppState {
 
   // Modal state
   settingsOpen: boolean;
+  settingsTarget?: 'supervisor';
   /** The command palette is showing. Not persisted. */
   paletteOpen: boolean;
   /** The All session stats popover of the top bar is showing (MCR-495). Not persisted. */
@@ -76,7 +77,7 @@ export interface AppState {
   /** Step a panel's zoom in (1) or out (-1), or reset it to 100% (0). */
   zoomPanel: (panel: ZoomPanel, direction: 1 | -1 | 0) => void;
   setStatusBarPinned: (pinned: boolean) => void;
-  setSettingsOpen: (open: boolean) => void;
+  setSettingsOpen: (open: boolean, target?: 'supervisor') => void;
   setPaletteOpen: (open: boolean) => void;
   setAllStatsOpen: (open: boolean) => void;
   setLiveList: (change: (prefs: LiveListPrefs) => LiveListPrefs) => void;
@@ -167,7 +168,7 @@ export const useStore = create<AppState>()(
       
 
       setSurface: (surface) => set({ surface }),
-      setSettingsOpen: (open) => set({ settingsOpen: open }),
+      setSettingsOpen: (open, target) => set({ settingsOpen: open, settingsTarget: open ? target : undefined }),
       setPaletteOpen: (open) => set({ paletteOpen: open }),
       setAllStatsOpen: (open) => set({ allStatsOpen: open }),
 

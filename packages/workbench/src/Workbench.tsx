@@ -52,7 +52,7 @@ export interface WorkbenchProps<C> {
     placeholder?: string;
   };
   /** The Settings dialog: the ⚙ at the end of the bar opens it. */
-  settings: { open: boolean; onOpenChange: (open: boolean) => void };
+  settings: { open: boolean; initialTab?: string; onOpenChange: (open: boolean) => void };
   /** The theme: the Appearance tab and the ☾/☀ at the end of the bar. Without it, neither. */
   appearance?: Parameters<typeof appearanceTab>[0];
   className?: string;
@@ -187,7 +187,7 @@ export function Workbench<C>({
         menu={<MainMenu items={menu} useCommandContext={useCommandContext} onOpen={onMenuOpen} surface={surface} />}
         end={<WindowTools registry={registry} menu={menu} palette={palette} settings={settings} appearance={appearance} />}
       />
-      <SettingsDialog open={settings.open} onClose={() => settings.onOpenChange(false)} tabs={tabs} />
+      <SettingsDialog open={settings.open} initialTab={settings.initialTab} onClose={() => settings.onOpenChange(false)} tabs={tabs} />
       {palette?.open && palette.enabled !== false && (
         <ProviderPalette
           providers={[...registry.items('workbench:palette-provider'), commandProvider(menu, commandContext, surface)]

@@ -1,6 +1,6 @@
 import { basename as base, isAbsolutePath } from '../utils/paths';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
-import { ArrowLeft, ArrowRight, Brain, Check, ChevronDown, ChevronRight, Copy, CornerDownRight, Eraser, Eye, EyeOff, Folder, FolderOpen, FolderPlus, GitCompare, History, IdCard, Link2, ListTree, MoreHorizontal, Network, Palette, Play, Plus, Radar, RotateCw, Search, ShieldCheck, ShieldOff, SquareDashed, Terminal, Unlink, X } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Brain, Check, ChevronDown, ChevronRight, Copy, CornerDownRight, Eraser, Eye, EyeOff, Folder, FolderOpen, FolderPlus, GitCompare, History, IdCard, Link2, ListTree, MoreHorizontal, Network, Palette, Play, Plus, Radar, RotateCw, Search, Settings, ShieldCheck, ShieldOff, SquareDashed, Terminal, Unlink, X } from 'lucide-react';
 import { Button, Dialog, Menu, keepSame } from '@lambda-house/ui';
 import { LayoutView, Pane, PaneMenu, PaneTitle, ShellTools, closeLeaf, findLeaf, leaves as leavesOf, splitLeaf, usePaneTypes, type Layout, type LayoutNode, type PaneContext, type PaneRef, type PaneType } from '@lambda-house/workbench';
 import type { ConversationDrafts } from './ConversationComposer';
@@ -1514,6 +1514,10 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
             {supervisorSummary && <small className="hs-status" title={supervisorSummary.full || undefined}>{supervisorSummary.lead && <span className="hs-lead">{supervisorSummary.lead}</span>}{supervisorSummary.text && <span>{supervisorSummary.text}</span>}</small>}
           </span>
         </button>
+        {supervisionOn && <span className="hs-actions">
+          <button type="button" aria-label="Customise Supervisor role" title="Customise Supervisor role in Settings → Roles"
+            onClick={() => useStore.getState().setSettingsOpen(true, 'supervisor')}><Settings size={15} aria-hidden="true"/></button>
+        </span>}
         {supervisor && <RowMenu label="Actions for the supervisor" actions={actions(supervisor)}/>}
         {supervisor && colouring === supervisor.id && <ColourStrip label="the supervisor" value={supervisorColour ?? 'none'} onPick={c => pickColour(supervisor, c)} onClose={() => setColouring('')}/>}
       </div>}

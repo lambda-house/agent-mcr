@@ -265,3 +265,10 @@ it('offers startup controls only when supported and writes them to the selected 
   await act(async () => q<HTMLButtonElement>('[data-role-row="validator"]').click()); await flush();
   expect(host.textContent).not.toContain('Startup inventory');
 });
+
+it('selects the Supervisor from Live without saving or changing the role', async () => {
+  await act(async () => root.render(<RolesSettings initialRole="supervisor"/>)); await flush();
+  expect(q('[role="option"][aria-selected="true"]').getAttribute('data-role-row')).toBe('supervisor');
+  expect(harnessApi.saveRoles).not.toHaveBeenCalled();
+  expect(harnessApi.renderRoles).not.toHaveBeenCalled();
+});
