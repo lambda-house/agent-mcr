@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Profile shows assigned and self-linked tickets, changes and work items first. Expand Other mentions to see references from the transcript. Agents can use `link_work`, `unlink_work` and `list_work` for their own session. The Work pane matches existing items without changing memory or claims (MCR-444, MCR-61, MCR-427).
+
 - Claude Code sessions now start with a smaller set of built-in tools to reduce startup context. External MCP servers and skills keep their settings. WebSearch, WebFetch, NotebookEdit and Monitor are omitted. For the full set, start with a role. Open Settings → Roles, select a Claude role, check **Use only listed built-in tools** and enter `default`. Explicit lists and permission restrictions still apply. Older versions cannot load roles or pinned profiles using the optional `inventory` field (MCR-609).
 
 - A line you type at a permission prompt, or one half written when a prompt opens, now keeps tasks and notices out of the input box until you send or clear it. Only the first single key at a question counts as its answer. When a task can't be typed because Agent MCR doesn't see the input box, the Supervisor is told too (MCR-375).

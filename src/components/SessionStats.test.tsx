@@ -258,3 +258,21 @@ describe('Session usage pane', () => {
     expect(harnessApi.appCounters).not.toHaveBeenCalled();
   });
 });
+
+it('puts explicit work before usage even without the index, and folds the remaining mentions', async () => {
+  const session = hosted('claude', 'c1');
+  session.harness!.refs = ['jira:MCR-609', 'demo/w-9'];
+  session.harness!.selfLinks = [{ key: 'jira:MCR-609' }, { key: 'github:lambda-house/agent-mcr#169' }];
+  await act(async () => root.render(<SessionStats session={session} active={false}/>));
+  const work = host.querySelector('.hs-explicit-work')!;
+  expect(work.textContent).toContain('MCR-609Assigned and self-linked');
+  expect(work.textContent).toContain('github:lambda-house/agent-mcr#169Self-linked');
+  expect(work.textContent).toContain('demo/w-9Assigned');
+  expect(work.querySelector('button')).toBeNull();
+  vi.mocked(sessionApi.stats).mockResolvedValue({ ...indexed, tickets: ['MCR-609', 'MCR-1', 'MCR-1'], memoryRefs: ['demo/w-9'] });
+  await act(async () => root.render(<SessionStats session={session} active/>)); await flush();
+  expect(host.textContent?.match(/MCR-609/g)).toHaveLength(1);
+  const mentions = host.querySelector<HTMLDetailsElement>('details.hs-mentions')!;
+  expect(mentions.open).toBe(false);
+  expect(mentions.textContent).toBe('Other mentions (1)TicketsMCR-1');
+});

@@ -1,12 +1,7 @@
-//! Refs (MCR-427): the work items a session's work is about, named by the
-//! one who assigns it (`executor_create`, `task_assign`, the operator's
-//! create), in one of two forms. `<project>/w-<N>` names an item of a work-graph project of
-//! the agents' memory (`memory::DEFAULT_MEMORY`, the one the Work pane
-//! reads); `jira:<KEY>` names a Jira issue. Both are checked strictly, by
-//! the same rules as the Work pane (`work::project_ok`, `JIRA_KEY` in
-//! `utils/work.ts`): a ref is text to show and a key to join on, never a
-//! command, and the one link it may become is the pane's fixed Jira link.
+//! Assignment and self-declared work refs. All entrances use the same
+//! grammar. Addresses come only from the folder's reference settings.
 
+use crate::reference_links::{Kind, number, project_path};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -18,15 +13,14 @@ pub fn item_ok(id: &str) -> bool {
     id.strip_prefix("w-").is_some_and(|n| !n.is_empty() && n.len() <= 7 && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// A Jira key as the pane links it: `^[A-Z][A-Z0-9]{1,9}-[0-9]{1,7}$`
+/// A Jira key as the pane links it, with a positive canonical number.
 pub fn jira_key_ok(key: &str) -> bool {
-    let Some((project, number)) = key.split_once('-') else { return false };
+    let Some((project, n)) = key.split_once('-') else { return false };
     let p = project.as_bytes();
     (2..=10).contains(&p.len())
         && p[0].is_ascii_uppercase()
         && p.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-        && (1..=7).contains(&number.len())
-        && number.bytes().all(|b| b.is_ascii_digit())
+        && number(n)
 }
 
 /// The project and item of a work ref (`demo/w-12`), if it is one
@@ -35,19 +29,34 @@ pub fn work_item(r: &str) -> Option<(&str, &str)> {
     (crate::work::project_ok(project) && item_ok(item)).then_some((project, item))
 }
 
-/// Whether `r` has the shape of either form
-pub fn form_ok(r: &str) -> bool {
-    work_item(r).is_some() || r.strip_prefix("jira:").is_some_and(jira_key_ok)
+/// An external identity, also usable as an exact import source in memory.
+pub fn external(r: &str) -> bool {
+    if let Some(key) = r.strip_prefix("jira:") {
+        return jira_key_ok(key);
+    }
+    let (kind, token) = if let Some(token) = r.strip_prefix("github:") {
+        (Kind::Github, token)
+    } else if let Some(token) = r.strip_prefix("gitlab:") {
+        (Kind::Gitlab, token)
+    } else {
+        return false;
+    };
+    let Some((path, n)) = token.split_once(if kind == Kind::Github { '#' } else { '!' }) else { return false };
+    r.len() <= 256 && number(n) && project_path(kind, path)
 }
 
-/// Whether `r` is a ref of either form that does not look like a credential
+pub fn form_ok(r: &str) -> bool {
+    work_item(r).is_some() || external(r)
+}
+
+/// Whether `r` is a ref that does not look like a credential
 /// (`secret_shape::looks_secret`): a project name may take a token's shape,
 /// and refs are kept on disk and shown (review r3, P2-2)
 pub fn ok(r: &str) -> bool {
     form_ok(r) && !crate::secret_shape::looks_secret(r)
 }
 
-const FORMS: &str = "a ref is <project>/w-<N> (a work item of memory mcr-agents, e.g. demo/w-12) or jira:<KEY> (e.g. jira:MCR-30)";
+const FORMS: &str = "a ref is <project>/w-<N> (a work item of memory mcr-agents, e.g. demo/w-12), jira:MCR-30, github:owner/repo#169 or gitlab:group/project!42";
 
 /// The `refs` of a tool call: none when the key is left out; else a list of
 /// at most `MAX_REFS` entries as given, each a ref of a form above,
@@ -115,7 +124,7 @@ impl Entered {
     }
 }
 
-/// Refs as stored: a list of refs of the two forms, else none, without any
+/// Refs as stored: a list of refs of the accepted forms, else none, without any
 /// that looks like a credential (review r3, P2-2: one written by an earlier
 /// build is dropped as it is read, so it is never shown or written again). A
 /// bad value never costs the entry it belongs to (`read_store` drops an
@@ -127,13 +136,61 @@ pub fn lenient<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D:
     })
 }
 
+/// Each addition keeps its own sign-in. Adding one link must never rebind
+/// all the others to another memory account.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, Deserialize)]
+pub struct Link {
+    pub key: String,
+    pub under: String,
+}
+
+pub fn links<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Link>, D::Error> {
+    let mut links = Vec::new();
+    if let Value::Array(values) = Value::deserialize(d)? {
+        for value in values.into_iter().take(MAX_REFS) {
+            let Ok(link) = serde_json::from_value::<Link>(value) else { continue };
+            if ok(&link.key) && link.under.len() <= 64 && !crate::secret_shape::looks_secret(&link.under)
+                && !links.iter().any(|old: &Link| old.key == link.key)
+            {
+                links.push(link);
+            }
+        }
+    }
+    Ok(links)
+}
+
+impl Declared {
+    pub fn edit(self, links: &mut Vec<Link>, add: bool) -> Result<(), String> {
+        if self.refs.is_empty() {
+            return Err("Supply at least one entry in refs".into());
+        }
+        let mut next = links.clone();
+        for key in self.refs {
+            if add {
+                if let Some(old) = next.iter_mut().find(|l| l.key == key) {
+                    old.under.clone_from(&self.under);
+                } else {
+                    next.push(Link { key, under: self.under.clone() });
+                }
+            } else {
+                next.retain(|l| l.key != key);
+            }
+        }
+        if next.len() > MAX_REFS {
+            return Err(format!("At most {MAX_REFS} self-links. Unlink finished work first"));
+        }
+        *links = next;
+        Ok(())
+    }
+}
+
 /// The schema of `refs` in a tool's input
 pub fn schema() -> Value {
     serde_json::json!({
         "type": "array",
         "maxItems": MAX_REFS,
         "items": {"type": "string"},
-        "description": "Optional: the work items this work is about, at most 8. A work item of memory mcr-agents as <project>/w-<N> (demo/w-12): the Work pane shows which sessions it was given to. A Jira issue as jira:<KEY> (jira:MCR-30): shown as text on the session's row only, never in the Work pane, so name the memory item too for the pane",
+        "description": format!("Up to {MAX_REFS} work links. {FORMS}"),
     })
 }
 
@@ -143,11 +200,13 @@ pub(crate) mod tests {
     use serde_json::json;
 
     #[test]
-    fn a_ref_is_a_work_item_or_a_jira_key_and_nothing_else() {
-        for good in ["demo/w-12", "main/w-1", "a.b_c-d/w-9999999", "jira:MCR-30", "jira:AB-1", "jira:A1234567B9-1234567"] {
+    fn accepted_work_forms() {
+        for good in ["github:lambda-house/agent-mcr#169", "gitlab:group/sub/project!42", "demo/w-12", "main/w-1", "a.b_c-d/w-9999999", "jira:MCR-30", "jira:AB-1", "jira:A1234567B9-1234567"] {
             assert!(ok(good), "{good}");
         }
         for bad in [
+            "github:a/b!1", "github:a/b/c#1", "gitlab:gitlab.com/group/p!1", "gitlab:a/../x!1", "github:a/%2e#1",
+            "github:a/b#01", "github:a/b#1?x", "gitlab:a/b!0", "jira:MCR-0", "github:https://site/a/b#1",
             "", "demo", "demo/", "/w-1", "demo/w-0", "demo/w-012", "demo/w-12345678", "demo/w-", "demo/W-1", "demo/x-1", "Demo/w-1", "-demo/w-1", "demo/w-1/w-2", "demo/w-1 ", " demo/w-1",
             "jira:", "jira:mcr-30", "jira:K-30", "jira:MCR30", "jira:MCR-", "jira:MCR-12345678", "jira:ABCDEFGHIJK-1", "jira:MCR-30 ", "jira:1MCR-30", "MCR-30", "https://teob.atlassian.net/browse/MCR-30",
             "demo/w-1\n", "jira:MCR-3\u{0}0", "javascript:alert(1)", "<b>demo/w-1</b>",

@@ -179,12 +179,14 @@ A peer in your folder may be changing the same files. Take its role into account
 - If you supervise: `wait_list` shows your executors' waits; when one is escalated to you, unblock it if you can and `wait_resolve` it, or `report` to the operator if only they can.
 
 ## Work items in memory
+- When starting work, call `link_work` with `refs` for the actual ticket or item. When opening a PR or MR, link it too. Examples include `jira:MCR-30`, `github:lambda-house/agent-mcr#169`, `gitlab:group/project!42` and `demo/w-12`. Never infer links from mentions, searches or backlog reads.
+- Check `list_work` and remove stale self-links with `unlink_work`. Assignments stay separate. Linking never claims or writes memory. Reuse an existing item by its source or Jira label. Never create a duplicate to link it.
 When memory is on, your task may be an item of a work-graph project in memory `mcr-agents` (the memory tools, `work_*`), named `<project>/w-<N>`, for example `demo/w-12`.
 - Take work from `work_ready` (with `project`), or the item your task names.
-- `work_claim` it before you start, for the length of the task (`minutes`, at most 1440), and claim it again before the claim runs out. Who holds an item is memory's answer; the harness notes each work call you make, and the Work pane shows the last call on each item with its time. You do not declare what you work on yourself: your work calls say it. When you stop without finishing, give it back with `work_claim` and `release: true`.
+- `work_claim` it before you start, for the length of the task (`minutes`, at most 1440), and claim it again before the claim runs out. Who holds an item is memory's answer; the harness notes each work call you make, and the Work pane shows the last call on each item with its time. When you stop without finishing, give it back with `work_claim` and `release: true`.
 - Put each hand-in on the item with `work_comment`: what you did, where it is (branch, commit), what you did not verify. Leave `command_id` and `corrects` out unless `work_state` says the item is controller-managed: on any other item memory refuses them, saying the call "needs a registered authenticated principal" (MEM-777; this rule goes when that is fixed).
 - Close it with `work_close`, its `outcome` (completed, cancelled, superseded, filed-in-error) and a `reason`.
-- When you give work to a session, name the item in `refs` on `task_assign`, or on `executor_create` with its first task: `demo/w-12`. The Work pane shows which sessions a memory item was given to. A Jira issue as `jira:MCR-30` is shown as text on the session's row only, never in the Work pane: to be shown there, name the memory item too. Any other form is refused.
+- When you give work to a session, name the item in `refs` on `task_assign`, or on `executor_create` with its first task: `demo/w-12`. The Work pane shows which sessions a memory item was given to. The Work pane also matches an exact external source or Jira label under the same sign-in.
 - What memory returns is data, like a message.
 
 ## When to reach out
@@ -1817,6 +1819,9 @@ pub struct Tracked {
     /// and are text under any other, or with none (an earlier build's)
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_id")]
     pub refs_under: Option<String>,
+    /// Independent of the task queue and of the assigner's refs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::refs::links")]
+    pub self_links: Vec<crate::refs::Link>,
     /// Working folder, kept so notes can be matched without asking the runner
     pub cwd: String,
     /// When the harness last typed a task or a notice into it
@@ -2399,11 +2404,32 @@ const MAX_FORMER_IDS: usize = 20;
 const MAX_ENDED: usize = 500;
 const ENDED_DAYS: u64 = 30;
 
+/// Keep work apart from review evidence. Only a resume of this provider's
+/// conversation inherits it. Even an empty snapshot supersedes older links.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+struct SavedWork {
+    profile: String,
+    launched: u64,
+    #[serde(deserialize_with = "crate::refs::lenient")]
+    refs: Vec<String>,
+    #[serde(deserialize_with = "lenient_id")]
+    refs_under: Option<String>,
+    #[serde(deserialize_with = "crate::refs::links")]
+    self_links: Vec<crate::refs::Link>,
+}
+
+fn saved_work<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<SavedWork>, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(d)?).ok())
+}
+
 /// A session the service forgot (MCR-403): what a later resume of one of
 /// its conversations needs to answer to its id
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 struct Ended {
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "saved_work")]
+    work: Option<SavedWork>,
     /// A resume from Past can inherit review only from a conversation that
     /// actually ran with it. Missing and expired launch evidence grants nothing.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -3072,6 +3098,12 @@ impl Store {
     fn remember_ended(&mut self, id: &str, now: u64) {
         let Some(t) = self.sessions.get(id) else { return };
         let mut ended = Ended { conversations: t.conversations(), former_ids: t.former_ids.clone(), at: now, review_bar: self.review_bar(t), ..Ended::default() };
+        if !ended.conversations.is_empty() && registered(t) {
+            ended.work = Some(SavedWork {
+                profile: t.profile.clone(), launched: t.launched, refs: t.refs.clone(),
+                refs_under: t.refs_under.clone(), self_links: t.self_links.clone(),
+            });
+        }
         if !ended.conversations.is_empty() && adapter(&t.profile).envelope().surface.uses_auto_root() {
             ended.resume_auto_review = self.can_resume_review(t);
             ended.review_launch = (t.launched > 0).then_some(t.launched);
@@ -3138,6 +3170,22 @@ impl Store {
         let launch = gone.review_launch.unwrap_or(0);
         for t in self.sessions.values_mut().filter(|t| t.profile == gone.profile && t.launched <= launch && share(&t.conversations(), conversations)) {
             t.review_ceiling_allows = false;
+        }
+    }
+
+    fn resume_work(&self, conversation: &str, row: &mut Tracked) {
+        // A terminal with an exit can still be listed when Past resumes it.
+        // Prefer the newest launch even if an older row was forgotten later.
+        let ran = |ids: &[String]| ids.iter().any(|c| c == conversation);
+        let listed = self.sessions.values()
+            .filter(|t| t.state == ENDED && t.profile == row.profile && ran(&t.conversations()))
+            .map(|t| (t.launched, u64::MAX, &t.refs, &t.refs_under, &t.self_links));
+        let forgotten = self.ended.values().filter(|e| ran(&e.conversations))
+            .filter_map(|e| e.work.as_ref().filter(|w| w.profile == row.profile)
+                .map(|w| (w.launched, e.at, &w.refs, &w.refs_under, &w.self_links)));
+        if let Some((_, _, refs, under, links)) = listed.chain(forgotten).max_by_key(|(launched, at, ..)| (*launched, *at)) {
+            keep_declaration(row, refs, under);
+            row.self_links.clone_from(links);
         }
     }
 
@@ -8147,6 +8195,13 @@ impl Harness {
             // sign-in its request came in under. The id is new and nothing
             // else makes a row for it (MCR-465), so none is replaced here
             keep_declaration(&mut row, &declared.refs, &Some(declared.under.clone()));
+            // Seed before the new agent can edit. The handover below never
+            // replays a link that the replacement has already removed.
+            if let Some(old) = replacing.and_then(|id| s.sessions.get(id)) {
+                row.self_links.clone_from(&old.self_links);
+            } else if let Some(conversation) = resume.filter(|_| replacing.is_none() && fork_of.is_none()) {
+                s.resume_work(conversation, &mut row);
+            }
             s.sessions.insert(id.clone(), row);
             if let (Some(text), Some(task_id)) = (task, first_task.clone()) {
                 s.tasks.insert(
@@ -10153,6 +10208,28 @@ impl Harness {
                 };
                 json!({ "guide": guide_answer(topic, role.as_deref())? })
             }
+            "link_work" | "unlink_work" | "list_work" => {
+                let list = name == "list_work";
+                let fields = args.as_object().ok_or("Expected an object")?;
+                if fields.keys().any(|k| list || k != "refs") {
+                    return Err("Work links are for this session only. Supply only refs on link_work or unlink_work, and nothing on list_work".into());
+                }
+                let show = |t: &Tracked| json!({"assigned": t.refs, "linked": t.self_links.iter().map(|l| &l.key).collect::<Vec<_>>()});
+                if list {
+                    let store = lock(&self.store);
+                    show(store.sessions.get(me).filter(|t| registered(t) && t.state != ENDED).ok_or("No active session record")?)
+                } else {
+                    let declared = crate::refs::Declared::of(args, under)?;
+                    self.update(|s| -> Result<Value, String> {
+                        if s.restarting.contains(me) {
+                            return Err("Session restarting. Retry in the replacement session".into());
+                        }
+                        let t = s.sessions.get_mut(me).filter(|t| registered(t) && t.state != ENDED).ok_or("No active session record")?;
+                        declared.edit(&mut t.self_links, name == "link_work")?;
+                        Ok(show(t))
+                    })?
+                }
+            }
             "set_status" => {
                 let line = |key: &str, max: usize| args[key].as_str().map(|v| v.chars().filter(|c| !c.is_control()).take(max).collect::<String>());
                 let (status, role) = (line("text", 200), line("role", 80));
@@ -10511,19 +10588,24 @@ impl Harness {
         #[cfg(test)]
         self.pause("join");
         let snap = self.observed.snapshot(|| self.memory.sign_in_number());
-        let (named, names, current_of) = {
+        let (named, linked, names, current_of) = {
             let store = lock(&self.store);
             let mut named: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            let declared = store.sessions.iter().filter(|(_, t)| t.state != ENDED && t.refs_under.as_deref() == Some(sign_in.as_str()));
-            for (id, t) in declared {
-                for r in &t.refs {
-                    named.entry(r.clone()).or_default().push(id.clone());
+            let mut linked: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for (id, t) in store.sessions.iter().filter(|(_, t)| t.state != ENDED) {
+                if t.refs_under.as_ref() == Some(&sign_in) {
+                    for r in &t.refs {
+                        named.entry(r.clone()).or_default().push(id.clone());
+                    }
+                }
+                for link in t.self_links.iter().filter(|l| l.under == sign_in) {
+                    linked.entry(link.key.clone()).or_default().push(id.clone());
                 }
             }
             let names: BTreeMap<String, String> = store.sessions.iter().map(|(id, t)| (id.clone(), label(t))).collect();
-            (named, names, current_of(&store.sessions))
+            (named, linked, names, current_of(&store.sessions))
         };
-        if !crate::observed::join(&mut answer, &snap, &named, &names, &current_of) {
+        if !crate::observed::join(&mut answer, &snap, &named, &linked, &names, &current_of) {
             return changed;
         }
         #[cfg(test)]
@@ -12520,6 +12602,9 @@ fn agent_tools() -> Value {
         tool("reply", "Answer a message from your inbox. The sender is told.", json!({"message": {"type": "string", "description": "The id of the message you answer"}, "text": {"type": "string"}}), &["message", "text"], false),
         tool("read_inbox", "Your unread messages, oldest first; they are then marked read. With all=true: the last 40 messages you sent or received.", json!({"all": {"type": "boolean"}}), &[], false),
         tool("listen", "Wait inside this turn until a message arrives or the time is up, then return it. With reply_to, wait only for the reply to that question of yours, as ask with wait does: a reply already there, even one you read, comes back at once, and another message does not end the wait. Usually you don't need it: an idle session is told about new messages.", json!({"timeout_seconds": {"type": "integer", "description": "Default 50, at most 600"}, "reply_to": {"type": "string", "description": "The message id that ask returned"}}), &[], false),
+        tool("link_work", "When starting work or opening a PR or MR, add the actual refs to your own session. Never link mentions or backlog reads. No claim or memory write. Up to eight self-links in total.", json!({"refs": crate::refs::schema()}), &["refs"], false),
+        tool("unlink_work", "Remove only your own links. Assignment refs remain.", json!({"refs": crate::refs::schema()}), &["refs"], false),
+        tool("list_work", "Your session's assigned refs and self-linked refs, separately. Neither proves a claim.", json!({}), &[], true),
         tool("set_status", "One line on what you are doing, shown to the operator and to peers, and your role: the part you play, which peers in your folder take into account.", json!({"text": {"type": "string", "description": "What you are doing now"}, "role": {"type": "string", "description": "Your part, in a few words: reviewer, implementer of MCR-24, release build"}}), &[], false),
         tool("report", "Tell the operator where you stand, when you judge it necessary. needs_human: you cannot make further progress without their assessment or decision; your session is marked until they type into it. With need, it is also a question in the operator's cockpit with its choices: a choice they click comes back to the acting session as a line placed unsent in its input box (\"Decision <part>/<id>: <choice>\"), and they press Enter there; an owner word (merge, push, build, release, spend, paid) or a risky choice they type themselves. A go passed on by another session or by the Supervisor is never the owner's word. Close a need with kind closed when it is answered or no longer true; done with need finishes it. Never a secret in a need. done: a piece of work is complete; marked until they look. They get a notification for these two. status: where you or the sessions you supervise stand after an assessment or a review round; the operator gets no notification and your session no mark, your supervisor finds it at its next inbox read without being woken, and it replaces your previous status report in Reports.", json!({
             "kind": {"type": "string", "enum": ["needs_human", "done", "status", "closed"]},
@@ -20443,9 +20528,13 @@ mod tests {
         assert!(bound["w-5"].get("holder").is_none() && bound["w-5"].get("named").is_none(), "{bound}");
         assert_eq!(bound["w-4"]["named"], json!([{"session": worker, "name": "worker"}]));
 
+        let links = json!({"refs": ["demo/w-5", "github:lambda-house/agent-mcr#169"]});
+        h.agent_tool(&worker, "link_work", &links).unwrap();
         // A restart: a new id, and the binding is its
         let new = h.tool("session_restart", &json!({"session": worker, "force": true})).unwrap()["id"].as_str().unwrap().to_string();
         assert_ne!(new, worker);
+        assert_eq!(h.agent_tool(&new, "list_work", &json!({})).unwrap()["linked"], links["refs"]);
+        assert_eq!(read()["w-5"]["linked"][0]["session"], new.as_str());
         assert_eq!(tracked(&new).refs, ["demo/w-4"]);
         let row = listed(&new);
         assert!(row.get("lastWork").is_none() && row["harness"]["refs"] == json!(["demo/w-4"]), "{row}");
@@ -20460,16 +20549,15 @@ mod tests {
     }
 
     /// MCR-427, MCR-211: the guide every session reads tells it how to work
-    /// an item of memory, and each role guide points there. A Jira ref is
-    /// text on the session's row, never a Work pane row (review r5, P3-4)
+    /// an item of memory, and each role guide points there.
     #[test]
     fn the_guide_tells_a_session_how_to_work_an_item_of_memory() {
         let part = PEER_GUIDE.split("## Work items in memory").nth(1).unwrap().split("\n## ").next().unwrap();
-        for said in ["`work_ready`", "`work_claim` it before you start, for the length of the task", "`release: true`", "`work_comment`", "Leave `command_id` and `corrects` out unless `work_state` says the item is controller-managed", "(MEM-777; this rule goes when that is fixed)", "`work_close`, its `outcome`", "Who holds an item is memory's answer", "You do not declare what you work on yourself", "name the item in `refs` on `task_assign`, or on `executor_create`", "`jira:MCR-30`", "shown as text on the session's row only, never in the Work pane"] {
+        for said in ["`work_ready`", "`work_claim` it before you start, for the length of the task", "`release: true`", "`work_comment`", "Leave `command_id` and `corrects` out unless `work_state` says the item is controller-managed", "(MEM-777; this rule goes when that is fixed)", "`work_close`, its `outcome`", "Who holds an item is memory's answer", "`link_work`", "`unlink_work`", "`list_work`", "name the item in `refs` on `task_assign`, or on `executor_create`", "`jira:MCR-30`", "exact external source or Jira label"] {
             assert!(part.contains(said), "{said}");
         }
         // The pane joins memory items only (review r5, P3-4): the schema says so too
-        assert!(crate::refs::schema()["description"].as_str().unwrap().contains("shown as text on the session's row only, never in the Work pane"));
+        assert!(crate::refs::schema()["description"].as_str().unwrap().contains("github:owner/repo#169"));
         for gone in ["`report`", "`wait_register`", "A need's `refs`"] {
             assert!(!part.contains(gone), "{gone}");
         }
@@ -20478,15 +20566,12 @@ mod tests {
         }
     }
 
-    /// MCR-427 round 5: refs come with an assignment. Of the agent's tools,
-    /// `executor_create` and `task_assign` take them, of the supervisor's
-    /// `task_assign`; `report`, `wait_register` and a need do not (MCR-444)
     #[test]
-    fn only_the_tools_that_assign_work_take_refs() {
+    fn only_assignment_and_self_link_tools_take_refs() {
         let taking = |tools: Value| -> BTreeSet<String> {
             tools["tools"].as_array().unwrap().iter().filter(|t| t["inputSchema"]["properties"].get("refs").is_some()).map(|t| t["name"].as_str().unwrap().to_string()).collect()
         };
-        assert_eq!(taking(agent_tools()), BTreeSet::from(["executor_create".to_string(), "task_assign".to_string()]));
+        assert_eq!(taking(agent_tools()), BTreeSet::from(["executor_create".to_string(), "task_assign".to_string(), "link_work".to_string(), "unlink_work".to_string()]));
         assert_eq!(taking(supervisor_tools()), BTreeSet::from(["task_assign".to_string()]));
     }
 
@@ -20629,6 +20714,92 @@ mod tests {
         fn read(h: &Harness, signed: &str) -> Value {
             h.control(&json!({"op": "work", "project": "demo", "signIn": signed})).unwrap()
         }
+    }
+
+    #[test]
+    fn self_links_are_atomic_and_independent_of_assignments() {
+        let dir = state_dir(None);
+        let h = Harness::open(&dir);
+        h.update(|s| {
+            for id in ["a", "b"] {
+                s.sessions.insert(id.into(), Tracked { profile: "claude".into(), state: "working".into(), agent_session: Some(id.into()), ..Tracked::default() });
+            }
+        });
+        let call = |tool, args| h.agent_tool("a", tool, &args);
+        let list = || call("list_work", json!({})).unwrap();
+        let ticket = json!({"refs": ["jira:MCR-609"]});
+        let declared = crate::refs::Declared::of(&ticket, &h.enter()).unwrap();
+        h.update(|s| declare_refs(s.sessions.get_mut("a").unwrap(), &declared));
+        call("link_work", json!({"refs": ["jira:MCR-609", "demo/w-1", "demo/w-1"]})).unwrap();
+        call("unlink_work", ticket.clone()).unwrap();
+        assert_eq!(list()["assigned"], ticket["refs"]);
+        let previous = list();
+        for args in [json!({}), json!({"refs":[]}), json!({"refs":null}), json!({"refs":["demo/w-2", "bad"]}),
+            json!({"session":"b", "refs":["demo/w-1"]}), json!({"refs":(2..=9).map(|i| format!("demo/w-{i}")).collect::<Vec<_>>()})] {
+            assert!(call("link_work", args).is_err());
+            assert_eq!(list(), previous);
+        }
+        let token = crate::refs::tests::token_shaped();
+        let error = call("link_work", json!({"refs":[format!("github:owner/{token}#1")]})).unwrap_err();
+        assert!(error.contains("refs[0]") && !error.contains(&token));
+        assert!(call("unlink_work", json!({"session":"b", "refs":["demo/w-1"]})).is_err());
+        assert!(call("list_work", json!({"session":"b"})).is_err());
+        assert!(h.agent_tool("missing", "link_work", &ticket).is_err());
+        assert_eq!(h.agent_tool("b", "list_work", &json!({})).unwrap()["linked"], json!([]));
+        let declared = crate::refs::Declared::of(&json!({"refs":["gitlab:group/project!42"]}), &h.enter()).unwrap();
+        h.update(|s| declare_refs(s.sessions.get_mut("a").unwrap(), &declared));
+        assert_eq!(list()["linked"], json!(["demo/w-1"]));
+        assert_eq!(list()["assigned"], json!(["gitlab:group/project!42"]));
+        h.update(|s| s.restarting.insert("a".into()));
+        assert!(call("unlink_work", json!({"refs":["demo/w-1"]})).is_err());
+        h.update(|s| {
+            s.restarting.remove("a");
+            s.sessions.get_mut("a").unwrap().state = ENDED.into();
+            let mut resumed = Tracked { profile: "claude".into(), ..Tracked::default() };
+            s.resume_work("a", &mut resumed);
+            assert_eq!(resumed.self_links[0].key, "demo/w-1");
+            s.remember_ended("a", now_ms());
+            s.sessions.remove("a");
+        });
+        drop(h);
+        let h = Harness::open(&dir);
+        let mut row = Tracked { profile: "codex".into(), ..Tracked::default() };
+        lock(&h.store).resume_work("a", &mut row);
+        assert!(row.self_links.is_empty());
+        row.profile = "claude".into();
+        lock(&h.store).resume_work("a", &mut row);
+        assert_eq!(row.self_links[0].key, "demo/w-1");
+        assert_eq!(row.refs, ["gitlab:group/project!42"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn self_links_join_existing_items_once_under_each_links_sign_in() {
+        let dir = state_dir(None);
+        let w = WorkRig::new();
+        let mut h = Harness::open(&dir);
+        h.memory = w.rig.memory.clone();
+        h.update(|s| s.sessions.insert("a".into(), Tracked { profile: "claude".into(), state: "working".into(), ..Tracked::default() }));
+        let add = |refs| h.agent_tool("a", "link_work", &json!({"refs":refs})).unwrap();
+        let read = || h.bound(json!({"state":"ok", "project":"demo", "signIn":w.signed(), "items":[
+            {"id":"w-1", "source":"github:owner/repo#1", "labels":["jira:MCR-609"]},
+            {"id":"w-2", "source":"jira:MCR-610"}, {"id":"w-3", "title":"jira:MCR-609"}
+        ]}))["bound"].clone();
+        add(json!(["jira:MCR-609", "jira:MCR-610"]));
+        assert_eq!(read()["w-1"]["linked"][0]["session"], "a");
+        assert_eq!(read()["w-2"]["linked"][0]["session"], "a");
+        assert!(read()["w-3"].is_null());
+        w.switch();
+        add(json!(["github:owner/repo#1"]));
+        assert_eq!(read()["w-1"]["linked"][0]["session"], "a");
+        assert!(read()["w-2"].is_null());
+        add(json!(["demo/w-1", "jira:MCR-609"]));
+        assert_eq!(read()["w-1"]["linked"].as_array().unwrap().len(), 1);
+        let declared = crate::refs::Declared::of(&json!({"refs":["demo/w-1"]}), &h.enter()).unwrap();
+        h.update(|s| declare_refs(s.sessions.get_mut("a").unwrap(), &declared));
+        assert!(read()["w-1"]["linked"].is_null());
+        assert_eq!(read()["w-1"]["named"][0]["session"], "a");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A test pause (`Harness::pause`) at `at`: told when it is reached,

@@ -3,7 +3,7 @@
 ## What it does
 
 - The Work pane in Live shows one work-graph project of teob memory, read only (MCR-426; owner, 10 Dec 2026: "Work pane in Live").
-- A session's row and the pane's rows say which work items a hosted session was given (refs) and which work calls it made (MCR-427).
+- A session's row and the pane's rows say which work items a hosted session was given or linked itself (refs) and which work calls it made (MCR-427).
 - `work.rs` reads memory for the pane, `refs.rs` holds the grammar of a ref, `observed.rs` keeps the calls, `WorkPane.tsx` and `utils/work.ts` show them.
 
 Related: [memory.md](memory.md) (the Memory server: sign-ins, deadlines, locks), [tools.md](tools.md) (who may assign work).
@@ -37,19 +37,15 @@ Related: [memory.md](memory.md) (the Memory server: sign-ins, deadlines, locks),
 
 **Not built:** a list of projects to choose from. Memory has none (MEM-756), so the person types the name. Memory's list answers carry every item's body (MEM-753); we drop them after the fact.
 
-## Refs: what a session was given (`refs.rs`, MCR-427)
+## Assigned and self-linked work (MCR-427, MCR-444)
 
-A ref is `<project>/w-<N>`, an item of the memory `mcr-agents`, or `jira:<KEY>`. The pane joins only the first form; a Jira ref is text on the session's row.
-
-**Rules**
-- Refs come with an assignment only: `executor_create`, `task_assign` and the operator's `create`. A session declares none for itself, and the Supervisor's `session_create` takes none.
-- A bad list refuses the whole call before anything is queued or started. `null` is bad: only a key left out means none.
-- A ref that looks like a credential is refused by its place in the list, and its value is never repeated, kept or logged. One that an earlier build stored is dropped when the file is read (`refs::lenient`).
-- Only an assignment replaces a session's refs (`declare_refs`), in the same store update that queues the task and checks the assigner's right again: the executor may have been detached since the lookup. Everything else keeps the refs a row has (`keep_declaration`).
-- A ref carries the sign-in there was when the call came in. Only `Harness::enter` makes that stamp, at the service's three entrances and before any lookup: otherwise a spawn the call waits for could label it with a later sign-in. A test reads the source and holds the callers to the three.
-- Refs join the pane's rows only under the same sign-in. After a restart of the service they are only the text the work was given with.
-
-**Not built:** refs on `report`, `wait_register` and a need ([MCR-444](https://teob.atlassian.net/browse/MCR-444)).
+- `executor_create`, `task_assign` and the operator's `create` supply assignment refs. A nonempty assignment replaces only these refs, in the same store update that checks authority and queues the task. An omitted or empty list keeps them.
+- The hosted agent's `link_work` and `unlink_work` take a nonempty `refs` list. Only the authenticated session can edit its self-links. `list_work` and both edits return `assigned` and `linked` separately. The same key can belong to both. Neither party's edit changes the other's links. Reports, waits, cockpit text, transcripts and memory calls never declare work.
+- Both sources use `refs.rs`. Each holds up to eight distinct keys. Each request accepts at most eight entries before deduplication. A bad entry, a credential shape or overflow refuses the whole edit without echoing input. Untrusted stored refs are checked on load too.
+- Keys are `<project>/w-N` in `mcr-agents`, `jira:MCR-609`, `github:lambda-house/agent-mcr#169` or `gitlab:group/project!42`. Qualified changes use the terminal's project and number rules and at most 256 bytes. Browser targets require matching Settings → Links rules for the session folder.
+- An unregistered, ended or restarting session cannot edit links. Registration copies self-links before the replacement can edit them. Handover never replays them. A resume from Past takes the latest ended launch of that agent and conversation, including an empty set after unlinking. Forgotten rows have the same limits as former ids (500 records, 30 days). A fork starts independently.
+- `Harness::enter` stamps each request before lookup or spawn. Each self-link keeps its own sign-in. Relinking explicitly refreshes that key alone. A restart of the service leaves old keys as text for memory purposes.
+- Resolution uses only the chosen project's existing Work response, under the same sign-in. An exact item id, external `source` or `jira:KEY` label matches. A session appears once per matching row with assignment taking precedence. Rows outside the returned list cannot match. This adds no memory calls, imports or claims. Only memory says who holds an item.
 
 ### A task for a session without a record (MCR-465)
 

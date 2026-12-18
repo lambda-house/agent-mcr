@@ -104,3 +104,16 @@ it('asks first where the terminal would, and draws nothing for a row with no ref
   await act(async () => root.render(<RowReferences hosted={session()} label="Builder"/>));
   expect(host.innerHTML).toBe('');
 });
+
+it('links qualified work only through matching folder settings, once per destination', () => {
+  const h = session({}, { refs: ['jira:MCR-609', 'github:lambda-house/agent-mcr#169'], selfLinks: [
+    { key: 'jira:MCR-609' }, { key: 'gitlab:group/project!42' }, { key: 'demo/w-1' },
+    { key: 'github:evil.example/a#1' }, { key: 'github:owner/../a#1' }, { key: 'gitlab:group/project!42?x' },
+  ] });
+  expect(rowReferences(h, rulesFor(h.cwd, settings)).map(r => r.url)).toEqual([
+    'https://teob.atlassian.net/browse/MCR-609', 'https://github.com/lambda-house/agent-mcr/issues/169',
+  ]);
+  expect(rowReferences(h, { jira: [], repo: { kind: 'gitlab', url: 'https://git.example/group/app' } }))
+    .toEqual([{ text: 'gitlab:group/project!42', url: 'https://git.example/group/project/-/merge_requests/42' }]);
+  expect(rowReferences(h, { jira: [], repo: null })).toEqual([]);
+});
