@@ -1266,6 +1266,76 @@ pub fn screen_text(bytes: &[u8], rows: u16, cols: u16, lines: usize) -> String {
 /// shows it: a cell that is not faint and holds it is written `?`
 pub const FAINT_CELL: char = '\u{e000}';
 
+/// What `claude_rows` writes for each inverse cell, as `FAINT_CELL` (MCR-539):
+/// Claude Code draws its cursor so
+pub const CURSOR_CELL: char = '\u{e001}';
+
+/// The visible rows of Claude Code's screen, plain and styled (`FAINT_CELL`,
+/// `CURSOR_CELL`): line n of both is row n (MCR-539)
+fn claude_rows(screen: &mut vt100::Screen, rows: u16, cols: u16) -> [String; 2] {
+    screen.set_scrollback(0);
+    let styled = |row: u16| {
+        let cells = (0..cols).filter_map(|col| screen.cell(row, col)).filter(|cell| !cell.is_wide_continuation());
+        cells.map(|cell| match cell.contents() {
+            "" => " ".to_string(),
+            _ if cell.inverse() => CURSOR_CELL.to_string(),
+            _ if cell.dim() => FAINT_CELL.to_string(),
+            text => text.replace([FAINT_CELL, CURSOR_CELL], "?"),
+        }).collect::<String>()
+    };
+    [screen.rows(0, cols).collect::<Vec<_>>().join("\n"), (0..rows.max(1)).map(styled).collect::<Vec<_>>().join("\n")]
+}
+
+/// Claude Code's screen from one snapshot: `screen_now`'s two views, and the
+/// visible rows plain and styled (`claude_rows`)
+struct ClaudeScreen {
+    views: [String; 2],
+    rows: [String; 2],
+}
+
+impl ClaudeScreen {
+    fn read(bytes: &[u8], rows: u16, cols: u16) -> Self {
+        let mut parser = terminal(bytes, rows, cols);
+        let views = [true, false].map(|history| text_of(parser.screen_mut(), rows, cols, LOOK_LINES, false, history));
+        Self { views, rows: claude_rows(parser.screen_mut(), rows, cols) }
+    }
+
+    /// Its input box is there with nothing in it
+    fn empty(&self) -> bool {
+        self.views.iter().all(|view| adapter("claude").input_box(view))
+    }
+
+    /// Nothing in the box but a suggestion or a placeholder of Claude Code's own
+    fn suggests(&self) -> bool {
+        crate::agents::claude_suggests(&self.rows[0], &self.rows[1])
+    }
+
+    /// `text`, which the harness typed, stands in the box
+    fn shows(&self, text: &str) -> bool {
+        self.views.iter().all(|view| crate::agents::claude_paste_visible(view, text)) && !crate::agents::claude_only_faint(&self.rows[0], &self.rows[1])
+    }
+
+    fn with_text(&self) -> bool {
+        self.views.iter().all(|view| adapter("claude").input_box_with_text(view))
+    }
+}
+
+/// What the harness typed into Claude Code's box without an Enter, as
+/// `terminal_write` may (MCR-539), with the operator's keys and the stamp of
+/// their line (`Tracked::typed`) by then. Kept in memory only: it may be a command line
+struct OwnText {
+    text: String,
+    keys: Option<u64>,
+    typed: u64,
+}
+
+/// Since when Claude Code's input box is not seen while work waits for it
+struct BoxMissing {
+    since: u64,
+    last: u64,
+    told: bool,
+}
+
 /// The visible screen as `screen_text` reads it, with every faint (SGR 2)
 /// cell written as `FAINT_CELL` (MCR-355): what an agent draws faint in its
 /// input box is a placeholder or a suggestion, never the operator's text,
@@ -4563,6 +4633,9 @@ const NO_COMPOSER_TASK: &str = "A task or a message notice waits for it, but the
 /// How long work waits for an input box before the operator is told.
 const BOX_TELL_MS: u64 = 15_000;
 
+/// Two looks for that box further apart than this are no one wait.
+const BOX_LOOK_GAP_MS: u64 = 60_000;
+
 /// How long Claude Code may take to draw a pasted text before its Enter is
 /// left out (MCR-539), and how often the screen is read for it.
 const REDRAW_WAIT: Duration = Duration::from_secs(3);
@@ -6215,6 +6288,10 @@ pub struct Harness {
     /// and a read open past `LOOK_AGAIN_MS` lets another in (review 18604,
     /// one extra request each; MCR-383)
     look_tried: Mutex<BTreeMap<String, u64>>,
+    /// `OwnText` by session: every write of the harness's ends it (`type_into`).
+    /// A leaf lock, as is `box_missing`
+    own_text: Mutex<BTreeMap<String, OwnText>>,
+    box_missing: Mutex<BTreeMap<String, BoxMissing>>,
     /// Sessions whose title asked when it was last seen (`Adapter::title_asks`),
     /// and whether no prompt was marked then. Not stored: after a restart the
     /// next look fills it. Gone as soon as the title stops,
@@ -6557,7 +6634,7 @@ impl Harness {
         // The run's part of the sign-in (MCR-427): made here, so that no
         // bridge thread waits for it at its first work call
         crate::work::identity(0);
-        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] pauses: Mutex::new(BTreeMap::new()), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] after_ancestry: Mutex::new(None), #[cfg(test)] after_spawn: Mutex::new(None), #[cfg(test)] bind_step: Mutex::new(None), #[cfg(test)] bind_connect: Mutex::new(None), #[cfg(test)] folder_probe: Mutex::new(None), #[cfg(test)] resolve_probe: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] record_wait: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] review_check: Ok(()), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), loop_told: Mutex::new(BTreeMap::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), plugin_links: crate::plugin_links::PluginLinkManager::open(dir), observed: Default::default(), roles_known: crate::roles::known_vault(), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeMap::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), proof_marks: Mutex::new(BTreeMap::new()), #[cfg(test)] shown_stale: Mutex::new(BTreeSet::new()), #[cfg(test)] shown_mark: Mutex::new(BTreeMap::new()), #[cfg(test)] moved_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] timed_out_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
+        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] pauses: Mutex::new(BTreeMap::new()), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] after_ancestry: Mutex::new(None), #[cfg(test)] after_spawn: Mutex::new(None), #[cfg(test)] bind_step: Mutex::new(None), #[cfg(test)] bind_connect: Mutex::new(None), #[cfg(test)] folder_probe: Mutex::new(None), #[cfg(test)] resolve_probe: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] record_wait: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] review_check: Ok(()), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), loop_told: Mutex::new(BTreeMap::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), plugin_links: crate::plugin_links::PluginLinkManager::open(dir), observed: Default::default(), roles_known: crate::roles::known_vault(), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), own_text: Mutex::new(BTreeMap::new()), box_missing: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeMap::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), proof_marks: Mutex::new(BTreeMap::new()), #[cfg(test)] shown_stale: Mutex::new(BTreeSet::new()), #[cfg(test)] shown_mark: Mutex::new(BTreeMap::new()), #[cfg(test)] moved_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] timed_out_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
         // What the first update is compared with (MCR-330): the store as read
         // and set up above, serialised as it would be written, so an update
         // that changes nothing after a start is no change. Before anything
@@ -8600,7 +8677,8 @@ impl Harness {
         // whole screen nothing is typed (MCR-362), not even unbracketed
         let agent = lock(&self.store).sessions.get(session).is_some_and(|t| adapter(&t.profile).is_agent());
         let claude = self.is_claude(session);
-        if claude && self.composer_ready(session) != Some(true) {
+        let takes = || if text.is_empty() { self.enter_takes(session, keys, standing) } else { self.composer_ready(session) == Some(true) };
+        if claude && !takes() {
             return Err(prompt_refusal(&lock(&self.store), session, standing).unwrap_or(NO_COMPOSER_LINE).into());
         }
         let bracketed = agent || wants_bracketed_paste(&self.snapshot(session)?);
@@ -8642,7 +8720,7 @@ impl Harness {
             if i == enter {
                 // A dialog can replace the composer after the paste but before
                 // Claude notifies us. Leave the text unsent in that case.
-                let box_missing = claude && !if i == 0 { self.composer_ready(session) == Some(true) } else { self.paste_shown(session, text, standing) };
+                let box_missing = claude && !if i == 0 { takes() } else { self.paste_shown(session, text, standing) };
                 armed = self.update(|s| {
                     let now = now_ms();
                     let refused = write_refusal(s, session).or_else(|| prompt_refusal(s, session, standing)).or(box_missing.then_some(NO_COMPOSER_LINE));
@@ -8699,7 +8777,8 @@ impl Harness {
         lock(&self.store).sessions.get(session).is_some_and(|t| adapter(&t.profile).id() == "claude")
     }
 
-    /// Whether a Claude session shows its empty input box, so that text may be
+    /// Whether a Claude session shows its input box with nothing in it, or only
+    /// a suggestion of its own (`ClaudeScreen::suggests`), so that text may be
     /// typed there (MCR-539). None: its screen could not be read, which decides
     /// nothing (MCR-362), or it has no record any more: a read can end that.
     /// Any other agent has its own checks: always true.
@@ -8708,8 +8787,26 @@ impl Harness {
         if !claude {
             return Some(true);
         }
-        let now = self.screen_now(session, LOOK_LINES).ok()?;
-        Some(now.iter().all(|view| adapter("claude").input_box(view)))
+        let now = self.claude_screen(session).ok()?;
+        Some(now.empty() || now.suggests())
+    }
+
+    /// Whether an Enter alone may go to Claude Code (MCR-539): onto what the
+    /// harness typed there, seen in the box, with no key or line of the
+    /// operator's since; else only into an empty box, where it does nothing.
+    /// Not onto a suggestion, which it could send, nor onto any other text
+    fn enter_takes(&self, session: &str, keys: Option<u64>, standing: Option<&Attention>) -> bool {
+        match self.own_text(session, keys) {
+            Some(text) => self.paste_shown(session, &text, standing),
+            None => self.claude_screen(session).is_ok_and(|now| now.empty()),
+        }
+    }
+
+    /// What the harness typed last into the box without an Enter (`OwnText`),
+    /// while nothing of the operator's came after it
+    fn own_text(&self, session: &str, keys: Option<u64>) -> Option<String> {
+        let typed = lock(&self.store).sessions.get(session)?.typed;
+        lock(&self.own_text).get(session).filter(|own| own.keys == keys && own.typed == typed).map(|own| own.text.clone())
     }
 
     /// Wait until Claude Code shows the pasted `text` in its input box, at most
@@ -8719,7 +8816,7 @@ impl Harness {
     fn paste_shown(&self, session: &str, text: &str, standing: Option<&Attention>) -> bool {
         let began = Instant::now();
         loop {
-            if self.screen_now(session, LOOK_LINES).is_ok_and(|views| views.iter().all(|view| crate::agents::claude_paste_visible(view, text))) {
+            if self.claude_screen(session).is_ok_and(|now| now.shows(text)) {
                 return true;
             }
             let refused = {
@@ -8739,21 +8836,43 @@ impl Harness {
     /// operator has an unsent line there: asked with the lock held, because
     /// `place` sets the draft under the same lock. Nor into a permission
     /// prompt that opened while this waited for the lock (D6, MCR-339). Into
-    /// Claude Code only where its input box is seen, empty or with text: an
-    /// Enter may follow text typed before. A key to a menu is refused (MCR-539).
+    /// Claude Code only where its input box is seen, empty or with text; a key
+    /// to a menu is refused, and an Enter needs `enter_takes` (MCR-539).
     fn write_raw(&self, session: &str, input: &str) -> Result<(), String> {
         let writer = self.writer(session);
         let _typing = lock(&writer);
         let keys = self.keys_so_far(session)?;
-        let missing_box = self.is_claude(session) && matches!(self.input_box(session), BoxSeen::NotFound);
-        let refused = {
+        let claude = self.is_claude(session);
+        let enter = input.contains('\r');
+        // What stands in the box after this, where all of it is the harness's
+        let (mut stands, mut missing_box) = (None, false);
+        if claude && enter && input.trim_matches('\r').is_empty() {
+            missing_box = !self.enter_takes(session, keys, None);
+        } else if claude {
+            let own = self.own_text(session, keys);
+            missing_box = !self.claude_screen(session).is_ok_and(|now| {
+                let own = own.filter(|text| now.shows(text));
+                let clear = now.empty() || now.suggests();
+                let seen = clear || own.is_some() || (!enter && now.with_text());
+                if !input.contains(|c: char| c.is_control() && c != '\n') {
+                    stands = own.or(clear.then(String::new)).map(|before| before + input);
+                }
+                seen
+            });
+        }
+        let (refused, typed) = {
             let store = lock(&self.store);
-            write_refusal(&store, session).or_else(|| prompt_refusal(&store, session, None)).or(missing_box.then_some(NO_COMPOSER_LINE))
+            let refused = write_refusal(&store, session).or_else(|| prompt_refusal(&store, session, None)).or(missing_box.then_some(NO_COMPOSER_LINE));
+            (refused, store.sessions.get(session).map_or(0, |t| t.typed))
         };
         if let Some(why) = refused {
             return Err(why.into());
         }
-        self.type_into(session, input, keys)
+        self.type_into(session, input, keys)?;
+        if let Some(text) = stands {
+            lock(&self.own_text).insert(session.to_string(), OwnText { text, keys, typed });
+        }
+        Ok(())
     }
 
     /// `folder_there`, remembered per folder for `FOLDER_CHECK_MS`: the list is
@@ -8831,6 +8950,7 @@ impl Harness {
     /// its word not here yet), the box is the operator's again: the hold
     /// comes back and nothing is written
     fn type_into(&self, session: &str, data: &str, keys: Option<u64>) -> Result<(), String> {
+        lock(&self.own_text).remove(session);
         let result = self.write_checked(session, data, keys);
         #[cfg(test)]
         if result.is_ok() {
@@ -9177,7 +9297,7 @@ impl Harness {
         // Before the claim, or the task would go to `working` and back at every
         // tick while the operator types (MCR-170). Asked again before the text
         let takes = (!unproven || at_prompt) && lock(&self.store).takes(session, at_prompt);
-        if takes && (self.keys_so_far(session).is_err() || !self.composer_takes(session, queued)) {
+        if takes && (self.keys_so_far(session).is_err() || !self.composer_takes(session)) {
             return;
         }
         // The claim, the state and the old mark's end are one step: between
@@ -9229,16 +9349,52 @@ impl Harness {
         }
     }
 
-    /// Whether work that waits since `since` may be claimed, by Claude Code's
-    /// input box (`composer_ready`). Where it is not seen for a while the
-    /// operator is told: a wait is never silent (MCR-539). The claim or the
-    /// next turn takes that mark away.
-    fn composer_takes(&self, session: &str, since: u64) -> bool {
+    /// Whether work that waits may be claimed, by Claude Code's input box
+    /// (`composer_ready`). Where looks over a while do not see it the operator
+    /// is told: a wait is never silent (MCR-539). That time counts from the
+    /// first such look, not from the work, or one half-drawn frame would
+    /// alert. The claim or the next turn takes the mark away.
+    fn composer_takes(&self, session: &str) -> bool {
         let ready = self.composer_ready(session);
-        if ready == Some(false) && now_ms().saturating_sub(since) > BOX_TELL_MS {
-            self.raise_own_mark(session, NO_COMPOSER_TASK);
+        if ready == Some(true) {
+            lock(&self.box_missing).remove(session);
         }
-        ready == Some(true)
+        if ready != Some(false) {
+            return ready == Some(true);
+        }
+        let now = now_ms();
+        let long = {
+            let mut missing = lock(&self.box_missing);
+            let seen = missing.entry(session.to_string()).or_insert(BoxMissing { since: now, last: now, told: false });
+            if now.saturating_sub(seen.last) > BOX_LOOK_GAP_MS {
+                *seen = BoxMissing { since: now, last: now, told: false };
+            }
+            seen.last = now;
+            now.saturating_sub(seen.since) > BOX_TELL_MS
+        };
+        if long {
+            self.raise_own_mark(session, NO_COMPOSER_TASK);
+            self.tell_behind_done(session);
+        }
+        false
+    }
+
+    /// A session's own done report stays its mark, so a wait behind it is told
+    /// once, as a notification and to its supervisor (MCR-539)
+    fn tell_behind_done(&self, session: &str) {
+        let Some(t) = lock(&self.store).sessions.get(session).cloned() else { return };
+        if t.attention.as_ref().and_then(|a| a.report.as_deref()) != Some("done") {
+            return;
+        }
+        let told = lock(&self.box_missing).get_mut(session).is_none_or(|seen| std::mem::replace(&mut seen.told, true));
+        if told {
+            return;
+        }
+        let who = label(&t);
+        notify_user(&format!("Agent MCR: {who} is waiting for you"), NO_COMPOSER_TASK, Some(session));
+        if let Some(supervisor) = &listener(&t) {
+            self.notice(supervisor, format!("Something waits for your executor {who:?} (mcr:{session}), which reported done, and the harness could not see its input box ready. The operator is told to look at its terminal. Nothing is typed there until the box is seen."));
+        }
     }
 
     /// Mark a session whose input box was not seen while a task or a notice
@@ -9303,7 +9459,7 @@ impl Harness {
         }
         // Before the claim, as for a task (`pump`)
         let ready = lock(&self.store).sessions.get(session).is_some_and(|t| notice_ready(untracked, unsure, at_prompt, &t.state));
-        if !ready || self.keys_so_far(session).is_err() || !self.composer_takes(session, since) {
+        if !ready || self.keys_so_far(session).is_err() || !self.composer_takes(session) {
             return;
         }
         let from = self.update(|s| {
@@ -11318,6 +11474,8 @@ impl Harness {
         let live = |id: &String| list["sessions"].as_array().is_some_and(|all| all.iter().any(|i| i["id"] == id.as_str() && i["exit"].is_null()));
         lock(&self.screens).retain(|id, _| live(id));
         lock(&self.look_tried).retain(|id, _| live(id));
+        lock(&self.own_text).retain(|id, _| live(id));
+        lock(&self.box_missing).retain(|id, _| live(id));
         lock(&self.titled).retain(|id, _| live(id));
         for info in list["sessions"].as_array().into_iter().flatten().filter(|i| i["exit"].is_null()) {
             let Some(id) = info["id"].as_str() else { continue };
@@ -11366,10 +11524,24 @@ impl Harness {
     fn screen_now(&self, id: &str, lines: usize) -> Result<[String; 2], String> {
         #[cfg(test)]
         if let Some(text) = self.test_screen(id) {
+            // Given as terminal bytes: through the terminal, as a runner's are
+            if text.contains('\x1b') {
+                return Ok(screen_text_now(text.replace('\n', "\r\n").as_bytes(), 40, 120, lines));
+            }
             return Ok([text.clone(), text]);
         }
         let (bytes, rows, cols) = self.sized_snapshot(id)?;
         Ok(screen_text_now(&bytes, rows, cols, lines))
+    }
+
+    /// Claude Code's screen, with how it is drawn (`ClaudeScreen`)
+    fn claude_screen(&self, id: &str) -> Result<ClaudeScreen, String> {
+        #[cfg(test)]
+        if let Some(text) = self.test_screen(id) {
+            return Ok(ClaudeScreen::read(text.replace('\n', "\r\n").as_bytes(), 40, 120));
+        }
+        let (bytes, rows, cols) = self.sized_snapshot(id)?;
+        Ok(ClaudeScreen::read(&bytes, rows, cols))
     }
 
     /// A test's screen (`shown`), after what it lets happen during the read
@@ -11534,7 +11706,7 @@ impl Harness {
                     }
                     tries.insert(id.into(), now);
                 }
-                if matches!(self.input_box(id), BoxSeen::Ready) {
+                if self.composer_ready(id) == Some(true) {
                     let idle = self.update(|s| finish_claude_prompt(s, id, mark));
                     if idle {
                         self.pump(id);
@@ -13030,7 +13202,7 @@ fn supervisor_tools() -> Value {
         tool("task_status", "A task's state: queued, working, completed (with the agent's last message as result), delivered (the session reports no turn end) or failed.", json!({"task": {"type": "string"}}), &["task"]),
         tool("task_wait", "Wait until a task ends or the time is up, then return it.", json!({"task": {"type": "string"}, "timeout_seconds": wait}), &["task"]),
         tool("terminal_read", "The session's terminal as text (last lines).", json!({"session": session, "lines": {"type": "integer", "description": "Default 60, at most 2000"}}), &["session"]),
-        tool("terminal_write", "Type raw input into a session's terminal. Escape sequences in input are not interpreted: to press Enter, set submit to true (a trailing \\r or \\n written out as two characters counts as submit too). Refused while the session waits on a permission prompt, and for Claude Code while its input box is not on the screen (a menu, a question).", json!({"session": session, "input": {"type": "string"}, "submit": {"type": "boolean", "description": "Press Enter after the text, as a separate key 250 ms later; the text goes in as a paste when the program asked for that"}}), &["session", "input"]),
+        tool("terminal_write", "Type raw input into a session's terminal. Escape sequences in input are not interpreted: to press Enter, set submit to true (a trailing \\r or \\n written out as two characters counts as submit too). Refused while the session waits on a permission prompt, and for Claude Code while its input box is not on the screen (a menu, a question). There an Enter alone goes only onto text this tool typed, with no key of the operator's since, or into an empty box.", json!({"session": session, "input": {"type": "string"}, "submit": {"type": "boolean", "description": "Press Enter after the text, as a separate key 250 ms later; the text goes in as a paste when the program asked for that"}}), &["session", "input"]),
         tool("session_interrupt", "Stop the current turn (Esc for Claude, Ctrl-C otherwise).", json!({"session": session}), &["session"]),
         tool("session_restart", "End a session's agent and continue its conversation in a new process, so it loads its settings, MCP servers and the harness tools as they are now. Returns the new session: its id changes, the name, queued tasks and messages move over. Refused in the middle of a turn unless force is true. Without a saved conversation it starts fresh in the same folder (resumed: false).", json!({"session": session, "force": {"type": "boolean", "description": "Restart even while a turn is running; the turn is cut off"}, "refresh_profile": {"type": "boolean", "description": "A session started from an agent profile restarts with the version it ran; true takes the profile as it is now"}}), &["session"]),
         tool("session_end", "End a session by sending HUP. A managed worktree is checked after exit, with estimated bytes freed or the reason it was kept. Terminal output stays until session_forget.", json!({"session": session}), &["session"]),
@@ -22961,16 +23133,13 @@ Esc to cancel";
             let menu = "Select model\n\u{276f} 1. Opus\n  2. Sonnet";
             lock(&h.shown).insert("p".into(), menu.into());
             assert_eq!(tick(), ("idle".into(), None), "{notice}: not at once");
-            h.update(|s| {
-                s.tasks.values_mut().for_each(|t| t.created -= 20_000);
-                s.messages.values_mut().for_each(|m| m.created -= 20_000);
-            });
+            box_missing_for(&h, 20_000);
             lock(&h.shown).remove("p");
             *runner.fails.lock().unwrap() = "snapshot";
-            assert_eq!((h.composer_ready("p"), h.composer_takes("p", 0)), (None, false), "{notice}");
+            assert_eq!((h.composer_ready("p"), h.composer_takes("p")), (None, false), "{notice}");
             assert!(lock(&h.store).sessions["p"].attention.is_none(), "{notice}: not read");
             *runner.fails.lock().unwrap() = "";
-            assert_eq!((h.composer_ready("gone"), h.composer_takes("gone", 0)), (None, false), "{notice}: no record");
+            assert_eq!((h.composer_ready("gone"), h.composer_takes("gone")), (None, false), "{notice}: no record");
             lock(&h.shown).insert("p".into(), menu.into());
             for _ in 0..2 {
                 assert_eq!(tick(), ("idle".into(), Some(("permission".into(), true))), "{notice}");
@@ -23012,6 +23181,262 @@ Esc to cancel";
         drop(h);
         drop(runner);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Claude Code's idle screen with a suggestion in its box, as its terminal
+    /// bytes: the mark and the rules bright, the first character under the
+    /// cursor (inverse) where one is drawn, the rest faint. By the drawing code
+    /// of 2.1.337, read from its bundle (MCR-539); no recorded screen.
+    #[cfg(unix)]
+    fn claude_suggests(text: &str, cursor: bool) -> String {
+        let (first, rest) = text.split_at(text.chars().next().map_or(0, char::len_utf8));
+        let drawn = if cursor { format!("\x1b[7m{first}\x1b[27m\x1b[2m{rest}\x1b[22m") } else { format!("\x1b[2m{text}\x1b[22m") };
+        claude_idle_screen().replace("\u{276f}\n", &format!("\u{276f} {drawn}\n"))
+    }
+
+    /// MCR-539 review 2, P1: a suggestion or a placeholder is no text in the
+    /// box. Work goes in, no mark is raised, and an answered prompt ends
+    #[cfg(unix)]
+    #[test]
+    fn claude_suggestion_is_an_empty_box() {
+        for (text, cursor) in [("run the tests", true), ("run the tests", false), ("Try \"fix lint errors\"", true), ("later", true), ("later", false)] {
+            let what = format!("{text:?}, cursor {cursor}");
+            let (dir, runner, h) = prompted_rig("claude");
+            lock(&h.shown).insert("p".into(), claude_suggests(text, cursor));
+            h.update(|s| {
+                s.add_task_for_test("p", "later");
+                s.tasks.values_mut().for_each(|t| t.created -= 20_000);
+            });
+            // The paste is drawn at the first look after it: that look, and no earlier one, gets the Enter
+            at_read(&h, 5, Box::new(|h| drop(lock(&h.shown).insert("p".into(), claude_screen_with("later")))));
+            h.pump("p");
+            assert!(lock(&h.on_screen).is_none(), "{what}: the same words as a suggestion are not the paste");
+            assert_eq!((typed_lines(&h, "p"), enters(&h), only_task(&h).0), (vec!["later".into()], 1, "working".into()), "{what}");
+            assert!(lock(&h.store).sessions["p"].attention.is_none(), "{what}");
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+
+            let (dir, runner, h) = prompted_rig("claude");
+            h.hook("p", "UserPromptSubmit", &json!({"session_id": PROMPTED}));
+            Opens::Own.ask(&h);
+            h.hook("p", "PostToolUse", &json!({"session_id": PROMPTED, "tool_name": "Bash"}));
+            h.hook("p", "Stop", &json!({"session_id": PROMPTED}));
+            lock(&h.shown).insert("p".into(), claude_suggests(text, cursor));
+            lock(&h.look_tried).clear();
+            h.look("p", "", Some(now_ms()));
+            let t = lock(&h.store).sessions["p"].clone();
+            assert!(prompt_mark(&t).is_none() && t.state != "waiting", "{what}: {}", t.state);
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// As if the box of `p` was first looked for, and not seen, `ms` earlier
+    #[cfg(unix)]
+    fn box_missing_for(h: &Harness, ms: u64) {
+        lock(&h.box_missing).get_mut("p").expect("a look did not see the box").since -= ms;
+    }
+
+    /// Claude Code's idle screen with these terminal bytes after the mark
+    #[cfg(unix)]
+    fn claude_draws(body: &str) -> String {
+        claude_idle_screen().replace("\u{276f}\n", &format!("\u{276f} {body}\n"))
+    }
+
+    /// MCR-539 review 2: what only looks like a suggestion. No task is typed,
+    /// no form of Enter goes in, and an answered prompt's mark stays
+    #[cfg(unix)]
+    #[test]
+    fn claude_text_and_dialogs_are_no_suggestion() {
+        let rule = "\u{2500}".repeat(80);
+        let faint = |text: &str| format!("\x1b[2m{text}\x1b[22m");
+        let hint = claude_suggests("run the tests", true);
+        let cases = [
+            ("an accepted suggestion", claude_draws("run the tests\x1b[7m \x1b[27m")),
+            ("typed text, its completion faint", claude_draws("run\x1b[7m \x1b[27m\x1b[2mthe tests\x1b[22m")),
+            ("one typed letter, its completion faint", claude_draws("r\x1b[7mu\x1b[27m\x1b[2mn the tests\x1b[22m")),
+            ("typed text under the cursor", claude_draws("\x1b[7mr\x1b[27mun the tests")),
+            ("one letter under the cursor", claude_draws("\x1b[7mr\x1b[27m")),
+            ("a faint part in typed text", claude_draws("\x1b[2mrun\x1b[22m the tests")),
+            ("dictated words, the cursor behind them", claude_draws("\x1b[2mrun the tests\x1b[22m\x1b[7m \x1b[27m")),
+            ("the marks' own characters", claude_draws("\u{e001}\u{e000}\u{e000}\x1b[0m")),
+            ("a second row of typed text", claude_draws(&format!("{}\n  and more", faint("run")))),
+            ("a screen faint as a whole", format!("\x1b[2m{}", claude_draws("run the tests"))),
+            ("faint rules", hint.replace(&rule, &faint(&rule))),
+            ("a faint upper rule", hint.replacen(&rule, &faint(&rule), 1)),
+            ("a faint mark", hint.replace('\u{276f}', &faint("\u{276f}"))),
+            ("a faint choice of a menu", claude_suggests("1. Yes", false)),
+            ("a subagent's view", claude_suggests("Message @reviewer\u{2026}", true)),
+            ("a message coming back", claude_suggests("Taking your message back\u{2026}", false)),
+            ("a menu below", hint.clone() + "\u{276f} 1. Yes\n"),
+            ("a question below", hint.clone() + "  one\n  two\n"),
+            ("no rule above", hint.replacen(&rule, "Search", 1)),
+            ("scrolled away", format!("{hint}{}", "\n".repeat(45))),
+        ];
+        for (what, screen) in cases {
+            let (dir, runner, h) = prompted_rig("claude");
+            let show = || drop(lock(&h.shown).insert("p".into(), screen.clone()));
+            show();
+            assert_eq!(h.composer_ready("p"), Some(false), "{what}");
+            h.update(|s| s.add_task_for_test("p", "later"));
+            h.pump("p");
+            for args in [json!({"input": "", "submit": true}), json!({"input": "\\r"}), json!({"input": "\\n"}), json!({"input": "\n"}), json!({"input": "\r"}), json!({"input": "more", "submit": true}), json!({"input": "more\r"})] {
+                let why = h.tool("terminal_write", &json!({"session": "p", "input": args["input"], "submit": args["submit"]})).unwrap_err();
+                assert_eq!(why, NO_COMPOSER_LINE, "{what}: {args}");
+            }
+            assert_eq!(only_task(&h), ("queued".into(), false), "{what}");
+            Opens::Own.ask(&h);
+            h.hook("p", "Stop", &json!({"session_id": PROMPTED}));
+            lock(&h.look_tried).clear();
+            h.look("p", "", Some(now_ms()));
+            assert!(prompt_mark(&lock(&h.store).sessions["p"]).is_some(), "{what}");
+            assert!(lock(&h.typed).as_ref().unwrap().is_empty(), "{what}");
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The same proof over the bytes a runner serves: what is on screen now,
+    /// at the runner's size, and not what scrolled away
+    #[cfg(unix)]
+    #[test]
+    fn claude_suggestion_is_proved_on_the_runners_screen() {
+        let hint = claude_suggests("run the tests", true).replace('\n', "\r\n");
+        for (bytes, ready) in [(hint.clone(), true), (format!("{}{hint}", "old\r\n".repeat(60)), true), (format!("{hint}{}", "new\r\n".repeat(20)), false), (claude_draws("run the tests").replace('\n', "\r\n"), false)] {
+            let dir = socket_test_dir("mcr-539-");
+            std::fs::create_dir_all(&dir).unwrap();
+            let row = json!({"id": "s", "cwd": "/tmp", "rows": 20, "cols": 100, "meta": {"profile": "claude"}});
+            let (_, server) = list_runner(&dir, Arc::new(Mutex::new(vec![row])), Box::leak(bytes.clone().into_bytes().into_boxed_slice()));
+            let h = Harness::open(&dir);
+            h.update(|s| drop(s.sessions.insert("s".into(), Tracked { profile: "claude".into(), state: "idle".into(), ..Tracked::default() })));
+            assert_eq!(h.composer_ready("s"), Some(ready), "{bytes:?}");
+            let _ = Client::connect(&dir.join("runner.sock")).and_then(|mut c| c.call(json!({"op": "stop-test"})));
+            server.join().unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// MCR-539 review 2, P2: an Enter goes onto the harness's own text only,
+    /// and only while nothing else came to the box since
+    #[cfg(unix)]
+    #[test]
+    fn claude_enter_goes_onto_the_harnesss_own_text_alone() {
+        type Then = fn(&Harness);
+        fn show(h: &Harness, screen: String) {
+            lock(&h.shown).insert("p".into(), screen);
+        }
+        fn raw(h: &Harness, input: &str) {
+            h.tool("terminal_write", &json!({"session": "p", "input": input})).unwrap();
+        }
+        let refused: [(&str, Then, &str); 7] = [
+            ("other words there", |h| show(h, claude_screen_with("their words")), NO_COMPOSER_LINE),
+            ("words added to it", |h| show(h, claude_screen_with("fix the test now")), NO_COMPOSER_LINE),
+            ("the same words, as a suggestion", |h| show(h, claude_suggests("fix the test", true)), NO_COMPOSER_LINE),
+            ("a menu", |h| show(h, "Select model\n\u{276f} 1. Opus\n  2. Sonnet".into()), NO_COMPOSER_LINE),
+            // The operator's line came and went: whose words stand there now is not known
+            ("the operator's line since", |h| for draft in [true, false] {
+                h.control(&json!({"op": "operator_draft", "id": "p", "draft": draft})).unwrap();
+            }, NO_COMPOSER_LINE),
+            // A key of the harness's own may have taken a completion, or deleted
+            ("a Tab since", |h| raw(h, "\t"), NO_COMPOSER_LINE),
+            ("the operator's line", |h| drop(h.control(&json!({"op": "operator_draft", "id": "p", "draft": true})).unwrap()), "unsent line"),
+        ];
+        // Each form of Enter meets each kind of refusal in the test above: here they take turns
+        let forms = [json!({"input": "", "submit": true}), json!({"input": "\\n"}), json!({"input": "\r"})];
+        for ((what, then, why), args) in refused.into_iter().zip(forms.iter().cycle()) {
+            let (dir, runner, h) = prompted_rig("claude");
+            raw(&h, "fix the test");
+            then(&h);
+            let before = lock(&h.typed).as_ref().unwrap().len();
+            let said = h.tool("terminal_write", &json!({"session": "p", "input": args["input"], "submit": args["submit"]})).unwrap_err();
+            assert!(said.contains(why), "{what}, {args}: {said}");
+            assert_eq!((enters(&h), lock(&h.typed).as_ref().unwrap().len()), (0, before), "{what}, {args}");
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        let (dir, runner, h) = prompted_rig("claude");
+        // The same box after another number of the operator's keys
+        raw(&h, "fix the test");
+        assert_eq!((h.own_text("p", None).as_deref(), h.own_text("p", Some(1))), (Some("fix the test"), None));
+        // Text in two writes is one text, a second Enter has none, and it is never saved
+        raw(&h, " now");
+        assert_eq!(h.own_text("p", None).as_deref(), Some("fix the test now"));
+        show(&h, claude_screen_with("fix the test now"));
+        raw(&h, "\\r");
+        assert_eq!((enters(&h), h.own_text("p", None)), (1, None));
+        // A permission prompt over the harness's text (D6)
+        raw(&h, "again");
+        Opens::Own.ask(&h);
+        for input in ["\r", "\\r"] {
+            assert!(h.tool("terminal_write", &json!({"session": "p", "input": input})).is_err());
+        }
+        assert_eq!(enters(&h), 1);
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-539 review 2, P3: one half-drawn frame alerts nobody, however old
+    /// the work is, and a wait behind a done report is told once while the
+    /// report stays
+    #[cfg(unix)]
+    #[test]
+    fn claude_wait_counts_from_the_first_look_and_is_told_behind_a_done_report() {
+        let (dir, runner, h) = prompted_rig("claude");
+        let half = claude_idle_screen().replace("\u{276f}\n", "");
+        h.update(|s| {
+            s.add_task_for_test("p", "later");
+            s.tasks.values_mut().for_each(|t| t.created -= 120_000);
+        });
+        lock(&h.shown).insert("p".into(), half.clone());
+        h.pump("p");
+        assert!(lock(&h.store).sessions["p"].attention.is_none());
+        // Two looks far apart are no one wait
+        box_missing_for(&h, 200_000);
+        lock(&h.box_missing).get_mut("p").unwrap().last -= 100_000;
+        h.pump("p");
+        assert!(lock(&h.store).sessions["p"].attention.is_none());
+        let done = Attention { kind: "notification".into(), text: "built".into(), since: 1, report: Some("done".into()), ..Attention::default() };
+        h.update(|s| s.sessions.get_mut("p").unwrap().attention = Some(done.clone()));
+        box_missing_for(&h, 20_000);
+        NOTIFIED.with(|n| n.borrow_mut().clear());
+        for _ in 0..3 {
+            h.pump("p");
+        }
+        assert_eq!(NOTIFIED.with(|n| n.borrow().clone()), [NO_COMPOSER_TASK]);
+        let mark = lock(&h.store).sessions["p"].attention.clone().unwrap();
+        assert_eq!((mark.report.as_deref(), mark.text.as_str()), (Some("done"), "built"));
+        // Seen once, a later wait is a new one
+        lock(&h.shown).insert("p".into(), claude_idle_screen());
+        assert!(h.composer_takes("p") && lock(&h.box_missing).is_empty());
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-539 review 2, P2: the Enter that `terminal_write` documents, in
+    /// each of its forms, sends what the harness typed there before
+    #[cfg(unix)]
+    #[test]
+    fn claude_takes_each_documented_enter_after_the_harnesss_own_text() {
+        for enter in [json!({"input": "", "submit": true}), json!({"input": "\\r"}), json!({"input": "\\n"}), json!({"input": "\n"}), json!({"input": "\r"})] {
+            for text in ["/compact", "fix the test", "1. Fix the test"] {
+                let (dir, runner, h) = prompted_rig("claude");
+                let write = |args: &Value| h.tool("terminal_write", &json!({"session": "p", "input": args["input"], "submit": args["submit"]}));
+                write(&json!({"input": text})).unwrap();
+                write(&enter).unwrap_or_else(|e| panic!("{text:?} then {enter}: {e}"));
+                let typed: Vec<String> = lock(&h.typed).as_ref().unwrap().iter().map(|(_, d)| d.clone()).collect();
+                assert_eq!(typed, [text, "\r"], "{enter}");
+                assert!(lock(&h.store).sessions["p"].unsent.is_none());
+                drop(h);
+                drop(runner);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
     }
 
     #[cfg(unix)]

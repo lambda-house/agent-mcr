@@ -1223,19 +1223,61 @@ fn claude_input_box(screen: &str) -> bool {
 /// rules, the first without the prompt mark, and the lines below it. None
 /// where another choice mark stands below: that is what an Enter would go to.
 fn claude_frame(screen: &str) -> Option<(Vec<&str>, Vec<&str>)> {
-    let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
-    let last = lines.iter().rposition(|l| !l.is_empty())?;
-    let lines = &lines[..=last];
+    let (lines, at, low) = claude_frame_at(screen)?;
+    let mut body = lines[at..low].to_vec();
+    body[0] = &body[0]['\u{276f}'.len_utf8()..];
+    Some((body, lines[low + 1..].to_vec()))
+}
+
+/// The screen's lines, and which of them are the prompt line and the lower rule of `claude_frame`
+fn claude_frame_at(screen: &str) -> Option<(Vec<&str>, usize, usize)> {
+    let mut lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
+    lines.truncate(lines.iter().rposition(|l| !l.is_empty())? + 1);
     let rule = |l: &str| l.chars().count() >= 20 && l.chars().all(|c| c == '\u{2500}');
     let low = lines.iter().rposition(|l| rule(l))?;
     let at = lines[..low].iter().rposition(|l| l.starts_with('\u{276f}'))?;
-    let below = lines[low + 1..].to_vec();
-    if at == 0 || !claude_named_rule(lines[at - 1]) || below.iter().any(|l| l.trim_start().starts_with('\u{276f}')) {
+    if at == 0 || !claude_named_rule(lines[at - 1]) || lines[low + 1..].iter().any(|l| l.trim_start().starts_with('\u{276f}')) {
         return None;
     }
-    let mut body = lines[at..low].to_vec();
-    body[0] = &body[0]['\u{276f}'.len_utf8()..];
-    Some((body, below))
+    Some((lines, at, low))
+}
+
+/// The words Claude Code itself drew into its empty input box (MCR-539): a
+/// suggestion or a placeholder. `plain` and `styled` are the same rows of one
+/// screen, `styled` with each faint cell as `FAINT_CELL` and each inverse one
+/// as `CURSOR_CELL`. By the drawing code of 2.1.337: all of it is faint, but
+/// for a first character under the cursor, and the rules and the mark are
+/// not. So normal text (typed, or a suggestion that was accepted), a faint
+/// completion after it, faint words with the cursor behind them (dictation)
+/// and a screen that is faint as a whole are none.
+fn claude_faint_text(plain: &str, styled: &str) -> Option<String> {
+    let (lines, at, low) = claude_frame_at(plain)?;
+    let styled: Vec<&str> = styled.lines().map(str::trim_end).collect();
+    if low - at > 8 || lines.len() - (low + 1) > 2 || !claude_named_rule(styled.get(at - 1)?) || styled.get(low)? != &lines[low] {
+        return None;
+    }
+    let body = styled[at].strip_prefix('\u{276f}')?.chars().chain(styled[at + 1..low].iter().flat_map(|l| l.chars()));
+    let mut cells = body.filter(|c| !c.is_whitespace()).peekable();
+    cells.next_if_eq(&crate::harness::CURSOR_CELL);
+    cells.peek()?;
+    cells.all(|c| c == crate::harness::FAINT_CELL).then(|| claude_frame(plain).map(|(body, _)| body.join("\n").trim().to_string()))?
+}
+
+/// Whether the box holds only what `claude_faint_text` proves, and takes a
+/// new message of this conversation: not a choice of a menu, not a
+/// subagent's view, nor a message about to come back into the box.
+pub(crate) fn claude_suggests(plain: &str, styled: &str) -> bool {
+    claude_faint_text(plain, styled).is_some_and(|text| !claude_choice(&text) && !text.starts_with("Message @") && !text.starts_with("Taking your message back"))
+}
+
+/// Whether `claude_paste_visible`'s words are not the paste but a suggestion of the same words.
+pub(crate) fn claude_only_faint(plain: &str, styled: &str) -> bool {
+    claude_faint_text(plain, styled).is_some()
+}
+
+/// Text that starts like a menu's choice: "1. Yes"
+fn claude_choice(text: &str) -> bool {
+    text.split_once(". ").is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
 }
 
 fn claude_named_rule(l: &str) -> bool {
@@ -1259,8 +1301,7 @@ fn claude_below(text: &str, below: &[&str]) -> bool {
 fn claude_input_box_with_text(screen: &str) -> bool {
     let Some((body, below)) = claude_frame(screen) else { return false };
     let text = body[0].trim();
-    let menu = text.split_once(". ").is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
-    !text.is_empty() && !menu && body.len() <= 8 && !body[1..].iter().any(|l| claude_named_rule(l)) && claude_below(text, &below)
+    !text.is_empty() && !claude_choice(text) && body.len() <= 8 && !body[1..].iter().any(|l| claude_named_rule(l)) && claude_below(text, &below)
 }
 
 /// After a paste into an empty box, whether Claude Code shows it there: the
