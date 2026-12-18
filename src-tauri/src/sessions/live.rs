@@ -127,8 +127,12 @@ impl Index {
             *item = Indexed::new(&path, provider);
             item.reset = true;
         }
-        self.counters.bytes_read +=
-            item.refresh(&path, self.database.as_mut(), &mut self.counters)?;
+        self.counters.bytes_read += item.refresh(
+            &path,
+            self.database.as_mut(),
+            &mut self.counters,
+            RefreshSource::Live,
+        )?;
         if item.dirty {
             self.checkpoint(&path)?;
             self.counters.checkpoints += 1;
@@ -603,6 +607,90 @@ mod tests {
     }
 
     #[test]
+    fn oversized_record_keeps_the_indexed_prefix_across_retries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("a.jsonl");
+        for text in ["first", "second"] {
+            append(
+                &path,
+                json!({"type":"user","sessionId":"a","message":{"content":text}}),
+            );
+        }
+        let offset = fs::metadata(&path).unwrap().len();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(offset + MAX_LINE + 1)
+            .unwrap();
+        let mut item = Indexed::new(&path, "claude");
+        let revision = item.session.live_revision.clone();
+        for source in [
+            RefreshSource::Discovery,
+            RefreshSource::Discovery,
+            RefreshSource::Live,
+        ] {
+            let error = loop {
+                match item.refresh(&path, None, &mut ScanCounters::default(), source) {
+                    // A scan can yield after a complete record.
+                    Ok(bytes) => assert!(bytes > 0),
+                    Err(error) => break error,
+                }
+            };
+            assert!(error.contains("16 MiB"));
+            assert_eq!(item.offset, offset);
+            assert_eq!(item.session.live_revision, revision);
+        }
+    }
+
+    #[test]
+    fn codex_live_detects_same_time_tail_rewrite_beyond_the_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let path = home.join(".codex/sessions/log.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        append(
+            &path,
+            json!({"type":"session_meta","payload":{"id":"a","cwd":"/repo","pad":"x".repeat(5000)}}),
+        );
+        append(
+            &path,
+            json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"c","output":"before"}}),
+        );
+        let cache = home.join("index.sqlite");
+        let mut index = Index::default();
+        index.open_cache(&cache).unwrap();
+        let first = index
+            .live_page(home, "codex", "a", Cursor::default())
+            .unwrap();
+        assert_eq!(first.events[0].text, "before");
+        let stamp = fs::metadata(&path).unwrap().modified().unwrap();
+        let updated = fs::read_to_string(&path)
+            .unwrap()
+            .replace("before", "second");
+        fs::write(&path, updated).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        let next = index
+            .live_page(home, "codex", "a", cursor(&first.revision, None, Some(1)))
+            .unwrap();
+        assert!(next.reset);
+        assert_eq!(next.events.len(), 1);
+        assert_eq!(next.events[0].text, "second");
+        drop(index);
+        let mut reopened = Index::default();
+        reopened.open_cache(&cache).unwrap();
+        let again = reopened
+            .live_page(home, "codex", "a", cursor(&next.revision, None, Some(1)))
+            .unwrap();
+        assert!(!again.reset && again.events.is_empty());
+    }
+
+    #[test]
     fn claude_pages_follow_only_the_selected_file_and_reset_on_replacement() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path();
@@ -665,10 +753,41 @@ mod tests {
         let fresh = read(&mut i, cursor(&rev, None, Some(last)));
         assert!(fresh.reset && !fresh.has_older);
         assert_eq!(fresh.events[0].text, "u999");
+        let stamp = fs::metadata(&path).unwrap().modified().unwrap();
         fs::write(&path, format!("{}\n", user(888))).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), stamp);
+        // An unchanged metadata scan skips even a mismatched anchor.
+        i.scan(home, None);
+        assert_eq!(i.files[&path].session.live_revision, fresh.revision);
         let next = read(&mut i, cursor(&fresh.revision, None, Some(1)));
         assert!(next.reset);
         assert_eq!(next.events[0].text, "u888");
+
+        // Discovery must verify the old prefix before indexing an apparent append.
+        fs::write(&path, format!("{}\n{}\n", user(777), user(666))).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        i.scan(home, None);
+        let grown = read(&mut i, cursor(&next.revision, None, Some(1)));
+        assert!(grown.reset);
+        assert_eq!(
+            grown
+                .events
+                .iter()
+                .map(|e| e.text.as_str())
+                .collect::<Vec<_>>(),
+            ["u777", "u666"]
+        );
         append(
             &path,
             json!({"type":"user","sessionId":"b","message":{"content":"other"}}),
