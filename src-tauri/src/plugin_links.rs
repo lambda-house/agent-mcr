@@ -495,7 +495,7 @@ pub struct ShellBuildRunner {
     timeout: Duration,
     #[cfg(unix)]
     env_cache: Mutex<EnvCache>,
-    #[cfg(test)]
+    #[cfg(all(unix, test))]
     fixed_env: Option<Vec<(String, String)>>,
 }
 
@@ -505,18 +505,17 @@ impl Default for ShellBuildRunner {
             timeout: BUILD_TIMEOUT,
             #[cfg(unix)]
             env_cache: Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(all(unix, test))]
             fixed_env: None,
         }
     }
 }
 
 impl ShellBuildRunner {
-    #[cfg(test)]
+    #[cfg(all(unix, test))]
     pub fn with_test_config(timeout: Duration, fixed_env: Vec<(String, String)>) -> Self {
         Self {
             timeout,
-            #[cfg(unix)]
             env_cache: Mutex::new(None),
             fixed_env: Some(fixed_env),
         }

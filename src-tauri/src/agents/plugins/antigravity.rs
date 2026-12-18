@@ -20,6 +20,7 @@ pub const SETTINGS_FILE: &str = "antigravity-settings.json";
 
 /// Characters Antigravity's `write_file(...)` glob syntax could read as more
 /// than a directory path.
+#[cfg(any(unix, test))]
 pub const AGY_RULE_REFUSED: &[char] = &['"', '\'', '\\', '*', '?', '[', ']', '{', '}', '(', ')'];
 
 /// Antigravity (`agy`, MCR-319): hooks from first prompt via the `agent-mcr`
