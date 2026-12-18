@@ -1,3 +1,4 @@
+import { useIncidentState } from '../../utils/incidents';
 import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Button } from '@lambda-house/ui';
@@ -16,7 +17,7 @@ export default function UnitsView() {
 
 function Editor() {
   const [preset, setPreset] = useState<Preset>();
-  const [error, setError] = useState('');
+  const [error, setError] = useIncidentState('units.read.failed', '');
   const [attempt, retry] = useState(0);
   useEffect(() => {
     let current = true;

@@ -1,3 +1,4 @@
+import { incident } from '../utils/incidents';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { BarChart3 } from 'lucide-react';
@@ -34,7 +35,7 @@ export function AppCountersList({ active }: { active: boolean }) {
         if (text === shown.current) return;
         shown.current = text;
         setApp(c);
-      }).catch(e => { if (live) setNote(err(e)); });
+      }).catch(e => { if (live) setNote(incident('usage.read.failed', err(e))); });
     };
     load();
     const timer = setInterval(load, 10_000);

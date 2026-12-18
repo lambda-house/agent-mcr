@@ -1,3 +1,4 @@
+import { incident, useVisibleIncident } from '../utils/incidents';
 import { useEffect, useMemo, useState } from 'react';
 import { ArrowRight, ExternalLink, Inbox, MessageSquareShare, PlugZap, RefreshCw, Send } from 'lucide-react';
 import { create } from 'zustand';
@@ -48,7 +49,7 @@ const show = (s: SlackStatus | null) => {
 };
 
 export async function refreshSlack(): Promise<void> {
-  const failed = (e: unknown) => useSlack.setState({ error: err(e) });
+  const failed = (e: unknown) => useSlack.setState({ error: incident('slack.update.failed', err(e)) });
   const version = ++statusVersion;
   await Promise.all([
     slackApi.status().then(s => { if (!changing && version === statusVersion) show(s); }).catch(failed),
@@ -61,7 +62,7 @@ function run(work: () => Promise<SlackStatus | null>) {
   if (changing) return;
   changing = true;
   useSlack.setState({ busy: true, error: '' });
-  work().then(show).catch(e => useSlack.setState({ error: err(e) })).finally(() => {
+  work().then(show).catch(e => useSlack.setState({ error: incident('slack.update.failed', err(e)) })).finally(() => {
     statusVersion++;
     changing = false;
     useSlack.setState({ busy: false });
@@ -151,7 +152,7 @@ export function SlackWaitingPanel() {
 export function SlackPostsPanel() {
   const status = useSlack(s => s.status);
   const earlier = useMemo(() => (status?.posts ?? []).filter(p => p.state !== 'waiting').slice(0, 30), [status]);
-  const openLink = (url: string) => { void import('@tauri-apps/api/core').then(({ invoke }) => invoke('open_external', { url })).catch(e => useSlack.setState({ error: err(e) })); };
+  const openLink = (url: string) => { void import('@tauri-apps/api/core').then(({ invoke }) => invoke('open_external', { url })).catch(e => useSlack.setState({ error: incident('slack.update.failed', err(e)) })); };
   return <SlackPane label="Posts" title="Posts" about="What sessions asked to post, newest first">
     {() => <>
       {!earlier.length && <p className="hs-empty">No posts yet.</p>}
@@ -242,6 +243,8 @@ export function SlackConnectionPanel() {
   const live = useMemo(() => hosted.filter(h => !h.exit), [hosted]);
   const channels = useMemo(() => [...status?.channels ?? []].sort((a, b) => Number(b.member) - Number(a.member) || a.name.localeCompare(b.name)), [status]);
   const c = status?.connection;
+  useVisibleIncident('slack.scopes.missing', (c?.missingScopes?.length ?? 0) > 0);
+  useVisibleIncident('slack.store.failed', !!status?.storeError);
   return <SlackPane label="Connection" title="Connection" about={c ? `${c.team} · bot ${c.botName}` : 'Not connected'}>
     {status => {
       const counts = status.counts;

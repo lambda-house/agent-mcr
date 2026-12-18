@@ -1,3 +1,4 @@
+import { incident } from '../utils/incidents';
 import React, { useEffect, useState } from 'react';
 import { Bot, FlaskConical, Info, Link2, Server, SquareTerminal, Terminal, Users } from 'lucide-react';
 import { Button, SettingRow } from '@lambda-house/ui';
@@ -40,7 +41,7 @@ const About: React.FC = () => {
     harnessApi.status().then(s => startUpdate(offer, s.home)).then(id => {
       useStore.getState().setSettingsOpen(false);
       useSessionsView.getState().openLive(id);
-    }).catch(e => { setSaid(String(e)); setStarting(false); });
+    }).catch(e => { setSaid(incident('updates.check.failed', String(e))); setStarting(false); });
   };
   useEffect(() => { getAppVersion().then(setVersion).catch(() => {}); }, []);
   const check = () => {
@@ -50,7 +51,7 @@ const About: React.FC = () => {
       if (found.via === null) setSaid('Homebrew did not install this copy of Agent MCR, so it is not updated from here: download a new version from the releases page.');
       else if (!found.newer) setSaid(`Agent MCR ${found.running} is the newest Homebrew has (${found.latest}).${found.updateFailed ? ` Homebrew could not update every tap: ${found.updateFailed}` : ''}`);
       else { setOffer(found); window.dispatchEvent(new CustomEvent(UPDATE_FOUND, { detail: found })); }
-    }).catch(e => setSaid(String(e))).finally(() => setChecking(false));
+    }).catch(e => setSaid(incident('updates.check.failed', String(e)))).finally(() => setChecking(false));
   };
   return (
     <SettingsSection title="About">

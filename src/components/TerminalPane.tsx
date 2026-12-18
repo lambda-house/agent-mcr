@@ -1,3 +1,4 @@
+import { incident } from '../utils/incidents';
 import { useEffect, useRef, useState } from 'react';
 import { ConfirmDialog, Menu } from '@lambda-house/ui';
 import { Terminal, type IDecoration, type IMarker } from '@xterm/xterm';
@@ -221,7 +222,7 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
   // An http(s) address in the output opens in the browser. One that may not go
   // where it looks (utils/terminalLinks.ts) is asked about first
   const [link, setLink] = useState<WebTarget | null>(null);
-  const browse = (href: string) => { openExternal(href).catch(e => say(err(e))); };
+  const browse = (href: string) => { openExternal(href).catch(e => say(incident('terminal.connection.failed', err(e), id))); };
   const openWeb = (url: string, shown?: string) => {
     const target = webTarget(url, shown);
     if (!target) return;
@@ -238,7 +239,7 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
   newLine.current = newLineOnShiftEnter;
   const takeFocus = useRef(focusOnMount);
   takeFocus.current = focusOnMount;
-  const copyText = (text: string) => { harnessApi.copyText(text).catch(e => setNotice(err(e))); };
+  const copyText = (text: string) => { harnessApi.copyText(text).catch(e => setNotice(incident('terminal.connection.failed', err(e), id))); };
 
   useEffect(() => () => {
     if (pendingEnter.current?.id === id) pendingEnter.current = null;
@@ -489,10 +490,10 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
       if (data === '\r') {
         // This Enter belonged to the lost keys. The next one can submit again.
         inputLost.current = false;
-        setNotice(ENTER_DROPPED_NOTICE);
+        setNotice(incident('terminal.enter.dropped', ENTER_DROPPED_NOTICE, id));
       } else {
         loseInput();
-        setNotice(INPUT_DROPPED_NOTICE);
+        setNotice(incident('terminal.input.dropped', INPUT_DROPPED_NOTICE, id));
       }
     };
     const flushInput = async () => {
@@ -525,7 +526,7 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
                 continue;
               }
             }
-            setNotice(message);
+            setNotice(incident('terminal.input.failed', message, id));
           }
         }
       } finally {
@@ -576,7 +577,7 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
       },
       error: e => {
         if (pendingEnter.current?.id === id) pendingEnter.current = null;
-        setNotice(err(e));
+        setNotice(incident('terminal.connection.failed', err(e), id));
       },
     });
     if (!transferred) view.open(id, offset);
@@ -602,7 +603,7 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
       image.arrayBuffer()
         .then(bytes => harnessApi.saveImage(id, bytes))
         .then(path => t.paste(`${shellQuote(path)} `))
-        .catch(error => setNotice(`Image paste failed: ${err(error)}`));
+        .catch(error => setNotice(incident('terminal.paste.failed', `Image paste failed: ${err(error)}`, id)));
     };
     // Capture phase: before xterm's own textarea handler pastes nothing
     element.addEventListener('paste', onPaste, true);

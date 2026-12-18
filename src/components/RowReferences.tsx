@@ -1,3 +1,4 @@
+import { useIncidentState } from '../utils/incidents';
 import { explicitWork, workUrl } from '../utils/work';
 import { useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -77,7 +78,7 @@ export function rowReferences(h: Hosted, rules: ReferenceRules): RowReference[] 
  */
 export function ReferenceLink({ text, url, className = 'hs-row-ref' }: { text: string; url: string; className?: string }) {
   const [ask, setAsk] = useState<WebTarget | null>(null);
-  const [failed, setFailed] = useState('');
+  const [failed, setFailed] = useIncidentState('links.open.failed', '');
   const browse = (href: string) => { setFailed(''); openExternal(href).catch(e => setFailed(String(e))); };
   return <>
     <button type="button" className={className} title={url} onClick={e => {

@@ -1,3 +1,4 @@
+import { incident, useIncidentState } from '../utils/incidents';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, ArrowLeft, Bot, Brain, RotateCw } from 'lucide-react';
 import { Button } from '@lambda-house/ui';
@@ -187,7 +188,7 @@ function DocumentView({ entry, folder, listed, open, back }: {
 }) {
   const reader = useReaderContext();
   const [content, setContent] = useState<string | null>(null);
-  const [error, setError] = useState('');
+  const [error, setError] = useIncidentState('documents.read.failed', '');
   const [note, setNote] = useState('');
 
   // Read again when the scan says it changed on disk (an agent just wrote it)
@@ -215,7 +216,7 @@ function DocumentView({ entry, folder, listed, open, back }: {
       return;
     }
     if (/^(https?|mailto):/i.test(href)) {
-      try { await reader.host.openExternal(href); } catch (error) { setNote(`Could not open ${href}: ${err(error)}`); }
+      try { await reader.host.openExternal(href); } catch (error) { setNote(`Could not open ${href}: ${incident('documents.open.failed', err(error))}`); }
       return;
     }
     if (/^[a-z][a-z0-9+.-]*:/i.test(href) && !/^file:/i.test(href) && !/^[A-Za-z]:[\\/]/.test(href)) return;

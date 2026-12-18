@@ -1,3 +1,4 @@
+import { incident, useIncidentState, useVisibleIncident } from '../utils/incidents';
 import { basename as base, isAbsolutePath } from '../utils/paths';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 import { ArrowLeft, ArrowRight, Brain, Check, ChevronDown, ChevronRight, Copy, CornerDownRight, Eraser, Eye, EyeOff, Folder, FolderOpen, FolderPlus, GitCompare, History, IdCard, Link2, ListTree, MoreHorizontal, Network, Palette, Play, Plus, Radar, RotateCw, Search, Settings, ShieldCheck, ShieldOff, SquareDashed, Terminal, Unlink, X } from 'lucide-react';
@@ -351,7 +352,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
   // The hosted conversations' titles come with their figures, every ten seconds; the index's (for earlier
   // sessions) with the Sessions workspace's snapshot, which it reads seldom while Live is shown (MCR-139)
   const titles = useMemo(() => ({ ...indexTitles, ...Object.fromEntries(Object.values(metrics).filter(s => !s.parentId).map(s => [s.id, formatSessionTitle(s)])) }), [indexTitles, metrics]);
-  const [error, setError] = useState('');
+  const [error, setError, showRecordedError] = useIncidentState('live.action.failed', '');
   const [selected, setSelected] = useState('');
   const [opened, setOpened] = useState<string[]>([]);
   // Live's layout (the list, the panes sessions open in, any panel) and the pane a session opens in, kept per viewer
@@ -441,7 +442,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
   const [branch, setBranch] = useState('');
   const [branchBase, setBranchBase] = useState('');
   /** Why the last start on a branch was refused: kept in the dialog, which stays open, while the list's own error line goes with the next poll */
-  const [branchError, setBranchError] = useState('');
+  const [branchError, setBranchError] = useIncidentState('live.branch.failed', '');
   useEffect(() => { if (newAgentOpen) { setOnBranch(false); setBranch(''); setBranchBase(''); setBranchError(''); } }, [newAgentOpen]);
   /** What became of a session's managed worktree at its forget (MCR-233): kept by Close session and why, held by a session that ended on its own, or why a close was refused. Until another session is chosen */
   const [worktreeNote, setWorktreeNote] = useState('');
@@ -506,7 +507,8 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
   const listRead = useRef(false);
   const [listed, setListed] = useState(false);
   // Why the last read of the list failed, until the next good one. Apart from `error`, which any action of the page writes
-  const [listError, setListError] = useState('');
+  useVisibleIncident('live.store.failed', !!status?.storeNotice);
+  const [listError, setListError] = useIncidentState('live.list.service', '');
   const listStamp = useRef('');
   const listRequest = useRef(0);
   const listShown = useRef(0);
@@ -540,9 +542,9 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
       }
       lookForAgents();
     }).catch(e => { if (!mounted.current) return; if (notAllowed(e)) closed(); else {
-      setError(err(e));
+      showRecordedError(err(e));
       // Without a status the list is not even asked for: its first read failed too
-      if (!statusNow.current) setListError(err(e));
+      if (!statusNow.current) setListError(err(e)); else incident('live.list.service', true);
     } });
   }, [closed, lookForAgents]);
   const refresh = useCallback(async function refreshList() {
@@ -572,7 +574,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
     } catch (e) {
       if (!mounted.current || request <= listShown.current) return;
       listShown.current = request;
-      if (notAllowed(e)) closed(); else { setError(err(e)); setListError(err(e)); }
+      if (notAllowed(e)) closed(); else { showRecordedError(err(e)); setListError(err(e)); }
     }
   }, [closed]);
 
@@ -598,7 +600,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
   // read is tried once more after `EARLIER_RETRY_MS`. The row and the error line never show together.
   const resumableRequest = useRef(0);
   const [resumableRefused, setResumableRefused] = useState(false);
-  const [earlierError, setEarlierError] = useState('');
+  const [earlierError, setEarlierError] = useIncidentState('live.earlier.failed', '');
   const loadResumable = useCallback(() => {
     const read = (retry: boolean) => {
       const request = ++resumableRequest.current;
@@ -936,7 +938,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
       setResume(''); setNewAgentOpen(false); setMissing(null); await refresh(); select(h.id); loadResumable();
       pluginRegistry.emitEvent('session:started', { id: h.id, profile: p, cwd: h.cwd });
     }
-    catch (e) { setError(err(e)); if (onto) setBranchError(err(e)); if (e instanceof AgentMissing) throw e; }
+    catch (e) { if (onto) { showRecordedError(err(e)); setBranchError(err(e)); } else setError(err(e)); if (e instanceof AgentMissing) throw e; }
     finally { setStarting(false); }
   };
   // The install panel of a start that found its agent missing (MCR-281), over the focused pane
@@ -1107,7 +1109,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
         if (note && mounted.current) setWorktreeNote(note);
         return refresh();
       // A close that was refused for its worktree stays on screen through the reads of the list: the session is still listed, to close again
-      }).catch(e => { closedOnForget.current.delete(id); if (byClose && holds) { if (mounted.current) setWorktreeNote(`${err(e)}${endedExecutor(h) ? ' (the session is under Ended executors)' : ''}`); } else setError(err(e)); });
+      }).catch(e => { closedOnForget.current.delete(id); if (byClose && holds) { if (mounted.current) setWorktreeNote(`${incident('live.worktree.failed', err(e), id)}${endedExecutor(h) ? ' (the session is under Ended executors)' : ''}`); } else setError(err(e)); });
     }
   }, [refresh]);
   const close = (h: Hosted) => {

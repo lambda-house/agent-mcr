@@ -1,3 +1,4 @@
+import { useIncidentState } from '../utils/incidents';
 import { createContext, memo, useContext, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type SyntheticEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { MessagesSquare, SquareTerminal, TriangleAlert } from 'lucide-react';
@@ -440,7 +441,7 @@ export function LiveSession({ session, granted, offered = true, enableConversati
   const key = identity && JSON.stringify(identity);
   const terminalHost = useRef<HTMLDivElement>(null);
   const [selected, select] = useState<string | null>(null);
-  const [error, setError] = useState(false);
+  const [error, setError] = useIncidentState('conversation.read.failed', false, session.id);
   const [hidden, setHidden] = useState(document.hidden);
   useLayoutEffect(() => {
     const visibility = () => setHidden(document.hidden);

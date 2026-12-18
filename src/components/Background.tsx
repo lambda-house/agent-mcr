@@ -1,3 +1,4 @@
+import { useIncidentState } from '../utils/incidents';
 import { useEffect, useState } from 'react';
 import { PLATFORM } from '../utils/platform';
 import { SESSIONS_MOVED, harnessApi, type Background, type BackgroundUnit, type ServiceUpdate } from '../utils/harness';
@@ -12,7 +13,7 @@ const err = (e: unknown) => e instanceof Error ? e.message : String(e);
  * card instead (`Welcome.tsx`, MCR-251 S2).
  */
 export function BackgroundGate({ onAllowed }: { onAllowed: () => void }) {
-  const [error, setError] = useState('');
+  const [error, setError] = useIncidentState('settings.background.failed', '');
   const [asking, setAsking] = useState(false);
   const allow = () => {
     setAsking(true);
@@ -68,7 +69,7 @@ export function serviceLine(update: ServiceUpdate | null | undefined): string | 
  */
 export function BackgroundPanel({ onStopped }: { onStopped: () => void }) {
   const [background, setBackground] = useState<Background | null>(null);
-  const [error, setError] = useState('');
+  const [error, setError] = useIncidentState('settings.runner.failed', '');
   const [busy, setBusy] = useState(false);
   useEffect(() => {
     let live = true;

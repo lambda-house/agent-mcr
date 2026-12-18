@@ -1,3 +1,4 @@
+import { useIncidentState } from '../utils/incidents';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Button } from '@lambda-house/ui';
 import { PLATFORM } from '../utils/platform';
@@ -201,7 +202,7 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
     return () => window.removeEventListener(AGENTS_CHECKED, took);
   }, [take]);
 
-  const [error, setError] = useState('');
+  const [error, setError] = useIncidentState('welcome.setup.failed', '');
   const [asking, setAsking] = useState(false);
   // The person allowed in this card just now: the notification line shows in step 2
   const [allowedNow, setAllowedNow] = useState(false);
@@ -391,7 +392,7 @@ export function EarlierOffer({ refused, granted, error }: {
     if (granted && offer === undefined) setLiveList(prefs => ({ ...prefs, earlierOffer: 'granted' }));
   }, [granted, offer, setLiveList]);
   const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState('');
+  const [failed, setFailed] = useIncidentState('welcome.earlier.failed', '');
   const grant = async () => {
     setBusy(true); setFailed('');
     try {

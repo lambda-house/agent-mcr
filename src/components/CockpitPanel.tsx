@@ -1,3 +1,4 @@
+import { incident, useIncidentState } from '../utils/incidents';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { Button, ConfirmDialog, keepSame } from '@lambda-house/ui';
@@ -127,7 +128,7 @@ function RefList({ refs, by, id, updated, on, hosted, from, label }: { refs: { t
         if (done.link) setLink({ link: done.link, index, text, written: !!done.written, question: done.question });
         if (done.opened) setSaid({ text: `Opened ${done.opened} in your browser.`, bad: false });
       })
-      .catch(e => { if (alive.current) setSaid({ text: String(e), bad: true }); })
+      .catch(e => { if (alive.current) setSaid({ text: incident('cockpit.action.failed', String(e)), bad: true }); })
       .finally(() => { if (alive.current) setBusy(false); });
   };
   return (
@@ -212,7 +213,7 @@ export function ActionRow({ action: a, cockpit, hosted, label, onSession, onPlac
         if (done.opened) setSaid({ text: `Opened ${done.opened} in your browser.`, bad: false });
         if (done.copied) setSaid({ text: 'Copied. Nothing was run.', bad: false });
       })
-      .catch(e => { if (alive.current) setSaid({ text: String(e), bad: true }); })
+      .catch(e => { if (alive.current) setSaid({ text: incident('cockpit.action.failed', String(e)), bad: true }); })
       .finally(() => { if (alive.current) setBusy(false); });
   };
   const clearHold = () => {
@@ -220,7 +221,7 @@ export function ActionRow({ action: a, cockpit, hosted, label, onSession, onPlac
     setBusy(true); setSaid(null);
     harnessApi.clearDraft(a.where.session, heldSince)
       .then(() => { if (alive.current) setSaid({ text: 'Hold cleared.', bad: false }); })
-      .catch(e => { if (alive.current) setSaid({ text: String(e), bad: true }); })
+      .catch(e => { if (alive.current) setSaid({ text: incident('cockpit.action.failed', String(e)), bad: true }); })
       .finally(() => { if (alive.current) setBusy(false); });
   };
   // A risk the publisher declared adds caution. "reversible" is its claim and is not repeated as a comfort
@@ -465,7 +466,7 @@ export interface CockpitRead {
 export function useCockpit(active: boolean, shown = true, session?: string, quickWhen: (c: Cockpit | null) => boolean = () => true, also: { quick?: boolean; marks?: string } = {}): CockpitRead {
   const closedKey = session ? BOARD_CLOSED_KEY : CLOSED_KEY;
   const [cockpit, setCockpit] = useState<Cockpit | null>(null);
-  const [error, setError] = useState('');
+  const [error, setError] = useIncidentState('cockpit.read.failed', '');
   const [closed, setClosed] = useState(() => stored(closedKey) === '1');
   const quick = !!also.quick || (shown && !closed && quickWhen(cockpit));
   const reader = useRef<{ load: () => void; changed: () => void } | null>(null);

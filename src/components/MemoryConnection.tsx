@@ -1,3 +1,4 @@
+import { useIncidentState } from '../utils/incidents';
 import { useState } from 'react';
 import { Notice, SettingRow } from '@lambda-house/ui';
 import { canUnlockStore, MEMORY_ADDRESS_EXAMPLE, memoryAddressOk, memoryStateLine, secretStoreName, vaultApi, type MemoryStatus } from '../utils/harness';
@@ -42,7 +43,7 @@ export default function MemoryConnection() {
   const name = useNameField(status);
   const address = useAddressField(status);
   const [unlocking, setUnlocking] = useState(false);
-  const [unlockError, setUnlockError] = useState('');
+  const [unlockError, setUnlockError] = useIncidentState('memory.unlock.failed', '');
   /** The problem the keyring was unlocked for: a later one offers the unlock again */
   const [unlockedFor, setUnlockedFor] = useState<number | null>(null);
   // The keyring asks for its password itself; the problem stays until a call reads the sign-in again

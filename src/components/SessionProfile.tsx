@@ -1,3 +1,4 @@
+import { incident } from '../utils/incidents';
 import { useEffect, useState } from 'react';
 import { harnessApi, launchProfile, type Hosted, type PinnedProfile } from '../utils/harness';
 import { agentLabel } from '../utils/agents';
@@ -25,7 +26,7 @@ export default function SessionProfile({ session, active, all }: {
     const id = session.id;
     Promise.resolve().then(() => harnessApi.launchProfile(id)).then(
       value => { if (live) setPin({ key, value: value ?? null }); },
-      e => { if (live) setPin({ key, value: e instanceof Error ? e : new Error(String(e)) }); });
+      e => { if (live) setPin({ key, value: incident('profile.read.failed', e instanceof Error ? e : new Error(String(e)), id) }); });
     return () => { live = false; };
   }, [key, session.id]);
   const p = launchProfile(session, pin?.key === key ? pin.value : undefined);

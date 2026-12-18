@@ -1,3 +1,4 @@
+import { startIncidentLog } from './utils/incidents';
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App';
@@ -20,6 +21,8 @@ import '@lambda-house/agents/agents.css';
 import './styles/index.css';
 import { watchWindowActivity } from './utils/motion';
 import { loadAgents } from './utils/agents';
+
+if ('__TAURI_INTERNALS__' in window) startIncidentLog();
 
 // Apply the persisted theme before the first paint (no dark flash in light
 // mode), and follow later changes
