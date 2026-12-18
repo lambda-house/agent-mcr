@@ -1,7 +1,7 @@
 //! A Unit owns its sessions, including validators outside the lead's executor tree.
 //! An idle session has no implied expiry. Only its final report releases it.
 use super::SERIAL;
-use crate::harness::{Harness, Store, ENDED};
+use crate::harness::{Harness, Process, Store, ENDED};
 use crate::runner::{lock, now_ms};
 use serde_json::{json, Value};
 
@@ -52,13 +52,41 @@ impl Store {
     }
 }
 
-fn matches_member(rows: &[Value], id: &str, run: &str, member: &str) -> bool {
+// A missing table, a stale PID, or an unreadable descendant cannot prove
+// that the member is quiet. Require a fresh sample even if Live cached [].
+fn readable(command: &str) -> bool {
+    // When arguments cannot be read, ps can show only (name) or [name].
+    !command.trim().is_empty() && !command.trim_start().starts_with(['(', '['])
+}
+
+fn quiet_tree(table: &[Process], root: i32) -> bool {
+    if root <= 0 || !table.iter().any(|p| p.pid == root && readable(&p.command)) {
+        return false;
+    }
+    let mut seen = std::collections::BTreeSet::from([root]);
+    let mut pending = vec![root];
+    while let Some(parent) = pending.pop() {
+        for child in table.iter().filter(|p| p.parent == parent) {
+            if !seen.insert(child.pid)
+                || !readable(&child.command)
+                || crate::harness::shell_kind(child.command.trim_start().trim_start_matches('-')).is_some()
+            {
+                return false;
+            }
+            pending.push(child.pid);
+        }
+    }
+    true
+}
+
+fn matches_member(rows: &[Value], id: &str, run: &str, member: &str, processes: impl Fn() -> Vec<Process>) -> bool {
     rows.iter().any(|row| {
         row["id"] == id
             && row["exit"].is_null()
             && row["meta"]["unitRun"] == run
             && row["meta"]["unitMember"] == member
-            && !row["shells"].as_array().is_some_and(|list| !list.is_empty())
+            && row["shells"].as_array().is_some_and(Vec::is_empty)
+            && row["pid"].as_i64().and_then(|pid| i32::try_from(pid).ok()).is_some_and(|pid| quiet_tree(&processes(), pid))
             && !row["subagents"]
                 .as_array()
                 .is_some_and(|list| list.iter().any(|a| a["finished"] != true))
@@ -74,6 +102,10 @@ impl Harness {
     }
 
     pub(super) fn close_units_at(&self, now: u64) {
+        self.close_units_with(now, crate::harness::process_table);
+    }
+
+    pub(super) fn close_units_with(&self, now: u64, processes: impl Fn() -> Vec<Process>) {
         let candidates: Vec<_> = {
             let store = lock(&self.store);
             store
@@ -99,7 +131,7 @@ impl Harness {
         };
         for (id, run, member, report) in candidates {
             let Ok(rows) = self.session_rows(false) else { return };
-            if !matches_member(&rows, &id, &run, &member) {
+            if !matches_member(&rows, &id, &run, &member, &processes) {
                 continue;
             }
             // The first cached subagent list may still be empty after a service restart.
@@ -181,6 +213,29 @@ impl Harness {
 mod tests {
     use super::*;
     use crate::harness::{Message, Tracked, Wait};
+
+    #[test]
+    fn a_missing_or_incomplete_process_list_never_authorizes_cleanup() {
+        let row = json!({"id":"ex","meta":{"unitRun":"r","unitMember":"engineer"},"pid":10,"shells":[]});
+        let process = |pid, parent, command: &str| Process { pid, parent, command: command.into(), ..Default::default() };
+        let root = process(10, 1, "claude");
+        let matches = |row: &Value, table: &[Process]| matches_member(std::slice::from_ref(row), "ex", "r", "engineer", || table.to_vec());
+        assert!(!matches(&row, &[]));
+        assert!(!matches(&row, &[process(11, 1, "other")]));
+        let table = std::slice::from_ref(&root);
+        assert!(matches(&row, table));
+        for key in ["shells", "pid"] {
+            let mut missing = row.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            assert!(!matches(&missing, table));
+        }
+        let mut busy = row.clone();
+        busy["shells"] = json!([{}]);
+        assert!(!matches(&busy, table));
+        for cmd in ["", "(bash)", "[bash]", "-zsh", "/bin/sh -c build", "cmd.exe /c build", "pwsh.exe"] {
+            assert!(!matches(&row, &[root.clone(), process(11, 10, "helper"), process(12, 11, cmd)]));
+        }
+    }
 
     fn handoff(s: &mut Store, id: &str, role: &str) {
         s.sessions.insert(

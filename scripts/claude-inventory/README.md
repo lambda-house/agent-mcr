@@ -12,6 +12,11 @@ directory. Compare several launches and check pending server counts. A server
 that loads late can shift its overhead to a later request. Check that the task
 still succeeds and the required skills and tools remain available separately.
 
+Before the first main request, `deferred` counts all added tool names and
+`mcp_instruction_chars` sums all added instruction blocks across deltas.
+Repeated additions count again. `pending_servers` uses the last reported
+list, including an empty one. First input comes directly from token usage.
+
 Output is a tab-separated table of counts with one numbered column per file.
 No network, SDK or model is involved. Keep the transcripts private. Paths,
 names and content are omitted from results and error messages.

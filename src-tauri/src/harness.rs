@@ -977,6 +977,7 @@ fn clock_seconds(text: &str) -> f64 {
 #[cfg(unix)]
 pub fn process_table() -> Vec<Process> {
     let Ok(out) = std::process::Command::new("ps").args(["-axo", "pid=,ppid=,etime=,time=,state=,command="]).output() else { return Vec::new() };
+    if !out.status.success() { return Vec::new() }
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|line| {
@@ -7758,13 +7759,7 @@ impl Harness {
             None => None,
         };
         if let Some(conversation) = resume {
-            let store = lock(&self.store);
-            if store.unit_conversations.contains(&crate::profiles::digest(conversation.as_bytes()))
-                || store.sessions.values().any(|t| t.unit_run.is_some() && t.conversations().iter().any(|c| c == conversation))
-                || store.ended.values().any(|e| e.unit_run.is_some() && e.conversations.iter().any(|c| c == conversation))
-            {
-                return Err("A Unit conversation cannot resume outside its run".into());
-            }
+            self.check_unit_resume(conversation, None)?;
         }
         let (found, resumed_on) = match resume {
             Some(id) => {
@@ -7853,6 +7848,9 @@ impl Harness {
         };
         let original_dir = worktree.is_none().then(existing_dir).transpose()?;
         let sessions = self.session_rows(false)?;
+        if let Some(conversation) = resume.filter(|_| replacing.is_none() && fork_of.is_none()) {
+            self.check_unit_resume(conversation, Some((&sessions, &profile)))?;
+        }
         let live = sessions.iter().filter(|s| s["exit"].is_null());
         let mut other_live = live.clone().filter(|s| replacing.is_none_or(|id| s["id"] != id));
         if other_live.clone().count() >= MAX_LIVE {
@@ -8350,6 +8348,7 @@ impl Harness {
             made.still_named().map_err(|e| format!("Codex's temporary folder changed before its launch: {e}"))?;
         }
         if let Origin::Unit(sent) = origin {
+            self.reserve_unit_conversation(agent_session.as_deref())?;
             self.check_unit_spawn(req, &declared.under)?;
             meta["unitRun"] = req["unitRun"].clone();
             meta["unitMember"] = req["role"].clone();
@@ -11898,7 +11897,12 @@ impl Harness {
                                         (t.placed, t.unsent) = (None, None);
                                     }
                                     (t.draft, t.typed, t.held_told) = (true, now_ms(), false);
-                                    (t.draft_generation, t.draft_word) = (owner, word);
+                                    // The answer came first, even if the new line and the mark
+                                    // share a millisecond. Don't let answered() take a second key
+                                    // for the answer, or the line reported with an Enter (MCR-642).
+                                    let after_answer = asks(t) && (enter || !at_prompt);
+                                    let line = if after_answer && word == DraftWord::One { DraftWord::More } else { word };
+                                    (t.draft_generation, t.draft_word) = (owner, line);
                                 } else if may_clear(t) {
                                     clear_draft(t, now_ms());
                                     lock(&self.draft_words).remove(id);
@@ -16477,6 +16481,12 @@ mod tests {
     /// `codex_root_runner` whose sessions show their exit only `late` after the signal, as an agent that saves its conversation first
     #[cfg(unix)]
     fn late_exit_runner(dir: &Path, events: Arc<Mutex<Vec<String>>>, late: Duration) -> (Arc<Mutex<Vec<Value>>>, std::thread::JoinHandle<()>) {
+        recording_runner(dir, events, late, false)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn recording_runner(dir: &Path, events: Arc<Mutex<Vec<String>>>, late: Duration, mut lose_spawn: bool) -> (Arc<Mutex<Vec<Value>>>, std::thread::JoinHandle<()>) {
+        let mut lose_list = false;
         let listener = Listener::bind(dir.join("runner.sock")).unwrap();
         let spawned = Arc::new(Mutex::new(Vec::<Value>::new()));
         let seen = spawned.clone();
@@ -16497,12 +16507,21 @@ mod tests {
                 });
                 let out = match req["op"].as_str().unwrap() {
                     "stop-test" => break,
+                    "test-pid" => {
+                        sessions.get_mut(req["id"].as_str().unwrap()).unwrap()["pid"] = req["pid"].clone();
+                        json!({})
+                    }
                     "hello" => json!({"protocol": runner::PROTOCOL}),
+                    "list" if std::mem::take(&mut lose_list) => continue,
                     "list" => json!({"sessions": sessions.values().collect::<Vec<_>>()}),
                     "spawn" => {
                         lock(&events).push(format!("spawn {}", req["id"].as_str().unwrap()));
                         lock(&seen).push(req.clone());
                         sessions.insert(req["id"].as_str().unwrap().into(), req);
+                        if std::mem::take(&mut lose_spawn) {
+                            lose_list = true;
+                            continue;
+                        }
                         json!({})
                     }
                     "signal" => {
@@ -35623,6 +35642,30 @@ mod tests {
     /// A word of this build's app on "ex": whether a line is held there after it
     fn told_codex(h: &Harness, op: &str, draft: bool, one: bool) -> bool {
         h.control(&json!({"op": op, "id": "ex", "draft": draft, "one": one})).unwrap()["draft"] == true
+    }
+
+    #[test]
+    fn a_line_after_an_answer_in_the_same_millisecond_as_the_mark_survives() {
+        for first in ["operator_draft", "operator_input"] {
+            let dir = tempfile::tempdir().unwrap();
+            let h = hooked_codex(dir.path());
+            let ex = Codex(&h);
+            ex.shows(QUESTION);
+            ex.title(WORKS);
+            ex.hook("PermissionRequest", "git fetch");
+            let key = first == "operator_draft";
+            assert!(!told_codex(&h, first, key, key));
+            assert!(told_codex(&h, "operator_draft", true, true));
+            {
+                let mut store = lock(&h.store);
+                let t = store.sessions.get_mut("ex").unwrap();
+                t.typed = t.attention.as_ref().unwrap().since;
+            }
+            ex.title(ASKS[1]);
+            ex.title(WORKS);
+            assert!(lock(&h.store).sessions["ex"].draft, "{first}");
+            assert!(!ex.typed_into(), "{first}");
+        }
     }
 
     /// MCR-375 with MCR-187: a question is open beside the input box, and a

@@ -1,6 +1,6 @@
 //! Operator-driven Feature Delivery. Unit approval covers the constrained
 //! launches below only. No delivery operation, verdict or evidence writer.
-use super::{agent_found, Harness, Origin};
+use super::{agent_found, Facts, Harness, Origin};
 mod cleanup;
 use crate::profiles::{self, digest, Launchable};
 use crate::units::{self, charter, definition::Definition, resolve, skills::Snapshot};
@@ -21,6 +21,7 @@ enum Action {
     OptIn,
     Approve,
     Revoke,
+    Recover,
     Start,
     Engineer,
     Validate,
@@ -142,7 +143,8 @@ impl Request {
         let action = match self.action {
             Action::Status => return None,
             Action::OptIn => "Opt this project into Feature Delivery".to_string(),
-            Action::Revoke => "Revoke approval for future launches and opt out".into(),
+            Action::Revoke => "Revoke approval for future launches and opt out. If history cannot be read, block this entire Work project until verified recovery".into(),
+            Action::Recover => "Restore the exact saved history for this Work project from its local backup, keeping all runs and limits. Leave the project opted out and require new approval".into(),
             Action::Approve => "Approve the saved charter for local Claude launches".into(),
             Action::Start => format!("Start the Claude lead for {}", self.issue.as_deref()?),
             Action::Engineer => format!("Start a Claude engineer for run {}", self.run_id.as_deref()?),
@@ -172,7 +174,9 @@ impl Request {
                 self.head.as_deref()?
             ),
         };
-        let charter = if self.action == Action::Revoke {
+        let charter = if self.action == Action::Recover {
+            format!("\n\nHistory receipt {}", self.digest.as_deref()?)
+        } else if self.action == Action::Revoke {
             String::new()
         } else {
             format!("\n\nCharter {}", self.digest.as_deref()?)
@@ -343,6 +347,10 @@ fn plan(dir: &Path, r: &Request, unit: Definition, sign_in: &str) -> Result<Plan
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Book {
+    // Separate recovered images from the damaged original, even if a later
+    // opt-in and approval reproduce the original permissions exactly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovered_from: Option<String>,
     binding: Option<String>,
     approved: Option<String>,
     records: Vec<Record>,
@@ -372,18 +380,70 @@ struct Journal<'a> {
     vault: &'a dyn Vault,
     account: String,
 }
+enum Opened {
+    Ready(Book),
+    Recovery(Value),
+}
+
 impl Journal<'_> {
-    fn load(&self) -> Result<Book, String> {
-        let Some(hash) = self.vault.get(&self.account).map_err(|e| e.0)? else {
-            return Ok(Book::default());
-        };
-        if !hex(&hash, 64) {
-            return Err("Invalid Units receipt".into());
-        }
-        let bytes = features::read_capped(&self.dir.join(format!("{}-{hash}.json", self.account)), MAX_BYTES)?
+    fn read_image(&self, hash: &str, suffix: &str) -> Result<Book, String> {
+        let bytes = features::read_capped(&self.dir.join(format!("{}-{hash}.{suffix}", self.account)), MAX_BYTES)?
             .filter(|b| digest(b) == hash)
             .ok_or("Missing or altered Units history")?;
         serde_json::from_slice(&bytes).map_err(|_| "Unreadable Units history".into())
+    }
+
+    // Revocation must survive a restart and even the original file reappearing.
+    // The vault keeps the exact receipt. A missing image is never an empty run.
+    fn open(&self, r: &Request) -> Result<Opened, String> {
+        let receipt = self.vault.get(&self.account).map_err(|e| e.0)?;
+        let Some(receipt) = receipt else {
+            if r.action == Action::Recover {
+                return Err(STALE.into());
+            }
+            return Ok(Opened::Ready(Book::default()));
+        };
+        let blocked = receipt.strip_prefix("revoked:");
+        let hash = blocked.unwrap_or(&receipt);
+        if !hex(hash, 64) {
+            return Err("Invalid Units receipt".into());
+        }
+        if blocked.is_none() {
+            if r.action == Action::Recover {
+                return Err(STALE.into());
+            }
+            if let Ok(book) = self.read_image(hash, "json") {
+                return Ok(Opened::Ready(book));
+            }
+            if r.action != Action::Revoke {
+                return Err("Units history is missing or damaged. Revoke opt-in to block the project and recover from a verified backup.".into());
+            }
+            self.vault
+                .set(&self.account, &format!("revoked:{hash}"))
+                .map_err(|e| e.0)?;
+        }
+        let backup = format!("{}-{hash}.backup", self.account);
+        if r.action == Action::Recover {
+            if r.digest.as_deref() != Some(hash) {
+                return Err(STALE.into());
+            }
+            let mut book = self.read_image(hash, "backup").map_err(|_| format!(
+                "No matching backup. Keep the damaged original. Restore an exact copy as {backup} in the Agent MCR config folder and check the project again."
+            ))?;
+            book.binding = None;
+            book.approved = None;
+            book.recovered_from = Some(hash.into());
+            self.save(&book)?;
+            return Ok(Opened::Recovery(
+                json!({"revision":r.revision,"restored":true,"optedIn":false,"approved":false,"runs":[]}),
+            ));
+        }
+        if !matches!(r.action, Action::Status | Action::Revoke) {
+            return Err("Project revoked. Restore verified Units history first.".into());
+        }
+        Ok(Opened::Recovery(
+            json!({"revision":r.revision,"recovery":{"digest":hash,"backup":backup},"optedIn":false,"approved":false,"runs":[]}),
+        ))
     }
     fn save(&self, book: &Book) -> Result<(), String> {
         let bytes = serde_json::to_vec(book).map_err(|e| e.to_string())?;
@@ -392,10 +452,12 @@ impl Journal<'_> {
         }
         let hash = digest(&bytes);
         let old = self.vault.get(&self.account).map_err(|e| e.0)?;
+        profiles::write_private(self.dir, &format!("{}-{hash}.backup", self.account), &bytes)?;
         profiles::write_private(self.dir, &format!("{}-{hash}.json", self.account), &bytes)?;
         self.vault.set(&self.account, &hash).map_err(|e| e.0)?;
         if let Some(old) = old.filter(|s| s != &hash && hex(s, 64)) {
             let _ = std::fs::remove_file(self.dir.join(format!("{}-{old}.json", self.account)));
+            let _ = std::fs::remove_file(self.dir.join(format!("{}-{old}.backup", self.account)));
         }
         Ok(())
     }
@@ -629,6 +691,51 @@ impl Harness {
         Ok(())
     }
 
+    // The runner may accept the spawn and lose both its reply and the
+    // following list. Keep the exclusion even if no Tracked row ever exists.
+    pub(super) fn reserve_unit_conversation(&self, conversation: Option<&str>) -> Result<(), String> {
+        let id = conversation.filter(|id| !id.is_empty()).ok_or("Missing Unit conversation")?;
+        self.update(|store| store.unit_conversations.insert(digest(id.as_bytes())));
+        if !super::lock(&self.store).on_disk {
+            return Err("Cannot save the Unit conversation before launch".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_unit_resume(&self, conversation: &str, listed: Option<(&[Value], &str)>) -> Result<(), String> {
+        let store = super::lock(&self.store);
+        if store.unit_conversations.contains(&digest(conversation.as_bytes()))
+            || store.sessions.values().any(|t| t.unit_run.is_some() && t.conversations().iter().any(|c| c == conversation))
+            || store.ended.values().any(|e| e.unit_run.is_some() && e.conversations.iter().any(|c| c == conversation))
+        {
+            return Err("A Unit conversation cannot resume outside its run".into());
+        }
+        let Some((rows, profile)) = listed else { return Ok(()) };
+        // Older spawns lack a durable reservation. Even an exited member
+        // can have changed conversation with /clear before it was tracked.
+        for row in rows {
+            let meta = &row["meta"];
+            if meta.get("unitRun").is_none() && meta.get("unitMember").is_none() {
+                continue;
+            }
+            let agent = meta["profile"].as_str().and_then(super::known_adapter);
+            if agent.is_some_and(|a| a.is_agent() && a.id() != super::adapter(profile).id()) {
+                continue;
+            }
+            let tracked = row["id"].as_str().and_then(|id| store.sessions.get(id));
+            if !tracked.is_some_and(|t| {
+                t.unit_run.as_deref().is_some_and(|run| !run.is_empty() && meta["unitRun"] == run)
+                    && t.unit_member.as_deref().is_some_and(|member| !member.is_empty() && meta["unitMember"] == member)
+                    && meta["profile"] == t.profile
+                    && t.agent_session.as_deref().is_some_and(|id| !id.is_empty())
+                    && t.launch_conversation.as_deref().is_some_and(|id| !id.is_empty())
+            }) {
+                return Err("Cannot verify a Unit member's conversations. Check its launch in Units before resuming.".into());
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn check_unit_spawn(&self, req: &Value, sign_in: &str) -> Result<(), String> {
         let r = Request::parse(req["unitRequest"].clone())?;
         let (yaml, revision) = units::load_revision(&self.dir)?;
@@ -653,7 +760,11 @@ impl Harness {
             vault: self.roles_known.as_ref(),
             account,
         };
-        let mut book = journal.load()?;
+        self.check_unit_identity(&sign_in)?;
+        let mut book = match journal.open(&r)? {
+            Opened::Ready(book) => book,
+            Opened::Recovery(response) => return Ok(response),
+        };
         let binding = digest(&serde_json::to_vec(&(&sign_in, r.binding())).map_err(|e| e.to_string())?);
         let opted = book.binding.as_ref() == Some(&binding);
         self.check_unit_identity(&sign_in)?;
@@ -981,6 +1092,40 @@ mod tests {
     }
 
     #[test]
+    fn unit_launch_requires_a_saved_exclusion() {
+        let temp = tempfile::tempdir().unwrap();
+        let h = Harness::open(temp.path());
+        assert!(h.reserve_unit_conversation(None).is_err());
+        std::fs::create_dir(temp.path().join("harness-state.json.tmp")).unwrap();
+        assert!(h.reserve_unit_conversation(Some("first")).is_err());
+    }
+
+    #[test]
+    fn past_requires_a_matching_member_only_for_the_same_agent() {
+        let temp = tempfile::tempdir().unwrap();
+        let h = Harness::open(temp.path());
+        let mut rows = [json!({"id":"lead","meta":{"profile":"claude","unitRun":"run","unitMember":"supervisor"}})];
+        assert!(h.check_unit_resume("other", Some((&rows, "codex"))).is_ok());
+        assert!(h.check_unit_resume("other", Some((&rows, "claude"))).is_err());
+        h.update(|store| {
+            store.sessions.insert("lead".into(), super::super::Tracked {
+                profile: "claude".into(),
+                unit_run: Some("run".into()),
+                unit_member: Some("supervisor".into()),
+                launch_conversation: Some("first".into()),
+                agent_session: Some("last".into()),
+                ..Default::default()
+            });
+        });
+        assert!(h.check_unit_resume("other", Some((&rows, "claude"))).is_ok());
+        for id in ["first", "last"] {
+            assert!(h.check_unit_resume(id, Some((&rows, "claude"))).is_err());
+        }
+        rows[0]["meta"]["unitMember"] = json!("engineer");
+        assert!(h.check_unit_resume("other", Some((&rows, "claude"))).is_err());
+    }
+
+    #[test]
     fn cleared_and_expired_unit_conversations_stay_blocked() {
         use super::super::{apply_hook, read_store, Store, Tracked};
         let mut store = Store::default();
@@ -1027,17 +1172,124 @@ mod tests {
             vault: &vault,
             account: "test".into(),
         };
-        let mut book = journal.load().unwrap();
+        let mut req = request(temp.path());
+        req["action"] = json!("status");
+        let mut r = Request::parse(req).unwrap();
+        let Opened::Ready(mut book) = journal.open(&r).unwrap() else {
+            panic!()
+        };
         book.approved = Some("first".into());
+        book.binding = Some("bound".into());
+        book.records.push(Record {
+            run_id: "r".into(),
+            digest: "d".into(),
+            issue: "i".into(),
+            member: "validator".into(),
+            session: "v".into(),
+            head: Some("a".repeat(40)),
+            at: 1,
+            confirmed: false,
+            closed: true,
+            replaces: None,
+        });
         journal.save(&book).unwrap();
-        assert_eq!(journal.load().unwrap().approved, book.approved);
         let hash = vault.get("test").unwrap().unwrap();
         let path = temp.path().join(format!("test-{hash}.json"));
+        let backup = temp.path().join(format!("test-{hash}.backup"));
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(std::fs::read(&backup).unwrap(), bytes);
+        std::fs::remove_file(&path).unwrap();
+        assert!(journal.open(&r).is_err());
         std::fs::write(&path, "{}").unwrap();
-        assert!(journal.load().is_err());
-        std::fs::remove_file(path).unwrap();
-        assert!(journal.load().is_err());
+        assert!(journal.open(&r).is_err());
+        r.action = Action::Revoke;
+        let Opened::Recovery(response) = journal.open(&r).unwrap() else {
+            panic!()
+        };
+        assert_eq!(response["recovery"]["digest"], hash);
+        std::fs::write(&path, &bytes).unwrap();
+        r.action = Action::Approve;
+        assert!(journal.open(&r).is_err());
+        std::fs::write(&path, "{}").unwrap();
+        r.action = Action::Recover;
+        r.digest = Some("b".repeat(64));
+        assert!(journal.open(&r).is_err());
+        r.digest = Some(hash.clone());
+        assert!(r.question().unwrap().contains("opted out"));
+        std::fs::write(&backup, "{}").unwrap();
+        assert!(journal.open(&r).is_err());
+        std::fs::remove_file(&backup).unwrap();
+        assert!(journal.open(&r).is_err());
+        assert_eq!(vault.get("test").unwrap().unwrap(), format!("revoked:{hash}"));
+        std::fs::write(&backup, &bytes).unwrap();
+        let Opened::Recovery(response) = journal.open(&r).unwrap() else {
+            panic!()
+        };
+        assert_eq!(response["restored"], true);
+        assert!(journal.open(&r).is_err());
+        r.action = Action::Status;
+        let Opened::Ready(restored) = journal.open(&r).unwrap() else {
+            panic!()
+        };
+        assert!(restored.binding.is_none() && restored.approved.is_none());
+        assert!(restored.records[0].closed);
+        assert_eq!(restored.records[0].session, "v");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "{}");
+        assert_eq!(std::fs::read(backup).unwrap(), bytes);
     }
+    #[test]
+    fn recovery_restores_history_but_requires_new_opt_in_and_charter_approval() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        runner::set_consent(dir, true).unwrap();
+        std::fs::write(dir.join("features.json"), r#"{"preset":"alpha"}"#).unwrap();
+        let rig = crate::memory::tests::Rig::signed_in();
+        let mut h = Harness::open(dir);
+        h.memory = rig.memory.clone();
+        let mut req = request(dir);
+        req["revision"] = json!(units::save(dir, with_backlog(), "shipped").unwrap());
+        let call = |r: &Value| h.control(&json!({"op":"unit_runtime","request":r}));
+        let charter = call(&req).unwrap()["digest"].clone();
+        req["digest"] = charter.clone();
+        req["action"] = json!("optIn");
+        call(&req).unwrap();
+        req["action"] = json!("approve");
+        assert_eq!(call(&req).unwrap()["approved"], true);
+        let path = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name().unwrap().to_string_lossy().starts_with("unit-")
+                    && p.extension().is_some_and(|e| e == "json")
+            })
+            .unwrap();
+        std::fs::write(&path, "damaged").unwrap();
+        req["action"] = json!("status");
+        assert!(call(&req).is_err());
+        req["action"] = json!("revoke");
+        let revoked = call(&req).unwrap();
+        req["action"] = json!("status");
+        assert_eq!(call(&req).unwrap(), revoked);
+        req["action"] = json!("optIn");
+        assert!(call(&req).is_err());
+        req["action"] = json!("recover");
+        req["digest"] = revoked["recovery"]["digest"].clone();
+        assert_eq!(call(&req).unwrap()["restored"], true);
+        req["action"] = json!("status");
+        let restored = call(&req).unwrap();
+        assert_eq!(restored["optedIn"], false);
+        assert_eq!(restored["approved"], false);
+        req["digest"] = charter;
+        req["action"] = json!("approve");
+        assert!(call(&req).is_err());
+        req["action"] = json!("optIn");
+        assert_eq!(call(&req).unwrap()["approved"], false);
+        req["action"] = json!("approve");
+        assert_eq!(call(&req).unwrap()["approved"], true);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "damaged");
+    }
+
     #[test]
     fn identical_import_and_changed_sign_in_never_reuse_approval() {
         let temp = tempfile::tempdir().unwrap();
@@ -1078,6 +1330,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn operator_control_uses_real_worktrees_and_a_recording_runner() {
+        exercise_unit_runner(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lost_spawn_and_list_do_not_let_past_resume_a_unit() {
+        exercise_unit_runner(true);
+    }
+
+    #[cfg(unix)]
+    fn exercise_unit_runner(lose_spawn: bool) {
         use crate::runner::lock;
         use std::sync::Arc;
         let base = crate::ipc::test_socket_dir("mcr482");
@@ -1087,7 +1350,7 @@ mod tests {
         let repo = dir.join("track/repo");
         let commit = crate::worktrees::tests::init(&repo);
         runner::set_consent(&dir, true).unwrap();
-        let (spawned, server) = super::super::tests::codex_root_runner(&dir, Arc::new(Mutex::new(Vec::new())));
+        let (spawned, server) = super::super::tests::recording_runner(&dir, Arc::new(Mutex::new(Vec::new())), std::time::Duration::ZERO, lose_spawn);
         let mut h = Harness::open(&dir);
         h.launch_home = Some(dir.join("home"));
         let mut req = request(&repo);
@@ -1115,6 +1378,36 @@ mod tests {
         assert_eq!(call(&h, &req).unwrap()["approved"], true);
         assert!(lock(&spawned).is_empty());
         req["action"] = json!("start");
+        if lose_spawn {
+            let error = call(&h, &req).unwrap_err();
+            assert!(error.contains("launch could not be confirmed"), "{error}");
+            let row = lock(&spawned)[0].clone();
+            let id = row["id"].as_str().unwrap();
+            assert!(!lock(&h.store).sessions.contains_key(id));
+            let command = row["argv"].as_array().unwrap().last().unwrap().as_str().unwrap();
+            let conversation = command.split_once("--session-id").unwrap().1.split_whitespace().next().unwrap().trim_matches('\'');
+            assert!(crate::agents::is_uuid(conversation));
+            let mut reopened = Harness::open(&dir);
+            reopened.launch_home = h.launch_home.clone();
+            let resume = |id: &str| reopened.control(&json!({"op":"create", "resume":id})).unwrap_err();
+            assert!(resume(conversation).contains("outside its run"));
+            // Simulate an older launch with no exclusion. A real transcript
+            // gets through discovery, but the runner still knows the member.
+            let unknown = super::super::new_uuid();
+            let projects = reopened.launch_home.as_ref().unwrap().join(".claude/projects/-example");
+            std::fs::create_dir_all(&projects).unwrap();
+            let line = json!({"type":"user","cwd":row["cwd"]});
+            std::fs::write(projects.join(format!("{unknown}.jsonl")), format!("{line}\n")).unwrap();
+            let refusal = resume(&unknown);
+            assert!(refusal.contains("Cannot verify a Unit"), "{refusal}");
+            reopened.runner(json!({"op":"signal","id":id})).unwrap();
+            assert!(resume(&unknown).contains("Cannot verify a Unit"));
+            reopened.runner(json!({"op":"forget","id":id})).unwrap();
+            assert!(resume(conversation).contains("outside its run"));
+            assert_eq!(lock(&spawned).len(), 1);
+            super::super::tests::stop_test_runner(&dir, server);
+            return;
+        }
         let started = call(&h, &req).unwrap();
         let lead = &started["runs"][0];
         let id = lead["session"].as_str().unwrap();
@@ -1197,20 +1490,26 @@ mod tests {
                 .iter()
                 .any(|row| row["id"] == validator && row["exit"].is_null())
         };
+        let quiet = || vec![super::super::Process { pid: 123456789, command: "claude".into(), ..Default::default() }];
+        h.close_units_with(runner::now_ms() + 6000, quiet);
+        assert!(still_live()); // runner has not supplied a PID
+        h.runner(json!({"op":"test-pid","id":validator,"pid":123456789})).unwrap();
         h.close_finished_units();
         assert!(still_live());
         h.control(&json!({"op":"operator_input","id":validator,"draft":false}))
             .unwrap();
         assert!(lock(&h.store).sessions[validator].unit_handoff.is_none());
-        h.close_units_at(runner::now_ms() + 6000);
+        h.close_units_with(runner::now_ms() + 6000, quiet);
         assert!(still_live());
         h.hook(validator, "UserPromptSubmit", &json!({}));
         finish();
         h.update(|s| s.sessions.get_mut(validator).unwrap().draft = true);
-        h.close_units_at(runner::now_ms() + 6000);
+        h.close_units_with(runner::now_ms() + 6000, quiet);
         assert!(still_live());
         h.update(|s| s.sessions.get_mut(validator).unwrap().draft = false);
-        h.close_units_at(runner::now_ms() + 6000);
+        h.close_units_with(runner::now_ms() + 6000, Vec::new);
+        assert!(still_live()); // unavailable process table
+        h.close_units_with(runner::now_ms() + 6000, quiet);
         let rows = h.runner_sessions().unwrap();
         assert!(rows.iter().any(|row| row["id"] == validator && !row["exit"].is_null()));
         assert!(rows.iter().any(|row| row["id"] == worker && row["exit"].is_null()));
