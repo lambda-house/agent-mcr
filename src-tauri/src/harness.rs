@@ -4783,7 +4783,7 @@ const STATE_FILE: &str = "harness-state.json";
 /// numbers (MCR-293): an earlier build writes the file back without
 /// `numbers`, so a pin taken before would resume on numbers it never saw.
 /// A layout-3 file is copied aside before this build first writes over it
-const STORE_SCHEMA: u32 = 4;
+const STORE_SCHEMA: u32 = 5;
 
 /// How a notice starts its reason when the file could not be opened at all.
 const CANNOT_OPEN: &str = "the file cannot be opened";
@@ -4892,6 +4892,16 @@ fn read_store(bytes: &[u8]) -> Result<(Store, Vec<String>), String> {
         if all.get(part).is_some_and(|v| !good(v)) {
             all.remove(part);
             lost.push(format!("{part}: all of it"));
+        }
+    }
+    if let Some(part) = all.get_mut("unit_conversations") {
+        if let Some(entries) = part.as_array_mut() {
+            let count = entries.len();
+            entries.retain(|v| v.as_str().is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())));
+            if entries.len() != count { lost.push("unit_conversations: invalid entries".into()); }
+        } else {
+            all.remove("unit_conversations");
+            lost.push("unit_conversations: all of it".into());
         }
     }
     if all.get("cockpit").is_some_and(|c| !c.is_null() && !cockpit::readable(c)) {
@@ -8234,7 +8244,10 @@ impl Harness {
             // If the spawn reply was lost, the new process may be using the checkout.
             match self.runner_list_for_worktree(Duration::from_secs(1)) {
                 Ok(sessions) if sessions.iter().any(|s| s["id"] == id) => {}
-                Ok(_) => return Err(reason),
+                Ok(_) => {
+                    if let Origin::Unit(sent) = origin { sent.set(false); }
+                    return Err(reason);
+                }
                 Err(_) => {
                     let tree = pending.take().unwrap().keep();
                     // The checkout stays, and its branch is in use there

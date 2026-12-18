@@ -4,7 +4,7 @@ import { Button } from '@lambda-house/ui';
 import { pickDirectory } from '../../utils/tauri';
 import { useSessionsView } from '../../sessionsView';
 
-interface Run { confirmed: boolean; replaces?: string; runId: string; digest: string; issue: string; member: string; session: string; head: string | null }
+interface Run { confirmed: boolean; closed?: boolean; replaces?: string; runId: string; digest: string; issue: string; member: string; session: string; head: string | null }
 interface Status {
   revision: string;
   digest: string;
@@ -15,7 +15,7 @@ interface Status {
   limitations: string[];
   runs: Run[];
 }
-type Action = 'status' | 'optIn' | 'revoke' | 'approve' | 'start' | 'engineer' | 'validate' | 'replaceLead' | 'replaceValidator' | 'reconcile';
+type Action = 'status' | 'optIn' | 'revoke' | 'approve' | 'start' | 'engineer' | 'validate' | 'replaceLead' | 'replaceValidator' | 'reconcile' | 'closeMissing';
 
 const fields = { project: 'Work project', base: 'Base branch', localBuild: 'Local build', ciEnvironment: 'CI environment' };
 
@@ -34,7 +34,7 @@ export default function UnitProject({ revision, busy }: { revision: string; busy
   const uncertain = new Set<string>();
   for (const run of status?.runs ?? []) {
     latest.set(run.runId + '/' + run.member, run);
-    if (!run.confirmed) uncertain.add(run.runId);
+    if (!run.confirmed && !run.closed) uncertain.add(run.runId);
   }
   const update = (patch: Partial<typeof binding>) => {
     setStatus(undefined); setRevoked(false); setError(''); setBinding({ ...binding, ...patch });
@@ -49,7 +49,7 @@ export default function UnitProject({ revision, busy }: { revision: string; busy
         return;
       }
       const request = { ...binding, revision, action, runId: run?.runId,
-        target: ['replaceLead', 'replaceValidator', 'reconcile'].includes(action) ? run?.session : undefined,
+        target: ['replaceLead', 'replaceValidator', 'reconcile', 'closeMissing'].includes(action) ? run?.session : undefined,
         digest: action === 'status' ? undefined : status?.digest,
         issue: action === 'start' ? issue : undefined,
         head: action === 'validate' ? head : action === 'replaceValidator' ? run?.head : undefined };
@@ -91,7 +91,11 @@ export default function UnitProject({ revision, busy }: { revision: string; busy
             <Button disabled={!run.confirmed} onClick={() => useSessionsView.getState().openLive(run.session)}>{run.issue} · {run.member} · {run.session}</Button> {run.head}
             {run.replaces && <span> · Replaces {run.replaces}</span>}
             {!current && <span> · Earlier charter</span>}
-            {!run.confirmed && <Button onClick={() => void perform('reconcile', run)}>Check unconfirmed launch…</Button>}
+            {run.closed && <span> · Missing launch closed</span>}
+            {!run.confirmed && !run.closed && <>
+              <Button onClick={() => void perform('reconcile', run)}>Check unconfirmed launch…</Button>
+              <Button onClick={() => void perform('closeMissing', run)}>Close missing launch…</Button>
+            </>}
             {available && run.member === 'supervisor' && <>
               <Button onClick={() => void perform('replaceLead', run)}>Replace ended lead…</Button>
               {current && <>

@@ -55,7 +55,7 @@ The code uses D1 to D6, N1 to N21, I1 to I12 and §2 to §4 as names: don't renu
 
 ### Layout
 
-`STORE_SCHEMA` is 4 since the numbers, because an earlier build writes the file back without them and an old pin would then resume on numbers it never saw. Every other layout is a new epoch. A layout-3 file is copied aside before the first write; if that fails, the run is frozen. A file without the store's `numbers` is the disabled form, no loss. `harness-seq.json` and `harness-seq.lock` in a state folder come from a private build: never read or write them.
+`STORE_SCHEMA` reached 5 for Units conversation records. Sequence numbers required version 4, because an earlier build writes the file back without them and an old pin would then resume on numbers it never saw. Every other layout is a new epoch. A layout-3 file is copied aside before the first write; if that fails, the run is frozen. A file without the store's `numbers` is the disabled form, no loss. `harness-seq.json` and `harness-seq.lock` in a state folder come from a private build: never read or write them.
 
 ## §4 The consumer's rules (for MCR-294)
 

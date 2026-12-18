@@ -26,6 +26,7 @@ enum Action {
     ReplaceLead,
     ReplaceValidator,
     Reconcile,
+    CloseMissing,
 }
 
 #[derive(Deserialize)]
@@ -82,14 +83,19 @@ impl Request {
         }
         if matches!(
             r.action,
-            Action::ReplaceLead | Action::ReplaceValidator | Action::Reconcile
+            Action::ReplaceLead | Action::ReplaceValidator | Action::Reconcile | Action::CloseMissing
         ) && !r.target.as_deref().is_some_and(|s| hex(s, 12))
         {
             return Err("Choose a session".into());
         }
         if matches!(
             r.action,
-            Action::Engineer | Action::Validate | Action::ReplaceLead | Action::ReplaceValidator | Action::Reconcile
+            Action::Engineer
+                | Action::Validate
+                | Action::ReplaceLead
+                | Action::ReplaceValidator
+                | Action::Reconcile
+                | Action::CloseMissing
         ) && !r.run_id.as_deref().is_some_and(|s| hex(s, 32))
         {
             return Err("Choose a run".into());
@@ -149,6 +155,10 @@ impl Request {
                 self.target.as_deref()?,
                 self.run_id.as_deref()?,
                 self.head.as_deref()?
+            ),
+            Action::CloseMissing => format!(
+                "Close missing launch {} in run {} only if the runner has no such session. Any validator round remains spent. Check the checkout before retrying",
+                self.target.as_deref()?, self.run_id.as_deref()?
             ),
             Action::Reconcile => format!(
                 "Confirm the recorded launch of {} in run {} only if the runner matches it",
@@ -349,6 +359,8 @@ struct Record {
     head: Option<String>,
     at: u64,
     confirmed: bool,
+    #[serde(default)]
+    closed: bool,
     replaces: Option<String>,
 }
 
@@ -405,12 +417,23 @@ impl Book {
             .iter()
             .position(|e| {
                 !e.confirmed
+                    && !e.closed
                     && self.in_scope(e, r)
                     && Some(&e.run_id) == r.run_id.as_ref()
                     && Some(&e.session) == r.target.as_ref()
             })
             .ok_or(STALE)?;
         let e = &mut self.records[i];
+        if r.action == Action::CloseMissing {
+            if live
+                .iter()
+                .any(|row| row["id"].as_str().is_none_or(|id| id.is_empty() || id == e.session))
+            {
+                return Err("Cannot close a listed session or rely on an incomplete runner list".into());
+            }
+            e.closed = true;
+            return Ok(());
+        }
         if !live.iter().any(|row| {
             row["id"] == e.session && row["meta"]["unitRun"] == e.run_id && row["meta"]["unitMember"] == e.member
         }) {
@@ -421,7 +444,9 @@ impl Book {
     }
 
     fn uncertain(&self, p: &Plan) -> bool {
-        self.records.iter().any(|e| !e.confirmed && e.digest == p.charter)
+        self.records
+            .iter()
+            .any(|e| !e.confirmed && !e.closed && e.digest == p.charter)
     }
 
     fn reserve(&mut self, r: &Request, p: &Plan, live: &[Value]) -> Result<Value, String> {
@@ -448,7 +473,7 @@ impl Book {
             Action::Engineer | Action::Validate | Action::ReplaceLead | Action::ReplaceValidator => {
                 let id = r.run_id.as_ref().ok_or("Missing run")?;
                 let records = || self.records.iter().filter(|e| &e.run_id == id);
-                if records().any(|e| !e.confirmed) {
+                if records().any(|e| !e.confirmed && !e.closed) {
                     return Err("Resolve the uncertain launch in this run first".into());
                 }
                 let lead = records()
@@ -479,7 +504,7 @@ impl Book {
                         for e in records().filter(|e| e.member == "supervisor") {
                             max = max.min(self.pins[&e.digest]["engineers"].as_u64().ok_or(STALE)?);
                         }
-                        if records().filter(|e| e.member == "engineer").count() >= max as usize {
+                        if records().filter(|e| e.member == "engineer" && active(e)).count() >= max as usize {
                             return Err("Engineer limit reached".into());
                         }
                         up = Some(&lead.session);
@@ -519,6 +544,16 @@ impl Book {
         let mut task = format!(
             "Feature Delivery run {run_id}, {member}, only {reference}. Read the pinned role guide and skills. {LIMIT}"
         );
+        if r.action == Action::ReplaceLead {
+            task.push_str(&format!(" Replacing lead {}. Review the earlier handoff and inspect existing engineer checkouts before assigning work.", r.target.as_deref().ok_or(STALE)?));
+            for e in self.records.iter().filter(|e| {
+                e.run_id == run_id
+                    && e.member == "engineer"
+                    && live.iter().any(|s| s["id"] == e.session && s["exit"].is_null())
+            }) {
+                task.push_str(&format!(" Engineer {} on unit-{}.", e.session, e.session));
+            }
+        }
         let tree = if let Some(commit) = &head {
             task.push_str(&format!(
                 " Review the whole head {commit} independently. Report findings with this run and SHA."
@@ -554,12 +589,28 @@ impl Book {
             head,
             at: runner::now_ms(),
             confirmed: false,
+            closed: false,
         });
         Ok(request)
     }
 }
 
 impl Harness {
+    fn attach_unit_lead(&self, lead: &Record) {
+        if lead.member != "supervisor" || lead.replaces.is_none() {
+            return;
+        }
+        self.update(|store| {
+            for member in store
+                .sessions
+                .values_mut()
+                .filter(|t| t.unit_run.as_ref() == Some(&lead.run_id) && t.supervisor.is_some())
+            {
+                member.supervisor = Some(lead.session.clone());
+            }
+        });
+    }
+
     fn check_unit_identity(&self, sign_in: &str) -> Result<(), String> {
         if self.memory.app_connected().is_err() || self.sign_in() != sign_in {
             return Err("Connect Work memory and refresh Units under the current sign-in".into());
@@ -631,11 +682,28 @@ impl Harness {
                 book.approved = Some(p.digest.clone());
                 journal.save(&book)?;
             }
-            Action::Reconcile => {
+            Action::Reconcile | Action::CloseMissing => {
                 if !opted {
                     return Err(STALE.into());
                 }
                 book.reconcile(&r, &self.runner_sessions()?)?;
+                let record = book
+                    .records
+                    .iter()
+                    .find(|e| Some(&e.session) == r.target.as_ref())
+                    .ok_or(STALE)?;
+                if record.confirmed {
+                    if !super::lock(&self.store)
+                        .sessions
+                        .get(&record.session)
+                        .is_some_and(|t| t.unit_run.as_ref() == Some(&record.run_id))
+                    {
+                        return Err(
+                            "No matching harness record. End the session before closing the missing launch.".into(),
+                        );
+                    }
+                    self.attach_unit_lead(record);
+                }
                 self.check_unit_identity(&sign_in)?;
                 journal.save(&book)?;
             }
@@ -686,6 +754,7 @@ impl Harness {
                     return Err("Unexpected unit session identity".into());
                 }
                 record.confirmed = true;
+                self.attach_unit_lead(record);
                 journal.save(&book)?;
             }
         }
@@ -814,18 +883,22 @@ mod tests {
         let first = book.reserve(&r, &p, &[]).unwrap();
         assert!(book.reserve(&r, &p, &[]).is_err());
         let lead = json!({"id":first["unitSession"],"meta":{"unitRun":first["unitRun"]}});
-        let live = [lead.clone()];
+        let mut live = vec![lead.clone()];
         r.run_id = Some(book.records[0].run_id.clone());
         r.action = Action::Engineer;
         assert!(book.reserve(&r, &p, &live).is_err());
         book.records[0].confirmed = true;
         for _ in 0..3 {
             let e = book.reserve(&r, &p, &live).unwrap();
+            live.push(json!({"id":e["unitSession"]}));
             assert_eq!(e["supervisor"], lead["id"]);
             assert_eq!(e["refs"], json!(["jira:MCR-482"]));
             book.records.last_mut().unwrap().confirmed = true;
         }
         assert!(book.reserve(&r, &p, &live).is_err());
+        live.pop();
+        book.reserve(&r, &p, &live).unwrap();
+        book.records.last_mut().unwrap().confirmed = true;
         r.action = Action::Validate;
         for n in 1..=4 {
             r.head = Some(n.to_string().repeat(40));
@@ -871,6 +944,10 @@ mod tests {
         let mut wrong = row.clone();
         wrong["meta"]["unitRun"] = json!("other");
         assert!(book.reconcile(&r, &[wrong]).is_err());
+        r.action = Action::CloseMissing;
+        assert!(book.reconcile(&r, std::slice::from_ref(&row)).is_err());
+        assert!(book.reconcile(&r, &[json!({})]).is_err());
+        r.action = Action::Reconcile;
         book.reconcile(&r, std::slice::from_ref(&row)).unwrap();
         assert!(book.reconcile(&r, std::slice::from_ref(&row)).is_err());
         r.action = Action::ReplaceLead;
@@ -886,8 +963,10 @@ mod tests {
         for _ in 0..4 {
             book.reserve(&r, &p, &live).unwrap();
             let last = book.records.last_mut().unwrap();
-            last.confirmed = true;
             r.target = Some(last.session.clone());
+            r.action = Action::CloseMissing;
+            book.reconcile(&r, &live).unwrap();
+            assert!(book.reconcile(&r, &live).is_err());
             r.action = Action::ReplaceValidator;
         }
         assert!(book.reserve(&r, &p, &live).unwrap_err().contains("Four"));
@@ -921,6 +1000,11 @@ mod tests {
         store.drop_ended("lead");
         let (stored, lost) = read_store(&serde_json::to_vec(&store).unwrap()).unwrap();
         assert!(lost.is_empty());
+        let mut damaged = serde_json::to_value(&store).unwrap();
+        damaged["unit_conversations"].as_array_mut().unwrap().push(json!(false));
+        let (recovered, notice) = read_store(&serde_json::to_vec(&damaged).unwrap()).unwrap();
+        assert_eq!(recovered.unit_conversations, stored.unit_conversations);
+        assert!(notice.iter().any(|entry| entry.contains("unit_conversations")));
         for id in ["first", "middle", "last"] {
             assert!(stored.unit_conversations.contains(&digest(id.as_bytes())));
         }
@@ -1117,6 +1201,7 @@ mod tests {
         assert_eq!(new_lead["replaces"], id);
         assert_eq!(new_lead["runId"], lead["runId"]);
         assert_ne!(new_lead["session"], id);
+        assert_eq!(json!(lock(&h.store).sessions[worker].supervisor), new_lead["session"]);
         assert!(call(&h, &req).is_err());
         req["action"] = json!("engineer");
         for _ in 0..2 {
@@ -1128,6 +1213,9 @@ mod tests {
         }
         assert!(call(&h, &req).unwrap_err().contains("limit"));
         assert_eq!(lock(&spawned).len(), 7);
+        h.runner(json!({"op":"signal","id":worker,"signal":"HUP"})).unwrap();
+        call(&h, &req).unwrap();
+        assert_eq!(lock(&spawned).len(), 8);
         req["action"] = json!("revoke");
         req["revision"] = json!("obsolete");
         req["digest"] = Value::Null;

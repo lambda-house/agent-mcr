@@ -92,6 +92,10 @@ it('requires runtime opt-in, approval and no blockers, and drops stale project a
   result = { ...result, runs: [{ ...lead, confirmed: false, digest: status.charter }] };
   await click('Check project');
   expect(button('Start engineer…')).toBeUndefined();
+  await click('Close missing launch…');
+  expect(invoke).toHaveBeenLastCalledWith('unit_runtime', { request: expect.objectContaining({
+    action: 'closeMissing', runId: 'old', target: 'previous',
+  }) });
   await click('Check unconfirmed launch…');
   expect(invoke).toHaveBeenLastCalledWith('unit_runtime', { request: expect.objectContaining({
     action: 'reconcile', runId: 'old', target: 'previous',

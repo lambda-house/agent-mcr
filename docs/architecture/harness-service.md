@@ -8,7 +8,7 @@ Related [typing holds](typing-holds.md), [sequence numbers](sequence-numbers.md)
 
 ## Experimental Feature Delivery
 
-Native dialogs confirm opt-in, charter and launches. Reconnect or restart expires consent. The vault authenticates project history across sign-ins. Each save invalidates approval. Replacing an ended lead or same-head validator keeps the run and its limits. Each review attempt costs a round. Uncertain starts block run and charter until the runner confirms them. Roles and skills stay pinned. No delivery grants, PR head verification or automatic verdicts. Resume stays barred by conversation hashes after expiry.
+Native dialogs confirm opt-in, charter and launches. Reconnect or restart expires consent. The vault authenticates project history across sign-ins. Each save invalidates approval. Replacing an ended lead or same-head validator keeps the run and its limits. Each review attempt costs a round. Uncertain starts block the run and charter until the runner and harness agree or the operator confirms closure of a missing launch. Closing a missing validator still costs a round. Only active engineers count toward the cap. A replacement lead takes over its run’s engineers. Roles and skills stay pinned. No delivery grants, PR head verification or automatic verdicts. Resume stays barred by conversation hashes after expiry.
 
 ## Hooks and state
 
