@@ -154,3 +154,15 @@ it('reads the features again when its window is looked at, opened straight to Fe
   expect(reads()).toBe(1);
   expect(useFeatures.getState().status!.preset).toBe('beta');
 });
+
+it('requires backend support for Agent Units and lets the operator switch it on separately', async () => {
+  expect(featureOn(null, 'work-units')).toBe(false);
+  expect(featureOn(status(), 'work-units')).toBe(false);
+  vi.mocked(invoke).mockResolvedValue(status({ features: [
+    { id: 'work-units', channel: 'alpha', label: 'Agent Units', summary: 'Preview.', on: false, inUse: false, own: null },
+  ] }));
+  await show(<FeaturesSettings/>);
+  expect(toggle('Agent Units').checked).toBe(false);
+  await act(async () => toggle('Agent Units').click());
+  expect(invoke).toHaveBeenCalledWith('features_set', { change: { id: 'work-units', on: true } });
+});

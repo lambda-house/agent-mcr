@@ -45,6 +45,14 @@ In this order (`on`, `resolve`):
 - Running sessions keep their surfaces when a feature is off: a Supervisor that runs keeps its tile and Cockpit, and **Detach from supervisor** stays. Settings → Harnesses keeps an experimental row while its setting is on.
 - `FeatureGate` stands in place of a surface that is off. Slack's panes are gated wherever they are mounted (`SlackPane`). A pane that shows the note doesn't poll Slack, nor does the count of waiting posts.
 
+### Agent Units
+
+The Experimental switch offers one Claude Feature Delivery preset. The page requires an explicit on state even from an older backend. Rust checks the switch on every preset command and again after a file dialog. The switch grants no rights.
+
+Only Rust reads and writes the portable YAML. Import and export use native pickers without adding a file grant. Import opens a draft, even for an identical file. Save replaces `feature-delivery.json` in the config directory atomically, pairing the checked YAML with a new revision. Only a missing file selects the shipped preset. The revision prevents an ordinary save from reusing a previous approval. It cannot authenticate a file against other programs running as the same user.
+
+The draft charter uses expanded local roles, resolved inference routes, no project and no approval. Its digest cannot authorize a launch. Project controls require the runtime adapter and a saved revision. A project must opt in and the operator must approve its charter explicitly. No delivery rights follow from starting a session.
+
 ## Update history
 
 `CHANGELOG.md` is bundled into the app (`utils/changelog.ts`). Settings → About shows it, and `UpdateBar` shows what changed after an update and what a newer version brings (owner, 10 Dec 2026).

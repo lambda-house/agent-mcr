@@ -35,7 +35,7 @@ pub const FEATURE_DELIVERY: &str = include_str!("feature-delivery.yaml");
 
 /// The role every installation has, with the harness's own tools: never a member
 const SUPERVISOR: &str = "supervisor";
-const MAX_FILE: usize = 256 * 1024;
+pub(super) const MAX_FILE: usize = 256 * 1024;
 const MAX_MEMBERS: usize = 16;
 const MAX_SESSIONS: u32 = 12;
 const MAX_ROUNDS: u32 = 30;

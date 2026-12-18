@@ -19,5 +19,4 @@ export const fixtureCodec = (roleGaps: string[] | null): UnitCodec => ({
     const fault = faults.find(f => broken(f) === text);
     return { error: fault?.error ?? 'the fixture does not know this text' };
   },
-  serialize: async () => exported,
 });

@@ -299,3 +299,25 @@ describe('the Integrations tab', () => {
     expect(host.querySelector('.hs-slack-badge')).toBeNull();
   });
 });
+
+it('waits for explicit Units support and returns passively to Live when disabled', async () => {
+  vi.mocked(slackApi.waiting).mockResolvedValue(0);
+  const units = (on: boolean) => useFeatures.setState({ status: { preset: 'alpha', chosen: true, features: [
+    { id: 'work-units', label: 'Agent Units', summary: '', channel: 'alpha', on, own: null, inUse: false },
+  ] } });
+  try {
+    useFeatures.setState({ status: null });
+    useSessionsView.getState().show('units');
+    await act(async () => root.render(<SessionWorkspace/>)); await flush();
+    expect(button('units')).toBeUndefined();
+    expect(savedView()).toBe('units');
+    await act(async () => units(true)); await flush();
+    expect(button('units').textContent).toContain('Experimental');
+    expect(host.querySelector('[data-view="units"]:not([hidden])')).not.toBeNull();
+    await act(async () => units(false)); await flush();
+    expect(button('units')).toBeUndefined();
+    expect(host.querySelector('[data-view="units"]')).toBeNull();
+    expect(savedView()).toBe('live');
+    expect(useSessionsView.getState().passive).toBe(true);
+  } finally { useFeatures.setState({ status: null }); }
+});
