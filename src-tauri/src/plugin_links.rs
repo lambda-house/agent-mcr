@@ -16,9 +16,8 @@
 //!   Deleted or moved source folders are reported as errors and reattached
 //!   automatically when recreated.
 //! - **A source folder may never answer** (a network share that went away).
-//!   Only `SourceChecker`'s threads touch one: at most one thread and one
-//!   watcher per folder, so a folder that hangs holds up neither the service's
-//!   start, nor the other links, nor unlink and drop.
+//!   Each folder has its own check and watcher registration off the service
+//!   startup path. A stalled build directory can still hold up its own build.
 
 use crate::inference::Unreadable;
 use crate::ui_plugins::{is_valid_plugin_id, plugins_dir};

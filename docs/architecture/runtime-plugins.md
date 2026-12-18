@@ -45,5 +45,5 @@ Each plugin folder `<plugins>/<id>/` (`id`: 1–64 chars `[a-z0-9][a-z0-9_-]*`) 
 
 - **Config (`src-tauri/src/plugin_links.rs`)**: `plugin-links.json` in `<config_dir>`; app-only (`plugin_links` / `plugin_links_rebuild`), never exposed to MCP/agent tools.
 - **Service**: `PluginLinkManager` runs in `--harness` and keeps it alive while links exist only with background consent. Builds run in a process group/job killed on exit, timeout, unlink, edit, or `Drop`.
-- **A source folder may never answer** (a share that went away), and the service must still start, serve and stop. Only `SourceChecker`'s threads touch one, never with the state locked: one check and one watcher per folder, as a shared watcher would stop every link. An answer on `harness.sock` therefore does not mean that edits are watched. After 2 s the status says so; builds wait for the folder, not for its watcher (FSEvents can take seconds).
-- **Limits**: a hung check keeps its thread until the share answers; a `buildCwd` on a dead share can hang that link's build thread.
+- **A source folder may never answer** (a share that went away), and the service must still start, serve and stop. Each folder has its own check and watcher outside the state lock. An answer on `harness.sock` therefore does not mean that edits are watched. Status warns after 2 s for a folder and 10 s for a watcher. Builds wait only for the folder. Early edits can be missed.
+- **Limits**: a hung check keeps its thread until the share answers; a stalled build folder can block that link even after relinking until service restart.

@@ -468,6 +468,31 @@ describe('RuntimePluginManager', () => {
     expect(g.mgr.getSnapshot().known.has('ext-demo')).toBe(true);
   });
 
+  it('discards a first read that returns after the feature was turned off', async () => {
+    const imported = vi.fn(async () => ({}));
+    let resolve!: (value: UiPluginView) => void;
+    let switchOff!: () => void;
+    let enabled = true;
+    const mgr = new RuntimePluginManager({
+      listBundles: async () => ({ dir: '/plugins', enabled, plugins: [], errors: [] }),
+      readBundle: () => new Promise<UiPluginView>((done) => { resolve = done; }),
+      onChanged: async () => () => {},
+      onPolicy: async (handler) => { switchOff = handler; return () => {}; },
+      importBlob: imported,
+    });
+    managers.push(mgr);
+    await mgr.start();
+    const pending = mgr.handleChanged('ext-demo');
+    await vi.waitFor(() => expect(resolve).toBeDefined());
+    enabled = false;
+    switchOff();
+    await mgr.loadAll();
+    resolve(makeBundle({ code: 'stale' }));
+    await pending;
+    expect(imported).not.toHaveBeenCalled();
+    expect(mgr.getSnapshot().known.size).toBe(0);
+  });
+
   it('follows the feature: off at start runs nothing, on loads what is approved, off unloads it', async () => {
     const g = gated(makeBundle({ code: 'v1' }));
     g.state.enabled = false;

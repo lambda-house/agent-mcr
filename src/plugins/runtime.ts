@@ -111,6 +111,7 @@ export class RuntimePluginManager {
   private snapshot: RuntimePluginState = { dir: '', known: this.known, loaded: this.loaded, errors: this.errors };
   private listeners = new Set<() => void>();
   private queues = new Map<string, Promise<void>>();
+  private policyVersion = 0;
   private syncing: Promise<void> = Promise.resolve();
   private unlisten: (() => void)[] = [];
   private startPromise: Promise<void> | null = null;
@@ -186,6 +187,7 @@ export class RuntimePluginManager {
   /** Runs the plugin's code: only `processChanged` calls it, with code the backend gave for the approved files */
   private async loadBundle(bundle: UiPluginView & { code: string }): Promise<boolean> {
     const { manifest } = bundle;
+    const version = this.policyVersion;
     const id = manifest.id;
 
     let mod: { plugin?: McrPlugin; default?: McrPlugin };
@@ -196,6 +198,7 @@ export class RuntimePluginManager {
       return false;
     }
 
+    if (version !== this.policyVersion) return false;
     const candidate = mod.plugin ?? mod.default;
     if (!candidate || typeof candidate.id !== 'string' || typeof candidate.setup !== 'function') {
       this.failPlugin(id, 'plugin module must export `plugin` or default made with createPlugin');
@@ -293,9 +296,12 @@ export class RuntimePluginManager {
   }
 
   private async processChanged(id: string): Promise<void> {
+    const version = this.policyVersion;
     let bundle: UiPluginView | null;
     try {
       bundle = await this.readBundle(id);
+      // A policy refresh may have finished while this first read was pending.
+      if (version !== this.policyVersion) return;
     } catch (error) {
       this.unload(id);
       this.known.delete(id);
@@ -352,6 +358,7 @@ export class RuntimePluginManager {
       // Listening first: what changes during the load is read after it
       this.unlisten.push(await this.onChanged((id) => void this.handleChanged(id)));
       this.unlisten.push(await this.onPolicy(() => {
+        this.policyVersion++;
         this.loadAll().catch((error) => console.error('[runtime-plugin] failed to follow the feature', error));
       }));
       await this.loadAll();
@@ -368,6 +375,7 @@ export class RuntimePluginManager {
   }
 
   dispose(): void {
+    this.policyVersion++;
     this.stopListening();
     for (const id of [...this.loaded.keys()]) {
       this.registry.unregister(id);
