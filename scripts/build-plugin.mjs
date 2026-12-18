@@ -117,6 +117,7 @@ function emitOutputs(stagingDir, manifestPath, outRoot, prod) {
   console.log(
     `[plugin:${manifest.id}] wrote ${pluginDest} (dev=${outManifest.dev}${cssName ? ', style.css' : ''})`,
   );
+  return JSON.stringify(manifest);
 }
 
 async function main() {
@@ -160,13 +161,14 @@ async function main() {
     },
   };
 
+  let publishedManifest;
   const atomicEmitPlugin = {
     name: 'mcr-atomic-plugin-emit',
     buildStart() {
       this.addWatchFile(manifestPath);
     },
     writeBundle() {
-      emitOutputs(stagingDir, manifestPath, outRoot, prod);
+      publishedManifest = emitOutputs(stagingDir, manifestPath, outRoot, prod);
     },
   };
 
@@ -202,11 +204,26 @@ async function main() {
     return;
   }
 
+  // An atomic save can replace the manifest before Vite has registered
+  // its first watch, or detach a file watcher from the old inode. Follow
+  // this one path from before the first build, including on macOS.
+  fs.watchFile(manifestPath, { interval: 500, persistent: false }, () => {
+    if (publishedManifest === undefined) return;
+    try {
+      if (JSON.stringify(readManifest(manifestPath)) !== publishedManifest) {
+        publishedManifest = emitOutputs(stagingDir, manifestPath, outRoot, prod);
+      }
+    } catch (error) {
+      // An incomplete save or rebuild leaves the previous output in place.
+      console.warn('[plugin] waiting for a complete manifest and build:', error.message);
+    }
+  });
   const watcher = await build(viteConfig);
   const destDir = path.join(outRoot, initialManifest.id);
   console.log(`[plugin:${initialManifest.id}] watching ${srcDir} -> ${destDir}`);
 
   const shutdown = async () => {
+    fs.unwatchFile(manifestPath);
     if (watcher && typeof watcher.close === 'function') {
       await watcher.close();
     }
