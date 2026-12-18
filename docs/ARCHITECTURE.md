@@ -56,6 +56,8 @@ The main window (Tauri 2.0, React 19, TypeScript) is one surface, Sessions, with
 
 UI settings, folders, tabs and workspaces live in localStorage (Zustand persist). The harness's own files (`roles.yaml`, `auto-mode.json`, `inference.json` and others) are described with their modules. The backend's config dir (`config_dir_from` in `main.rs`) also holds `access.json`, `history/history.md`, `read-state/` (agent workspace), and `sessions/index.sqlite` with its SQLite sidecars. Revoking session access clears the SQLite index and disables memory access.
 
+Units stores the checked Claude Feature Delivery YAML and a fresh revision together in `feature-delivery.json`. Only absence selects the shipped preset. Each atomic save changes the revision, even for an identical import. The revision detects ordinary edits but cannot authenticate local files. Native import and export add no file grant. The draft charter has no project or approval and its digest cannot authorize a launch.
+
 ## Key Patterns
 
 - React functional components with hooks (no class components except ErrorBoundary)

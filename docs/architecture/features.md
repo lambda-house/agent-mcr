@@ -4,15 +4,15 @@
 
 ### What it does
 
-- `features.rs` lists every feature that is not stable (`FEATURES`), each on the Beta or the Alpha channel. The person picks a preset, and may switch a feature by itself (owner, 10 Dec 2026). A stable feature has no entry and is always on.
+- `features.rs` lists every feature that is not stable (`FEATURES`), each on the Beta or the Alpha channel. Presets allow overrides (owner, 10 Dec 2026). Stable features are unlisted and always on.
 - `docs/FEATURES.md` gives each feature's stage, channel and gate points: keep it in step.
-- The choice is in `features.json` in the config dir. `features_status` and `features_set` run in the app process; the service never reads the file.
+- The app's `features_status` and `features_set` use `features.json` in the config dir.
 
 ### Offers, not allows
 
 - A flag decides what the app offers, never what the service allows. The service still checks every profile id it gets.
 - A feature that changes the service keeps its native confirmation: memory, Slack, Codex hooks, program status and outside agents.
-- Any program of the person can write `features.json`. That is acceptable only because the file shapes nothing but what is shown.
+- Any same-user program can write `features.json`. It grants no authority.
 - Agents are not flags: every installed agent is offered (owner, 10 Dec 2026). An agent's channel is for its badge only (`agent_channel`, from its envelope).
 
 ### How a feature resolves
@@ -28,7 +28,7 @@ In this order (`on`, `resolve`):
 
 ### The file
 
-- The reader is lenient: what it can't read, and an unknown id, count as no choice. `set` is strict: it never writes over a file that can't be read, nor writes more than the reader's cap.
+- Unknown or unreadable choices are absent. `set` refuses unreadable files and oversized writes.
 - `set` merges into what is there, so a later build's keys stay. One `set` runs at a time and answers the status before it lets the lock go; the page sends its writes one after another. So answers come in the order of the writes.
 - Every read goes through `read_capped`: never through a link, the opened handle checked again, a bounded size. The cap for a feature's own state file is large because Slack keeps its history there.
 
@@ -47,11 +47,7 @@ In this order (`on`, `resolve`):
 
 ### Agent Units
 
-The Experimental switch offers one Claude Feature Delivery preset. The page requires an explicit on state even from an older backend. Rust checks the switch on every preset command and again after a file dialog. The switch grants no rights.
-
-Only Rust reads and writes the portable YAML. Import and export use native pickers without adding a file grant. Import opens a draft, even for an identical file. Save replaces `feature-delivery.json` in the config directory atomically, pairing the checked YAML with a new revision. Only a missing file selects the shipped preset. The revision prevents an ordinary save from reusing a previous approval. It cannot authenticate a file against other programs running as the same user.
-
-The draft charter uses expanded local roles, resolved inference routes, no project and no approval. Its digest cannot authorize a launch. Project controls require the runtime adapter and a saved revision. A project must opt in and the operator must approve its charter explicitly. No delivery rights follow from starting a session.
+`work-units` requires explicit backend support. Rust rechecks after native dialogs. Imports are drafts. No rights without project opt-in and explicit charter approval.
 
 ## Update history
 
