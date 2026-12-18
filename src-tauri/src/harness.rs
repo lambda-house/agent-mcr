@@ -11719,7 +11719,12 @@ impl Harness {
                                         (t.placed, t.unsent) = (None, None);
                                     }
                                     (t.draft, t.typed, t.held_told) = (true, now_ms(), false);
-                                    (t.draft_generation, t.draft_word) = (owner, word);
+                                    // The answer came first, even if the new line and the mark
+                                    // share a millisecond. Don't let answered() take a second key
+                                    // for the answer, or the line reported with an Enter (MCR-642).
+                                    let after_answer = asks(t) && (enter || !at_prompt);
+                                    let line = if after_answer && word == DraftWord::One { DraftWord::More } else { word };
+                                    (t.draft_generation, t.draft_word) = (owner, line);
                                 } else if may_clear(t) {
                                     clear_draft(t, now_ms());
                                     lock(&self.draft_words).remove(id);
@@ -35257,6 +35262,30 @@ mod tests {
     /// A word of this build's app on "ex": whether a line is held there after it
     fn told_codex(h: &Harness, op: &str, draft: bool, one: bool) -> bool {
         h.control(&json!({"op": op, "id": "ex", "draft": draft, "one": one})).unwrap()["draft"] == true
+    }
+
+    #[test]
+    fn a_line_after_an_answer_in_the_same_millisecond_as_the_mark_survives() {
+        for first in ["operator_draft", "operator_input"] {
+            let dir = tempfile::tempdir().unwrap();
+            let h = hooked_codex(dir.path());
+            let ex = Codex(&h);
+            ex.shows(QUESTION);
+            ex.title(WORKS);
+            ex.hook("PermissionRequest", "git fetch");
+            let key = first == "operator_draft";
+            assert!(!told_codex(&h, first, key, key));
+            assert!(told_codex(&h, "operator_draft", true, true));
+            {
+                let mut store = lock(&h.store);
+                let t = store.sessions.get_mut("ex").unwrap();
+                t.typed = t.attention.as_ref().unwrap().since;
+            }
+            ex.title(ASKS[1]);
+            ex.title(WORKS);
+            assert!(lock(&h.store).sessions["ex"].draft, "{first}");
+            assert!(!ex.typed_into(), "{first}");
+        }
     }
 
     /// MCR-375 with MCR-187: a question is open beside the input box, and a
