@@ -33,6 +33,33 @@ class InventoryTest(unittest.TestCase):
             deferred=2, tools=0, tools_json_chars=2, system_chars=3, responses=2, peak_input=27,
             compactions=1, last_result_usd=0.25))
 
+    def test_multiple_startup_deltas_stop_at_first_main_request(self):
+        def attachment(kind, **fields):
+            return dict(type="attachment", attachment=dict(type=kind, **fields))
+
+        tools = "deferred_tools_delta"
+        blocks = "mcp_instructions_delta"
+        rows = [
+            attachment(tools, addedNames=["a", "b"], pendingMcpServers=["one", "two"]),
+            attachment(blocks, addedBlocks=["ab", "c"]),
+            dict(attachment(tools, addedNames=["ignored"]), isSidechain=True),
+            dict(type="api-request", id="side", querySource="other"),
+            attachment(tools, addedNames=["c"]),
+            attachment(blocks, addedBlocks=["def"]),
+            attachment(tools, addedNames=[]),
+            attachment(tools, pendingMcpServers=[]),
+            attachment(blocks, addedBlocks=[]),
+            dict(type="api-request", id="r", querySource="repl_main_thread"),
+            attachment(tools, addedNames=["too late"], pendingMcpServers=["late"]),
+            attachment(blocks, addedBlocks=["ignored"]),
+            reply(),
+        ]
+        run = measure(map(json.dumps, rows))
+        self.assertEqual(run["deferred"], 3)
+        self.assertEqual(run["mcp_instruction_chars"], 6)
+        self.assertEqual(run["pending_servers"], 0)
+        self.assertEqual(run["first_input"], 17)
+
     def test_missing_shape_and_cost(self):
         run = measure([json.dumps(reply())])
         self.assertNotIn("tools", run)

@@ -17,15 +17,16 @@ def inventory(attachment, counts):
         counts["skills"] = number(attachment.get("skillCount"))
         if isinstance(attachment.get("content"), str):
             counts["skill_chars"] = len(attachment["content"])
-    elif kind == "deferred_tools_delta" and isinstance(names, list):
-        counts["deferred"] = len(names)
+    elif kind == "deferred_tools_delta":
+        if isinstance(names, list):
+            counts["deferred"] = counts.get("deferred", 0) + len(names)
         pending = attachment.get("pendingMcpServers")
         if isinstance(pending, list):
             counts["pending_servers"] = len(pending)
     elif kind == "mcp_instructions_delta":
         blocks = attachment.get("addedBlocks")
         if isinstance(blocks, list) and all(isinstance(s, str) for s in blocks):
-            counts["mcp_instruction_chars"] = sum(map(len, blocks))
+            counts["mcp_instruction_chars"] = counts.get("mcp_instruction_chars", 0) + sum(map(len, blocks))
 
 
 def shape_counts(shape):
