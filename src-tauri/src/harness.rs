@@ -6985,20 +6985,21 @@ impl Harness {
             return Err("That session is already being restarted".into());
         }
         let started = self.restart_launch(plan);
-        if started.is_err() {
-            // stop_for_restart observes the exit through runner_sessions,
-            // which calls Store::end even if the exit event hasn't arrived.
-            // Remove the mark and check that evidence together. A later exit
-            // will then do its own cleanup. A refused stop keeps the queue.
-            let ended = self.update(|s| {
-                s.restarting.remove(id);
-                s.sessions.get(id).is_some_and(|t| t.state == ENDED)
-            });
-            if ended {
-                crate::upgrade::RunnerRestart::give_up(self, id);
+        // stop_for_restart observes the exit through runner_sessions, which
+        // calls Store::end even if the exit event hasn't arrived. A refused
+        // stop takes the mark off atomically so a later exit cleans up.
+        let ended = started.is_err() && self.update(|s| {
+            if s.sessions.get(id).is_some_and(|t| t.state == ENDED) {
+                return true;
             }
-        }
+            s.restarting.remove(id);
+            false
+        });
         self.launched(lifecycle);
+        // give_up can nudge a waiting peer. Release the launches' lock first.
+        if ended {
+            crate::upgrade::RunnerRestart::give_up(self, id);
+        }
         started
     }
 
@@ -7112,7 +7113,7 @@ impl Harness {
             // The replacement can exit between registration and handover.
             // Its exit would never see work moved onto it afterwards.
             if s.sessions.get(&new_id).is_none_or(|t| t.state == ENDED) {
-                return Err("The replacement session ended before it could take over".to_string());
+                return Err(format!("Replacement session {new_id} ended before it could take over"));
             }
             s.restarting.remove(id);
             for task in s.tasks.values_mut().filter(|t| t.session == id && t.state == "queued") {
@@ -8188,6 +8189,12 @@ impl Harness {
                 forked: fork_of.is_some(),
                 ..Tracked::default()
             };
+            // A replacement may exit before handover. Move the right to
+            // finish its checkout in the same update as the checkout itself.
+            if let Some(old) = replacing.filter(|_| row.worktree.is_some()).and_then(|old| s.sessions.get(old)) {
+                row.supervisor.clone_from(&old.supervisor);
+                row.created_by.clone_from(&old.created_by);
+            }
             // What it will work on (MCR-427): what its creator named, with the
             // sign-in its request came in under. The id is new and nothing
             // else makes a row for it (MCR-465), so none is replaced here
@@ -13582,6 +13589,36 @@ mod tests {
         assert_eq!(lock(&t.spawned).len(), 1);
         assert!(lock(&t.h.store).restarting.is_empty());
         t.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lead_can_finish_the_checkout_when_a_restart_exits_before_handover() {
+        let (dir, work, runner, mut h) = folder_rig();
+        Arc::get_mut(&mut h).unwrap().launch_home = Some(dir.join("home"));
+        let repo = work.join("repo");
+        crate::worktrees::tests::init(&repo);
+        let ex = h.agent_tool("lead", "executor_create", &json!({
+            "profile": "implementer@claude-opus", "worktree": {"repo": repo, "branch": "lane", "base": "main"}
+        })).unwrap();
+        let old = ex["id"].as_str().unwrap();
+        let (heard, go) = hold_at(&h, "registered");
+        let replacement = std::thread::scope(|scope| {
+            let go = go;
+            let result = scope.spawn(|| h.restart(old, true, false));
+            heard.recv_timeout(crate::memory::tests::HEARD).unwrap();
+            let new = runner.last_spawned();
+            h.runner(json!({"op": "signal", "id": new, "signal": "HUP"})).unwrap();
+            h.runner_event(&json!({"event": "exited", "id": new}));
+            go.send(()).unwrap();
+            assert!(result.join().unwrap().unwrap_err().contains(&new));
+            new
+        });
+        let result = h.agent_tool("lead", "executor_end", &json!({"session": replacement})).unwrap();
+        assert_eq!(result["ended"], replacement);
+        assert!(result["worktree"].is_object(), "{result}");
+        drop(runner);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]
