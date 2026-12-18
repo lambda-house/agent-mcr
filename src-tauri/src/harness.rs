@@ -7171,9 +7171,9 @@ impl Harness {
     }
 
     fn cold_for_restart(&self, id: &str, context: &Value) -> bool {
-        // Match Live's cold indication. An assumed lifetime is not evidence
-        // of expiry. A working agent can be refreshing its cache right now.
-        if context["complete"] != true || context["cacheTtlFrom"] != "transcript" || context["cacheLikelyWarm"] != false {
+        // For automatic recovery only, use the same calculated expiry for
+        // recorded and assumed lifetimes. Unknown age or lifetime stays eligible.
+        if context["complete"] != true || !matches!(context["cacheTtlFrom"].as_str(), Some("transcript" | "assumed")) || context["cacheLikelyWarm"] != false {
             return false;
         }
         let store = lock(&self.store);
@@ -27694,6 +27694,29 @@ mod tests {
             "usage": {"input_tokens": input, "cache_read_input_tokens": read, "cache_creation_input_tokens": written_1h, "cache_creation": {"ephemeral_1h_input_tokens": written_1h}, "output_tokens": output}}})
     }
 
+    #[test]
+    fn assumed_context_expiry_only_skips_unattended_idle_sessions() {
+        use crate::agents::Records;
+        use crate::transcript_stats::Figures;
+        let dir = state_dir(None);
+        let h = Harness::open(&dir);
+        for records in [Records::Codex, Records::Qwen] {
+            h.update(|s| {
+                s.sessions.insert("idle".into(), Tracked { state: "idle".into(), ..Tracked::default() });
+            });
+            let figures = Figures { records, last_turn_at: 1, ..Figures::default() };
+            let at = |age, complete| context_figures(&figures, &[], false, 1 + age, complete, 1);
+            assert!(!h.cold_for_restart("idle", &at(CODEX_CACHE_MS - 1, true)));
+            assert!(!h.cold_for_restart("idle", &at(CODEX_CACHE_MS, false)));
+            assert!(h.cold_for_restart("idle", &at(CODEX_CACHE_MS, true)));
+            let old = at(48 * CODEX_CACHE_MS, true);
+            assert_eq!(old["cacheTtlFrom"], "assumed");
+            assert!(h.cold_for_restart("idle", &old));
+            h.update(|s| s.sessions.get_mut("idle").unwrap().attention = Some(Attention::default()));
+            assert!(!h.cold_for_restart("idle", &old));
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn cold_sessions_stay_stopped_only_on_a_runner_restart() {
@@ -27783,7 +27806,7 @@ mod tests {
         h.update(|s| s.sessions.get_mut("ex").unwrap().child_asks.clear());
         h.update(|s| s.sessions.get_mut("ex").unwrap().state = "idle".into());
         assert!(h.cold_for_restart("ex", &c));
-        for (key, value) in [("complete", json!(false)), ("cacheTtlFrom", json!("assumed")), ("cacheLikelyWarm", Value::Null)] {
+        for (key, value) in [("complete", json!(false)), ("cacheTtlFrom", Value::Null), ("cacheLikelyWarm", Value::Null)] {
             let mut uncertain = c.clone();
             uncertain[key] = value;
             assert!(!h.cold_for_restart("ex", &uncertain));
