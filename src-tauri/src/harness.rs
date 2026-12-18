@@ -8681,11 +8681,15 @@ impl Harness {
         // whole screen nothing is typed (MCR-362), not even unbracketed
         let agent = lock(&self.store).sessions.get(session).is_some_and(|t| adapter(&t.profile).is_agent());
         let claude = self.is_claude(session);
-        let takes = || if text.is_empty() { self.enter_takes(session, keys, standing) } else { self.composer_ready(session) == Some(true) };
+        let bracketed = agent || wants_bracketed_paste(&self.snapshot(session)?);
+        let writes = submit_writes(text, bracketed);
+        let enter = writes.len() - 1;
+        // A paste containing only escape bytes disappears in submit_writes.
+        // Guard the resulting bare Enter exactly like an explicit Enter.
+        let takes = || if enter == 0 { self.enter_takes(session, keys, standing) } else { self.composer_ready(session) == Some(true) };
         if claude && !takes() {
             return Err(prompt_refusal(&lock(&self.store), session, standing).unwrap_or(NO_COMPOSER_LINE).into());
         }
-        let bracketed = agent || wants_bracketed_paste(&self.snapshot(session)?);
         // An untracked agent's old approval mark was passed over for what its
         // screen showed: that is read again too (MCR-339)
         if standing.is_some() && !agent && self.at_prompt(session) != Some(true) {
@@ -8705,8 +8709,6 @@ impl Harness {
         if let Some(why) = refused {
             return Err(why.into());
         }
-        let writes = submit_writes(text, bracketed);
-        let enter = writes.len() - 1;
         let (mut armed, mut claimed) = (None, None);
         // The text stays in the box without its Enter, and holds the session
         let unsent = |t: &mut Tracked, now: u64| {
@@ -23411,6 +23413,24 @@ Esc to cancel";
             assert!(h.tool("terminal_write", &json!({"session": "p", "input": input})).is_err());
         }
         assert_eq!(enters(&h), 1);
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_submit_checks_the_enter_after_escape_removal() {
+        let (dir, runner, h) = prompted_rig("claude");
+        for screen in [claude_suggests("run tests", true), claude_screen_with("operator draft")] {
+            lock(&h.shown).insert("p".into(), screen);
+            for (input, submit) in [("\x1b", true), ("\x1b\x1b", true), ("\x1b\\r", false), ("\x1b\\n", false), ("\x1b\n", false)] {
+                let args = json!({"session": "p", "input": input, "submit": submit});
+                let result = h.tool("terminal_write", &args);
+                assert_eq!(result, Err(NO_COMPOSER_LINE.into()), "{args}");
+                assert!(lock(&h.typed).as_ref().unwrap().is_empty());
+            }
+        }
         drop(h);
         drop(runner);
         let _ = std::fs::remove_dir_all(&dir);
