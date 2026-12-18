@@ -1,5 +1,5 @@
-import { Fragment, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { Keyboard, Palette, Puzzle, X } from 'lucide-react';
+import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Grip, Keyboard, Palette, Puzzle, X } from 'lucide-react';
 import { Badge, Button, Kbd, Notice, Segmented, SettingRow } from '@lambda-house/ui';
 import { formatShortcut, menuEntries, type MenuItem } from './commands';
 import { usePlugins, type PluginRegistry } from './plugins';
@@ -39,7 +39,30 @@ function grouped(tabs: SettingsTab[]): Array<{ group: string; tabs: SettingsTab[
   return groups;
 }
 
+const SIZE_KEY = 'workbench.settings.size';
+type DialogSize = { width: number; height: number };
+
+function savedSize(): DialogSize | undefined {
+  try {
+    const size = JSON.parse(localStorage.getItem(SIZE_KEY) ?? 'null');
+    if (Number.isFinite(size?.width) && Number.isFinite(size?.height) && size.width > 0 && size.height > 0) {
+      return { width: size.width, height: size.height };
+    }
+  } catch { /* Storage can be unavailable in a reader. */ }
+}
+
 export function SettingsDialog({ open, onClose, tabs, initialTab }: SettingsDialogProps) {
+  const dialog = useRef<HTMLDivElement>(null);
+  const drag = useRef<{ id: number; x: number; y: number; width: number; height: number } | null>(null);
+  const [size, setSize] = useState<DialogSize | undefined>(savedSize);
+  const remember = (next?: DialogSize) => {
+    setSize(next);
+    try {
+      if (next) localStorage.setItem(SIZE_KEY, JSON.stringify(next));
+      else localStorage.removeItem(SIZE_KEY);
+    } catch { /* Keep this window's choice even without storage. */ }
+  };
+  useEffect(() => { if (!open) drag.current = null; }, [open]);
   const groups = useMemo(() => grouped(tabs), [tabs]);
   const first = groups[0]?.tabs[0]?.id ?? '';
   const [active, setActive] = useState(initialTab ?? first);
@@ -55,7 +78,7 @@ export function SettingsDialog({ open, onClose, tabs, initialTab }: SettingsDial
   if (!open) return null;
   return (
     <div className="modal-overlay settings-overlay" onClick={onClose}>
-      <div className="settings-modal" role="dialog" aria-modal="true" aria-label="Settings" onClick={(e) => e.stopPropagation()}>
+      <div ref={dialog} style={size} className="settings-modal" role="dialog" aria-modal="true" aria-label="Settings" onClick={(e) => e.stopPropagation()}>
         <div className="settings-header">
           <div className="settings-header-title"><h2>Settings</h2></div>
           <div className="settings-header-actions">
@@ -79,6 +102,36 @@ export function SettingsDialog({ open, onClose, tabs, initialTab }: SettingsDial
           </nav>
           <div className="settings-main">{shown?.render()}</div>
         </div>
+        <button type="button" className="settings-resize" aria-label="Resize settings"
+          title="Drag or use arrow keys to resize. Double-click to reset."
+          onPointerDown={e => {
+            if (e.button !== 0 || !e.isPrimary || !dialog.current) return;
+            e.currentTarget.setPointerCapture(e.pointerId);
+            const { offsetWidth: width, offsetHeight: height } = dialog.current;
+            drag.current = { id: e.pointerId, x: e.clientX, y: e.clientY, width, height };
+          }}
+          onPointerMove={e => {
+            const start = drag.current;
+            if (!start || start.id !== e.pointerId) return;
+            // Each edge of a centred dialog travels half the change in size.
+            setSize({ width: Math.max(0, start.width + 2 * (e.clientX - start.x)), height: Math.max(0, start.height + 2 * (e.clientY - start.y)) });
+          }}
+          onLostPointerCapture={e => {
+            if (drag.current?.id !== e.pointerId) return;
+            drag.current = null;
+            const box = dialog.current;
+            if (box) remember({ width: box.offsetWidth, height: box.offsetHeight });
+          }}
+          onDoubleClick={() => remember()}
+          onKeyDown={e => {
+            const box = dialog.current;
+            if (!box) return;
+            const dx = Number(e.key === 'ArrowRight') - Number(e.key === 'ArrowLeft');
+            const dy = Number(e.key === 'ArrowDown') - Number(e.key === 'ArrowUp');
+            if (!dx && !dy) return;
+            e.preventDefault();
+            remember({ width: Math.max(1, box.offsetWidth + dx * 32), height: Math.max(1, box.offsetHeight + dy * 32) });
+          }}><Grip size={14}/></button>
       </div>
     </div>
   );
