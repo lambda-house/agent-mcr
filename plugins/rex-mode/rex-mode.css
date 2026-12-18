@@ -514,10 +514,10 @@ body:has(.rex-sidebar-resizer.active) {
   overflow: hidden;
 }
 
-.rex-split-palette {
+.rex-palette.rex-split-palette {
   width: 100%;
   max-width: 440px;
-  max-height: min(24vh, 100%);
+  max-height: min(30vh, 280px, 100%);
   margin: 0 auto;
 }
 
@@ -711,6 +711,7 @@ body:has(.rex-sidebar-resizer.active) {
 
 .rex-palette-list {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   padding: var(--sp-1);
 }
