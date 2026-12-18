@@ -23,7 +23,8 @@ import { boardPanes } from '../components/BoardView';
 import PanesView from '../components/PanesView';
 import { FeatureGate } from '../components/FeaturesSettings';
 import AgentMark from '../components/AgentMark';
-import { needsYou } from '../components/SessionRow';
+import { HostedRow, needsYou, rowIdle } from '../components/SessionRow';
+import { cacheClass } from '../components/SessionMetrics';
 import {
   agentProfileLabel,
   harnessApi,
@@ -33,7 +34,7 @@ import {
   pathBelow,
   runningFor,
   sectionFolders,
-  sessionSummary,
+  shellHealth,
   shortPath,
   STATE_LABEL,
   subagentActive,
@@ -93,7 +94,10 @@ export {
   PanesView,
   FeatureGate,
   AgentMark,
+  HostedRow,
+  cacheClass,
   needsYou,
+  rowIdle,
   agentProfileLabel,
   harnessApi,
   hostedState,
@@ -102,7 +106,7 @@ export {
   pathBelow,
   runningFor,
   sectionFolders,
-  sessionSummary,
+  shellHealth,
   shortPath,
   STATE_LABEL,
   subagentActive,
@@ -135,7 +139,10 @@ const hostExports = {
   PanesView,
   FeatureGate,
   AgentMark,
+  HostedRow,
+  cacheClass,
   needsYou,
+  rowIdle,
   agentProfileLabel,
   harnessApi,
   hostedState,
@@ -144,7 +151,7 @@ const hostExports = {
   pathBelow,
   runningFor,
   sectionFolders,
-  sessionSummary,
+  shellHealth,
   shortPath,
   STATE_LABEL,
   subagentActive,

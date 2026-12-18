@@ -19,9 +19,10 @@
 .rex-topbar {
   display: flex;
   align-items: center;
+  box-sizing: border-box;
   height: var(--titlebar-height);
   min-height: var(--titlebar-height);
-  padding: 0 var(--sp-2);
+  padding: 9px var(--sp-2) 0;
   gap: var(--sp-1);
   background: var(--surface-1);
   border-bottom: 1px solid var(--line-subtle);
@@ -54,6 +55,10 @@
   background: var(--accent-bg);
   color: var(--accent);
   border-color: var(--accent-line);
+}
+
+.rex-topbar .rex-sidebar-toggle {
+  margin-left: -6px;
 }
 
 .rex-icon-btn:disabled {
@@ -171,14 +176,46 @@
 
 /* Left sidebar */
 .rex-sidebar {
-  width: 236px;
+  width: 290px;
   min-width: 200px;
-  max-width: 300px;
+  max-width: 50vw;
   display: flex;
   flex-direction: column;
-  background: var(--surface-1);
+  /* As the standard Live list: rows sit on the canvas, hover is surface-2 */
+  background: var(--canvas);
   border-right: 1px solid var(--line-subtle);
   flex-shrink: 0;
+}
+
+/* Drag handle between the sidebar and the stage; only a hover/active line shows */
+.rex-sidebar-resizer {
+  flex: 0 0 5px;
+  margin: 0 -3px 0 -2px;
+  position: relative;
+  z-index: 12;
+  cursor: col-resize;
+  background: transparent;
+}
+
+.rex-sidebar-resizer::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  width: 1px;
+  background: transparent;
+  transition: background var(--dur-fast) var(--ease-standard);
+}
+
+.rex-sidebar-resizer:hover::after,
+.rex-sidebar-resizer.active::after {
+  background: var(--accent-fill);
+}
+
+body:has(.rex-sidebar-resizer.active) {
+  cursor: col-resize;
+  user-select: none;
 }
 
 .rex-sidebar-head {
@@ -202,11 +239,12 @@
 
 .rex-sidebar-list {
   flex: 1;
-  overflow-y: auto;
-  padding: var(--sp-2);
+  min-height: 0;
+  overflow: hidden;
+  padding: 8px;
   display: flex;
   flex-direction: column;
-  gap: var(--sp-3);
+  gap: var(--sp-2);
 }
 
 .rex-error {
@@ -235,151 +273,89 @@
   color: var(--text);
 }
 
+/* Session rows reuse the standard Live list markup and styles (hs-* in harness.css).
+   Meter column matches standard 122px at default/wide widths and narrows gently down to 200px. */
+.rex-sidebar-list.hs-list {
+  position: relative;
+  background: transparent;
+  --hs-meter-w: clamp(96px, 42%, 122px);
+}
+
 .rex-flat-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
   display: flex;
   flex-direction: column;
   gap: 2px;
+  min-height: 0;
 }
 
-.rex-project-tag {
-  padding: 0 5px;
-  border-radius: var(--r-sm);
-  background: var(--surface-2);
-  color: var(--text-muted);
-  font-family: var(--font-mono);
-  font-size: var(--fs-11);
-  max-width: 84px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.rex-session-row {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  border: 1px solid transparent;
-  border-radius: var(--r-md);
-}
-
-.rex-session-row:hover {
-  background: var(--hover);
-}
-
-.rex-session-row.is-waiting {
-  background: var(--warn-bg);
-  border-color: var(--warn-line);
-}
-
-.rex-session-row.active {
-  background: var(--selected);
-  border-color: transparent;
-}
-
-.rex-session-btn {
+/* Mirror .session-cockpit .hs-item from harness.css (rex-mode sits outside .session-cockpit),
+   allowing the full-width branch pill to wrap tightly onto the second line. */
+.rex-sidebar .hs-item {
   flex: 1;
   min-width: 0;
   display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 6px 8px;
-  border: none;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  column-gap: 8px;
+  row-gap: 3px;
+  padding: 5px 8px;
+  border: 0;
   background: transparent;
   color: var(--text);
-  font-size: var(--fs-12);
   text-align: left;
   cursor: pointer;
 }
 
-.rex-session-row.is-shell .rex-session-btn {
-  padding: 4px 8px;
-  color: var(--text-muted);
+.rex-branch-row {
+  flex: 0 0 100%;
+  width: 100%;
+  min-width: 0;
 }
 
-.rex-session-row.exited .rex-session-btn {
-  color: var(--text-muted);
-}
-
-.rex-session-main {
+/* Branch pill: same border and text as the standard subfolder pill, spanning 100% width and wrapping cleanly */
+.rex-branch-row .hs-rel.subdir.rex-branch-tag {
   display: flex;
-  align-items: center;
-  gap: 7px;
+  align-items: flex-start;
+  gap: 4px;
+  width: 100%;
+  max-width: none;
+  margin: 0;
+  box-sizing: border-box;
+  padding: 1px 6px;
+  border-radius: 7px;
+  font-size: 10px;
+  line-height: 1.35;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+}
+
+.rex-branch-row .rex-branch-tag > svg {
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+
+.rex-branch-row .rex-branch-tag > span {
+  flex: 1 1 0;
   min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
-.rex-session-name {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.rex-session-meta {
-  font-family: var(--font-mono);
-  font-size: var(--fs-11);
-  color: var(--text-muted);
-  flex-shrink: 0;
-}
-
-.rex-session-sub {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding-left: 20px;
-  font-size: var(--fs-11);
-  color: var(--text-muted);
-  min-width: 0;
-}
-
-.rex-session-sub.is-warning {
-  color: var(--warn);
-}
-
-.rex-session-sub-text {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  min-width: 0;
-}
-
-.rex-branch-tag {
+.rex-sidebar .hs-actions > button {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  padding: 0 5px;
-  border-radius: var(--r-sm);
-  background: var(--surface-2);
-  border: 1px solid var(--line-subtle);
-  font-family: var(--font-mono);
-  font-size: var(--fs-11);
+  justify-content: center;
+  padding: 4px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
   color: var(--text-muted);
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  cursor: pointer;
 }
 
-.rex-branch-tag > span {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.rex-session-close {
-  opacity: 0;
-  margin-right: 4px;
-  transition: opacity var(--dur-fast) var(--ease-standard);
-}
-
-.rex-session-row:hover .rex-session-close,
-.rex-session-row:focus-within .rex-session-close {
-  opacity: 1;
+.rex-sidebar .hs-actions > button:hover {
+  color: var(--text);
 }
 
 @keyframes rex-pulse {
@@ -445,12 +421,27 @@
   display: flex;
 }
 
-.rex-panes.row {
+/* Arbitrary split tree: vertical/horizontal groups of panes, resized with SplitHandle */
+.rex-split {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+}
+
+.rex-split-row {
   flex-direction: row;
 }
 
-.rex-panes.col {
+.rex-split-col {
   flex-direction: column;
+}
+
+.rex-split-child {
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
 }
 
 .rex-pane {
@@ -463,12 +454,16 @@
   background: var(--canvas);
 }
 
-.rex-panes.row .rex-pane + .rex-pane {
-  border-left: 1px solid var(--line);
+.rex-pane-strip-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
 }
 
-.rex-panes.col .rex-pane + .rex-pane {
-  border-top: 1px solid var(--line);
+/* No notice bar under the terminal in simple mode (dropped-input / session-ended messages) */
+.rex-shell .hs-terminal-notice {
+  display: none;
 }
 
 .rex-pane-strip {
@@ -505,6 +500,46 @@
   min-height: 0;
   display: flex;
   flex-direction: column;
+}
+
+/* Blank split pane picker */
+.rex-pane-picker {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--sp-3) var(--sp-4);
+  background: var(--canvas);
+  overflow: hidden;
+}
+
+.rex-split-palette {
+  width: 100%;
+  max-width: 440px;
+  max-height: min(24vh, 100%);
+  margin: 0 auto;
+}
+
+/* Panel / view hosted full size inside a split pane */
+.rex-split-view-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+  background: var(--canvas);
+}
+
+.rex-split-view-body > * {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
+
+.rex-split-view-body .hs-stats {
+  width: 100%;
+  border-left: none;
 }
 
 /* Empty state */

@@ -1,9 +1,10 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   BarChart3,
   Brain,
   ClipboardList,
   Columns2,
+  CornerDownRight,
   FolderPlus,
   GitBranch,
   GitCompare,
@@ -11,6 +12,7 @@ import {
   IdCard,
   ListTodo,
   Moon,
+  Network,
   PanelLeft,
   Plug,
   Plus,
@@ -25,8 +27,16 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
-import { Button, Menu } from '@lambda-house/ui';
-import { JournalProvider, JournalView, refreshJournal, type Journal } from '@lambda-house/journal';
+import { Button, Menu, SplitHandle } from '@lambda-house/ui';
+import {
+  JournalProvider,
+  JournalView,
+  formatSessionTitle,
+  refreshJournal,
+  sessionKey,
+  type Journal,
+  type Session,
+} from '@lambda-house/journal';
 import {
   AgentMark,
   AppCountersList,
@@ -34,6 +44,7 @@ import {
   DocumentsPane,
   FEATURE,
   FeatureGate,
+  HostedRow,
   NO_DRAG,
   PLATFORM,
   PanesView,
@@ -42,6 +53,7 @@ import {
   TerminalPane,
   agentProfileLabel,
   boardPanes,
+  cacheClass,
   harnessApi,
   hostedState,
   journal,
@@ -50,8 +62,9 @@ import {
   notAllowed,
   pickDirectory,
   pluginRegistry,
+  rowIdle,
   runningFor,
-  sessionSummary,
+  shellHealth,
   shortPath,
   subagentActive,
   tildePath,
@@ -91,9 +104,17 @@ function savePinned(folders: string[]) {
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const isAgentProfile = (h: Hosted) => (h.harness?.profile || h.meta.profile || 'shell') !== 'shell';
 const modSymbol = PLATFORM === 'macos' ? '⌘' : 'Ctrl+';
+const SIDEBAR_MIN = 200;
+const SIDEBAR_DEFAULT = 290;
+const SIDEBAR_MAX = 560;
+const clampSidebarWidth = (w: number) => {
+  const viewportMax = typeof window !== 'undefined' ? Math.max(240, Math.floor(window.innerWidth * 0.5)) : SIDEBAR_MAX;
+  return Math.min(SIDEBAR_MAX, viewportMax, Math.max(SIDEBAR_MIN, Math.round(w)));
+};
 
 type SideDrawer = '' | 'changes' | 'documents' | 'profile';
 type OverlayView = '' | 'history' | 'slack' | 'board-reports' | 'board-notes' | 'board-work' | 'stats';
+type SplitView = '' | Exclude<SideDrawer, ''> | Exclude<OverlayView, ''>;
 
 const OVERLAY_TITLE: Record<Exclude<OverlayView, ''>, string> = {
   history: 'Past Sessions',
@@ -110,6 +131,9 @@ const DRAWER_TITLE: Record<Exclude<SideDrawer, ''>, string> = {
   profile: 'Profile & Usage',
 };
 
+const viewTitle = (view: Exclude<SplitView, ''>): string =>
+  view in DRAWER_TITLE ? DRAWER_TITLE[view as Exclude<SideDrawer, ''>] : OVERLAY_TITLE[view as Exclude<OverlayView, ''>];
+
 interface ControlItem {
   id: string;
   group: string;
@@ -117,6 +141,169 @@ interface ControlItem {
   meta?: string;
   icon: React.ReactNode;
   run: () => void;
+  /** Used by a pane's picker so the choice opens in that pane instead of the focused one. */
+  runInPane?: (leafId: string) => void;
+}
+
+// Arbitrary split tree: each leaf is one pane (terminal session, panel/view, or the blank picker)
+type PaneContent =
+  | { kind: 'session'; id: string }
+  | { kind: 'view'; view: Exclude<SplitView, ''> }
+  | { kind: 'picker' };
+interface PaneLeaf {
+  kind: 'leaf';
+  id: string;
+  content: PaneContent;
+}
+interface PaneSplitChild {
+  size: number;
+  node: PaneNode;
+}
+interface PaneSplit {
+  kind: 'split';
+  id: string;
+  dir: 'row' | 'col';
+  children: PaneSplitChild[];
+}
+type PaneNode = PaneLeaf | PaneSplit;
+
+let paneSeq = 0;
+const newPaneId = (prefix: string) => `${prefix}-${Date.now().toString(36)}-${(++paneSeq).toString(36)}`;
+const makeLeaf = (content: PaneContent): PaneLeaf => ({ kind: 'leaf', id: newPaneId('leaf'), content });
+
+function collectLeaves(node: PaneNode | null | undefined): PaneLeaf[] {
+  if (!node) return [];
+  if (node.kind === 'leaf') return [node];
+  return node.children.flatMap((c) => collectLeaves(c.node));
+}
+
+function updateLeafContent(node: PaneNode, leafId: string, content: PaneContent): PaneNode {
+  if (node.kind === 'leaf') return node.id === leafId ? { ...node, content } : node;
+  return { ...node, children: node.children.map((c) => ({ ...c, node: updateLeafContent(c.node, leafId, content) })) };
+}
+
+function splitLeafAt(root: PaneNode, leafId: string, dir: 'row' | 'col', newLeaf: PaneLeaf): PaneNode {
+  const walk = (node: PaneNode): PaneNode => {
+    if (node.kind === 'leaf') {
+      if (node.id !== leafId) return node;
+      return {
+        kind: 'split',
+        id: newPaneId('split'),
+        dir,
+        children: [
+          { size: 0.5, node },
+          { size: 0.5, node: newLeaf },
+        ],
+      };
+    }
+    // A split already running the same way gets the new pane as its sibling (halving the target's share)
+    if (node.dir === dir) {
+      const idx = node.children.findIndex((c) => c.node.kind === 'leaf' && c.node.id === leafId);
+      if (idx >= 0) {
+        const target = node.children[idx];
+        const half = target.size / 2;
+        const children = [...node.children];
+        children.splice(idx, 1, { size: half, node: target.node }, { size: half, node: newLeaf });
+        return { ...node, children };
+      }
+    }
+    return { ...node, children: node.children.map((c) => ({ ...c, node: walk(c.node) })) };
+  };
+  return walk(root);
+}
+
+function removeLeafAt(node: PaneNode, leafId: string): PaneNode | null {
+  if (node.kind === 'leaf') return node.id === leafId ? null : node;
+  const kids = node.children
+    .map((c) => ({ ...c, node: removeLeafAt(c.node, leafId) }))
+    .filter((c): c is PaneSplitChild => c.node !== null);
+  if (kids.length === 0) return null;
+  if (kids.length === 1) return kids[0].node;
+  const total = kids.reduce((sum, c) => sum + c.size, 0);
+  return { ...node, children: kids.map((c) => ({ ...c, size: c.size / total })) };
+}
+
+function updateSplitChildren(node: PaneNode, splitId: string, update: (split: PaneSplit) => PaneSplit): PaneNode {
+  if (node.kind === 'leaf') return node;
+  if (node.id === splitId) return update(node);
+  return { ...node, children: node.children.map((c) => ({ ...c, node: updateSplitChildren(c.node, splitId, update) })) };
+}
+
+/** Renders a split node and its SplitHandle resizers using the same handle the full UI uses. */
+function RexSplitGroup({
+  node,
+  renderChild,
+  onSizes,
+}: {
+  node: PaneSplit;
+  renderChild: (node: PaneNode) => React.ReactNode;
+  onSizes: (splitId: string, sizes: number[]) => void;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const drag = useRef<{ sizes: number[]; total: number } | null>(null);
+  const minShare = 0.08;
+  const resizeBy = (divider: number, fraction: number, base: number[]) => {
+    const sizes = base.slice();
+    const move = Math.max(minShare - sizes[divider], Math.min(sizes[divider + 1] - minShare, fraction));
+    sizes[divider] += move;
+    sizes[divider + 1] -= move;
+    onSizes(node.id, sizes);
+  };
+  const measure = () => {
+    const el = ref.current;
+    if (!el) return 0;
+    return node.dir === 'row' ? el.clientWidth : el.clientHeight;
+  };
+  return (
+    <div ref={ref} className={`rex-split rex-split-${node.dir}`}>
+      {node.children.map((child, index) => (
+        <React.Fragment key={child.node.id}>
+          {index > 0 && (
+            <SplitHandle
+              orientation={node.dir === 'row' ? 'vertical' : 'horizontal'}
+              label="split panes"
+              onDragStart={() => {
+                drag.current = { sizes: node.children.map((c) => c.size), total: measure() };
+              }}
+              onDrag={(delta) => {
+                const start = drag.current;
+                if (!start || start.total <= 0) return;
+                resizeBy(index - 1, delta / start.total, start.sizes);
+              }}
+              onDragEnd={() => {
+                drag.current = null;
+              }}
+              onStep={(delta) => {
+                const total = measure();
+                if (total <= 0) return;
+                resizeBy(index - 1, delta / total, node.children.map((c) => c.size));
+              }}
+              onToggle={() =>
+                onSizes(
+                  node.id,
+                  node.children.map(() => 1 / node.children.length),
+                )
+              }
+            />
+          )}
+          <div className="rex-split-child" style={{ flexGrow: child.size, flexBasis: 0, flexShrink: 1 }}>
+            {renderChild(child.node)}
+          </div>
+        </React.Fragment>
+      ))}
+    </div>
+  );
+}
+
+function filterControlItems(items: ControlItem[], query: string): ControlItem[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return items;
+  return items.filter(
+    (item) =>
+      item.label.toLowerCase().includes(q) ||
+      item.group.toLowerCase().includes(q) ||
+      (item.meta && item.meta.toLowerCase().includes(q)),
+  );
 }
 
 export interface SimpleWorkspaceProps {
@@ -152,13 +339,25 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
   const [error, setError] = useState('');
   const [starting, setStarting] = useState(false);
 
+  // Shared tick for the sidebar's durations (state pill, waits, cache)
+  const [clock, setClock] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setClock(Date.now()), 5000);
+    return () => clearInterval(timer);
+  }, []);
+
+  // Session figures (context, cache, compactions, cost) come from the shared journal index, as in full mode
+  const journalState = useSyncExternalStore(journal.store.subscribe, journal.store.getState);
+
   // Rex layout state lives in the host (usePluginState) so a hot swap of this plugin keeps it
   const [sidebarOpen, setSidebarOpen] = usePluginState(PLUGIN_ID, 'sidebarOpen', true);
+  const [sidebarWidth, setSidebarWidth] = usePluginState(PLUGIN_ID, 'sidebarWidth', SIDEBAR_DEFAULT);
   const [tabs, setTabs] = usePluginState<string[]>(PLUGIN_ID, 'tabs', []);
-  const [primaryId, setPrimaryId] = usePluginState<string | null>(PLUGIN_ID, 'primaryId', null);
-  const [splitDir, setSplitDir] = usePluginState<'row' | 'col' | null>(PLUGIN_ID, 'splitDir', null);
-  const [splitId, setSplitId] = usePluginState<string | null>(PLUGIN_ID, 'splitId', null);
-  const [focusedSlot, setFocusedSlot] = usePluginState<'primary' | 'split'>(PLUGIN_ID, 'focusedSlot', 'primary');
+  // The pane tree lives in the host plugin state so splits, ratios and pane contents survive a hot swap
+  const [layout, setLayout] = usePluginState<PaneNode | null>(PLUGIN_ID, 'paneLayout', null);
+  const [focusedLeafId, setFocusedLeafId] = usePluginState<string>(PLUGIN_ID, 'focusedLeafId', '');
+  // Pre-tree state from earlier builds; only read once to carry the open session over a hot swap
+  const [legacyPrimaryId, setLegacyPrimaryId] = usePluginState<string | null>(PLUGIN_ID, 'primaryId', null);
 
   // On-demand session drawer & full-mode overlay views (all driven from Control Panel)
   const [drawer, setDrawer] = usePluginState<SideDrawer>(PLUGIN_ID, 'drawer', '');
@@ -169,11 +368,23 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
   const [paletteQuery, setPaletteQuery] = useState('');
   const [paletteIndex, setPaletteIndex] = useState(0);
 
+  // Blank split pane picker (shown right after a split until a session is chosen)
+  const [splitQuery, setSplitQuery] = useState('');
+  const [splitIndex, setSplitIndex] = useState(0);
+
   // Popup menu for "+" buttons (top bar or folder)
   const [spawnMenu, setSpawnMenu] = useState<{ cwd: string; top: number; left: number } | null>(null);
 
   const mounted = useRef(true);
+  const [sidebarResizing, setSidebarResizing] = useState(false);
+  const sidebarRef = useRef<HTMLElement>(null);
   const paletteInputRef = useRef<HTMLInputElement>(null);
+  const paneInputs = useRef(new Map<string, HTMLInputElement>());
+  const leaves = useMemo(() => collectLeaves(layout), [layout]);
+  const focusedLeaf = useMemo(
+    () => leaves.find((l) => l.id === focusedLeafId) ?? leaves[0] ?? null,
+    [leaves, focusedLeafId],
+  );
 
   useEffect(() => {
     mounted.current = true;
@@ -203,6 +414,49 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     void refresh();
   }, [refresh]);
 
+  // Know whether session access is on (the journal store may not have been asked yet in simple mode)
+  useEffect(() => {
+    if (journalState.enabled !== null) return;
+    let alive = true;
+    journal.host
+      .access()
+      .then((value) => {
+        if (alive) journal.store.getState().setEnabled(!!value);
+      })
+      .catch(() => {
+        /* not allowed / not available: no figures */
+      });
+    return () => {
+      alive = false;
+    };
+  }, [journalState.enabled]);
+
+  // Keep the index fresh while the sidebar shows session figures
+  useEffect(() => {
+    if (!journalState.enabled) return;
+    void refreshJournal(journal);
+    const timer = setInterval(() => {
+      if (!document.hidden) void refreshJournal(journal);
+    }, 10_000);
+    return () => clearInterval(timer);
+  }, [journalState.enabled]);
+
+  const indexedByKey = useMemo(() => {
+    const map = new Map<string, Session>();
+    for (const session of journalState.snapshot.sessions ?? []) map.set(sessionKey(session), session);
+    return map;
+  }, [journalState.snapshot.sessions]);
+
+  const sessionTitles = useMemo(
+    () =>
+      Object.fromEntries(
+        (journalState.snapshot.sessions ?? [])
+          .filter((s) => !s.parentId)
+          .map((s) => [s.id, formatSessionTitle(s)]),
+      ),
+    [journalState.snapshot.sessions],
+  );
+
   // Load recent resumable sessions when Control Panel opens or on empty state
   const loadResumable = useCallback(() => {
     harnessApi
@@ -221,6 +475,16 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
 
   const hostedById = useMemo(() => new Map(hosted.map((h) => [h.id, h])), [hosted]);
 
+  const executorCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const h of hosted) {
+      if (h.exit) continue;
+      const supervisorId = h.harness?.supervisor;
+      if (supervisorId) counts.set(supervisorId, (counts.get(supervisorId) ?? 0) + 1);
+    }
+    return counts;
+  }, [hosted]);
+
   // Drop stale tab / pane references if a session was forgotten
   useEffect(() => {
     if (!live) return; // not read yet: a swap must not drop tabs against an empty list
@@ -228,16 +492,37 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
       const next = prev.filter((id) => hostedById.has(id));
       return next.length === prev.length ? prev : next;
     });
-    if (primaryId && !hostedById.has(primaryId)) {
+    if (!layout) return;
+    const stale = collectLeaves(layout).filter((l) => l.content.kind === 'session' && !hostedById.has(l.content.id));
+    if (stale.length === 0) return;
+    let next: PaneNode | null = layout;
+    for (const leaf of stale) next = next ? removeLeafAt(next, leaf.id) : null;
+    if (!next) {
       const fallback = hosted.find((h) => !h.exit)?.id ?? hosted[0]?.id ?? null;
-      setPrimaryId(fallback);
+      if (fallback) {
+        const leaf = makeLeaf({ kind: 'session', id: fallback });
+        next = leaf;
+        setTabs((prev) => (prev.includes(fallback) ? prev : [...prev, fallback]));
+        setFocusedLeafId(leaf.id);
+      }
     }
-    if (splitId && !hostedById.has(splitId)) {
-      setSplitId(null);
-      setSplitDir(null);
-      setFocusedSlot('primary');
-    }
-  }, [live, hosted, hostedById, primaryId, splitId, setTabs, setPrimaryId, setSplitId, setSplitDir, setFocusedSlot]);
+    setLayout(next);
+  }, [live, hosted, hostedById, layout, setTabs, setLayout, setFocusedLeafId]);
+
+  // Keep the focused leaf pointing at a pane that still exists
+  useEffect(() => {
+    if (leaves.length === 0) return;
+    if (!leaves.some((l) => l.id === focusedLeafId)) setFocusedLeafId(leaves[0].id);
+  }, [leaves, focusedLeafId, setFocusedLeafId]);
+
+  // Carry the open session over from the single-split state older builds kept
+  useEffect(() => {
+    if (layout || !legacyPrimaryId || !hostedById.has(legacyPrimaryId)) return;
+    const leaf = makeLeaf({ kind: 'session', id: legacyPrimaryId });
+    setLayout(leaf);
+    setFocusedLeafId(leaf.id);
+    setLegacyPrimaryId(null);
+  }, [layout, legacyPrimaryId, hostedById, setLayout, setFocusedLeafId, setLegacyPrimaryId]);
 
   // Auto-open the first running session on the plugin's first mount only, never after a hot swap
   const [autoOpened, setAutoOpened] = usePluginState(PLUGIN_ID, 'autoOpened', false);
@@ -247,11 +532,15 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     const first = hosted.find((h) => !h.exit) ?? hosted[0];
     if (first) {
       setTabs((prev) => (prev.includes(first.id) ? prev : [...prev, first.id]));
-      setPrimaryId((prev) => prev ?? first.id);
+      const leaf = makeLeaf({ kind: 'session', id: first.id });
+      setLayout((prev) => prev ?? leaf);
+      setFocusedLeafId((prev) => prev || leaf.id);
     }
-  }, [hosted, autoOpened, setAutoOpened, setTabs, setPrimaryId]);
+  }, [hosted, autoOpened, setAutoOpened, setTabs, setLayout, setFocusedLeafId]);
 
-  const focusedSessionId = focusedSlot === 'split' && splitId ? splitId : primaryId;
+  const focusedSessionLeaf = focusedLeaf && focusedLeaf.content.kind === 'session' ? focusedLeaf : null;
+  const fallbackSessionLeaf = focusedSessionLeaf ?? leaves.find((l) => l.content.kind === 'session') ?? null;
+  const focusedSessionId = fallbackSessionLeaf?.content.kind === 'session' ? fallbackSessionLeaf.content.id : null;
   const focusedSession = focusedSessionId ? hostedById.get(focusedSessionId) ?? null : null;
 
   const startable = useMemo(() => {
@@ -279,25 +568,38 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     return [...flat.filter(supervisor), ...flat.filter((f) => !supervisor(f))];
   }, [hosted, pinned]);
 
-  const openSession = useCallback(
-    (id: string, target: 'focused' | 'split' = 'focused') => {
-      setTabs((prev) => (prev.includes(id) ? prev : [...prev, id]));
-      if (target === 'split') {
-        setSplitId(id);
-        setSplitDir((d) => d ?? 'row');
-        setFocusedSlot('split');
-      } else if (focusedSlot === 'split' && splitDir) {
-        setSplitId(id);
-      } else {
-        setPrimaryId(id);
-        setFocusedSlot('primary');
+  const placeSessionInLeaf = useCallback(
+    (sessionId: string, leafId?: string | null) => {
+      const target = leafId ?? focusedLeafId;
+      if (target && collectLeaves(layout).some((l) => l.id === target)) {
+        setLayout((prev) => (prev ? updateLeafContent(prev, target, { kind: 'session', id: sessionId }) : prev));
+        setFocusedLeafId(target);
+        return;
       }
+      const current = collectLeaves(layout);
+      if (current.length > 0) {
+        const first = current[0].id;
+        setLayout((prev) => (prev ? updateLeafContent(prev, first, { kind: 'session', id: sessionId }) : prev));
+        setFocusedLeafId(first);
+        return;
+      }
+      const leaf = makeLeaf({ kind: 'session', id: sessionId });
+      setLayout(leaf);
+      setFocusedLeafId(leaf.id);
+    },
+    [focusedLeafId, layout, setLayout, setFocusedLeafId],
+  );
+
+  const openSession = useCallback(
+    (id: string, leafId?: string | null) => {
+      setTabs((prev) => (prev.includes(id) ? prev : [...prev, id]));
+      placeSessionInLeaf(id, leafId);
       const h = hostedById.get(id);
       if (h && needsYou(h)) {
         void harnessApi.ack(h.id, h.harness?.attention?.since).catch(() => {});
       }
     },
-    [focusedSlot, splitDir, hostedById],
+    [hostedById, placeSessionInLeaf, setTabs],
   );
 
   const addFolder = useCallback((dir: string) => {
@@ -319,7 +621,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
   }, [addFolder]);
 
   const startSession = useCallback(
-    async (profile: string, cwd: string, options?: { resume?: string; inSplit?: 'row' | 'col' }) => {
+    async (profile: string, cwd: string, options?: { resume?: string; leafId?: string | null }) => {
       const folder = cwd || defaultCwd;
       if (!folder) {
         await pickAndAddFolder();
@@ -332,56 +634,55 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         if (!mounted.current) return;
         setHosted((prev) => (prev.some((x) => x.id === created.id) ? prev : [created, ...prev]));
         setTabs((prev) => (prev.includes(created.id) ? prev : [...prev, created.id]));
-        if (options?.inSplit) {
-          setSplitDir(options.inSplit);
-          setSplitId(created.id);
-          setFocusedSlot('split');
-        } else {
-          setPrimaryId(created.id);
-          setFocusedSlot('primary');
-        }
+        placeSessionInLeaf(created.id, options?.leafId);
       } catch (e) {
         if (mounted.current) setError(errText(e));
       } finally {
         if (mounted.current) setStarting(false);
       }
     },
-    [defaultCwd, pickAndAddFolder],
+    [defaultCwd, pickAndAddFolder, placeSessionInLeaf],
   );
 
-  const openSupervisor = useCallback(async () => {
-    setStarting(true);
-    setError('');
-    try {
-      const sup = await harnessApi.supervisor(120, 32);
-      if (!mounted.current) return;
-      setHosted((prev) => (prev.some((x) => x.id === sup.id) ? prev : [sup, ...prev]));
-      setTabs((prev) => (prev.includes(sup.id) ? prev : [...prev, sup.id]));
-      setPrimaryId(sup.id);
-      setFocusedSlot('primary');
-    } catch (e) {
-      if (mounted.current) setError(errText(e));
-    } finally {
-      if (mounted.current) setStarting(false);
-    }
-  }, []);
+  const openSupervisor = useCallback(
+    async (leafId?: string | null) => {
+      setStarting(true);
+      setError('');
+      try {
+        const sup = await harnessApi.supervisor(120, 32);
+        if (!mounted.current) return;
+        setHosted((prev) => (prev.some((x) => x.id === sup.id) ? prev : [sup, ...prev]));
+        setTabs((prev) => (prev.includes(sup.id) ? prev : [...prev, sup.id]));
+        placeSessionInLeaf(sup.id, leafId);
+      } catch (e) {
+        if (mounted.current) setError(errText(e));
+      } finally {
+        if (mounted.current) setStarting(false);
+      }
+    },
+    [placeSessionInLeaf],
+  );
 
   const closeTab = useCallback(
     (id: string) => {
-      setTabs((prev) => {
-        const next = prev.filter((x) => x !== id);
-        if (primaryId === id) {
-          setPrimaryId(next[0] ?? null);
+      const nextTabs = tabs.filter((x) => x !== id);
+      setTabs(nextTabs);
+      if (!layout) return;
+      let nextLayout: PaneNode | null = layout;
+      for (const leaf of collectLeaves(layout)) {
+        if (leaf.content.kind === 'session' && leaf.content.id === id) {
+          nextLayout = nextLayout ? removeLeafAt(nextLayout, leaf.id) : null;
         }
-        if (splitId === id) {
-          setSplitId(null);
-          setSplitDir(null);
-          setFocusedSlot('primary');
-        }
-        return next;
-      });
+      }
+      if (!nextLayout && nextTabs.length > 0) {
+        const leaf = makeLeaf({ kind: 'session', id: nextTabs[0] });
+        setLayout(leaf);
+        setFocusedLeafId(leaf.id);
+      } else {
+        setLayout(nextLayout);
+      }
     },
-    [primaryId, splitId],
+    [tabs, layout, setTabs, setLayout, setFocusedLeafId],
   );
 
   const stopOrForgetSession = useCallback(
@@ -401,29 +702,60 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     [closeTab, refresh],
   );
 
+  // Split one pane: the new pane beside/below it starts blank with the picker (right = row, down = col)
+  const splitPane = useCallback(
+    (leafId: string, dir: 'row' | 'col') => {
+      const newLeaf = makeLeaf({ kind: 'picker' });
+      setLayout((prev) => (prev && collectLeaves(prev).some((l) => l.id === leafId) ? splitLeafAt(prev, leafId, dir, newLeaf) : prev));
+      setFocusedLeafId(newLeaf.id);
+      setSplitQuery('');
+    },
+    [setLayout, setFocusedLeafId],
+  );
+
   const triggerSplit = useCallback(
     (dir: 'row' | 'col') => {
-      if (splitDir === dir && splitId) {
-        setSplitDir(null);
-        setSplitId(null);
-        setFocusedSlot('primary');
-        return;
-      }
-      if (splitId) {
-        setSplitDir(dir);
-        return;
-      }
-      const other = tabs.find((id) => id !== primaryId) ?? hosted.find((h) => !h.exit && h.id !== primaryId)?.id;
-      if (other) {
-        setSplitDir(dir);
-        setSplitId(other);
-        setTabs((prev) => (prev.includes(other) ? prev : [...prev, other]));
-        setFocusedSlot('split');
-      } else {
-        void startSession('shell', defaultCwd, { inSplit: dir });
-      }
+      // Top bar/keyboard split acts on the focused pane (or the first real pane while a blank picker is focused)
+      const target =
+        (focusedLeaf && focusedLeaf.content.kind !== 'picker' ? focusedLeaf : null) ??
+        leaves.find((l) => l.content.kind !== 'picker') ??
+        focusedLeaf ??
+        leaves[0] ??
+        null;
+      if (target) splitPane(target.id, dir);
     },
-    [splitDir, splitId, tabs, primaryId, hosted, startSession, defaultCwd],
+    [focusedLeaf, leaves, splitPane],
+  );
+
+  const openSplitView = useCallback(
+    (view: Exclude<SplitView, ''>, leafId?: string | null) => {
+      const target = leafId ?? focusedLeafId;
+      if (!layout || !collectLeaves(layout).some((l) => l.id === target)) return;
+      setLayout((prev) => (prev ? updateLeafContent(prev, target, { kind: 'view', view }) : prev));
+      setFocusedLeafId(target);
+    },
+    [focusedLeafId, layout, setLayout, setFocusedLeafId],
+  );
+
+  const closePane = useCallback(
+    (leafId: string) => {
+      setLayout((prev) => (prev ? removeLeafAt(prev, leafId) : prev));
+    },
+    [setLayout],
+  );
+
+  const resizeSplit = useCallback(
+    (splitId: string, sizes: number[]) => {
+      setLayout((prev) =>
+        prev
+          ? updateSplitChildren(prev, splitId, (split) => ({
+              ...split,
+              children: split.children.map((child, index) => ({ ...child, size: sizes[index] ?? child.size })),
+            }))
+          : prev,
+      );
+    },
+    [setLayout],
   );
 
   const allowBackground = useCallback(async () => {
@@ -450,17 +782,16 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
           if (!mounted.current) return;
           setHosted((prev) => (prev.some((x) => x.id === resumed.id) ? prev : [resumed, ...prev]));
           setTabs((prev) => (prev.includes(resumed.id) ? prev : [...prev, resumed.id]));
-          setPrimaryId(resumed.id);
-          setFocusedSlot('primary');
+          placeSessionInLeaf(resumed.id);
           setOverlay('');
         },
       },
     }),
-    [],
+    [placeSessionInLeaf],
   );
 
   // Control Panel: everything from Full mode except the sidebar
-  const controlItems = useMemo<ControlItem[]>(() => {
+  const allControlItems = useMemo<ControlItem[]>(() => {
     const items: ControlItem[] = [];
     const home = status?.home ?? '';
 
@@ -470,10 +801,11 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
       items.push({
         id: `session:${h.id}`,
         group: 'Sessions',
-        label: liveSessionLabel(h),
+        label: liveSessionLabel(h, sessionTitles),
         meta: shortPath(tildePath(h.cwd, home)),
         icon: <AgentMark profile={h.harness?.profile || h.meta.profile || ''} size={13} />,
         run: () => openSession(h.id),
+        runInPane: (leafId) => openSession(h.id, leafId),
       });
     }
 
@@ -486,6 +818,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         meta: defaultCwd ? shortPath(tildePath(defaultCwd, home)) : 'Choose folder',
         icon: <AgentMark profile={p.id} size={13} />,
         run: () => void startSession(p.id, defaultCwd),
+        runInPane: (leafId) => void startSession(p.id, defaultCwd, { leafId }),
       });
     }
     for (const ap of (status?.agentProfiles ?? []).filter((p) => startable.some((s) => s.id === p.adapter))) {
@@ -496,6 +829,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         meta: defaultCwd ? shortPath(tildePath(defaultCwd, home)) : 'Choose folder',
         icon: <AgentMark profile={ap.adapter} size={13} />,
         run: () => void startSession(ap.id, defaultCwd),
+        runInPane: (leafId) => void startSession(ap.id, defaultCwd, { leafId }),
       });
     }
     items.push({
@@ -515,6 +849,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         meta: shortPath(tildePath(r.cwd, home)),
         icon: <History size={13} />,
         run: () => void startSession('', r.cwd, { resume: r.id }),
+        runInPane: (leafId) => void startSession('', r.cwd, { resume: r.id, leafId }),
       });
     }
 
@@ -528,6 +863,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
           meta: `${modSymbol}⇧G`,
           icon: <GitCompare size={13} />,
           run: () => toggleDrawer('changes'),
+          runInPane: (leafId) => openSplitView('changes', leafId),
         },
         {
           id: 'panel:documents',
@@ -536,6 +872,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
           meta: 'CLAUDE.md, AGENTS.md, plans',
           icon: <Brain size={13} />,
           run: () => toggleDrawer('documents'),
+          runInPane: (leafId) => openSplitView('documents', leafId),
         },
         {
           id: 'panel:profile',
@@ -544,6 +881,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
           meta: 'Tokens, context, tools',
           icon: <IdCard size={13} />,
           run: () => toggleDrawer('profile'),
+          runInPane: (leafId) => openSplitView('profile', leafId),
         },
       );
     }
@@ -557,6 +895,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         meta: 'Search transcripts & resume',
         icon: <History size={13} />,
         run: () => setOverlay('history'),
+        runInPane: (leafId) => openSplitView('history', leafId),
       },
       {
         id: 'view:slack',
@@ -565,6 +904,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         meta: 'Approvals & channels',
         icon: <Plug size={13} />,
         run: () => setOverlay('slack'),
+        runInPane: (leafId) => openSplitView('slack', leafId),
       },
       {
         id: 'view:reports',
@@ -573,6 +913,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         meta: 'Board reports',
         icon: <ClipboardList size={13} />,
         run: () => setOverlay('board-reports'),
+        runInPane: (leafId) => openSplitView('board-reports', leafId),
       },
       {
         id: 'view:notes',
@@ -581,6 +922,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         meta: 'Shared live notes',
         icon: <StickyNote size={13} />,
         run: () => setOverlay('board-notes'),
+        runInPane: (leafId) => openSplitView('board-notes', leafId),
       },
       {
         id: 'view:work',
@@ -589,6 +931,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         meta: 'Work-graph projects',
         icon: <ListTodo size={13} />,
         run: () => setOverlay('board-work'),
+        runInPane: (leafId) => openSplitView('board-work', leafId),
       },
       {
         id: 'view:stats',
@@ -597,6 +940,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         meta: 'App-wide counters',
         icon: <BarChart3 size={13} />,
         run: () => setOverlay('stats'),
+        runInPane: (leafId) => openSplitView('stats', leafId),
       },
       {
         id: 'view:supervisor',
@@ -605,6 +949,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         meta: 'Supervise other sessions',
         icon: <Radar size={13} />,
         run: () => void openSupervisor(),
+        runInPane: (leafId) => void openSupervisor(leafId),
       },
     );
 
@@ -661,16 +1006,10 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
       },
     );
 
-    const q = paletteQuery.trim().toLowerCase();
-    if (!q) return items;
-    return items.filter(
-      (item) =>
-        item.label.toLowerCase().includes(q) ||
-        item.group.toLowerCase().includes(q) ||
-        (item.meta && item.meta.toLowerCase().includes(q)),
-    );
+    return items;
   }, [
     hosted,
+    sessionTitles,
     status,
     startable,
     defaultCwd,
@@ -678,17 +1017,28 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     focusedSession,
     drawer,
     theme,
-    paletteQuery,
     openSession,
     startSession,
     pickAndAddFolder,
     toggleDrawer,
     openSupervisor,
+    openSplitView,
     setSettingsOpen,
     triggerSplit,
     refresh,
     setTheme,
   ]);
+
+  const controlItems = useMemo(
+    () => filterControlItems(allControlItems, paletteQuery),
+    [allControlItems, paletteQuery],
+  );
+
+  // Blank split pane: same choices as the control panel, without the Application group
+  const splitPickerItems = useMemo(
+    () => filterControlItems(allControlItems.filter((item) => item.group !== 'Application'), splitQuery),
+    [allControlItems, splitQuery],
+  );
 
   useEffect(() => {
     setPaletteIndex(0);
@@ -699,6 +1049,17 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
       requestAnimationFrame(() => paletteInputRef.current?.focus());
     }
   }, [paletteOpen]);
+
+  useEffect(() => {
+    setSplitIndex(0);
+  }, [splitQuery]);
+
+  useEffect(() => {
+    if (focusedLeaf?.content.kind === 'picker') {
+      const id = focusedLeaf.id;
+      requestAnimationFrame(() => paneInputs.current.get(id)?.focus());
+    }
+  }, [focusedLeaf, leaves]);
 
   // Rex keyboard shortcuts (capture phase + stopPropagation prevents Workbench useCommandKeys from firing underneath)
   useEffect(() => {
@@ -784,57 +1145,204 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     setSpawnMenu({ cwd, top: rect.bottom + 4, left: Math.min(rect.left, window.innerWidth - 200) });
   };
 
-  const renderTerminalSlot = (sessionId: string, slot: 'primary' | 'split') => {
-    const h = hostedById.get(sessionId);
-    if (!h) return null;
-    const isFocused = focusedSlot === slot;
-    const label = liveSessionLabel(h);
-    return (
-      <div
-        key={`${slot}:${h.id}`}
-        className={`rex-pane${isFocused ? ' focused' : ''}`}
-        onMouseDown={() => setFocusedSlot(slot)}
+  const paneStripActions = (leaf: PaneLeaf, closeLabel: string) => (
+    <span className="rex-pane-strip-actions">
+      <button
+        type="button"
+        className="rex-tab-close"
+        aria-label="Split right"
+        title={`Split right (${modSymbol}D)`}
+        onClick={(e) => {
+          e.stopPropagation();
+          splitPane(leaf.id, 'row');
+        }}
       >
-        {splitDir && (
+        <Columns2 size={12} />
+      </button>
+      <button
+        type="button"
+        className="rex-tab-close"
+        aria-label="Split down"
+        title={`Split down (${modSymbol}⇧D)`}
+        onClick={(e) => {
+          e.stopPropagation();
+          splitPane(leaf.id, 'col');
+        }}
+      >
+        <Rows2 size={12} />
+      </button>
+      {leaves.length > 1 && (
+        <button
+          type="button"
+          className="rex-tab-close"
+          aria-label={closeLabel}
+          title="Close pane"
+          onClick={(e) => {
+            e.stopPropagation();
+            closePane(leaf.id);
+          }}
+        >
+          <X size={12} />
+        </button>
+      )}
+    </span>
+  );
+
+  const renderLeafPane = (leaf: PaneLeaf) => {
+    const isFocused = focusedLeaf?.id === leaf.id;
+    const focus = () => {
+      if (focusedLeafId !== leaf.id) setFocusedLeafId(leaf.id);
+    };
+
+    if (leaf.content.kind === 'session') {
+      const h = hostedById.get(leaf.content.id);
+      if (!h) return null;
+      const label = liveSessionLabel(h, sessionTitles);
+      return (
+        <div key={leaf.id} className={`rex-pane${isFocused ? ' focused' : ''}`} onMouseDown={focus}>
+          {leaves.length > 1 && (
+            <div className="rex-pane-strip">
+              <span className="rex-pane-strip-title">
+                <span className={`rex-dot ${hostedState(h)}`} aria-label={STATE_LABEL[hostedState(h)]} />
+                <AgentMark profile={h.harness?.profile || h.meta.profile || ''} size={12} />
+                <span>{label}</span>
+              </span>
+              {paneStripActions(leaf, `Close ${label} split pane`)}
+            </div>
+          )}
+          <div className="rex-pane-terminal">
+            <TerminalPane
+              id={h.id}
+              name={label}
+              active={true}
+              focusOnMount={isFocused}
+              newLineOnShiftEnter={isAgentProfile(h)}
+            />
+          </div>
+        </div>
+      );
+    }
+
+    if (leaf.content.kind === 'picker') {
+      const choose = (item: ControlItem) => {
+        setSplitIndex(0);
+        if (item.runInPane) item.runInPane(leaf.id);
+        else item.run();
+      };
+      return (
+        <div
+          key={leaf.id}
+          className={`rex-pane rex-split-picker-pane${isFocused ? ' focused' : ''}`}
+          onMouseDown={focus}
+        >
           <div className="rex-pane-strip">
             <span className="rex-pane-strip-title">
-              <span className={`rex-dot ${hostedState(h)}`} aria-label={STATE_LABEL[hostedState(h)]} />
-              <AgentMark profile={h.harness?.profile || h.meta.profile || ''} size={12} />
-              <span>{label}</span>
+              <Plus size={12} />
+              <span>New split</span>
             </span>
-            {slot === 'split' && (
-              <button
-                type="button"
-                className="rex-tab-close"
-                aria-label="Close split pane"
-                title="Close split pane"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setSplitDir(null);
-                  setSplitId(null);
-                  setFocusedSlot('primary');
-                }}
-              >
-                <X size={12} />
-              </button>
-            )}
+            {paneStripActions(leaf, 'Close split pane')}
           </div>
-        )}
-        <div className="rex-pane-terminal">
-          <TerminalPane
-            id={h.id}
-            name={label}
-            active={true}
-            focusOnMount={isFocused}
-            newLineOnShiftEnter={isAgentProfile(h)}
-          />
+          <div className="rex-pane-picker">
+            <div className="rex-palette rex-split-palette" role="dialog" aria-label="New split">
+              <div className="rex-palette-input-wrap">
+                <Search size={15} />
+                <input
+                  ref={(el) => {
+                    if (el) paneInputs.current.set(leaf.id, el);
+                    else paneInputs.current.delete(leaf.id);
+                  }}
+                  type="text"
+                  className="rex-palette-input"
+                  placeholder="Search sessions, agents, or actions…"
+                  aria-label="Search options for the new split"
+                  value={splitQuery}
+                  onChange={(e) => setSplitQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'ArrowDown') {
+                      e.preventDefault();
+                      setSplitIndex((i) => Math.min(i + 1, Math.max(0, splitPickerItems.length - 1)));
+                    } else if (e.key === 'ArrowUp') {
+                      e.preventDefault();
+                      setSplitIndex((i) => Math.max(i - 1, 0));
+                    } else if (e.key === 'Enter' && splitPickerItems[splitIndex]) {
+                      e.preventDefault();
+                      choose(splitPickerItems[splitIndex]);
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setSplitQuery('');
+                      closePane(leaf.id);
+                    }
+                  }}
+                />
+              </div>
+              <div className="rex-palette-list" role="listbox">
+                {splitPickerItems.map((item, idx) => {
+                  const showGroup = idx === 0 || splitPickerItems[idx - 1].group !== item.group;
+                  return (
+                    <React.Fragment key={item.id}>
+                      {showGroup && <div className="rex-palette-group">{item.group}</div>}
+                      <button
+                        type="button"
+                        role="option"
+                        aria-selected={idx === splitIndex}
+                        className={`rex-palette-item${idx === splitIndex ? ' active' : ''}`}
+                        onMouseEnter={() => setSplitIndex(idx)}
+                        onClick={() => choose(item)}
+                      >
+                        <span className="rex-palette-item-left">
+                          {item.icon}
+                          <span className="rex-palette-item-title">{item.label}</span>
+                        </span>
+                        {item.meta && <span className="rex-palette-item-meta">{item.meta}</span>}
+                      </button>
+                    </React.Fragment>
+                  );
+                })}
+                {splitPickerItems.length === 0 && (
+                  <div className="rex-palette-empty">No matching sessions, agents, or actions.</div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    // Panel or full-mode view hosted in this pane
+    const view = leaf.content.view;
+    const title = viewTitle(view);
+    const session = focusedSession;
+    return (
+      <div
+        key={leaf.id}
+        className={`rex-pane rex-split-view-pane${isFocused ? ' focused' : ''}`}
+        onMouseDown={focus}
+      >
+        <div className="rex-pane-strip">
+          <span className="rex-pane-strip-title">
+            <span>{title}</span>
+          </span>
+          {paneStripActions(leaf, `Close ${title} split pane`)}
+        </div>
+        <div className="rex-split-view-body">
+          {view === 'changes' && session && <ChangesPane session={session} active={true} />}
+          {view === 'documents' && session && <DocumentsPane folder={session.cwd} active={true} />}
+          {view === 'profile' && session && <SessionProfile session={session} active={true} />}
+          {(view === 'history' ||
+            view === 'slack' ||
+            view === 'stats' ||
+            view === 'board-reports' ||
+            view === 'board-notes' ||
+            view === 'board-work') &&
+            renderOverlayBody(view)}
         </div>
       </div>
     );
   };
 
-  const renderOverlayBody = () => {
-    if (overlay === 'history') {
+  const renderOverlayBody = (view: OverlayView = overlay) => {
+    if (view === 'history') {
       return (
         <div className="session-cockpit rex-sheet-fill">
           <JournalProvider journal={journalWithResume}>
@@ -843,7 +1351,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         </div>
       );
     }
-    if (overlay === 'slack') {
+    if (view === 'slack') {
       return (
         <div className="session-cockpit rex-sheet-fill">
           <FeatureGate id={FEATURE.slack}>
@@ -852,22 +1360,29 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         </div>
       );
     }
-    if (overlay === 'stats') {
+    if (view === 'stats') {
       return (
         <div className="hs-stats rex-sheet-stats">
           <AppCountersList active={true} />
         </div>
       );
     }
-    const boardPane = boardPanes.find((p) => p.type === overlay);
+    const boardPane = boardPanes.find((p) => p.type === view);
     if (boardPane) {
       return (
         <div className="session-cockpit rex-sheet-fill">
-          {boardPane.render({ leaf: null, pane: { type: boardPane.type, key: overlay }, visible: true, setState: () => {}, actions: {} } as unknown as Parameters<typeof boardPane.render>[0])}
+          {boardPane.render({ leaf: null, pane: { type: boardPane.type, key: view }, visible: true, setState: () => {}, actions: {} } as unknown as Parameters<typeof boardPane.render>[0])}
         </div>
       );
     }
     return null;
+  };
+
+  const renderNode = (node: PaneNode): React.ReactNode => {
+    if (node.kind === 'split') {
+      return <RexSplitGroup key={node.id} node={node} renderChild={renderNode} onSizes={resizeSplit} />;
+    }
+    return renderLeafPane(node);
   };
 
   const home = status?.home ?? '';
@@ -878,45 +1393,34 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
       <header className="rex-topbar" {...topRowProps(titleBar)}>
         <button
           type="button"
-          className={`rex-icon-btn${sidebarOpen ? ' active' : ''}`}
+          className="rex-icon-btn rex-sidebar-toggle"
           aria-label="Toggle sidebar"
           title={`Toggle sidebar (${modSymbol}B)`}
           {...NO_DRAG}
           onClick={() => setSidebarOpen((v) => !v)}
         >
-          <PanelLeft size={15} />
+          <PanelLeft size={14} />
         </button>
 
-        <div className="rex-tabs" role="tablist" aria-label="Open sessions" {...NO_DRAG}>
-          <button
-            type="button"
-            className="rex-icon-btn"
-            aria-label="New session"
-            title={`New session (${modSymbol}T)`}
-            disabled={starting}
-            onClick={(e) => openSpawnMenu(defaultCwd, e)}
-          >
-            <Plus size={14} />
-          </button>
-        </div>
+        <div className="rex-tabs" role="tablist" aria-label="Open sessions" {...NO_DRAG} />
 
         <div className="rex-topbar-tools" {...NO_DRAG}>
           <button
             type="button"
-            className={`rex-icon-btn${splitDir === 'row' ? ' active' : ''}`}
+            className="rex-icon-btn"
             aria-label="Split right"
             title={`Split right (${modSymbol}D)`}
-            disabled={!primaryId}
+            disabled={leaves.length === 0}
             onClick={() => triggerSplit('row')}
           >
             <Columns2 size={14} />
           </button>
           <button
             type="button"
-            className={`rex-icon-btn${splitDir === 'col' ? ' active' : ''}`}
+            className="rex-icon-btn"
             aria-label="Split down"
             title={`Split down (${modSymbol}⇧D)`}
-            disabled={!primaryId}
+            disabled={leaves.length === 0}
             onClick={() => triggerSplit('col')}
           >
             <Rows2 size={14} />
@@ -948,7 +1452,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
       {/* Workspace Body */}
       <div className="rex-body">
         {sidebarOpen && (
-          <aside className="rex-sidebar" aria-label="Sessions">
+          <aside ref={sidebarRef} className="rex-sidebar" aria-label="Sessions" style={{ width: sidebarWidth }}>
             <div className="rex-sidebar-head">
               <span>Agents</span>
               <div className="rex-sidebar-head-tools">
@@ -974,7 +1478,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
               </div>
             </div>
 
-            <div className="rex-sidebar-list">
+            <div className="rex-sidebar-list hs-list">
               {error && (
                 <div className="rex-error" role="alert">
                   {error}
@@ -992,70 +1496,155 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
               )}
 
               {flatSessions.length > 0 && (() => {
-                const now = Date.now();
+                const now = clock;
                 return (
                   <ul className="rex-flat-list" aria-label="Active sessions">
                     {flatSessions.map(({ session: h, projectRoot, branchTag }) => {
                       const state = hostedState(h);
-                      const label = liveSessionLabel(h);
+                      const label = liveSessionLabel(h, sessionTitles);
                       const projectName = shortPath(tildePath(projectRoot, home));
                       const active = h.id === focusedSessionId;
                       const agent = isAgentProfile(h);
-                      const waiting = needsYou(h) || state === 'waiting';
-                      const summary = agent && state === 'working' ? sessionSummary(h, now) : null;
-                      const activeSubs = (h.subagents ?? []).filter((s) => subagentActive(s, now)).length;
-                      const subLine = waiting
-                        ? h.harness?.attention?.text || 'Waiting for your input'
-                        : summary?.text || summary?.lead || '';
-                      const showSecondLine = agent && (!!subLine || !!branchTag);
-                      const metaText = activeSubs > 0
-                        ? `+${activeSubs}`
-                        : agent && state === 'working'
-                          ? runningFor(h.harness?.since || h.started, now)
-                          : '';
+                      const subs = (h.subagents ?? []).filter((a) => !a.finished);
+                      const shells = h.exit ? [] : h.shells ?? [];
+                      const profile = h.harness?.profile || h.meta.profile || '';
+                      const indexed =
+                        h.harness?.agentSession ? indexedByKey.get(`${profile}:${h.harness.agentSession}`) : undefined;
+                      const executors = executorCounts.get(h.id) ?? 0;
+                      const supervisorId = h.harness?.supervisor || '';
+                      const supervisorSession = supervisorId ? hostedById.get(supervisorId) : undefined;
+                      const supervisorName = supervisorSession
+                        ? liveSessionLabel(supervisorSession, sessionTitles)
+                        : 'a session';
+                      const rowClass = [
+                        'rex-session-row',
+                        'hs-row',
+                        active ? 'selected' : '',
+                        needsYou(h) ? 'needs-you' : '',
+                        rowIdle(h) ? 'idle' : '',
+                        cacheClass(h, indexed, now),
+                        executors > 0 ? 'is-supervisor' : '',
+                        supervisorId ? 'is-executor' : '',
+                        !agent ? 'is-shell' : '',
+                      ]
+                        .filter(Boolean)
+                        .join(' ');
 
                       return (
-                        <li
-                          key={h.id}
-                          className={`rex-session-row${active ? ' active' : ''}${waiting ? ' is-waiting' : ''}${!agent ? ' is-shell' : ''}`}
-                        >
+                        <li key={h.id} className={rowClass}>
                           <button
                             type="button"
-                            className="rex-session-btn"
-                            title={`${label} — ${projectName}${branchTag ? ` (${branchTag})` : ''} · ${STATE_LABEL[state]}`}
+                            className="hs-item rex-session-btn"
+                            title={`${STATE_LABEL[state]} · pid ${h.pid ?? '?'}\n${h.argv.join(' ')}\n${h.cwd}`}
                             onClick={() => openSession(h.id)}
                           >
-                            <div className="rex-session-main">
-                              <span className={`rex-dot ${state}`} aria-label={STATE_LABEL[state]} />
-                              <AgentMark profile={h.harness?.profile || h.meta.profile || ''} size={agent ? 13 : 12} />
-                              <span className="rex-session-name">{label}</span>
-                            </div>
+                            <HostedRow
+                              hosted={h}
+                              label={label}
+                              session={indexed}
+                              before={
+                                supervisorId ? (
+                                  <span
+                                    className="hs-rel executor"
+                                    title={`Executor of ${supervisorName}`}
+                                    aria-label="Executor"
+                                  >
+                                    <CornerDownRight size={11} />
+                                  </span>
+                                ) : undefined
+                              }
+                              after={
+                                executors > 0 ? (
+                                  <span
+                                    className="hs-rel supervisor"
+                                    title={`Supervises ${executors} executor${executors > 1 ? 's' : ''}`}
+                                    aria-label={`Supervisor of ${executors}`}
+                                  >
+                                    <Network size={11} />
+                                    {executors}
+                                  </span>
+                                ) : undefined
+                              }
+                              under={
+                                <small className="hs-under" title={projectRoot}>
+                                  <span className="hs-rel subdir" title={projectRoot}>{projectName}</span>
+                                </small>
+                              }
+                            />
                             {branchTag && (
-                              <div className="rex-session-sub">
-                                <span className="rex-branch-tag" title={`Worktree / branch: ${branchTag}`}>
-                                  <GitBranch size={10} />
+                              <span className="rex-branch-row">
+                                <span className="hs-rel subdir rex-branch-tag" title={`Worktree / branch: ${branchTag}`}>
+                                  <GitBranch size={9} aria-hidden="true" />
                                   <span>{branchTag}</span>
                                 </span>
-                              </div>
+                              </span>
                             )}
-                            <div className={`rex-session-sub${waiting ? ' is-warning' : ''}`}>
-                              <span className="rex-project-tag" title={projectRoot}>{projectName}</span>
-                              {showSecondLine && subLine && <span className="rex-session-sub-text">{subLine}</span>}
-                              {metaText && <span className="rex-session-meta">{metaText}</span>}
-                            </div>
                           </button>
-                          <button
-                            type="button"
-                            className="rex-tab-close rex-session-close"
-                            aria-label={`Stop ${label}`}
-                            title="Stop session"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void stopOrForgetSession(h);
-                            }}
-                          >
-                            <X size={11} />
-                          </button>
+                          <span className="hs-actions">
+                            <button
+                              type="button"
+                              className="rex-session-close"
+                              aria-label={`Stop ${label}`}
+                              title="Stop session"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void stopOrForgetSession(h);
+                              }}
+                            >
+                              <X size={12} />
+                            </button>
+                          </span>
+                          {shells.length > 0 && (
+                            <ul className="hs-subs hs-shells" aria-label={`Running shells of ${label}`}>
+                              {shells.map((sh) => {
+                                const health = shellHealth(sh, now);
+                                const quiet = health === 'quiet' ? runningFor(sh.quietSince ?? now, now) : '';
+                                const why =
+                                  health === 'stopped'
+                                    ? 'Suspended: it is not running until it is continued.'
+                                    : health === 'quiet'
+                                      ? `No processor use for ${quiet}: it may be waiting (the network, a lock, a sleep) or stuck.`
+                                      : 'Using the processor: alive.';
+                                return (
+                                  <li
+                                    key={sh.pid}
+                                    className={health}
+                                    title={`${sh.command}\npid ${sh.pid} · running for ${runningFor(sh.started, now)}${sh.cpu !== undefined ? ` · ${sh.cpu < 10 ? sh.cpu.toFixed(1) : Math.round(sh.cpu)}s of processor time` : ''}\n${why}`}
+                                  >
+                                    <Terminal size={11} aria-label={`${health} shell`} />
+                                    <span className="hs-item-text">
+                                      <strong>{sh.command}</strong>
+                                    </span>
+                                    <small>
+                                      {health === 'stopped' ? 'stopped · ' : quiet ? `quiet ${quiet} · ` : ''}
+                                      {runningFor(sh.started, now)}
+                                    </small>
+                                  </li>
+                                );
+                              })}
+                            </ul>
+                          )}
+                          {subs.length > 0 && (
+                            <ul className="hs-subs" aria-label={`Subagents of ${label}`}>
+                              {subs.map((a) => {
+                                const liveSub = subagentActive(a, now);
+                                return (
+                                  <li
+                                    key={a.id}
+                                    className={liveSub ? 'active' : ''}
+                                    title={[a.agentType, a.model, liveSub ? 'active' : 'quiet', `started ${runningFor(a.started, now)} ago`]
+                                      .filter(Boolean)
+                                      .join(' · ')}
+                                  >
+                                    <span className={`hs-dot ${liveSub ? 'working' : ''}`} aria-label={liveSub ? 'active' : 'quiet'} />
+                                    <span className="hs-item-text">
+                                      <strong>{a.description || `Subagent ${a.id.slice(0, 8)}`}</strong>
+                                    </span>
+                                  </li>
+                                );
+                              })}
+                            </ul>
+                          )}
                         </li>
                       );
                     })}
@@ -1072,14 +1661,40 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
             </div>
           </aside>
         )}
+        {sidebarOpen && (
+          <div
+            className={`rex-sidebar-resizer${sidebarResizing ? ' active' : ''}`}
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize sidebar"
+            aria-valuemin={SIDEBAR_MIN}
+            aria-valuemax={SIDEBAR_MAX}
+            aria-valuenow={sidebarWidth}
+            title="Drag to resize the sidebar; double-click to reset"
+            onMouseDown={(e) => {
+              e.preventDefault();
+              const startX = e.clientX;
+              const startW = sidebarWidth;
+              setSidebarResizing(true);
+              const onMove = (ev: MouseEvent) => {
+                setSidebarWidth(clampSidebarWidth(startW + ev.clientX - startX));
+              };
+              const onUp = () => {
+                setSidebarResizing(false);
+                window.removeEventListener('mousemove', onMove);
+                window.removeEventListener('mouseup', onUp);
+              };
+              window.addEventListener('mousemove', onMove);
+              window.addEventListener('mouseup', onUp);
+            }}
+            onDoubleClick={() => setSidebarWidth(SIDEBAR_DEFAULT)}
+          />
+        )}
 
         {/* Main Terminal Stage */}
         <main className="rex-stage">
-          {primaryId && hostedById.has(primaryId) ? (
-            <div className={`rex-panes ${splitDir ?? 'row'}`}>
-              {renderTerminalSlot(primaryId, 'primary')}
-              {splitDir && splitId && hostedById.has(splitId) && renderTerminalSlot(splitId, 'split')}
-            </div>
+          {layout && leaves.length > 0 ? (
+            <div className="rex-panes">{renderNode(layout)}</div>
           ) : (
             <div className="rex-empty">
               <div className="rex-empty-card">
