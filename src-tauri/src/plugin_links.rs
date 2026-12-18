@@ -1940,15 +1940,19 @@ mod tests {
     fn store_roundtrip_atomic_and_rejects_invalid_or_unreadable() {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path();
+        let repo = dir.join("repo");
+        let src = repo.join("plugins").join("rex-mode");
+        let repo_str = repo.display().to_string();
+        let src_str = src.display().to_string();
 
         assert_eq!(PluginLinksFile::read(dir).unwrap(), PluginLinksFile::default());
 
         let file = PluginLinksFile {
             links: vec![PluginLink {
                 id: "rex-mode".into(),
-                source_dir: "/tmp/repo/plugins/rex-mode".into(),
+                source_dir: src_str.clone(),
                 build_command: "npm run plugin:build rex-mode".into(),
-                build_cwd: "/tmp/repo".into(),
+                build_cwd: repo_str.clone(),
             }],
         };
         file.save(dir).unwrap();
@@ -1972,9 +1976,9 @@ mod tests {
         let bad_cmd = PluginLinksFile {
             links: vec![PluginLink {
                 id: "rex-mode".into(),
-                source_dir: "/tmp/repo/plugins/rex-mode".into(),
+                source_dir: src_str,
                 build_command: "echo hi\necho bye".into(),
-                build_cwd: "/tmp/repo".into(),
+                build_cwd: repo_str.clone(),
             }],
         };
         assert!(bad_cmd.validate().is_err());
@@ -1984,7 +1988,7 @@ mod tests {
                 id: "rex-mode".into(),
                 source_dir: "relative/path".into(),
                 build_command: "npm run plugin:build rex-mode".into(),
-                build_cwd: "/tmp/repo".into(),
+                build_cwd: repo_str,
             }],
         };
         assert!(bad_rel.validate().is_err());
@@ -2496,7 +2500,6 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let cfg = tmp.path().join("cfg");
         let parent = tmp.path().join("workspace");
-        let moved_parent = tmp.path().join("workspace-moved");
         let src = parent.join("my-plugin");
         let missing_src = tmp.path().join("never-existed");
         fs::create_dir_all(&cfg).unwrap();
@@ -2537,23 +2540,43 @@ mod tests {
         assert!(initial.links[0].status.error.as_deref().unwrap().contains("Source folder not found"));
         assert_eq!(initial.links[1].status.state, BuildState::Idle);
 
-        // Move ancestor folder away -> snapshot reports Error
-        fs::rename(&parent, &moved_parent).unwrap();
-        let after_move = mgr.snapshot().unwrap();
-        assert_eq!(after_move.links[1].status.state, BuildState::Error);
-        assert!(after_move.links[1].status.error.as_deref().unwrap().contains("Source folder not found"));
+        #[cfg(unix)]
+        {
+            let moved_parent = tmp.path().join("workspace-moved");
+            // Move ancestor folder away -> snapshot reports Error
+            fs::rename(&parent, &moved_parent).unwrap();
+            let after_move = mgr.snapshot().unwrap();
+            assert_eq!(after_move.links[1].status.state, BuildState::Error);
+            assert!(after_move.links[1].status.error.as_deref().unwrap().contains("Source folder not found"));
 
-        // Recreate source folder -> watching resumes and new edit triggers build
-        fs::create_dir_all(&src).unwrap();
-        let after_recreate = mgr.snapshot().unwrap();
-        assert_eq!(after_recreate.links[1].status.state, BuildState::Idle);
-        thread::sleep(Duration::from_millis(150));
+            // Recreate source folder -> watching resumes and new edit triggers build
+            fs::create_dir_all(&src).unwrap();
+            let after_recreate = mgr.snapshot().unwrap();
+            assert_eq!(after_recreate.links[1].status.state, BuildState::Idle);
+            thread::sleep(Duration::from_millis(150));
 
-        fs::write(src.join("index.ts"), "v2").unwrap();
-        assert_eq!(started_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
-        assert!(wait_until(Duration::from_secs(2), || {
-            mgr.snapshot().unwrap().links[1].status.state == BuildState::Ok
-        }));
+            fs::write(src.join("index.ts"), "v2").unwrap();
+            assert_eq!(started_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+            assert!(wait_until(Duration::from_secs(2), || {
+                mgr.snapshot().unwrap().links[1].status.state == BuildState::Ok
+            }));
+        }
+
+        // On Windows, ReadDirectoryChangesW holds an open handle to watched directories, so
+        // renaming an ancestor returns ERROR_ACCESS_DENIED; verify missing-source recovery directly.
+        #[cfg(not(unix))]
+        {
+            fs::create_dir_all(&missing_src).unwrap();
+            let after_create = mgr.snapshot().unwrap();
+            assert_eq!(after_create.links[0].status.state, BuildState::Idle);
+            thread::sleep(Duration::from_millis(150));
+
+            fs::write(missing_src.join("index.ts"), "v2").unwrap();
+            assert_eq!(started_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+            assert!(wait_until(Duration::from_secs(2), || {
+                mgr.snapshot().unwrap().links[0].status.state == BuildState::Ok
+            }));
+        }
     }
 
     #[cfg(unix)]
