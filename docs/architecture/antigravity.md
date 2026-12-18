@@ -2,26 +2,26 @@
 
 ## What it does
 
-Antigravity (`agy`, MCR-319) is a C3 agent (`agents/plugins/antigravity.rs`, profile `antigravity`): started as `agy --mode accept-edits` with `--model`, `--effort` (`low`..`max`), `--settings` (`permissions.allow` for `mcp(agent-mcr_mcr/*)`, `permissions.deny` for `write_file(<config_dir>)` plus profile denies), turn hooks (`SessionStart`, `PreInvocation`, `PostToolUse`, `Stop`), `mcr` MCP via the global `agent-mcr` plugin (`agent_plugin.rs`, Settings → Agents), screen prompt/interrupt detection, and transcript indexing (`sessions/antigravity.rs` + `conversation_summaries.db`). What was run against `agy` is under "What the probe showed"; no deny rule was ("Deny rules").
+Antigravity (`agy`, MCR-319) is a C3 agent. Its adapter supports model and effort settings, permission prompts and transcript indexing. Settings → Agents installs the global plugin for hooks and MCP.
 
-Related: [agent-contract.md](agent-contract.md) (rungs, gaps), [consent.md](consent.md) (a missing agent), [harness-service.md](harness-service.md) (hooks and state).
+See [agent contract](agent-contract.md), [installation](consent.md) and [harness service](harness-service.md).
 
 ## How it starts
 
 **Decisions**
-- The bare line is on the edit rung (owner, 10 Dec 2026), not on `auto` as the owner chose on 7 Dec. `auto` is `agy`'s own default, runs file edits and the commands `agy` judges safe, and is refused until D18a. The mode doesn't depend on the folder: Antigravity has no part in the auto-mode roots.
-- `--settings` passes `permissions.allow` for `mcp(agent-mcr_mcr/*)` and `permissions.deny` for `write_file(<config_dir>)` plus profile denies (`hooks`/`mcpServers` are refused by `--settings`). On Windows there is no guard, and a profile with a deny rule is refused.
+- Start in `accept-edits` in every folder (10 Dec 2026). Refuse `auto` until D18a. Auto-mode roots do not apply.
+- `--settings` allows `mcp(agent-mcr_mcr/*)` and denies `write_file(<config_dir>)` plus role restrictions. Windows has no guard and refuses roles with denies.
 
 **Deny rules** (MCR-460, `translate_deny_rule`)
-- A rule passes only where `agy`'s documented matching denies the same thing; any other refuses the profile, the executor that inherits it and the launch. Never pass one on as written: a rule that can't match looks like a guard and denies nothing.
-- A command target is a literal word prefix, and a `*` inside it is a literal star. So `Bash(git push:*)` becomes `command(git push)`, while `Bash(git push * --force*)` and an exact `Bash(git push)` (which `agy` would widen) are refused.
-- A file target is a path and covers everything below it; no glob form is documented. So `Edit(//work/data/**)` becomes `write_file(/work/data)`. A path relative to the project or the home is refused: nothing shows that `agy` reads it from the same folder.
-- `Read(...)` is refused, as `agy`'s `read_file` deny also denies writes. `regex:`, `unsandboxed` and `download_url` rules are refused as unverified or without effect.
-- The source is Google's page, https://antigravity.google/docs/permissions/?tab=cli (read 18 Dec 2026), and nothing else. **No deny was seen to hold in a live `agy`**, the config guard included. Still to run: the guard against the file tools and against a shell command that writes there, `command(git push)` against a push, and whether a project's or the user's settings can widen either.
+- Require a [documented equivalent](https://antigravity.google/docs/permissions/?tab=cli) for every rule, including inherited rules, or refuse launch.
+- Translate `Bash(git push:*)` to `command(git push)`. Refuse exact commands and embedded wildcards.
+- Translate `Edit(//work/data/**)` to `write_file(/work/data)`. Reject relative paths and other globs.
+- Refuse `Read` (agy also denies writes), `Write`, regex, unsandboxed and download_url.
+- Live checks pending for file and shell writes to the config folder, push denial and settings precedence.
 
-**When `agy` is missing** (MCR-320, owner, 6 Dec 2026: the person must get enough to act on)
-- The install panel shows as for the other agents (see [consent.md](consent.md), "A missing agent"). The program's name is not the agent's id: ask `agent_check::program` (`agentProgram` in the page).
-- Google's scripts are copy-only: each ends in `agy install`, which edits the shell profile and purges aliases, and `install.sh` refuses the `--skip-path` flag that would stop it. Homebrew's cask (`brew install --cask antigravity-cli`) is what Install for me runs; `versioned` runs `agy --version`. On Windows nothing runs on a click (MCR-321): `--skip-path` is untried there.
+**Installation (MCR-320)**
+- Resolve the program via `agent_check::program` (`agentProgram` on the page).
+- Use Homebrew's `antigravity-cli` cask and check `agy --version`. Google scripts edit shell profiles and aliases and refuse `--skip-path`. Offer copy only, also on Windows (MCR-321).
 
 ## The plugin (MCR-319, owner, 6 Dec 2026)
 
@@ -45,8 +45,8 @@ Related: [agent-contract.md](agent-contract.md) (rungs, gaps), [consent.md](cons
 **What a hook may say**
 - `trim_agy` is a list of what is kept (`AGY_FACTS` and the tool's name), never of what is dropped. The person's prompt, a tool's arguments, paths and any field a later Antigravity adds stay in the hook's process.
 - The service checks the same again (`agy_payload`), so a caller can add nothing. No path is taken from a hook: the transcript's place is to be computed from the id.
-- A copy of `agy` that the session's agent starts inherits the variables and loads the same plugin. The kernel's depth tells them apart: the service writes `hook-depth` itself and drops a caller's (`served_payload`). Like the ancestry it is no wall between same-user programs.
-- `Harness::hook` routes `agy-hook` for `antigravity` (filtering nested runs via `ANTIGRAVITY_AGENT` / `hook-depth`); `send_hook` bounds it to 3 s, and `Harness::look` detects screen prompts and interrupts.
+- The service supplies kernel ancestry depth, discarding caller-provided depth. Same-user programs are outside this protection.
+- Filter nested hooks via `ANTIGRAVITY_AGENT` and `hook-depth`. Allow 3 s for `agy-hook`. Detect prompts and interrupts on screen.
 
 ## What the probe showed
 
@@ -84,6 +84,6 @@ Related: [agent-contract.md](agent-contract.md) (rungs, gaps), [consent.md](cons
 
 ## Known limits and not built
 
-- A command deny is best-effort. By Google's page, `agy` matches the prefix through pipelines and wrappers such as `env`, but a line with `$(...)`, a redirection or a flag that runs a program (`git -c core.pager=`) is compared only as a whole and otherwise asks.
-- A creator whose denies hold a wildcard can't start an Antigravity executor, as the executor inherits them. A delivering lead with the force-push denies is one.
+- Command matching is best-effort. Redirection and command substitution can trigger whole-line matching and a prompt.
+- Inherited force-push wildcards prevent delivery leads from launching Antigravity executors.
 - An installed plugin names the program's path, so after a return to an earlier build that program runs as its hook and server and knows neither rule. The plugin must be removed first (`agy plugin uninstall agent-mcr`), and the settings row has to say so.
