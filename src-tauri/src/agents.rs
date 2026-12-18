@@ -1219,24 +1219,112 @@ fn claude_input_box(screen: &str) -> bool {
     lines[at] == "\u{276f}" && at >= 1 && named_rule(lines[at - 1]) && lines.get(at + 1).is_some_and(|l| rule(l)) && lines.len() - (at + 2) <= 2
 }
 
-/// Claude Code's input box with text in it (MCR-154): the frame of
-/// `claude_input_box`, but the prompt line has text after the mark, which may
-/// wrap onto a few more lines before the lower rule. A menu's choice ("❯ 1.
-/// Yes") is not taken for text. Used for the wording of a refusal only.
-fn claude_input_box_with_text(screen: &str) -> bool {
-    let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
-    let Some(last) = lines.iter().rposition(|l| !l.is_empty()) else { return false };
-    let lines = &lines[..=last];
+/// The frame of `claude_input_box` with anything in it: the rows between its
+/// rules, the first without the prompt mark, and the lines below it. None
+/// where another choice mark stands below: that is what an Enter would go to.
+fn claude_frame(screen: &str) -> Option<(Vec<&str>, Vec<&str>)> {
+    let (lines, at, low) = claude_frame_at(screen)?;
+    let mut body = lines[at..low].to_vec();
+    body[0] = &body[0]['\u{276f}'.len_utf8()..];
+    Some((body, lines[low + 1..].to_vec()))
+}
+
+/// The screen's lines, and which of them are the prompt line and the lower rule of `claude_frame`
+fn claude_frame_at(screen: &str) -> Option<(Vec<&str>, usize, usize)> {
+    let mut lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
+    lines.truncate(lines.iter().rposition(|l| !l.is_empty())? + 1);
     let rule = |l: &str| l.chars().count() >= 20 && l.chars().all(|c| c == '\u{2500}');
-    let named_rule = |l: &str| l.starts_with("\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}") && l.ends_with('\u{2500}') && l.chars().count() >= 20;
-    let Some(low) = lines.iter().rposition(|l| rule(l)) else { return false };
-    if lines.len() - (low + 1) > 2 {
+    let low = lines.iter().rposition(|l| rule(l))?;
+    let at = lines[..low].iter().rposition(|l| l.starts_with('\u{276f}'))?;
+    if at == 0 || !claude_named_rule(lines[at - 1]) || lines[low + 1..].iter().any(|l| l.trim_start().starts_with('\u{276f}')) {
+        return None;
+    }
+    Some((lines, at, low))
+}
+
+/// The words Claude Code itself drew into its empty input box (MCR-539): a
+/// suggestion or a placeholder. `plain` and `styled` are the same rows of one
+/// screen, `styled` with each faint cell as `FAINT_CELL` and each inverse one
+/// as `CURSOR_CELL`. By the drawing code of 2.1.337: all of it is faint, but
+/// for a first character under the cursor, and the rules and the mark are
+/// not. So normal text (typed, or a suggestion that was accepted), a faint
+/// completion after it, faint words with the cursor behind them (dictation)
+/// and a screen that is faint as a whole are none.
+fn claude_faint_text(plain: &str, styled: &str) -> Option<String> {
+    let (lines, at, low) = claude_frame_at(plain)?;
+    let styled: Vec<&str> = styled.lines().map(str::trim_end).collect();
+    if low - at > 8 || lines.len() - (low + 1) > 2 || !claude_named_rule(styled.get(at - 1)?) || styled.get(low)? != &lines[low] {
+        return None;
+    }
+    let body = styled[at].strip_prefix('\u{276f}')?.chars().chain(styled[at + 1..low].iter().flat_map(|l| l.chars()));
+    let mut cells = body.filter(|c| !c.is_whitespace()).peekable();
+    cells.next_if_eq(&crate::harness::CURSOR_CELL);
+    cells.peek()?;
+    cells.all(|c| c == crate::harness::FAINT_CELL).then(|| claude_frame(plain).map(|(body, _)| body.join("\n").trim().to_string()))?
+}
+
+/// Whether the box holds only what `claude_faint_text` proves, and takes a
+/// new message of this conversation: not a choice of a menu, not a
+/// subagent's view, nor a message about to come back into the box.
+pub(crate) fn claude_suggests(plain: &str, styled: &str) -> bool {
+    claude_faint_text(plain, styled).is_some_and(|text| !claude_choice(&text) && !text.starts_with("Message @") && !text.starts_with("Taking your message back"))
+}
+
+/// Whether `claude_paste_visible`'s words are not the paste but a suggestion of the same words.
+pub(crate) fn claude_only_faint(plain: &str, styled: &str) -> bool {
+    claude_faint_text(plain, styled).is_some()
+}
+
+/// Text that starts like a menu's choice: "1. Yes"
+fn claude_choice(text: &str) -> bool {
+    text.split_once(". ").is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn claude_named_rule(l: &str) -> bool {
+    l.starts_with("\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}") && l.ends_with('\u{2500}') && l.chars().count() >= 20
+}
+
+/// Whether only what belongs to the box stands below it: at most two lines,
+/// or the list Claude Code opens for a slash command, where the command in
+/// the box comes first, so that Enter runs that one (MCR-539). Any other
+/// longer text there may be a question.
+fn claude_below(text: &str, below: &[&str]) -> bool {
+    let first = below.iter().find(|l| !l.trim().is_empty()).and_then(|l| l.split_whitespace().next());
+    below.len() <= 2 || (text.starts_with('/') && first == Some(text))
+}
+
+/// Claude Code's input box with text in it (MCR-154): the prompt line has
+/// text after the mark, which may wrap onto a few more lines before the lower
+/// rule. A menu's choice ("❯ 1. Yes") is not taken for text, as nothing
+/// here says who wrote it; `claude_paste_visible` knows the words. It gates
+/// the Supervisor's raw input (MCR-539) and words a refused click.
+fn claude_input_box_with_text(screen: &str) -> bool {
+    let Some((body, below)) = claude_frame(screen) else { return false };
+    let text = body[0].trim();
+    !text.is_empty() && !claude_choice(text) && body.len() <= 8 && !body[1..].iter().any(|l| claude_named_rule(l)) && claude_below(text, &below)
+}
+
+/// After a paste into an empty box, whether Claude Code shows it there: the
+/// very words sent, however the terminal wrapped them, or the label of a
+/// collapsed paste. The words are compared first and prove the box by
+/// themselves: a task may start with "1. " or fill many rows (MCR-539).
+pub(crate) fn claude_paste_visible(screen: &str, sent: &str) -> bool {
+    let Some((body, below)) = claude_frame(screen) else { return false };
+    let body = body.join("\n");
+    let body = body.trim();
+    if body.is_empty() || !claude_below(body, &below) {
         return false;
     }
-    let Some(at) = lines[..low].iter().rposition(|l| l.starts_with('\u{276f}')) else { return false };
-    let text = lines[at]['\u{276f}'.len_utf8()..].trim();
-    let menu = text.split_once(". ").is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
-    !text.is_empty() && !menu && at >= 1 && named_rule(lines[at - 1]) && low - at <= 8 && !lines[at + 1..low].iter().any(|l| named_rule(l))
+    let words = |s: &str| s.chars().filter(|c| !c.is_whitespace() && *c != '\x1b').collect::<String>();
+    if words(body) == words(sent) {
+        return true;
+    }
+    let Some(label) = body.strip_prefix("[Pasted text #").and_then(|s| s.strip_suffix(']')) else { return false };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    match label.split_once(" +") {
+        None => digits(label),
+        Some((id, count)) => digits(id) && count.strip_suffix(" lines").or_else(|| count.strip_suffix(" line")).is_some_and(digits),
+    }
 }
 
 /// The main checkout of a linked worktree, from its `.git` file: the
@@ -3174,6 +3262,36 @@ mod tests {
             assert!(!line.contains("env -i") && !line.contains("/h/e") && !line.contains("--setting-sources"), "{}: {line}", a.id());
             assert!(a.env(&l).iter().all(|(_, v)| !v.contains("/h/e")), "{}", a.id());
         }
+    }
+
+    #[test]
+    fn claude_enter_needs_the_paste_in_a_bottom_frame() {
+        let rule = "─".repeat(80);
+        let frame = |body: &str| format!("{rule}\n❯ {body}\n{rule}\nmode\n");
+        assert!(claude_paste_visible(&frame("run the\n  tests"), "run the tests"));
+        assert!(claude_paste_visible(&frame("[Pasted text #2 +12 lines]"), &"check\n".repeat(12)));
+        assert!(claude_paste_visible(&frame("[Pasted text #2 +1 line]"), &format!("{}\nend", "word ".repeat(200))));
+        for body in ["", "another draft", "1. Yes", "[Pasted text #x]", "[Pasted text #1] extra"] {
+            assert!(!claude_paste_visible(&frame(body), "run the tests"), "{body}");
+        }
+        // The sent words prove the box themselves: a numbered task is no menu, a long line has many rows
+        assert!(claude_paste_visible(&frame("1. Fix the test\n  2. Run it"), "1. Fix the test\n2. Run it"));
+        assert!(!claude_paste_visible(&frame("1. Yes\n  2. No"), "1. Fix the test"));
+        let long = "word ".repeat(150);
+        let wrapped = vec!["word ".repeat(15); 10].join("\n  ");
+        assert!(claude_paste_visible(&frame(&wrapped), long.trim()));
+        assert!(!claude_paste_visible(&frame(&wrapped), &format!("{long}more")));
+        // The list Claude Code opens under a slash command, which starts with that command
+        let listed = |body: &str, below: &str| format!("{rule}\n❯ {body}\n{rule}\n{below}\n");
+        let list = "  /compact   Clear the history but keep a summary\n  /config    Open the settings\n  /cost      Show the cost\n  /context   Show the context";
+        assert!(claude_paste_visible(&listed("/compact", list), "/compact"));
+        // Another command first, a list under ordinary words, or a choice below: nothing proves the Enter
+        assert!(!claude_paste_visible(&listed("/co", list), "/co"));
+        assert!(!claude_paste_visible(&listed("run", list), "run"));
+        assert!(!claude_paste_visible(&listed("/compact", &format!("{list}\n❯ 1. Yes")), "/compact"));
+        assert!(!claude_paste_visible(&listed("run", " one\n two\n three"), "run"));
+        assert!(!claude_paste_visible(&format!("{}❯ 1. Yes\n", frame("run")), "run"));
+        assert!(!claude_paste_visible("❯ run", "run"));
     }
 
     #[test]

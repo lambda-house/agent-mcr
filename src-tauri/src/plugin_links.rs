@@ -52,6 +52,9 @@ const SOURCE_WAIT: Duration = Duration::from_secs(2);
 /// edits are not watched. Longer: on a busy Mac FSEvents takes seconds to start
 /// a stream on a folder that answers at once.
 const WATCH_WAIT: Duration = Duration::from_secs(10);
+/// FSEvents reports to a new stream also what happened shortly before it
+/// started, on a busy Mac seconds later: the creation of the folder itself too.
+const REPLAYS_EVENTS: bool = cfg!(target_os = "macos");
 #[cfg(unix)]
 const ENV_CACHE_TTL: Duration = Duration::from_secs(60);
 #[cfg(unix)]
@@ -1122,6 +1125,37 @@ struct SourceWatch {
     failed: bool,
     /// When the last finished check began.
     checked_from: Option<Instant>,
+    /// When the watcher last named the folder itself, until a check that began
+    /// later has finished.
+    noticed: Option<Instant>,
+    /// The folder the builds are of; a folder put in its place is an edit.
+    #[cfg(unix)]
+    built_from: Option<(u64, u64)>,
+}
+
+impl SourceWatch {
+    /// Take in a check that began at `started`. Returns whether the watcher
+    /// named the folder and another one is in its place: without the notice it
+    /// may be a share that gives its folders new numbers, and with the folder
+    /// unchanged the notice is an old one.
+    fn replaced(&mut self, started: Instant, facts: &SourceFacts) -> bool {
+        let noticed = self.noticed.is_some_and(|at| at <= started);
+        if noticed {
+            self.noticed = None;
+        }
+        #[cfg(unix)]
+        {
+            if !facts.exists || self.built_from.is_none() {
+                self.built_from = facts.id;
+            } else if noticed && self.built_from != facts.id {
+                self.built_from = facts.id;
+                return true;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = facts;
+        false
+    }
 }
 
 /// A check in flight. It outlives an unlink, so a folder that hangs holds one
@@ -1458,6 +1492,7 @@ impl SourceChecker {
             let again = match (state.checks.get_mut(source), state.sources.get_mut(source)) {
                 (Some(check), Some(current)) if !state.stopped => {
                     current.checked_from = Some(check.started);
+                    let replaced = current.replaced(check.started, &facts);
                     for (id, rt) in state.entries.iter_mut().filter(|(_, rt)| rt.link.source_dir == source) {
                         // Older than the link: a folder made just before "Link &
                         // build" would be called missing, and the build dropped.
@@ -1466,6 +1501,9 @@ impl SourceChecker {
                             continue;
                         }
                         let active = state.active_builds.get(id).map(|(_, cancel)| cancel);
+                        if replaced && rt.checked {
+                            rt.debounce_until = Some(Instant::now() + self.debounce);
+                        }
                         rt.checked = true;
                         if !facts.exists {
                             if !rt.missing {
@@ -1564,70 +1602,22 @@ impl SourceChecker {
             (ancestor, RecursiveMode::NonRecursive, None)
         };
 
+        let events = SourceEvents {
+            name: source.to_owned(),
+            raw_src,
+            canon_src,
+            raw_plugins_dir: self.plugins_dir.clone(),
+            canon_plugins_dir: canonicalize_best_effort(&self.plugins_dir),
+            debounce: self.debounce,
+            replays: REPLAYS_EVENTS,
+        };
         // Weak: the state holds the watcher, which holds this callback
         let state_ref = Arc::downgrade(&self.state);
-        let debounce = self.debounce;
-        let raw_plugins_dir = self.plugins_dir.clone();
-        let canon_plugins_dir = canonicalize_best_effort(&self.plugins_dir);
-        let name = source.to_owned();
         let watcher = RecommendedWatcher::new(
             move |res: notify::Result<Event>| {
-                let Some(shared) = state_ref.upgrade() else { return };
-                let (lock, cvar) = &*shared;
-                let event = match res {
-                    Ok(event) => event,
-                    Err(err) => {
-                        let mut state = lock_or_recover(lock);
-                        if !state.stopped {
-                            state.watcher_error = Some(format!("Watcher error: {err}"));
-                            state.needs_resync = true;
-                            if let Some(current) = state.sources.get_mut(&name) {
-                                current.failed = true;
-                            }
-                            cvar.notify_all();
-                        }
-                        return;
-                    }
-                };
-                let relevant = match event.kind {
-                    EventKind::Create(_) | EventKind::Remove(_) => true,
-                    EventKind::Modify(ModifyKind::Metadata(_)) => false,
-                    EventKind::Modify(_) => true,
-                    _ => false,
-                };
-                if !relevant {
-                    return;
+                if let Some(shared) = state_ref.upgrade() {
+                    events.handle(&shared, res);
                 }
-                let needs_resync = event
-                    .paths
-                    .iter()
-                    .any(|p| raw_src.starts_with(p) || canon_src.starts_with(p));
-                let edited = event.paths.iter().any(|p| {
-                    !should_ignore_event_path(
-                        &canon_src,
-                        &raw_src,
-                        Some(canon_plugins_dir.as_path()),
-                        &raw_plugins_dir,
-                        p,
-                    )
-                });
-                if !edited && !needs_resync {
-                    return;
-                }
-                let mut state = lock_or_recover(lock);
-                if state.stopped {
-                    return;
-                }
-                state.needs_resync |= needs_resync;
-                if edited {
-                    let deadline = Instant::now() + debounce;
-                    for rt in state.entries.values_mut() {
-                        if rt.link.source_dir == name && !rt.missing {
-                            rt.debounce_until = Some(deadline);
-                        }
-                    }
-                }
-                cvar.notify_all();
             },
             NotifyConfig::default(),
         );
@@ -1649,6 +1639,88 @@ impl SourceChecker {
             let _ = watcher.watch(&parent, RecursiveMode::NonRecursive);
         }
         Registration { watcher: Some(watcher), start_error: None, watch_error }
+    }
+}
+
+/// What the watcher of one source folder does with an event.
+struct SourceEvents {
+    name: String,
+    raw_src: PathBuf,
+    canon_src: PathBuf,
+    raw_plugins_dir: PathBuf,
+    canon_plugins_dir: PathBuf,
+    debounce: Duration,
+    /// `REPLAYS_EVENTS`, except in a test
+    replays: bool,
+}
+
+impl SourceEvents {
+    fn handle(&self, shared: &SharedState, res: notify::Result<Event>) {
+        let (lock, cvar) = &**shared;
+        let event = match res {
+            Ok(event) => event,
+            Err(err) => {
+                let mut state = lock_or_recover(lock);
+                if !state.stopped {
+                    state.watcher_error = Some(format!("Watcher error: {err}"));
+                    state.needs_resync = true;
+                    if let Some(current) = state.sources.get_mut(&self.name) {
+                        current.failed = true;
+                    }
+                    cvar.notify_all();
+                }
+                return;
+            }
+        };
+        let relevant = match event.kind {
+            EventKind::Create(_) | EventKind::Remove(_) => true,
+            EventKind::Modify(ModifyKind::Metadata(_)) => false,
+            EventKind::Modify(_) => true,
+            _ => false,
+        };
+        if !relevant {
+            return;
+        }
+        let needs_resync = event
+            .paths
+            .iter()
+            .any(|p| self.raw_src.starts_with(p) || self.canon_src.starts_with(p));
+        // The event may be older than the link. Not an edit by itself: the
+        // check it asks for finds whether another folder is there now.
+        let is_notice = |p: &Path| self.replays && (p == self.raw_src || p == self.canon_src);
+        let noticed = event.paths.iter().any(|p| is_notice(p));
+        let edited = event.paths.iter().any(|p| {
+            !is_notice(p)
+                && !should_ignore_event_path(
+                    &self.canon_src,
+                    &self.raw_src,
+                    Some(self.canon_plugins_dir.as_path()),
+                    &self.raw_plugins_dir,
+                    p,
+                )
+        });
+        if !edited && !needs_resync {
+            return;
+        }
+        let mut state = lock_or_recover(lock);
+        if state.stopped {
+            return;
+        }
+        state.needs_resync |= needs_resync;
+        if noticed {
+            if let Some(current) = state.sources.get_mut(&self.name) {
+                current.noticed = Some(Instant::now());
+            }
+        }
+        if edited {
+            let deadline = Instant::now() + self.debounce;
+            for rt in state.entries.values_mut() {
+                if rt.link.source_dir == self.name && !rt.missing {
+                    rt.debounce_until = Some(deadline);
+                }
+            }
+        }
+        cvar.notify_all();
     }
 }
 
@@ -3291,6 +3363,87 @@ mod tests {
             fs::write(share.join("index.ts"), "v2").unwrap();
             assert!(wait_until(Duration::from_secs(10), || runner.runs("share") > before), "{step:?}");
         }
+    }
+
+    /// The native watcher never registers here: the test gives the events.
+    #[cfg(unix)]
+    #[test]
+    fn an_old_notice_of_the_source_folder_is_no_edit_and_a_replaced_folder_is() {
+        use notify::event::{CreateKind, DataChange, RenameMode};
+        let (tmp, cfg, links) = linked(&["local"]);
+        let source = PathBuf::from(&links[0].source_dir);
+        // A symlink, so that another folder takes its place in one step: a
+        // periodic check between two would find the folder missing
+        let replace = |n: usize| {
+            let (folder, next) = (tmp.path().join(format!("folder-{n}")), tmp.path().join("next"));
+            fs::create_dir_all(&folder).unwrap();
+            std::os::unix::fs::symlink(&folder, &next).unwrap();
+            fs::rename(&next, &source).unwrap();
+        };
+        fs::remove_dir(&source).unwrap();
+        replace(0);
+        let stall = stall::Stall::hold(&source, stall::Step::Watch);
+        let (mgr, runner) = open_counting(&cfg);
+        stall.wait_reached();
+        let events = |replays| SourceEvents {
+            name: links[0].source_dir.clone(),
+            raw_src: source.clone(),
+            canon_src: canonicalize_best_effort(&source),
+            raw_plugins_dir: plugins_dir(&cfg),
+            canon_plugins_dir: canonicalize_best_effort(&plugins_dir(&cfg)),
+            debounce: Duration::from_millis(20),
+            replays,
+        };
+        let send = |replays, kind, path: &Path| {
+            events(replays).handle(&mgr.state, Ok(Event::new(kind).add_path(path.to_path_buf())));
+        };
+        // The snapshot waits for a check that began after the event. No build
+        // is due, runs or has run: each step to one happens under the lock.
+        let not_building = |runs: usize| {
+            assert!(wait_until(Duration::from_secs(10), || {
+                snapshot_of(&mgr);
+                lock_or_recover(&mgr.state.0).sources[&links[0].source_dir].noticed.is_none()
+            }));
+            let state = lock_or_recover(&mgr.state.0);
+            let rt = &state.entries["local"];
+            rt.debounce_until.is_none() && !rt.queued && !rt.building && runner.runs("local") == runs
+        };
+        let built = |runs: usize| {
+            wait_until(Duration::from_secs(10), || {
+                runner.runs("local") == runs && status(&snapshot_of(&mgr), "local").state == BuildState::Ok
+            })
+        };
+        let created = EventKind::Create(CreateKind::Folder);
+        let renamed = EventKind::Modify(ModifyKind::Name(RenameMode::Any));
+
+        // The folder was made before the link, and the event comes late
+        assert_eq!(status(&snapshot_of(&mgr), "local").state, BuildState::Idle);
+        for path in [source.clone(), canonicalize_best_effort(&source)] {
+            send(true, created, &path);
+            assert!(not_building(0));
+        }
+        assert_eq!(status(&snapshot_of(&mgr), "local").state, BuildState::Idle);
+
+        // A file in it is an edit, as before
+        send(true, EventKind::Modify(ModifyKind::Data(DataChange::Content)), &source.join("index.ts"));
+        assert!(built(1));
+
+        // Another folder in its place is an edit, once
+        replace(1);
+        send(true, renamed, &source);
+        assert!(built(2));
+        send(true, renamed, &source);
+        assert!(not_building(2));
+
+        // Also when a periodic check saw it before the event came
+        replace(2);
+        assert!(not_building(2));
+        send(true, renamed, &source);
+        assert!(built(3));
+
+        // Where events are never old, the folder's own is an edit
+        send(false, renamed, &source);
+        assert!(built(4));
     }
 
     #[test]
