@@ -21,13 +21,15 @@ When a change introduces a feature, fixes a regression or changes expected behav
 
 ### Results sheet
 
-From the repository root, generate a new TSV using the IDs in this file. Keep results outside the checkout. Copy the file to the run's evidence directory before ending the guest. Duplicate a row for each applicable agent, OS or mode and fill in the variant. Distinguish fixture, installed and supervised runs.
+From the repository root, generate a new TSV using the IDs in this file. Keep results outside the checkout. Copy the sheet and metadata to persistent storage outside the guest before any restart, logout, reboot or forced loss (D and F11), and again before ending the guest. Duplicate a row for each applicable agent, OS or mode and fill in the variant. Distinguish fixture, installed and supervised runs.
 
 ```sh
 (
 set -eu
 run_dir=$(mktemp -d /tmp/mcr-validation.XXXXXXXX)
 git rev-parse HEAD > "$run_dir/commit"
+git status --porcelain --untracked-files=normal > "$run_dir/checkout-status"
+git hash-object docs/TESTING_PLAN.md > "$run_dir/plan-blob"
 awk -F ' *[|] *' '
   BEGIN { OFS="\t"; print "check","variant","mode","status","observed_utc","actual","evidence_or_reason" }
   /^\| [A-G][0-9]+ \|/ { if (seen[$2]++) exit 1; print $2,"","","PENDING","","","" }
@@ -35,6 +37,8 @@ awk -F ' *[|] *' '
 printf '%s\n' "$run_dir"
 )
 ```
+
+Inspect checkout-status before testing. Use a clean checkout for release evidence. Keep local filenames private.
 
 Replace PENDING with PASS, FAIL, BLOCKED or SKIPPED. PASS needs an observed outcome and evidence. FAIL needs expected versus actual, a reproducer and issue. BLOCKED names the missing prerequisite. SKIPPED states why the case is outside this run. Record retry counts and any changed timeouts. Store only sanitized excerpts, counts and cropped images. Keep transcripts, personal paths and raw state private.
 
@@ -48,8 +52,10 @@ Run the following in a clean checkout with the dependencies used by [CI](../.git
 |---|---|---|
 | G1 | Run `npm ci`, `scripts/release-version.sh --check "$(cat VERSION)"` and `node --test scripts/release-version.node.mjs`. | Dependencies resolve and version metadata agrees across packages. |
 | G2 | Run `npm run build` and `npm test`. | Type checking, frontend build and frontend tests pass. |
-| G3 | In `src-tauri` run `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked -- --test-threads=1 --nocapture`. Verify required CI jobs on the merge result. | No warnings or failures. Count native, Units and ignored tests separately. Reproduce watcher failures with native filesystem events and compare the baseline. |
+| G3 | In `src-tauri` run `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked -- --test-threads=1 --nocapture`. Check both `check` and `windows` on the merge result. See CLAUDE.md for the local Windows compile gate. | Both jobs pass, even when only one is required by branch protection. Count native, Units and ignored tests separately. Reproduce watcher failures with native filesystem events and compare the baseline. |
 | G4 | In an isolated guest list opt-in tests with `cargo test --locked -- --ignored --list` from `src-tauri`. Run applicable installed-agent, Codex socket and Slack TLS probes individually with their documented prerequisites. | Each selected probe actually runs and passes. Record service versus interactive Terminal results separately (MCR-346). A connectivity probe does not cover an account workflow. |
+
+For release packaging, verify [Windows installer](../.github/workflows/windows-installer.yml) and [Linux packages](../.github/workflows/linux-packages.yml) build and smoke results for the candidate. Their PR triggers are path-filtered. If absent, use the manual workflows for the candidate ref when authorized or record the gap. A skipped trigger is no evidence of a passing package. Keep these results with G3.
 
 ## A · Installed window and navigation
 
@@ -105,7 +111,7 @@ Use normal ask-before-approval mode outside the automatic root. Arrange a harmle
 | C2 | While it waits, queue a harmless task and an inbox notice from its lead (MCR-339). | No text or Enter reaches the dialog. Record any explicit refusal separately. |
 | C3 | At the confirmed permission mark, have the Supervisor attempt `terminal_write` and `session_interrupt` on the test executor. | Both are refused. The prompt stays unchanged. Stop if the mark is missing. |
 | C4 | The operator answers. Wait for turn completion and a usable composer. | Each accepted task and notice arrives once. Refused work never appears. |
-| C5 | With a stale hold and a verified empty input box, use Clear hold. | The hold clears and the queued task runs once. A real draft stays protected. |
+| C5 | Only the operator should use Clear hold after visually verifying the box is empty. Never use it on a draft or an uncertain screen. | The stale hold clears and queued work runs once. The action trusts the operator’s check. Test draft protection separately in C9 and C10. |
 | C6 | With trusted Codex hooks, trigger consecutive approvals and parallel tool calls (MCR-187). | Waiting and one notice per approval persist until each is answered. |
 | C7 | During a nonblocking Codex question, start typing a draft. | No false approval wait. No task overwrites the draft. |
 | C8 | The operator answers a Claude permission prompt with a digit (MCR-375). | The answer alone leaves no unsent-line hold. |
@@ -125,6 +131,8 @@ Run after other nondisruptive cases. Record active, cold and ended session IDs, 
 | D2 | Type several letters and immediately click a cockpit choice (MCR-170). | Placement is refused and the draft is unchanged. |
 | D3 | Type a letter between task paste and delayed Enter (MCR-374). Clear the box and let the operator press Enter. | No automatic Enter. Live reports typed but unsent. The empty-box Enter releases the hold. If the race was missed, record it as unobserved. |
 | D4 | Type while a task is queued, then submit the operator line. | The task stays queued without flicker and runs once after the operator's line. |
+| D5 | In a disposable guest have the operator restart only the service, with a working session, a cold session and a unique unsent draft. Record process identities. | Service changes, runner stays alive, the window reconnects, and session ownership and unsent text survive. No cold session starts. |
+| D6 | As the last disruption in a separate disposable fixture, have the operator cancel Stop everything, then deliberately confirm it after saving evidence. | Cancel leaves processes and sessions intact. Confirmation stops the intended background processes and sessions. Verify no unintended relaunch. |
 
 ## E · Follow-up regressions
 
@@ -166,5 +174,6 @@ Run applicable rows against the candidate. Record missing prerequisites separate
 | F12 | For each targeted platform and enabled external integration, run its install, consent, denial, reconnect and cleanup paths. Include Slack, memory, inference endpoints and outside supervision where applicable. | Record platform and integration results separately. Disabled or revoked access stays closed. A macOS VM cannot certify Linux, Windows or WSL. |
 | F13 | Place an ended session on a stalled disposable share. Poll the app list and `list_peers` across at least two folder-cache expiries. Compare a running session and restore the share (MCR-447, MCR-417). | Both lists stay responsive. No blocked callers accumulate, history remains intact and the folder recovers. Record latency, unanswered requests and blocked threads. |
 | F14 | Give independent leads A and B automatic review in an isolated store. Restart or forget A after its executor detaches. Withdraw B's grant. Repeat with and without A's conversation recorded (MCR-585). | The confirmation accurately identifies affected grants. A's independently attributable executor retains its review policy on restart. Unknown legacy records never gain authority. |
+| F15 | Use an isolated Homebrew-managed install with a known update (MCR-401). Inspect update notes, dismiss and reopen. Only the operator initiates Update now in this fixture. | Dismissal leaves the version unchanged. The upgrade runs visibly and the reopened app reports the intended version. Record the service and runner versions separately. |
 
 For a changed area without a matching row, add the case before sign-off. For older unresolved checks indexed by MCR-417, review the original issue against current behavior and bring applicable scenarios into this table. Keep superseded instructions and prior run results out of the executable checklist.
