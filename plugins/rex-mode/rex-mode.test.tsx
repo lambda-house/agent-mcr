@@ -224,6 +224,172 @@ describe('rex-mode plugin', () => {
     expect(list.textContent).not.toContain('Old done task');
   });
 
+  it('resolves wt/<branch> worktrees, percent-encoded branches, and harness.worktree.path fallback', () => {
+    const wtSlash = makeSession({
+      id: 's-wt-slash',
+      cwd: '/Users/dev/wt/feature%2Fvery-long-branch-name',
+      name: 'Encoded branch',
+      state: 'working',
+    });
+    const wtMcr = makeSession({
+      id: 's-wt-mcr',
+      cwd: '/Users/dev/wt/mcr-596-runtime-plugins',
+      name: 'MCR 596',
+      state: 'working',
+    });
+    const wtFallback = makeSession({
+      id: 's-wt-fallback',
+      cwd: '/Users/dev/custom-checkout',
+      name: 'Fallback worktree',
+      state: 'idle',
+    });
+    (wtFallback.harness as { worktree?: { path: string } }).worktree = {
+      path: '/Users/dev/wt/custom%2Fworktree-branch',
+    };
+
+    const flat = flattenActiveSessions([wtSlash, wtMcr, wtFallback], []);
+    const byId = new Map(flat.map((item) => [item.session.id, item]));
+    expect(byId.get('s-wt-slash')?.projectRoot).toBe('/Users/dev');
+    expect(byId.get('s-wt-slash')?.branchTag).toBe('feature/very-long-branch-name');
+    expect(byId.get('s-wt-mcr')?.projectRoot).toBe('/Users/dev');
+    expect(byId.get('s-wt-mcr')?.branchTag).toBe('mcr-596-runtime-plugins');
+    expect(byId.get('s-wt-fallback')?.branchTag).toBe('custom/worktree-branch');
+  });
+
+  it('reuses Live hs-* row markup, supervisor/executor badges, subagents, shells, and full-width branch pill', async () => {
+    const longBranch = 'feature/very-long-worktree-branch-name-without-clipping-or-ellipsis';
+    const sup = makeSession({ id: 'sup-1', cwd: '/Users/dev/my-app', name: 'Supervisor', state: 'working' });
+    sup.meta.role = 'supervisor';
+    const exec = makeSession({
+      id: 'exec-1',
+      cwd: `/Users/dev/my-app/.worktrees/${encodeURIComponent(longBranch)}`,
+      name: 'Executor session',
+      state: 'working',
+    });
+    (exec as unknown as {
+      harness: Record<string, unknown>;
+      program?: unknown;
+      shells?: unknown[];
+      subagents?: unknown[];
+      waits?: unknown[];
+    }).harness = {
+      profile: 'claude',
+      state: 'waiting',
+      name: 'Executor session',
+      named: true,
+      supervisor: 'sup-1',
+      attention: { text: 'Approve build?', since: 1_700_000_000_000 },
+      status: 'Running sidebar alignment checks',
+      refs: ['mcr/w-596'],
+    };
+    (exec as unknown as { program: unknown }).program = {
+      records: [{ state: 'working', app: 'vite', msg: 'building', progress: 50, at: Date.now() }],
+    };
+    (exec as unknown as { shells: unknown[] }).shells = [
+      { pid: 42, command: 'npm run plugin:build rex-mode', started: Date.now() - 10_000 },
+    ];
+    (exec as unknown as { subagents: unknown[] }).subagents = [
+      {
+        id: 'sub-1',
+        description: 'Inspect CSS parity',
+        agentType: 'research',
+        model: 'sonnet',
+        started: Date.now() - 10_000,
+        lastActivity: Date.now() - 1000,
+      },
+    ];
+    (exec as unknown as { waits: unknown[] }).waits = [
+      {
+        id: 'w-1',
+        kind: 'human',
+        on: 'operator review',
+        ref: 'MCR-596',
+        since: Date.now() - 60_000,
+        expectBy: Date.now() + 60_000,
+        overdue: false,
+        escalated: null,
+      },
+    ];
+
+    vi.mocked(harnessApi.listSince).mockResolvedValue({ stamp: '3', sessions: [sup, exec] });
+    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await flush();
+
+    const listWrap = host.querySelector('.rex-sidebar-list.hs-list');
+    expect(listWrap).not.toBeNull();
+    const rows = [...listWrap!.querySelectorAll('ul.rex-flat-list > li.hs-row')];
+    expect(rows).toHaveLength(2);
+
+    const supRow = rows[0];
+    expect(supRow.classList.contains('is-supervisor')).toBe(true);
+    expect(supRow.querySelector('.hs-rel.supervisor')?.textContent).toBe('1');
+    expect(supRow.querySelector('.hs-meters .hs-state')).not.toBeNull();
+
+    const execRow = rows[1];
+    expect(execRow.classList.contains('is-executor')).toBe(true);
+    expect(execRow.classList.contains('needs-you')).toBe(true);
+    expect(execRow.querySelector('button.hs-item .hs-item-text')).not.toBeNull();
+    expect(execRow.querySelector('.hs-rel.executor')).not.toBeNull();
+    expect(execRow.querySelector('.hs-needs')?.textContent).toContain('Approve build?');
+    expect(execRow.querySelector('.hs-wait')?.textContent).toContain('waits for operator review');
+    expect(execRow.querySelector('.hs-work-refs')?.textContent).toContain('on mcr/w-596');
+    expect(execRow.querySelector('.hs-status')?.textContent).toContain('Running sidebar alignment checks');
+    expect(execRow.querySelector('.hs-program')?.textContent).toContain('building');
+    expect(execRow.querySelector('.hs-rel.subdir')?.textContent).toBe('~/my-app');
+    expect(execRow.querySelector('.rex-branch-row .hs-rel.subdir.rex-branch-tag')?.textContent).toBe(longBranch);
+    expect(execRow.querySelector('.hs-actions > button[aria-label="Stop Executor session"]')).not.toBeNull();
+    expect(execRow.querySelector('ul.hs-subs.hs-shells')?.textContent).toContain('npm run plugin:build rex-mode');
+    expect(execRow.querySelector('ul.hs-subs:not(.hs-shells)')?.textContent).toContain('Inspect CSS parity');
+  });
+
+  it('opens a new terminal in the blank split when chosen from the split picker', async () => {
+    pluginRegistry.setEnabled(plugin.id, true);
+    const created = makeSession({ id: 'sess-split', cwd: '/Users/dev/project-a', profile: 'shell', label: 'Terminal', name: 'Terminal' });
+    vi.mocked(harnessApi.spawn).mockResolvedValue(created);
+    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await flush();
+
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Split down"]')!.click());
+    const splitPicker = host.querySelector('[role="dialog"][aria-label="New split"]')!;
+    const terminalOption = [...splitPicker.querySelectorAll<HTMLButtonElement>('[role="option"]')].find((b) =>
+      b.textContent?.includes('New Terminal'),
+    )!;
+    await act(async () => terminalOption.click());
+    await flush();
+
+    expect(harnessApi.spawn).toHaveBeenCalledWith('shell', '/Users/dev/project-a', 120, 32, undefined);
+    const ids = [...host.querySelectorAll('[data-testid="terminal-pane"]')].map((e) => e.getAttribute('data-session-id'));
+    expect(ids).toEqual(['sess-1', 'sess-split']);
+    expect(host.querySelector('[aria-label="New split"]')).toBeNull();
+  });
+
+  it('opens session panels and workspace views inside the split pane full size', async () => {
+    pluginRegistry.setEnabled(plugin.id, true);
+    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await flush();
+
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Split right"]')!.click());
+    const pickSplitOption = async (label: string) => {
+      const picker = host.querySelector('[role="dialog"][aria-label="New split"]')!;
+      const option = [...picker.querySelectorAll<HTMLButtonElement>('[role="option"]')].find((b) =>
+        b.textContent?.includes(label),
+      )!;
+      await act(async () => option.click());
+    };
+
+    await pickSplitOption('Changes (Git diff)');
+    expect(host.querySelector('.rex-split-view-pane [data-testid="changes-pane"]')).not.toBeNull();
+    expect(host.querySelector('.rex-drawer')).toBeNull();
+    expect(host.querySelector('[aria-label="New split"]')).toBeNull();
+
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Close Changes split pane"]')!.click());
+    expect(host.querySelector('.rex-split-view-pane')).toBeNull();
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Split down"]')!.click());
+    await pickSplitOption('All Session Stats');
+    expect(host.querySelector('.rex-split-view-pane [data-testid="all-stats-view"]')).not.toBeNull();
+    expect(host.querySelector('.rex-sheet-backdrop')).toBeNull();
+  });
+
   it('keeps the open tab, split, drawer and sidebar across a hot swap and does not auto-open again', async () => {
     pluginRegistry.setEnabled(plugin.id, true);
     await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
@@ -232,6 +398,21 @@ describe('rex-mode plugin', () => {
     expect(ids()).toEqual(['sess-1']);
 
     await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Split right"]')!.click());
+    // A split opens a blank pane with the control panel's choices, minus the Application group
+    const splitPicker = host.querySelector('[role="dialog"][aria-label="New split"]')!;
+    expect(splitPicker).not.toBeNull();
+    expect(host.querySelector('.ui-split-handle')).not.toBeNull();
+    expect(ids()).toEqual(['sess-1']);
+    const splitText = splitPicker.textContent ?? '';
+    expect(splitText).toContain('New Terminal');
+    expect(splitText).toContain('Add tests');
+    expect(splitText).not.toContain('Settings…');
+    expect(splitText).not.toContain('Split Pane Right');
+    expect(splitText).not.toContain('Disable Simple Mode');
+    const splitOption = [...splitPicker.querySelectorAll<HTMLButtonElement>('[role="option"]')].find((b) =>
+      b.textContent?.includes('Add tests'),
+    )!;
+    await act(async () => splitOption.click());
     await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Control panel"]')!.click());
     const item = [...host.querySelectorAll<HTMLButtonElement>('[role="option"]')].find((b) =>
       b.textContent?.includes('Changes (Git diff)'),

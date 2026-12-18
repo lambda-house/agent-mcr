@@ -1,6 +1,14 @@
 import { pathBelow, sectionFolders, subfolderTag, type Hosted } from '@agent-mcr/host';
 
-const WORKTREE_RE = /^(.+?)\/(?:\.worktrees|\.claude\/worktrees|\.codex\/worktrees|worktrees)\/([^/]+)(?:\/.*)?$/;
+const WORKTREE_RE = /^(.+?)\/(?:\.worktrees|\.claude\/worktrees|\.codex\/worktrees|worktrees|wt)\/([^/]+)(?:\/.*)?$/;
+
+function decodeBranchTag(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
 
 export interface FlatSession {
   session: Hosted;
@@ -13,12 +21,12 @@ export interface FlatSession {
 /**
  * Resolve a session's project root folder so sessions running in git worktrees
  * (`.worktrees/<branch>`, `.claude/worktrees/<branch>`, `.codex/worktrees/<branch>`,
- * `worktrees/<branch>`) or subfolders of a project map to the same project root.
+ * `worktrees/<branch>`, `wt/<branch>`) or subfolders of a project map to the same project root.
  */
 export function resolveProjectRoot(cwd: string, knownRoots: string[]): { root: string; branchTag?: string } {
   const wt = WORKTREE_RE.exec(cwd);
   if (wt) {
-    return { root: wt[1], branchTag: wt[2] };
+    return { root: wt[1], branchTag: decodeBranchTag(wt[2]) };
   }
   const sortedRoots = [...knownRoots].sort((a, b) => b.length - a.length);
   for (const root of sortedRoots) {
@@ -59,7 +67,12 @@ export function flattenActiveSessions(hosted: Hosted[], pinned: string[]): FlatS
     .map((h) => {
       const base = supervisorFolders.get(h.id) ?? h.cwd;
       const { root, branchTag } = resolveProjectRoot(base, knownRoots);
-      const finalTag = branchTag ?? (h.cwd !== root ? resolveProjectRoot(h.cwd, [root]).branchTag : undefined);
+      let finalTag = branchTag ?? (h.cwd !== root ? resolveProjectRoot(h.cwd, [root]).branchTag : undefined);
+      if (!finalTag && h.harness?.worktree?.path) {
+        const parts = h.harness.worktree.path.replace(/\\/g, '/').split('/').filter(Boolean);
+        const last = parts[parts.length - 1];
+        if (last) finalTag = decodeBranchTag(last);
+      }
       return { session: h, projectRoot: root, branchTag: finalTag };
     })
     .sort((a, b) => statePriority(a.session) - statePriority(b.session) || b.session.started - a.session.started);
