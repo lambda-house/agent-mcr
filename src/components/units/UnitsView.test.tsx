@@ -121,3 +121,30 @@ it('requires runtime opt-in, approval and no blockers, and drops stale project a
   expect(host.textContent).toContain('Project opt-in revoked.');
   expect(button('Start supervisor…')).toBeUndefined();
 });
+
+it('keeps launches unavailable across revocation, failed recovery and verified restore', async () => {
+  runtime = true; toggle(true);
+  await act(async () => root.render(<UnitsView/>));
+  await click('Choose repository…');
+  await type('Work project', 'demo'); await type('Base branch', 'main');
+  await type('Local build', 'build'); await type('CI environment', 'test');
+  vi.mocked(invoke).mockRejectedValueOnce('Units history damaged');
+  await click('Check project');
+  vi.mocked(invoke).mockResolvedValueOnce({ revision: 'r', recovery: { digest: 'receipt', backup: 'unit-test.backup' } });
+  await click('Revoke opt-in…');
+  expect(host.textContent).toContain('unit-test.backup');
+  expect(button('Opt in…')).toBeUndefined();
+  vi.mocked(invoke).mockRejectedValueOnce('Wrong backup');
+  await click('Restore verified history…');
+  expect(host.textContent).toContain('Wrong backup');
+  expect(button('Start supervisor…')).toBeUndefined();
+  vi.mocked(invoke).mockResolvedValueOnce({ revision: 'r', restored: true });
+  await click('Restore verified history…');
+  expect(invoke).toHaveBeenLastCalledWith('unit_runtime', { request: expect.objectContaining({
+    action: 'recover', digest: 'receipt', project: 'demo',
+  }) });
+  expect(host.textContent).toContain('History restored');
+  expect(button('Review and approve charter…')).toBeUndefined();
+  await click('Check project');
+  expect(button('Opt in…')).toBeDefined();
+});

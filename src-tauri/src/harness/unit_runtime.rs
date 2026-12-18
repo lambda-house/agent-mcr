@@ -21,6 +21,7 @@ enum Action {
     OptIn,
     Approve,
     Revoke,
+    Recover,
     Start,
     Engineer,
     Validate,
@@ -142,7 +143,8 @@ impl Request {
         let action = match self.action {
             Action::Status => return None,
             Action::OptIn => "Opt this project into Feature Delivery".to_string(),
-            Action::Revoke => "Revoke approval for future launches and opt out".into(),
+            Action::Revoke => "Revoke approval for future launches and opt out. If history cannot be read, block this entire Work project until verified recovery".into(),
+            Action::Recover => "Restore the exact saved history for this Work project from its local backup, keeping all runs and limits. Leave the project opted out and require new approval".into(),
             Action::Approve => "Approve the saved charter for local Claude launches".into(),
             Action::Start => format!("Start the Claude lead for {}", self.issue.as_deref()?),
             Action::Engineer => format!("Start a Claude engineer for run {}", self.run_id.as_deref()?),
@@ -172,7 +174,9 @@ impl Request {
                 self.head.as_deref()?
             ),
         };
-        let charter = if self.action == Action::Revoke {
+        let charter = if self.action == Action::Recover {
+            format!("\n\nHistory receipt {}", self.digest.as_deref()?)
+        } else if self.action == Action::Revoke {
             String::new()
         } else {
             format!("\n\nCharter {}", self.digest.as_deref()?)
@@ -343,6 +347,10 @@ fn plan(dir: &Path, r: &Request, unit: Definition, sign_in: &str) -> Result<Plan
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Book {
+    // Separate recovered images from the damaged original, even if a later
+    // opt-in and approval reproduce the original permissions exactly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovered_from: Option<String>,
     binding: Option<String>,
     approved: Option<String>,
     records: Vec<Record>,
@@ -372,18 +380,70 @@ struct Journal<'a> {
     vault: &'a dyn Vault,
     account: String,
 }
+enum Opened {
+    Ready(Book),
+    Recovery(Value),
+}
+
 impl Journal<'_> {
-    fn load(&self) -> Result<Book, String> {
-        let Some(hash) = self.vault.get(&self.account).map_err(|e| e.0)? else {
-            return Ok(Book::default());
-        };
-        if !hex(&hash, 64) {
-            return Err("Invalid Units receipt".into());
-        }
-        let bytes = features::read_capped(&self.dir.join(format!("{}-{hash}.json", self.account)), MAX_BYTES)?
+    fn read_image(&self, hash: &str, suffix: &str) -> Result<Book, String> {
+        let bytes = features::read_capped(&self.dir.join(format!("{}-{hash}.{suffix}", self.account)), MAX_BYTES)?
             .filter(|b| digest(b) == hash)
             .ok_or("Missing or altered Units history")?;
         serde_json::from_slice(&bytes).map_err(|_| "Unreadable Units history".into())
+    }
+
+    // Revocation must survive a restart and even the original file reappearing.
+    // The vault keeps the exact receipt. A missing image is never an empty run.
+    fn open(&self, r: &Request) -> Result<Opened, String> {
+        let receipt = self.vault.get(&self.account).map_err(|e| e.0)?;
+        let Some(receipt) = receipt else {
+            if r.action == Action::Recover {
+                return Err(STALE.into());
+            }
+            return Ok(Opened::Ready(Book::default()));
+        };
+        let blocked = receipt.strip_prefix("revoked:");
+        let hash = blocked.unwrap_or(&receipt);
+        if !hex(hash, 64) {
+            return Err("Invalid Units receipt".into());
+        }
+        if blocked.is_none() {
+            if r.action == Action::Recover {
+                return Err(STALE.into());
+            }
+            if let Ok(book) = self.read_image(hash, "json") {
+                return Ok(Opened::Ready(book));
+            }
+            if r.action != Action::Revoke {
+                return Err("Units history is missing or damaged. Revoke opt-in to block the project and recover from a verified backup.".into());
+            }
+            self.vault
+                .set(&self.account, &format!("revoked:{hash}"))
+                .map_err(|e| e.0)?;
+        }
+        let backup = format!("{}-{hash}.backup", self.account);
+        if r.action == Action::Recover {
+            if r.digest.as_deref() != Some(hash) {
+                return Err(STALE.into());
+            }
+            let mut book = self.read_image(hash, "backup").map_err(|_| format!(
+                "No matching backup. Keep the damaged original. Restore an exact copy as {backup} in the Agent MCR config folder and check the project again."
+            ))?;
+            book.binding = None;
+            book.approved = None;
+            book.recovered_from = Some(hash.into());
+            self.save(&book)?;
+            return Ok(Opened::Recovery(
+                json!({"revision":r.revision,"restored":true,"optedIn":false,"approved":false,"runs":[]}),
+            ));
+        }
+        if !matches!(r.action, Action::Status | Action::Revoke) {
+            return Err("Project revoked. Restore verified Units history first.".into());
+        }
+        Ok(Opened::Recovery(
+            json!({"revision":r.revision,"recovery":{"digest":hash,"backup":backup},"optedIn":false,"approved":false,"runs":[]}),
+        ))
     }
     fn save(&self, book: &Book) -> Result<(), String> {
         let bytes = serde_json::to_vec(book).map_err(|e| e.to_string())?;
@@ -392,10 +452,12 @@ impl Journal<'_> {
         }
         let hash = digest(&bytes);
         let old = self.vault.get(&self.account).map_err(|e| e.0)?;
+        profiles::write_private(self.dir, &format!("{}-{hash}.backup", self.account), &bytes)?;
         profiles::write_private(self.dir, &format!("{}-{hash}.json", self.account), &bytes)?;
         self.vault.set(&self.account, &hash).map_err(|e| e.0)?;
         if let Some(old) = old.filter(|s| s != &hash && hex(s, 64)) {
             let _ = std::fs::remove_file(self.dir.join(format!("{}-{old}.json", self.account)));
+            let _ = std::fs::remove_file(self.dir.join(format!("{}-{old}.backup", self.account)));
         }
         Ok(())
     }
@@ -698,7 +760,11 @@ impl Harness {
             vault: self.roles_known.as_ref(),
             account,
         };
-        let mut book = journal.load()?;
+        self.check_unit_identity(&sign_in)?;
+        let mut book = match journal.open(&r)? {
+            Opened::Ready(book) => book,
+            Opened::Recovery(response) => return Ok(response),
+        };
         let binding = digest(&serde_json::to_vec(&(&sign_in, r.binding())).map_err(|e| e.to_string())?);
         let opted = book.binding.as_ref() == Some(&binding);
         self.check_unit_identity(&sign_in)?;
@@ -1106,17 +1172,124 @@ mod tests {
             vault: &vault,
             account: "test".into(),
         };
-        let mut book = journal.load().unwrap();
+        let mut req = request(temp.path());
+        req["action"] = json!("status");
+        let mut r = Request::parse(req).unwrap();
+        let Opened::Ready(mut book) = journal.open(&r).unwrap() else {
+            panic!()
+        };
         book.approved = Some("first".into());
+        book.binding = Some("bound".into());
+        book.records.push(Record {
+            run_id: "r".into(),
+            digest: "d".into(),
+            issue: "i".into(),
+            member: "validator".into(),
+            session: "v".into(),
+            head: Some("a".repeat(40)),
+            at: 1,
+            confirmed: false,
+            closed: true,
+            replaces: None,
+        });
         journal.save(&book).unwrap();
-        assert_eq!(journal.load().unwrap().approved, book.approved);
         let hash = vault.get("test").unwrap().unwrap();
         let path = temp.path().join(format!("test-{hash}.json"));
+        let backup = temp.path().join(format!("test-{hash}.backup"));
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(std::fs::read(&backup).unwrap(), bytes);
+        std::fs::remove_file(&path).unwrap();
+        assert!(journal.open(&r).is_err());
         std::fs::write(&path, "{}").unwrap();
-        assert!(journal.load().is_err());
-        std::fs::remove_file(path).unwrap();
-        assert!(journal.load().is_err());
+        assert!(journal.open(&r).is_err());
+        r.action = Action::Revoke;
+        let Opened::Recovery(response) = journal.open(&r).unwrap() else {
+            panic!()
+        };
+        assert_eq!(response["recovery"]["digest"], hash);
+        std::fs::write(&path, &bytes).unwrap();
+        r.action = Action::Approve;
+        assert!(journal.open(&r).is_err());
+        std::fs::write(&path, "{}").unwrap();
+        r.action = Action::Recover;
+        r.digest = Some("b".repeat(64));
+        assert!(journal.open(&r).is_err());
+        r.digest = Some(hash.clone());
+        assert!(r.question().unwrap().contains("opted out"));
+        std::fs::write(&backup, "{}").unwrap();
+        assert!(journal.open(&r).is_err());
+        std::fs::remove_file(&backup).unwrap();
+        assert!(journal.open(&r).is_err());
+        assert_eq!(vault.get("test").unwrap().unwrap(), format!("revoked:{hash}"));
+        std::fs::write(&backup, &bytes).unwrap();
+        let Opened::Recovery(response) = journal.open(&r).unwrap() else {
+            panic!()
+        };
+        assert_eq!(response["restored"], true);
+        assert!(journal.open(&r).is_err());
+        r.action = Action::Status;
+        let Opened::Ready(restored) = journal.open(&r).unwrap() else {
+            panic!()
+        };
+        assert!(restored.binding.is_none() && restored.approved.is_none());
+        assert!(restored.records[0].closed);
+        assert_eq!(restored.records[0].session, "v");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "{}");
+        assert_eq!(std::fs::read(backup).unwrap(), bytes);
     }
+    #[test]
+    fn recovery_restores_history_but_requires_new_opt_in_and_charter_approval() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        runner::set_consent(dir, true).unwrap();
+        std::fs::write(dir.join("features.json"), r#"{"preset":"alpha"}"#).unwrap();
+        let rig = crate::memory::tests::Rig::signed_in();
+        let mut h = Harness::open(dir);
+        h.memory = rig.memory.clone();
+        let mut req = request(dir);
+        req["revision"] = json!(units::save(dir, with_backlog(), "shipped").unwrap());
+        let call = |r: &Value| h.control(&json!({"op":"unit_runtime","request":r}));
+        let charter = call(&req).unwrap()["digest"].clone();
+        req["digest"] = charter.clone();
+        req["action"] = json!("optIn");
+        call(&req).unwrap();
+        req["action"] = json!("approve");
+        assert_eq!(call(&req).unwrap()["approved"], true);
+        let path = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name().unwrap().to_string_lossy().starts_with("unit-")
+                    && p.extension().is_some_and(|e| e == "json")
+            })
+            .unwrap();
+        std::fs::write(&path, "damaged").unwrap();
+        req["action"] = json!("status");
+        assert!(call(&req).is_err());
+        req["action"] = json!("revoke");
+        let revoked = call(&req).unwrap();
+        req["action"] = json!("status");
+        assert_eq!(call(&req).unwrap(), revoked);
+        req["action"] = json!("optIn");
+        assert!(call(&req).is_err());
+        req["action"] = json!("recover");
+        req["digest"] = revoked["recovery"]["digest"].clone();
+        assert_eq!(call(&req).unwrap()["restored"], true);
+        req["action"] = json!("status");
+        let restored = call(&req).unwrap();
+        assert_eq!(restored["optedIn"], false);
+        assert_eq!(restored["approved"], false);
+        req["digest"] = charter;
+        req["action"] = json!("approve");
+        assert!(call(&req).is_err());
+        req["action"] = json!("optIn");
+        assert_eq!(call(&req).unwrap()["approved"], false);
+        req["action"] = json!("approve");
+        assert_eq!(call(&req).unwrap()["approved"], true);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "damaged");
+    }
+
     #[test]
     fn identical_import_and_changed_sign_in_never_reuse_approval() {
         let temp = tempfile::tempdir().unwrap();
