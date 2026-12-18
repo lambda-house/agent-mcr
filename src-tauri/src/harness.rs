@@ -2052,7 +2052,7 @@ const STILL_LAUNCHING: &str = "Refused: Agent MCR has not recorded this session 
 /// The second: no launch is under way that could still write the record.
 /// True of a session with no row and of one with a row of an earlier build:
 /// without a recorded conversation no restart continues it (`restart_plan`)
-const NO_RECORD: &str = "Refused: Agent MCR has no record of this session's start, so it cannot tell when the session is ready or which conversation a task would reach. Nothing was queued, and trying again does not help. End the session and start a new one, which begins a new conversation; a restart would not continue this one either.";
+const NO_RECORD: &str = "Refused: Agent MCR has no record of this session's start, so it cannot tell when the session is ready or which conversation a task would reach. Nothing was queued, and trying again does not help. End the session and start a new one, which begins a new conversation; restart requires a session record.";
 /// Why a session at a permission prompt is given no task (D6)
 fn at_prompt(text: &str) -> String {
     format!("Refused: the session is waiting for the operator ({text}). Only the human answers permission prompts.")
@@ -7033,20 +7033,21 @@ impl Harness {
             return Err("That session is already being restarted".into());
         }
         let started = self.restart_launch(plan);
-        if started.is_err() {
-            // stop_for_restart observes the exit through runner_sessions,
-            // which calls Store::end even if the exit event hasn't arrived.
-            // Remove the mark and check that evidence together. A later exit
-            // will then do its own cleanup. A refused stop keeps the queue.
-            let ended = self.update(|s| {
-                s.restarting.remove(id);
-                s.sessions.get(id).is_some_and(|t| t.state == ENDED)
-            });
-            if ended {
-                crate::upgrade::RunnerRestart::give_up(self, id);
+        // stop_for_restart observes the exit through runner_sessions, which
+        // calls Store::end even if the exit event hasn't arrived. A refused
+        // stop takes the mark off atomically so a later exit cleans up.
+        let ended = started.is_err() && self.update(|s| {
+            if s.sessions.get(id).is_some_and(|t| t.state == ENDED) {
+                return true;
             }
-        }
+            s.restarting.remove(id);
+            false
+        });
         self.launched(lifecycle);
+        // give_up can nudge a waiting peer. Release the launches' lock first.
+        if ended {
+            crate::upgrade::RunnerRestart::give_up(self, id);
+        }
         started
     }
 
@@ -7059,12 +7060,9 @@ impl Harness {
         Ok(())
     }
 
-    /// Where a session to restart ran (review of 35b7e39): its record's
-    /// endpoint home, else the one its runner metadata carries
-    /// (`endpointHome`, empty for none), written before the spawn, so a
-    /// session whose spawn reply was lost and has no record is known too.
-    /// Neither, or the two disagreeing: refused, never restarted on the
-    /// vendor in place of an endpoint
+    /// Check the endpoint independently of the profile. Runner metadata
+    /// can identify the route but cannot replace the registration required
+    /// by `restart_plan`. Never fall back to the vendor on disagreement.
     fn restart_route(&self, id: &str, old: &Value) -> Result<Option<String>, String> {
         let recorded = lock(&self.store).sessions.get(id).map(|t| t.endpoint_home.clone());
         let carried = old["meta"]["endpointHome"].as_str().map(|n| Some(n.to_string()).filter(|n| !n.is_empty()));
@@ -7084,7 +7082,7 @@ impl Harness {
         // a bare launch or restore a pin and its permission ceiling.
         let (recorded, above, creator) = lock(&self.store).sessions.get(id).filter(|t| registered(t))
             .map(|t| (t.agent_profile.clone(), t.supervisor.clone(), t.created_by.clone()))
-            .ok_or("Cannot restart without the session record. Agent MCR cannot verify its profile and permissions.")?;
+            .ok_or("Cannot restart without the session record. Agent MCR cannot verify its profile and permissions. End the session and start a new one.")?;
         // A Supervisor started bare by an earlier build restarts as the
         // supervisor role: no Supervisor is a bare launch (MCR-406)
         let bare_root = recorded.is_none() && old["meta"]["role"] == "supervisor";
@@ -7163,7 +7161,7 @@ impl Harness {
             // The replacement can exit between registration and handover.
             // Its exit would never see work moved onto it afterwards.
             if s.sessions.get(&new_id).is_none_or(|t| t.state == ENDED) {
-                return Err("The replacement session ended before it could take over".to_string());
+                return Err(format!("Replacement session {new_id} ended before it could take over"));
             }
             s.restarting.remove(id);
             for task in s.tasks.values_mut().filter(|t| t.session == id && t.state == "queued") {
@@ -7238,7 +7236,7 @@ impl Harness {
             let cold = figures.get(&id).is_some_and(|c| self.cold_for_restart(&id, c));
             let plan = if cold { None } else { self.restart_plan(&id, true, false).ok().filter(|p| p.resumed) };
             if let Some(p) = &plan {
-                self.check_restart_folder(p)?;
+                self.check_restart_folder(p).map_err(|why| format!("Runner restart cancelled for session {id}. Nothing was stopped. {why}"))?;
             }
             Ok(crate::upgrade::Planned { id, plan })
         }).collect()
@@ -8102,9 +8100,7 @@ impl Harness {
         if let Some(id) = install {
             meta["install"] = json!(id);
         }
-        // Where its requests go, with the runner before it exists, so a
-        // restart knows it even when the spawn reply is lost and no record
-        // is written (`restart_route`, review of 35b7e39); empty for none
+        // The runner's independent endpoint for `restart_route`, empty for none.
         meta["endpointHome"] = json!(endpoint_home.as_ref().and_then(|h| h.file_name()).and_then(|n| n.to_str()).unwrap_or(""));
         // Folder trust goes into the person's own Claude Code config only for
         // a launch that reads it: an endpoint session's config is its own
@@ -8241,6 +8237,12 @@ impl Harness {
                 forked: fork_of.is_some(),
                 ..Tracked::default()
             };
+            // A replacement may exit before handover. Move the right to
+            // finish its checkout in the same update as the checkout itself.
+            if let Some(old) = replacing.filter(|_| row.worktree.is_some()).and_then(|old| s.sessions.get(old)) {
+                row.supervisor.clone_from(&old.supervisor);
+                row.created_by.clone_from(&old.created_by);
+            }
             // What it will work on (MCR-427): what its creator named, with the
             // sign-in its request came in under. The id is new and nothing
             // else makes a row for it (MCR-465), so none is replaced here
@@ -9784,7 +9786,7 @@ impl Harness {
     /// `executor_folder`, which a folder below `home` passes. Compares paths only
     fn own_folder(dir: &Path, home: &str) -> Result<(), String> {
         if dir != Path::new(home) {
-            return Err(format!("Refused: the path of your folder ({home}) now leads to another folder than the one this session was started in. Ask the operator to put the folder back, or to start this session again."));
+            return Err(format!("The recorded path ({home}) now leads to another folder. Restore the original folder or start a new session."));
         }
         Ok(())
     }
@@ -13616,10 +13618,11 @@ mod tests {
         for error in [
             t.h.control(&json!({"op":"restart", "id":id, "force":true})).unwrap_err(),
             t.h.tool("session_restart", &json!({"session":id, "force":true})).unwrap_err(),
-            t.h.runner_restart(true, &Value::Null).unwrap_err(),
-            t.h.plan(&preview["preview"]).err().unwrap(),
         ] {
             assert!(error.contains("work/repo"), "{error}");
+        }
+        for error in [t.h.runner_restart(true, &Value::Null).unwrap_err(), t.h.plan(&preview["preview"]).err().unwrap()] {
+            assert!(error.contains("work/repo") && error.contains(&id) && error.contains("Nothing was stopped"), "{error}");
         }
         assert!(t.h.session(&id).unwrap()["exit"].is_null());
         assert!(lock(&t.h.store).restarting.is_empty());
@@ -13671,6 +13674,36 @@ mod tests {
         assert_eq!(lock(&t.spawned).len(), 1);
         assert!(lock(&t.h.store).restarting.is_empty());
         t.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lead_can_finish_the_checkout_when_a_restart_exits_before_handover() {
+        let (dir, work, runner, mut h) = folder_rig();
+        Arc::get_mut(&mut h).unwrap().launch_home = Some(dir.join("home"));
+        let repo = work.join("repo");
+        crate::worktrees::tests::init(&repo);
+        let ex = h.agent_tool("lead", "executor_create", &json!({
+            "profile": "implementer@claude-opus", "worktree": {"repo": repo, "branch": "lane", "base": "main"}
+        })).unwrap();
+        let old = ex["id"].as_str().unwrap();
+        let (heard, go) = hold_at(&h, "registered");
+        let replacement = std::thread::scope(|scope| {
+            let go = go;
+            let result = scope.spawn(|| h.restart(old, true, false));
+            heard.recv_timeout(crate::memory::tests::HEARD).unwrap();
+            let new = runner.last_spawned();
+            h.runner(json!({"op": "signal", "id": new, "signal": "HUP"})).unwrap();
+            h.runner_event(&json!({"event": "exited", "id": new}));
+            go.send(()).unwrap();
+            assert!(result.join().unwrap().unwrap_err().contains(&new));
+            new
+        });
+        let result = h.agent_tool("lead", "executor_end", &json!({"session": replacement})).unwrap();
+        assert_eq!(result["ended"], replacement);
+        assert!(result["worktree"].is_object(), "{result}");
+        drop(runner);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]
@@ -23263,10 +23296,8 @@ mod tests {
     /// MCR-465: a session the runner hosts and the service never recorded (a
     /// launch whose answer was lost): a task is refused, with refs and
     /// without in the same words, and leaves no row, no task, no refs and
-    /// nothing typed. A shell without a record is refused as a shell. What
-    /// the refusal says of a restart holds: the runner's row alone carries
-    /// enough to start the agent again, in a new conversation, and a session
-    /// of a build that did not note its endpoint is not restarted at all
+    /// nothing typed. A shell without a record is refused as a shell. Neither
+    /// version of the runner metadata can replace the missing record.
     #[cfg(unix)]
     #[test]
     fn a_task_for_a_session_that_was_never_recorded_is_refused_and_leaves_nothing() {
@@ -23276,11 +23307,11 @@ mod tests {
         let h = h;
         let lost = |profile: &str| {
             let id = h.tool("session_create", &json!({"profile": profile, "cwd": cwd})).unwrap()["id"].as_str().unwrap().to_string();
-            let row = h.update(|s| s.sessions.remove(&id)).unwrap();
-            (id, row)
+            h.update(|s| s.sessions.remove(&id)).unwrap();
+            id
         };
-        let (agent, was) = lost("claude");
-        let (shell, _) = lost("shell");
+        let agent = lost("claude");
+        let shell = lost("shell");
         for id in ["lead", &agent] {
             let plain = h.tool("task_assign", &json!({"session": id, "text": "do it"}));
             let with_refs = h.tool("task_assign", &json!({"session": id, "text": "do it", "refs": ["demo/w-2"]}));
@@ -23294,15 +23325,12 @@ mod tests {
         }
         assert!(WorkRig::read(&h, &w.signed())["bound"]["w-2"].is_null());
         assert!(lock(&h.typed).as_ref().unwrap().is_empty());
-        // The restart
-        let why = h.tool("session_restart", &json!({"session": "lead", "force": true})).unwrap_err();
-        assert!(why.contains("no record of where") && why.contains("start a new one"), "{why}");
-        let again = h.tool("session_restart", &json!({"session": agent})).unwrap();
-        assert_eq!(again["resumed"], json!(false));
-        let new = again["id"].as_str().unwrap();
-        let row = lock(&h.store).sessions[new].clone();
-        assert!(row.agent_session.is_some() && row.agent_session != was.agent_session);
-        assert_eq!(h.tool("task_assign", &json!({"session": new, "text": "do it"})).unwrap()["state"], "queued");
+        for id in ["lead", &agent] {
+            let why = h.tool("session_restart", &json!({"session": id, "force": true})).unwrap_err();
+            assert!(why.contains("session record") && why.contains("start a new one"), "{why}");
+            assert!(h.session(id).unwrap()["exit"].is_null());
+        }
+        assert!(lock(&h.store).sessions.is_empty());
         drop(h);
         drop(runner);
         let _ = std::fs::remove_dir_all(&dir);
@@ -23424,7 +23452,7 @@ mod tests {
             assert_eq!(h.tool("task_assign", &args).unwrap_err(), NO_RECORD);
         }
         let why = h.tool("session_restart", &json!({"session": "lead", "force": true})).unwrap_err();
-        assert!(why.contains("Only an agent session"), "{why}");
+        assert!(why.contains("session record") && why.contains("start a new one"), "{why}");
         assert_eq!((of("t2"), of("t3")), (queued.clone(), queued));
         assert!(lock(&h.typed).as_ref().unwrap().is_empty(), "not an Enter either");
         h.runner_event(&json!({"id": "lead", "event": "exited"}));
