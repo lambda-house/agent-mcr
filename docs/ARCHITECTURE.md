@@ -15,6 +15,7 @@ How to use it: read the index, then only the file for the code you touch. A chan
 
 ### Agent harness (docs/AGENT_HARNESS_DESIGN.md)
 
+- [Runner loss measurement](MCR-231-runner-loss.md) covers the isolated baseline and the macOS checklist.
 - [runner.md](architecture/runner.md): Background units, the runner and its protocol; Socket callers (`peer.rs`); Program status (`program.rs`, OSC 7501)
 - [consent.md](architecture/consent.md): Background consent and upgrades; The welcome card; the agent check and install panel (`agent_check.rs`, `agent_install.rs`, MCR-281); the in-app update (`update.rs`, MCR-401)
 - [features.md](architecture/features.md): Feature channels (`features.rs`); Update history
