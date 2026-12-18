@@ -1,3 +1,4 @@
+import { useIncidentState } from '../utils/incidents';
 import React, { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Button, SettingRow } from '@lambda-house/ui';
 import { SettingsSection } from '@lambda-house/workbench';
@@ -47,7 +48,7 @@ function why(f: FeatureState): string {
 export const FeaturesSettings: React.FC = () => {
   const status = useFeaturesStatus();
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
+  const [error, setError] = useIncidentState('settings.features.failed', '');
   const change = (c: Parameters<typeof featuresApi.set>[0]) => {
     setBusy(true); setError('');
     featuresApi.set(c).catch(e => setError(err(e))).finally(() => setBusy(false));
@@ -92,7 +93,7 @@ export const FeaturesSettings: React.FC = () => {
  */
 export function FeatureGate({ id, children }: { id: FeatureId; children: ReactNode }) {
   const status = useFeaturesStatus();
-  const [error, setError] = useState('');
+  const [error, setError] = useIncidentState('settings.preset.failed', '');
   if (featureOn(status, id)) return <>{children}</>;
   // Not known yet: nothing, rather than an off note that may be wrong
   if (!status) return null;

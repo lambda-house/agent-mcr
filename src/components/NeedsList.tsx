@@ -1,3 +1,4 @@
+import { useIncidentState } from '../utils/incidents';
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { Button, Notice } from '@lambda-house/ui';
@@ -165,7 +166,7 @@ export default function NeedsList({ list, read, hosted, label, anchor, focus, on
     return () => clearTimeout(clear);
   }, [target]);
 
-  const [said, setSaid] = useState('');
+  const [said, setSaid] = useIncidentState('needs.acknowledge.failed', '');
   const [busy, setBusy] = useState(false);
   const alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);

@@ -1,3 +1,4 @@
+import { useIncidentState } from '../../utils/incidents';
 import { useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Button } from '@lambda-house/ui';
@@ -28,7 +29,7 @@ export default function UnitProject({ revision, busy }: { revision: string; busy
   const [status, setStatus] = useState<Status>();
   const [pending, setPending] = useState(false);
   const [revoked, setRevoked] = useState(false);
-  const [error, setError] = useState('');
+  const [error, setError] = useIncidentState('units.project.failed', '');
   const ready = status?.optedIn && status.approved && !status.blockers.length;
   const latest = new Map<string, Run>();
   const uncertain = new Set<string>();

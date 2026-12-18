@@ -1,3 +1,4 @@
+import { useVisibleIncident } from '../utils/incidents';
 import { useEffect, useMemo, useState } from 'react';
 import { Button, SettingRow } from '@lambda-house/ui';
 import { SettingsSection } from '@lambda-house/workbench';
@@ -40,6 +41,7 @@ export default function TerminalSettings() {
   }, []);
   const suggestions = useMemo(() => offeredFamilies([...installed, ...web]), [installed, web]);
   const missing = useMemo(() => family !== '' && fontAvailable(family) === false, [family]);
+  useVisibleIncident('terminal.font.missing', missing);
   const proportional = useMemo(() => family !== '' && !missing && fontMonospaced(family) === false, [family, missing]);
 
   const commitFamily = (value = familyDraft) => {

@@ -1,3 +1,4 @@
+import { useIncidentState } from '../utils/incidents';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button } from '@lambda-house/ui';
 import { PLATFORM } from '../utils/platform';
@@ -82,7 +83,7 @@ function useCheck(initial: AgentCheck | null, agent = '', cwd = '') {
   const [checking, setChecking] = useState(false);
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
-  const [error, setError] = useState('');
+  const [error, setError] = useIncidentState('agents.install.failed', '');
   const run = useCallback(() => {
     setChecking(true); setError('');
     Promise.resolve().then(() => agent && cwd ? harnessApi.agentReady(agent, cwd, true).then(r => r?.check) : harnessApi.agentCheck())

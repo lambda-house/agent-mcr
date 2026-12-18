@@ -1,3 +1,4 @@
+import { useIncidentState } from '../utils/incidents';
 import { useEffect, useState } from 'react';
 import { Button, SettingRow } from '@lambda-house/ui';
 import { SettingsSection } from '@lambda-house/workbench';
@@ -67,9 +68,9 @@ export default function InferenceSettingsPage() {
   // Settings the page could not read are never written over
   const [unread, setUnread] = useState(false);
   // inference.json is there but not valid: shown until a save replaces it
-  const [broken, setBroken] = useState('');
+  const [broken, setBroken] = useIncidentState('settings.inference.invalid', '');
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
+  const [error, setError] = useIncidentState('settings.inference.failed', '');
   const [note, setNote] = useState('');
 
   const show = (r: InferenceRead) => {

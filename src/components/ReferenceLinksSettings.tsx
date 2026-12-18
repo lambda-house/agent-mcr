@@ -1,3 +1,4 @@
+import { useIncidentState } from '../utils/incidents';
 import { useEffect, useState } from 'react';
 import { Button, SettingRow } from '@lambda-house/ui';
 import { SettingsSection } from '@lambda-house/workbench';
@@ -44,9 +45,9 @@ export default function ReferenceLinksSettings() {
   // A setting the page could not read is never written over
   const [unread, setUnread] = useState(false);
   // reference-links.json is there but not valid: shown until a save replaces it
-  const [broken, setBroken] = useState('');
+  const [broken, setBroken] = useIncidentState('settings.links.invalid', '');
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
+  const [error, setError] = useIncidentState('settings.links.failed', '');
   const [note, setNote] = useState('');
   // The running sessions whose folder may be added: asked once, when the page opens
   const [sessions, setSessions] = useState<Hosted[]>([]);

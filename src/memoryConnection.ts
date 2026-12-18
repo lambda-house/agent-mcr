@@ -1,3 +1,4 @@
+import { incident } from './utils/incidents';
 import { useEffect } from 'react';
 import { create } from 'zustand';
 import { keepSame } from '@lambda-house/ui';
@@ -54,7 +55,7 @@ export async function refreshMemory(check = false): Promise<void> {
   const asked = ++version;
   let status: MemoryStatus;
   try { status = await memoryApi.status(check); }
-  catch (e) { if (asked === version && !changing) useMemoryConnection.setState({ error: err(e) }); return; }
+  catch (e) { if (asked === version && !changing) useMemoryConnection.setState({ error: incident('memory.connect.failed', err(e)) }); return; }
   if (asked !== version || changing) return;
   show(status);
   if (status.state === 'connected' && !check && lookedFor !== status.since) {
@@ -76,7 +77,7 @@ async function change(work: () => Promise<MemoryStatus>): Promise<void> {
     version++;
     show(next);
   } catch (e) {
-    useMemoryConnection.setState({ error: err(e) });
+    useMemoryConnection.setState({ error: incident('memory.connect.failed', err(e)) });
   } finally {
     changing = false;
     useMemoryConnection.setState({ busy: false });

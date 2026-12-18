@@ -1,3 +1,4 @@
+import { incident, useIncidentState, useVisibleIncident } from '../utils/incidents';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, ArrowLeft, Bot, Brain, RotateCw } from 'lucide-react';
 import { Button } from '@lambda-house/ui';
@@ -122,7 +123,6 @@ export default function SessionDocuments({ folder, active }: { folder: string; a
   </>;
 }
 
-/** One document in a list: what it is, whether it changed since it was read, its age, and what it says it is about. */
 function DocumentRow({ entry, description, folder, open }: { entry: AgentEntry; description?: string | null; folder: string; open: (path: string) => void }) {
   const status = entry.isNew ? 'New' : entry.unread ? 'Changed' : null;
   return <li>
@@ -182,12 +182,18 @@ function MemoryAbout({ entry, content }: { entry: SessionDoc; content: string | 
 }
 
 /** One document, rendered as the reader renders it; its links to the folder's other documents open here. */
+function RenderFailure() {
+  useVisibleIncident('documents.render.failed', true);
+  return <div className="render-error"><AlertCircle size={24}/><p>This document could not be rendered.</p></div>;
+}
+
+/** One document in a list: what it is, whether it changed since it was read, its age, and what it says it is about. */
 function DocumentView({ entry, folder, listed, open, back }: {
   entry: SessionDoc; folder: string; listed: AgentEntry[]; open: (path: string) => void; back: () => void;
 }) {
   const reader = useReaderContext();
   const [content, setContent] = useState<string | null>(null);
-  const [error, setError] = useState('');
+  const [error, setError] = useIncidentState('documents.read.failed', '');
   const [note, setNote] = useState('');
 
   // Read again when the scan says it changed on disk (an agent just wrote it)
@@ -215,7 +221,7 @@ function DocumentView({ entry, folder, listed, open, back }: {
       return;
     }
     if (/^(https?|mailto):/i.test(href)) {
-      try { await reader.host.openExternal(href); } catch (error) { setNote(`Could not open ${href}: ${err(error)}`); }
+      try { await reader.host.openExternal(href); } catch (error) { setNote(`Could not open ${href}: ${incident('documents.open.failed', err(error))}`); }
       return;
     }
     if (/^[a-z][a-z0-9+.-]*:/i.test(href) && !/^file:/i.test(href) && !/^[A-Za-z]:[\\/]/.test(href)) return;
@@ -260,7 +266,7 @@ function DocumentView({ entry, folder, listed, open, back }: {
         ? <p className="hs-stats-note">Reading {titleOf(entry)}…</p>
         : <div className="document-content hs-docs-content" onClick={follow}>
           <div className="document-content-inner">
-            <ErrorBoundary fallback={<div className="render-error"><AlertCircle size={24}/><p>This document could not be rendered.</p></div>}>
+            <ErrorBoundary fallback={<RenderFailure/>}>
               <ReaderProvider reader={viewer}>
                 <MarkdownViewer group={SESSION_DOCS_GROUP} content={text} documentPath={entry.path}/>
               </ReaderProvider>
