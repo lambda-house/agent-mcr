@@ -1744,6 +1744,9 @@ pub struct Tracked {
     /// A known Unit conversation cannot be resumed as an ordinary session.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_foreign")]
     unit_run: Option<String>,
+    /// Final report for this Unit turn. Another assignment or prompt cancels cleanup.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_foreign")]
+    unit_handoff: Option<String>,
     pub name: String,
     /// The ids this session had before (MCR-403): a restart and a resume
     /// from Past start a new id, and a `mcr:` pointer to an earlier one
@@ -3446,6 +3449,7 @@ impl Store {
     fn claim(&mut self, session: &str) {
         self.set_state_as(session, "working", seq::Source::Harness);
         if let Some(t) = self.sessions.get_mut(session) {
+            t.unit_handoff = None;
             t.claimed = Some(Claimed::Alone);
         }
     }
@@ -3932,6 +3936,9 @@ impl Store {
             approved: None,
             tool_use: None,
         };
+        if tracked.unit_run.is_some() {
+            tracked.unit_handoff = (kind == "done").then(|| report.id.clone());
+        }
         if !status {
             if tracked.attention.as_ref().is_some_and(|a| a.kind == "permission") {
                 // Not over the prompt, and not lost behind it either (MCR-124, M7):
@@ -4003,7 +4010,12 @@ impl Store {
     /// started itself with `executor_create`, that still works for it, has no
     /// executors of its own and is idle with nothing that needs action.
     fn may_end(&self, me: &str, id: &str) -> Result<(), String> {
-        let t = self.started_by(me, id)?;
+        self.started_by(me, id)?;
+        self.idle_to_end(id)
+    }
+
+    fn idle_to_end(&self, id: &str) -> Result<(), String> {
+        let t = self.sessions.get(id).ok_or("Unknown session")?;
         let mut blockers = Vec::new();
         if self.early.contains_key(id) {
             blockers.push("It is still starting: what its agent reported so far is not on its record yet. Try again in a moment".into());
@@ -4782,7 +4794,8 @@ const STATE_FILE: &str = "harness-state.json";
 /// no file: `Report::tool_use` is kept in memory only.) 4: state sequence
 /// numbers (MCR-293): an earlier build writes the file back without
 /// `numbers`, so a pin taken before would resume on numbers it never saw.
-/// A layout-3 file is copied aside before this build first writes over it
+/// A layout-3 file is copied aside before this build first writes over it.
+/// 5 preserves Unit membership and conversation exclusions across recovery.
 const STORE_SCHEMA: u32 = 5;
 
 /// How a notice starts its reason when the file could not be opened at all.
@@ -5799,6 +5812,7 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
             false
         }
         "UserPromptSubmit" | "PostToolUse" => {
+            if event == "UserPromptSubmit" { tracked.unit_handoff = None; }
             tracked.precise = true;
             if !asked_since {
                 drop_prompt(tracked, came);
@@ -12866,6 +12880,13 @@ pub fn serve(dir: &Path) -> Result<(), String> {
     std::thread::spawn(move || watching.watch_runner());
 
     harness.slack.start(harness.clone());
+
+    // Checkout inspection can take seconds. Keep it off the notice and task timer.
+    let units = harness.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(5));
+        units.close_finished_units();
+    });
 
     let stalls = harness.clone();
     std::thread::spawn(move || loop {

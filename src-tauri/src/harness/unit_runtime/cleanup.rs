@@ -1,0 +1,207 @@
+//! A Unit owns its sessions, including validators outside the lead's executor tree.
+//! An idle session has no implied expiry. Only its final report releases it.
+use super::SERIAL;
+use crate::harness::{Harness, Store, ENDED};
+use crate::runner::{lock, now_ms};
+use serde_json::{json, Value};
+
+impl Store {
+    fn finished_unit(&self, id: &str) -> Option<(&str, &str, &str)> {
+        let t = self.sessions.get(id)?;
+        let run = t.unit_run.as_deref().filter(|run| super::hex(run, 32))?;
+        let handoff = t.unit_handoff.as_deref().filter(|s| !s.is_empty())?;
+        let report = self.reports.iter().rev().find(|r| r.session == id)?;
+        if report.id != handoff
+            || report.kind != "done"
+            || report.created < t.launched
+            || !matches!(t.role.as_str(), "engineer" | "validator" | "supervisor")
+            || !t.hooked
+            || !t.precise
+            || t.turn_ended < report.created
+            || t.foreign.is_some()
+            || t.pending_report.is_some()
+            || !t.child_asks.is_empty()
+            || t.claimed.is_some()
+            || !t.awaits.is_empty()
+            || t.attention
+                .as_ref()
+                .is_some_and(|a| a.report.as_deref() != Some("done"))
+            || self.restarting.contains(id)
+            || self.cockpit.points_at(id)
+            || self.idle_to_end(id).is_err()
+            || !self.open_waits(id).is_empty()
+            || self.unread(id) != 0
+            || self
+                .messages
+                .values()
+                .any(|m| (m.from == id || m.to == id) && self.open_question(m))
+            || self
+                .tasks
+                .values()
+                .any(|task| (task.by == id && task.open()) || (task.session == id && task.created > report.created))
+            || (t.role == "supervisor"
+                && self
+                    .sessions
+                    .iter()
+                    .any(|(other, member)| other != id && member.unit_run == t.unit_run && member.state != ENDED))
+        {
+            return None;
+        }
+        Some((run, &t.role, handoff))
+    }
+}
+
+fn matches_member(rows: &[Value], id: &str, run: &str, member: &str) -> bool {
+    rows.iter().any(|row| {
+        row["id"] == id
+            && row["exit"].is_null()
+            && row["meta"]["unitRun"] == run
+            && row["meta"]["unitMember"] == member
+            && !row["shells"].as_array().is_some_and(|list| !list.is_empty())
+            && !row["subagents"]
+                .as_array()
+                .is_some_and(|list| list.iter().any(|a| a["finished"] != true))
+    }) && (member != "supervisor"
+        || !rows
+            .iter()
+            .any(|row| row["id"] != id && row["meta"]["unitRun"] == run && row["exit"].is_null()))
+}
+
+impl Harness {
+    pub(in crate::harness) fn close_finished_units(&self) {
+        let candidates: Vec<_> = {
+            let store = lock(&self.store);
+            store
+                .sessions
+                .keys()
+                .filter_map(|id| {
+                    let (run, member, report) = store.finished_unit(id)?;
+                    Some((id.clone(), run.to_owned(), member.to_owned(), report.to_owned()))
+                })
+                .collect()
+        };
+        if candidates.is_empty() || self.frozen {
+            return;
+        }
+        // Same order as a Unit launch. Defer to launches and manual closes.
+        let Ok(_serial) = SERIAL.try_lock() else { return };
+        let Ok(_lifecycle) = self.worktree_lifecycle.try_lock() else {
+            return;
+        };
+        for (id, run, member, report) in candidates {
+            let Ok(rows) = self.session_rows(false) else { return };
+            if !matches_member(&rows, &id, &run, &member) {
+                continue;
+            }
+            {
+                let writer = self.writer(&id);
+                let Ok(_typing) = writer.try_lock() else { continue };
+                if lock(&self.store).finished_unit(&id) != Some((&run, &member, &report)) {
+                    continue;
+                }
+                if self.runner(json!({"op":"signal","id":id,"signal":"HUP"})).is_err() {
+                    continue;
+                }
+            }
+            let cleanup = self
+                .finish_worktree(&id)
+                .map(|(_, summary)| summary)
+                .unwrap_or_default();
+            self.update(|store| {
+                if let Some(t) = store.sessions.get_mut(&id) {
+                    if t.unit_handoff.as_ref() != Some(&report) {
+                        return;
+                    }
+                    t.unit_handoff = None;
+                    if t.attention
+                        .as_ref()
+                        .is_some_and(|a| a.report.as_deref() == Some("done"))
+                    {
+                        t.attention = None;
+                    }
+                    store.reports.push(crate::harness::Report {
+                        id: format!("r{}", &crate::runner::random_id()[..10]),
+                        session: id.clone(),
+                        name: crate::harness::label(t),
+                        cwd: t.cwd.clone(),
+                        kind: "done".into(),
+                        text: format!("Unit {run} requested closure of its {member} after final handoff. {cleanup}"),
+                        created: now_ms(),
+                        supervisor: t.supervisor.clone(),
+                        ..Default::default()
+                    });
+                }
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harness::{Message, Tracked, Wait};
+
+    fn handoff(s: &mut Store, id: &str, role: &str) {
+        s.sessions.insert(
+            id.into(),
+            Tracked {
+                unit_run: Some("a".repeat(32)),
+                role: role.into(),
+                state: "idle".into(),
+                profile: "claude".into(),
+                hooked: true,
+                precise: true,
+                ..Default::default()
+            },
+        );
+        let r = s.report(id, "done", "handoff").unwrap();
+        s.sessions.get_mut(id).unwrap().turn_ended = r.created;
+    }
+
+    #[test]
+    fn only_a_finished_member_can_close_and_the_lead_goes_last() {
+        let mut s = Store::default();
+        handoff(&mut s, "lead", "supervisor");
+        handoff(&mut s, "worker", "engineer");
+        handoff(&mut s, "check", "validator");
+        assert!(s.finished_unit("lead").is_none());
+        assert!(s.finished_unit("worker").is_some());
+        s.end("worker");
+        assert!(s.finished_unit("lead").is_none());
+        s.end("check");
+        assert!(s.finished_unit("lead").is_some());
+        s.sessions.get_mut("lead").unwrap().unit_run = None;
+        assert!(s.finished_unit("lead").is_none());
+    }
+
+    #[test]
+    fn busy_waiting_unread_and_reassigned_members_are_kept() {
+        let mut s = Store::default();
+        handoff(&mut s, "ex", "engineer");
+        assert!(s.finished_unit("ex").is_some());
+        s.sessions.get_mut("ex").unwrap().state = "working".into();
+        assert!(s.finished_unit("ex").is_none());
+        s.sessions.get_mut("ex").unwrap().state = "idle".into();
+        s.waits.insert(
+            "wait".into(),
+            Wait {
+                session: "ex".into(),
+                ..Default::default()
+            },
+        );
+        assert!(s.finished_unit("ex").is_none());
+        s.waits.clear();
+        s.post(Message {
+            to: "ex".into(),
+            text: "follow up".into(),
+            ..Default::default()
+        });
+        assert!(s.finished_unit("ex").is_none());
+        s.messages.clear();
+        s.add_task_for_test("ex", "follow up");
+        assert!(s.finished_unit("ex").is_none());
+        s.tasks.clear();
+        s.report("ex", "needs_human", "decision").unwrap();
+        assert!(s.finished_unit("ex").is_none());
+    }
+}

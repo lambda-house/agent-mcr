@@ -62,7 +62,7 @@ export default function UnitProject({ revision, busy }: { revision: string; busy
   };
   return <details className="units-skill">
     <summary>Project charter and sessions</summary>
-    <p className="units-hint">Check the saved preset for one repository. Starting a session does not delegate delivery.</p>
+    <p className="units-hint">Check the saved preset for one repository. Starting a session does not delegate delivery. Units closes idle members after their final done report and closes the lead last. Reports and unmerged work are kept.</p>
     <fieldset className="units-project" disabled={busy || pending}>
       <Button onClick={() => void perform('choose')}>Choose repository…</Button>
       <code>{binding.repository}</code>

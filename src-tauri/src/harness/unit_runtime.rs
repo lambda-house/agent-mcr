@@ -1,6 +1,7 @@
 //! Operator-driven Feature Delivery. Unit approval covers the constrained
 //! launches below only. No delivery operation, verdict or evidence writer.
 use super::{agent_found, Harness, Origin};
+mod cleanup;
 use crate::profiles::{self, digest, Launchable};
 use crate::units::{self, charter, definition::Definition, resolve, skills::Snapshot};
 use crate::{features, refs, runner, vault::Vault};
@@ -8,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, path::Path, sync::Mutex};
 
-const LIMIT: &str = "Local sessions only. No delegated operations, push, PR, merge, deployment, external writes or issue closure. Owner words and permission prompts still apply. The operator starts each member and supplies the review head. No automatic evidence collection or evaluation.";
+const LIMIT: &str = "Local sessions only. No delegated operations, push, PR, merge, deployment, external writes or issue closure. Owner words and permission prompts still apply. The operator starts each member and supplies the review head. No automatic evidence collection or evaluation. Use status for progress. Report done only at your final handoff when you are no longer needed. Units automatically ends your idle session after that turn. A lead stays until its members exit.";
 const STALE: &str = "The project, preset, sign-in or roles changed. Review the current charter again.";
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -1177,7 +1178,25 @@ mod tests {
         req["action"] = json!("replaceValidator");
         req["target"] = json!(validator);
         assert!(call(&h, &req).is_err());
-        h.runner(json!({"op":"signal","id":validator,"signal":"HUP"})).unwrap();
+        // The independent validator closes on its final handoff, even without a supervisor.
+        h.update(|s| {
+            s.report(validator, "done", "Final validation handoff").unwrap();
+            s.finish(validator, "completed", Some("handoff".into()));
+            let t = s.sessions.get_mut(validator).unwrap();
+            t.state = "idle".into();
+            t.hooked = true;
+            t.precise = true;
+            t.turn_ended = runner::now_ms();
+            t.draft = true;
+        });
+        h.close_finished_units();
+        assert!(h.runner_sessions().unwrap().iter().any(|row| row["id"] == validator && row["exit"].is_null()));
+        h.update(|s| s.sessions.get_mut(validator).unwrap().draft = false);
+        h.close_finished_units();
+        let rows = h.runner_sessions().unwrap();
+        assert!(rows.iter().any(|row| row["id"] == validator && !row["exit"].is_null()));
+        assert!(rows.iter().any(|row| row["id"] == worker && row["exit"].is_null()));
+        assert!(lock(&h.store).reports.iter().any(|r| r.session == validator && r.text == "Final validation handoff"));
         req["head"] = json!("a".repeat(40));
         assert!(call(&h, &req).unwrap_err().contains("same head"));
         req["head"] = json!(commit);
