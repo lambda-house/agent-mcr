@@ -57,6 +57,20 @@ describe('the Settings dialog', () => {
     expect(close).not.toHaveBeenCalled();
   });
 
+  it('keeps the other saved dimension on arrow resize in a small window', () => {
+    localStorage.setItem('workbench.settings.size', '{"width":1600,"height":1200}');
+    act(() => root.render(<SettingsDialog open onClose={vi.fn()} tabs={[tab('a', 'G')]} />));
+    const box = host.querySelector<HTMLElement>('.settings-modal')!;
+    Object.defineProperties(box, { offsetWidth: { value: 1168 }, offsetHeight: { value: 768 } });
+    const grip = host.querySelector<HTMLElement>('.settings-resize')!;
+    const press = (key: string) => act(() => { grip.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key })); });
+    press('ArrowLeft');
+    expect(JSON.parse(localStorage.getItem('workbench.settings.size')!)).toEqual({ width: 1136, height: 1200 });
+    press('ArrowUp');
+    expect(JSON.parse(localStorage.getItem('workbench.settings.size')!)).toEqual({ width: 1136, height: 736 });
+    localStorage.removeItem('workbench.settings.size');
+  });
+
   it('restores a saved size after a remount and ignores corrupt dimensions', () => {
     const mount = (key: string) => {
       act(() => root.render(<SettingsDialog key={key} open onClose={vi.fn()} tabs={[tab('a', 'G')]} />));

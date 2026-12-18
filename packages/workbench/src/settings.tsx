@@ -138,7 +138,10 @@ export function SettingsDialog({ open, onClose, tabs, initialTab }: SettingsDial
             const dy = Number(e.key === 'ArrowDown') - Number(e.key === 'ArrowUp');
             if (!dx && !dy) return;
             e.preventDefault();
-            remember({ width: Math.max(1, box.offsetWidth + dx * 32), height: Math.max(1, box.offsetHeight + dy * 32) });
+            remember({
+              width: dx ? Math.max(1, box.offsetWidth + dx * 32) : size?.width ?? box.offsetWidth,
+              height: dy ? Math.max(1, box.offsetHeight + dy * 32) : size?.height ?? box.offsetHeight,
+            });
           }}><Grip size={14}/></button>
       </div>
     </div>

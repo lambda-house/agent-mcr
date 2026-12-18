@@ -9,7 +9,6 @@
 - Settings opens larger and remembers its size. Drag the bottom right corner to resize it or double-click to reset it (MCR-563).
 - Profile omits Jira keys found only in tool calls and results. Live and search still include them (MCR-622).
 - On Stable, a connected Slack account keeps its panes in Live. Choose Show Integrations tab in Settings → Features to see pending approvals in the tab (MCR-617).
-- On Stable, the session title offers an opt-in to Conversation (Beta) for all eligible sessions. Turning it off explicitly hides the switch (MCR-567).
 - The session toolbar's Usage button is now Profile: its pane shows the profile the session was launched with (name, model and effort), with the session's usage below it, and an open Usage pane comes back as Profile. The app-wide Live list and terminal attach counters moved to a new All session stats button left of Settings in the top bar (MCR-495).
 - Releases are now full GitHub releases, marked latest, no longer pre-releases titled "(preview)"; 202612.13.1 was changed to one by hand.
 - In the Conversation view, table columns no longer collapse to one letter per line: words stay whole, a ticket key that is a link, short or written in full, stays on one line, cells have less space at their sides, and a table too wide for the pane scrolls sideways. Bold text in a message has the size of the text around it (MCR-505).
