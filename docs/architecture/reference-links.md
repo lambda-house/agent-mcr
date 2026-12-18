@@ -59,7 +59,7 @@ A track's `refs`, an item's `ref` and a need's `refs` are agent text that become
 
 ## On a Live row
 
-A Live row shows the references of what it asks, its waits and its work (`RowReferences.tsx`); Tickets in Session usage links its keys (`TicketKeys`). The session's own folder decides.
+Live rows link requests, waits and work (`RowReferences.tsx`). Session usage links tickets from user and assistant messages (`TicketKeys`). Search includes tools too. The session folder determines the links.
 
 - A Live row takes the terminal's rule, not the cockpit's: a plain click opens the link, and only a host outside ASCII is asked about. The same text stood in the session's terminal, where a plain click opens it too.
 - The links sit outside the row's button, so that a click doesn't select the session.
