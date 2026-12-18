@@ -6213,12 +6213,11 @@ impl crate::upgrade::RunnerRestart for Harness {
     type Plan = Resume;
     fn plan(&self) -> Vec<crate::upgrade::Planned<Resume>> {
         let _lifecycle = lock(&self.worktree_lifecycle);
-        live_sessions(&self.dir)
+        self.runner_plans(live_sessions(&self.dir))
             .into_iter()
-            .map(|id| {
-                // Only a conversation that can be found again is resumed: else it would start afresh
-                let plan = self.restart_plan(&id, true, false).ok().filter(|p| p.resumed).filter(|_| self.update(|s| s.restarting.insert(id.clone())));
-                crate::upgrade::Planned { id, plan }
+            .map(|mut entry| {
+                entry.plan = entry.plan.filter(|_| self.update(|s| s.restarting.insert(entry.id.clone())));
+                entry
             })
             .collect()
     }
@@ -7153,6 +7152,27 @@ impl Harness {
         Ok(out)
     }
 
+    // The preview and the confirmed restart use the same policy. Ask once
+    // for the batch, outside the store lock. Manual restarts never use this.
+    fn runner_plans(&self, live: Vec<String>) -> Vec<crate::upgrade::Planned<Resume>> {
+        let figures = self.contexts(&live.iter().map(String::as_str).collect::<Vec<_>>());
+        live.into_iter().map(|id| {
+            let cold = figures.get(&id).is_some_and(|c| self.cold_for_restart(&id, c));
+            let plan = if cold { None } else { self.restart_plan(&id, true, false).ok().filter(|p| p.resumed) };
+            crate::upgrade::Planned { id, plan }
+        }).collect()
+    }
+
+    fn cold_for_restart(&self, id: &str, context: &Value) -> bool {
+        // Match Live's cold indication. An assumed lifetime is not evidence
+        // of expiry. A working agent can be refreshing its cache right now.
+        if context["complete"] != true || context["cacheTtlFrom"] != "transcript" || context["cacheLikelyWarm"] != false {
+            return false;
+        }
+        let store = lock(&self.store);
+        store.sessions.get(id).is_some_and(|t| t.state != "working" && t.child_was.as_deref() != Some("working"))
+    }
+
     /// The person's runner restart (MCR-251 S3, owner's answer 4 of Jira
     /// 17782), asked by the app after its native dialog. What to resume is
     /// recorded first, then every session is ended, the runner is stopped
@@ -7165,7 +7185,7 @@ impl Harness {
         let live = live_sessions(&self.dir);
         if dry_run {
             // How many would resume: the same plan, without marking anything
-            let resuming = live.iter().filter(|id| self.restart_plan(id, true, false).is_ok_and(|p| p.resumed)).count();
+            let resuming = self.runner_plans(live.clone()).iter().filter(|p| p.plan.is_some()).count();
             return Ok(json!({"sessions": live.len(), "resuming": resuming}));
         }
         if self.runner_restarting.swap(true, Ordering::SeqCst) {
@@ -27667,6 +27687,38 @@ mod tests {
     /// MCR-149: the context figures of a hosted Claude executor come from its
     /// transcript (responses deduplicated, read on from where the last read
     /// stopped) and its rounds from the tasks it was given.
+    #[cfg(unix)]
+    #[test]
+    fn cold_sessions_stay_stopped_only_on_a_runner_restart() {
+        use crate::upgrade::RunnerRestart;
+        let dir = socket_test_dir("mcr-619-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let home = dir.join("home");
+        let conversation = "0b8c9630-d8ae-4b6f-a765-44266a0929e0";
+        let transcript = home.join(format!(".claude/projects/-w/{conversation}.jsonl"));
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(home);
+        let server = listing_runner(&dir, "/w", &["idle"]);
+        append_rows(&transcript, &[
+            json!({"type": "user", "cwd": "/w", "message": {"role": "user", "content": "task"}}),
+            claude_response("before", now_ms() - 7_200_000, 10, 0, 1000, 50),
+        ]);
+        h.update(|s| {
+            s.sessions.insert("idle".into(), Tracked { profile: "claude".into(), state: "idle".into(), transcript: Some(transcript.display().to_string()), agent_session: Some(conversation.into()), ..Tracked::default() });
+        });
+        assert!(h.restart_plan("idle", false, false).unwrap().resumed);
+        assert_eq!(h.runner_restart(true).unwrap(), json!({"sessions": 1, "resuming": 0}));
+        assert!(h.plan()[0].plan.is_none());
+        assert!(lock(&h.store).restarting.is_empty());
+        append_rows(&transcript, &[claude_response("after", now_ms(), 10, 0, 1000, 50)]);
+        assert_eq!(h.runner_restart(true).unwrap()["resuming"], 1);
+        assert!(lock(&h.store).restarting.is_empty());
+        assert!(h.plan()[0].plan.is_some());
+        assert!(lock(&h.store).restarting.contains("idle"));
+        stop_test_runner(&dir, server);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn context_figures_come_from_the_transcript_and_the_tasks() {
         let dir = state_dir(None);
@@ -27696,6 +27748,15 @@ mod tests {
         // 10 + 2×1000 + 5×50, then 5 + 2×200 + 0.1×1000 + 5×20
         assert_eq!(c["inputEquivalent"], 2_865);
         assert_eq!((c["cacheTtlSeconds"].as_u64(), c["cacheTtlFrom"].as_str(), c["cacheLikelyWarm"].as_bool(), c["complete"].as_bool()), (Some(3600), Some("transcript"), Some(false), Some(true)));
+        assert!(h.cold_for_restart("ex", &c));
+        h.update(|s| s.sessions.get_mut("ex").unwrap().state = "working".into());
+        assert!(!h.cold_for_restart("ex", &c));
+        h.update(|s| s.sessions.get_mut("ex").unwrap().state = "idle".into());
+        for (key, value) in [("complete", json!(false)), ("cacheTtlFrom", json!("assumed")), ("cacheLikelyWarm", Value::Null)] {
+            let mut uncertain = c.clone();
+            uncertain[key] = value;
+            assert!(!h.cold_for_restart("ex", &uncertain));
+        }
         assert!(c["lastTurnAgeSeconds"].as_u64().unwrap() > 45 * 60);
         let why = c["freshRecommended"].as_array().unwrap();
         assert!(why.len() == 1 && why[0].as_str().unwrap().contains("minutes ago"), "{why:?}");
@@ -27704,6 +27765,7 @@ mod tests {
         append_rows(&transcript, &[claude_response("m3", now_ms() - 60_000, 5, 1_200, 0, 10)]);
         let c = h.contexts(&["ex"]).remove("ex").unwrap();
         assert_eq!((c["tokens"].as_u64(), c["turns"].as_u64(), c["roundTurns"].as_u64(), c["cacheLikelyWarm"].as_bool()), (Some(1_205), Some(3), Some(2), Some(true)));
+        assert!(!h.cold_for_restart("ex", &c));
         assert_eq!(c["freshRecommended"], json!([]));
 
         // A third round, a long round and a compaction each recommend a fresh one

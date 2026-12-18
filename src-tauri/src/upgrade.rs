@@ -226,7 +226,7 @@ pub fn restart_runner<R: RunnerRestart>(r: &R) -> Outcome {
     for Planned { id, plan } in planned {
         let result = match (&back, plan) {
             (Err(e), Some(_)) => Err(format!("The runner did not come back: {e}")),
-            (_, None) => Err("Not resumed: a terminal, or a conversation that cannot be found again".into()),
+            (_, None) => Err("Not resumed: cold session, terminal or unavailable conversation".into()),
             (Ok(()), Some(plan)) => r.resume(plan),
         };
         if result.is_err() {
@@ -245,17 +245,16 @@ pub fn restart_runner<R: RunnerRestart>(r: &R) -> Outcome {
 pub fn runner_question(sessions: usize, resuming: usize, version: &str) -> String {
     let again = format!("The runner then starts again as version {version}.");
     let ending = sessions.saturating_sub(resuming);
-    let restart = match sessions {
-        0 => return format!("No session is running. The runner starts again as version {version}."),
-        1 => "1 running session restarts".to_string(),
-        n => format!("{n} running sessions restart"),
+    if sessions == 0 {
+        return format!("No session is running. The runner starts again as version {version}.");
+    }
+    let what = if ending == 0 {
+        if sessions == 1 { "The running session will resume.".to_string() } else { format!("All {sessions} running sessions will resume.") }
+    } else {
+        let noun = if sessions == 1 { "session" } else { "sessions" };
+        format!("{resuming} of {sessions} running {noun} will resume. {ending} will end and lose any unsaved work.\n\nCold sessions stay stopped. You can reopen saved conversations from Past. Terminals and unavailable conversations cannot resume.")
     };
-    let what = match (resuming, ending) {
-        (_, 0) => "Claude Code and Codex sessions continue their conversations.".to_string(),
-        (0, _) => "None of them can continue its conversation: they end, and unsaved work in them is lost.".to_string(),
-        (r, e) => format!("{r} continue{} their Claude Code or Codex conversation{}; {e} end{} (terminals, or conversations that cannot be continued), and unsaved work in {} is lost.", if r == 1 { "s" } else { "" }, if r == 1 { "" } else { "s" }, if e == 1 { "s" } else { "" }, if e == 1 { "it" } else { "them" }),
-    };
-    format!("{restart}: {what}\n\n{again}")
+    format!("{what}\n\n{again}")
 }
 
 #[cfg(test)]
@@ -487,8 +486,9 @@ mod tests {
     #[test]
     fn the_runner_question_says_who_restarts_and_who_ends() {
         assert_eq!(runner_question(0, 0, "0.2.1"), "No session is running. The runner starts again as version 0.2.1.");
-        assert_eq!(runner_question(1, 1, "0.2.1"), "1 running session restarts: Claude Code and Codex sessions continue their conversations.\n\nThe runner then starts again as version 0.2.1.");
-        assert!(runner_question(3, 2, "0.2.1").starts_with("3 running sessions restart: 2 continue their Claude Code or Codex conversations; 1 ends (terminals, or conversations that cannot be continued), and unsaved work in it is lost."));
-        assert!(runner_question(2, 0, "0.2.1").starts_with("2 running sessions restart: None of them can continue its conversation"));
+        assert!(runner_question(1, 1, "0.2.1").contains("will resume"));
+        assert!(runner_question(3, 2, "0.2.1").starts_with("2 of 3 running sessions will resume. 1 will end"));
+        assert!(runner_question(2, 0, "0.2.1").contains("Cold sessions stay stopped"));
+        assert!(runner_question(2, 0, "0.2.1").starts_with("0 of 2 running sessions will resume"));
     }
 }
