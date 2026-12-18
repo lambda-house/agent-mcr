@@ -21,7 +21,7 @@ const type = (label: string, value: string) => act(async () => {
   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, value);
   field.dispatchEvent(new Event('input', { bubbles: true }));
 });
-const status = { revision: 'r', digest: 'abc', optedIn: false, approved: false, blockers: [] as string[], limitations: ['Local only'], runs: [] };
+const status = { revision: 'r', digest: 'abc', optedIn: false, approved: false, blockers: [] as string[], limitations: ['Local only'], runs: [] as { runId: string; digest: string; issue: string; member: string; session: string; head: null }[] };
 let runtime: boolean;
 let result: typeof status;
 
@@ -73,6 +73,14 @@ it('requires runtime opt-in, approval and no blockers, and drops stale project a
   expect(button('Start supervisor…')).toBeUndefined();
   result = { ...result, blockers: [] };
   await click('Check project');
+  const lead = { runId: 'old', digest: 'before', issue: 'w-2', member: 'supervisor', session: 'previous', head: null };
+  result = { ...result, runs: [lead] };
+  await click('Check project');
+  expect(host.textContent).toContain('Earlier charter');
+  expect(button('Start engineer…')).toBeUndefined();
+  result = { ...result, runs: [{ ...lead, digest: status.digest }] };
+  await click('Check project');
+  expect(button('Start engineer…')).toBeDefined();
   await type('Backlog issue', 'w-1');
   await click('Start supervisor…');
   expect(invoke).toHaveBeenLastCalledWith('unit_runtime', { request: expect.objectContaining({

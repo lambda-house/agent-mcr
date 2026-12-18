@@ -66,7 +66,7 @@ pub fn load_revision(dir: &Path) -> Result<(String, String), String> {
     Ok((preset.yaml, preset.revision))
 }
 
-fn save(dir: &Path, yaml: String, previous: &str) -> Result<String, String> {
+pub(crate) fn save(dir: &Path, yaml: String, previous: &str) -> Result<String, String> {
     static SAVE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = SAVE.lock().map_err(|_| "Cannot lock the preset")?;
     if load_revision(dir)?.1 != previous {
@@ -88,7 +88,7 @@ use tauri_plugin_dialog::DialogExt;
 #[tauri::command]
 pub async fn units_load() -> Result<serde_json::Value, String> {
     let (yaml, revision) = load_revision(&directory()?)?;
-    Ok(serde_json::json!({ "yaml": yaml, "revision": revision, "shipped": FEATURE_DELIVERY, "runtime": false }))
+    Ok(serde_json::json!({ "yaml": yaml, "revision": revision, "shipped": FEATURE_DELIVERY, "runtime": true }))
 }
 
 #[tauri::command]
@@ -127,6 +127,12 @@ fn preview(dir: &Path, text: &str) -> Result<Preview, String> {
             charter::Blocker::Role(gap) => gaps.push(gap),
             other => blockers.push(other.to_string()),
         }
+    }
+    if unit.spec.members["evaluator"].role == "evaluator-claude"
+        && !here.roles.contains_key("evaluator-claude")
+        && dir.join("roles.yaml").symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        gaps.push("With the shipped roles, open YAML and change only the evaluator’s role from evaluator-claude to backlog. Choose Save preset, then Preview → Project charter and sessions. The Claude Backlog role denies edits. Automatic evaluation is unavailable.".into());
     }
     Ok(Preview::Valid {
         definition: Box::new(unit),
@@ -249,6 +255,7 @@ mod tests {
         opt_in(dir);
         let read = |text: &str| serde_json::to_value(preview(dir, text).unwrap()).unwrap();
         let first = read(FEATURE_DELIVERY);
+        assert!(first["gaps"].to_string().contains("evaluator-claude to backlog"));
         let lines = first["blockers"].to_string();
         assert!(lines.contains("not opted in") && lines.contains("not approved"));
         assert!(first["skills"].as_str().unwrap().contains("engineer (implementer)"));

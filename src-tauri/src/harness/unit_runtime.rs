@@ -1,0 +1,866 @@
+//! Operator-driven Feature Delivery. Unit approval covers the constrained
+//! launches below only. No delivery operation, verdict or evidence writer.
+use super::{agent_found, Harness, Origin};
+use crate::profiles::{self, digest, Launchable};
+use crate::units::{self, charter, definition::Definition, resolve, skills::Snapshot};
+use crate::{features, refs, runner, vault::Vault};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{collections::BTreeMap, path::Path, sync::Mutex};
+
+const LIMIT: &str = "Local sessions only. No delegated operations, push, PR, merge, deployment, external writes or issue closure. Owner words and permission prompts still apply. The operator starts each member and supplies the review head. No automatic evidence collection or evaluation.";
+const STALE: &str = "The project, preset, sign-in or roles changed. Review the current charter again.";
+const MAX_BYTES: u64 = 8 * 1024 * 1024;
+static SERIAL: Mutex<()> = Mutex::new(());
+
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+enum Action {
+    Status,
+    OptIn,
+    Approve,
+    Revoke,
+    Start,
+    Engineer,
+    Validate,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Request {
+    action: Action,
+    revision: String,
+    project: String,
+    pub(crate) repository: String,
+    base: String,
+    local_build: String,
+    ci_environment: String,
+    digest: Option<String>,
+    issue: Option<String>,
+    run_id: Option<String>,
+    head: Option<String>,
+}
+
+impl Request {
+    pub(crate) fn parse(value: Value) -> Result<Self, String> {
+        if !value.is_object() {
+            return Err("Expected a Units request".into());
+        }
+        let r: Self = serde_json::from_value(value).map_err(|_| "Invalid Units request")?;
+        let label = |s: &str| {
+            !s.is_empty()
+                && s.trim() == s
+                && s.len() <= 256
+                && s.bytes().all(|b| (32..127).contains(&b))
+                && !crate::secret_shape::looks_secret(s)
+        };
+        if !crate::work::project_ok(&r.project)
+            || !refs::ok(&format!("{}/w-1", r.project))
+            || ![&r.base, &r.local_build, &r.ci_environment, &r.repository]
+                .iter()
+                .all(|s| label(s))
+            || !Path::new(&r.repository).is_absolute()
+            || !r
+                .base
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
+        {
+            return Err(
+                "Use a Work project, absolute repository folder, Git base and plain build and environment names".into(),
+            );
+        }
+        crate::worktrees::operator_request(Path::new(&r.repository), "unit-check", Some(&r.base))?;
+        if r.action != Action::Status && !r.digest.as_deref().is_some_and(|s| hex(s, 64)) {
+            return Err(STALE.into());
+        }
+        if r.action == Action::Start {
+            r.reference(r.issue.as_deref().unwrap_or_default())?;
+        }
+        if matches!(r.action, Action::Engineer | Action::Validate) && !r.run_id.as_deref().is_some_and(|s| hex(s, 32)) {
+            return Err("Choose a run".into());
+        }
+        if r.action == Action::Validate && !r.head.as_deref().is_some_and(|s| hex(s, 40) || hex(s, 64)) {
+            return Err("Supply a full lowercase Git commit id".into());
+        }
+        Ok(r)
+    }
+
+    fn reference(&self, issue: &str) -> Result<String, String> {
+        let reference = if refs::jira_key_ok(issue) {
+            format!("jira:{issue}")
+        } else if refs::item_ok(issue) {
+            format!("{}/{issue}", self.project)
+        } else {
+            return Err("Use a Jira issue key or a Work item like w-12".into());
+        };
+        if !refs::ok(&reference) {
+            return Err("Invalid issue reference".into());
+        }
+        Ok(reference)
+    }
+
+    pub(crate) fn question(&self) -> Option<String> {
+        let action = match self.action {
+            Action::Status => return None,
+            Action::OptIn => "Opt this project into Feature Delivery".to_string(),
+            Action::Revoke => "Revoke approval for future launches and opt out".into(),
+            Action::Approve => "Approve the saved charter for local Claude launches".into(),
+            Action::Start => format!("Start the Claude lead for {}", self.issue.as_deref()?),
+            Action::Engineer => format!("Start a Claude engineer for run {}", self.run_id.as_deref()?),
+            Action::Validate => format!(
+                "Start an independent Claude validator for run {} at {}",
+                self.run_id.as_deref()?,
+                self.head.as_deref()?
+            ),
+        };
+        Some(format!(
+            "{action}?\n{}\n{}\nBase {} · Build {} · CI {}\n\n{LIMIT}\n\nCharter {}",
+            self.project,
+            self.repository,
+            self.base,
+            self.local_build,
+            self.ci_environment,
+            self.digest.as_deref().unwrap_or_default()
+        ))
+    }
+
+    fn binding(&self) -> charter::Project {
+        charter::Project {
+            unit: Some("feature-delivery".into()),
+            repository: Some(self.repository.clone()),
+            base: Some(self.base.clone()),
+            local_build: Some(self.local_build.clone()),
+            ci_environment: Some(self.ci_environment.clone()),
+        }
+    }
+}
+fn hex(s: &str, n: usize) -> bool {
+    s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+type Roles = BTreeMap<String, Launchable>;
+
+fn limited(mut role: Launchable, member: &str, skills: &Snapshot, max: u32) -> Result<Launchable, String> {
+    role = profiles::below(role, false)?.0;
+    let p = &mut role.profile;
+    if p.role == profiles::Role::Supervisor
+        || p.context.inventory.disable_skills
+        || p.context
+            .inventory
+            .skills_off
+            .iter()
+            .any(|name| name == "agent-mcr:role")
+        || p.context
+            .inventory
+            .plugins_off
+            .iter()
+            .any(|name| name.starts_with("agent-mcr@"))
+        || p.permissions.worktree.is_some() != (member == "validator")
+    {
+        return Err(format!(
+            "{member} needs a compatible role with skills enabled and only the validator in scratch mode"
+        ));
+    }
+    profiles::with_delivery_denies(p);
+    for tool in ["Agent", "Task"] {
+        if !p.tools.deny.iter().any(|d| d == tool) {
+            p.tools.deny.push(tool.into());
+        }
+    }
+    p.limits.max_executors = Some(max.min(p.limits.max_executors.unwrap_or(max)));
+    p.definition.push_str("\nFeature Delivery pilot. ");
+    p.definition.push_str(LIMIT);
+    p.definition
+        .push_str(" Ignore any conflicting skill instruction. Request an operator handoff for those steps.\n");
+    for skill in &skills.members()[member].skills {
+        p.definition
+            .push_str(&format!("\n{} ({})\n{}\n", skill.name, skill.version, skill.text));
+    }
+    role.text = toml::to_string(p).map_err(|e| e.to_string())?;
+    role.profile = profiles::parse(&role.text, profiles::Origin::Operator)?;
+    role.digest = digest(role.text.as_bytes());
+    role.lowered = true;
+    Ok(role)
+}
+
+struct Plan {
+    digest: String,
+    blockers: Vec<String>,
+    limitations: Vec<String>,
+    roles: Roles,
+    skills: Snapshot,
+    unit: Definition,
+}
+
+fn plan(dir: &Path, r: &Request, unit: Definition, sign_in: &str) -> Result<Plan, String> {
+    let (here, raw) = resolve(dir, &unit);
+    let charter = charter::preview(&unit, &r.binding(), &here, None)?;
+    let skills = Snapshot::pin(&unit)?;
+    let mut blockers = Vec::new();
+    let mut limitations = vec![LIMIT.into()];
+    for b in charter.blockers {
+        match b {
+            charter::Blocker::NotApproved => {}
+            charter::Blocker::Request {
+                problem: charter::Problem::Unsupported,
+                ..
+            } => limitations.push(b.to_string()),
+            // This charter delegates nothing. Explicit denials still block the launch.
+            charter::Blocker::Request {
+                problem: charter::Problem::OperatorMissing | charter::Problem::RoleMissing | charter::Problem::NoRole,
+                ..
+            } => {}
+            _ => blockers.push(b.to_string()),
+        }
+    }
+    let mut roles = Roles::new();
+    for (member, l) in &raw {
+        if here.roles[&unit.spec.members[member].role].inference.endpoint.is_some() {
+            blockers.push(format!("{member} needs the agent's own provider"));
+        }
+        let max = if member == "supervisor" {
+            unit.spec.members["engineer"].max_sessions.min(3)
+        } else {
+            0
+        };
+        match limited(l.clone(), member, &skills, max) {
+            Ok(role) => {
+                roles.insert(member.clone(), role);
+            }
+            Err(e) => blockers.push(format!("{member}: {e}")),
+        }
+    }
+    if let (Some(lead), Some(engineer)) = (roles.get("supervisor"), roles.get("engineer")) {
+        let (mut lower, _) = profiles::lower_of(engineer, &lead.profile)?;
+        lower.ceiling = Some(lead.reference());
+        roles.insert("engineer".into(), lower);
+    }
+    for (member, l) in &roles {
+        let p = &l.profile;
+        limitations.push(format!(
+            "{member} · {} · {} · {} · up to {} executors · owner words {}",
+            p.id,
+            here.roles[&unit.spec.members[member].role].inference,
+            p.permissions.mode.as_deref().unwrap_or("default mode"),
+            p.limits.max_executors.unwrap_or(0),
+            p.owner_words().join(", ")
+        ));
+    }
+    let hashes = |roles: &Roles| {
+        roles
+            .iter()
+            .map(|(m, l)| (m.clone(), l.digest.clone()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let digest = digest(
+        &serde_json::to_vec(&(
+            "local-only-v1",
+            &r.project,
+            &r.revision,
+            sign_in,
+            &charter.digest,
+            skills.digest(),
+            hashes(&raw),
+            hashes(&roles),
+        ))
+        .map_err(|e| e.to_string())?,
+    );
+    Ok(Plan {
+        digest,
+        blockers,
+        limitations,
+        roles,
+        skills,
+        unit,
+    })
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Book {
+    binding: Option<String>,
+    approved: Option<String>,
+    records: Vec<Record>,
+    pins: BTreeMap<String, Value>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Record {
+    run_id: String,
+    digest: String,
+    issue: String,
+    member: String,
+    session: String,
+    head: Option<String>,
+    at: u64,
+    confirmed: bool,
+}
+
+// A vault entry names the committed image. Replacing, deleting or rolling
+// back a data file cannot create approval or remove a counted round.
+struct Journal<'a> {
+    dir: &'a Path,
+    vault: &'a dyn Vault,
+    account: String,
+}
+impl Journal<'_> {
+    fn load(&self) -> Result<Book, String> {
+        let Some(hash) = self.vault.get(&self.account).map_err(|e| e.0)? else {
+            return Ok(Book::default());
+        };
+        if !hex(&hash, 64) {
+            return Err("Invalid Units receipt".into());
+        }
+        let bytes = features::read_capped(&self.dir.join(format!("{}-{hash}.json", self.account)), MAX_BYTES)?
+            .filter(|b| digest(b) == hash)
+            .ok_or("Missing or altered Units history")?;
+        serde_json::from_slice(&bytes).map_err(|_| "Unreadable Units history".into())
+    }
+    fn save(&self, book: &Book) -> Result<(), String> {
+        let bytes = serde_json::to_vec(book).map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err("Units history full".into());
+        }
+        let hash = digest(&bytes);
+        let old = self.vault.get(&self.account).map_err(|e| e.0)?;
+        profiles::write_private(self.dir, &format!("{}-{hash}.json", self.account), &bytes)?;
+        self.vault.set(&self.account, &hash).map_err(|e| e.0)?;
+        if let Some(old) = old.filter(|s| s != &hash && hex(s, 64)) {
+            let _ = std::fs::remove_file(self.dir.join(format!("{}-{old}.json", self.account)));
+        }
+        Ok(())
+    }
+}
+
+impl Book {
+    fn approved(&self, p: &Plan) -> bool {
+        self.binding.is_some() && self.approved.as_ref() == Some(&p.digest) && p.blockers.is_empty()
+    }
+
+    fn reserve(&mut self, r: &Request, p: &Plan, live: &[Value]) -> Result<Value, String> {
+        if !self.approved(p) || r.digest.as_ref() != Some(&p.digest) {
+            return Err(STALE.into());
+        }
+        let session = runner::random_id()[..12].to_string();
+        let mut up = None;
+        let mut previous = Vec::new();
+        let (run_id, issue, member) = match r.action {
+            Action::Start => {
+                let issue = r.issue.clone().ok_or("Missing issue")?;
+                if self.records.iter().any(|e| e.issue == issue) {
+                    return Err("There is already a run for this issue in this project".into());
+                }
+                (runner::random_id(), issue, "supervisor")
+            }
+            Action::Engineer | Action::Validate => {
+                let id = r.run_id.as_ref().ok_or("Missing run")?;
+                let mut records = self.records.iter().filter(|e| &e.run_id == id);
+                let lead = records
+                    .next()
+                    .filter(|e| e.member == "supervisor" && e.confirmed && e.digest == p.digest)
+                    .ok_or("No lead for that run and charter")?;
+                let active = |e: &Record| live.iter().any(|s| s["id"] == e.session && s["exit"].is_null());
+                if !live
+                    .iter()
+                    .any(|s| s["id"] == lead.session && s["exit"].is_null() && s["meta"]["unitRun"] == *id)
+                {
+                    return Err("The lead for that run is no longer active".into());
+                }
+                let member = if r.action == Action::Engineer {
+                    let max = p.roles["supervisor"].profile.limits.max_executors.unwrap_or(0);
+                    if records.filter(|e| e.member == "engineer").count() >= max as usize {
+                        return Err("Engineer limit reached".into());
+                    }
+                    up = Some(&lead.session);
+                    "engineer"
+                } else {
+                    for v in records.filter(|e| e.member == "validator") {
+                        if !v.confirmed || active(v) {
+                            return Err("Finish the previous validator or resolve its uncertain start first".into());
+                        }
+                        if v.head == r.head {
+                            return Err("That head already has a validator".into());
+                        }
+                        previous.push(format!("{} at {}", v.session, v.head.as_deref().ok_or("Missing head")?));
+                    }
+                    if previous.len() >= p.unit.spec.delivery.max_rounds.min(4) as usize {
+                        return Err(
+                            "Four review rounds reached. Escalate to the operator before any further review.".into(),
+                        );
+                    }
+                    "validator"
+                };
+                (id.clone(), lead.issue.clone(), member)
+            }
+            _ => return Err("Not a launch".into()),
+        };
+        let reference = r.reference(&issue)?;
+        let head = if member == "validator" { r.head.clone() } else { None };
+        let mut task = format!(
+            "Feature Delivery run {run_id}, {member}, only {reference}. Read the pinned role guide and skills. {LIMIT}"
+        );
+        let tree = if let Some(commit) = &head {
+            task.push_str(&format!(
+                " Review the whole head {commit} independently. Report findings with this run and SHA."
+            ));
+            if !previous.is_empty() {
+                task.push_str(&format!(" Obtain earlier findings and fixing commits from the operator before review. Prior validators: {}.",previous.join(", ")))
+            }
+            json!({"repo":r.repository,"commit":commit})
+        } else {
+            crate::worktrees::operator_request(Path::new(&r.repository), &format!("unit-{session}"), Some(&r.base))?
+        };
+        super::plain_prompt(&task)?;
+        let request = json!({"profile":p.roles[member].profile.id,"agent":"claude","role":member,
+            "name":format!("{issue} · {member} · {}",&run_id[..8]),"task":task,"refs":[reference],
+            "supervisor":up,"worktree":tree,"unitRun":run_id,"unitSession":session});
+        self.pins.entry(p.digest.clone()).or_insert_with(|| {
+            json!({
+                "definition":p.unit,"skills":p.skills.text(),"skillDigest":p.skills.digest(),
+                "roles":p.roles.iter().map(|(name,l)|(name,&l.text)).collect::<BTreeMap<_,_>>(),
+                "project":r.project,"binding":r.binding(),"revision":r.revision
+            })
+        });
+        self.records.push(Record {
+            run_id,
+            digest: p.digest.clone(),
+            issue,
+            member: member.into(),
+            session,
+            head,
+            at: runner::now_ms(),
+            confirmed: false,
+        });
+        Ok(request)
+    }
+}
+
+impl Harness {
+    fn check_unit_identity(&self, sign_in: &str) -> Result<(), String> {
+        if self.memory.app_connected().is_err() || self.sign_in() != sign_in {
+            return Err("Connect Work memory and refresh Units under the current sign-in".into());
+        }
+        if runner::consent(&self.dir) != Some(true) || !features::on(&self.dir, None, features::WORK_UNITS) {
+            return Err("Enable background processes and the Agent Units experiment".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_unit_spawn(&self, req: &Value, sign_in: &str) -> Result<(), String> {
+        let r = Request::parse(req["unitRequest"].clone())?;
+        let (yaml, revision) = units::load_revision(&self.dir)?;
+        let current = plan(&self.dir, &r, units::parse_pilot(&yaml)?, sign_in)?;
+        if revision != r.revision || !current.blockers.is_empty() || r.digest.as_ref() != Some(&current.digest) {
+            return Err(STALE.into());
+        }
+        self.check_unit_identity(sign_in)
+    }
+
+    pub(super) fn unit_runtime(&self, value: Value, under: &refs::Entered) -> Result<Value, String> {
+        let r = Request::parse(value.clone())?;
+        let sign_in = refs::Declared::of(&json!({}), under)?.under;
+        self.check_unit_identity(&sign_in)?;
+        let _guard = SERIAL.lock().map_err(|_| "Units state unavailable")?;
+        let (yaml, revision) = units::load_revision(&self.dir)?;
+        if r.revision != revision {
+            return Err(STALE.into());
+        }
+        let p = plan(&self.dir, &r, units::parse_pilot(&yaml)?, &sign_in)?;
+        if r.action != Action::Status && r.digest.as_ref() != Some(&p.digest) {
+            return Err(STALE.into());
+        }
+        let account = format!(
+            "unit-{}",
+            digest(&serde_json::to_vec(&(&self.dir, &sign_in, &r.project)).map_err(|e| e.to_string())?)
+        );
+        let journal = Journal {
+            dir: &self.dir,
+            vault: self.roles_known.as_ref(),
+            account,
+        };
+        let mut book = journal.load()?;
+        let binding = digest(&serde_json::to_vec(&r.binding()).map_err(|e| e.to_string())?);
+        let opted = book.binding.as_ref() == Some(&binding);
+        self.check_unit_identity(&sign_in)?;
+        match r.action {
+            Action::Status => {}
+            Action::OptIn | Action::Revoke => {
+                book.binding = (r.action == Action::OptIn).then(|| binding.clone());
+                book.approved = None;
+                journal.save(&book)?;
+            }
+            Action::Approve => {
+                if !opted || !p.blockers.is_empty() {
+                    return Err("Opt in and clear all launch blockers before approval".into());
+                }
+                book.approved = Some(p.digest.clone());
+                journal.save(&book)?;
+            }
+            _ => {
+                if !opted || !book.approved(&p) || book.records.iter().any(|e| !e.confirmed && e.digest == p.digest) {
+                    return Err("Approve this project and charter first".into());
+                }
+                let repo = Path::new(&r.repository);
+                if self.resolve(repo).as_deref().ok() != Some(repo) || !agent_found("claude", repo) {
+                    return Err("Check the repository folder and Claude installation".into());
+                }
+                let mut req = book.reserve(&r, &p, &self.sessions()?)?;
+                req["unitRequest"] = value;
+                let declared = refs::Declared::of(&req, under)?;
+                if let Some((project, id)) = refs::work_item(&declared.refs[0]) {
+                    let item = crate::work::item(&self.memory, &json!({"project":project,"id":id,"signIn":sign_in}))?;
+                    if item["state"] != "ok" || item["signIn"] != sign_in || item["item"]["id"] != id {
+                        return Err("Work could not verify this item".into());
+                    }
+                }
+                self.check_unit_identity(&sign_in)?;
+                // Commit the attempt first. A lost spawn reply never frees a
+                // slot, manufactures a successful start or permits a retry.
+                journal.save(&book)?;
+                let record = book.records.last_mut().ok_or("Missing reservation")?;
+                let sent = std::cell::Cell::new(false);
+                let result = match self.create_as(
+                    &req,
+                    false,
+                    Some(p.roles[&record.member].clone()),
+                    Origin::Unit(&sent),
+                    &declared,
+                ) {
+                    Ok(result) => result,
+                    Err(error) if !sent.get() => {
+                        book.records.pop();
+                        journal.save(&book)?;
+                        return Err(error);
+                    }
+                    Err(error) => {
+                        return Err(format!(
+                            "{error}. Unit launch unconfirmed. Check Live for {} before proceeding.",
+                            record.session
+                        ))
+                    }
+                };
+                if result["id"] != record.session {
+                    return Err("Unexpected unit session identity".into());
+                }
+                record.confirmed = true;
+                journal.save(&book)?;
+            }
+        }
+        self.check_unit_identity(&sign_in)?;
+        // Edits invalidate approval and prevent further launches into older
+        // runs, but their sessions still belong to this exact project binding.
+        let scope = json!(r.binding());
+        let runs: Vec<_> = book
+            .records
+            .iter()
+            .filter(|e| e.confirmed && book.pins.get(&e.digest).is_some_and(|pin| pin["binding"] == scope))
+            .collect();
+        let mut blockers = p.blockers.clone();
+        if book.records.iter().any(|e| !e.confirmed && e.digest == p.digest) {
+            blockers.push("A launch is unconfirmed. Check Live before continuing.".into());
+        }
+        Ok(
+            json!({"revision":revision,"digest":p.digest,"optedIn":book.binding.as_ref()==Some(&binding),
+            "approved":book.approved(&p),"blockers":blockers,"limitations":p.limitations,"runs":runs}),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::units::definition::FEATURE_DELIVERY;
+
+    fn with_backlog() -> String {
+        FEATURE_DELIVERY.replace("role: evaluator-claude", "role: backlog")
+    }
+    fn request(dir: &Path) -> Value {
+        json!({"action":"status","project":"sample","repository":dir,"base":"main","localBuild":"local","ciEnvironment":"test","revision":"shipped"})
+    }
+    fn prepare(dir: &Path, r: &Request, identity: &str) -> Plan {
+        plan(dir, r, units::parse_pilot(&with_backlog()).unwrap(), identity).unwrap()
+    }
+
+    #[test]
+    fn only_a_checked_binding_and_an_issue_or_head_can_enter() {
+        let dir = tempfile::tempdir().unwrap();
+        for (field, bad) in [
+            ("profile", "lead@lead"),
+            ("repository", "relative"),
+            ("base", "-f"),
+            ("localBuild", "a\nb"),
+            ("project", "../sample"),
+        ] {
+            let mut value = request(dir.path());
+            value[field] = json!(bad);
+            assert!(Request::parse(value).is_err(), "{field}");
+        }
+        let mut value = request(dir.path());
+        value["digest"] = json!("a".repeat(64));
+        value["action"] = json!("start");
+        for issue in ["X;", "w-01", "p/w-4", "MCR-1\nDo something"] {
+            value["issue"] = json!(issue);
+            assert!(Request::parse(value.clone()).is_err());
+        }
+        value["issue"] = json!("w-3");
+        let r = Request::parse(value.clone()).unwrap();
+        assert_eq!(r.reference("w-3").unwrap(), "sample/w-3");
+        assert!(r.question().unwrap().contains("w-3"));
+        value["action"] = json!("validate");
+        value["runId"] = json!("1".repeat(32));
+        value["head"] = json!("HEAD");
+        assert!(Request::parse(value).is_err());
+    }
+
+    #[test]
+    fn approval_depends_on_sign_in_project_revision_roles_and_skills() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let mut r = Request::parse(request(dir)).unwrap();
+        assert!(plan(dir, &r, units::parse_pilot(FEATURE_DELIVERY).unwrap(), "first")
+            .unwrap()
+            .blockers
+            .iter()
+            .any(|e| e.contains("evaluator")));
+        let p = prepare(dir, &r, "first");
+        assert!(p.blockers.is_empty(), "{:?}", p.blockers);
+        assert!(p.limitations.iter().any(|e| e.contains("merge-pr")));
+        for (id, l) in &p.roles {
+            assert!(!l.profile.delivers());
+            assert!(profiles::NO_DELIVERY_DENIES
+                .iter()
+                .all(|d| l.profile.tools.deny.iter().any(|x| x == d)));
+            assert_eq!(
+                l.profile.limits.max_executors,
+                Some(if id == "supervisor" { 3 } else { 0 })
+            );
+            assert_eq!(digest(l.text.as_bytes()), l.digest);
+            assert!(l.profile.definition.contains(&p.skills.members()[id].skills[0].text));
+        }
+        assert_eq!(
+            p.roles["engineer"].ceiling.as_ref().unwrap().digest,
+            p.roles["supervisor"].digest
+        );
+        assert_ne!(p.digest, prepare(dir, &r, "second").digest);
+        let edited = units::parse_pilot(&with_backlog().replace("Clarify scope", "Clarify new scope")).unwrap();
+        assert_ne!(p.digest, plan(dir, &r, edited, "first").unwrap().digest);
+        r.project = "other".into();
+        assert_ne!(p.digest, prepare(dir, &r, "first").digest);
+        r.project = "sample".into();
+        r.revision = runner::random_id();
+        assert_ne!(p.digest, prepare(dir, &r, "first").digest);
+        r.revision = "shipped".into();
+        let mut file = crate::roles::read(dir).roles.unwrap();
+        file.roles["lead"].permissions.deny.push("WebFetch".into());
+        std::fs::write(dir.join("roles.yaml"), crate::roles::render(&file).unwrap()).unwrap();
+        let changed = prepare(dir, &r, "first");
+        assert_ne!(p.digest, changed.digest);
+        assert!(changed.roles["engineer"]
+            .profile
+            .tools
+            .deny
+            .contains(&"WebFetch".into()));
+    }
+
+    #[test]
+    fn each_run_has_its_own_ceiling_and_fresh_validator_per_head() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut r = Request::parse(request(temp.path())).unwrap();
+        let p = prepare(temp.path(), &r, "first");
+        let mut book = Book::default();
+        r.digest = Some(p.digest.clone());
+        r.issue = Some("MCR-482".into());
+        r.action = Action::Start;
+        assert!(book.reserve(&r, &p, &[]).is_err());
+        book.binding = Some("bound".into());
+        book.approved = r.digest.clone();
+        let first = book.reserve(&r, &p, &[]).unwrap();
+        assert!(book.reserve(&r, &p, &[]).is_err());
+        let lead = json!({"id":first["unitSession"],"meta":{"unitRun":first["unitRun"]}});
+        let live = [lead.clone()];
+        r.run_id = Some(book.records[0].run_id.clone());
+        r.action = Action::Engineer;
+        assert!(book.reserve(&r, &p, &live).is_err());
+        book.records[0].confirmed = true;
+        for _ in 0..3 {
+            let e = book.reserve(&r, &p, &live).unwrap();
+            assert_eq!(e["supervisor"], lead["id"]);
+            assert_eq!(e["refs"], json!(["jira:MCR-482"]));
+            book.records.last_mut().unwrap().confirmed = true;
+        }
+        assert!(book.reserve(&r, &p, &live).is_err());
+        r.action = Action::Validate;
+        for n in 1..=4 {
+            r.head = Some(n.to_string().repeat(40));
+            let v = book.reserve(&r, &p, &live).unwrap();
+            assert!(v["supervisor"].is_null());
+            assert_eq!(v["worktree"]["commit"], json!(r.head));
+            book.records.last_mut().unwrap().confirmed = true;
+            assert!(book.reserve(&r, &p, &live).is_err());
+            r.head = Some("a".repeat(40));
+            assert!(book
+                .reserve(&r, &p, &[lead.clone(), json!({"id":v["unitSession"]})])
+                .is_err());
+        }
+        assert!(book.reserve(&r, &p, &live).unwrap_err().contains("Four"));
+        r.action = Action::Start;
+        r.issue = Some("MCR-501".into());
+        let second = book.reserve(&r, &p, &live).unwrap();
+        assert_ne!(first["unitRun"], second["unitRun"]);
+        assert_eq!(second["refs"], json!(["jira:MCR-501"]));
+    }
+
+    #[test]
+    fn the_vault_receipt_rejects_an_edited_or_missing_record() {
+        let temp = tempfile::tempdir().unwrap();
+        let vault = crate::vault::Held::default();
+        let journal = Journal {
+            dir: temp.path(),
+            vault: &vault,
+            account: "test".into(),
+        };
+        let mut book = journal.load().unwrap();
+        book.approved = Some("first".into());
+        journal.save(&book).unwrap();
+        assert_eq!(journal.load().unwrap().approved, book.approved);
+        let hash = vault.get("test").unwrap().unwrap();
+        let path = temp.path().join(format!("test-{hash}.json"));
+        std::fs::write(&path, "{}").unwrap();
+        assert!(journal.load().is_err());
+        std::fs::remove_file(path).unwrap();
+        assert!(journal.load().is_err());
+    }
+    #[test]
+    fn identical_import_and_changed_sign_in_never_reuse_approval() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        runner::set_consent(dir, true).unwrap();
+        std::fs::write(dir.join("features.json"), r#"{"preset":"alpha"}"#).unwrap();
+        let rig = crate::memory::tests::Rig::signed_in();
+        let mut h = Harness::open(dir);
+        h.memory = rig.memory.clone();
+        let mut req = request(dir);
+        let revision = units::save(dir, with_backlog(), "shipped").unwrap();
+        req["revision"] = json!(revision);
+        let call = |r: &Value| h.control(&json!({"op":"unit_runtime","request":r}));
+        req["digest"] = call(&req).unwrap()["digest"].clone();
+        req["action"] = json!("optIn");
+        call(&req).unwrap();
+        req["action"] = json!("approve");
+        assert_eq!(call(&req).unwrap()["approved"], true);
+        let imported = units::save(dir, with_backlog(), &revision).unwrap();
+        assert!(call(&req).is_err());
+        req["revision"] = json!(imported);
+        assert!(call(&req).is_err());
+        req["action"] = json!("status");
+        let next = call(&req).unwrap();
+        assert_eq!(next["approved"], false);
+        assert_eq!(next["optedIn"], true);
+        let under = h.enter();
+        h.memory.disconnect();
+        rig.sign_in();
+        assert!(h
+            .control_at(&json!({"op":"unit_runtime","request":req}), &under)
+            .is_err());
+        let signed = call(&req).unwrap();
+        assert_eq!(signed["optedIn"], false);
+        assert_ne!(next["digest"], signed["digest"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn operator_control_uses_real_worktrees_and_a_recording_runner() {
+        use crate::runner::lock;
+        use std::sync::Arc;
+        let base = crate::ipc::test_socket_dir("mcr482");
+        std::fs::create_dir_all(&base).unwrap();
+        let temp = tempfile::tempdir_in(base).unwrap();
+        let dir = dunce::canonicalize(temp.path()).unwrap();
+        let repo = dir.join("track/repo");
+        let commit = crate::worktrees::tests::init(&repo);
+        runner::set_consent(&dir, true).unwrap();
+        let (spawned, server) = super::super::tests::codex_root_runner(&dir, Arc::new(Mutex::new(Vec::new())));
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+        let mut req = request(&repo);
+        let call = |h: &Harness, req: &Value| h.control(&json!({"op":"unit_runtime","request":req}));
+        assert!(call(&h, &req).is_err());
+        let rig = crate::memory::tests::Rig::signed_in();
+        h.memory = rig.memory.clone();
+        assert!(call(&h, &req).is_err());
+        std::fs::write(dir.join("features.json"), r#"{"preset":"alpha"}"#).unwrap();
+        let shipped = call(&h, &req).unwrap();
+        assert!(shipped["blockers"].to_string().contains("evaluator-claude"));
+        let rev = units::save(&dir, with_backlog(), "shipped").unwrap();
+        req["revision"] = json!(rev);
+        let status = call(&h, &req).unwrap();
+        assert_eq!(status["blockers"], json!([]));
+        req["digest"] = status["digest"].clone();
+        req["action"] = json!("approve");
+        assert!(call(&h, &req).is_err());
+        req["action"] = json!("optIn");
+        assert_eq!(call(&h, &req).unwrap()["approved"], false);
+        req["issue"] = json!("MCR-482");
+        req["action"] = json!("start");
+        assert!(call(&h, &req).is_err());
+        req["action"] = json!("approve");
+        assert_eq!(call(&h, &req).unwrap()["approved"], true);
+        assert!(lock(&spawned).is_empty());
+        req["action"] = json!("start");
+        let started = call(&h, &req).unwrap();
+        let lead = &started["runs"][0];
+        let id = lead["session"].as_str().unwrap();
+        assert_eq!(lead["member"], "supervisor");
+        req["runId"] = lead["runId"].clone();
+        req["action"] = json!("engineer");
+        let engineer = call(&h, &req).unwrap();
+        let worker = engineer["runs"][1]["session"].as_str().unwrap();
+        assert_eq!(lock(&h.store).sessions[worker].supervisor.as_deref(), Some(id));
+        assert!(h
+            .agent_tool(id, "executor_create", &json!({"profile":"claude","task":"other"}))
+            .is_err());
+        req["action"] = json!("validate");
+        req["head"] = json!("0".repeat(40));
+        assert!(call(&h, &req).is_err());
+        req["head"] = json!(commit);
+        let reviewed = call(&h, &req).unwrap();
+        let validator = reviewed["runs"][2]["session"].as_str().unwrap();
+        assert!(lock(&h.store).sessions[validator].supervisor.is_none());
+        assert!(h.bind(validator, Some(id)).is_err());
+        assert!(h.restart_plan(validator, true, true).is_err());
+        assert!(call(&h, &req).is_err());
+        for row in lock(&spawned).iter() {
+            assert_eq!(row["meta"]["unitRun"], lead["runId"]);
+            assert_eq!(row["meta"]["profile"], "claude");
+            assert!(row["argv"].to_string().contains("unit-plugin-"));
+            let tracked = lock(&h.store).sessions[row["id"].as_str().unwrap()].clone();
+            assert_eq!(tracked.refs, ["jira:MCR-482"]);
+            assert_eq!(json!(tracked.unit_run), lead["runId"]);
+            let resume = json!({"op":"create","resume":tracked.launch_conversation});
+            assert!(h.control(&resume).unwrap_err().contains("outside its run"));
+            let pin = profiles::pinned(&dir, &tracked.agent_profile.unwrap()).unwrap();
+            assert!(!pin.profile.delivers());
+            assert!(pin.profile.definition.contains(LIMIT));
+        }
+        assert_eq!(lock(&spawned).len(), 3);
+        let imported = units::save(&dir, with_backlog(), &rev).unwrap();
+        req["revision"] = json!(imported);
+        req["action"] = json!("status");
+        let edited = call(&h, &req).unwrap();
+        assert_eq!(edited["approved"], false);
+        assert_eq!(edited["runs"], reviewed["runs"]);
+        req["digest"] = edited["digest"].clone();
+        req["action"] = json!("approve");
+        call(&h, &req).unwrap();
+        req["action"] = json!("engineer");
+        assert!(call(&h, &req).is_err());
+        assert_eq!(lock(&spawned).len(), 3);
+        req["action"] = json!("revoke");
+        assert_eq!(call(&h, &req).unwrap()["optedIn"], false);
+        req["action"] = json!("engineer");
+        assert!(call(&h, &req).is_err());
+        assert!(!dir.join("roles.yaml").exists());
+        super::super::tests::stop_test_runner(&dir, server);
+    }
+}

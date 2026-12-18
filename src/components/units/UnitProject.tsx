@@ -4,7 +4,7 @@ import { Button } from '@lambda-house/ui';
 import { pickDirectory } from '../../utils/tauri';
 import { useSessionsView } from '../../sessionsView';
 
-interface Run { runId: string; issue: string; member: string; session: string; head: string | null }
+interface Run { runId: string; digest: string; issue: string; member: string; session: string; head: string | null }
 interface Status {
   revision: string;
   digest: string;
@@ -76,7 +76,8 @@ export default function UnitProject({ revision, busy }: { revision: string; busy
         </>}
         {status.runs.map(run => <div key={run.session}>
           <Button onClick={() => useSessionsView.getState().openLive(run.session)}>{run.issue} · {run.member} · {run.session}</Button> {run.head}
-          {ready && run.member === 'supervisor' && <>
+          {run.digest !== status.digest && <span> · Earlier charter</span>}
+          {ready && run.digest === status.digest && run.member === 'supervisor' && <>
             <Button onClick={() => void perform('engineer', run.runId)}>Start engineer…</Button>
             <Button disabled={!/^[a-f0-9]{40}([a-f0-9]{24})?$/.test(head)} onClick={() => void perform('validate', run.runId)}>Start validator…</Button>
           </>}

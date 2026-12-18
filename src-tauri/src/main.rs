@@ -1409,6 +1409,7 @@ fn main() {
             units::units_preview,
             units::units_import,
             units::units_export,
+            harness_commands::unit_runtime,
             harness_commands::harness_inference,
             harness_commands::harness_reference_links,
             harness_commands::harness_reference_links_suggest,

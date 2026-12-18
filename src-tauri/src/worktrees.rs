@@ -157,6 +157,17 @@ pub struct Pending {
 }
 
 impl Pending {
+    /// A Unit reserves a new branch or one exact detached commit. A tag
+    /// that peels to some other object is not the head the operator named.
+    pub fn matches_unit(&self, repository: &Path, head: Option<&str>) -> bool {
+        self.worktree().repo == repository
+            && match (&self.worktree().checkout, head) {
+                (Checkout::Scratch { commit }, Some(id)) => commit == id,
+                (Checkout::Branch { .. }, None) => self.created.is_some(),
+                _ => false,
+            }
+    }
+
     pub fn worktree(&self) -> &Managed {
         self.managed.as_ref().expect("pending worktree")
     }
