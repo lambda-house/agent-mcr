@@ -67,7 +67,7 @@ The lock serializes launches, restarts, binds and cleanup so a checkout stays pu
 - `folder_of` avoids `sessions`, `session` and `runner_sessions`, which can start a runner during restart.
 - `executor_create` passes the original path so `launch_with` can reject a changed destination.
 - Without `cwd`, an executor must start in its caller’s recorded folder (`own_folder`, MCR-508).
-- A changed folder blocks restart before any stop, including runner recovery of that session. History requires a canonical transcript path unless a launch record confirms the alias.
+- If any session due to resume has a missing or redirected folder, the entire runner restart is cancelled before any stop. The same check applies to individual restarts. History requires a canonical transcript path unless a launch record confirms the alias.
 - Restart and resume recheck at handoff. A link inserted before the runner enters the folder can still be followed.
 - `session_rows(false)` skips probing ended sessions’ folders.
 

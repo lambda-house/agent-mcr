@@ -7187,7 +7187,7 @@ impl Harness {
             let cold = figures.get(&id).is_some_and(|c| self.cold_for_restart(&id, c));
             let plan = if cold { None } else { self.restart_plan(&id, true, false).ok().filter(|p| p.resumed) };
             if let Some(p) = &plan {
-                self.check_restart_folder(p)?;
+                self.check_restart_folder(p).map_err(|why| format!("Runner restart cancelled for session {id}. Nothing was stopped. {why}"))?;
             }
             Ok(crate::upgrade::Planned { id, plan })
         }).collect()
@@ -9724,7 +9724,7 @@ impl Harness {
     /// `executor_folder`, which a folder below `home` passes. Compares paths only
     fn own_folder(dir: &Path, home: &str) -> Result<(), String> {
         if dir != Path::new(home) {
-            return Err(format!("Refused: the path of your folder ({home}) now leads to another folder than the one this session was started in. Ask the operator to put the folder back, or to start this session again."));
+            return Err(format!("The recorded path ({home}) now leads to another folder. Restore the original folder or start a new session."));
         }
         Ok(())
     }
@@ -13526,10 +13526,11 @@ mod tests {
         for error in [
             t.h.control(&json!({"op":"restart", "id":id, "force":true})).unwrap_err(),
             t.h.tool("session_restart", &json!({"session":id, "force":true})).unwrap_err(),
-            t.h.runner_restart(true, &Value::Null).unwrap_err(),
-            t.h.plan(&preview["preview"]).err().unwrap(),
         ] {
             assert!(error.contains("work/repo"), "{error}");
+        }
+        for error in [t.h.runner_restart(true, &Value::Null).unwrap_err(), t.h.plan(&preview["preview"]).err().unwrap()] {
+            assert!(error.contains("work/repo") && error.contains(&id) && error.contains("Nothing was stopped"), "{error}");
         }
         assert!(t.h.session(&id).unwrap()["exit"].is_null());
         assert!(lock(&t.h.store).restarting.is_empty());
