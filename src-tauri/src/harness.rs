@@ -32197,7 +32197,13 @@ mod tests {
         std::fs::create_dir_all(&project).unwrap();
         std::fs::write(project.join(format!("{conversation}.jsonl")), format!("{}\n", json!({"type": "user", "cwd": link, "sessionId": conversation, "message": {"role": "user", "content": "go"}}))).unwrap();
         let text = work.to_str().unwrap();
-        let mut asks = vec![json!({"resume": conversation})];
+        // A transcript alone cannot tell whether the link has been moved.
+        // Once the original hosted launch is known, the same alias is safe.
+        let resume = json!({"resume": conversation});
+        assert!(h.tool("session_create", &resume).unwrap_err().contains("link"));
+        h.update(|s| s.sessions.get_mut(&caller).unwrap().agent_session = Some(conversation.into()));
+        h.runner(json!({"op": "signal", "id": caller, "signal": "HUP"})).unwrap();
+        let mut asks = vec![resume];
         // `/tmp` and `/private/tmp`, and upper case, where they name this folder
         asks.extend([text.trim_start_matches("/private").to_string(), dir.join("WORK").display().to_string()].into_iter().filter(|p| Path::new(p).is_dir()).map(|p| json!({"profile": "claude", "cwd": p})));
         for ask in asks {
