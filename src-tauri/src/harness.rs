@@ -13383,6 +13383,8 @@ fn supervisor_listed(listed: &Value, asked: u64) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    const COMPACT_TOOLS: &str = "'--tools' 'Read' 'Bash' 'Edit' 'Write' 'ToolSearch' 'AskUserQuestion' 'TaskCreate' 'TaskGet' 'TaskList' 'TaskUpdate' 'TaskStop' 'SendMessage' 'TodoWrite' 'Skill' 'Agent' 'EnterPlanMode' 'ExitPlanMode'";
+
     use super::*;
     use std::sync::atomic::AtomicBool;
 
@@ -14993,7 +14995,7 @@ mod tests {
         let id = new_uuid();
         assert!(is_uuid(&id), "{id}");
         let claude = crate::agents::with_host_os("macos", || command_line(&Launch { agent_session: Some(&id), task: Some("fix it's bug"), ..launch("claude") })).unwrap();
-        assert_eq!(claude, format!("exec claude '--permission-mode' 'acceptEdits' '--disallowedTools' 'Edit(//cfg dir/**)' '--allowedTools' 'mcp__mcr' --settings '/cfg dir/claude-hooks.json' --session-id {id} -- 'fix it'\\''s bug'"));
+        assert_eq!(claude, format!("exec claude '--permission-mode' 'acceptEdits' {COMPACT_TOOLS} '--disallowedTools' 'Edit(//cfg dir/**)' '--allowedTools' 'mcp__mcr' --settings '/cfg dir/claude-hooks.json' --session-id {id} -- 'fix it'\\''s bug'"));
         let resumed = command_line(&Launch { resume: Some(&id), ..launch("claude") }).unwrap();
         assert!(resumed.ends_with(&format!("--resume {id}")));
         let codex = command_line(&Launch { resume: Some(&id), ..launch("codex") }).unwrap();
@@ -15297,7 +15299,7 @@ mod tests {
         let id = started["id"].as_str().unwrap().to_string();
         let first = line(0);
         let guard = crate::agents::config_guard(&dir).unwrap().iter().map(|r| format!("'{r}'")).collect::<Vec<_>>().join(" ");
-        assert!(first.contains(&format!("exec claude '--permission-mode' 'acceptEdits' '--model' 'opus' '--fallback-model' 'sonnet' '--effort' 'high' '--disallowedTools' 'Bash(git push:*)' 'Bash(gh pr merge:*)' {guard} '--allowedTools' 'mcp__mcr' --mcp-config")), "{first}");
+        assert!(first.contains(&format!("exec claude '--permission-mode' 'acceptEdits' '--model' 'opus' '--fallback-model' 'sonnet' '--effort' 'high' {COMPACT_TOOLS} '--disallowedTools' 'Bash(git push:*)' 'Bash(gh pr merge:*)' {guard} '--allowedTools' 'mcp__mcr' --mcp-config")), "{first}");
         assert!(guard.contains("Edit(//") && guard.contains("/**)"), "{guard}");
         assert!(first.contains("claude-plugin-implementer"), "{first}");
         assert!(dir.join("claude-plugin-implementer/skills/role/SKILL.md").is_file());
@@ -15307,7 +15309,7 @@ mod tests {
         assert_eq!(crate::profiles::pinned(&dir, &recorded).unwrap().profile.id, "implementer@implementer");
         // A bare launch is its bare profile's line, guard included (MCR-407), with no record
         h.tool("session_create", &json!({"profile": "claude", "cwd": cwd})).unwrap();
-        assert!(line(1).contains(&format!("exec claude '--permission-mode' 'acceptEdits' '--disallowedTools' {guard} '--allowedTools' 'mcp__mcr' --mcp-config")), "{}", line(1));
+        assert!(line(1).contains(&format!("exec claude '--permission-mode' 'acceptEdits' {COMPACT_TOOLS} '--disallowedTools' {guard} '--allowedTools' 'mcp__mcr' --mcp-config")), "{}", line(1));
         assert!(lock(&h.store).sessions.values().filter(|t| t.agent_profile.is_some()).count() == 1);
 
         // Refused before anything starts
@@ -17775,13 +17777,13 @@ mod tests {
         let by_hand = |req: Value| h.create(&req, Origin::Operator, &h.enter()).unwrap();
         // Every launch carries the config folder's guard (MCR-407)
         let guard = crate::agents::config_guard(&dir).unwrap().iter().map(|r| format!("'{r}'")).collect::<Vec<_>>().join(" ");
-        let bare = format!("exec claude '--permission-mode' 'acceptEdits' '--disallowedTools' {guard} '--allowedTools' 'mcp__mcr' --mcp-config");
+        let bare = format!("exec claude '--permission-mode' 'acceptEdits' {COMPACT_TOOLS} '--disallowedTools' {guard} '--allowedTools' 'mcp__mcr' --mcp-config");
         let planning = |id: &str| lock(&h.store).sessions[id].planning;
         let id_of = |v: &Value| v["id"].as_str().unwrap().to_string();
 
         // The operator's bare Claude session: it explores
         let loose = by_hand(json!({"profile": "claude", "cwd": cwd}));
-        assert!(line(0).contains(&format!("exec claude '--permission-mode' 'plan' '--disallowedTools' {guard} '--allowedTools' 'mcp__mcr' --mcp-config")), "{}", line(0));
+        assert!(line(0).contains(&format!("exec claude '--permission-mode' 'plan' {COMPACT_TOOLS} '--disallowedTools' {guard} '--allowedTools' 'mcp__mcr' --mcp-config")), "{}", line(0));
         // As the app gets it
         assert_eq!((loose["harness"]["effectiveMode"].as_str(), loose["harness"]["planning"].as_bool()), (Some("plan (at start, adapter default)"), Some(true)));
         assert!(planning(&id_of(&loose)));
@@ -18259,7 +18261,7 @@ mod tests {
     #[test]
     fn launches_carry_the_harness_tools() {
         let claude = crate::agents::with_host_os("macos", || command_line(&Launch { mcp: "/cfg dir/claude-mcp.json", ..launch("claude") })).unwrap();
-        assert_eq!(claude, "exec claude '--permission-mode' 'acceptEdits' '--disallowedTools' 'Edit(//cfg dir/**)' '--allowedTools' 'mcp__mcr' --mcp-config '/cfg dir/claude-mcp.json' --settings '/cfg dir/claude-hooks.json'");
+        assert_eq!(claude, format!("exec claude '--permission-mode' 'acceptEdits' {COMPACT_TOOLS} '--disallowedTools' 'Edit(//cfg dir/**)' '--allowedTools' 'mcp__mcr' --mcp-config '/cfg dir/claude-mcp.json' --settings '/cfg dir/claude-hooks.json'"));
         let codex = command_line(&Launch { memory: true, ..launch("codex") }).unwrap();
         assert!(codex.contains(" -c 'mcp_servers.mcr.command=\"/Apps/Agent MCR.app/agent-mcr\"' -c 'mcp_servers.mcr.args=[\"--harness-mcp\"]'"), "{codex}");
         assert_eq!(claude_settings("/x", false, true)["permissions"]["allow"], json!(["mcp__mcr", "mcp__mcr-memory"]));

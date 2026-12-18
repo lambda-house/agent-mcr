@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Claude Code sessions now start with a smaller set of built-in tools to reduce startup context. External MCP servers and skills keep their settings. WebSearch, WebFetch, NotebookEdit and Monitor are omitted. For the full set, start with a role. Open Settings → Roles, select a Claude role, check **Use only listed built-in tools** and enter `default`. Explicit lists and permission restrictions still apply. Older versions cannot load roles or pinned profiles using the optional `inventory` field (MCR-609).
+
 - A line you type at a permission prompt, or one half written when a prompt opens, now keeps tasks and notices out of the input box until you send or clear it. Only the first single key at a question counts as its answer. When a task can't be typed because Agent MCR doesn't see the input box, the Supervisor is told too (MCR-375).
 - A Codex session that asks for your approval no longer shows as working, with no mark and no notice, when its hook did not report the request or an earlier request or another tool call hid it: Agent MCR now also goes by Codex's terminal title and screen there. With Codex's own keys remapped, an MCP tool's approval or that of a very long command can still be missed (MCR-187).
 - In the Conversation view, web and mail links in messages open in the browser or mail app, on a click or with Enter. Hover a link to see its real address. Any other link stays plain text, and so does a bare name such as `README.md` or `example.com/page`. `MCR-417`, `#88`, `!42` and a commit hash open there too, as in a terminal, when Settings → Links names them for the session's folder. A message over 12,000 characters is cut, and there only links written as Markdown links open (MCR-506).

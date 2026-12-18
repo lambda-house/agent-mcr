@@ -240,6 +240,8 @@ it('offers startup controls only when supported and writes them to the selected 
     await act(async () => field.querySelector('input')!.click()); await flush();
   };
   const draft = () => vi.mocked(harnessApi.renderRoles).mock.lastCall![0].roles.lead;
+  expect(host.textContent).toContain('Claude starts with a smaller coding tool set');
+  expect(host.textContent).toContain('include ToolSearch');
   await toggle('Use only harness MCP servers');
   await toggle('Disable all skills');
   expect(draft().inventory).toEqual({ harness_mcp_only: true, disable_skills: true });
