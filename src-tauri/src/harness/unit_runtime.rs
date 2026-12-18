@@ -596,17 +596,24 @@ impl Book {
 }
 
 impl Harness {
-    fn attach_unit_lead(&self, lead: &Record) {
+    fn attach_unit_lead(&self, lead: &Record, book: &Book) {
         if lead.member != "supervisor" || lead.replaces.is_none() {
             return;
         }
         self.update(|store| {
-            for member in store
-                .sessions
-                .values_mut()
-                .filter(|t| t.unit_run.as_ref() == Some(&lead.run_id) && t.supervisor.is_some())
+            // Closing the old lead in Live can already have detached the engineers.
+            for engineer in book
+                .records
+                .iter()
+                .filter(|e| e.run_id == lead.run_id && e.member == "engineer" && e.confirmed)
             {
-                member.supervisor = Some(lead.session.clone());
+                if let Some(member) = store
+                    .sessions
+                    .get_mut(&engineer.session)
+                    .filter(|t| t.unit_run.as_ref() == Some(&lead.run_id))
+                {
+                    member.supervisor = Some(lead.session.clone());
+                }
             }
         });
     }
@@ -702,7 +709,7 @@ impl Harness {
                             "No matching harness record. End the session before closing the missing launch.".into(),
                         );
                     }
-                    self.attach_unit_lead(record);
+                    self.attach_unit_lead(record, &book);
                 }
                 self.check_unit_identity(&sign_in)?;
                 journal.save(&book)?;
@@ -754,7 +761,7 @@ impl Harness {
                     return Err("Unexpected unit session identity".into());
                 }
                 record.confirmed = true;
-                self.attach_unit_lead(record);
+                self.attach_unit_lead(book.records.last().ok_or(STALE)?, &book);
                 journal.save(&book)?;
             }
         }
@@ -1196,6 +1203,7 @@ mod tests {
         req["target"] = json!(id);
         assert!(call(&h, &req).is_err());
         h.runner(json!({"op":"signal","id":id,"signal":"HUP"})).unwrap();
+        h.update(|s| s.sessions.get_mut(worker).unwrap().supervisor = None);
         let replaced = call(&h, &req).unwrap();
         let new_lead = &replaced["runs"][4];
         assert_eq!(new_lead["replaces"], id);

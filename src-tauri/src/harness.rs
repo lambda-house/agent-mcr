@@ -6345,9 +6345,9 @@ impl Harness {
                 Err(why) => (Store::default(), Some((true, Vec::new(), why))),
             },
         };
-        // The numbers continue only from a layout-4 file read whole (MCR-293 D3)
+        // Layouts 4 and 5 share sequence numbers. Continue only on a complete read (MCR-293 D3)
         let layout = store.schema;
-        let clean = layout == STORE_SCHEMA && found.is_none();
+        let clean = matches!(layout, 4 | 5) && found.is_none();
         let read = store.run.read.take().unwrap_or(seq::Found::Missing);
         // A layout-3 file is copied aside, byte for byte, before this build
         // first writes over it (MCR-293 §Layout). A loss below keeps it anyway
@@ -8244,10 +8244,9 @@ impl Harness {
             // If the spawn reply was lost, the new process may be using the checkout.
             match self.runner_list_for_worktree(Duration::from_secs(1)) {
                 Ok(sessions) if sessions.iter().any(|s| s["id"] == id) => {}
-                Ok(_) => {
-                    if let Origin::Unit(sent) = origin { sent.set(false); }
-                    return Err(reason);
-                }
+                // A missing row can still be a slow launch. A Unit retains
+                // its reservation until the operator confirms the outcome.
+                Ok(_) => return Err(reason),
                 Err(_) => {
                     let tree = pending.take().unwrap().keep();
                     // The checkout stays, and its branch is in use there
@@ -29558,8 +29557,7 @@ mod tests {
         store.schema = STORE_SCHEMA;
         let bytes = saved(&store).unwrap();
         let written: Value = serde_json::from_slice(&bytes).unwrap();
-        // 2 from this change on; 3 since plan first (MCR-318); 4 since state sequence numbers (MCR-293)
-        assert_eq!(written["schema"], json!(4));
+        assert_eq!(written["schema"], json!(STORE_SCHEMA));
         assert_eq!((written["sessions"]["s"]["attention"]["child"].clone(), written["sessions"]["s"]["childAsks"].clone(), written["sessions"]["s"]["childWas"].clone()), (json!(true), json!(["sub-1"]), json!("working")));
         let (mut back, lost) = read_store(&bytes).unwrap();
         assert!(lost.is_empty(), "{lost:?}");
