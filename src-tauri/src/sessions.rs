@@ -1402,16 +1402,19 @@ impl Indexed {
         // A selected transcript can be rewritten within one filesystem clock
         // tick. Check its bounded anchors even when metadata matches. Discovery
         // must still skip content reads across the rest of the session list.
-        let same_time = modified == self.modified;
-        let anchors_changed = if !replaced && self.offset > 0 && self.offset <= meta.len()
-            && (!same_time || source == RefreshSource::Live)
-        {
+        let unchanged = !replaced && modified == self.modified
+            && meta.len() == self.observed_size && self.caught_up;
+        if unchanged && source == RefreshSource::Discovery {
+            return Ok(0);
+        }
+        // Verify the old bytes before an apparent append replaces the anchors.
+        let anchors_changed = if !replaced && self.offset > 0 && self.offset <= meta.len() {
             let (prefix, tail) = anchors(&mut file, self.offset)?;
             prefix != self.prefix_hash || tail != self.tail_hash
         } else {
             false
         };
-        if !replaced && !anchors_changed && same_time && meta.len() == self.observed_size && self.caught_up {
+        if unchanged && !anchors_changed {
             return Ok(0);
         }
         if replaced

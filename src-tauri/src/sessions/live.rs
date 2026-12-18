@@ -725,9 +725,32 @@ mod tests {
             .set_modified(stamp)
             .unwrap();
         assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), stamp);
+        // An unchanged metadata scan skips even a mismatched anchor.
+        i.scan(home, None);
+        assert_eq!(i.files[&path].session.live_revision, fresh.revision);
         let next = read(&mut i, cursor(&fresh.revision, None, Some(1)));
         assert!(next.reset);
         assert_eq!(next.events[0].text, "u888");
+
+        // Discovery must verify the old prefix before indexing an apparent append.
+        fs::write(&path, format!("{}\n{}\n", user(777), user(666))).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        i.scan(home, None);
+        let grown = read(&mut i, cursor(&next.revision, None, Some(1)));
+        assert!(grown.reset);
+        assert_eq!(
+            grown
+                .events
+                .iter()
+                .map(|e| e.text.as_str())
+                .collect::<Vec<_>>(),
+            ["u777", "u666"]
+        );
         append(
             &path,
             json!({"type":"user","sessionId":"b","message":{"content":"other"}}),
