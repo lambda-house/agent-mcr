@@ -1445,24 +1445,27 @@ impl Indexed {
             .map_err(|e| e.to_string())?;
         let mut line = Vec::new();
         let began = std::time::Instant::now();
-        loop {
+        let result = loop {
             line.clear();
-            let n = std::io::Read::by_ref(&mut reader)
+            let n = match std::io::Read::by_ref(&mut reader)
                 .take(MAX_LINE + 1)
                 .read_until(b'\n', &mut line)
-                .map_err(|e| e.to_string())?;
+            {
+                Ok(n) => n,
+                Err(e) => break Err(e.to_string()),
+            };
             if n == 0 {
                 self.caught_up = true;
-                break;
+                break Ok(self.offset - initial_offset);
             }
             if line.last() != Some(&b'\n') {
                 if n as u64 > MAX_LINE {
-                    return Err(
+                    break Err(
                         "Transcript record exceeds 16 MiB; index stopped at this record".into(),
                     );
                 }
                 self.caught_up = true;
-                break; // a writer has not finished this record yet
+                break Ok(self.offset - initial_offset); // a writer has not finished this record yet
             }
             self.offset += n as u64;
             #[derive(Deserialize)]
@@ -1507,13 +1510,15 @@ impl Indexed {
                 }
             }
             if began.elapsed() > std::time::Duration::from_millis(100) {
-                break;
+                break Ok(self.offset - initial_offset);
             }
-        }
+        };
+        // A stopped read can still have consumed complete records. Checkpoint
+        // their anchors with the offset so the next scan can resume there.
         let (prefix, tail) = anchors(reader.get_mut(), self.offset)?;
         self.prefix_hash = prefix;
         self.tail_hash = tail;
-        Ok(self.offset - initial_offset)
+        result
     }
 }
 fn codex_builtin_namespace(row: &Value) -> bool {

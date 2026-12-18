@@ -607,6 +607,43 @@ mod tests {
     }
 
     #[test]
+    fn oversized_record_keeps_the_indexed_prefix_across_retries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("a.jsonl");
+        for text in ["first", "second"] {
+            append(
+                &path,
+                json!({"type":"user","sessionId":"a","message":{"content":text}}),
+            );
+        }
+        let offset = fs::metadata(&path).unwrap().len();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(offset + MAX_LINE + 1)
+            .unwrap();
+        let mut item = Indexed::new(&path, "claude");
+        let revision = item.session.live_revision.clone();
+        for source in [
+            RefreshSource::Discovery,
+            RefreshSource::Discovery,
+            RefreshSource::Live,
+        ] {
+            let error = loop {
+                match item.refresh(&path, None, &mut ScanCounters::default(), source) {
+                    // A scan can yield after a complete record.
+                    Ok(bytes) => assert!(bytes > 0),
+                    Err(error) => break error,
+                }
+            };
+            assert!(error.contains("16 MiB"));
+            assert_eq!(item.offset, offset);
+            assert_eq!(item.session.live_revision, revision);
+        }
+    }
+
+    #[test]
     fn codex_live_detects_same_time_tail_rewrite_beyond_the_prefix() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path();

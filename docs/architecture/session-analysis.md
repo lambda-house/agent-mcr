@@ -36,7 +36,7 @@ A transcript of the same length and time counts as unchanged only while its iden
 
 ### Known limits
 
-- Live can miss in-place edits outside the first 4,096 and last 256 indexed bytes when file size and modification time stay unchanged (MCR-500).
+- Live can miss in-place edits outside the first 4,096 and last 256 indexed bytes even if the file also grows (MCR-500).
 - An analysis cursor stays valid in three cases where it shouldn't: a transcript listed before it is read, a changed summary whose save failed, and a saved generation behind the one in memory after a reopen (MCR-373).
 - ReFS has 128-bit file ids, so the 64-bit index isn't guaranteed to be unique there.
 - `sessions_snapshot_since` has no caller in the page.
