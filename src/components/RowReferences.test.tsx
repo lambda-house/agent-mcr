@@ -117,3 +117,32 @@ it('links qualified work only through matching folder settings, once per destina
     .toEqual([{ text: 'gitlab:group/project!42', url: 'https://git.example/group/project/-/merge_requests/42' }]);
   expect(rowReferences(h, { jira: [], repo: null })).toEqual([]);
 });
+
+it('shows each Live ticket once and keeps unlinked and overflow work readable', async () => {
+  const select = vi.fn();
+  const draw = async (h: Hosted) => act(async () => root.render(<ul className="hs-list"><li>
+    <button className="hs-item" onClick={select}><HostedRow workOutside hosted={h} label="MCR live validation"/></button>
+    <RowReferences hosted={h} label="MCR live validation"/>
+  </li></ul>));
+  const pair = ['jira:MCR-417', 'jira:MCR-539'];
+  await draw(session({}, { refs: pair, selfLinks: [{ key: pair[0] }] }));
+  const buttons = () => [...host.querySelectorAll<HTMLButtonElement>('.hs-row-refs button')];
+  expect(buttons().map(b => b.textContent)).toEqual(['MCR-417', 'MCR-539']);
+  expect(host.querySelector('.hs-work-refs')).toBeNull();
+  expect(host.textContent?.match(/MCR-417|MCR-539/g)).toHaveLength(2);
+  expect(buttons()[0].tabIndex).toBe(0);
+  await act(async () => buttons()[0].click());
+  expect(openExternal).toHaveBeenCalledTimes(1);
+  expect(select).not.toHaveBeenCalled();
+
+  const changes = ['github:owner/one#42', 'github:owner/two#42'];
+  await draw(session({}, { refs: [...changes, ...pair, 'jira:MCR-1', 'jira:MCR-2', 'jira:MCR-3', 'demo/w-1'], selfLinks: [{ key: 'jira:OTHER-9' }] }));
+  expect(buttons().slice(0, 2).map(b => b.title)).toEqual(['https://github.com/owner/one/issues/42', 'https://github.com/owner/two/issues/42']);
+  expect(buttons()).toHaveLength(MAX_ROW_REFERENCES);
+  const plain = () => [...host.querySelectorAll('.hs-row-refs > span')].map(e => e.textContent);
+  expect(plain()).toEqual(['MCR-3', 'demo/w-1', 'OTHER-9']);
+  await act(async () => useReferenceLinks.getState().loaded({ settings: { jira: [], repos: [] } }));
+  await draw(session({}, { refs: pair }));
+  expect(buttons()).toHaveLength(0);
+  expect(plain()).toEqual(['MCR-417', 'MCR-539']);
+});

@@ -39,13 +39,11 @@ Related: [memory.md](memory.md) (the Memory server: sign-ins, deadlines, locks),
 
 ## Assigned and self-linked work (MCR-427, MCR-444)
 
-- `executor_create`, `task_assign` and the operator's `create` supply assignment refs. A nonempty assignment replaces only these refs, in the same store update that checks authority and queues the task. An omitted or empty list keeps them.
-- The hosted agent's `link_work` and `unlink_work` take a nonempty `refs` list. Only the authenticated session can edit its self-links. `list_work` and both edits return `assigned` and `linked` separately. The same key can belong to both. Neither party's edit changes the other's links. Reports, waits, cockpit text, transcripts and memory calls never declare work.
-- Both sources use `refs.rs`. Each holds up to eight distinct keys. Each request accepts at most eight entries before deduplication. A bad entry, a credential shape or overflow refuses the whole edit without echoing input. Untrusted stored refs are checked on load too.
-- Keys are `<project>/w-N` in `mcr-agents`, `jira:MCR-609`, `github:lambda-house/agent-mcr#169` or `gitlab:group/project!42`. Qualified changes use the terminal's project and number rules and at most 256 bytes. Browser targets require matching Settings → Links rules for the session folder.
-- An unregistered, ended or restarting session cannot edit links. Registration copies self-links before the replacement can edit them. Handover never replays them. A resume from Past takes the latest ended launch of that agent and conversation, including an empty set after unlinking. Forgotten rows have the same limits as former ids (500 records, 30 days). A fork starts independently.
-- `Harness::enter` stamps each request before lookup or spawn. Each self-link keeps its own sign-in. Relinking explicitly refreshes that key alone. A restart of the service leaves old keys as text for memory purposes.
-- Resolution uses only the chosen project's existing Work response, under the same sign-in. An exact item id, external `source` or `jira:KEY` label matches. A session appears once per matching row with assignment taking precedence. Rows outside the returned list cannot match. This adds no memory calls, imports or claims. Only memory says who holds an item.
+- `executor_create`, `task_assign` and operator `create` set assignment refs. Only nonempty refs replace them, atomically with authority checks and queueing.
+- `link_work` and `unlink_work` edit only the caller's self-links. Both and `list_work` separate `assigned` and `linked`. Neither source edits the other. Mentions and memory calls declare nothing.
+- `refs.rs` accepts `project/w-N` in `mcr-agents`, `jira:MCR-609`, `github:owner/repo#169`, `gitlab:group/project!42`. Changes follow terminal rules within 256 bytes. Eight per source and per request before deduplication. Reject invalid or credential-shaped input atomically without echo. Recheck on load.
+- Only registered active sessions can edit. Restart freezes the old session's links and copies them at registration so handover cannot undo edits. Past takes the newest ended launch by agent and conversation, even if empty. Forgotten rows last up to 30 days or 500 records. Forks inherit nothing.
+- `Harness::enter` stamps requests before lookup. Relinking refreshes only that key's sign-in. Work joins exact ids, external `source` and Jira labels within returned project rows under that sign-in only. Assignment takes precedence per session and row. No extra reads, imports or claims.
 
 ### A task for a session without a record (MCR-465)
 

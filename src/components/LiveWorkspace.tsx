@@ -203,7 +203,7 @@ const LiveSessionRow = memo(function LiveSessionRow({
     <button className="hs-item" onClick={() => handlers.select(h.id)}
       draggable={!h.exit} onDragStart={e => { e.dataTransfer.setData(SESSION_DRAG_TYPE, h.id); e.dataTransfer.setData('text/plain', handlers.reference(h)); e.dataTransfer.effectAllowed = 'copy'; }}
       title={`${STATE_LABEL[state]} · pid ${h.pid ?? '?'}\n${h.argv.join(' ')}\n${h.cwd}${h.peers?.length ? `\nIn contact with: ${peerNames}` : ''}${h.exit ? '' : '\nDrag into a terminal to point its agent at this session'}`}>
-      <HostedRow hosted={h} label={label} session={session} detail={detail} board={boardEntries ? { entries: boardEntries, needs: boardNeeds } : undefined}
+      <HostedRow workOutside hosted={h} label={label} session={session} detail={detail} board={boardEntries ? { entries: boardEntries, needs: boardNeeds } : undefined}
         before={works && <span className="hs-rel executor" title={`Executor of ${supervisorName}${depth > 4 ? ` · level ${depth}` : ''}`} aria-label="Executor"><CornerDownRight size={11}/>{depth > 4 ? depth : ''}</span>}
         after={executors > 0 && <span className="hs-rel supervisor" title={`Supervises ${executors} executor${executors > 1 ? 's' : ''}`} aria-label={`Supervisor of ${executors}`}><Network size={11}/>{executors}</span>}
         // Its folder below the section's on a line of its own: in the name it would be the first thing the ellipsis cuts (MCR-133)

@@ -108,10 +108,17 @@ export function ReferenceLink({ text, url, className = 'hs-row-ref' }: { text: s
 export function RowReferences({ hosted: h, label }: { hosted: Hosted; label: string }) {
   const rules = useReferenceRules(h.cwd);
   const refs = useMemo(() => (rules ? rowReferences(h, rules) : []), [h, rules]);
-  if (!refs.length) return null;
+  // Compare final destinations after the cap. A wait can already have
+  // supplied a link, and two projects can have the same change number.
+  const plain = h.exit ? [] : explicitWork(h).filter(r => {
+    const url = workUrl(r.key, rules);
+    return !url || !refs.some(link => link.url === url);
+  });
+  if (!refs.length && !plain.length) return null;
   return (
     <p className="hs-row-refs" aria-label={`References of ${label}`}>
       {refs.map(r => <ReferenceLink key={r.url} text={r.text} url={r.url}/>)}
+      {plain.map(r => <span key={r.key}>{r.text}</span>)}
     </p>
   );
 }

@@ -58,7 +58,7 @@ export function ProgramLine({ hosted, compact = false }: { hosted: Hosted; compa
  * check), the context bar, cache, compactions and cost, and a mark when the
  * session's cockpit holds anything (`board`, from `boardCounts`).
  */
-export function HostedRow({ hosted: h, label, tooltip = label, session, detail = hostedDetail(h), before, after, under, board }: {
+export function HostedRow({ hosted: h, label, tooltip = label, session, detail = hostedDetail(h), before, after, under, board, workOutside }: {
   hosted: Hosted; label: string;
   /** Shown over the name: the full name unless the row has more to say there */
   tooltip?: string;
@@ -71,6 +71,8 @@ export function HostedRow({ hosted: h, label, tooltip = label, session, detail =
   under?: ReactNode;
   /** What its cockpit holds; no mark without it or when it is empty */
   board?: BoardCount;
+  /** Live renders both clickable and plain refs together outside the selection button. */
+  workOutside?: boolean;
 }) {
   const now = Date.now();
   const state = hostedState(h);
@@ -88,7 +90,7 @@ export function HostedRow({ hosted: h, label, tooltip = label, session, detail =
       {!h.exit && (h.waits ?? []).map(w => <small key={w.id} className={`hs-wait${w.overdue ? ' overdue' : ''}`}
         title={`Registered by the session ${formatAge(w.since)}: ${w.kind}${w.ref ? ` · ${w.ref}` : ''}\n${w.overdue ? `Expected to be over ${formatAge(w.expectBy)}${w.escalated ? `; ${w.escalated === 'operator' ? 'you were' : 'its supervisor was'} told` : ''}` : `Expected to be over ${formatUntil(w.expectBy)}`}`}>
         <Hourglass size={10}/> waits for {w.on}{w.overdue ? ' · late' : ''}</small>)}
-      {!h.exit && <WorkRefs hosted={h}/>}
+      {!h.exit && !workOutside && <WorkRefs hosted={h}/>}
       {summary?.text && <small className="hs-status" title={summary.full || undefined}>{summary.text}</small>}
       <ProgramLine hosted={h}/>
     </span>

@@ -59,12 +59,10 @@ A track's `refs`, an item's `ref` and a need's `refs` are agent text that become
 
 ## On a Live row
 
-Live rows link requests, waits and work (`RowReferences.tsx`). Profile shows assignment and self-links before usage, even without transcript access. Other ticket and memory mentions are collapsed. Search includes tools too. A qualified change opens only for a matching configured provider. GitHub numbers use the issue route because issues and pull requests share a number space. The session folder determines the links.
-
-- A Live row takes the terminal's rule, not the cockpit's: a plain click opens the link, and only a host outside ASCII is asked about. The same text stood in the session's terminal, where a plain click opens it too.
-- The links sit outside the row's button, so that a click doesn't select the session.
-- `HostedRow` draws no links: it is also the cockpit's lead row, the Journal's and the palette's, where a link would open without the cockpit's question.
-- Accepted risk: a program of the person's that rewrites the setting can send a click on a row elsewhere, as it can a terminal's, with the address under the mouse. The cockpit asks first.
+- Profile shows explicit work before usage without transcript access. Mentions start collapsed. Search includes tools.
+- `RowReferences` uses the session folder and matching provider for requests, waits and work. Live shows six distinct destinations outside the selection button. Remaining work stays plain text.
+- As in terminals a click asks only for non-ASCII hosts. A local settings rewrite can redirect it. Hover shows the URL.
+- `HostedRow` stays plain in Journal, palette and cockpit, where direct links would bypass confirmation.
 
 ## Agents
 
