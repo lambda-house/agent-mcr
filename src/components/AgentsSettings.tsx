@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { useIncidentState } from '../utils/incidents';
 import { SettingRow } from '@lambda-house/ui';
 import { SettingsSection } from '@lambda-house/workbench';
 import { harnessApi, type AgentCheck, ANTIGRAVITY_PLUGIN_INSTALL, AGENTS_CHECKED } from '../utils/harness';
@@ -60,7 +61,7 @@ export const AgentsSettings: React.FC = () => {
   const [check, setCheck] = useState<AgentCheck | null>(null);
   const [checking, setChecking] = useState(true);
   const [pluginBusy, setPluginBusy] = useState(false);
-  const [pluginError, setPluginError] = useState('');
+  const [pluginError, setPluginError] = useIncidentState('agents.install.failed', '');
   const refreshCheck = (active = () => true) =>
     Promise.resolve()
       .then(() => harnessApi.agentCheck())

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { useIncidentState } from '../utils/incidents';
 import { Badge, Button, SettingRow } from '@lambda-house/ui';
 import { SettingsSection } from '@lambda-house/workbench';
 import {
@@ -67,8 +68,8 @@ export const PluginLinksSection: React.FC<{ api?: PluginLinksApi }> = ({ api = p
   const [loaded, setLoaded] = useState(false);
   const [unread, setUnread] = useState(false);
   const [stopped, setStopped] = useState(false);
-  const [broken, setBroken] = useState('');
-  const [error, setError] = useState('');
+  const [broken, setBroken] = useIncidentState('settings.plugins.invalid', '');
+  const [error, setError] = useIncidentState('settings.plugins.failed', '');
   const [busy, setBusy] = useState(false);
   const [draft, setDraft] = useState<DraftLink | null>(null);
   const [editing, setEditing] = useState<EditDraft | null>(null);
@@ -87,7 +88,7 @@ export const PluginLinksSection: React.FC<{ api?: PluginLinksApi }> = ({ api = p
     stoppedRef.current = false;
     setUnread(false);
     setStopped(false);
-  }, []);
+  }, [setBroken, setError]);
 
   const refresh = useCallback(async () => {
     try {
@@ -112,7 +113,7 @@ export const PluginLinksSection: React.FC<{ api?: PluginLinksApi }> = ({ api = p
       }
       setLoaded(true);
     }
-  }, [api, applySnapshot]);
+  }, [api, applySnapshot, setError]);
 
   useEffect(() => {
     mounted.current = true;
