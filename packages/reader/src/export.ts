@@ -1,5 +1,5 @@
 import type { Reader } from './host';
-import { escapeHtml, fileToMarkdown, loadRemoteImages } from './markdown';
+import { escapeHtml, fileToMarkdown } from './markdown';
 import { flushEditorChanges } from './editorRegistry';
 import { activeTabOf, focusedGroupOf } from './store';
 
@@ -204,9 +204,12 @@ export async function exportActiveDocument(reader: Reader, format: ExportFormat)
         alert('No document content to export');
         return;
       }
-      // The exported page shows the remote images that are still placeholders here
-      const exported = markdownBody.cloneNode(true) as HTMLElement;
-      loadRemoteImages(exported);
+      // Cloning an image in a live document can fetch it even off screen.
+      // Keep allowed images, but blocked ones stay text in the standalone file.
+      const exported = document.implementation.createHTMLDocument().importNode(markdownBody, true);
+      exported.querySelectorAll('span.remote-image[data-src]').forEach((placeholder) => {
+        placeholder.replaceWith(placeholder.textContent ?? '');
+      });
       const htmlContent = generateExportHtml(tab.title, exported.innerHTML, state.theme);
 
       await reader.host.saveAs(`${baseName}.html`, htmlContent, [
