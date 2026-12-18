@@ -10,7 +10,8 @@
 //! that can (`launch_of`):
 //!
 //! - control: `unit_runtime`, `create` (bare, from a role, a resume), `restart`, `supervisor`;
-//! - an agent's tools: `executor_create`;
+//! - an agent's tools: `executor_create`, and `unit`, with which a Feature
+//!   Delivery run starts its members (MCR-666);
 //! - the Supervisor's tools: `session_create` (also a resume), `session_restart`.
 //!
 //! The runner restart (`runner_restart`) is not gated: it is the way out of
@@ -64,7 +65,7 @@ pub fn launch_of(channel: Channel, req: &Value) -> bool {
     let tool = || if req["method"] == "tools/call" { req["params"]["name"].as_str().unwrap_or("") } else { "" };
     match channel {
         Channel::Control => matches!(req["op"].as_str(), Some("create" | "restart" | "supervisor" | "unit_runtime")),
-        Channel::Agent => tool() == "executor_create",
+        Channel::Agent => matches!(tool(), "executor_create" | "unit"),
         Channel::Supervise => matches!(tool(), "session_create" | "session_restart"),
         Channel::Memory => false,
     }
@@ -211,6 +212,7 @@ mod tests {
             (Channel::Control, json!({"op": "supervisor", "cols": 80, "rows": 24})),
             (Channel::Agent, tool("executor_create", json!({"profile": "codex"}))),
             (Channel::Agent, tool("executor_create", json!({}))),
+            (Channel::Agent, tool("unit", json!({"action": "engineer"}))),
             (Channel::Supervise, tool("session_create", json!({"profile": "codex", "cwd": "/w"}))),
             (Channel::Supervise, tool("session_create", json!({"resume": "x-1"}))),
             (Channel::Supervise, tool("session_restart", json!({"session": "s-codex", "refresh_profile": true}))),
