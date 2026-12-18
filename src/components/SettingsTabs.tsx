@@ -60,6 +60,7 @@ const About: React.FC = () => {
           description={version ? `Agent MCR ${version}.` : ''}
           control={null}
         />
+        <SettingRow label="Credits" description="Developed by Lambda House. Published by Paystream B.V." control={null} />
         <SettingRow
           label="Look for updates"
           description={<>Once a day Agent MCR asks Homebrew whether a newer version is out, and offers it at the top of the Live list. Homebrew makes the request; the app sends nothing itself. Updating runs <code>brew upgrade --cask agent-mcr</code> on your click, and only for a copy Homebrew installed.{said ? <><br/>{said}</> : null}
