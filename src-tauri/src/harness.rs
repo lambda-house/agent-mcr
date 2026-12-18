@@ -27773,11 +27773,14 @@ mod tests {
         assert!(!h.cold_for_restart("ex", &c));
         h.update(|s| {
             let t = s.sessions.get_mut("ex").unwrap();
-            t.state = "idle".into();
-            t.child_was = Some("working".into());
+            t.state = "working".into();
+            t.child_asks.insert("child".into());
         });
+        assert_eq!(lock(&h.store).sessions["ex"].child_was.as_deref(), Some("working"));
         assert!(!h.cold_for_restart("ex", &c));
-        h.update(|s| s.sessions.get_mut("ex").unwrap().child_was = None);
+        h.update(|s| s.sessions.get_mut("ex").unwrap().child_asks.clear());
+        h.update(|s| s.sessions.get_mut("ex").unwrap().state = "idle".into());
+        assert!(h.cold_for_restart("ex", &c));
         for (key, value) in [("complete", json!(false)), ("cacheTtlFrom", json!("assumed")), ("cacheLikelyWarm", Value::Null)] {
             let mut uncertain = c.clone();
             uncertain[key] = value;
