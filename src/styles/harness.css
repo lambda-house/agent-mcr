@@ -83,6 +83,12 @@
 .session-cockpit .hs-item { flex: 1; min-width: 0; display: flex; align-items: flex-start; gap: 8px; padding: 5px 8px; border: 0; background: transparent; text-align: left; }
 .hs-item-text { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
 .hs-item-text strong { font-weight: 500; font-size: 12.5px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hs-permissions { display: inline-flex; gap: 4px; align-items: center; flex: none; color: var(--text-muted); }
+.hs-meters > .hs-permissions { justify-content: center; }
+.hs-permissions > span { display: inline-flex; align-items: center; }
+.hs-permissions .warning { color: var(--warn); }
+.hs-item-text .hs-permission-detail { display: none; }
+:focus-visible > .hs-item-text .hs-permission-detail { display: block; white-space: normal; overflow-wrap: anywhere; }
 .hs-list li.selected .hs-item-text strong { font-weight: 600; }
 .hs-item-text small { color: var(--text-muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hs-dot { flex: 0 0 auto; width: 7px; height: 7px; margin-top: 5px; border-radius: 50%; background: var(--text-faint); }

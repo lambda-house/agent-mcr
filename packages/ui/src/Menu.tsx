@@ -52,6 +52,8 @@ export function Menu({ items, at, onClose, label, anchorRef, wrap = false, focus
     const next = { ...at };
     if (box.bottom > window.innerHeight - EDGE) next.top = Math.max(EDGE, window.innerHeight - EDGE - box.height);
     if (at.left !== undefined && box.right > window.innerWidth - EDGE) next.left = Math.max(EDGE, window.innerWidth - EDGE - box.width);
+    // Opened by its right edge, a menu wider than the room to its left goes to the left edge
+    if (at.left === undefined && box.left < EDGE) next.left = EDGE;
     setPosition(next);
   }, [at.top, at.left, at.right]);
 
