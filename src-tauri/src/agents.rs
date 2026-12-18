@@ -1033,6 +1033,13 @@ pub const CODEX_HOOKS: [&str; 4] = ["SessionStart", "UserPromptSubmit", "Permiss
 /// Command Center" (codex-cli 0.172, MCR-179).
 pub const COMMAND_CENTER_NOTE: &str = "Codex asks to trust this folder: 1 starts this session's task. 2 opens Codex's Agent command center, where Enter opens another task here instead.";
 
+// A launch default, never a permission ceiling. Adding this list to the
+// profile itself would restrict delegated agents, including other adapters.
+const CLAUDE_STARTUP_TOOLS: &[&str] = &[
+    "Read", "Glob", "Grep", "Bash", "Edit", "Write", "ToolSearch", "AskUserQuestion",
+    "TodoWrite", "Skill", "Agent", "EnterPlanMode", crate::harness::PLAN_TOOL,
+];
+
 /// Claude Code: hooks from its first moment, its conversation named at
 /// launch, the one agent that asks before `terminal_write` (MCR-76).
 /// Profiles: `--model`, `--fallback-model`, `--effort`, `--permission-mode`,
@@ -1652,12 +1659,14 @@ impl Claude {
                 w.extend([flag.to_string(), v.clone()]);
             }
         }
+        w.push("--tools".into());
         if let Some(only) = &p.tools.only {
-            w.push("--tools".into());
             if only.is_empty() {
                 w.push(String::new());
             }
             w.extend(only.iter().cloned());
+        } else {
+            w.extend(CLAUDE_STARTUP_TOOLS.iter().copied().map(String::from));
         }
         let delivers = p.delivers();
         if delivers || !p.tools.deny.is_empty() || !guard.is_empty() {
@@ -4193,6 +4202,30 @@ mod tests {
     }
 
     #[test]
+    fn claude_defaults_to_compact_tools_and_respects_explicit_lists() {
+        let mut p = full_claude();
+        p.permissions.mode = Some("acceptEdits".into());
+        for (only, expected) in [
+            (None, CLAUDE_STARTUP_TOOLS),
+            (Some(vec!["default".into()]), &["default"][..]),
+            (Some(vec!["Read".into()]), &["Read"][..]),
+            (Some(vec![]), &[""][..]),
+        ] {
+            p.tools.only = only;
+            let l = Launch { profile: "claude", agent: Some(&p), settings: "/cfg/hooks.json", mcp: "/cfg/mcp.json", ..Default::default() };
+            for words in [shell_words(&command_line(&l).unwrap()), windows_args(&l).unwrap()] {
+                let start = words.iter().position(|w| w == "--tools").unwrap() + 1;
+                let tools: Vec<_> = words[start..].iter().take_while(|w| !w.starts_with("--")).map(String::as_str).collect();
+                assert_eq!(tools, expected);
+                assert!(!words.iter().any(|w| w == "--strict-mcp-config" || w == "--disable-slash-commands"));
+            }
+        }
+        for tool in ["ToolSearch", "Skill", "Agent", "Read", "Bash", "Edit", "Write", "AskUserQuestion", "ExitPlanMode"] {
+            assert!(CLAUDE_STARTUP_TOOLS.contains(&tool));
+        }
+    }
+
+    #[test]
     fn claude_inventory_changes_discovery_without_granting_external_servers() {
         let mut p = full_claude();
         p.permissions.mode = Some("acceptEdits".into());
@@ -4258,6 +4291,9 @@ mod tests {
                 let win = windows_args(&l).unwrap();
                 for words in [&unix[..], &win[..]] {
                     let what = format!("{:?} root {root:?} plan {plan_first} memory {memory}: {words:?}", agent.map(|p| &p.id));
+                    let start = words.iter().position(|w| w == "--tools").unwrap() + 1;
+                    assert_eq!(&words[start..start + CLAUDE_STARTUP_TOOLS.len()], CLAUDE_STARTUP_TOOLS, "{what}");
+                    assert!(words[start + CLAUDE_STARTUP_TOOLS.len()].starts_with("--"), "{what}");
                     assert_eq!(words.iter().filter(|w| *w == "--allowedTools").count(), 1, "{what}");
                     let at = words.iter().position(|w| w == "--allowedTools").unwrap();
                     let allowed: Vec<&str> = words[at + 1..].iter().take_while(|w| !w.starts_with("--")).map(String::as_str).collect();
@@ -4362,7 +4398,8 @@ mod tests {
         // A bare launch is its adapter's bare profile with the harness rules
         // (MCR-414) and the guard (MCR-407)
         let bare = with_host_os("macos", || command_line(&Launch { profile: "claude", settings: "/cfg/s", ..Default::default() })).unwrap();
-        assert!(bare.starts_with("exec claude '--permission-mode' 'acceptEdits' '--disallowedTools' 'Edit(//cfg/**)' '--allowedTools' 'mcp__mcr' --settings"), "{bare}");
+        assert!(bare.starts_with("exec claude '--permission-mode' 'acceptEdits' '--tools'"), "{bare}");
+        assert!(bare.contains("'--disallowedTools' 'Edit(//cfg/**)' '--allowedTools' 'mcp__mcr' --settings"), "{bare}");
         assert_eq!(&windows_args(&Launch { profile: "codex", exe: "/x", ..Default::default() }).unwrap()[1..5], ["--sandbox", "workspace-write", "--ask-for-approval", "on-request"]);
     }
 

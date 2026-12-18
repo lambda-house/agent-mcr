@@ -4,7 +4,7 @@
 
 - Settings → Roles edits `<config dir>/roles.yaml` (MCR-400). Without it, MCR uses `roles-seed.yaml`.
 - `roles::expand` turns each role into an `AgentProfile` (MCR-126). `profiles::check` validates it. Each session records the profile id and version.
-- [Claude startup inventory](../../scripts/claude-inventory/README.md) narrows discovery per role. Skill and MCP expectations alone change nothing.
+- [Claude startup inventory](../../scripts/claude-inventory/README.md) defaults to compact built-ins for bare sessions and roles without a tool list. This launch default does not restrict delegation. Skill and MCP expectations alone change nothing.
 
 Related: [agent-contract.md](agent-contract.md) (what each agent can be told, the modes as one ladder), [inference.md](inference.md) (a role's `endpoint`), [supervisors.md](supervisors.md) (who may start whom), [auto-mode.md](auto-mode.md).
 

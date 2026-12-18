@@ -31,7 +31,11 @@ names and content are omitted from results and error messages.
 
 ## Claude startup inventory
 
-Existing roles keep their launch behavior. In Settings → Roles, **Startup inventory** changes discovery for a Claude role. Use a fresh conversation to compare the first request. A resumed conversation may keep an earlier system prompt. For example, a coding role that needs no external MCP servers can include these fields alongside its existing permissions.
+MCR starts Claude Code with a smaller set of built-in tools for both ordinary sessions and roles without an explicit tool list. This applies on relaunch too. The default keeps Read, Glob, Grep, Bash, Edit, Write, ToolSearch, AskUserQuestion, TodoWrite, Skill, Agent, EnterPlanMode and ExitPlanMode. Other built-ins such as WebSearch, WebFetch and NotebookEdit need an explicit selection. External MCP servers and skills keep their existing settings.
+
+For a comparison, use a control role with `permissions.only: [default]` and an otherwise identical role with `only` omitted. Start both directly under the root Supervisor so a parent list cannot narrow the result. Keep MCP settings identical. Older MCR versions cannot load roles or pinned profiles containing the optional `inventory` field.
+
+In Settings → Roles, **Startup inventory** changes discovery for a Claude role. Use a fresh conversation to compare the first request. A resumed conversation may keep an earlier system prompt. For example, a coding role that needs no external MCP servers can include these fields alongside its existing permissions.
 
 ```yaml
 inventory:
@@ -43,6 +47,6 @@ inventory:
 - `harness_mcp_only` passes `--strict-mcp-config`. MCR supplies its own server, memory when connected and the Supervisor server for the Supervisor. The auto-mode command line omits grants for external servers. An external server listed under `mcp` conflicts with this option.
 - `skills_off` sets named Claude skills to `off` using `skillOverrides`. Marketplace plugins have their own `plugins_off` list, translated to `enabledPlugins` entries set to false. Newly installed skills and plugins can still appear. The harness writes overrides into a settings file named by the hash of its contents so overlapping sessions retain their own hooks and permissions.
 - `disable_skills: true` passes `--disable-slash-commands`, including for the harness's own skills. The MCR guide remains available over MCP. A required skill cannot also be disabled.
-- `permissions.only` restricts Claude's built-in tools via `--tools`. Leave out the key to keep the default inventory. An empty list disables built-ins. Keep the tools a role needs for discovery and plan approval.
+- `permissions.only` restricts Claude's built-in tools via `--tools`. Omit the key for the compact set. Use `[default]` for Claude’s full standard set. Explicit parent and child lists intersect by name, so combining a parent’s `[default]` with a child’s named tools can leave the child with no built-ins. An empty list disables built-ins. Keep the tools a role needs for discovery and plan approval.
 
 These controls use Claude Code's [CLI](https://code.claude.com/docs/en/cli-reference) and [skill settings](https://code.claude.com/docs/en/skills). Managed policy and the installed client determine what actually loads. The `skills` and `mcp` lists still describe expectations. They do not select an inventory or grant permissions. The root Supervisor’s direct executors use their own inventory. Below that level, a profiled creator’s restrictions accumulate for executors. An incompatible agent or conflicting requirement refuses the launch. For mixed-agent tracks, apply these options to individual Claude workers.

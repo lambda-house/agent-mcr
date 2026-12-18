@@ -355,7 +355,7 @@ function RoleForm({ name, def, info, agents, endpoints: read, file, busy, cleare
       <Field label="Plugins off" hint="Enter marketplace plugin IDs separated by commas.">
         <ListField label="Plugins off" placeholder="plugin@marketplace" value={inventory.plugins_off ?? []} disabled={busy} onChange={v => startup({ plugins_off: v })}/>
       </Field>
-      {a.toolsOnly && <Field label="Built-in tools" top hint="Separate names with commas. Use “default” for the standard tool set. An empty list turns off every built-in tool.">
+      {a.toolsOnly && <Field label="Built-in tools" top hint="Claude starts with a smaller coding tool set. To use all standard tools, check the box and enter “default” on its own. For a custom list, separate names with commas and include ToolSearch for deferred tools. An empty list turns off every built-in tool. A parent’s list can narrow this selection.">
         <label className="roles-check"><input type="checkbox" checked={p.only !== undefined} disabled={busy}
           onChange={e => perm({ only: e.target.checked ? [] : undefined })}/> Use only listed built-in tools</label>
         {p.only && <ListField label="Built-in tools" placeholder="Read, Edit, Bash" value={p.only} disabled={busy} onChange={v => perm({ only: v })}/>}
