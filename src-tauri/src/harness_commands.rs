@@ -383,6 +383,36 @@ fn service(req: Value) -> Result<Value, String> {
     harness::call(&config_dir()?, with_window_generation(req))
 }
 
+/// No general create fields cross this boundary. The service builds the
+/// launch from its own role selection, run record and checked definition.
+#[tauri::command]
+pub async fn unit_runtime(app: tauri::AppHandle, request: Value, access: State<'_, AccessState>) -> Result<Value, String> {
+    let checked = harness::unit_runtime::Request::parse(request.clone())?;
+    let dir = dunce::canonicalize(&checked.repository).map_err(|e| e.to_string())?;
+    if dir.to_str() != Some(&checked.repository) || !dir.is_dir() || !access.may_list(&dir) {
+        return Err("Choose the repository with the folder picker".into());
+    }
+    blocking(move || {
+        let config = config_dir()?;
+        if !crate::features::on(&config, None, crate::features::WORK_UNITS) || runner::consent(&config) != Some(true) {
+            return Err("Enable Agent Units and background processes first".into());
+        }
+        if let Some(mut message) = checked.question() {
+            if checked.approving() {
+                let mut preview = request.clone();
+                preview["action"] = json!("status");
+                let status = service(json!({"op":"unit_runtime","request":preview}))?;
+                message.push_str("\n\n");
+                message.push_str(&checked.approval_details(&status)?);
+            }
+            if !confirmed(&app, "Experimental Agent Units", message, "Confirm", true) {
+                return Err("Cancelled".into());
+            }
+        }
+        service(json!({"op":"unit_runtime","request":request}))
+    }).await
+}
+
 #[tauri::command]
 pub async fn harness_status() -> Result<Value, String> {
     blocking(|| {

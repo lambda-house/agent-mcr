@@ -34,7 +34,7 @@ The code uses D1 to D6, N1 to N21, I1 to I12 and §2 to §4 as names: don't renu
 
 - **D1 One owner.** `seq::own` takes `harness.lock` before the socket is looked at or the store is opened, and holds it for the life of the process. A contender retries for 2 s and then refuses to serve at all. There is no takeover. The socket checks stay, for builds without the lock.
 - **D2 The mark** (`harness-numbers.json`: epoch and `reserved`) is written at open only, before the store mutex exists, and no number above `reserved` is given. So the state write stays the only file-system call under that mutex. Epochs rest on 64 fresh random bits, drawn only there.
-- **D3 Open** continues an epoch only from a layout-4 file read with no loss and a mark of the same epoch that covers it; `open` has the conditions. The new reservation (a block of 2^32) is installed before any number. Numbers start above the **old** `reserved`, never from the file's `seq`, which lags behind when numbers were given and not written (D5).
+- **D3 Open** continues an epoch only from a layout-4 or layout-5 file read with no loss and a mark of the same epoch that covers it; `open` has the conditions. The new reservation (a block of 2^32) is installed before any number. Numbers start above the **old** `reserved`, never from the file's `seq`, which lags behind when numbers were given and not written (D5).
 - Everything else is a new epoch: rows renumbered as `carried` (an ended one `exit`), latches 0. It is shown only once a state write carries it, so a file that was merely read never gives a number to pin.
 - **D4 A run without numbers** follows when the mark can neither be read nor kept aside, or cannot be installed, when no randomness comes, or when the reservation is used up. All entries of one update get a number or none do. Decisions go on; each write carries the disabled form (`epoch: null`), so the next open starts a new epoch. A frozen run gives no numbers either, and writes nothing.
 - **D5 Published means written.** The written image becomes the projection under the guard of `update`; then the guard drops, the waiters wake, and only then `Perf` counts. A waiter never sees a number that is not on disk. After a failed write the latches go on in memory.
@@ -55,7 +55,7 @@ The code uses D1 to D6, N1 to N21, I1 to I12 and §2 to §4 as names: don't renu
 
 ### Layout
 
-`STORE_SCHEMA` is 4 since the numbers, because an earlier build writes the file back without them and an old pin would then resume on numbers it never saw. Every other layout is a new epoch. A layout-3 file is copied aside before the first write; if that fails, the run is frozen. A file without the store's `numbers` is the disabled form, no loss. `harness-seq.json` and `harness-seq.lock` in a state folder come from a private build: never read or write them.
+`STORE_SCHEMA` reached 5 for Units conversation records. Both 4 and 5 retain sequence numbers. Sequence numbers required version 4, because an earlier build writes the file back without them and an old pin would then resume on numbers it never saw. Every other layout is a new epoch. A layout-3 file is copied aside before the first write; if that fails, the run is frozen. A file without the store's `numbers` is the disabled form, no loss. `harness-seq.json` and `harness-seq.lock` in a state folder come from a private build: never read or write them.
 
 ## §4 The consumer's rules (for MCR-294)
 

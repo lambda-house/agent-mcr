@@ -2,7 +2,7 @@
 
 ## What it does
 
-- `SessionWorkspace.tsx` is the main window's one surface: Live, Past (the Journal), Integrations and the plugins' tabs. The Journal is `JournalView` of `packages/journal`.
+- `SessionWorkspace.tsx` is the main window's one surface: Live, Past (the Journal), Units (Experimental), Integrations and the plugins' tabs. The Journal is `JournalView` of `packages/journal`.
 - `sessions.rs` is the incremental index of the local transcripts of Claude Code, Codex and Qwen Code, with OpenCode's sessions read from its database (`sessions/opencode.rs`). `session_db.rs` keeps checkpoints and events in SQLite.
 - `session_commands.rs` holds the grant and the commands. The same figures feed Live's rows ([context.md](context.md)) and the analysis server ([session-analysis.md](session-analysis.md)).
 

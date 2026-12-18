@@ -9,7 +9,7 @@
 //! caller is told to restart the harness service (`REFUSAL`). The requests
 //! that can (`launch_of`):
 //!
-//! - control: `create` (bare, from a role, a resume), `restart`, `supervisor`;
+//! - control: `unit_runtime`, `create` (bare, from a role, a resume), `restart`, `supervisor`;
 //! - an agent's tools: `executor_create`;
 //! - the Supervisor's tools: `session_create` (also a resume), `session_restart`.
 //!
@@ -63,7 +63,7 @@ pub const REFUSAL: &str = "Restart the harness service: the running one is from 
 pub fn launch_of(channel: Channel, req: &Value) -> bool {
     let tool = || if req["method"] == "tools/call" { req["params"]["name"].as_str().unwrap_or("") } else { "" };
     match channel {
-        Channel::Control => matches!(req["op"].as_str(), Some("create" | "restart" | "supervisor")),
+        Channel::Control => matches!(req["op"].as_str(), Some("create" | "restart" | "supervisor" | "unit_runtime")),
         Channel::Agent => tool() == "executor_create",
         Channel::Supervise => matches!(tool(), "session_create" | "session_restart"),
         Channel::Memory => false,
@@ -200,6 +200,7 @@ mod tests {
     #[test]
     fn a_service_before_the_ladder_is_sent_no_launch_at_all() {
         let launches = [
+            (Channel::Control, json!({"op": "unit_runtime"})),
             (Channel::Control, json!({"op": "create", "profile": "codex", "cwd": "/w"})),
             (Channel::Control, json!({"op": "create", "profile": "shell", "cwd": "/w"})),
             (Channel::Control, json!({"op": "create", "profile": "pi", "cwd": "/w"})),

@@ -1,5 +1,5 @@
 import { Badge, Button, DescList, Notice } from '@lambda-house/ui';
-import { words, type UnitActivation, type UnitDefinition } from './unit';
+import { words, type DraftPreview, type UnitActivation, type UnitDefinition } from './unit';
 
 const STARTS: Record<UnitActivation, string> = {
   'run-start': 'When the run starts',
@@ -13,8 +13,8 @@ const Words = ({ of }: { of: string[] }) => of.length
   : <>None</>;
 
 /** A checked unit: who is in it, how they relate, what they ask for. It only shows; nothing here grants or starts. */
-export default function UnitPreview({ definition, gaps, onCheckAgain }: {
-  definition: UnitDefinition; gaps: string[] | null; onCheckAgain: () => void;
+export default function UnitPreview({ definition, gaps, onCheckAgain, draft }: {
+  draft: Partial<DraftPreview>; definition: UnitDefinition; gaps: string[] | null; onCheckAgain: () => void;
 }) {
   const { spec } = definition;
   const members = Object.entries(spec.members);
@@ -40,6 +40,20 @@ export default function UnitPreview({ definition, gaps, onCheckAgain }: {
       <p>Add or change the role in Settings → Roles, or name another role in the YAML. Then check again.</p>
       <Button size="sm" onClick={onCheckAgain}>Check again</Button>
     </Notice>}
+
+    {draft.digest && <section aria-label="Draft charter">
+      <h3>Draft charter</h3>
+      <p className="units-hint">This preview checks the definition without a project or approval. Importing or saving grants no rights.</p>
+      <details className="units-skill">
+        <summary>Charter details and capability gaps ({draft.blockers?.length})</summary>
+        <code>{draft.digest}</code>
+        {draft.inference?.map(line => <p key={line}>{line}</p>)}
+        <p>Checked fields — {draft.checked?.join(', ')}</p>
+        <p>Guidance only — {draft.guidance?.join(', ')}</p>
+        <ul>{draft.blockers?.map(line => <li key={line}>{line}</li>)}</ul>
+      </details>
+      <details className="units-skill"><summary>Skill snapshot by member</summary><pre>{draft.skills}</pre></details>
+    </section>}
 
     <section aria-label="Members">
       <h3>Members</h3>

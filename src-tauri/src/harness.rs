@@ -33,6 +33,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+pub(crate) mod unit_runtime;
+
 #[path = "harness_seq.rs"]
 mod seq;
 #[cfg(test)]
@@ -1739,6 +1741,15 @@ pub struct Awaited {
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Tracked {
+    /// A known Unit conversation cannot be resumed as an ordinary session.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_foreign")]
+    unit_run: Option<String>,
+    /// Immutable seat from launch. The visible role can change via set_status.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_foreign")]
+    unit_member: Option<String>,
+    /// Final report for this Unit turn. Another assignment or prompt cancels cleanup.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_foreign")]
+    unit_handoff: Option<String>,
     pub name: String,
     /// The ids this session had before (MCR-403): a restart and a resume
     /// from Past start a new id, and a `mcr:` pointer to an earlier one
@@ -2433,6 +2444,9 @@ struct Ended {
     /// Canonical launch folder for a later resume through a transcript alias.
     #[serde(skip_serializing_if = "String::is_empty")]
     cwd: String,
+    /// A known Unit conversation cannot be resumed as an ordinary session.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_foreign")]
+    unit_run: Option<String>,
     /// A resume from Past can inherit review only from a conversation that
     /// actually ran with it. Missing and expired launch evidence grants nothing.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -2556,6 +2570,9 @@ struct Store {
     /// file while empty
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     ended: BTreeMap<String, Ended>,
+    /// Deny resume even after /clear or expiry of the ordinary Past record.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    unit_conversations: BTreeSet<String>,
     /// What sessions published for the operator (MCR-95). A
     /// store from before it has none, and loads with an empty one; so does
     /// one whose cockpit this build cannot read, without losing the rest
@@ -3100,7 +3117,7 @@ impl Store {
     /// the oldest past `MAX_ENDED` and `ENDED_DAYS`
     fn remember_ended(&mut self, id: &str, now: u64) {
         let Some(t) = self.sessions.get(id) else { return };
-        let mut ended = Ended { cwd: t.cwd.clone(), conversations: t.conversations(), former_ids: t.former_ids.clone(), at: now, review_bar: self.review_bar(t), ..Ended::default() };
+        let mut ended = Ended { unit_run: t.unit_run.clone(), cwd: t.cwd.clone(), conversations: t.conversations(), former_ids: t.former_ids.clone(), at: now, review_bar: self.review_bar(t), ..Ended::default() };
         if !ended.conversations.is_empty() && registered(t) {
             ended.work = Some(SavedWork {
                 profile: t.profile.clone(), launched: t.launched, refs: t.refs.clone(),
@@ -3145,6 +3162,9 @@ impl Store {
     /// a later launch with a grant decides, this one is only out of date and takes nothing
     fn drop_ended(&mut self, id: &str) {
         let Some(gone) = self.ended.remove(id) else { return };
+        if gone.unit_run.is_some() {
+            self.unit_conversations.extend(gone.conversations.iter().map(|id| crate::profiles::digest(id.as_bytes())));
+        }
         // Every other record and session of the conversation says it from now on (MCR-548)
         if gone.review_bar == Some(ReviewBar::Barred) {
             let same = |profile: &str, conversations: &[String]| (gone.profile.is_empty() || profile.is_empty() || profile == gone.profile) && share(conversations, &gone.conversations);
@@ -3432,6 +3452,7 @@ impl Store {
     fn claim(&mut self, session: &str) {
         self.set_state_as(session, "working", seq::Source::Harness);
         if let Some(t) = self.sessions.get_mut(session) {
+            t.unit_handoff = None;
             t.claimed = Some(Claimed::Alone);
         }
     }
@@ -3918,6 +3939,9 @@ impl Store {
             approved: None,
             tool_use: None,
         };
+        if tracked.unit_run.is_some() {
+            tracked.unit_handoff = (kind == "done").then(|| report.id.clone());
+        }
         if !status {
             if tracked.attention.as_ref().is_some_and(|a| a.kind == "permission") {
                 // Not over the prompt, and not lost behind it either (MCR-124, M7):
@@ -3989,7 +4013,12 @@ impl Store {
     /// started itself with `executor_create`, that still works for it, has no
     /// executors of its own and is idle with nothing that needs action.
     fn may_end(&self, me: &str, id: &str) -> Result<(), String> {
-        let t = self.started_by(me, id)?;
+        self.started_by(me, id)?;
+        self.idle_to_end(id)
+    }
+
+    fn idle_to_end(&self, id: &str) -> Result<(), String> {
+        let t = self.sessions.get(id).ok_or("Unknown session")?;
         let mut blockers = Vec::new();
         if self.early.contains_key(id) {
             blockers.push("It is still starting: what its agent reported so far is not on its record yet. Try again in a moment".into());
@@ -4768,8 +4797,9 @@ const STATE_FILE: &str = "harness-state.json";
 /// no file: `Report::tool_use` is kept in memory only.) 4: state sequence
 /// numbers (MCR-293): an earlier build writes the file back without
 /// `numbers`, so a pin taken before would resume on numbers it never saw.
-/// A layout-3 file is copied aside before this build first writes over it
-const STORE_SCHEMA: u32 = 4;
+/// A layout-3 file is copied aside before this build first writes over it.
+/// 5 preserves Unit membership and conversation exclusions across recovery.
+const STORE_SCHEMA: u32 = 5;
 
 /// How a notice starts its reason when the file could not be opened at all.
 const CANNOT_OPEN: &str = "the file cannot be opened";
@@ -4878,6 +4908,16 @@ fn read_store(bytes: &[u8]) -> Result<(Store, Vec<String>), String> {
         if all.get(part).is_some_and(|v| !good(v)) {
             all.remove(part);
             lost.push(format!("{part}: all of it"));
+        }
+    }
+    if let Some(part) = all.get_mut("unit_conversations") {
+        if let Some(entries) = part.as_array_mut() {
+            let count = entries.len();
+            entries.retain(|v| v.as_str().is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())));
+            if entries.len() != count { lost.push("unit_conversations: invalid entries".into()); }
+        } else {
+            all.remove("unit_conversations");
+            lost.push("unit_conversations: all of it".into());
         }
     }
     if all.get("cockpit").is_some_and(|c| !c.is_null() && !cockpit::readable(c)) {
@@ -5700,6 +5740,11 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
                 }
             }
             None => {
+                if tracked.unit_run.is_some() && tracked.agent_session.as_deref() != Some(id) {
+                    if let Some(old) = &tracked.agent_session {
+                        store.unit_conversations.insert(crate::profiles::digest(old.as_bytes()));
+                    }
+                }
                 tracked.agent_session = Some(id.to_string());
                 back_on_course(tracked);
             }
@@ -5770,6 +5815,7 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
             false
         }
         "UserPromptSubmit" | "PostToolUse" => {
+            if event == "UserPromptSubmit" { tracked.unit_handoff = None; }
             tracked.precise = true;
             if !asked_since {
                 drop_prompt(tracked, came);
@@ -6316,9 +6362,9 @@ impl Harness {
                 Err(why) => (Store::default(), Some((true, Vec::new(), why))),
             },
         };
-        // The numbers continue only from a layout-4 file read whole (MCR-293 D3)
+        // Layouts 4 and 5 share sequence numbers. Continue only on a complete read (MCR-293 D3)
         let layout = store.schema;
-        let clean = layout == STORE_SCHEMA && found.is_none();
+        let clean = matches!(layout, 4 | 5) && found.is_none();
         let read = store.run.read.take().unwrap_or(seq::Found::Missing);
         // A layout-3 file is copied aside, byte for byte, before this build
         // first writes over it (MCR-293 §Layout). A loss below keeps it anyway
@@ -6988,6 +7034,7 @@ impl Harness {
         // What it will work on (MCR-427), checked before anything is started:
         // the operator's to name; the Supervisor's `session_create` takes no refs
         let declared = match origin {
+            Origin::Unit(_) => return Err("Use the Units launch path".into()),
             Origin::Operator => crate::refs::Declared::of(req, under)?,
             Origin::Agent => crate::refs::Declared::default(),
         };
@@ -7080,9 +7127,12 @@ impl Harness {
         let old = self.session(id)?;
         // Runner metadata knows the adapter and endpoint, but cannot prove
         // a bare launch or restore a pin and its permission ceiling.
-        let (recorded, above, creator) = lock(&self.store).sessions.get(id).filter(|t| registered(t))
-            .map(|t| (t.agent_profile.clone(), t.supervisor.clone(), t.created_by.clone()))
+        let (recorded, above, creator, unit_member) = lock(&self.store).sessions.get(id).filter(|t| registered(t))
+            .map(|t| (t.agent_profile.clone(), t.supervisor.clone(), t.created_by.clone(), t.unit_run.is_some()))
             .ok_or("Cannot restart without the session record. Agent MCR cannot verify its profile and permissions. End the session and start a new one.")?;
+        if unit_member || old["meta"]["unitRun"].is_string() {
+            return Err("Start a fresh member through Units instead of restarting this session".into());
+        }
         // A Supervisor started bare by an earlier build restarts as the
         // supervisor role: no Supervisor is a bare launch (MCR-406)
         let bare_root = recorded.is_none() && old["meta"]["role"] == "supervisor";
@@ -7596,6 +7646,15 @@ impl Harness {
             Some(old) => self.restart_route(old, &self.session(old).unwrap_or(Value::Null))?,
             None => None,
         };
+        if let Some(conversation) = resume {
+            let store = lock(&self.store);
+            if store.unit_conversations.contains(&crate::profiles::digest(conversation.as_bytes()))
+                || store.sessions.values().any(|t| t.unit_run.is_some() && t.conversations().iter().any(|c| c == conversation))
+                || store.ended.values().any(|e| e.unit_run.is_some() && e.conversations.iter().any(|c| c == conversation))
+            {
+                return Err("A Unit conversation cannot resume outside its run".into());
+            }
+        }
         let (found, resumed_on) = match resume {
             Some(id) => {
                 // A restart where its session ran; an explicit resume wherever the conversation is
@@ -7691,6 +7750,9 @@ impl Harness {
         // A fork runs beside the session it copies, which must be a running agent
         if let Some(src) = fork_of {
             let live = sessions.iter().find(|s| s["exit"].is_null() && s["id"] == src).ok_or_else(|| format!("No running session {src} to fork"))?;
+            if live["meta"]["unitRun"].is_string() {
+                return Err("A Unit member cannot be forked".into());
+            }
             let theirs = live["harness"]["profile"].as_str().unwrap_or("");
             if !adapter(theirs).is_agent() || adapter(theirs).envelope().id != agent.envelope().id {
                 return Err("A fork runs on the agent of the session it copies".into());
@@ -7717,6 +7779,9 @@ impl Harness {
         let mut below_delivering_lead = false;
         if let Some(up) = &above {
             let live = sessions.iter().find(|s| s["exit"].is_null() && s["id"] == up.as_str()).ok_or_else(|| format!("No running session {up} to work for"))?;
+            if live["meta"]["unitRun"].is_string() && (!matches!(origin, Origin::Unit(_)) || live["meta"]["unitRun"] != req["unitRun"]) {
+                return Err("Only Units can add an engineer to this run".into());
+            }
             if !adapter(live["harness"]["profile"].as_str().unwrap_or("")).is_agent() {
                 return Err("Only an agent session can have executors".into());
             }
@@ -7796,7 +7861,13 @@ impl Harness {
         };
         let plugin = match role {
             Some((folder, kind, guide)) if agent.files(&exe, supervisor, memory).iter().any(|(name, _)| name.starts_with("claude-plugin/")) => {
-                let folder = self.dir.join(format!("claude-plugin-{folder}"));
+                // Claude reads the skill after spawn. Another run of the
+                // same role must never replace a member's pinned instructions.
+                let folder = if matches!(origin, Origin::Unit(_)) {
+                    self.dir.join(format!("unit-plugin-{}", crate::profiles::digest(guide.as_bytes())))
+                } else {
+                    self.dir.join(format!("claude-plugin-{folder}"))
+                };
                 crate::profiles::write_tree(&folder, &role_plugin(kind, &guide))?;
                 folder
             }
@@ -7819,7 +7890,11 @@ impl Harness {
             }
         }
         // The session id also identifies a scratch folder and its ownership marker.
-        let id = runner::random_id()[..12].to_string();
+        let id = if matches!(origin, Origin::Unit(_)) {
+            req["unitSession"].as_str().ok_or("Missing Unit reservation")?.to_owned()
+        } else {
+            runner::random_id()[..12].to_string()
+        };
         let mut pending = match worktree {
             Some(request) => {
                 let track = if req["cwd"].is_null() { None } else { Some(existing_dir()?) };
@@ -7835,6 +7910,12 @@ impl Harness {
             None => None,
         };
         *branch_made = pending.as_ref().and_then(|pending| pending.created_branch()).map(str::to_owned);
+        if matches!(origin, Origin::Unit(_)) {
+            let repo = req["worktree"]["repo"].as_str().ok_or("Missing Unit repository")?;
+            if !pending.as_ref().is_some_and(|tree| tree.matches_unit(Path::new(repo), req["worktree"]["commit"].as_str())) {
+                return Err("The checkout does not match the Unit repository, new branch or exact head".into());
+            }
+        }
         let dir = match &pending {
             Some(pending) => pending.worktree().path.clone(),
             None => original_dir.expect("unmanaged working folder"),
@@ -7937,6 +8018,15 @@ impl Harness {
                 let m = auto_mode::matching_root(&self.dir, &home, &dir, &profile, supervisor)?;
                 (m.root, m.rejected, m.allowed_servers)
             }
+        };
+        // A Unit approval never delegates auto-mode or an endpoint.
+        let (root, allowed_servers) = if matches!(origin, Origin::Unit(_)) {
+            if inference.is_some() {
+                return Err("Unit members require the agent's own provider".into());
+            }
+            (None, Vec::new())
+        } else {
+            (root, allowed_servers)
         };
         // MCR-243: a Codex session on macOS gets a temporary folder of its
         // own as TMPDIR, so its sandbox no longer writes the per-user one
@@ -8144,6 +8234,12 @@ impl Harness {
         if let Some(made) = &tmp {
             made.still_named().map_err(|e| format!("Codex's temporary folder changed before its launch: {e}"))?;
         }
+        if let Origin::Unit(sent) = origin {
+            self.check_unit_spawn(req, &declared.under)?;
+            meta["unitRun"] = req["unitRun"].clone();
+            meta["unitMember"] = req["role"].clone();
+            sent.set(true);
+        }
         // Before the process exists: any conversation it creates is younger (MCR-179)
         let launched = now_ms();
         // And its first hook finds where it is kept (MCR-465)
@@ -8165,6 +8261,8 @@ impl Harness {
             // If the spawn reply was lost, the new process may be using the checkout.
             match self.runner_list_for_worktree(Duration::from_secs(1)) {
                 Ok(sessions) if sessions.iter().any(|s| s["id"] == id) => {}
+                // A missing row can still be a slow launch. A Unit retains
+                // its reservation until the operator confirms the outcome.
                 Ok(_) => return Err(reason),
                 Err(_) => {
                     let tree = pending.take().unwrap().keep();
@@ -8208,6 +8306,8 @@ impl Harness {
                 _ => "unknown",
             };
             let mut row = Tracked {
+                unit_member: if matches!(origin, Origin::Unit(_)) { req["role"].as_str().map(str::to_owned) } else { None },
+                unit_run: if matches!(origin, Origin::Unit(_)) { req["unitRun"].as_str().map(str::to_owned) } else { None },
                 name,
                 former_ids,
                 profile: profile.clone(),
@@ -9088,6 +9188,9 @@ impl Harness {
             let sessions = self.sessions()?;
             let live = |id: &str| sessions.iter().find(|s| s["exit"].is_null() && s["id"] == id);
             let it = live(child).ok_or_else(|| format!("No running session {child}"))?;
+            if it["meta"]["unitRun"].is_string() || supervisor.and_then(live).is_some_and(|s| s["meta"]["unitRun"].is_string()) {
+                return Err("Unit membership cannot be changed by binding sessions".into());
+            }
             if it["meta"]["role"] == "supervisor" {
                 return Err("The Supervisor sees every session and works for nobody".into());
             }
@@ -11595,7 +11698,7 @@ impl Harness {
                         t.state != ENDED
                             && ((t.draft != draft && (draft || may_clear(t)))
                                 || (enter && draft && !stays(t))
-                                || (enter && (t.injected != 0 || t.pending_report.is_some() || t.attention.as_ref().is_some_and(|a| a.kind != "permission")))
+                                || (enter && (t.unit_handoff.is_some() || t.injected != 0 || t.pending_report.is_some() || t.attention.as_ref().is_some_and(|a| a.kind != "permission")))
                                 || (enter && (now.saturating_sub(t.operator_sent) >= SENT_STEP_MS || store.cockpit.points_at(id))))
                     })
                 };
@@ -11624,6 +11727,7 @@ impl Harness {
                                 t.entered = entered;
                             }
                             if enter {
+                                t.unit_handoff = None;
                                 t.operator_sent = now;
                                 t.injected = 0;
                                 // The owner's Enter answers a report kept behind a prompt too
@@ -11791,6 +11895,7 @@ impl Harness {
             "memory_disconnect" => Ok(self.memory.disconnect()),
             // The Work pane (MCR-426): a work-graph project of memory, read only (work.rs)
             "work" => crate::work::read(&self.memory, req).map(|answer| self.bound(answer)),
+            "unit_runtime" => self.unit_runtime(req["request"].clone(), under),
             "work_sign_in" => crate::work::sign_in_now(&self.memory),
             "work_item" => crate::work::item(&self.memory, req),
             // Memory is a preview the person turns on and off (MCR-246); off ends a sign-in
@@ -12308,7 +12413,10 @@ impl Harness {
 /// the field that names an assigning session.
 /// Who asked for a launch: the operator in the app, or an agent over MCP.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Origin {
+enum Origin<'a> {
+    /// Set only once the runner might have received a spawn. A refusal
+    /// before this point can safely release the journal reservation.
+    Unit(&'a std::cell::Cell<bool>),
     Operator,
     Agent,
 }
@@ -12777,6 +12885,13 @@ pub fn serve(dir: &Path) -> Result<(), String> {
     std::thread::spawn(move || watching.watch_runner());
 
     harness.slack.start(harness.clone());
+
+    // Checkout inspection can take seconds. Keep it off the notice and task timer.
+    let units = harness.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(5));
+        units.close_finished_units();
+    });
 
     let stalls = harness.clone();
     std::thread::spawn(move || loop {
@@ -15984,7 +16099,7 @@ mod tests {
     /// spawns and hangups in `events`, which the socket check writes to too.
     /// Unix only, as the two tests that use it (they run on Linux too)
     #[cfg(unix)]
-    fn codex_root_runner(dir: &Path, events: Arc<Mutex<Vec<String>>>) -> (Arc<Mutex<Vec<Value>>>, std::thread::JoinHandle<()>) {
+    pub(super) fn codex_root_runner(dir: &Path, events: Arc<Mutex<Vec<String>>>) -> (Arc<Mutex<Vec<Value>>>, std::thread::JoinHandle<()>) {
         late_exit_runner(dir, events, Duration::ZERO)
     }
 
@@ -16024,7 +16139,9 @@ mod tests {
                         let session = sessions.get_mut(req["id"].as_str().unwrap()).unwrap();
                         if session["exit"].is_null() {
                             if late.is_zero() {
-                                session["exit"] = json!(0);
+                                session["exit"] = if session["meta"]["unitRun"].is_string() {
+                                    json!(runner::Exit { code: 0, signal: None, at: now_ms() })
+                                } else { json!(0) };
                             } else {
                                 leaving.insert(req["id"].as_str().unwrap().into(), Instant::now());
                             }
@@ -16070,7 +16187,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn stop_test_runner(dir: &Path, server: std::thread::JoinHandle<()>) {
+    pub(super) fn stop_test_runner(dir: &Path, server: std::thread::JoinHandle<()>) {
         let mut stream = Stream::connect(dir.join("runner.sock")).unwrap();
         writeln!(stream, "{}", json!({"op": "stop-test"})).unwrap();
         server.join().unwrap();
@@ -29466,8 +29583,7 @@ mod tests {
         store.schema = STORE_SCHEMA;
         let bytes = saved(&store).unwrap();
         let written: Value = serde_json::from_slice(&bytes).unwrap();
-        // 2 from this change on; 3 since plan first (MCR-318); 4 since state sequence numbers (MCR-293)
-        assert_eq!(written["schema"], json!(4));
+        assert_eq!(written["schema"], json!(STORE_SCHEMA));
         assert_eq!((written["sessions"]["s"]["attention"]["child"].clone(), written["sessions"]["s"]["childAsks"].clone(), written["sessions"]["s"]["childWas"].clone()), (json!(true), json!(["sub-1"]), json!("working")));
         let (mut back, lost) = read_store(&bytes).unwrap();
         assert!(lost.is_empty(), "{lost:?}");

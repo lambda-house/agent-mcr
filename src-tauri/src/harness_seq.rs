@@ -804,7 +804,7 @@ fn draw() -> Option<String> {
 
 /// D3 at open, before the store mutex exists: from the durable pair (the
 /// state file as read, `found`, and the mark) to a continued epoch, a new
-/// one, or a run without numbers. `clean`: the file is layout 4 and was
+/// one, or a run without numbers. `clean`: the file is layout 4 or 5 and was
 /// read with no loss. The mark is the only file written here.
 pub(super) fn open(dir: &Path, store: &mut Store, found: Found, clean: bool, frozen: bool) {
     store.run = Run::default();
@@ -2154,6 +2154,7 @@ mod tests {
                 s.post(super::super::Message { from: "lead".into(), to: "worker".into(), text: "go".into(), ..Default::default() });
             });
             let mut image = file(&d);
+            image["schema"] = json!(4); // This fixture represents the original sequence layout.
             for t in image["tasks"].as_object_mut().unwrap().values_mut() {
                 t["created"] = json!(1);
             }
@@ -2164,11 +2165,12 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap();
         let (store, lost) = read_store(&bytes).unwrap();
         assert!(lost.is_empty(), "{lost:?}");
-        assert_eq!(store.schema, STORE_SCHEMA);
+        assert_eq!(store.schema, 4);
         assert!(store.sessions.values().all(|t| t.numbers.is_some()) && !store.tasks.is_empty() && !store.waits.is_empty() && !store.messages.is_empty());
         let d = dir();
         std::fs::write(d.join(STATE_FILE), &bytes).unwrap();
         let h = Harness::open(&d);
+        assert_eq!(lock(&h.store).schema, STORE_SCHEMA);
         assert!(lock(&h.store).notice.is_none() && kept(&d, "harness-state.unread-").is_empty());
         let _ = std::fs::remove_dir_all(&d);
     }

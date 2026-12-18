@@ -8,8 +8,8 @@ import type { AgentCheck } from './utils/harness';
 
 const VIEW_KEY = 'agent-mcr.sessions.view';
 
-/** Agent MCR's own views of Sessions: Live, Past (`history`) and Integrations (`slack`); a plugin's come between Live and Past by default (order 100). */
-export const SESSIONS_VIEWS = { live: 10, history: 200, slack: 220 } as const;
+/** Agent MCR's own views of Sessions: Live, Past (`history`), Units and Integrations (`slack`); a plugin's come between Live and Past by default (order 100). */
+export const SESSIONS_VIEWS = { live: 10, history: 200, units: 210, slack: 220 } as const;
 
 /** Views that are gone: one saved before is Live. */
 const RETIRED_VIEWS = ['board'];

@@ -1,6 +1,6 @@
 //! What each member of a unit is told in one run (MCR-577): its skills, in
 //! the order the definition gives them, copied out when the run is prepared.
-//! Nothing in the app calls this yet.
+//! Units shows the snapshot before anything can start.
 //!
 //! A snapshot owns its text and has no way to change it, so an edit of the
 //! unit reaches the next run only. The definition gives a skill no version

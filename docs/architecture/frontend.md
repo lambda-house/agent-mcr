@@ -3,7 +3,7 @@
 ## What it does
 
 - React 19 and TypeScript in `src/`. `App.tsx` assembles the window from plugins: the reader's, the journal's, Agent MCR's own (`documents.tsx`), and those in `src/plugins`. It draws the workbench's `Workbench`; the rest of `App.tsx` is the Tauri side.
-- A window has one surface. The main window is Sessions (Live, Past, Integrations and the plugins' tabs). A memory reader window is the Documents surface with one document, no list and no scans.
+- A window has one surface. The main window is Sessions (Live, Past, Units, Integrations and the plugins' tabs). A memory reader window is the Documents surface with one document, no list and no scans.
 - Live, its layout and the cockpit: [sessions-workspace.md](sessions-workspace.md), [cockpit.md](cockpit.md). The terminal pane: [tools.md](tools.md).
 
 ## Frontend (src/)
@@ -24,7 +24,7 @@ The alias `@/*` is `src/*`, set in both `tsconfig.json` and `vite.config.ts`.
 - A session opens in the chosen pane if that can take one, else in the first that can, else in a new one; never in the list or a panel (`utils/paneLayout.ts`).
 - A terminal is mounted only while its pane is visible, has a size and Live is shown (MCR-139, MCR-140). A hidden one detaches from the runner, so that no terminal works unseen; its screen goes to `TerminalPane`'s `keep`.
 - A session's pane is kept alive: splitting, swapping or closing other panes moves its terminal and never remounts it. Give the pane's root no `key`, because a changing one would remount it.
-- Live and the Journal stay mounted (`keepMounted: 'always'`); the other views are mounted only while shown.
+- Live and the Journal stay mounted (`keepMounted: 'always'`). Units keeps drafts after first visit until disabled or the window closes. Other built-in views mount only while shown.
 
 ### The Conversation view (MCR-500)
 
