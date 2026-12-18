@@ -67,6 +67,8 @@ It serializes launches, restarts, binds and cleanups, so no session takes a chec
 - `folder_of` only reads. Don't use `sessions`, `session` or `runner_sessions` there: they start a runner, which the operator may be restarting.
 - `launch_with` resolves the folder again from the path as the caller wrote it, and refuses if it now leads elsewhere. So `executor_create` hands on the caller's path, not what it resolved.
 - An executor without a `cwd` starts only where its caller was started (`own_folder`, MCR-508). A recorded path that resolves to another one was moved or replaced by a link, and is refused.
+- Restart checks the recorded folder before stopping anything. A changed folder blocks the whole runner restart if the session would resume. History accepts an alias only when it resolves to the recorded launch folder. Without that record the transcript path must be canonical.
+- Restart and resume check again at handoff. Rights go by path. A link put there after the last check, before the runner starts the program, is followed.
 - A launch reads the sessions without asking whether ended ones' folders are there (`session_rows(false)`).
 
 **Accepted limits**

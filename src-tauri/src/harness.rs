@@ -2404,6 +2404,9 @@ const ENDED_DAYS: u64 = 30;
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 struct Ended {
+    /// Canonical launch folder for a later resume through a transcript alias.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    cwd: String,
     /// A resume from Past can inherit review only from a conversation that
     /// actually ran with it. Missing and expired launch evidence grants nothing.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -3071,7 +3074,7 @@ impl Store {
     /// the oldest past `MAX_ENDED` and `ENDED_DAYS`
     fn remember_ended(&mut self, id: &str, now: u64) {
         let Some(t) = self.sessions.get(id) else { return };
-        let mut ended = Ended { conversations: t.conversations(), former_ids: t.former_ids.clone(), at: now, review_bar: self.review_bar(t), ..Ended::default() };
+        let mut ended = Ended { cwd: t.cwd.clone(), conversations: t.conversations(), former_ids: t.former_ids.clone(), at: now, review_bar: self.review_bar(t), ..Ended::default() };
         if !ended.conversations.is_empty() && adapter(&t.profile).envelope().surface.uses_auto_root() {
             ended.resume_auto_review = self.can_resume_review(t);
             ended.review_launch = (t.launched > 0).then_some(t.launched);
@@ -6213,7 +6216,7 @@ impl crate::upgrade::RunnerRestart for Harness {
     type Plan = Resume;
     fn plan(&self, preview: &Value) -> Result<Vec<crate::upgrade::Planned<Resume>>, String> {
         let _lifecycle = lock(&self.worktree_lifecycle);
-        let planned = self.runner_plans(live_sessions(&self.dir));
+        let planned = self.runner_plans(live_sessions(&self.dir))?;
         // A cache can expire or a slow transcript can finish loading while
         // the dialog is open. Check identities too, before marking any session.
         if &Self::restart_preview(&planned) != preview {
@@ -6968,6 +6971,7 @@ impl Harness {
         self.not_while_runner_restarts()?;
         let lifecycle = lock(&self.worktree_lifecycle);
         let plan = self.restart_plan(id, force, refresh)?;
+        self.check_restart_folder(&plan)?;
         // A bare Supervisor of an earlier build restarts as its role, perhaps
         // on another agent (MCR-406): that agent is looked for in the folder
         // before the running one is stopped (review r2, 1)
@@ -7079,12 +7083,20 @@ impl Harness {
         Ok(Resume { id: id.to_string(), req, supervisor: old["meta"]["role"] == "supervisor", launch, resumed: resume.is_some(), moved_agent: !keep })
     }
 
+    // Before any stop, including the runner-wide stop. The runner records
+    // the resolved launch path even when the operator started through a link.
+    fn check_restart_folder(&self, plan: &Resume) -> Result<(), String> {
+        let cwd = plan.req["cwd"].as_str().filter(|s| !s.is_empty()).ok_or("Missing restart folder")?;
+        Self::own_folder(&self.launch_dir(&self.launch_home()?, cwd)?, cwd)
+    }
+
     /// Start what `restart_plan` recorded, in place of the session, which
     /// is marked `restarting` by the caller, and move its records over.
     fn restart_launch(&self, plan: Resume) -> Result<Value, String> {
         let Resume { id, req, supervisor, launch, resumed, moved_agent } = plan;
         let id = id.as_str();
-        let started = self.launch_as(&req, None, supervisor, launch, Some(id), None, Origin::Agent, &crate::refs::Declared::default());
+        let checked = req["cwd"].as_str().map(Path::new);
+        let started = self.launch_as(&req, checked, supervisor, launch, Some(id), None, Origin::Agent, &crate::refs::Declared::default());
         let new = match started {
             Ok(new) => new,
             Err(e) => {
@@ -7160,12 +7172,15 @@ impl Harness {
 
     // The preview and the confirmed restart use the same policy. Ask once
     // for the batch, outside the store lock. Manual restarts never use this.
-    fn runner_plans(&self, live: Vec<String>) -> Vec<crate::upgrade::Planned<Resume>> {
+    fn runner_plans(&self, live: Vec<String>) -> Result<Vec<crate::upgrade::Planned<Resume>>, String> {
         let figures = self.contexts(&live.iter().map(String::as_str).collect::<Vec<_>>());
         live.into_iter().map(|id| {
             let cold = figures.get(&id).is_some_and(|c| self.cold_for_restart(&id, c));
             let plan = if cold { None } else { self.restart_plan(&id, true, false).ok().filter(|p| p.resumed) };
-            crate::upgrade::Planned { id, plan }
+            if let Some(p) = &plan {
+                self.check_restart_folder(p)?;
+            }
+            Ok(crate::upgrade::Planned { id, plan })
         }).collect()
     }
 
@@ -7195,7 +7210,7 @@ impl Harness {
         let live = live_sessions(&self.dir);
         if dry_run {
             // How many would resume: the same plan, without marking anything
-            let plans = self.runner_plans(live);
+            let plans = self.runner_plans(live)?;
             let resuming = plans.iter().filter(|p| p.plan.is_some()).count();
             return Ok(json!({"sessions": plans.len(), "resuming": resuming, "preview": Self::restart_preview(&plans)}));
         }
@@ -7583,11 +7598,26 @@ impl Harness {
             None if scratch && replacing.is_none() && resume.is_none() && origin == Origin::Agent => return Err("This profile requires worktree {repo, commit} for a detached scratch checkout".into()),
             _ => {}
         }
+        // Past can name an alias. Only a hosted launch tells us where that
+        // alias originally led. For older or external chats the transcript
+        // path itself must still be the resolved location.
+        let history = resume.filter(|_| replacing.is_none() && fork_of.is_none());
+        let recorded_folder = history.and_then(|conversation| {
+            let store = lock(&self.store);
+            store.sessions.values().filter(|t| !t.cwd.is_empty() && t.conversations().iter().any(|c| c == conversation))
+                .max_by_key(|t| t.launched).map(|t| t.cwd.clone())
+                .or_else(|| store.ended.values().filter(|e| !e.cwd.is_empty() && e.conversations.iter().any(|c| c == conversation))
+                    .max_by_key(|e| e.at).map(|e| e.cwd.clone()))
+        });
         let existing_dir = || {
             let cwd = req["cwd"].as_str().filter(|s| !s.is_empty())
                 .or_else(|| found.as_ref().map(|r| r.cwd.as_str()))
                 .ok_or("A working folder is required")?;
             let dir = self.launch_dir(&home, cwd)?;
+            if history.is_some() {
+                let expected = recorded_folder.as_deref().or_else(|| found.as_ref().map(|r| r.cwd.as_str())).ok_or("Missing resume folder")?;
+                Self::own_folder(&dir, expected)?;
+            }
             if checked.is_some_and(|checked| checked != dir) {
                 return Err(format!("Refused: {cwd} became another folder while the launch waited; try again"));
             }
@@ -8047,6 +8077,11 @@ impl Harness {
             && !chosen.as_ref().is_some_and(|c| c.profile.delivers()));
         if let Some(id) = replacing.filter(|id| live.clone().any(|s| s["id"] == *id)) {
             self.stop_for_restart(id)?;
+        }
+        // A restart may have waited seconds for the old process. Check the
+        // path used to choose permissions again just before handing it off.
+        if replacing.is_some() || resume.is_some() {
+            Self::own_folder(&self.launch_dir(&home, dir_text)?, dir_text)?;
         }
         // The path the sandbox takes when it starts still leads to the folder
         // made for it (review 18225); refused, the folder stays as it is
@@ -13461,6 +13496,64 @@ mod tests {
             assert!(s.waits["w"].cleared != 0, "launch failed: {launch_failed}");
             assert!(s.messages["q1"].answered && s.messages.values().any(|m| m.to == "asker" && m.in_reply_to.as_deref() == Some("q1")), "launch failed: {launch_failed}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restart_and_history_preserve_the_original_folder() {
+        use std::os::unix::fs::symlink;
+        use crate::upgrade::RunnerRestart;
+        let t = UnderRoot::new("mcr-524-");
+        let repo = t.home.join("work/repo");
+        let alias = t.home.join("link");
+        symlink(&repo, &alias).unwrap();
+        let id = t.start("codex", json!({"cwd": alias}));
+        let id = t.restart(&id);
+        let conversation = "019abc00-0000-7000-8000-000000000524";
+        t.converses(&id, conversation);
+        let preview = t.h.runner_restart(true, &Value::Null).unwrap();
+        assert_eq!(preview["resuming"], 1);
+        let original = t.home.join("original");
+        std::fs::rename(&repo, &original).unwrap();
+        symlink(&t.home, &repo).unwrap();
+        for error in [
+            t.h.control(&json!({"op":"restart", "id":id, "force":true})).unwrap_err(),
+            t.h.tool("session_restart", &json!({"session":id, "force":true})).unwrap_err(),
+            t.h.runner_restart(true, &Value::Null).unwrap_err(),
+            t.h.plan(&preview["preview"]).err().unwrap(),
+        ] {
+            assert!(error.contains("work/repo"), "{error}");
+        }
+        assert!(t.h.session(&id).unwrap()["exit"].is_null());
+        assert!(lock(&t.h.store).restarting.is_empty());
+        t.past(&id);
+        let req = resume_request(&t.dir, &t.home, conversation, 80, 24);
+        assert!(t.h.control(&req).unwrap_err().contains("work/repo"));
+        assert!(t.h.tool("session_create", &json!({"resume":conversation})).unwrap_err().contains("work/repo"));
+        assert_eq!(lock(&t.spawned).len(), 2);
+        std::fs::remove_file(&repo).unwrap();
+        std::fs::rename(&original, &repo).unwrap();
+        t.h.control(&req).unwrap();
+        t.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restart_rechecks_the_folder_after_the_old_process_exits() {
+        let t = UnderRoot::new("mcr-516-");
+        let id = t.start("codex", json!({}));
+        let repo = PathBuf::from(t.row(&id).cwd);
+        let old = id.clone();
+        *lock(&t.h.resolve_probe) = Some(Arc::new(move |h, path| {
+            if path == repo && lock(&h.store).sessions[&old].state == ENDED {
+                std::fs::rename(&repo, repo.with_extension("original")).unwrap();
+                std::os::unix::fs::symlink(repo.parent().unwrap(), &repo).unwrap();
+            }
+        }));
+        let error = t.h.restart(&id, true, false).unwrap_err();
+        assert!(error.contains("work/repo"), "{error}");
+        assert_eq!(lock(&t.spawned).len(), 1);
+        t.stop();
     }
 
     #[cfg(unix)]
@@ -27751,7 +27844,7 @@ mod tests {
         let transcript = home.join(format!(".claude/projects/-w/{conversation}.jsonl"));
         let mut h = Harness::open(&dir);
         h.launch_home = Some(home);
-        let server = listing_runner(&dir, "/w", &["idle"]);
+        let server = listing_runner(&dir, dunce::canonicalize(&dir).unwrap().to_str().unwrap(), &["idle"]);
         append_rows(&transcript, &[
             json!({"type": "user", "cwd": "/w", "message": {"role": "user", "content": "task"}}),
             claude_response("before", now_ms() - 7_200_000, 10, 0, 1000, 50),
