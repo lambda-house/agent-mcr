@@ -316,6 +316,59 @@ pub struct Mcp {
     pub require: Vec<String>,
 }
 
+/// Requested startup restrictions. Omission preserves old serialized pins.
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Inventory {
+    #[serde(default)]
+    pub harness_mcp_only: bool,
+    #[serde(default)]
+    pub disable_skills: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills_off: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins_off: Vec<String>,
+}
+
+impl Inventory {
+    pub fn is_empty(&self) -> bool {
+        !self.harness_mcp_only && !self.disable_skills && self.skills_off.is_empty() && self.plugins_off.is_empty()
+    }
+
+    fn check(&self, p: &AgentProfile) -> Result<(), String> {
+        list("inventory.skills_off", &self.skills_off, 64, |s| ident(s, 64, ":_.-"))?;
+        list("inventory.plugins_off", &self.plugins_off, MAX_LIST, |s| {
+            s.split_once('@').is_some_and(|(plugin, market)| ident(plugin, 64, "_.-") && ident(market, 64, "_.-"))
+        })?;
+        for skill in &p.context.skills {
+            let from_disabled = skill.split_once(':').is_some_and(|(plugin, _)| self.plugins_off.iter().any(|id| id.split_once('@').is_some_and(|(name, _)| name == plugin)));
+            if self.disable_skills || self.skills_off.contains(skill) || from_disabled {
+                return Err(format!("inventory: the role expects the disabled skill {skill}"));
+            }
+        }
+        if self.harness_mcp_only {
+            for server in &p.context.mcp.require {
+                if server != crate::harness::AGENT_SERVER && server != crate::memory::SERVER && !(p.role == Role::Supervisor && server == crate::harness::SUPERVISOR_SERVER) {
+                    return Err(format!("inventory.harness_mcp_only: the role expects {server}, which the harness does not supply to it"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn restrict(&mut self, parent: &Self) {
+        self.harness_mcp_only |= parent.harness_mcp_only;
+        self.disable_skills |= parent.disable_skills;
+        for (off, inherited) in [(&mut self.skills_off, &parent.skills_off), (&mut self.plugins_off, &parent.plugins_off)] {
+            for item in inherited {
+                if !off.contains(item) {
+                    off.push(item.clone());
+                }
+            }
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Context {
@@ -323,6 +376,8 @@ pub struct Context {
     pub skills: Vec<String>,
     #[serde(default)]
     pub mcp: Mcp,
+    #[serde(default, skip_serializing_if = "Inventory::is_empty")]
+    pub inventory: Inventory,
 }
 
 /// The role's contract. `[contract]` in the file: 16639's examples wrote it
@@ -536,16 +591,16 @@ impl Loaded {
 }
 
 /// The Supervisor used when the roles file has no usable one (MCR-400)
-const SUPERVISOR_FALLBACK: &str = include_str!("profiles/supervisor-claude-opus.toml");
+pub(crate) const SUPERVISOR_FALLBACK: &str = include_str!("profiles/supervisor-claude-opus.toml");
 
 /// The built-in profiles of the builds before roles, which the seeded roles
-/// must equal (`roles::tests`)
+/// must equal (`roles::tests`), less what named our own skills, servers and
+/// reservations (MCR-25)
 #[cfg(test)]
-const BUILT_INS: [(&str, &str); 9] = [
+const BUILT_INS: [(&str, &str); 8] = [
     ("supervisor-claude-opus.toml", SUPERVISOR_FALLBACK),
     ("lead-claude-opus.toml", include_str!("profiles/lead-claude-opus.toml")),
     ("lead-codex.toml", include_str!("profiles/lead-codex.toml")),
-    ("sre-claude-sonnet.toml", include_str!("profiles/sre-claude-sonnet.toml")),
     ("backlog-claude-opus.toml", include_str!("profiles/backlog-claude-opus.toml")),
     ("implementer-claude-opus.toml", include_str!("profiles/implementer-claude-opus.toml")),
     ("implementer-codex.toml", include_str!("profiles/implementer-codex.toml")),
@@ -812,6 +867,10 @@ pub fn check(p: &AgentProfile, origin: Origin) -> Result<(), String> {
         list("tools.only", only, MAX_LIST, tool_rule)?;
     }
 
+    if !p.context.inventory.is_empty() && !a.envelope().inventory {
+        return Err(format!("inventory: {} does not support startup inventory restrictions", p.adapter));
+    }
+    p.context.inventory.check(p)?;
     // Context: names only
     list("context.skills", &p.context.skills, 16, |s| ident(s, 64, ":_.-"))?;
     list("context.mcp.require", &p.context.mcp.require, 16, |s| ident(s, 64, ":_.-"))?;
@@ -1183,6 +1242,10 @@ pub fn lower_of(asked: &Launchable, caller: &AgentProfile) -> Result<(Launchable
             p.tools.only = Some(narrowed);
         }
     }
+    p.context.inventory.restrict(&caller.context.inventory);
+    if p.context.inventory != asked.profile.context.inventory {
+        notes.push("inventory includes your startup restrictions".into());
+    }
     // Your limits stand; a plan it could not present is not asked of it (review of 4e6c87d, 1)
     if p.plans_first() && !p.presents_plans() {
         notes.push(format!("permissions.start is dropped: with your tool limits it has no {} to present a plan with, so it starts in its mode", crate::harness::PLAN_TOOL));
@@ -1270,6 +1333,7 @@ The operator started you from an agent profile. `whoami` shows it: its id and ve
 - Deny rules in your profile are best-effort: a command that slips past one is still not allowed. The real boundaries are branch protection, read-only credentials and the operator's prompts; never look for a way around a rule.
 - The skills and MCP servers your profile names (`skills`, `mcpExpected`) are the ones your work expects. If one is missing, say so in your first status instead of working around it.
 - Never put a secret into a report, a note, a message, the cockpit, Jira or a commit.
+- Call `link_work` when starting work and when opening a PR or MR. Never link a mention or a backlog read. See "Work items in memory" in the peers guide.
 - When your task is a work item of memory (`<project>/w-<N>`), work it as the peers guide says under "Work items in memory": claim it for the length of the task, comment your hand-ins on it, close it with its outcome, and name it in `refs` when you give it to another session.
 - On Codex under an auto-mode root on macOS, `effectiveMode` says `workspace-write + unix sockets` when the harness's launch check passed: commands can bind and reach Unix sockets below `/tmp/agent-mcr-sockets` without a prompt. `+ ports` means the macOS firewall was on at launch, and commands may also listen on TCP; a listener can be reachable from the local network, and the grant stays if the firewall is turned off later, so bind test servers to 127.0.0.1. The check sees the config at launch and asks the proxy about a few hosts only: a domain that managed or cloud settings allow, or a rule saved during the session, can let a request through without a prompt. Do not count on that, and do not look for it. With the socket profile the build caches are writable too (MCR-205): cargo's `~/.cargo/registry`, `~/.cargo/git` and its lock files, `~/.sbt/boot`, `~/.sbt/1.0/zinc` and `staging`, `~/.ivy2/cache` and `~/Library/Caches/Coursier`; a download still goes to the operator, so build offline from a warm cache, and run sbt as `sbt --no-server -Dsbt.server.forcestart=true` (its boot socket in `$TMPDIR` is refused). Never change what is in a cache by hand: later builds outside any sandbox run it. Other writes outside your folder, `/tmp` and `$TMPDIR` go to the operator. `unix sockets refused: <reason>` means the check failed and you have plain workspace-write: `network off (checked)` means the harness saw no network there at launch, `network not checked` means Codex's managed policy decides, as for any plain session. Never route around any of this through a local service.
 "#;
@@ -1458,7 +1522,7 @@ pub fn details(l: &Launchable) -> Value {
         "model": p.inference.model, "fallbackModel": p.inference.fallback_model, "effort": p.inference.effort,
         "mode": shown_mode(p), "start": p.permissions.start, "push": p.permissions.push, "worktree": p.permissions.worktree,
         "toolsDeny": p.tools.deny, "toolsOnly": p.tools.only,
-        "skills": p.context.skills, "mcpExpected": p.context.mcp.require,
+        "skills": p.context.skills, "mcpExpected": p.context.mcp.require, "inventory": p.context.inventory,
         "done": p.contract.done, "reportStatusEveryMin": p.contract.report_status_every_min, "independent": p.contract.independent,
         "ownerWords": p.owner_words(), "limits": p.limits,
     })
@@ -1580,14 +1644,24 @@ mod tests {
         assert!(role_part("lead").contains("start: plan"));
     }
 
+    /// The SRE role as a person may have saved it: it has owner words of its
+    /// own, which no seeded role has
+    fn saved_sre() -> Launchable {
+        let dir = tempfile::tempdir().unwrap();
+        crate::roles::save(dir.path(), crate::roles::SAVED_BEFORE).unwrap();
+        choose(dir.path(), "sre@claude-sonnet").unwrap()
+    }
+
     #[test]
-    fn every_seeded_role_is_valid_and_every_kind_has_one() {
+    fn every_seeded_role_is_valid_and_every_kind_but_sre_has_one() {
         let loaded = load(Path::new("/nonexistent-config-dir"));
         assert!(loaded.invalid.is_empty(), "{:?}", loaded.invalid);
         assert_eq!(loaded.profiles.len(), BUILT_INS.len());
-        for role in [Role::Supervisor, Role::Lead, Role::Sre, Role::Backlog, Role::Implementer, Role::Validator] {
+        for role in [Role::Supervisor, Role::Lead, Role::Backlog, Role::Implementer, Role::Validator] {
             assert!(loaded.profiles.iter().any(|e| e.profile.role == role), "{role:?}");
         }
+        // SRE is a kind a person can give a role of their own, not a role the app brings (MCR-25)
+        assert!(loaded.profiles.iter().all(|e| e.profile.role != Role::Sre));
         for e in &loaded.profiles {
             assert_eq!(e.origin, Origin::Builtin);
             assert_eq!(e.digest.len(), 64);
@@ -1747,7 +1821,7 @@ mod tests {
     #[test]
     fn owner_words_are_the_shared_list_plus_additions_and_never_less() {
         assert!(OWNER_WORDS.contains(&"build"), "L1: build is an owner word");
-        let sre = load(Path::new("/nonexistent-config-dir")).get("sre@claude-sonnet").unwrap().profile.owner_words();
+        let sre = saved_sre().profile.owner_words();
         for w in OWNER_WORDS {
             assert!(sre.contains(&w.to_string()));
         }
@@ -1830,9 +1904,9 @@ mod tests {
         assert_eq!(claude.tools.deny, FORCE_PUSH_DENIES.map(String::from).to_vec());
         assert!(NO_DELIVERY_DENIES.iter().all(|r| !claude.tools.deny.contains(&r.to_string())), "the lead may push and merge");
         assert!(loaded.get("lead@codex").unwrap().profile.tools.deny.is_empty(), "Codex takes no tool lists");
-        // The other seven: no push, every core owner word, the push and merge denies where they were
+        // The others: no push, every core owner word, the push and merge denies where they were
         let others: Vec<&Entry> = loaded.profiles.iter().filter(|e| e.profile.role != Role::Lead).collect();
-        assert_eq!(others.len(), 7);
+        assert_eq!(others.len(), BUILT_INS.len() - 2);
         for e in others {
             let p = &e.profile;
             assert_eq!((p.permissions.push, p.version), (Push::None, 1), "{}", p.id);
@@ -2301,7 +2375,7 @@ mod tests {
         assert!(errors["roles.yaml: bad"].starts_with("permissions.mode"), "{errors:?}");
         assert_eq!(errors["roles.yaml: odd"], "agent: Terminal is a terminal, and a terminal takes no role", "{errors:?}");
         assert_eq!(errors.len(), 2, "{errors:?}");
-        assert_eq!(loaded.profiles.len(), 10);
+        assert_eq!(loaded.profiles.len(), BUILT_INS.len() + 1);
         // An old id names the role it was seeded as, while the file has it
         assert_eq!(choose(&dir, "backlog@claude-opus").unwrap().profile.id, "backlog@backlog");
         assert!(choose(&dir, "implementer@bad").unwrap_err().contains("permissions.mode"));
@@ -2455,6 +2529,25 @@ mod tests {
     }
 
     #[test]
+    fn startup_restrictions_follow_the_creator_and_survive_pinning() {
+        let get = |id: &str| choose(Path::new("/nonexistent-config-dir"), id).unwrap();
+        let mut caller = get("implementer@claude-opus").profile;
+        let mut child = get("implementer@claude-opus");
+        assert!(!toml::to_string(&child.profile).unwrap().contains("[context.inventory]"));
+        caller.context.inventory.skills_off = vec!["a".into(), "b".into()];
+        caller.context.inventory.plugins_off = vec!["plug@market".into()];
+        child.profile.context.inventory.skills_off = vec!["b".into(), "c".into()];
+        let (low, notes) = lower_of(&child, &caller).unwrap();
+        assert!(notes.iter().any(|n| n.contains("inventory")));
+        assert_eq!(low.profile.context.inventory.skills_off, ["b", "c", "a"]);
+        assert_eq!(low.profile.context.inventory.plugins_off, ["plug@market"]);
+        assert_eq!(parse(&low.text, Origin::Operator).unwrap(), low.profile);
+        assert!(lower_of(&get("implementer@codex"), &caller).unwrap_err().contains("inventory"));
+        child.profile.context.skills.push("a".into());
+        assert!(lower_of(&child, &caller).unwrap_err().contains("disabled skill"));
+    }
+
+    #[test]
     fn an_executor_is_lowered_to_its_creators_profile() {
         let dir = Path::new("/nonexistent-config-dir");
         let get = |id: &str| choose(dir, id).unwrap();
@@ -2478,7 +2571,7 @@ mod tests {
         assert_eq!(low.profile.permissions.mode.as_deref(), Some("read-only"));
         assert!(notes.iter().any(|n| n.contains("cannot be passed to codex")));
         // An SRE's owner words and its token cap go along
-        let (low, _) = lower_of(&get("implementer@claude-opus"), &get("sre@claude-sonnet").profile).unwrap();
+        let (low, _) = lower_of(&get("implementer@claude-opus"), &saved_sre().profile).unwrap();
         assert!(low.profile.owner_words().contains(&"restart".to_string()));
         assert_eq!(low.profile.limits.tokens_soft, Some(3_000_000));
         assert_eq!(low.profile.limits.max_executors, Some(0));
@@ -2526,7 +2619,7 @@ mod tests {
         assert!(OWNER_WORDS.iter().all(|w| ROLE_COMMON.contains(w)));
         assert_eq!(role_part("auditor"), role_part("custom"));
         // What a session records, and a record of an older build without the new fields
-        let r = choose(Path::new("/nonexistent-config-dir"), "sre@claude-sonnet").unwrap().reference();
+        let r = saved_sre().reference();
         assert_eq!(r.words, vec!["restart".to_string(), "scale".to_string()]);
         let back: ProfileRef = serde_json::from_value(serde_json::to_value(&r).unwrap()).unwrap();
         assert_eq!(back, r);
@@ -2690,11 +2783,11 @@ mod tests {
         assert_eq!((p.inference.model.as_deref(), p.inference.effort.as_deref(), p.inference.fallback_model.as_deref()), (None, Some("high"), None));
         assert_eq!((p.permissions.mode.as_deref(), p.permissions.push), (Some("workspace-write"), Push::None));
         assert!(p.tools.deny.is_empty() && p.tools.only.is_none(), "Codex takes no tool lists");
-        assert_eq!(p.context.skills, vec!["discovered-work".to_string(), "close-out".to_string()]);
+        assert_eq!(p.context, Context::default(), "it expects no skill or server of ours (MCR-25)");
         assert_eq!(p.contract.done, vec![DoneField::Refs, DoneField::Gates, DoneField::Unverified]);
         assert_eq!(p.contract.report_status_every_min, Some(60));
         assert_eq!(p.limits.max_executors, Some(0));
-        assert_eq!(p.limits.reservations, vec!["mac-gate".to_string(), "mermaid".to_string()]);
+        assert!(p.limits.reservations.is_empty());
         // The Claude implementer's contract, owner words and summary, on another adapter
         let claude = &loaded.get("implementer@claude-opus").unwrap().profile;
         assert_eq!((&p.contract.done, &p.context.skills, p.owner_words(), &p.summary), (&claude.contract.done, &claude.context.skills, claude.owner_words(), &claude.summary));

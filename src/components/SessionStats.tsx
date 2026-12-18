@@ -7,7 +7,9 @@ import { estimatedCost } from '../utils/sessionCost';
 import { averageContext, contextParts, LARGE_CONTEXT, startGroups, totalBytes, unusedServers, unusedSkills, type PartRow } from '../utils/contextParts';
 import { keepSame } from '@lambda-house/ui';
 import SessionsUsage, { type AllSessions } from './SessionsUsage';
-import { TicketKeys } from './RowReferences';
+import { explicitWork, workUrl } from '../utils/work';
+import { useReferenceRules } from '../utils/referenceLinks';
+import { ReferenceLink, TicketKeys } from './RowReferences';
 
 const err = (e: unknown) => e instanceof Error ? e.message : String(e);
 const size = (bytes: number) => bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : bytes >= 1024 ? `${Math.round(bytes / 1024)} KB` : `${bytes} B`;
@@ -130,6 +132,8 @@ export default function SessionStats({ session, active, all }: {
     return () => { live = false; clearInterval(timer); };
   }, [active, provider, id]);
 
+  const work = explicitWork(session);
+  const rules = useReferenceRules(session.cwd);
   const body = () => {
     if (provider === 'shell' || !provider) return <p className="hs-stats-note">A shell has no usage to show.</p>;
     if (!isIndexedAgent(provider)) {
@@ -168,9 +172,12 @@ export default function SessionStats({ session, active, all }: {
     const events = stats.eventCount > 0 ? stats.eventCount.toLocaleString() : '';
     const started = stats.started ? new Date(stats.started).toLocaleString() : '';
     const updated = stats.updated ? new Date(stats.updated).toLocaleString() : '';
-    const tickets = stats.tickets?.length ? stats.tickets.join(', ') : '';
-    const memoryRefs = stats.memoryRefs?.length ? String(stats.memoryRefs.length) : '';
-    const hasDetails = Boolean(effort || events || started || updated || tickets || memoryRefs);
+    const explicit = new Set(work.flatMap(r => [r.text, r.key]));
+    const other = (values: string[] = []) => [...new Set(values)].filter(v => !explicit.has(v));
+    const tickets = other(stats.tickets);
+    const memoryRefs = other(stats.memoryRefs);
+    const mentions = tickets.length + memoryRefs.length;
+    const hasDetails = Boolean(effort || events || started || updated || mentions);
     // What the cache means for the next message: in the heading's tooltip, the figure itself is on its line
     const cacheMeans = !cache ? '' : cache.assumed
       ? 'Codex records no cache lifetime. A request within an hour of the last one is usually still served from the cache; after hours of pause it is often gone.'
@@ -267,13 +274,34 @@ export default function SessionStats({ session, active, all }: {
           {events && <Fact label="Events" value={events}/>}
           {started && <Fact whole label="Started" value={started} valueTitle={started}/>}
           {updated && <Fact whole label="Updated" value={updated} valueTitle={updated}/>}
-          {tickets && <Fact whole label="Tickets" className="hs-stats-tickets" value={<TicketKeys keys={stats.tickets ?? []} cwd={session.cwd}/>} valueTitle={tickets}/>}
-          {memoryRefs && <Fact label="Memory refs" title={stats.memoryRefs.join('\n')} value={memoryRefs} valueTitle={stats.memoryRefs.join('\n')}/>}
         </dl>
+        {mentions > 0 && <details key={session.id} className="hs-mentions">
+          <summary>Other mentions ({mentions})</summary>
+          <dl>
+            {tickets.length > 0 && <Fact whole label="Tickets" className="hs-stats-tickets" value={<TicketKeys keys={tickets} cwd={session.cwd}/>}/>}
+            {memoryRefs.length > 0 && <Fact label="Memory refs" value={memoryRefs.length} valueTitle={memoryRefs.join('\n')}/>}
+          </dl>
+        </details>}
       </section>}
       <p className="hs-stats-note">{provider === 'opencode' ? "From OpenCode's session database" : 'From the transcript'}, as of the last reply.</p>
     </>;
   };
 
-  return <div className="hs-usage" role="region" aria-label="Session usage">{all && <SessionsUsage all={all} current={session.id}/>}{body()}<TerminalCounts id={session.id}/></div>;
+  return <div className="hs-usage" role="region" aria-label="Session usage">
+    {work.length > 0 && <section className="hs-explicit-work">
+      {['Tickets', 'Changes', 'Work'].map(group => {
+        const entries = work.filter(r => r.group === group);
+        return entries.length > 0 && <div key={group}>
+          <Heading>{group}</Heading>
+          {entries.map(r => {
+            const url = workUrl(r.key, rules);
+            return <div key={r.key} className="hs-work-link">
+              {url ? <ReferenceLink text={r.text} url={url}/> : <span>{r.text}</span>}
+              <small>{r.source}</small>
+            </div>;
+          })}
+        </div>;
+      })}
+    </section>}
+    {all && <SessionsUsage all={all} current={session.id}/>}{body()}<TerminalCounts id={session.id}/></div>;
 }

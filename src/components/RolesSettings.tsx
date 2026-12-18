@@ -9,13 +9,13 @@ export const ROLES_DESCRIPTION = 'Every role the app offers, in one file, roles.
 type Info = RolesView['roles'][number];
 
 /** Settings → Roles (MCR-400): the lineup with the selected role's form, and the whole file as YAML; one Save. */
-export default function RolesSettings() {
+export default function RolesSettings({ initialRole }: { initialRole?: string }) {
   const [read, setRead] = useState<RolesRead | null>(null);
   const [savedText, setSavedText] = useState<string | null>(null);
   const [text, setText] = useState('');
   const [file, setFile] = useState<RolesFile | null>(null);
   const [info, setInfo] = useState<Info[]>([]);
-  const [selected, setSelected] = useState('');
+  const [selected, setSelected] = useState(initialRole ?? '');
   const [view, setView] = useState<'form' | 'yaml'>('form');
   const [yamlError, setYamlError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -203,6 +203,8 @@ function RoleForm({ name, def, info, agents, endpoints: read, file, busy, cleare
   const p = def.permissions ?? {};
   const set = (patch: Partial<RoleDef>) => onChange(clean({ ...def, ...patch }));
   const perm = (patch: Partial<NonNullable<RoleDef['permissions']>>) => set({ permissions: { ...p, ...patch } });
+  const inventory = def.inventory ?? {};
+  const startup = (patch: RoleDef['inventory']) => set({ inventory: { ...inventory, ...patch } });
   const contract = (patch: Partial<NonNullable<RoleDef['contract']>>) => set({ contract: { ...def.contract, ...patch } });
   const limits = (patch: Partial<NonNullable<RoleDef['limits']>>) => set({ limits: { ...def.limits, ...patch } });
   const rename = (to: string) => {
@@ -242,7 +244,7 @@ function RoleForm({ name, def, info, agents, endpoints: read, file, busy, cleare
     <Field label="In your words" top hint="Given to the session after the harness's role guide, which wins. Never typed into a terminal.">
       <textarea aria-label="Definition" className="roles-input" rows={4} value={def.definition ?? ''} disabled={busy} onChange={e => set({ definition: e.target.value })}/>
     </Field>
-    <Field label="Skills" hint="Names of skills installed for the agent, separated by commas.">
+    <Field label="Skills" hint="Skills this role expects, separated by commas. Other installed skills remain available unless disabled.">
       <ListField label="Skills" value={def.skills ?? []} disabled={busy} onChange={v => set({ skills: v })}/>
     </Field>
 
@@ -336,6 +338,31 @@ function RoleForm({ name, def, info, agents, endpoints: read, file, busy, cleare
     {a?.takesTasks && <Field label="Worktree">
       <label className="roles-check"><input type="checkbox" checked={p.worktree === 'scratch'} disabled={busy} onChange={e => perm({ worktree: e.target.checked ? 'scratch' : undefined })}/> A scratch worktree at the commit it reviews</label>
     </Field>}
+
+    {a?.inventory && <>
+      <h4>Startup inventory</h4>
+      <Field label="MCP" hint="Keeps Agent MCR, connected memory and the Supervisor server when applicable. Remove external servers from the role’s expectations first.">
+        <label className="roles-check"><input type="checkbox" checked={!!inventory.harness_mcp_only} disabled={busy}
+          onChange={e => startup({ harness_mcp_only: e.target.checked })}/> Use only harness MCP servers</label>
+      </Field>
+      <Field label="Commands" hint="Includes Agent MCR skills. The role guide remains available through MCP.">
+        <label className="roles-check"><input type="checkbox" checked={!!inventory.disable_skills} disabled={busy}
+          onChange={e => startup({ disable_skills: e.target.checked })}/> Disable all skills and slash commands</label>
+      </Field>
+      <Field label="Skills off" hint="Enter skill names separated by commas. For marketplace skills, disable the plugin below.">
+        <ListField label="Skills off" value={inventory.skills_off ?? []} disabled={busy} onChange={v => startup({ skills_off: v })}/>
+      </Field>
+      <Field label="Plugins off" hint="Enter marketplace plugin IDs separated by commas.">
+        <ListField label="Plugins off" placeholder="plugin@marketplace" value={inventory.plugins_off ?? []} disabled={busy} onChange={v => startup({ plugins_off: v })}/>
+      </Field>
+      {a.toolsOnly && <Field label="Built-in tools" top hint="Claude starts with a smaller coding tool set. To use all standard tools, check the box and enter “default” on its own. For a custom list, separate names with commas and include ToolSearch for deferred tools. An empty list turns off every built-in tool. A parent’s list can narrow this selection.">
+        <label className="roles-check"><input type="checkbox" checked={p.only !== undefined} disabled={busy}
+          onChange={e => perm({ only: e.target.checked ? [] : undefined })}/> Use only listed built-in tools</label>
+        {p.only && <ListField label="Built-in tools" placeholder="Read, Edit, Bash" value={p.only} disabled={busy} onChange={v => perm({ only: v })}/>}
+      </Field>}
+      {!!def.skills?.length && (p.deny?.includes('Skill') || (p.only && !p.only.includes('default') && !p.only.includes('Skill'))) &&
+        <p role="status" className="roles-hint">This role expects skills, but its tool rules exclude the Skill tool. Allow Skill to let Claude invoke them.</p>}
+    </>}
 
     <h4>Contract and limits</h4>
     <Field label="Done carries" top>

@@ -385,6 +385,8 @@ pub struct Stop {
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Envelope {
+    /// Can narrow startup discovery independently of permission rules.
+    pub inventory: bool,
     pub id: &'static str,
     pub label: &'static str,
     /// The bare line run in the login shell (D7); its first word is the program

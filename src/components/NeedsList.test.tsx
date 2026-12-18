@@ -305,7 +305,7 @@ describe('a link in the list', () => {
     }
   });
 
-  it.each([['a trusted site', trusted, false], ['a site nobody named', at('/browse/AC-1', 'other.example.com', false), true], ['a guarded path', at('/login', 'acme.atlassian.net', false), true]] as const)('to %s asks the same as in the cockpit', async (_name, link, warns) => {
+  it.each([['an issue page of a trusted site', trusted, false], ['a site nobody named', at('/browse/AC-1', 'other.example.com', false), true], ['a board of a trusted site', at('/jira/software/projects/AC/boards/1', 'acme.atlassian.net', false), true], ['a guarded path', at('/login', 'acme.atlassian.net', false), true]] as const)('to %s asks the same as in the cockpit', async (_name, link, warns) => {
     now = link;
     const questions = async (draw: () => Promise<void>, inside: () => ParentNode) => {
       vi.mocked(harnessApi.cockpitAct).mockClear();

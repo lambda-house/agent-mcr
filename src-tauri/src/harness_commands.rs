@@ -383,6 +383,36 @@ fn service(req: Value) -> Result<Value, String> {
     harness::call(&config_dir()?, with_window_generation(req))
 }
 
+/// No general create fields cross this boundary. The service builds the
+/// launch from its own role selection, run record and checked definition.
+#[tauri::command]
+pub async fn unit_runtime(app: tauri::AppHandle, request: Value, access: State<'_, AccessState>) -> Result<Value, String> {
+    let checked = harness::unit_runtime::Request::parse(request.clone())?;
+    let dir = dunce::canonicalize(&checked.repository).map_err(|e| e.to_string())?;
+    if dir.to_str() != Some(&checked.repository) || !dir.is_dir() || !access.may_list(&dir) {
+        return Err("Choose the repository with the folder picker".into());
+    }
+    blocking(move || {
+        let config = config_dir()?;
+        if !crate::features::on(&config, None, crate::features::WORK_UNITS) || runner::consent(&config) != Some(true) {
+            return Err("Enable Agent Units and background processes first".into());
+        }
+        if let Some(mut message) = checked.question() {
+            if checked.approving() {
+                let mut preview = request.clone();
+                preview["action"] = json!("status");
+                let status = service(json!({"op":"unit_runtime","request":preview}))?;
+                message.push_str("\n\n");
+                message.push_str(&checked.approval_details(&status)?);
+            }
+            if !confirmed(&app, "Experimental Agent Units", message, "Confirm", true) {
+                return Err("Cancelled".into());
+            }
+        }
+        service(json!({"op":"unit_runtime","request":request}))
+    }).await
+}
+
 #[tauri::command]
 pub async fn harness_status() -> Result<Value, String> {
     blocking(|| {
@@ -841,7 +871,7 @@ pub async fn harness_runner_restart(app: tauri::AppHandle) -> Result<Option<Valu
         settle_service();
         harness::ensure(&dir)?;
         // Ending, restarting and resuming take longer than an ordinary call
-        let done = Client::connect_with_timeout(&harness::socket(&dir), std::time::Duration::from_secs(120))?.call(with_window_generation(json!({"op": "runner_restart"})))?;
+        let done = Client::connect_with_timeout(&harness::socket(&dir), std::time::Duration::from_secs(120))?.call(with_window_generation(json!({"op": "runner_restart", "preview": counts["preview"]})))?;
         Ok(Some(json!({"moved": moved_ids(&done["moved"])})))
     })
     .await
@@ -1610,13 +1640,18 @@ fn review_question(grant: bool, session: &str, checked: &Value) -> String {
         return format!("{session}\n\nCodex's own reviewer, not you, will answer approval requests of Codex executors this session starts from now on. Claude Code executors it starts from now on pass this on to theirs. A restart or a resume of this session keeps the grant. Executors that already run keep asking you.{history}");
     }
     // Ids with the names, as above; a long list is cut, never silently
-    let running = checked["reviewed"].as_array().map(Vec::as_slice).unwrap_or_default();
-    let mut lines: Vec<String> = running.iter().take(8).map(|s| format!("{} \u{00b7} {}", quoted(s["name"].as_str().unwrap_or("")), s["id"].as_str().unwrap_or(""))).collect();
-    if running.len() > 8 {
-        lines.push(format!("and {} more", running.len() - 8));
-    }
-    let running = if lines.is_empty() { String::new() } else { format!("\n\nThese run with Codex's reviewer and keep it until they end:\n{}", lines.join("\n")) };
-    format!("{session}\n\nCodex executors that this session, or one below it, starts from now on will ask you again.{running}")
+    let listed = |key: &str, what: &str| {
+        let sessions = checked[key].as_array().map(Vec::as_slice).unwrap_or_default();
+        let mut lines: Vec<String> = sessions.iter().take(8).map(|s| format!("{} \u{00b7} {}", quoted(s["name"].as_str().unwrap_or("")), s["id"].as_str().unwrap_or(""))).collect();
+        if sessions.len() > 8 {
+            lines.push(format!("and {} more", sessions.len() - 8));
+        }
+        if lines.is_empty() { String::new() } else { format!("\n\n{what}\n{}", lines.join("\n")) }
+    };
+    let running = listed("reviewed", "These run with Codex's reviewer and keep it until they end:");
+    // MCR-585: what an earlier version left without a record loses it too
+    let unrecorded = listed("unrecorded", "These lose it too, because an earlier version did not record where they got it. One that runs with Codex's reviewer keeps it until it ends:");
+    format!("{session}\n\nCodex executors that this session, or one below it, starts from now on will ask you again.{running}{unrecorded}")
 }
 
 /// Let one running Claude session pass automatic approval review to the Codex
@@ -2295,6 +2330,9 @@ mod tests {
         assert!(withdraw(1).ends_with("keep it until they end:\n\u{201c}worker\u{201d} \u{00b7} x0"), "{}", withdraw(1));
         assert!(withdraw(10).ends_with("x7\nand 2 more"), "{}", withdraw(10));
         assert!(withdraw(0).ends_with("Codex executors that this session, or one below it, starts from now on will ask you again."), "{}", withdraw(0));
+        // MCR-585: one whose record does not say where it got this
+        let both = review_question(false, &session, &json!({"reviewed": [{"id": "x0", "name": "worker"}], "unrecorded": [{"id": "x1", "name": "other lead"}]}));
+        assert!(both.contains("\u{201c}worker\u{201d} \u{00b7} x0\n\nThese lose it too") && both.ends_with("keeps it until it ends:\n\u{201c}other lead\u{201d} \u{00b7} x1"), "{both}");
     }
 
     /// MCR-548 review round 2: what an agent chose, a name, a title or a

@@ -23,7 +23,7 @@ Related: [tools.md](tools.md) (callers, messages), [profiles.md](profiles.md) (w
 
 **To know**
 - An interrupted turn can leave a task open, and then `may_end` refuses. Either the executor finishes a turn that closes the task, or the operator closes the session in Live, which fails the task.
-- An executor's `done` report stays on the Board when it ends; only its mark goes.
+- An executor's `done` report stays in Reports when it ends; only its mark goes.
 
 ### Making a worktree
 
@@ -50,7 +50,7 @@ Related: [tools.md](tools.md) (callers, messages), [profiles.md](profiles.md) (w
 - The page sends only the branch and the base, as text. The repository is the folder `harness_spawn` checked, never a path the page names (`on_branch`, `operator_request`).
 - Only Live's Close session sends `close` with the forget. Every other forget (Settings, an exit typed in the terminal) removes nothing, drops no record and answers `checkout`.
 - `close_worktree` asks `may_forget` first, so a refused forget checks nothing. It connects to the runner before it takes the launches' lock.
-- An ended session that holds a checkout stays in the Live list (`showHostedRow`), its folder too (`folderVisibility`): its Close session is the only way to close it.
+- An ended session that holds a checkout stays in the Live list (`showHostedRow`), its folder too (`folderVisibility`): its Close session is the only way to close it. An agent's executor that ended without a failure or an open report (`endedExecutor`, MCR-600) is under Ended executors instead and keeps no folder listed. Never leave one out of both.
 - A hangup that failed is no close: a later exit of that session removes nothing (`closedHere`). Plugins hear `session:closed` only after the forget went through.
 
 **Decisions** (owner, 11 Dec 2026)
@@ -60,17 +60,19 @@ Related: [tools.md](tools.md) (callers, messages), [profiles.md](profiles.md) (w
 
 ### The launches' lock (`worktree_lifecycle`, MCR-447)
 
-It serializes launches, restarts, binds and cleanups, so no session takes a checkout that is being removed. Whatever waits under it holds every other launch.
+The lock serializes launches, restarts, binds and cleanup so a checkout stays put during launch.
 
 **Rules**
-- Ask the disk about the request's folders before the lock: a share that went away then holds this launch and no other. Under the lock, decide the rights again from one runner list, and refuse when that list fails.
-- `folder_of` only reads. Don't use `sessions`, `session` or `runner_sessions` there: they start a runner, which the operator may be restarting.
-- `launch_with` resolves the folder again from the path as the caller wrote it, and refuses if it now leads elsewhere. So `executor_create` hands on the caller's path, not what it resolved.
-- An executor without a `cwd` starts only where its caller was started (`own_folder`, MCR-508). A recorded path that resolves to another one was moved or replaced by a link, and is refused.
-- A launch reads the sessions without asking whether ended ones' folders are there (`session_rows(false)`).
+- Probe folders before locking so a missing share blocks one launch. Under lock, recheck rights from one runner list or refuse if unavailable.
+- `folder_of` avoids `sessions`, `session` and `runner_sessions`, which can start a runner during restart.
+- `executor_create` passes the original path so `launch_with` can reject a changed destination.
+- Without `cwd`, an executor must start in its caller’s recorded folder (`own_folder`, MCR-508).
+- If any session due to resume has a missing or redirected folder, the entire runner restart is cancelled before any stop. The same check applies to individual restarts. History requires a canonical transcript path unless a launch record confirms the alias.
+- Restart and resume recheck at handoff. A link inserted before the runner enters the folder can still be followed.
+- `session_rows(false)` skips probing ended sessions’ folders.
 
 **Accepted limits**
-- Rights go by path. Another directory moved into the same path while a launch waits is started in; inodes aren't compared.
+- Rights follow paths. Replacing a directory at the same path passes.
 - These still ask the disk under the lock: the second look at the folder, `worktrees::create` (Git gets 8 s in all), every root of `auto-mode.json`, the folder of a resumed or restarted conversation, and a cleanup.
 - `finish_worktree` connects to the runner under the lock. One end can hold it for about 12 s: 1 s for the list, 5 s for the exit (`EXIT_WAIT`, MCR-525), 6 s for the cleanup. An app call behind it can pass the app's 10 s limit while the service still completes it (MCR-191).
 

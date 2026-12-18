@@ -5,8 +5,7 @@
 //! program. The app restarts the harness service by itself when it is
 //! another build (`settle`, once per app process: D7 a), and restarts the
 //! runner only after the person's native dialog (`restart_runner`), which
-//! afterwards resumes each agent conversation, of whichever agent, that the
-//! service can find again (`restart_plan` in `harness.rs`).
+//! afterwards resumes eligible conversations from the confirmed plan (`restart_plan` in `harness.rs`).
 //!
 //! "Another build" is another version number or another program file: two
 //! builds of main carry the same version, so every unit says which file it
@@ -198,7 +197,7 @@ pub struct Planned<P> {
 pub trait RunnerRestart {
     type Plan;
     /// Record what to resume, before anything is ended
-    fn plan(&self) -> Vec<Planned<Self::Plan>>;
+    fn plan(&self, preview: &Value) -> Result<Vec<Planned<Self::Plan>>, String>;
     /// Hang up every session, then kill what is left
     fn end_sessions(&self);
     fn stop_runner(&self) -> Result<(), String>;
@@ -218,15 +217,15 @@ pub type Outcome = Vec<(String, Result<String, String>)>;
 /// end the sessions, stop the runner, start it, and resume each recorded
 /// conversation only after the new runner answers. A resume that fails, or
 /// a runner that does not come back, leaves that session ended.
-pub fn restart_runner<R: RunnerRestart>(r: &R) -> Outcome {
-    let planned = r.plan();
+pub fn restart_runner<R: RunnerRestart>(r: &R, preview: &Value) -> Result<Outcome, String> {
+    let planned = r.plan(preview)?;
     r.end_sessions();
     let back = r.stop_runner().and_then(|_| r.start_runner());
     let mut out = Vec::new();
     for Planned { id, plan } in planned {
         let result = match (&back, plan) {
             (Err(e), Some(_)) => Err(format!("The runner did not come back: {e}")),
-            (_, None) => Err("Not resumed: a terminal, or a conversation that cannot be found again".into()),
+            (_, None) => Err("Not resumed: cold session, terminal or unavailable conversation".into()),
             (Ok(()), Some(plan)) => r.resume(plan),
         };
         if result.is_err() {
@@ -234,7 +233,7 @@ pub fn restart_runner<R: RunnerRestart>(r: &R) -> Outcome {
         }
         out.push((id, result));
     }
-    out
+    Ok(out)
 }
 
 /// The native dialog's text before a runner restart (17780 section 1, with
@@ -245,17 +244,16 @@ pub fn restart_runner<R: RunnerRestart>(r: &R) -> Outcome {
 pub fn runner_question(sessions: usize, resuming: usize, version: &str) -> String {
     let again = format!("The runner then starts again as version {version}.");
     let ending = sessions.saturating_sub(resuming);
-    let restart = match sessions {
-        0 => return format!("No session is running. The runner starts again as version {version}."),
-        1 => "1 running session restarts".to_string(),
-        n => format!("{n} running sessions restart"),
+    if sessions == 0 {
+        return format!("No session is running. The runner starts again as version {version}.");
+    }
+    let what = if ending == 0 {
+        if sessions == 1 { "The running session will resume.".to_string() } else { format!("All {sessions} running sessions will resume.") }
+    } else {
+        let noun = if sessions == 1 { "session" } else { "sessions" };
+        format!("{resuming} of {sessions} running {noun} will resume. {ending} will end and lose any unsaved work.\n\nCold sessions stay stopped. You can reopen saved conversations from Past. Terminals and unavailable conversations cannot resume.")
     };
-    let what = match (resuming, ending) {
-        (_, 0) => "Claude Code and Codex sessions continue their conversations.".to_string(),
-        (0, _) => "None of them can continue its conversation: they end, and unsaved work in them is lost.".to_string(),
-        (r, e) => format!("{r} continue{} their Claude Code or Codex conversation{}; {e} end{} (terminals, or conversations that cannot be continued), and unsaved work in {} is lost.", if r == 1 { "s" } else { "" }, if r == 1 { "" } else { "s" }, if e == 1 { "s" } else { "" }, if e == 1 { "it" } else { "them" }),
-    };
-    format!("{restart}: {what}\n\n{again}")
+    format!("{what}\n\n{again}")
 }
 
 #[cfg(test)]
@@ -435,13 +433,13 @@ mod tests {
 
     impl RunnerRestart for Restart {
         type Plan = String;
-        fn plan(&self) -> Vec<Planned<String>> {
+        fn plan(&self, _: &Value) -> Result<Vec<Planned<String>>, String> {
             self.calls.borrow_mut().push("plan".into());
-            vec![
+            Ok(vec![
                 Planned { id: "claude".into(), plan: Some("claude-conv".into()) },
                 Planned { id: "shell".into(), plan: None },
                 Planned { id: "codex".into(), plan: Some("codex-conv".into()) },
-            ]
+            ])
         }
         fn end_sessions(&self) {
             self.calls.borrow_mut().push("end".into());
@@ -466,7 +464,7 @@ mod tests {
     #[test]
     fn the_runner_restart_records_first_and_resumes_after_the_new_runner_answers() {
         let r = Restart { calls: RefCell::default(), runner_back: true, refuse: "codex-conv" };
-        let out = restart_runner(&r);
+        let out = restart_runner(&r, &Value::Null).unwrap();
         assert_eq!(
             *r.calls.borrow(),
             ["plan", "end", "stop", "start", "resume claude-conv", "give up shell", "resume codex-conv", "give up codex"]
@@ -478,7 +476,7 @@ mod tests {
     #[test]
     fn a_runner_that_does_not_come_back_resumes_nothing() {
         let r = Restart { calls: RefCell::default(), runner_back: false, refuse: "" };
-        let out = restart_runner(&r);
+        let out = restart_runner(&r, &Value::Null).unwrap();
         assert!(!r.calls.borrow().iter().any(|c| c.starts_with("resume")));
         assert_eq!(r.calls.borrow().iter().filter(|c| c.starts_with("give up")).count(), 3);
         assert!(out[0].1.as_ref().unwrap_err().contains("did not come back"));
@@ -487,8 +485,9 @@ mod tests {
     #[test]
     fn the_runner_question_says_who_restarts_and_who_ends() {
         assert_eq!(runner_question(0, 0, "0.2.1"), "No session is running. The runner starts again as version 0.2.1.");
-        assert_eq!(runner_question(1, 1, "0.2.1"), "1 running session restarts: Claude Code and Codex sessions continue their conversations.\n\nThe runner then starts again as version 0.2.1.");
-        assert!(runner_question(3, 2, "0.2.1").starts_with("3 running sessions restart: 2 continue their Claude Code or Codex conversations; 1 ends (terminals, or conversations that cannot be continued), and unsaved work in it is lost."));
-        assert!(runner_question(2, 0, "0.2.1").starts_with("2 running sessions restart: None of them can continue its conversation"));
+        assert!(runner_question(1, 1, "0.2.1").contains("will resume"));
+        assert!(runner_question(3, 2, "0.2.1").starts_with("2 of 3 running sessions will resume. 1 will end"));
+        assert!(runner_question(2, 0, "0.2.1").contains("Cold sessions stay stopped"));
+        assert!(runner_question(2, 0, "0.2.1").starts_with("0 of 2 running sessions will resume"));
     }
 }

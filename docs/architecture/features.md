@@ -4,15 +4,15 @@
 
 ### What it does
 
-- `features.rs` lists every feature that is not stable (`FEATURES`), each on the Beta or the Alpha channel. The person picks a preset, and may switch a feature by itself (owner, 10 Dec 2026). A stable feature has no entry and is always on.
+- `features.rs` lists every feature that is not stable (`FEATURES`), each on the Beta or the Alpha channel. Presets allow overrides (owner, 10 Dec 2026). Stable features are unlisted and always on.
 - `docs/FEATURES.md` gives each feature's stage, channel and gate points: keep it in step.
-- The choice is in `features.json` in the config dir. `features_status` and `features_set` run in the app process; the service never reads the file.
+- The app's `features_status` and `features_set` use `features.json` in the config dir.
 
 ### Offers, not allows
 
 - A flag decides what the app offers, never what the service allows. The service still checks every profile id it gets.
 - A feature that changes the service keeps its native confirmation: memory, Slack, Codex hooks, program status and outside agents.
-- Any program of the person can write `features.json`. That is acceptable only because the file shapes nothing but what is shown.
+- Any same-user program can write `features.json`. It grants no authority.
 - Agents are not flags: every installed agent is offered (owner, 10 Dec 2026). An agent's channel is for its badge only (`agent_channel`, from its envelope).
 
 ### How a feature resolves
@@ -28,7 +28,7 @@ In this order (`on`, `resolve`):
 
 ### The file
 
-- The reader is lenient: what it can't read, and an unknown id, count as no choice. `set` is strict: it never writes over a file that can't be read, nor writes more than the reader's cap.
+- Unknown or unreadable choices are absent. `set` refuses unreadable files and oversized writes.
 - `set` merges into what is there, so a later build's keys stay. One `set` runs at a time and answers the status before it lets the lock go; the page sends its writes one after another. So answers come in the order of the writes.
 - Every read goes through `read_capped`: never through a link, the opened handle checked again, a bounded size. The cap for a feature's own state file is large because Slack keeps its history there.
 
@@ -44,6 +44,10 @@ In this order (`on`, `resolve`):
 - The store drops a status read that started before a newer write answered, and reads again when its window is focused. Each reader of the status calls `watchFeatures` for that, or a reader window would go stale.
 - Running sessions keep their surfaces when a feature is off: a Supervisor that runs keeps its tile and Cockpit, and **Detach from supervisor** stays. Settings → Harnesses keeps an experimental row while its setting is on.
 - `FeatureGate` stands in place of a surface that is off. Slack's panes are gated wherever they are mounted (`SlackPane`). A pane that shows the note doesn't poll Slack, nor does the count of waiting posts.
+
+### Agent Units
+
+`work-units` requires explicit backend support. Rust rechecks after native dialogs. Imports are drafts. No rights without project opt-in and explicit charter approval.
 
 ## Update history
 

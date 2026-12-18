@@ -23,6 +23,7 @@ pub struct OpenCode;
 /// OpenCode has no modes: each is a `permission` block in its config
 /// (`permission`, MCR-407); `--auto` is never one
 pub static ENVELOPE: Envelope = Envelope {
+    inventory: false,
     id: "opencode",
     label: "OpenCode",
     command: "opencode",

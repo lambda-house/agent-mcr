@@ -3,7 +3,7 @@
 ## What it does
 
 - Hosted sessions publish tracks, items and actions for the operator (`cockpit_publish`), or ask a question with `report` (a need). `cockpit.rs` checks and stores it and joins it, at every read, with what the harness knows (epic MCR-94).
-- The panel over the Supervisor's terminal shows all tracks. What needs the operator is in the list behind "N need you" above the sessions (owner, 17 Dec 2026, MCR-568). Every other agent's pane has a board: what that session and the sessions below it published.
+- The panel over the Supervisor's terminal shows all tracks. What needs the operator is in the list behind "N need you" above the sessions (owner, 17 Dec 2026, MCR-568). Every other agent's pane has a board ("Cockpit"): what it and the sessions below it published.
 - A click puts a line in an input box, unsent, copies a command, or opens a link after a question.
 - Copy as task and Ask in a sub-session start from a passage selected in a terminal (MCR-125).
 
@@ -29,7 +29,7 @@ Related: [typing-holds.md](typing-holds.md) (unsent lines), [supervisors.md](sup
 **Rules**
 - Published text is plain text with who said it and when; what the harness knows is a chip (`ck-live`). Nothing may look like a button while it is none.
 - The harness's own rows come first and never fold. A publisher's urgency never ranks above the harness's (`harnessUrgency`), and one session can't fill the view (`ROWS_PER_PUBLISHER`).
-- "Nothing needs you" is a claim of two reads, cockpit and sessions. One that hangs or fails is an error on the button, the list and the panel, never the last good one shown as now. After one, no terminal text is a need link and no list row carries a board mark.
+- "Nothing needs you" is a claim of two reads, cockpit and sessions. One that hangs or fails is an error on the button, the list and the panel, never the last good one shown as now. After one, no terminal text is a need link and no row carries a cockpit mark.
 - There is one whole read of the cockpit (`useCockpit`): the button, its list, the panel, the need links. Add no second poller, no read per row. One `needsList` gives number and rows: no second count.
 - A need link in a terminal (`need:<part>/<id>`) opens the list at its card. It answers and places nothing. No terminal takes the keyboard while it is open.
 - Rows move under the pointer: a mouse click around a move of the layout is dropped (`useSettleGuard`).
@@ -60,7 +60,7 @@ Text an agent wrote reaches a click target here. Every rule below has a test, an
 - A refusal says what stands in the way and what to do there. "Input box not found" was read as "clicks don't work" (MCR-154). It never quotes the screen, the placed line or an id an agent wrote (`Placed`). `input_box_with_text` is for that wording, never to allow a write.
 - A decision's line is built by the service and names the decision (`decision_line`, `need_line`), so that a bare "Yes" isn't taken for an answer to whatever the session asked last. "Ask more" places a fixed sentence.
 - Links: `web_link` takes `https` and a public-looking host only, without port, user or fragment. A local one would act with the browser's sessions. The question shows the parser's parts, never the stored string; Cancel is the default. It is in the page: Escape on Windows presses a native dialog's second button.
-- No stronger warning: only on the owner's `PLAIN_HOSTS` or a Jira site in Settings → Links (`on_sites`), never on `GUARDED_PATHS` below either, or on an odd path (`%`, `//`). Limit: [reference-links.md](reference-links.md).
+- No stronger warning: only on `PLAIN_HOSTS` or an issue page (`/browse/KEY-N`) of a site in Settings → Links (MCR-592), never on `GUARDED_PATHS`. Not caught: `github.com//login`. [reference-links.md](reference-links.md)
 - A command is copied by Rust from the stored text and never run.
 - A declared risk only adds caution: `reversible` isn't shown, and no option is drawn as the default.
 

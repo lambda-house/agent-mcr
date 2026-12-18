@@ -159,7 +159,7 @@ it('shares no class between Back and Forward and the update history, so neither 
   expect(classes(document.querySelector('[aria-label="Session history"]')!).filter(c => history.includes(c))).toEqual([]);
 });
 
-it('offers the Conversation view only while its feature is on (MCR-567)', async () => {
+it('offers a Beta opt-in on Stable and respects an explicit off (MCR-567)', async () => {
   const chat: Hosted = { ...running, harness: { ...withReport(running, 'done', '').harness!, agentSession: 'c1', attention: null } };
   vi.mocked(harnessApi.list).mockResolvedValue([chat]);
   await act(async () => root.render(<LiveWorkspace active recentDirectories={[]} sessionAccess/>)); await flush();
@@ -170,6 +170,10 @@ it('offers the Conversation view only while its feature is on (MCR-567)', async 
   act(() => offerConversation(true));
   expect(views()).toBe(1);
   act(() => offerConversation(false));
+  expect(views()).toBe(1);
+  expect(host.querySelector('button[aria-label="Conversation"]')?.getAttribute('title')).toContain('Enable Conversation (Beta)');
+  const status = useFeatures.getState().status!;
+  act(() => useFeatures.setState({ status: { ...status, features: [{ ...status.features[0], own: false }] } }));
   expect(views()).toBe(0);
 });
 
@@ -178,8 +182,13 @@ it("links the short forms of a session's own folder in its Conversation view, an
   vi.mocked(harnessApi.list).mockResolvedValue([chat]);
   const setting = (url: string) => ({ jira: [], repos: [{ folder: '/work', kind: 'github' as const, url: 'https://github.test/o/all' }, { folder: '/work/repo', kind: 'github' as const, url }] });
   useReferenceLinks.setState({ settings: setting('https://github.test/o/repo') });
-  offerConversation(true);
+  offerConversation(false);
   mockIPC((command, args) => {
+    if (command === 'features_set') {
+      expect(args).toEqual({ change: { id: 'conversation-view', on: true } });
+      const status = useFeatures.getState().status!;
+      return { ...status, features: [{ ...status.features[0], on: true, own: true }] };
+    }
     if (command !== 'live_conversation') throw new Error(command);
     const { sessionId, provider, id } = args as Record<string, string>;
     return { sessionId, provider, id, revision: 'r', reset: true, hasOlder: false, hasNewer: false, events: [{ seq: 1, at: '', kind: 'assistant', text: 'See #88', tool: null, truncated: false, fact: null }] };
@@ -525,6 +534,11 @@ describe('Live workspace', () => {
     await act(async () => window.dispatchEvent(new Event(HARNESS_PREFERENCES_CHANGED))); await flush();
     expect(button('Start a session in /work/repo').disabled).toBe(true);
     expect((host.querySelector('.hs-supervisor-open') as HTMLButtonElement).disabled).toBe(true);
+    await act(async () => button('Customise Supervisor role').click());
+    expect(useStore.getState()).toMatchObject({ settingsOpen: true, settingsTarget: 'supervisor' });
+    expect(harnessApi.supervisor).not.toHaveBeenCalled();
+    useStore.getState().setSettingsOpen(false);
+    expect(useStore.getState().settingsTarget).toBeUndefined();
     expect(host.textContent).toContain('Fixing tests');
   });
 
@@ -1552,6 +1566,91 @@ describe('Live workspace', () => {
     vi.mocked(harnessApi.list).mockResolvedValue([holds({ ...running, exit: { code: 0, signal: null, at: 4 } })]);
     await act(async () => window.dispatchEvent(new Event('focus'))); await flush();
     expect(harnessApi.forget).toHaveBeenCalledExactlyOnceWith('r1');
+  });
+
+  describe('ended executors that hold a worktree (MCR-600)', () => {
+    const executor = (id: string, title: string, over: Partial<Hosted> = {}, tracked: Partial<NonNullable<Hosted['harness']>> = {}): Hosted => ({
+      ...running, id, title, cwd: `/work/repo/wt/${id}`, exit: { code: 0, signal: null, at: 4 }, ...over,
+      harness: { name: '', profile: 'claude', state: 'exited', since: 1, precise: true, agentSession: null, lastMessage: null, attention: null, supervisor: 'r1', createdBy: 'r1', worktree: { path: `/work/repo/wt/${id}` }, ...tracked },
+    });
+    const names = (box: ParentNode | null) => [...box?.querySelectorAll('.hs-row') ?? []].map(r => r.querySelector('.hs-actions button')?.getAttribute('aria-label')?.replace('Actions for ', ''));
+    const inFolders = () => names(host.querySelector('.hs-dirs'));
+    const entry = () => host.querySelector('.hs-ended');
+    const toggle = () => entry()?.querySelector<HTMLButtonElement>('.hs-earlier-toggle');
+    const show = async (list: Hosted[]) => {
+      vi.mocked(harnessApi.list).mockResolvedValue(list);
+      await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    };
+    const closeRow = async (title: string) => {
+      await act(async () => button(`Actions for ${title}`).click());
+      await act(async () => [...host.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(b => b.textContent?.includes('Close session'))!.click()); await flush();
+    };
+
+    it('lists them apart, closed at first, and leaves every other row in its folder', async () => {
+      await show([
+        running,
+        executor('done', 'Done lane'),
+        executor('failed', 'Failed lane', { exit: { code: 1, signal: null, at: 4 } }),
+        withReport(executor('told', 'Reported lane'), 'done', 'Read me'),
+        executor('busy', 'Busy lane', { exit: null }, { state: 'working' }),
+        executor('mine', 'My branch', {}, { createdBy: null, supervisor: null }),
+      ]);
+      expect(inFolders().sort()).toEqual(['Busy lane', 'Failed lane', 'Fixing tests', 'My branch', 'Reported lane']);
+      expect(toggle()?.textContent?.trim()).toBe('Ended executors · 1');
+      expect(toggle()?.getAttribute('aria-expanded')).toBe('false');
+      expect(names(entry())).toEqual([]);
+      await act(async () => toggle()!.click());
+      expect(toggle()?.getAttribute('aria-expanded')).toBe('true');
+      expect(names(entry())).toEqual(['Done lane']);
+      // In its lead's folder, with its own named on the row
+      expect(entry()!.querySelector('section')?.getAttribute('aria-label')).toBe('Ended executors in /work/repo');
+      expect(entry()!.querySelector('.hs-rel.subdir')?.textContent).toBe('done');
+      // Showing them asks the harness for nothing
+      expect(harnessApi.forget).not.toHaveBeenCalled();
+      expect(harnessApi.signal).not.toHaveBeenCalled();
+    });
+
+    it('keeps no folder in the list for them, and shows no entry without one', async () => {
+      // The lead is gone, so each worktree is a folder of its own
+      await show([{ ...running, cwd: '/work/other' }, executor('a', 'Lane A', {}, { supervisor: null }), executor('b', 'Lane B', {}, { supervisor: null })]);
+      expect(folders().map(f => f.getAttribute('aria-label'))).toEqual(['Folder /work/other']);
+      await act(async () => toggle()!.click());
+      expect([...entry()!.querySelectorAll('section')].map(s => s.getAttribute('aria-label'))).toEqual(['Ended executors in /work/repo/wt/a', 'Ended executors in /work/repo/wt/b']);
+      vi.mocked(harnessApi.list).mockResolvedValue([running]);
+      await act(async () => window.dispatchEvent(new Event('focus'))); await flush();
+      expect(entry()).toBeNull();
+    });
+
+    it('closes one from its row there, with the worktree check, and says where one that was refused still is', async () => {
+      await show([running, executor('done', 'Done lane')]);
+      await act(async () => toggle()!.click());
+      vi.mocked(harnessApi.forget).mockRejectedValueOnce('Not closed: close it again');
+      await closeRow('Done lane');
+      expect(harnessApi.forget).toHaveBeenCalledExactlyOnceWith('done', true);
+      expect(host.querySelector('.hs-error[role="status"]')?.textContent).toBe('Not closed: close it again (the session is under Ended executors)');
+      expect(names(entry())).toEqual(['Done lane']);
+      vi.mocked(harnessApi.forget).mockImplementationOnce(async () => {
+        vi.mocked(harnessApi.list).mockResolvedValue([running]);
+        return { worktree: { status: 'removed', path: '/work/repo/wt/done', bytesFreed: 4096 } };
+      });
+      await closeRow('Done lane');
+      expect(harnessApi.forget).toHaveBeenLastCalledWith('done', true);
+      expect(harnessApi.signal).not.toHaveBeenCalled();
+      expect(entry()).toBeNull();
+      expect(inFolders()).toEqual(['Fixing tests']);
+    });
+
+    it('moves a reported one there once its report is seen', async () => {
+      const told = withReport(executor('told', 'Reported lane'), 'done', 'Read me');
+      const before = { ...told, harness: { ...executor('told', '').harness!, attention: told.harness!.attention } };
+      await show([running, before]);
+      expect(inFolders()).toContain('Reported lane');
+      expect(entry()).toBeNull();
+      vi.mocked(harnessApi.list).mockResolvedValue([running, executor('told', 'Reported lane')]);
+      await act(async () => window.dispatchEvent(new Event('focus'))); await flush();
+      expect(inFolders()).toEqual(['Fixing tests']);
+      expect(toggle()?.textContent?.trim()).toBe('Ended executors · 1');
+    });
   });
 
   it('offers no Close session on an ended row that holds no worktree', async () => {

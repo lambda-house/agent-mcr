@@ -3,7 +3,7 @@
 ## What it does
 
 - Agents name a ticket as `MCR-417`, a pull request as `#88`, a GitLab merge request as `!42` and a commit by its hash. With the person's Jira sites and each folder's repository set in Settings → Links, these short forms are links that open the browser (MCR-455).
-- They are links in a hosted terminal, in a session's Conversation view (MCR-506), in the cockpit and on the Board (MCR-457). The Journal's ticket mentions are not built (MCR-458; upstream in mdviewer-mj first).
+- Links work in hosted terminals, Conversation (MCR-506), the cockpit, Live rows (MCR-457) and the Work pane. Journal support awaits MCR-458 in mdviewer-mj.
 - `Rules::resolve` (`reference_links.rs`) and `referenceFor` (`utils/terminalLinks.ts`) are the same function twice. Both run the table in `src-tauri/src/reference_cases.json`: add a case there when you change one.
 
 Owner's decisions (11 Dec 2026):
@@ -52,19 +52,17 @@ A track's `refs`, an item's `ref` and a need's `refs` are agent text that become
 - A click sends ids, the `updated` stamp and an index, never its text or an address. `Cockpit::reference` finds the stored text, and refuses a stale stamp, a withdrawn publish, an answered need or a publisher that is gone. No MCP or agent tool reaches `cockpit_ref`.
 - **The publisher's folder decides** which repository a short form means (for the root part, the Supervisor's), never the folder of whoever looks or of the track's lead. The setting is read with the store unlocked.
 - A written `https://` address and a built one both pass `web_link`. So a repository on http, on a port or on a local host links in the terminal and stays text in the cockpit.
-- An address is `known` at or below a Jira site the setting names, or a project page it names on a host of `PLAIN_HOSTS`. Any other, or a guarded path, gets the stronger warning. `below` compares parsed parts, never text. Known limit: any program of the person's can write the setting, so it can make a site look known.
+- `known`: the page of one issue (`/browse/KEY-N`, any project or query) on a Jira site the setting names, or at or below a project page it names on `PLAIN_HOSTS`. Any other page, or a guarded path, gets the stronger warning. `below` compares parsed parts, never text. Known limit: any program of the person's can write the setting, so it can make a site look known.
 - The "where it goes" question always comes first and says when the agent wrote the address itself. The only agent text it shows is a short form and the publisher's name, both below the host; a written address appears only as the parser's parts.
 - Each question, also for an entry's own link, has its own number (`AskedRefs`), opens once, and opens only while a fresh look-up gives the same link. So a setting rewritten in between opens nothing unseen, and two open questions can't swap addresses.
 - `cockpitOpens` on the page only saves a click that would be refused. It is no check: the service decides.
 
-## On the Board
+## On a Live row
 
-A Live row shows the references of what it asks, its waits and its work (`RowReferences.tsx`); Tickets in Session usage links its keys (`TicketKeys`). The session's own folder decides.
-
-- The Board takes the terminal's rule, not the cockpit's: a plain click opens the link, and only a host outside ASCII is asked about. The same text stood in the session's terminal, where a plain click opens it too.
-- The links sit outside the row's button, so that a click doesn't select the session.
-- `HostedRow` draws no links: it is also the cockpit's lead row, the Journal's and the palette's, where a link would open without the cockpit's question.
-- Accepted risk: a program of the person's that rewrites the setting can send a Board click elsewhere, as it can a terminal's, with the address under the mouse. The cockpit asks first.
+- Profile shows explicit work before usage without transcript access. Mentions start collapsed. Search includes tools.
+- `RowReferences` uses the session folder and matching provider for requests, waits and work. Live shows six distinct destinations outside the selection button. Remaining work stays plain text.
+- As in terminals a click asks only for non-ASCII hosts. A local settings rewrite can redirect it. Hover shows the URL.
+- `HostedRow` stays plain in Journal, palette and cockpit, where direct links would bypass confirmation.
 
 ## Agents
 

@@ -68,6 +68,7 @@ pub const OUTSIDE_AGENTS: &str = "outside-agents";
 pub const DELIVERING_LEAD: &str = "delivering-lead";
 pub const REFERENCE_LINKS: &str = "reference-links";
 pub const ASK_IN_SESSION: &str = "ask-in-session";
+pub const WORK_UNITS: &str = "work-units";
 pub const CONVERSATION_VIEW: &str = "conversation-view";
 
 /// Every feature that is not offered to everyone. A stable feature has no
@@ -77,7 +78,7 @@ pub const FEATURES: &[Feature] = &[
         id: SUPERVISION,
         channel: Channel::Beta,
         label: "Roles and supervision",
-        summary: "Agent roles in a folder's + menu and Settings → Roles, the Supervisor's Cockpit, executors with their worktrees, and each session's board.",
+        summary: "Agent roles in a folder's + menu and Settings → Roles, the Supervisor's Cockpit, executors with their worktrees, and each session's cockpit.",
     },
     Feature {
         id: PLAN_FIRST,
@@ -138,6 +139,12 @@ pub const FEATURES: &[Feature] = &[
         channel: Channel::Beta,
         label: "Ask about a selection",
         summary: "Select lines in an agent's terminal and ask about them: a copy of its conversation, or a new session, answers in a pane beside it.",
+    },
+    Feature {
+        id: WORK_UNITS,
+        channel: Channel::Alpha,
+        label: "Agent Units",
+        summary: "Edit and preview the Claude Feature Delivery preset in Units. A project must opt in and its charter needs your approval.",
     },
     Feature {
         id: CONVERSATION_VIEW,

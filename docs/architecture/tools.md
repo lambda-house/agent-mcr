@@ -88,7 +88,7 @@
 **Rules**
 - The order never depends on state: a session that waits is marked, never moved, and rows in a folder stay in start order (`directorySections`). A start from a section uses the section's own folder, not an executor's subfolder.
 - What the person hides is kept in the app's settings (`LiveListPrefs`), never in the harness store. `folderVisibility` is the one rule for folders.
-- Forgetting an ended session (`forget_ended`) keeps its reports on the Board and its notices in the recipients' inboxes.
+- Forgetting an ended session (`forget_ended`) keeps its reports in Reports and its notices in the recipients' inboxes.
 - A search is the list filtered, with the same rows (`SessionRow.tsx`), never a second layout (MCR-84).
 - In a terminal xterm keeps Alt+Left/Right for itself (not checked again), so Back and Forward (`liveHistory.ts`) need another key there: Cmd+[ and Cmd+] on macOS.
 

@@ -5,7 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import SessionWorkspace, { sessionViews } from './SessionWorkspace';
 import { sessionApi, type Session } from '../utils/sessions';
 import { harnessApi, slackApi, type Hosted } from '../utils/harness';
-import { useFeatures } from '../utils/features';
+import FeaturesSettings from './FeaturesSettings';
+import { featuresApi, useFeatures } from '../utils/features';
 import { useSlack } from './SlackView';
 import { createPlugin, pluginRegistry } from '../plugins';
 import { journal } from '../journal';
@@ -212,7 +213,7 @@ describe('Sessions workspace', () => {
     try {
       await act(async () => root.render(<SessionWorkspace />)); await flush();
       const options = [...document.querySelectorAll('[aria-label="Sessions view"] [class*="segmented__option"]')].map(o => o.textContent?.trim());
-      expect(options).toEqual(['Live', 'Notes', 'Past', 'Integrations Experimental']);
+      expect(options).toEqual(['Live', 'Notes', 'Past']);
       expect(host.querySelector('[data-notes]')).toBeNull();
       await act(async () => button('notes').click()); await flush();
       expect(host.querySelector('[data-notes]')).not.toBeNull();
@@ -226,14 +227,62 @@ describe('Sessions workspace', () => {
   });
 });
 
-describe('the Integrations count', () => {
+describe('the Integrations tab', () => {
   const slack = (on: boolean) => useFeatures.setState({ status: { preset: on ? 'alpha' : 'stable', chosen: true, features: [{ id: 'slack', channel: 'alpha', label: 'Slack', summary: '', on, inUse: false, own: null }] } });
   afterEach(() => useFeatures.setState({ status: null }));
+
+  it('waits for Slack status before replacing a saved selection and returns to Live on disable', async () => {
+    useSessionsView.getState().show('slack');
+    await act(async () => root.render(<SessionWorkspace/>)); await flush();
+    expect(button('integrations')).toBeUndefined();
+    expect(savedView()).toBe('slack');
+    expect(host.textContent).toContain('Waiting for Slack settings');
+    expect(host.querySelector('[data-view="live"]:not([hidden])')).toBeNull();
+    await act(async () => slack(true)); await flush();
+    expect(button('integrations').textContent).toContain('Experimental');
+    expect(host.querySelector('[data-view="slack"]:not([hidden])')).not.toBeNull();
+    await act(async () => slack(false)); await flush();
+    expect(button('integrations')).toBeUndefined();
+    expect(host.querySelector('[data-view="live"]:not([hidden])')).not.toBeNull();
+    expect(savedView()).toBe('live');
+  });
+
+  it('keeps a connected Slack account out of Stable unless explicitly requested', async () => {
+    vi.mocked(slackApi.waiting).mockResolvedValue(0);
+    const connected = (own: boolean | null) => useFeatures.setState({ status: { preset: 'stable', chosen: true, features: [{ id: 'slack', channel: 'alpha', label: 'Slack', summary: '', on: true, inUse: true, own }] } });
+    useSessionsView.getState().show('slack');
+    connected(null);
+    const read = vi.spyOn(featuresApi, 'status').mockResolvedValue(useFeatures.getState().status!);
+    const write = vi.spyOn(featuresApi, 'set').mockImplementation(async () => {
+      connected(true);
+      return useFeatures.getState().status!;
+    });
+    await act(async () => root.render(<><SessionWorkspace/><FeaturesSettings/></>)); await flush();
+    expect(savedView()).toBe('live');
+    expect([...host.querySelectorAll('button')].some(b => b.textContent?.startsWith('Integrations'))).toBe(false);
+    expect(slackApi.waiting).not.toHaveBeenCalled();
+    await act(async () => button('show integrations tab').click()); await flush();
+    expect(write).toHaveBeenCalledWith({ id: 'slack', on: true });
+    read.mockRestore();
+    write.mockRestore();
+    expect(button('show integrations tab')).toBeUndefined();
+    expect(button('integrations')).toBeDefined();
+  });
+
+  it('restores Live when the first response disables Slack', async () => {
+    useSessionsView.getState().show('slack');
+    slack(false);
+    await act(async () => root.render(<SessionWorkspace/>)); await flush();
+    expect(savedView()).toBe('live');
+    expect(button('integrations')).toBeUndefined();
+    expect(slackApi.waiting).not.toHaveBeenCalled();
+  });
 
   it('asks Slack what waits only while Slack is on', async () => {
     vi.mocked(slackApi.waiting).mockResolvedValue(0);
     slack(false);
     await act(async () => root.render(<SessionWorkspace/>)); await flush();
+    expect(button('integrations')).toBeUndefined();
     expect(slackApi.waiting).not.toHaveBeenCalled();
     await act(async () => slack(true)); await flush();
     expect(slackApi.waiting).toHaveBeenCalled();
@@ -249,4 +298,26 @@ describe('the Integrations count', () => {
     await act(async () => useSlack.setState({ waiting: 3 }));
     expect(host.querySelector('.hs-slack-badge')).toBeNull();
   });
+});
+
+it('waits for explicit Units support and returns passively to Live when disabled', async () => {
+  vi.mocked(slackApi.waiting).mockResolvedValue(0);
+  const units = (on: boolean) => useFeatures.setState({ status: { preset: 'alpha', chosen: true, features: [
+    { id: 'work-units', label: 'Agent Units', summary: '', channel: 'alpha', on, own: null, inUse: false },
+  ] } });
+  try {
+    useFeatures.setState({ status: null });
+    useSessionsView.getState().show('units');
+    await act(async () => root.render(<SessionWorkspace/>)); await flush();
+    expect(button('units')).toBeUndefined();
+    expect(savedView()).toBe('units');
+    await act(async () => units(true)); await flush();
+    expect(button('units').textContent).toContain('Experimental');
+    expect(host.querySelector('[data-view="units"]:not([hidden])')).not.toBeNull();
+    await act(async () => units(false)); await flush();
+    expect(button('units')).toBeUndefined();
+    expect(host.querySelector('[data-view="units"]')).toBeNull();
+    expect(savedView()).toBe('live');
+    expect(useSessionsView.getState().passive).toBe(true);
+  } finally { useFeatures.setState({ status: null }); }
 });

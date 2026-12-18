@@ -84,6 +84,8 @@ const ended = (h: Hosted): Hosted => ({ ...h, exit: { code: 0, signal: null, at:
 const later = () => { let release!: () => void; const promise = new Promise<void>(resolve => { release = resolve; }); return { promise, release }; };
 
 /** The app's side: the hold, the sessions, and what reached it */
+let slackEnabled = true;
+const slackStatus = () => ({ preset: 'stable', chosen: true, features: [{ id: 'slack', channel: 'alpha', label: 'Slack', summary: '', on: slackEnabled, inUse: false, own: slackEnabled }] });
 const app = {
   hold: new FakeHold(),
   clock: 1000,
@@ -143,6 +145,8 @@ function backend(cmd: string, args: Record<string, unknown>): unknown {
     }
     case 'harness_resumable': return { sessions: [] };
     case 'agent_workspace': return { enabled: false, entries: [], folders: [], watching: false };
+    case 'features_set': slackEnabled = false; return slackStatus();
+    case 'features_status': return slackStatus();
     case 'session_access': return false;
     case 'memory_status': return { state: 'disconnected', endpoint: '', since: 0, defaultMemory: '', problem: null };
     default: return null;
@@ -254,6 +258,37 @@ afterEach(async () => {
 
 const leftWrites = () => app.writes.filter(w => !w.refused);
 const acked = () => app.acks.filter(a => !a.refused);
+
+describe('Slack disabled while viewing Integrations', () => {
+  afterEach(() => { slackEnabled = true; });
+
+  it.each(['settings', 'window focus'])('keeps the keyboard out of the terminal on %s', async via => {
+    await startOnR1();
+    await showView('slack'); await frame();
+    const pane = host.querySelector('[data-view="slack"]:not([hidden])')!;
+    app.writes = [];
+    if (via === 'settings') {
+      const { useStore } = await import('./store');
+      await act(async () => useStore.getState().setSettingsOpen(true)); await flush();
+      const nav = [...document.querySelectorAll<HTMLElement>('[role="dialog"] button, [role="dialog"] [role="tab"]')].find(b => b.textContent?.trim() === 'Features')!;
+      await act(async () => nav.click()); await flush();
+      const box = document.querySelector<HTMLInputElement>('input[aria-label="Slack"]')!;
+      box.focus();
+      await act(async () => box.click()); await flush(); await frame();
+      expect(document.activeElement).toBe(box);
+    } else {
+      const field = document.createElement('input');
+      pane.appendChild(field); field.focus();
+      slackEnabled = false;
+      await act(async () => comeForward()); await flush(); await frame();
+    }
+    await frame();
+    expect(await shownView()).toBe('live');
+    expect(activeTerminal()).toBeUndefined();
+    await operatorKey('Escape', '\x1b');
+    expect(leftWrites()).toEqual([]);
+  });
+});
 
 for (const [awayName, awayView] of AWAY) describe(`a click on a banner, Live left for ${awayName}`, () => {
   /** Leave Live for the other view: the main window has no other surface */

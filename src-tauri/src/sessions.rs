@@ -14,12 +14,10 @@ pub mod opencode {
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-/// 9 from MCR-47: Claude Code's `attachment`, `api-request-shape` and
-/// `compact_boundary` rows are read (what a session starts with, and the size
-/// a compaction left, MCR-317), and the per-response figures are new, so
-/// every file is read again once. Raise it only when a re-read fixes stored
-/// figures: it re-reads every user's whole history
-pub const PARSER_VERSION: u32 = 9;
+/// 10 separates message mentions from tool output for Profile, including
+/// earlier messages outside the recent event window. Bumping this rebuilds
+/// the stored figures from every transcript once.
+pub const PARSER_VERSION: u32 = 10;
 pub fn digest(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))
 }
@@ -483,6 +481,8 @@ pub struct Session {
     pub models: BTreeMap<String, Usage>,
     pub tools: BTreeMap<String, u64>,
     pub tickets: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    message_tickets: BTreeSet<String>,
     pub memory_refs: BTreeSet<String>,
     #[serde(default)]
     pub skill_observations: BTreeMap<String, BTreeSet<String>>,
@@ -523,6 +523,7 @@ impl Session {
             models: self.models.clone(),
             tools: self.tools.clone(),
             tickets: self.tickets.clone(),
+            message_tickets: BTreeSet::new(),
             memory_refs: self.memory_refs.clone(),
             skill_observations: self.skill_observations.clone(),
             context: self.context.brief(),
@@ -558,7 +559,7 @@ impl Session {
         {
             return;
         }
-        self.references(&text, &tool);
+        self.references(&text, &tool, matches!(kind, "user" | "assistant"));
         self.event_count += 1;
         if self.events.len() == MAX_EVENTS {
             self.events.pop_front();
@@ -575,7 +576,7 @@ impl Session {
         self.pending_events.push(event.clone());
         self.events.push_back(event);
     }
-    fn references(&mut self, text: &str, tool: &Option<String>) {
+    fn references(&mut self, text: &str, tool: &Option<String>, message: bool) {
         for word in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
             if let Some((project, number)) = word.split_once('-') {
                 if ![
@@ -589,6 +590,9 @@ impl Session {
                     && number.bytes().all(|b| b.is_ascii_digit())
                 {
                     self.tickets.insert(word.to_string());
+                    if message {
+                        self.message_tickets.insert(word.to_string());
+                    }
                 }
             }
         }
@@ -613,7 +617,7 @@ impl Session {
                 .or_default()
                 .insert(observation.clone());
         }
-        self.references(&text, &tool);
+        self.references(&text, &tool, false);
         fact.bytes = text.len();
         fact.content_hash = digest(&text);
         fact.model = self.model.clone();
@@ -1984,7 +1988,12 @@ impl Index {
     /// One session's summary with all of its context figures, the per-name
     /// maps a list leaves out included: for the stats pane.
     pub fn stats_of(&self, provider: &str, id: &str) -> Option<Session> {
-        self.files.values().find(|i| i.session.provider == provider && i.session.id == id).map(|i| Session { context: i.session.context.clone(), ..i.session.summary() })
+        self.files.values().find(|i| i.session.provider == provider && i.session.id == id).map(|i| Session {
+            // Profile shows what the speakers mentioned. Search still includes tools.
+            tickets: i.session.message_tickets.clone(),
+            context: i.session.context.clone(),
+            ..i.session.summary()
+        })
     }
 
     pub fn source(&self, provider: &str, id: &str) -> Result<PathBuf, String> {
@@ -2995,6 +3004,21 @@ mod tests {
         assert_eq!(i.session.usage.input, 20);
         assert_eq!(i.session.usage.output, 3);
     }
+    #[test]
+    fn profile_ignores_tool_only_keys_even_after_index_reload() {
+        let mut i = Indexed::new(Path::new("a.jsonl"), "codex");
+        i.session.id = "a".into();
+        i.session.event("", "user", "Check CORE-152".into(), None);
+        i.session.tool_event("", "result", "CORE-163 CORE-206".into(), None, ToolFact::default());
+        i.session.event("", "assistant", "Fixed CORE-206".into(), None);
+        i.session.event("", "memory", "CORE-222".into(), None);
+        let mut index = Index::default();
+        index.files.insert("a.jsonl".into(), serde_json::from_value(serde_json::to_value(i).unwrap()).unwrap());
+        let stats = index.stats_of("codex", "a").unwrap();
+        assert_eq!(stats.tickets.into_iter().collect::<Vec<_>>(), ["CORE-152", "CORE-206"]);
+        assert_eq!(index.summary_of("codex", "a").unwrap().tickets.len(), 4);
+    }
+
     #[test]
     fn task_titles_survive_reminders_and_standard_names_are_not_tickets() {
         let mut i = Indexed::new(Path::new("a.jsonl"), "codex");

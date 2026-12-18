@@ -167,7 +167,7 @@ it('leaves an ended session that holds a checkout, and says how many and why', a
   });
   await act(async () => root.render(<HarnessSettingsSection/>)); await flush();
   const cleanup = () => [...host.querySelectorAll('button')].find(b => b.textContent?.startsWith('Forget ended sessions'));
-  const note = '1 ended session was not forgotten, because it holds a checkout: close it in Live.';
+  const note = '1 ended session was not forgotten, because it holds a checkout: close it in Live. An executor may stand under Ended executors there.';
   expect(cleanup()?.textContent).toBe('Forget ended sessions · 2');
   expect(host.textContent).not.toContain(note);
   await act(async () => cleanup()!.click()); await flush();

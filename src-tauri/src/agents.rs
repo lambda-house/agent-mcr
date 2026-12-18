@@ -870,6 +870,11 @@ pub trait Adapter: Sync {
     fn files(&self, _exe: &str, _supervisor: bool, _memory: bool) -> Vec<(String, String)> {
         Vec::new()
     }
+    /// A role-specific replacement for the shared settings file. Keep the
+    /// same directory so the file-tool guard still covers all launch files.
+    fn role_settings(&self, _exe: &str, _supervisor: bool, _memory: bool, _inventory: &crate::profiles::Inventory) -> Option<serde_json::Value> {
+        None
+    }
     /// The two of its files a launch names on its command line, as `files`
     /// names them: the one with the hooks (`Launch::settings`) and the one
     /// with the MCP servers (`Launch::mcp`). Empty for an agent with neither
@@ -1039,6 +1044,14 @@ pub const CODEX_HOOKS: [&str; 4] = ["SessionStart", "UserPromptSubmit", "Permiss
 /// Command Center" (codex-cli 0.172, MCR-179).
 pub const COMMAND_CENTER_NOTE: &str = "Codex asks to trust this folder: 1 starts this session's task. 2 opens Codex's Agent command center, where Enter opens another task here instead.";
 
+// A launch default, never a permission ceiling. Adding this list to the
+// profile itself would restrict delegated agents, including other adapters.
+const CLAUDE_STARTUP_TOOLS: &[&str] = &[
+    "Read", "Bash", "Edit", "Write", "ToolSearch", "AskUserQuestion",
+    "TaskCreate", "TaskGet", "TaskList", "TaskUpdate", "TaskStop", "SendMessage",
+    "TodoWrite", "Skill", "Agent", "EnterPlanMode", crate::harness::PLAN_TOOL,
+];
+
 /// Claude Code: hooks from its first moment, its conversation named at
 /// launch, the one agent that asks before `terminal_write` (MCR-76).
 /// Profiles: `--model`, `--fallback-model`, `--effort`, `--permission-mode`,
@@ -1048,6 +1061,7 @@ pub const COMMAND_CENTER_NOTE: &str = "Codex asks to trust this folder: 1 starts
 /// (MCR-414), delivery leads (MCR-143) and the servers the operator names for
 /// auto-mode roots (MCR-25).
 pub static CLAUDE_ENVELOPE: Envelope = Envelope {
+    inventory: true,
     id: "claude",
     label: "Claude Code",
     command: "claude --permission-mode acceptEdits",
@@ -1085,6 +1099,7 @@ pub static CLAUDE_ENVELOPE: Envelope = Envelope {
 /// fallback model and no tool lists: Codex has no flag for them. Its
 /// workspace-write sandbox writes `TMPDIR` (MCR-243, `session_tmp`)
 pub static CODEX_ENVELOPE: Envelope = Envelope {
+    inventory: false,
     id: "codex",
     label: "Codex",
     command: "codex --sandbox workspace-write --ask-for-approval on-request",
@@ -1128,6 +1143,7 @@ pub static CODEX_ENVELOPE: Envelope = Envelope {
 /// classifier approves commands, is its Auto rung, refused until D18a, and
 /// `yolo` is never a rung. No only list: its tool names are its own
 pub static QWEN_ENVELOPE: Envelope = Envelope {
+    inventory: false,
     id: "qwen",
     label: "Qwen Code",
     command: "qwen --approval-mode auto-edit",
@@ -1164,6 +1180,7 @@ pub static QWEN_ENVELOPE: Envelope = Envelope {
 
 /// A plain terminal: whatever the person runs in it
 pub static SHELL_ENVELOPE: Envelope = Envelope {
+    inventory: false,
     id: "shell",
     label: "Terminal",
     command: "",
@@ -1395,6 +1412,19 @@ impl Adapter for Claude {
         let mut files = vec![(hooks.to_string(), pretty(claude_settings(exe, supervisor, memory))), (mcp.to_string(), pretty(claude_mcp(exe, supervisor, memory)))];
         files.extend(claude_plugin().into_iter().map(|(name, content)| (format!("claude-plugin/{name}"), content)));
         files
+    }
+    fn role_settings(&self, exe: &str, supervisor: bool, memory: bool, inventory: &crate::profiles::Inventory) -> Option<serde_json::Value> {
+        if inventory.skills_off.is_empty() && inventory.plugins_off.is_empty() {
+            return None;
+        }
+        let mut settings = claude_settings(exe, supervisor, memory);
+        for skill in &inventory.skills_off {
+            settings["skillOverrides"][skill] = "off".into();
+        }
+        for plugin in &inventory.plugins_off {
+            settings["enabledPlugins"][plugin] = false.into();
+        }
+        Some(settings)
     }
     fn delivers_unasked(&self, p: &crate::profiles::AgentProfile) -> bool {
         p.delivers()
@@ -1629,18 +1659,30 @@ impl Claude {
     /// (`config_guard`)
     fn profile_launch_words(&self, p: &crate::profiles::AgentProfile, mode: &str, cmd_exe: bool, guard: &[String]) -> Vec<String> {
         let mut w = vec!["--permission-mode".into(), mode.into()];
+        if p.context.inventory.harness_mcp_only {
+            w.push("--strict-mcp-config".into());
+        }
+        if p.context.inventory.disable_skills {
+            w.push("--disable-slash-commands".into());
+        }
         let i = &p.inference;
         for (flag, value) in [("--model", &i.model), ("--fallback-model", &i.fallback_model), ("--effort", &i.effort)] {
             if let Some(v) = value {
                 w.extend([flag.to_string(), v.clone()]);
             }
         }
+        w.push("--tools".into());
         if let Some(only) = &p.tools.only {
-            w.push("--tools".into());
             if only.is_empty() {
                 w.push(String::new());
             }
             w.extend(only.iter().cloned());
+        } else {
+            w.extend(CLAUDE_STARTUP_TOOLS.iter().copied().map(String::from));
+            if cmd_exe {
+                // PowerShell can be the only shell on Windows without Git Bash.
+                w.extend(["PowerShell", "Glob", "Grep"].map(String::from));
+            }
         }
         let delivers = p.delivers();
         if delivers || !p.tools.deny.is_empty() || !guard.is_empty() {
@@ -1709,7 +1751,8 @@ impl Claude {
             words.push("--allowedTools".into());
         }
         words.extend(Self::harness_rules(l));
-        if l.claude_uses_auto() {
+        // A server absent from the strict config must not get an auto grant.
+        if l.claude_uses_auto() && !l.agent.is_some_and(|p| p.context.inventory.harness_mcp_only) {
             words.extend(l.allowed_servers.iter().map(|server| format!("mcp__{server}")));
         }
         Ok(words)
@@ -4175,6 +4218,81 @@ mod tests {
         assert!(with_host_os("windows", || launch_path(&dir.join("settings.json"), adapter("claude"))).is_ok());
     }
 
+    #[test]
+    fn claude_defaults_to_compact_tools_and_respects_explicit_lists() {
+        let mut p = full_claude();
+        p.permissions.mode = Some("acceptEdits".into());
+        for (only, expected) in [
+            (None, CLAUDE_STARTUP_TOOLS),
+            (Some(vec!["default".into()]), &["default"][..]),
+            (Some(vec!["Read".into()]), &["Read"][..]),
+            (Some(vec![]), &[""][..]),
+        ] {
+            p.tools.only = only;
+            let l = Launch { profile: "claude", agent: Some(&p), settings: "/cfg/hooks.json", mcp: "/cfg/mcp.json", ..Default::default() };
+            for words in [shell_words(&command_line(&l).unwrap()), windows_args(&l).unwrap()] {
+                let start = words.iter().position(|w| w == "--tools").unwrap() + 1;
+                let tools: Vec<_> = words[start..].iter().take_while(|w| !w.starts_with("--")).map(String::as_str).collect();
+                if p.tools.only.is_none() && words[0] != "exec" {
+                    assert_eq!(tools, [expected, &["PowerShell", "Glob", "Grep"]].concat());
+                } else {
+                    assert_eq!(tools, expected);
+                }
+                assert!(!words.iter().any(|w| w == "--strict-mcp-config" || w == "--disable-slash-commands"));
+            }
+        }
+        for tool in ["ToolSearch", "Skill", "Agent", "Read", "Bash", "Edit", "Write", "AskUserQuestion", "ExitPlanMode"] {
+            assert!(CLAUDE_STARTUP_TOOLS.contains(&tool));
+        }
+    }
+
+    #[test]
+    fn claude_inventory_changes_discovery_without_granting_external_servers() {
+        let mut p = full_claude();
+        p.permissions.mode = Some("acceptEdits".into());
+        let servers = vec!["external".to_string()];
+        for restricted in [false, true] {
+            p.context.inventory.harness_mcp_only = restricted;
+            p.context.inventory.disable_skills = restricted;
+            let l = Launch {
+                profile: "claude",
+                agent: Some(&p),
+                auto_root: Some("/work"),
+                allowed_servers: &servers,
+                memory: true,
+                settings: "/cfg/hooks.json",
+                mcp: "/cfg/mcp.json",
+                plugin: "/cfg/role",
+                ..Default::default()
+            };
+            assert!(l.claude_uses_auto());
+            for words in [shell_words(&command_line(&l).unwrap()), windows_args(&l).unwrap()] {
+                for flag in ["--strict-mcp-config", "--disable-slash-commands"] {
+                    assert_eq!(words.iter().any(|w| w == flag), restricted);
+                }
+                assert_eq!(words.iter().any(|w| w == "mcp__external"), !restricted);
+                for required in ["--tools", "Read", "--mcp-config", "/cfg/mcp.json", "--plugin-dir", "--settings", "mcp__mcr", "mcp__mcr-memory"] {
+                    assert!(words.iter().any(|w| w == required), "{required} in {words:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn claude_inventory_preserves_hooks_and_supervisor_permissions() {
+        let mut inventory = crate::profiles::Inventory::default();
+        assert!(Claude.role_settings("/x", false, false, &inventory).is_none());
+        inventory.skills_off = vec!["old".into()];
+        inventory.plugins_off = vec!["unused@market".into()];
+        for (supervisor, memory) in [(true, true), (false, false)] {
+            let mut settings = Claude.role_settings("/x", supervisor, memory, &inventory).unwrap();
+            let map = settings.as_object_mut().unwrap();
+            assert_eq!(map.remove("skillOverrides"), Some(json!({"old":"off"})));
+            assert_eq!(map.remove("enabledPlugins"), Some(json!({"unused@market":false})));
+            assert_eq!(settings, claude_settings("/x", supervisor, memory));
+        }
+    }
+
     /// MCR-414: every Claude launch, whatever its profile, mode or root,
     /// allows the harness tools on its command line, and the memory server
     /// exactly while memory is on. Never the Supervisor's tools: its
@@ -4194,6 +4312,15 @@ mod tests {
                 let win = windows_args(&l).unwrap();
                 for words in [&unix[..], &win[..]] {
                     let what = format!("{:?} root {root:?} plan {plan_first} memory {memory}: {words:?}", agent.map(|p| &p.id));
+                    let start = words.iter().position(|w| w == "--tools").unwrap() + 1;
+                    assert_eq!(&words[start..start + CLAUDE_STARTUP_TOOLS.len()], CLAUDE_STARTUP_TOOLS, "{what}");
+                    let rest = &words[start + CLAUDE_STARTUP_TOOLS.len()..];
+                    if words[0] == "exec" {
+                        assert!(rest[0].starts_with("--"), "{what}");
+                    } else {
+                        assert_eq!(&rest[..3], ["PowerShell", "Glob", "Grep"], "{what}");
+                        assert!(rest[3].starts_with("--"), "{what}");
+                    }
                     assert_eq!(words.iter().filter(|w| *w == "--allowedTools").count(), 1, "{what}");
                     let at = words.iter().position(|w| w == "--allowedTools").unwrap();
                     let allowed: Vec<&str> = words[at + 1..].iter().take_while(|w| !w.starts_with("--")).map(String::as_str).collect();
@@ -4298,7 +4425,8 @@ mod tests {
         // A bare launch is its adapter's bare profile with the harness rules
         // (MCR-414) and the guard (MCR-407)
         let bare = with_host_os("macos", || command_line(&Launch { profile: "claude", settings: "/cfg/s", ..Default::default() })).unwrap();
-        assert!(bare.starts_with("exec claude '--permission-mode' 'acceptEdits' '--disallowedTools' 'Edit(//cfg/**)' '--allowedTools' 'mcp__mcr' --settings"), "{bare}");
+        assert!(bare.starts_with("exec claude '--permission-mode' 'acceptEdits' '--tools'"), "{bare}");
+        assert!(bare.contains("'--disallowedTools' 'Edit(//cfg/**)' '--allowedTools' 'mcp__mcr' --settings"), "{bare}");
         assert_eq!(&windows_args(&Launch { profile: "codex", exe: "/x", ..Default::default() }).unwrap()[1..5], ["--sandbox", "workspace-write", "--ask-for-approval", "on-request"]);
     }
 

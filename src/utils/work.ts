@@ -1,7 +1,11 @@
+import type { Hosted } from './harness';
+import { referenceFor, type ReferenceRules } from './terminalLinks';
+
 // The Work pane's data (MCR-426): a work-graph project of teob memory as the
 // service reads it (`work.rs`), and how the pane groups it. Everything here
 // came from memory: text to show, never a command, a link or a click, except a
-// `jira:KEY` label whose key passes `jiraKey`: `jiraUrl` makes its one link.
+// `jira:KEY` label whose key passes `jiraKey`: `jiraUrl` makes its one link,
+// on the site the person's setting names for that key.
 
 /** An item as a row shows it: never its body (the service leaves it out) */
 export interface WorkRow {
@@ -70,6 +74,7 @@ export interface WorkSession { session: string; name: string }
 export interface WorkBound {
   last?: WorkSession & { verb: string; at: number };
   named?: WorkSession[];
+  linked?: WorkSession[];
 }
 
 /** A session as a row names it: its name, else its id */
@@ -81,6 +86,7 @@ export function boundText(b: WorkBound | undefined, ago: (at: number) => string)
   const parts: string[] = [];
   if (b.last) parts.push(`last call here: ${sessionName(b.last)}, ${b.last.verb}, ${ago(b.last.at)}`);
   if (b.named?.length) parts.push(`assigned to ${b.named.map(sessionName).join(', ')}`);
+  if (b.linked?.length) parts.push(`linked by ${b.linked.map(sessionName).join(', ')}`);
   return parts.join(' · ');
 }
 
@@ -146,8 +152,6 @@ export function waitsFor(why: WorkWhy): string {
  * of a label goes into the link.
  */
 export const JIRA_KEY = /^[A-Z][A-Z0-9]{1,9}-[0-9]{1,7}$/;
-/** The fixed Jira site; a link is this and a key that passes `JIRA_KEY`, never anything memory wrote */
-export const JIRA_BROWSE = 'https://teob.atlassian.net/browse/';
 
 /** The Jira key of a row's first `jira:KEY` label that is a key, if any */
 export function jiraKey(labels: readonly string[]): string | undefined {
@@ -161,10 +165,14 @@ export function jiraKey(labels: readonly string[]): string | undefined {
 /** The first `jira:` label, whatever it holds: shown as text when it is no key */
 export const jiraLabel = (labels: readonly string[]) => labels.find(l => l.startsWith('jira:'));
 
-/** The one link a row may have: the fixed Jira site and its strict key, else none */
-export function jiraUrl(labels: readonly string[]): string | undefined {
+/**
+ * The one link a row may have: its strict key on the Jira site that Settings →
+ * Links names for the key's project (MCR-25), built by the terminal's resolver.
+ * No site, no link: the app knows none of its own accord.
+ */
+export function jiraUrl(labels: readonly string[], rules: ReferenceRules | null): string | undefined {
   const key = jiraKey(labels);
-  return key ? JIRA_BROWSE + key : undefined;
+  return (key && rules && referenceFor(key, rules)) || undefined;
 }
 
 /**
@@ -198,4 +206,28 @@ export function keptChoice(): WorkChoice {
 
 export function keepChoice(choice: WorkChoice): void {
   try { localStorage.setItem(CHOICE_KEY, JSON.stringify(choice)); } catch { /* kept for this window only */ }
+}
+
+/** Keep both sources, displaying an overlapping identity once. */
+export function explicitWork(session: Hosted) {
+  const assigned = new Set(session.harness?.refs);
+  const linked = new Set(session.harness?.selfLinks?.map(l => l.key));
+  return [...new Set([...assigned, ...linked])].map(key => ({
+    key,
+    text: key.startsWith('jira:') ? key.slice(5) : key,
+    group: key.startsWith('jira:') ? 'Tickets' : key.includes(':') ? 'Changes' : 'Work',
+    source: assigned.has(key) ? linked.has(key) ? 'Assigned and self-linked' : 'Assigned' : 'Self-linked',
+  }));
+}
+
+/** A qualified change must match the configured provider too. Never pass
+ * an unqualified work id or an address through as a terminal reference. */
+export function workUrl(key: string, rules: ReferenceRules | null) {
+  if (!rules) return null;
+  if (key.startsWith('jira:')) return jiraUrl([key], rules) ?? null;
+  const kind = rules.repo?.kind;
+  if (!kind || !key.startsWith(kind + ':')) return null;
+  const token = key.slice(kind.length + 1);
+  if (!token.includes('/') || !token.includes(kind === 'github' ? '#' : '!')) return null;
+  return referenceFor(token, rules);
 }

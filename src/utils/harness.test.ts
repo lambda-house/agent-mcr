@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { normalizeLiveList } from '../store';
-import { agentProfileLabel, agentProfileTitle, launchProfile, canRestart, endedLinks, sessionResolver, canUnlockStore, clearableHold, DEFAULT_LIVE_LIST, folderVisibility, temporaryFolder, type DirSection, gist, heldNote, hostedLabel, hostedState, pastedImage, needLinks, pointerMatcher, pointerSpans, programHint, runningFor, secretStoreName, sessionLinks, sessionReference, sessionSummary, stateMark, shellQuote, showHostedRow, type Hosted, relationRows, executorsBelow, branchRequest, keptWorktreeNote, heldCheckout, heldCheckoutNote, heldCheckoutsNote, supervisorChoices, reportGroups, type Report, directorySections, pathBelow, subfolderTag, type Resumable, unframe, frameStart, frameReplay } from './harness';
+import { agentProfileLabel, agentProfileTitle, launchProfile, canRestart, endedLinks, sessionResolver, canUnlockStore, clearableHold, DEFAULT_LIVE_LIST, folderVisibility, temporaryFolder, type DirSection, gist, heldNote, hostedLabel, hostedState, pastedImage, needLinks, pointerMatcher, pointerSpans, programHint, runningFor, secretStoreName, sessionLinks, sessionReference, sessionSummary, stateMark, shellQuote, showHostedRow, endedExecutor, type Hosted, relationRows, executorsBelow, branchRequest, keptWorktreeNote, heldCheckout, heldCheckoutNote, heldCheckoutsNote, supervisorChoices, reportGroups, type Report, directorySections, pathBelow, subfolderTag, type Resumable, unframe, frameStart, frameReplay } from './harness';
 
 const hosted = (over: Partial<Hosted> = {}): Hosted => ({ id: 'a', pid: 1, argv: ['/bin/zsh', '-l', '-i', '-c', 'exec codex'], cwd: '/w', started: 0, cols: 80, rows: 24, title: '', lastOutput: 0, exit: null, meta: {}, ...over });
 
@@ -21,6 +21,40 @@ it('shows running rows and applies the ended-row grace from the exit time', () =
   const holding = { name: '', profile: 'claude', state: 'exited' as const, since: 1, precise: true, agentSession: null, lastMessage: null, attention: null, worktree: { path: '/w/wt/lane' } };
   expect(showHostedRow({ ...ended, harness: holding }, 1000)).toBe(true);
   expect(showHostedRow({ ...ended, harness: { ...holding, worktree: undefined } }, 1000)).toBe(false);
+});
+
+describe('an ended executor kept for its worktree (MCR-600)', () => {
+  const harness = { name: '', profile: 'claude', state: 'exited' as const, since: 1, precise: true, agentSession: null, lastMessage: null, attention: null, supervisor: 'lead', createdBy: 'lead', worktree: { path: '/w/wt/lane' } };
+  const exit = (code: number, signal: string | null = null) => ({ code, signal, at: 1000 });
+  const executor = (over: Partial<Hosted> = {}, tracked: Partial<typeof harness> | object = {}) => hosted({ exit: exit(0), harness: { ...harness, ...tracked }, ...over });
+
+  it.each([
+    ['left with 0', exit(0)], ['hung up by executor_end, macOS', exit(1, 'Hangup: 1')], ['hung up, Linux', exit(1, 'Hangup')], ['caught the hangup', exit(129)],
+  ])('moves out of the folders when it %s', (_, how) => {
+    expect(endedExecutor(executor({ exit: how }))).toBe(true);
+    expect(showHostedRow(executor({ exit: how }), 1000)).toBe(false);
+  });
+
+  it.each([
+    ['it runs', executor({ exit: null }, { state: 'idle' })],
+    ['it failed', executor({ exit: exit(1) })],
+    ['its agent was not found', executor({ exit: exit(127), missingAgent: 'claude' })],
+    ['it was killed', executor({ exit: exit(1, 'Killed: 9') })],
+    ['it has an open done report', executor({}, { attention: { kind: 'notification', report: 'done', text: 'Built', since: 5 } })],
+    ['it has an open question', executor({}, { attention: { kind: 'assessment', report: 'needs_human', text: 'Which?', since: 5 } })],
+    ['the person started it', executor({}, { createdBy: null, supervisor: null })],
+    ['the person started it and connected it to a supervisor', executor({}, { createdBy: null })],
+    ['an earlier service does not say who started it', executor({}, { createdBy: undefined })],
+  ])('keeps its row when %s', (_, h) => {
+    expect(endedExecutor(h)).toBe(false);
+    expect(showHostedRow(h, 1000)).toBe(true);
+  });
+
+  it('stays an ended executor when its supervisor is gone, and is none without a worktree', () => {
+    expect(endedExecutor(executor({}, { supervisor: null }))).toBe(true);
+    const released = executor({}, { worktree: undefined });
+    expect([endedExecutor(released), showHostedRow(released, 1000)]).toEqual([false, false]);
+  });
 });
 
 function transfer(items: { kind: string; type: string }[]): DataTransfer {
@@ -743,13 +777,14 @@ describe('a session on a branch (MCR-233)', () => {
     expect(heldCheckout({ checkout: '/w/wt/lane' })).toBe('/w/wt/lane');
     expect(heldCheckoutNote({ checkout: '/w/wt/lane' }))
       .toBe('The session ended and stays in the list, because it holds the worktree /w/wt/lane. Close session (its row\'s menu) checks the worktree and removes it when nothing in it would be lost.');
+    expect(heldCheckoutNote({ checkout: '/w/wt/lane' }, true)).toContain('stays under Ended executors, because it holds the worktree /w/wt/lane.');
     // A forgotten session, a closed one, and an answer of an earlier service hold nothing
     for (const none of [{}, null, undefined, { worktree: { status: 'removed' as const, path: '/w/wt/lane', bytesFreed: 1 } }]) {
       expect(heldCheckout(none)).toBe('');
       expect(heldCheckoutNote(none)).toBe('');
     }
     expect(heldCheckoutsNote(0)).toBe('');
-    expect(heldCheckoutsNote(1)).toBe('1 ended session was not forgotten, because it holds a checkout: close it in Live.');
-    expect(heldCheckoutsNote(3)).toBe('3 ended sessions were not forgotten, because each holds a checkout: close them in Live.');
+    expect(heldCheckoutsNote(1)).toBe('1 ended session was not forgotten, because it holds a checkout: close it in Live. An executor may stand under Ended executors there.');
+    expect(heldCheckoutsNote(3)).toBe('3 ended sessions were not forgotten, because each holds a checkout: close them in Live. An executor may stand under Ended executors there.');
   });
 });

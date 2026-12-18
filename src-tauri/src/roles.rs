@@ -3,8 +3,9 @@
 //! Every agent role is an entry of one file, `<config dir>/roles.yaml`, which
 //! the person edits in Settings → Roles or by hand. Only the Supervisor is
 //! fixed: a file without it, or one that cannot be read, leaves the compiled
-//! Supervisor in use. The other roles are seeded from `roles-seed.yaml` (the
-//! nine built-in profiles of the builds before) and are ordinary entries.
+//! Supervisor in use. The other roles are seeded from `roles-seed.yaml` and
+//! are ordinary entries. The seed is for everyone who installs the app: it
+//! names no skill, server, reservation or host of ours (MCR-25).
 //!
 //! A role is expanded into an `AgentProfile` with the id `<rules>@<name>` and
 //! goes through `profiles::check` like any profile: the file is read as it
@@ -13,7 +14,7 @@
 //! agent or supervisor tool does.
 
 use crate::agents::Facts;
-use crate::profiles::{self, AgentProfile, Context, Contract, DoneField, Inference, Limits, Mcp, Permissions, Push, Role, Tools, Worktree};
+use crate::profiles::{self, AgentProfile, Context, Contract, DoneField, Inference, Inventory, Limits, Mcp, Permissions, Push, Role, Tools, Worktree};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -22,6 +23,11 @@ use std::path::Path;
 pub const FILE: &str = "roles.yaml";
 /// What the file holds when there is none yet
 pub const SEED: &str = include_str!("roles-seed.yaml");
+/// The seed of the builds before MCR-25, as a person may have saved it: with
+/// our skills, servers and reservations and the SRE role. Saved roles are the
+/// person's own, so they must go on working as they are
+#[cfg(test)]
+pub const SAVED_BEFORE: &str = include_str!("roles-saved-before.yaml");
 /// The one role every file has
 pub const SUPERVISOR: &str = "supervisor";
 
@@ -34,7 +40,8 @@ const MAX_SKILL_TEXT: usize = 64 * 1024;
 
 /// The ids of the built-in profiles before roles, and the seeded role each
 /// became: a session, a guide or a supervisor that names an old id still
-/// finds the role, for as long as the file has a role of that name
+/// finds the role, for as long as the file has a role of that name. The seed
+/// has no `sre` since MCR-25; a saved file may
 pub const OLD_IDS: [(&str, &str); 9] = [
     ("supervisor@claude-opus", "supervisor"),
     ("lead@claude-opus", "lead"),
@@ -147,6 +154,8 @@ pub struct RoleDef {
     pub permissions: RolePermissions,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp: Vec<String>,
+    #[serde(default, skip_serializing_if = "Inventory::is_empty")]
+    pub inventory: Inventory,
     #[serde(default)]
     pub contract: RoleContract,
     #[serde(default)]
@@ -260,7 +269,7 @@ pub fn expand(name: &str, r: &RoleDef) -> Result<AgentProfile, String> {
         // cannot make the role fail its check either; the file keeps it, the screen says so (review r12)
         permissions: Permissions { mode: r.permissions.mode.clone(), start: r.permissions.plan_first.then(|| "plan".to_string()).filter(|_| role != Role::Supervisor), push: r.permissions.push, worktree: r.permissions.worktree },
         tools: Tools { deny, only: r.permissions.only.clone() },
-        context: Context { skills: r.skills.clone(), mcp: Mcp { require: r.mcp.clone() } },
+        context: Context { skills: r.skills.clone(), mcp: Mcp { require: r.mcp.clone() }, inventory: r.inventory.clone() },
         contract: Contract { done: r.contract.done.clone(), report_status_every_min: r.contract.report_status_every_min, owner_words: r.contract.owner_words.clone(), independent: role == Role::Validator },
         limits: r.limits.clone(),
     };
@@ -463,7 +472,7 @@ pub fn agents() -> Vec<serde_json::Value> {
                 "id": a.id(), "label": a.profile().label,
                 "supervises": a.can_supervise(), "takesTasks": level >= profiles::Level::C2,
                 "model": can.model, "fallbackModel": can.fallback_model, "efforts": can.efforts, "modes": a.envelope().surface.rungs.iter().filter(|(_, r)| *r < crate::agents::envelope::Rung::Auto).map(|(w, _)| *w).collect::<Vec<_>>(), "rungs": a.envelope().surface.rungs.iter().filter(|(_, r)| *r < crate::agents::envelope::Rung::Auto).map(|(w, r)| (w.to_string(), serde_json::json!(r))).collect::<serde_json::Map<_, _>>(), "bareMode": a.envelope().surface.bare_word(), "modeOptional": a.envelope().surface.mode_optional, "editAsks": edit_asks(a), "guard": a.envelope().surface.guard, "tools": a.envelope().surface.tools.deny, "toolsOnly": a.envelope().surface.tools.only, "planFirst": can.plan_first,
-                "inference": a.envelope().inference,
+                "inference": a.envelope().inference, "inventory": a.envelope().inventory,
             })
         })
         .collect()
@@ -556,21 +565,89 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_seed_holds_the_nine_built_ins_and_each_passes_the_check() {
+    fn the_seed_holds_the_built_ins_but_sre_and_each_passes_the_check() {
         let file = parse(SEED).unwrap();
         let (ok, faults) = expand_all(&file);
         assert!(faults.is_empty(), "{faults:?}");
-        assert_eq!(ok.len(), 9);
-        for (old, name) in OLD_IDS {
+        assert_eq!(ok.len(), 8);
+        for (old, name) in OLD_IDS.into_iter().filter(|(_, name)| *name != "sre") {
             let p = ok.iter().find(|p| p.id.ends_with(&format!("@{name}"))).unwrap_or_else(|| panic!("{name}"));
             assert_eq!(p.role.as_str(), old.split('@').next().unwrap(), "{name}");
         }
     }
 
+    /// MCR-25: who installs the app gets roles that work on any computer. No
+    /// shipped default, the compiled Supervisor included, names a skill, a
+    /// server, a reservation, a host or a tool of ours
     #[test]
-    fn a_seeded_role_is_what_its_built_in_profile_was() {
+    fn no_shipped_default_names_a_thing_of_ours() {
         let file = parse(SEED).unwrap();
+        assert!(file.skills.is_empty(), "the seed writes no skill");
+        let (mut shipped, faults) = expand_all(&file);
+        assert!(faults.is_empty(), "{faults:?}");
+        shipped.push(profiles::parse(profiles::SUPERVISOR_FALLBACK, profiles::Origin::Builtin).unwrap());
+        for p in &shipped {
+            assert_eq!(p.context, Context::default(), "{}: a skill or server it expects", p.id);
+            assert!(p.limits.reservations.is_empty(), "{}: a reservation", p.id);
+            assert!(p.contract.owner_words.is_empty(), "{}: owner words of its own", p.id);
+            assert_eq!(p.inference.endpoint, None, "{}: an endpoint", p.id);
+            assert_eq!(p.definition, "", "{}: a definition", p.id);
+            // A rule names the agent's own edit tools or is of a set the harness holds, never a tool of ours
+            let held = |r: &str| ["Edit", "Write"].contains(&r) || profiles::FORCE_PUSH_DENIES.contains(&r) || profiles::NO_DELIVERY_DENIES.contains(&r);
+            assert!(p.tools.deny.iter().all(|r| held(r)) && p.tools.only.is_none(), "{}: {:?}", p.id, p.tools);
+        }
+        // Nor in a label, a summary or a comment, which the YAML view shows
+        for (file, text) in [("roles-seed.yaml", SEED), ("the compiled Supervisor", profiles::SUPERVISOR_FALLBACK)] {
+            let text = text.to_lowercase();
+            for ours in ["main-line", "discovered-work", "close-out", "mac-gate", "mermaid", "atlassian", "jira", "kubernetes", "kubectl", "sops", "teob", "lambda", "pragmasoft", "timur", "/users/", "://", ".local", "sre"] {
+                assert!(!text.contains(ours), "{file} names {ours:?}");
+            }
+        }
+    }
+
+    /// MCR-25: the seed changed, the saved file did not. Every role in it is
+    /// still offered, with what the person kept there, and reading it writes nothing
+    #[test]
+    fn roles_saved_before_the_seed_changed_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        save(dir.path(), SAVED_BEFORE).unwrap();
+        let loaded = profiles::load(dir.path());
+        assert!(loaded.invalid.is_empty(), "{:?}", loaded.invalid);
+        assert_eq!(loaded.profiles.len(), OLD_IDS.len());
         for (old, name) in OLD_IDS {
+            let p = &loaded.get(old).unwrap_or_else(|| panic!("{old}")).profile;
+            assert!(p.id.ends_with(&format!("@{name}")), "{old}: {}", p.id);
+        }
+        let of = |id: &str| loaded.get(id).unwrap().profile.clone();
+        assert_eq!(profiles::supervisor(dir.path()).unwrap().profile, of("supervisor@supervisor"));
+        assert_eq!(of("supervisor@supervisor").context, Context { skills: vec!["main-line".into(), "discovered-work".into(), "close-out".into()], mcp: Mcp { require: vec!["atlassian".into()] }, inventory: Inventory::default() });
+        assert_eq!(of("implementer@implementer").limits.reservations, ["mac-gate", "mermaid"]);
+        let sre = of("sre@sre");
+        assert_eq!((sre.role, sre.context.mcp.require, sre.contract.owner_words), (Role::Sre, vec!["kubernetes".to_string()], vec!["restart".to_string(), "scale".to_string()]));
+        assert!(profiles::picker(dir.path()).iter().any(|p| p["id"] == "sre@sre"), "the start menu offers it");
+        assert_eq!(std::fs::read_to_string(dir.path().join(FILE)).unwrap(), SAVED_BEFORE);
+    }
+
+    /// MCR-25: without a saved file the SRE role is gone, and said to be. A
+    /// session started with it before the update restarts from its pin
+    #[test]
+    fn without_saved_roles_an_sre_session_keeps_its_pinned_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        save(dir.path(), SAVED_BEFORE).unwrap();
+        let sre = profiles::choose(dir.path(), "sre@claude-sonnet").unwrap();
+        profiles::pin(dir.path(), &sre).unwrap();
+        std::fs::remove_file(dir.path().join(FILE)).unwrap();
+        for id in ["sre@sre", "sre@claude-sonnet"] {
+            let error = profiles::choose(dir.path(), id).unwrap_err();
+            assert!(error.contains(id) && error.contains("profiles_list"), "{error}");
+        }
+        assert_eq!(profiles::pinned(dir.path(), &sre.reference()).unwrap().profile, sre.profile);
+    }
+
+    #[test]
+    fn a_seeded_role_is_what_its_built_in_profile_is() {
+        let file = parse(SEED).unwrap();
+        for (old, name) in OLD_IDS.into_iter().filter(|(_, name)| *name != "sre") {
             let file_name = format!("{}.toml", old.replace('@', "-"));
             let built_in = profiles::built_in_text(&file_name).unwrap_or_else(|| panic!("{file_name}"));
             let was = profiles::parse(built_in, profiles::Origin::Builtin).unwrap();
@@ -648,9 +725,9 @@ mod tests {
         let mut r = file.roles["lead"].clone();
         r.permissions.deny_sets.clear();
         assert!(expand("lead", &r).unwrap_err().starts_with("permissions.deny:"));
-        let mut r = file.roles["sre"].clone();
+        let mut r = file.roles["validator-claude"].clone();
         r.permissions.mode = Some("bypassPermissions".into());
-        assert!(expand("sre", &r).unwrap_err().starts_with("permissions.mode:"));
+        assert!(expand("validator-claude", &r).unwrap_err().starts_with("permissions.mode:"));
         let mut r = file.roles["backlog"].clone();
         r.agent = "nope".into();
         assert!(expand("backlog", &r).unwrap_err().starts_with("agent:"));
@@ -693,6 +770,27 @@ mod tests {
         assert_eq!(profiles::guide_for(&expand("notes", &RoleDef { definition: String::new(), ..r.clone() }).unwrap()), profiles::role_guide("custom"));
         let bad = RoleDef { definition: "a\u{202e}b".into(), ..r };
         assert!(expand("notes", &bad).unwrap_err().starts_with("definition:"));
+    }
+
+    #[test]
+    fn inventory_is_opt_in_and_checked_against_role_requirements() {
+        let base = "agent: claude\npermissions: {mode: manual}\n";
+        let role = |extra: &str| serde_yaml::from_str::<RoleDef>(&format!("{base}{extra}")).unwrap();
+        assert!(!serde_yaml::to_string(&role("")).unwrap().contains("inventory"));
+        let mut r = role("inventory: {harness_mcp_only: true, skills_off: [a], plugins_off: [demo@store]}");
+        assert_eq!(expand("notes", &r).unwrap().context.inventory, r.inventory);
+        r.mcp = vec!["mcr".into(), "mcr-memory".into()];
+        assert!(expand("notes", &r).is_ok());
+        r.mcp.push("atlassian".into());
+        assert!(expand("notes", &r).unwrap_err().contains("harness_mcp_only"));
+        for extra in [
+            "skills: [a]\ninventory: {disable_skills: true}",
+            "skills: [demo:report]\ninventory: {plugins_off: [demo@store]}",
+            "inventory: {skills_off: ['../bad']}",
+            "inventory: {plugins_off: ['a@b@c']}",
+        ] {
+            assert!(expand("notes", &role(extra)).unwrap_err().contains("inventory"), "{extra}");
+        }
     }
 
     #[test]
@@ -748,12 +846,12 @@ mod tests {
     #[test]
     fn the_screen_sees_each_role_with_its_id_or_its_fault() {
         let mut file = parse(SEED).unwrap();
-        file.roles["sre"].permissions.mode = Some("auto".into());
+        file.roles["backlog"].permissions.mode = Some("auto".into());
         let v = view(&file, None);
         let role = |n: &str| v["roles"].as_array().unwrap().iter().find(|r| r["name"] == n).unwrap().clone();
         assert_eq!((role("lead")["id"].as_str(), role("lead")["deliversWithoutAsking"].as_bool()), (Some("lead@lead"), Some(true)));
         assert_eq!(role("lead-codex")["deliversWithoutAsking"], false);
-        assert!(role("sre")["fault"].as_str().unwrap().starts_with("permissions.mode"));
+        assert!(role("backlog")["fault"].as_str().unwrap().starts_with("permissions.mode"));
         assert_eq!(v["file"]["roles"]["lead"]["permissions"]["deny_sets"], serde_json::json!(["force-push"]));
         let all = agents();
         let agent = |id: &str| all.iter().find(|a| a["id"] == id).unwrap().clone();

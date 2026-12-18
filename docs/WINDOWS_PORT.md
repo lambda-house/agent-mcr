@@ -48,7 +48,7 @@ Claude hook commands use `"<exe with forward slashes>" --harness-hook <Event>`, 
 
 **Process table** (`process_table`, running shells): `sysinfo` as a Windows-only dependency (pid, parent, command line, CPU time, start time). The shell matcher also recognizes `bash.exe -c` (Claude Code uses Git Bash), `powershell.exe`/`pwsh.exe -Command` (Codex) and `cmd.exe /c`.
 
-**Notifications.** The service's "session waits" notification is a no-op on Windows for now; the Live list and Board still show it. (Same as Linux today.)
+**Notifications.** The service's "session waits" notification is a no-op on Windows for now; the Live list and Reports still show it. (Same as Linux today.)
 
 **Out of scope.** Code signing (SmartScreen will warn), an updater (MCR-24), D8 worktrees (not built on any platform), ARM64 builds.
 

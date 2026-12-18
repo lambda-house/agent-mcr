@@ -28,6 +28,7 @@ pub const AGY_RULE_REFUSED: &[char] = &['"', '\'', '\\', '*', '?', '[', ']', '{'
 /// guard via `--settings`, `--model` and `--effort` from profiles, and
 /// JSONL transcripts under `~/.gemini/antigravity-cli/brain`.
 pub static ENVELOPE: Envelope = Envelope {
+    inventory: false,
     id: "antigravity",
     label: "Antigravity",
     command: "agy --mode accept-edits",

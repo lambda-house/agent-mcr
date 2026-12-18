@@ -231,3 +231,44 @@ it('shows a saved auto mode as refused, not as a choice, and says the role does 
   expect(host.textContent).toContain('The mode auto is refused');
   expect(host.textContent).not.toContain('Starts in the mode auto');
 });
+
+it('offers startup controls only when supported and writes them to the selected role', async () => {
+  vi.mocked(harnessApi.roles).mockResolvedValue({ text: TEXT, saved: true, view: view(file), agents: [{ ...agents[0], inventory: true, toolsOnly: true }, agents[1]] });
+  await act(async () => root.render(<RolesSettings/>)); await flush();
+  const toggle = async (label: string) => {
+    const field = [...host.querySelectorAll('label.roles-check')].find(el => el.textContent?.includes(label))!;
+    await act(async () => field.querySelector('input')!.click()); await flush();
+  };
+  const draft = () => vi.mocked(harnessApi.renderRoles).mock.lastCall![0].roles.lead;
+  expect(host.textContent).toContain('Claude starts with a smaller coding tool set');
+  expect(host.textContent).toContain('include ToolSearch');
+  await toggle('Use only harness MCP servers');
+  await toggle('Disable all skills');
+  expect(draft().inventory).toEqual({ harness_mcp_only: true, disable_skills: true });
+  await toggle('Disable all skills');
+  await type(q('input[aria-label="Skills off"]'), 'deploy, ops, deploy');
+  await type(q('input[aria-label="Plugins off"]'), 'extra@store');
+  await type(q('input[aria-label="Skills"]'), 'close-out');
+  await toggle('Use only listed built-in tools');
+  expect(draft().permissions?.only).toEqual([]);
+  expect(host.textContent).toContain('exclude the Skill tool');
+  await type(q('input[aria-label="Built-in tools"]'), 'default');
+  expect(host.textContent).not.toContain('exclude the Skill tool');
+  await type(q('textarea[aria-label="More deny rules"]'), 'Skill');
+  expect(host.textContent).toContain('exclude the Skill tool');
+  await type(q('textarea[aria-label="More deny rules"]'), '');
+  await type(q('input[aria-label="Built-in tools"]'), 'Read, Edit');
+  expect(draft().permissions?.only).toEqual(['Read', 'Edit']);
+  await toggle('Use only listed built-in tools');
+  expect(draft().permissions?.only).toBeUndefined();
+  expect(draft().inventory).toEqual({ harness_mcp_only: true, skills_off: ['deploy', 'ops'], plugins_off: ['extra@store'] });
+  await act(async () => q<HTMLButtonElement>('[data-role-row="validator"]').click()); await flush();
+  expect(host.textContent).not.toContain('Startup inventory');
+});
+
+it('selects the Supervisor from Live without saving or changing the role', async () => {
+  await act(async () => root.render(<RolesSettings initialRole="supervisor"/>)); await flush();
+  expect(q('[role="option"][aria-selected="true"]').getAttribute('data-role-row')).toBe('supervisor');
+  expect(harnessApi.saveRoles).not.toHaveBeenCalled();
+  expect(harnessApi.renderRoles).not.toHaveBeenCalled();
+});

@@ -2,9 +2,13 @@
 
 ## What it does
 
-`harness.rs` is the service `agent-mcr --harness` on `harness.sock`, started as a `runner::Unit` like the runner. It launches sessions (`create`, `launch_as`), tracks their state, queues and types their tasks, keeps the store (`harness-state.json`) and serves the `mcr` tools ([tools.md](tools.md)) and the Supervisor's tools (`--supervise`). Terminal bytes go from the app straight to the runner, never through the service.
+The service (`harness.rs`, `--harness`) owns launches, sessions, task queues, `harness-state.json` and both [tool surfaces](tools.md). Terminal bytes go straight to the [runner](runner.md).
 
-Related: [typing-holds.md](typing-holds.md) (when nothing is typed into a session, and which key answers a question), [sequence-numbers.md](sequence-numbers.md) (the order of changes, when a change counts as published), [agent-contract.md](agent-contract.md) (what each agent can report), [runner.md](runner.md).
+Related [typing holds](typing-holds.md), [sequence numbers](sequence-numbers.md), [agent contract](agent-contract.md).
+
+## Experimental Feature Delivery
+
+Confirm opt-in, charter and launches natively. Reconnect clears consent, edits void approval. Vault history preserves limits. Replacement leads inherit active engineers. Only live engineers count. Missing launches block until verified or closed by the operator. Every validator attempt spends a round. Pinned roles and skills grant no delivery rights. No SHA attestation or verdict automation. Conversation hashes bar resume. Final done closes idle members, lead last. Opt-out blocks launches but existing members still close.
 
 ## Hooks and state
 

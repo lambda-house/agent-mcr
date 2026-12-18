@@ -70,7 +70,7 @@ export function useReferenceMatchers(): (cwd: string) => ReferenceMatcher | null
 }
 
 /**
- * For the cockpit and the Board (MCR-457): the address a whole reference
+ * For the cockpit (MCR-457): the address a whole reference
  * opens under the setting of a session's folder, or null. `cwd` is the folder
  * of the session that wrote the text (for the Supervisor's part, the
  * Supervisor session's); no folder, no link. The terminal's resolver, so a

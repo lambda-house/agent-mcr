@@ -50,6 +50,8 @@ export function clean(def: RoleDef): RoleDef {
     return out;
   };
   const out = drop(def as unknown as Record<string, unknown>) as unknown as RoleDef;
+  // An explicit empty list disables every built-in tool. Omitting it restores defaults.
+  if (def.permissions?.only?.length === 0) out.permissions = { ...out.permissions, only: [] };
   if (out.permissions?.push === 'none') delete out.permissions.push;
   return { ...out, agent: def.agent };
 }
@@ -115,6 +117,7 @@ export function onAgent(name: string, def: RoleDef, a: RoleAgent, endpoints: Inf
     // A role that named no mode keeps the agent's default where it may (OpenCode, Antigravity), else the lowest step
     p.mode = modes[0];
   }
+  if (next.inventory && !a.inventory) { delete next.inventory; cleared.push('startup inventory'); }
   if (p.plan_first && !a.planFirst) { delete p.plan_first; cleared.push('plan first'); }
   if ((p.deny_sets?.length || p.deny?.length || p.only) && !a.tools) { delete p.deny_sets; delete p.deny; delete p.only; cleared.push('deny rules'); }
   // Qwen Code takes deny rules but no only list (MCR-407)
@@ -167,6 +170,9 @@ export function inShort(name: string, def: RoleDef, a: RoleAgent | undefined, de
   // The Supervisor never starts in plan mode (roles.rs drops it): no promise of a plan (review r33, 2)
   if (p.plan_first && a.planFirst && name !== SUPERVISOR) out.push('Shows you its plan before it starts.');
   if (p.push === 'delivery') out.push(deliversWithoutAsking ? 'Pushes branches and merges pull requests without asking (never a force push).' : `Pushes and merges its track's work; ${a.label} asks you before each.`);
+  if (def.inventory) out.push(name === SUPERVISOR
+    ? 'The Supervisor’s direct executors use their own startup inventory.'
+    : 'Executors inherit these startup restrictions. An agent that cannot apply them cannot start as an executor.');
   const denied = p.deny_sets?.includes('push-and-merge') || (p.deny?.includes('Bash(git push:*)') && p.deny?.includes('Bash(gh pr merge:*)'));
   if (a.tools && p.push !== 'delivery' && !denied) out.push('No rule of it denies git push and gh pr merge: it asks you first, as for any command.');
   if (!a.tools) out.push(`${a.label} takes no deny rules from a role.`);

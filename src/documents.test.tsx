@@ -28,7 +28,7 @@ describe('the main window', () => {
   it('is the Sessions surface alone, so the top bar has no surface switch and no Documents surface', async () => {
     const main = await windowOf(null);
     expect(main.surfaces).toEqual(['sessions']);
-    expect(main.views).toEqual(['sessions:live', 'sessions:history', 'sessions:slack']);
+    expect(main.views).toEqual(['sessions:live', 'sessions:history', 'sessions:units', 'sessions:slack']);
   });
 
   it('opens Board’s panels and Slack’s in Live’s panes, and only Slack’s in Integrations', async () => {

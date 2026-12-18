@@ -1,3 +1,4 @@
+import { explicitWork, workUrl } from '../utils/work';
 import { useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ConfirmDialog } from '@lambda-house/ui';
@@ -18,7 +19,7 @@ const SCHEME = /(?<![A-Za-z0-9])https?:\/\//gi;
 const OPENERS: Record<string, string> = { ')': '(', ']': '[', '}': '{' };
 
 /**
- * Where the address that starts at `start` ends, for what the Board leaves out
+ * Where the address that starts at `start` ends, for what a Live row leaves out
  * as part of it. From each scheme, not each `webLinks` match (one match may run
  * over two table cells, review of 5415193), to the next blank, or a sign that
  * closes an address in text: `<…>`, a table cell's `|` (not an escaped `\|`),
@@ -64,10 +65,7 @@ export function rowReferences(h: Hosted, rules: ReferenceRules): RowReference[] 
       const ref = w.ref?.trim();
       if (ref) add(ref, referenceFor(ref, rules));
     }
-    for (const r of h.harness?.refs ?? []) {
-      const token = r.startsWith('jira:') ? r.slice('jira:'.length) : r;
-      add(token, referenceFor(token, rules));
-    }
+    for (const r of explicitWork(h)) add(r.text, workUrl(r.key, rules));
   }
   return found.slice(0, MAX_ROW_REFERENCES);
 }
@@ -110,10 +108,17 @@ export function ReferenceLink({ text, url, className = 'hs-row-ref' }: { text: s
 export function RowReferences({ hosted: h, label }: { hosted: Hosted; label: string }) {
   const rules = useReferenceRules(h.cwd);
   const refs = useMemo(() => (rules ? rowReferences(h, rules) : []), [h, rules]);
-  if (!refs.length) return null;
+  // Compare final destinations after the cap. A wait can already have
+  // supplied a link, and two projects can have the same change number.
+  const plain = h.exit ? [] : explicitWork(h).filter(r => {
+    const url = workUrl(r.key, rules);
+    return !url || !refs.some(link => link.url === url);
+  });
+  if (!refs.length && !plain.length) return null;
   return (
     <p className="hs-row-refs" aria-label={`References of ${label}`}>
       {refs.map(r => <ReferenceLink key={r.url} text={r.text} url={r.url}/>)}
+      {plain.map(r => <span key={r.key}>{r.text}</span>)}
     </p>
   );
 }

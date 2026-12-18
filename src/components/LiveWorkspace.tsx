@@ -1,6 +1,6 @@
 import { basename as base, isAbsolutePath } from '../utils/paths';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
-import { ArrowLeft, ArrowRight, Brain, Check, ChevronDown, ChevronRight, Copy, CornerDownRight, Eraser, Eye, EyeOff, Folder, FolderOpen, FolderPlus, GitCompare, History, IdCard, Link2, ListTree, MoreHorizontal, Network, Palette, Play, Plus, Radar, RotateCw, Search, ShieldCheck, ShieldOff, SquareDashed, Terminal, Unlink, X } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Brain, Check, ChevronDown, ChevronRight, Copy, CornerDownRight, Eraser, Eye, EyeOff, Folder, FolderOpen, FolderPlus, GitCompare, History, IdCard, Link2, ListTree, MoreHorizontal, Network, Palette, Play, Plus, Radar, RotateCw, Search, Settings, ShieldCheck, ShieldOff, SquareDashed, Terminal, Unlink, X } from 'lucide-react';
 import { Button, Dialog, Menu, keepSame } from '@lambda-house/ui';
 import { LayoutView, Pane, PaneMenu, PaneTitle, ShellTools, closeLeaf, findLeaf, leaves as leavesOf, splitLeaf, usePaneTypes, type Layout, type LayoutNode, type PaneContext, type PaneRef, type PaneType } from '@lambda-house/workbench';
 import type { ConversationDrafts } from './ConversationComposer';
@@ -26,7 +26,7 @@ import { EarlierRow, HostedRow, hostedDetail, needsYou, ProgramLine } from './Se
 import { RowReferences } from './RowReferences';
 import UpdateBar from './UpdateBar';
 import { UpdateRun } from './UpdateRun';
-import { isUpdateInstall, sessionResolver, branchRequest, keptWorktreeNote, heldCheckoutNote, agentProfileLabel, agentProfileTitle, canRestart, clearableHold, directorySections, ENDED_ROW_GRACE_MS, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, AGENTS_CHECKED, harnessApi, LEGACY_SERVICE_HINT, SESSIONS_MOVED, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type AgentCheck, type HarnessStatus, type OnBranch, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
+import { isUpdateInstall, sessionResolver, branchRequest, keptWorktreeNote, heldCheckoutNote, agentProfileLabel, agentProfileTitle, canRestart, clearableHold, directorySections, ENDED_ROW_GRACE_MS, endedExecutor, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, AGENTS_CHECKED, harnessApi, LEGACY_SERVICE_HINT, SESSIONS_MOVED, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type AgentCheck, type HarnessStatus, type OnBranch, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
 import { useStore } from '../store';
 import { adoptColour, colourSession, ownColour, shownColour, TILE_COLOUR_LABEL, TILE_COLOURS, type TileColour } from '../utils/tileColours';
 import { EMPTY_HISTORY, renamed, step, visit } from '../utils/liveHistory';
@@ -41,7 +41,7 @@ import { isHeldRefusal, useBannerHold, type BannerSnapshot } from '../utils/bann
 import { formatAge } from '../utils/agent';
 import { pluginRegistry, usePluginVersion, type LiveControllerContext } from '../plugins';
 import '../styles/harness.css';
-import { CHANNEL_LABEL, FEATURE, useFeature, type Channel } from '../utils/features';
+import { CHANNEL_LABEL, FEATURE, featuresApi, useFeature, useFeatures, type Channel } from '../utils/features';
 import { ChannelBadge } from './ChannelBadge';
 import { formatSessionTitle, sessionApi, type Session } from '../utils/sessions';
 
@@ -203,7 +203,7 @@ const LiveSessionRow = memo(function LiveSessionRow({
     <button className="hs-item" onClick={() => handlers.select(h.id)}
       draggable={!h.exit} onDragStart={e => { e.dataTransfer.setData(SESSION_DRAG_TYPE, h.id); e.dataTransfer.setData('text/plain', handlers.reference(h)); e.dataTransfer.effectAllowed = 'copy'; }}
       title={`${STATE_LABEL[state]} · pid ${h.pid ?? '?'}\n${h.argv.join(' ')}\n${h.cwd}${h.peers?.length ? `\nIn contact with: ${peerNames}` : ''}${h.exit ? '' : '\nDrag into a terminal to point its agent at this session'}`}>
-      <HostedRow hosted={h} label={label} session={session} detail={detail} board={boardEntries ? { entries: boardEntries, needs: boardNeeds } : undefined}
+      <HostedRow workOutside hosted={h} label={label} session={session} detail={detail} board={boardEntries ? { entries: boardEntries, needs: boardNeeds } : undefined}
         before={works && <span className="hs-rel executor" title={`Executor of ${supervisorName}${depth > 4 ? ` · level ${depth}` : ''}`} aria-label="Executor"><CornerDownRight size={11}/>{depth > 4 ? depth : ''}</span>}
         after={executors > 0 && <span className="hs-rel supervisor" title={`Supervises ${executors} executor${executors > 1 ? 's' : ''}`} aria-label={`Supervisor of ${executors}`}><Network size={11}/>{executors}</span>}
         // Its folder below the section's on a line of its own: in the name it would be the first thing the ellipsis cuts (MCR-133)
@@ -328,7 +328,8 @@ interface LivePane { id: string; item: PaneItem | null }
  * Agent terminals hosted by the runner. They keep running when this view, the
  * Sessions workspace or the whole app closes (docs/AGENT_HARNESS_DESIGN.md, D1).
  */
-export default function LiveWorkspace({ active, recentDirectories, titles: indexTitles = EMPTY_TITLES, sessionAccess = false, onSearch, focus }: {
+export default function LiveWorkspace({ passive = false, active, recentDirectories, titles: indexTitles = EMPTY_TITLES, sessionAccess = false, onSearch, focus }: {
+  passive?: boolean;
   active: boolean; recentDirectories: string[];
   sessionAccess?: boolean;
   /** A session to show, asked for from another view; `at` makes a repeated ask count */
@@ -424,7 +425,9 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const planFirstOn = useFeature(FEATURE.planFirst);
   /** Ask in a sub-session (MCR-125 S1): offered only while its feature is on */
   const askOn = useFeature(FEATURE.askInSession);
-  /** The Conversation view (MCR-567): off, every session's pane shows its terminal and no switch */
+  // Stable can opt in from a session title. An explicit off still hides the switch.
+  const offerBeta = useFeatures(({ status }) => status?.preset === 'stable' && status.chosen &&
+    status.features.some(f => f.id === FEATURE.conversationView && !f.on && f.own === null));
   const conversationOn = useFeature(FEATURE.conversationView);
   /** The plan answer for a start without the dialog: none (the agent's own default) while plan first is on, else not in plan */
   const quickPlan = (profile: string) => !planFirstOn && status?.profiles.find(p => p.id === profile)?.planFirst ? false : undefined;
@@ -451,6 +454,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const liveList = useStore(s => s.liveList);
   const setLiveList = useStore(s => s.setLiveList);
   const [hiddenOpen, setHiddenOpen] = useState(false);
+  const [endedOpen, setEndedOpen] = useState(false);
   // The session being connected to a supervisor: its row shows the chooser
   const [binding, setBinding] = useState('');
   // The session whose colour strip is open
@@ -873,6 +877,8 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     .sort((a, b) => a.started - b.started || a.id.localeCompare(b.id)), [hosted]);
   const shownHosted = useMemo(() => ordered.filter(h => showHostedRow(h, listNow)), [ordered, listNow]);
   const shownIds = useMemo(() => new Set(shownHosted.map(h => h.id)), [shownHosted]);
+  // Executors that are done and only hold a worktree: out of the folders, in an entry of their own at the end (MCR-600)
+  const endedExecutors = useMemo(() => ordered.filter(h => endedExecutor(h) && !shownIds.has(h.id)), [ordered, shownIds]);
 
   /**
    * Whether the running service starts `p` (or resumes `res`) with this build's line, asked when the
@@ -1097,11 +1103,11 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
       const holds = !!h.harness?.worktree;
       void (byClose ? harnessApi.forget(id, true) : harnessApi.forget(id)).then(done => {
         if (closedOnForget.current.delete(id)) pluginRegistry.emitEvent('session:closed', { id });
-        const note = keptWorktreeNote(done) || heldCheckoutNote(done);
+        const note = keptWorktreeNote(done) || heldCheckoutNote(done, endedExecutor(h));
         if (note && mounted.current) setWorktreeNote(note);
         return refresh();
       // A close that was refused for its worktree stays on screen through the reads of the list: the session is still listed, to close again
-      }).catch(e => { closedOnForget.current.delete(id); if (byClose && holds) { if (mounted.current) setWorktreeNote(err(e)); } else setError(err(e)); });
+      }).catch(e => { closedOnForget.current.delete(id); if (byClose && holds) { if (mounted.current) setWorktreeNote(`${err(e)}${endedExecutor(h) ? ' (the session is under Ended executors)' : ''}`); } else setError(err(e)); });
     }
   }, [refresh]);
   const close = (h: Hosted) => {
@@ -1233,6 +1239,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   // Keep hidden leads in the tree so their executors keep their place when a lead exits.
   const rowsInSection = (path: string) => relationRows(ordered.filter(h => sectionBySession.get(h.id) === path), hosted)
     .filter(r => shownIds.has(r.session.id));
+  const endedSections = useMemo(() => directorySections(endedExecutors, [], [], sectionBySession), [endedExecutors, sectionBySession]);
   // Hidden folders and past sessions leave the list before anything is counted (MCR-107)
   const { shown: sections, hidden: hiddenFolders } = useMemo(() => folderVisibility(allSections, liveList), [allSections, liveList]);
   const recentHistory = sections.filter(d => !d.sessions.length && !d.pinned).sort((a, b) => b.latest - a.latest).slice(0, HISTORY_FOLDERS);
@@ -1507,6 +1514,10 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
             {supervisorSummary && <small className="hs-status" title={supervisorSummary.full || undefined}>{supervisorSummary.lead && <span className="hs-lead">{supervisorSummary.lead}</span>}{supervisorSummary.text && <span>{supervisorSummary.text}</span>}</small>}
           </span>
         </button>
+        {supervisionOn && <span className="hs-actions hs-supervisor-settings">
+          <button type="button" aria-label="Customise Supervisor role" title="Customise Supervisor role in Settings → Roles"
+            onClick={() => useStore.getState().setSettingsOpen(true, 'supervisor')}><Settings size={15} aria-hidden="true"/></button>
+        </span>}
         {supervisor && <RowMenu label="Actions for the supervisor" actions={actions(supervisor)}/>}
         {supervisor && colouring === supervisor.id && <ColourStrip label="the supervisor" value={supervisorColour ?? 'none'} onPick={c => pickColour(supervisor, c)} onClose={() => setColouring('')}/>}
       </div>}
@@ -1573,6 +1584,17 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
           })}
           {liveList.hideNoise && <li className="hs-earlier-more">Folders that are gone and agents' temporary folders are left out by themselves; turn that off in Settings → Harnesses.</li>}
         </ul>}
+      </div>}
+      {endedExecutors.length > 0 && <div className="hs-hidden hs-ended">
+        <button type="button" className="hs-earlier-toggle" aria-expanded={endedOpen} onClick={() => setEndedOpen(o => !o)}
+          title="Executors that ended without a failure and still hold their worktree. Close session, in a row's menu, checks the worktree and removes it when nothing in it would be lost">
+          {endedOpen ? <ChevronDown size={12}/> : <ChevronRight size={12}/>}<CornerDownRight size={11}/> Ended executors · {endedExecutors.length}
+        </button>
+        {endedOpen && <div className="hs-ended-body">{endedSections.map(d => <section key={d.path} aria-label={`Ended executors in ${d.path}`}>
+          <span className="hs-hidden-path" title={d.path}>{shortPath(tildePath(d.path, home))}</span>
+          {/* Flat: the session an indent would stand for is not in this list. The row's mark names it */}
+          <ul>{d.sessions.map(h => row({ session: h, depth: 0, executors: 0 }, d.path))}</ul>
+        </section>)}</div>}
       </div>}
       {!sections.length && status && liveList.welcome !== 'shown' && <p className="hs-empty">No sessions. Add a project with the folder button above, then start an agent from its +. Sessions keep running when you close the window.</p>}
       </div>
@@ -1820,9 +1842,13 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                       // Only the selected, focused pane takes the keyboard on mount, or a link's focus;
                       // never from the "N need you" list while it is open
                       const selectedPane = selected === h.id && focusedItem?.kind === 'session' && focusedItem.id === h.id;
-                      return <LiveSession key={h.id} session={h} granted={sessionAccess} offered={conversationOn} places={readingPlaces.current} drafts={conversationDrafts.current} references={referencesOf(h.cwd)}
+                      return <LiveSession key={h.id} session={h} granted={sessionAccess} offered={conversationOn}
+                        enableConversation={offerBeta ? async () => {
+                          try { await featuresApi.set({ id: FEATURE.conversationView, on: true }); return true; }
+                          catch (e) { setError(err(e)); return false; }
+                        } : undefined} places={readingPlaces.current} drafts={conversationDrafts.current} references={referencesOf(h.cwd)}
                         linked={selectedPane && linked?.id === h.id} focusTerminal={() => setLinked({ id: h.id, at: Date.now() })}>
-                        {reading => <TerminalPane id={h.id} name={sessionLabel(h)} active={active} newLineOnShiftEnter={newLineOnShiftEnter(h)} focusOnMount={!reading && selectedPane && !needsOpen} onQuit={() => quit(h)} isSession={isSession} onSession={follow} onEnded={followEnded} needs={needsOf(h.id)} onNeed={followNeed} references={referencesOf(h.cwd)} focusAt={selectedPane && linked?.id === h.id ? linked.at : undefined} onFocused={() => setLinked(l => l?.id === h.id ? null : l)} ask={askSetup(h)}/>}
+                        {reading => <TerminalPane id={h.id} name={sessionLabel(h)} active={active} newLineOnShiftEnter={newLineOnShiftEnter(h)} focusOnMount={!passive && !reading && selectedPane && !needsOpen} onQuit={() => quit(h)} isSession={isSession} onSession={follow} onEnded={followEnded} needs={needsOf(h.id)} onNeed={followNeed} references={referencesOf(h.cwd)} focusAt={selectedPane && linked?.id === h.id ? linked.at : undefined} onFocused={() => setLinked(l => l?.id === h.id ? null : l)} ask={askSetup(h)}/>}
                       </LiveSession>;
                     }}>
                       {() => <>

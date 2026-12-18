@@ -2,9 +2,9 @@
 
 ## What it does
 
-- A role is an entry of the operator's file `<config dir>/roles.yaml` (`roles.rs`, MCR-400), edited in Settings → Roles or by hand. With no file, the seed compiled in (`roles-seed.yaml`) is what the roles are.
-- `roles::expand` turns a role into an `AgentProfile` (`profiles.rs`, MCR-126), which says how to launch one agent: model, mode, tool rules, contract, limits. `profiles::check` bounds it.
-- A session is launched from a profile by its id, and records which version it got.
+- Settings → Roles edits `<config dir>/roles.yaml` (MCR-400). Without it, MCR uses `roles-seed.yaml`.
+- `roles::expand` turns each role into an `AgentProfile` (MCR-126). `profiles::check` validates it. Each session records the profile id and version.
+- [Claude startup inventory](../../scripts/claude-inventory/README.md) defaults to compact built-ins for bare sessions and roles without a tool list. This launch default does not restrict delegation. Skill and MCP expectations alone change nothing.
 
 Related: [agent-contract.md](agent-contract.md) (what each agent can be told, the modes as one ladder), [inference.md](inference.md) (a role's `endpoint`), [supervisors.md](supervisors.md) (who may start whom), [auto-mode.md](auto-mode.md).
 
@@ -15,6 +15,7 @@ Related: [agent-contract.md](agent-contract.md) (what each agent can be told, th
 - No agent or supervisor tool writes a role. Only Save in the app does, on the person's click.
 - A role that fails `check` costs only itself and is listed with its reason. A file that can't be read leaves the compiled Supervisor, so there is always one.
 - The ids of the former built-in profiles still find the role each became (`roles::OLD_IDS`), because stored sessions name them.
+- The seed and the compiled Supervisor are for everyone: they name no skill, server, reservation, host or tool of ours (MCR-25). SRE is only in a saved file.
 
 **Decision: no approval of the file** (owner, 2026-12-08; it replaced an approval by content hash). Any program of the owner's user can write the file, so an approval stopped only accidents. What bounds a role is `check` and `lower_of`.
 
@@ -38,7 +39,7 @@ Two things stand beside that, and neither is a wall:
 **Rules**
 - A profile's fields reach a command line only through `Adapter::profile_words`, a fixed mapping, on both launch paths (`command_line`, `windows_args`). Tool flags are variadic, so the harness's own flags follow them, and a rule never starts with `-`.
 - `profile_fits` checks the profile again at every launch. The Supervisor role starts the root Supervisor only, and the root takes no other role.
-- The launched text is pinned by digest (`pin`), and a restart starts those same bytes, checked by this build's ceiling. A missing, changed or refused pin refuses the restart before anything is ended. The new session keeps the folder and takes over the worktree record.
+- Restart requires the service record and rechecks the digest-pinned text against this build’s ceiling before stopping. Runner metadata alone cannot prove a bare launch. The replacement keeps the folder and worktree record.
 - Only `refresh_profile` takes the role as it is now. It is lowered again to the recorded ceiling, also when it fitted at the start: it may have widened since. Without that ceiling's pin it refuses. A lead that only lost its delivery has no ceiling; `undelivered` records that, and a refresh takes delivery out again.
 - A role with `worktree = "scratch"` needs `worktree: {repo, commit}` when an agent starts it. The operator's own launch and a resume don't (MCR-174).
 - What a session shows of its profile (`Tracked.agent_profile`, `session_facts`) comes from the harness's record, never from what the agent says. The record is read leniently, so one a later build wrote never costs the session.
