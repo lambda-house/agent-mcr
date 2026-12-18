@@ -1,3 +1,4 @@
+import { explicitWork } from '../utils/work';
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { BellRing, Check, Hourglass, SquareKanban } from 'lucide-react';
 import LaunchPermissions from './LaunchPermissions';
@@ -58,7 +59,7 @@ export function ProgramLine({ hosted, compact = false }: { hosted: Hosted; compa
  * check), the context bar, cache, compactions and cost, and a mark when the
  * session's cockpit holds anything (`board`, from `boardCounts`).
  */
-export function HostedRow({ hosted: h, label, tooltip = label, session, detail = hostedDetail(h), before, after, under, board }: {
+export function HostedRow({ hosted: h, label, tooltip = label, session, detail = hostedDetail(h), before, after, under, board, workOutside }: {
   hosted: Hosted; label: string;
   /** Shown over the name: the full name unless the row has more to say there */
   tooltip?: string;
@@ -71,6 +72,8 @@ export function HostedRow({ hosted: h, label, tooltip = label, session, detail =
   under?: ReactNode;
   /** What its cockpit holds; no mark without it or when it is empty */
   board?: BoardCount;
+  /** Live renders both clickable and plain refs together outside the selection button. */
+  workOutside?: boolean;
 }) {
   const now = Date.now();
   const state = hostedState(h);
@@ -88,7 +91,7 @@ export function HostedRow({ hosted: h, label, tooltip = label, session, detail =
       {!h.exit && (h.waits ?? []).map(w => <small key={w.id} className={`hs-wait${w.overdue ? ' overdue' : ''}`}
         title={`Registered by the session ${formatAge(w.since)}: ${w.kind}${w.ref ? ` · ${w.ref}` : ''}\n${w.overdue ? `Expected to be over ${formatAge(w.expectBy)}${w.escalated ? `; ${w.escalated === 'operator' ? 'you were' : 'its supervisor was'} told` : ''}` : `Expected to be over ${formatUntil(w.expectBy)}`}`}>
         <Hourglass size={10}/> waits for {w.on}{w.overdue ? ' · late' : ''}</small>)}
-      {!h.exit && <WorkRefs hosted={h}/>}
+      {!h.exit && !workOutside && <WorkRefs hosted={h}/>}
       {summary?.text && <small className="hs-status" title={summary.full || undefined}>{summary.text}</small>}
       <ProgramLine hosted={h}/>
     </span>
@@ -108,17 +111,9 @@ export function HostedRow({ hosted: h, label, tooltip = label, session, detail =
   </>;
 }
 
-/**
- * What a session works on (MCR-427): its refs as the service keeps them,
- * joined to nothing. Today they come with its work, at its creation or with
- * a task; the row claims nothing of who named them, as a state file of an
- * earlier build may hold refs a session named itself (review r5, P3-2). Its work
- * calls are not here: what the service observed is shown in the Work pane
- * only, under the sign-in of the rows it is joined to. Text only: the row is
- * a button, so no link sits in it (the Work pane has the item's Jira link).
- */
+/** Plain text inside the row button. Observed calls stay in Work. */
 export function WorkRefs({ hosted: h }: { hosted: Hosted }) {
-  const refs = h.harness?.refs ?? [];
+  const refs = explicitWork(h).map(r => r.key);
   if (!refs.length) return null;
   return <small className="hs-work-refs" title={`Work items of this session: ${refs.join(', ')}`}>on {refs.join(', ')}</small>;
 }

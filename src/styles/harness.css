@@ -618,9 +618,14 @@ textarea.hs-local-ids { resize: vertical; line-height: 1.4; }
 /* A Live row's references (MCR-457): links on a line of their own after the row's button, never inside it */
 .hs-list p.hs-row-refs { flex: 0 0 calc(100% - 22px); display: flex; flex-wrap: wrap; gap: 2px 8px; margin: 0 0 4px 22px; min-width: 0; font-size: 10.5px; }
 .session-cockpit .hs-row-ref { padding: 0; border: 0; background: transparent; color: var(--accent); font: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; height: auto; min-width: 0; }
+.hs-row-refs > span { min-width: 0; overflow-wrap: anywhere; color: var(--text-muted); }
 .hs-row-ref-failed { color: var(--danger); }
 /* Session details → Tickets: each key a whole click target, the list wraps instead of clipping (review of efec9c5) */
 .hs-stats dd.hs-stats-tickets { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0 4px; white-space: normal; overflow: visible; }
+.hs-mentions summary { cursor: pointer; color: var(--text-muted); padding: 4px 0; }
+.hs-work-link { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 6px; padding: 2px 0; overflow-wrap: anywhere; }
+.hs-work-link small { color: var(--text-muted); }
+.hs-work-link .hs-row-ref, .hs-row-refs .hs-row-ref { white-space: normal; overflow-wrap: anywhere; text-align: left; }
 .hs-ticket { white-space: nowrap; }
 .hs-work-refs { display: block; color: var(--text-muted); font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hs-preview { padding: 0 4px; border: 1px solid var(--line); border-radius: 7px; color: var(--text-muted); font-size: 9px; font-weight: 500; }

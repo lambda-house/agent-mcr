@@ -3,7 +3,7 @@
 ## What it does
 
 - The Work pane in Live shows one work-graph project of teob memory, read only (MCR-426; owner, 10 Dec 2026: "Work pane in Live").
-- A session's row and the pane's rows say which work items a hosted session was given (refs) and which work calls it made (MCR-427).
+- A session's row and the pane's rows say which work items a hosted session was given or linked itself (refs) and which work calls it made (MCR-427).
 - `work.rs` reads memory for the pane, `refs.rs` holds the grammar of a ref, `observed.rs` keeps the calls, `WorkPane.tsx` and `utils/work.ts` show them.
 
 Related: [memory.md](memory.md) (the Memory server: sign-ins, deadlines, locks), [tools.md](tools.md) (who may assign work).
@@ -37,19 +37,13 @@ Related: [memory.md](memory.md) (the Memory server: sign-ins, deadlines, locks),
 
 **Not built:** a list of projects to choose from. Memory has none (MEM-756), so the person types the name. Memory's list answers carry every item's body (MEM-753); we drop them after the fact.
 
-## Refs: what a session was given (`refs.rs`, MCR-427)
+## Assigned and self-linked work (MCR-427, MCR-444)
 
-A ref is `<project>/w-<N>`, an item of the memory `mcr-agents`, or `jira:<KEY>`. The pane joins only the first form; a Jira ref is text on the session's row.
-
-**Rules**
-- Refs come with an assignment only: `executor_create`, `task_assign` and the operator's `create`. A session declares none for itself, and the Supervisor's `session_create` takes none.
-- A bad list refuses the whole call before anything is queued or started. `null` is bad: only a key left out means none.
-- A ref that looks like a credential is refused by its place in the list, and its value is never repeated, kept or logged. One that an earlier build stored is dropped when the file is read (`refs::lenient`).
-- Only an assignment replaces a session's refs (`declare_refs`), in the same store update that queues the task and checks the assigner's right again: the executor may have been detached since the lookup. Everything else keeps the refs a row has (`keep_declaration`).
-- A ref carries the sign-in there was when the call came in. Only `Harness::enter` makes that stamp, at the service's three entrances and before any lookup: otherwise a spawn the call waits for could label it with a later sign-in. A test reads the source and holds the callers to the three.
-- Refs join the pane's rows only under the same sign-in. After a restart of the service they are only the text the work was given with.
-
-**Not built:** refs on `report`, `wait_register` and a need ([MCR-444](https://teob.atlassian.net/browse/MCR-444)).
+- `executor_create`, `task_assign` and operator `create` set assignment refs. Only nonempty refs replace them, atomically with authority checks and queueing.
+- `link_work` and `unlink_work` edit only the caller's self-links. Both and `list_work` separate `assigned` and `linked`. Neither source edits the other. Mentions and memory calls declare nothing.
+- `refs.rs` accepts `project/w-N` in `mcr-agents`, `jira:MCR-609`, `github:owner/repo#169`, `gitlab:group/project!42`. Changes follow terminal rules within 256 bytes. Eight per source and per request before deduplication. Reject invalid or credential-shaped input atomically without echo. Recheck on load.
+- Only registered active sessions can edit. Restart freezes the old session's links and copies them at registration so handover cannot undo edits. Past takes the newest ended launch by agent and conversation, even if empty. Forgotten rows last up to 30 days or 500 records. Forks inherit nothing.
+- `Harness::enter` stamps requests before lookup. Relinking refreshes only that key's sign-in. Work joins exact ids, external `source` and Jira labels within returned project rows under that sign-in only. Assignment takes precedence per session and row. No extra reads, imports or claims.
 
 ### A task for a session without a record (MCR-465)
 

@@ -216,14 +216,7 @@ impl Rules<'_> {
             let base = if path.is_empty() {
                 url.trim_end_matches('/').to_string()
             } else {
-                let parts: Vec<&str> = path.split('/').collect();
-                let fits = match kind {
-                    Kind::Github => parts.len() == 2,
-                    Kind::Gitlab => (2..=MAX_PARTS).contains(&parts.len()),
-                };
-                // A first part with a `.` is a host (`gitlab.com/group/app!3`),
-                // whose path would open on the setting's host
-                if !fits || parts[0].contains('.') || !parts.iter().all(|p| p.len() <= MAX_SEGMENT && segment(p)) {
+                if !project_path(kind, path) {
                     return None;
                 }
                 format!("{}/{path}", origin(url))
@@ -356,7 +349,17 @@ fn project_key(key: &str) -> bool {
     (2..=12).contains(&b.len()) && b[0].is_ascii_uppercase() && b.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_')
 }
 
-fn number(n: &str) -> bool {
+/// A qualified issue or change always names a project on the configured host.
+pub(crate) fn project_path(kind: Kind, path: &str) -> bool {
+    let parts: Vec<_> = path.split('/').take(MAX_PARTS + 1).collect();
+    let fits = match kind {
+        Kind::Github => parts.len() == 2,
+        Kind::Gitlab => (2..=MAX_PARTS).contains(&parts.len()),
+    };
+    fits && !parts[0].contains('.') && parts.iter().all(|p| p.len() <= MAX_SEGMENT && segment(p))
+}
+
+pub(crate) fn number(n: &str) -> bool {
     (1..=MAX_DIGITS).contains(&n.len()) && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit())
 }
 

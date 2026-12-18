@@ -1,3 +1,4 @@
+import type { Hosted } from './harness';
 import { referenceFor, type ReferenceRules } from './terminalLinks';
 
 // The Work pane's data (MCR-426): a work-graph project of teob memory as the
@@ -73,6 +74,7 @@ export interface WorkSession { session: string; name: string }
 export interface WorkBound {
   last?: WorkSession & { verb: string; at: number };
   named?: WorkSession[];
+  linked?: WorkSession[];
 }
 
 /** A session as a row names it: its name, else its id */
@@ -84,6 +86,7 @@ export function boundText(b: WorkBound | undefined, ago: (at: number) => string)
   const parts: string[] = [];
   if (b.last) parts.push(`last call here: ${sessionName(b.last)}, ${b.last.verb}, ${ago(b.last.at)}`);
   if (b.named?.length) parts.push(`assigned to ${b.named.map(sessionName).join(', ')}`);
+  if (b.linked?.length) parts.push(`linked by ${b.linked.map(sessionName).join(', ')}`);
   return parts.join(' · ');
 }
 
@@ -203,4 +206,28 @@ export function keptChoice(): WorkChoice {
 
 export function keepChoice(choice: WorkChoice): void {
   try { localStorage.setItem(CHOICE_KEY, JSON.stringify(choice)); } catch { /* kept for this window only */ }
+}
+
+/** Keep both sources, displaying an overlapping identity once. */
+export function explicitWork(session: Hosted) {
+  const assigned = new Set(session.harness?.refs);
+  const linked = new Set(session.harness?.selfLinks?.map(l => l.key));
+  return [...new Set([...assigned, ...linked])].map(key => ({
+    key,
+    text: key.startsWith('jira:') ? key.slice(5) : key,
+    group: key.startsWith('jira:') ? 'Tickets' : key.includes(':') ? 'Changes' : 'Work',
+    source: assigned.has(key) ? linked.has(key) ? 'Assigned and self-linked' : 'Assigned' : 'Self-linked',
+  }));
+}
+
+/** A qualified change must match the configured provider too. Never pass
+ * an unqualified work id or an address through as a terminal reference. */
+export function workUrl(key: string, rules: ReferenceRules | null) {
+  if (!rules) return null;
+  if (key.startsWith('jira:')) return jiraUrl([key], rules) ?? null;
+  const kind = rules.repo?.kind;
+  if (!kind || !key.startsWith(kind + ':')) return null;
+  const token = key.slice(kind.length + 1);
+  if (!token.includes('/') || !token.includes(kind === 'github' ? '#' : '!')) return null;
+  return referenceFor(token, rules);
 }

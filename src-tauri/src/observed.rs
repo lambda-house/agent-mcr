@@ -41,7 +41,7 @@
 
 use crate::memory::DEFAULT_MEMORY;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, TryLockError};
 
@@ -266,7 +266,7 @@ fn now_named<'a>(session: &'a str, current_of: &'a BTreeMap<String, String>) -> 
 /// (`Harness::bound`). Never a holder: memory's row says that. An answer
 /// other than `ok` is left as it is.
 #[must_use]
-pub fn join(answer: &mut Value, snap: &Snapshot, named: &BTreeMap<String, Vec<String>>, names: &BTreeMap<String, String>, current_of: &BTreeMap<String, String>) -> bool {
+pub fn join(answer: &mut Value, snap: &Snapshot, named: &BTreeMap<String, Vec<String>>, linked: &BTreeMap<String, Vec<String>>, names: &BTreeMap<String, String>, current_of: &BTreeMap<String, String>) -> bool {
     if answer["state"] != "ok" {
         return true;
     }
@@ -276,7 +276,8 @@ pub fn join(answer: &mut Value, snap: &Snapshot, named: &BTreeMap<String, Vec<St
     let mut bound = serde_json::Map::new();
     let project = answer["project"].as_str().unwrap_or("").to_string();
     let who = |session: &str| json!({"session": session, "name": names.get(session).cloned().unwrap_or_default()});
-    for id in answer["items"].as_array().into_iter().flatten().filter_map(|i| i["id"].as_str()) {
+    for item in answer["items"].as_array().into_iter().flatten() {
+        let Some(id) = item["id"].as_str() else { continue };
         let mut entry = serde_json::Map::new();
         if let Some(call) = snap.items.get(&(project.clone(), id.to_string())) {
             let mut last = who(now_named(&call.session, current_of));
@@ -284,8 +285,20 @@ pub fn join(answer: &mut Value, snap: &Snapshot, named: &BTreeMap<String, Vec<St
             last["at"] = json!(call.at);
             entry.insert("last".into(), last);
         }
-        if let Some(sessions) = named.get(&format!("{project}/{id}")) {
-            entry.insert("named".into(), json!(sessions.iter().map(|s| who(s)).collect::<Vec<_>>()));
+        // Join only identities already on this project row. Source and
+        // labels are data, never URLs, claims or instructions to import.
+        let key = format!("{project}/{id}");
+        let mut keys = vec![key.as_str()];
+        keys.extend(item["source"].as_str().filter(|r| crate::refs::external(r)));
+        keys.extend(item["labels"].as_array().into_iter().flatten().filter_map(Value::as_str)
+            .filter(|r| r.starts_with("jira:") && crate::refs::external(r)));
+        let mut shown = BTreeSet::new();
+        for (field, index) in [("named", named), ("linked", linked)] {
+            let sessions: BTreeSet<_> = keys.iter().filter_map(|k| index.get(*k)).flatten().collect();
+            let rows: Vec<_> = sessions.into_iter().filter(|s| shown.insert(*s)).map(|s| who(s)).collect();
+            if !rows.is_empty() {
+                entry.insert(field.into(), Value::Array(rows));
+            }
         }
         if !entry.is_empty() {
             bound.insert(id.to_string(), Value::Object(entry));
@@ -518,7 +531,7 @@ mod tests {
             "blocked": [{"id": "w-1", "claim": {"holder": "Agent MCR (mac)", "since": 1, "until": 99}}],
         });
         let mut mine = answer(snap.sign_in.clone());
-        assert!(join(&mut mine, &snap, &named, &names, &current_of));
+        assert!(join(&mut mine, &snap, &named, &BTreeMap::new(), &names, &current_of));
         let bound = &mine["bound"];
         // The restarted session is named as it is now; never a holder
         assert_eq!(bound["w-1"], json!({"last": {"session": "a", "name": "lead", "verb": "claim", "at": 10}}));
@@ -529,11 +542,11 @@ mod tests {
         assert_eq!(bound.as_object().unwrap().len(), 3);
         // An answer of another sign-in than the snapshot's is refused whole: the caller gives no rows
         let mut theirs = answer(crate::work::identity(2));
-        assert!(!join(&mut theirs, &snap, &named, &names, &current_of));
+        assert!(!join(&mut theirs, &snap, &named, &BTreeMap::new(), &names, &current_of));
         assert!(theirs.get("bound").is_none());
         // A state other than ok is left as it is
         let mut away = json!({"state": "changed", "project": "demo", "signIn": snap.sign_in});
-        assert!(join(&mut away, &snap, &named, &names, &current_of));
+        assert!(join(&mut away, &snap, &named, &BTreeMap::new(), &names, &current_of));
         assert!(away["bound"].is_null());
     }
 }

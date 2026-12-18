@@ -204,8 +204,10 @@ export interface Tracked {
   createdBy?: string | null;
   /** The worktree the harness made for it and still holds (MCR-204, MCR-233); absent when it has none */
   worktree?: { path: string };
-  /** What it works on, as whoever assigned its work named it, at its creation or with a task (MCR-427): `<project>/w-<N>` or `jira:<KEY>`, checked by the service; absent when none */
+  /** What it works on, as whoever assigned its work named it, at its creation or with a task (MCR-427) */
   refs?: string[];
+  /** Independent declarations by this session. Sign-in checks belong to the service. */
+  selfLinks?: { key: string }[];
 }
 /** A subagent a Claude session started, as its files show it (activity, not verified liveness). */
 export interface Subagent { id: string; description: string; agentType: string; model: string; started: number; lastActivity: number; finished?: boolean }
