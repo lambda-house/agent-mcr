@@ -51,6 +51,7 @@ mod reference_links;
 mod profiles;
 mod roles;
 mod features;
+mod units;
 mod harness_commands;
 mod app_counters;
 mod session_analysis;
@@ -1403,6 +1404,12 @@ fn main() {
             harness_commands::harness_agents_installed,
             harness_commands::features_status,
             harness_commands::features_set,
+            units::units_load,
+            units::units_save,
+            units::units_preview,
+            units::units_import,
+            units::units_export,
+            harness_commands::unit_runtime,
             harness_commands::harness_inference,
             harness_commands::harness_reference_links,
             harness_commands::harness_reference_links_suggest,

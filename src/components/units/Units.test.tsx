@@ -140,21 +140,19 @@ it('moves between the views with the arrow keys, each tab naming its panel', asy
   expect(q('[id$="-preview-panel"]').hidden).toBe(false);
 });
 
-it('exports what Rust wrote for the checked unit, and the export reads back', async () => {
+it('passes checked YAML to the native exporter and reads back canonical YAML', async () => {
   const codec = fixtureCodec([]);
-  const serialize = vi.fn(codec.serialize);
   onExport.mockResolvedValueOnce(true).mockResolvedValueOnce(false).mockRejectedValueOnce('the disk is full');
-  await render({ ...codec, serialize });
+  await render(codec);
   await click('Export…');
-  expect(serialize).toHaveBeenCalledWith(definition);
-  expect(onExport).toHaveBeenCalledWith('feature-delivery.yaml', exported);
+  expect(onExport).toHaveBeenCalledWith('feature-delivery.yaml', shipped);
   expect(status()).toContain('Exported feature-delivery.yaml.');
   await click('Export…'); // cancelled
   expect(status()).not.toContain('Exported');
   await click('Export…');
   expect(q('[role="alert"]').textContent).toBe('Export failed: the disk is full');
 
-  onImport.mockResolvedValue(onExport.mock.calls[0][1]);
+  onImport.mockResolvedValue(exported);
   await click('Import…');
   expect(editor().value).toBe(exported);
   expect(preview()!.querySelector('h2')!.textContent).toBe('Feature delivery');
@@ -245,4 +243,22 @@ it('reads the words of the file and the line of an error', () => {
   expect(['merge-pr', 'read-ci', 'no-p1-p2', 'build'].map(words)).toEqual(['Merge PR', 'Read CI', 'No P1 P2', 'Build']);
   expect(faultLine('line 7: a `*name` has the name of an `&name`')).toBe(7);
   expect(faultLine('spec.relations: nobody reviews engineer')).toBeNull();
+});
+
+it('isolates even identical imports from the saved project until a new revision is returned', async () => {
+  const save = vi.fn().mockRejectedValueOnce('stale revision').mockResolvedValueOnce('second');
+  onImport.mockResolvedValue(shipped);
+  await act(async () => root.render(<Units shipped={shipped} codec={fixtureCodec([])} onImport={onImport} onExport={onExport}
+    preset={{ yaml: shipped, revision: 'first' }} onSave={save} project={revision => <span data-project>{revision}</span>}/>));
+  expect(q('[data-project]').textContent).toBe('first');
+  await click('Import…');
+  expect(host.querySelector('[data-project]')).toBeNull();
+  expect(save).not.toHaveBeenCalled();
+  await click('Save preset');
+  expect(save).toHaveBeenCalledWith(shipped, 'first');
+  expect(host.querySelector('[data-project]')).toBeNull();
+  expect(q('[role="alert"]').textContent).toContain('stale revision');
+  await click('Save preset');
+  expect(q('[data-project]').textContent).toBe('second');
+  expect(button('Save preset')!.disabled).toBe(true);
 });

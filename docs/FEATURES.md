@@ -69,6 +69,7 @@ Every agent is on (MCR-406): an installed one is offered, and Settings → Agent
 
 | Feature (flag) | Why experimental | Gate points |
 |---|---|---|
+| Agent Units (`work-units`) | Claude Feature Delivery pilot (MCR-501, MCR-482). No live verification yet. | Settings → Features, the Units tab in SessionWorkspace and all preset commands in Rust. Drafts and imports carry no approval. |
 | Memory for agents (`memory`) | D16 is unsigned; no live sign-in run against the real service | Settings → Memories (`App.tsx`). The Live card shows only while memory is on. Live's Work pane (MCR-426) shows its off note in place of its body. |
 | Slack (`slack`) | Many paths have not been run live (HD §Slack); gaps MCR-29 to MCR-37 | The Integrations tab (`SessionWorkspace`) is hidden while Slack is off. On Stable the tab requires an explicit Slack opt-in, even with a connected account. For a connected account, choose Show Integrations tab in Settings → Features. Connected accounts remain accessible in Live. A selected Integrations view returns to Live. Slack panes in Live keep their off notice (`SlackPane`). |
 | Inference endpoints (`local-model`) | Shared by every agent that speaks their API since MCR-408 (was the 0.3.0 local model server); keyless; live check owed (MCR-417) | Settings → Inference |

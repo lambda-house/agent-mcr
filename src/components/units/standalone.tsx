@@ -16,9 +16,9 @@ createRoot(document.getElementById('root')!).render(<Units
   shipped={shipped}
   codec={fixtureCodec(query.has('gaps') ? gaps : [])}
   onImport={async () => exported}
-  onExport={async (fileName, yaml) => {
+  onExport={async (fileName) => {
     const link = document.createElement('a');
-    link.href = URL.createObjectURL(new Blob([yaml], { type: 'application/yaml' }));
+    link.href = URL.createObjectURL(new Blob([exported], { type: 'application/yaml' }));
     link.download = fileName;
     link.click();
     URL.revokeObjectURL(link.href);

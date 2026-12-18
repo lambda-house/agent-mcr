@@ -56,18 +56,25 @@ export interface UnitDefinition {
   };
 }
 
+export interface DraftPreview {
+  digest: string;
+  skills: string;
+  inference: string[];
+  guidance: string[];
+  checked: string[];
+  blockers: string[];
+}
+
 /**
  * The answer for one text: the unit, or why it is not one (`Definition::parse`).
  * `gaps` is what `check_roles` says of this installation's roles, as it says it
  * (`members.<id>.role: …`); null when the roles could not be read.
  */
-export type UnitRead = { definition: UnitDefinition; gaps: string[] | null } | { error: string };
+export type UnitRead = { definition: UnitDefinition; gaps: string[] | null } & Partial<DraftPreview> | { error: string };
 
 /** The Rust side. A promise rejects only when the question could not be answered. */
 export interface UnitCodec {
   parse: (text: string) => Promise<UnitRead>;
-  /** `Definition::to_yaml` */
-  serialize: (definition: UnitDefinition) => Promise<string>;
 }
 
 /** A word of the file as people read it: `merge-pr` is "Merge PR" */

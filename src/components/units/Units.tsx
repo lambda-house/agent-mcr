@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { type ReactNode, useEffect, useId, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { Badge, Button, EmptyState, Tabs } from '@lambda-house/ui';
 import UnitPreview from './UnitPreview';
@@ -12,20 +12,26 @@ export interface UnitsProps {
   codec: UnitCodec;
   /** Asks for a file and gives its text; null when the person cancelled */
   onImport: () => Promise<string | null>;
-  /** Writes the file where the person says; false when they cancelled */
+  preset?: { yaml: string; revision: string };
+  onSave?: (text: string, previous: string) => Promise<string>;
+  project?: (revision: string, busy: boolean) => ReactNode;
+  /** Rust serializes the checked editor text and writes to the chosen file. False on cancellation. */
   onExport: (fileName: string, yaml: string) => Promise<boolean>;
 }
 
 type View = 'preview' | 'yaml';
 
-/** Units (MCR-576): one unit as a preview and as YAML. A draft only: nothing is saved, approved or started here. */
-export default function Units({ shipped, codec, onImport, onExport }: UnitsProps) {
+/** Units (MCR-576): one unit as a preview and as YAML. Only the current saved revision may reach project controls. */
+export default function Units({ shipped, codec, onImport, onExport, preset, onSave, project }: UnitsProps) {
   const id = useId();
   const editor = useRef<HTMLTextAreaElement>(null);
   const [view, setView] = useState<View>('preview');
   // Each question is an object of its own, and an answer counts only for the question it was given
   // to: after an edit there is none until the new text's arrives, so nothing stale can be shown
-  const [asked, setAsked] = useState({ text: shipped });
+  const [saved, setSaved] = useState(preset);
+  const [asked, setAsked] = useState({ text: preset?.yaml ?? shipped });
+  // An import of the exact saved text is still a new, unapproved draft.
+  const [imported, setImported] = useState(false);
   const [answer, setAnswer] = useState<{ asked: object; read?: UnitRead; failed?: string } | null>(null);
   const [replaced, setReplaced] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -42,6 +48,7 @@ export default function Units({ shipped, codec, onImport, onExport }: UnitsProps
   }, [asked, codec]);
 
   const { text } = asked;
+  const dirty = imported || text !== (saved?.yaml ?? shipped);
   const current = answer?.asked === asked ? answer : null;
   const unit = current?.read && 'definition' in current.read ? current.read : null;
   const error = current?.read && 'error' in current.read ? current.read.error : null;
@@ -66,12 +73,19 @@ export default function Units({ shipped, codec, onImport, onExport }: UnitsProps
   const importFile = () => run('Import', async () => {
     const next = await onImport();
     if (next === null) return '';
+    setImported(true);
     replace(next);
     return 'Imported as a draft. Nothing was saved or approved.';
   });
+  const saveFile = () => saved && onSave && unit && run('Save', async () => {
+    const revision = await onSave(text, saved.revision);
+    setSaved({ yaml: text, revision });
+    setImported(false);
+    return 'Saved locally. The new revision requires charter approval.';
+  });
   const exportFile = () => unit && run('Export', async () => {
     const name = `${unit.definition.metadata.name}.yaml`;
-    return await onExport(name, await codec.serialize(unit.definition)) ? `Exported ${name}.` : '';
+    return await onExport(name, text) ? `Exported ${name}.` : '';
   });
 
   const toFault = () => {
@@ -90,11 +104,15 @@ export default function Units({ shipped, codec, onImport, onExport }: UnitsProps
   return <section className="units" aria-label="Units">
     <div className="units-bar">
       <Tabs className="units-tabs" label="Unit" idPrefix={id} value={view} onChange={setView} tabs={[{ value: 'preview', label: 'Preview' }, { value: 'yaml', label: 'YAML' }]}/>
-      <Badge>{text === shipped ? 'Shipped with the app' : 'Draft, not saved'}</Badge>
+      <Badge>{dirty ? 'Draft, not saved' : saved && saved.revision !== 'shipped' ? 'Saved locally' : 'Shipped with the app'}</Badge>
       <span className="units-actions">
+        {saved && dirty && <Button size="sm" aria-disabled={busy} onClick={() => {
+          if (!busy) { setImported(false); replaceByButton(saved.yaml); }
+        }}>Discard draft</Button>}
         {replaced !== null && replaced !== text && <Button size="sm" aria-disabled={busy} onClick={() => replaceByButton(replaced)}>Restore last replaced draft</Button>}
         <Button size="sm" aria-disabled={busy} disabled={text === shipped} onClick={() => replaceByButton(shipped)}>Reset to shipped</Button>
         <Button size="sm" aria-disabled={busy} onClick={() => void importFile()}>Import…</Button>
+        {onSave && <Button size="sm" aria-disabled={busy} disabled={!unit || !dirty} onClick={() => void saveFile()}>Save preset</Button>}
         <Button size="sm" variant="primary" aria-disabled={busy} disabled={!unit} title="Writes the checked unit anew, without its comments" onClick={() => void exportFile()}>Export…</Button>
       </span>
     </div>
@@ -116,7 +134,10 @@ export default function Units({ shipped, codec, onImport, onExport }: UnitsProps
 
     <div role="tabpanel" id={`${id}-preview-panel`} aria-labelledby={`${id}-preview`} className="units-panel" tabIndex={0} hidden={view !== 'preview'}>
       {unit
-        ? <UnitPreview definition={unit.definition} gaps={unit.gaps} onCheckAgain={checkAgain}/>
+        ? <>
+          {project && (dirty || !saved ? <p className="units-hint">Save the preset to check a project.</p> : project(saved.revision, busy))}
+          <UnitPreview definition={unit.definition} gaps={unit.gaps} onCheckAgain={checkAgain} draft={unit}/>
+        </>
         : current && <EmptyState title="No preview">Only a unit that passed the check is shown.</EmptyState>}
     </div>
     <div role="tabpanel" id={`${id}-yaml-panel`} aria-labelledby={`${id}-yaml`} className="units-panel" hidden={view !== 'yaml'}>
