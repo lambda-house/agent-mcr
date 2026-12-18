@@ -54,3 +54,17 @@ it('passes History failures to the UI unchanged and records only the category', 
     ['record_incidents', { events: [{ site: 'history.request.failed', count: 1 }] }],
   ]);
 });
+
+it('records each failed History host operation exactly once', async () => {
+  const { journalHost } = await import('../journal');
+  // Exercise the IPC boundary with a rejecting mock, including optional analysis.
+  for (const [name, call] of Object.entries({ ...journalHost, ...journalHost.analysis })) {
+    if (typeof call !== 'function') continue;
+    const failure = new Error(name);
+    vi.mocked(invoke).mockClear().mockRejectedValueOnce(failure);
+    await expect(Reflect.apply(call, undefined, [])).rejects.toBe(failure);
+    expect(vi.mocked(invoke).mock.calls.filter(([op]) => op === 'record_incidents'), name).toEqual([
+      ['record_incidents', { events: [{ site: 'history.request.failed', count: 1 }] }],
+    ]);
+  }
+});

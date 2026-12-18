@@ -10,7 +10,6 @@
   "documents.read.failed",
   "documents.render.failed",
   "history.request.failed",
-  "journal.enable.failed",
   "links.open.failed",
   "live.action.failed",
   "live.branch.failed",

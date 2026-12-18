@@ -123,7 +123,6 @@ export default function SessionDocuments({ folder, active }: { folder: string; a
   </>;
 }
 
-/** One document in a list: what it is, whether it changed since it was read, its age, and what it says it is about. */
 function DocumentRow({ entry, description, folder, open }: { entry: AgentEntry; description?: string | null; folder: string; open: (path: string) => void }) {
   const status = entry.isNew ? 'New' : entry.unread ? 'Changed' : null;
   return <li>
@@ -188,6 +187,7 @@ function RenderFailure() {
   return <div className="render-error"><AlertCircle size={24}/><p>This document could not be rendered.</p></div>;
 }
 
+/** One document in a list: what it is, whether it changed since it was read, its age, and what it says it is about. */
 function DocumentView({ entry, folder, listed, open, back }: {
   entry: SessionDoc; folder: string; listed: AgentEntry[]; open: (path: string) => void; back: () => void;
 }) {

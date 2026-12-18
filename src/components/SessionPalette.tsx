@@ -1,4 +1,3 @@
-import { incident } from '../utils/incidents';
 import { homePath } from '../utils/paths';
 import { paletteShortcut, PLATFORM } from '../utils/platform';
 import { useMemo } from 'react';
@@ -99,7 +98,7 @@ const actions = {
   refresh: () => void refreshJournal(journal),
   enableAccess: async () => {
     const store = journal.store.getState();
-    try { store.setEnabled(await journal.host.enable()); } catch (e) { store.setError(incident('journal.enable.failed', errorText(e))); }
+    try { store.setEnabled(await journal.host.enable()); } catch (e) { store.setError(errorText(e)); }
   },
 };
 

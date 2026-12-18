@@ -1,4 +1,3 @@
-import { incident } from '../utils/incidents';
 import { createContext, useContext, useEffect, useMemo } from 'react';
 import { History, Network, Plug, Terminal } from 'lucide-react';
 import { useStore as useZustand } from 'zustand';
@@ -181,7 +180,7 @@ export default function SessionWorkspace({ active = true }: { active?: boolean }
       onNavigateView: show,
       onOpenSettings: () => useStore.getState().setSettingsOpen(true),
       onRefresh: () => void refreshJournal(journal),
-      onEnableAccess: async () => { try { store.getState().setEnabled(await journal.host.enable()); } catch (e) { store.getState().setError(incident('journal.enable.failed', errorText(e))); } },
+      onEnableAccess: async () => { try { store.getState().setEnabled(await journal.host.enable()); } catch (e) { store.getState().setError(errorText(e)); } },
     }))}
   </section>;
 }
