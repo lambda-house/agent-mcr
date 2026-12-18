@@ -44,7 +44,6 @@ import {
   DocumentsPane,
   FEATURE,
   FeatureGate,
-  HostedRow,
   NO_DRAG,
   PLATFORM,
   PanesView,
@@ -53,7 +52,6 @@ import {
   TerminalPane,
   agentProfileLabel,
   boardPanes,
-  cacheClass,
   harnessApi,
   hostedState,
   journal,
@@ -62,9 +60,8 @@ import {
   notAllowed,
   pickDirectory,
   pluginRegistry,
-  rowIdle,
   runningFor,
-  shellHealth,
+  sessionSummary,
   shortPath,
   subagentActive,
   tildePath,
@@ -77,6 +74,7 @@ import {
   type Resumable,
   type TitleBar,
 } from '@agent-mcr/host';
+import { RexHostedRow, cacheClass, rowIdle, shellHealth } from './liveRow';
 import { flattenActiveSessions } from './projects';
 import './rex-mode.css';
 
@@ -1538,10 +1536,11 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
                             title={`${STATE_LABEL[state]} · pid ${h.pid ?? '?'}\n${h.argv.join(' ')}\n${h.cwd}`}
                             onClick={() => openSession(h.id)}
                           >
-                            <HostedRow
+                            <RexHostedRow
                               hosted={h}
                               label={label}
                               session={indexed}
+                              summary={sessionSummary(h, now)}
                               before={
                                 supervisorId ? (
                                   <span
