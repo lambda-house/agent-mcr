@@ -21,7 +21,7 @@ const type = (label: string, value: string) => act(async () => {
   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, value);
   field.dispatchEvent(new Event('input', { bubbles: true }));
 });
-const status = { revision: 'r', digest: 'abc', optedIn: false, approved: false, blockers: [] as string[], limitations: ['Local only'], runs: [] as { runId: string; digest: string; issue: string; member: string; session: string; head: null }[] };
+const status = { revision: 'r', digest: 'abc', charter: 'stable', optedIn: false, approved: false, blockers: [] as string[], limitations: ['Local only'], runs: [] as { confirmed: boolean; runId: string; digest: string; issue: string; member: string; session: string; head: string | null }[] };
 let runtime: boolean;
 let result: typeof status;
 
@@ -73,12 +73,30 @@ it('requires runtime opt-in, approval and no blockers, and drops stale project a
   expect(button('Start supervisor…')).toBeUndefined();
   result = { ...result, blockers: [] };
   await click('Check project');
-  const lead = { runId: 'old', digest: 'before', issue: 'w-2', member: 'supervisor', session: 'previous', head: null };
+  const lead = { confirmed: true, runId: 'old', digest: 'before', issue: 'w-2', member: 'supervisor', session: 'previous', head: null };
   result = { ...result, runs: [lead] };
   await click('Check project');
   expect(host.textContent).toContain('Earlier charter');
   expect(button('Start engineer…')).toBeUndefined();
-  result = { ...result, runs: [{ ...lead, digest: status.digest }] };
+  await click('Replace ended lead…');
+  expect(invoke).toHaveBeenLastCalledWith('unit_runtime', { request: expect.objectContaining({
+    action: 'replaceLead', runId: 'old', target: 'previous', digest: 'abc',
+  }) });
+  const validator = { ...lead, member: 'validator', session: 'review', head: 'a'.repeat(40) };
+  result = { ...result, runs: [lead, { ...lead, session: 'new', digest: status.charter }, validator] };
+  await click('Check project');
+  await click('Replace ended validator without verdict…');
+  expect(invoke).toHaveBeenLastCalledWith('unit_runtime', { request: expect.objectContaining({
+    action: 'replaceValidator', runId: 'old', target: 'review', head: validator.head,
+  }) });
+  result = { ...result, runs: [{ ...lead, confirmed: false, digest: status.charter }] };
+  await click('Check project');
+  expect(button('Start engineer…')).toBeUndefined();
+  await click('Check unconfirmed launch…');
+  expect(invoke).toHaveBeenLastCalledWith('unit_runtime', { request: expect.objectContaining({
+    action: 'reconcile', runId: 'old', target: 'previous',
+  }) });
+  result = { ...result, runs: [{ ...lead, digest: status.charter }] };
   await click('Check project');
   expect(button('Start engineer…')).toBeDefined();
   await type('Backlog issue', 'w-1');
@@ -91,5 +109,11 @@ it('requires runtime opt-in, approval and no blockers, and drops stale project a
   result = { ...result, revision: 'newer' };
   await click('Check project');
   expect(host.textContent).toContain('saved preset changed');
+  result = status;
+  await click('Revoke opt-in…');
+  expect(invoke).toHaveBeenLastCalledWith('unit_runtime', { request: expect.objectContaining({
+    action: 'revoke', digest: undefined,
+  }) });
+  expect(host.textContent).toContain('Project opt-in revoked.');
   expect(button('Start supervisor…')).toBeUndefined();
 });

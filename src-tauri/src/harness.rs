@@ -2535,6 +2535,9 @@ struct Store {
     /// file while empty
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     ended: BTreeMap<String, Ended>,
+    /// Deny resume even after /clear or expiry of the ordinary Past record.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    unit_conversations: BTreeSet<String>,
     /// What sessions published for the operator (MCR-95). A
     /// store from before it has none, and loads with an empty one; so does
     /// one whose cockpit this build cannot read, without losing the rest
@@ -3118,6 +3121,9 @@ impl Store {
     /// a later launch with a grant decides, this one is only out of date and takes nothing
     fn drop_ended(&mut self, id: &str) {
         let Some(gone) = self.ended.remove(id) else { return };
+        if gone.unit_run.is_some() {
+            self.unit_conversations.extend(gone.conversations.iter().map(|id| crate::profiles::digest(id.as_bytes())));
+        }
         // Every other record and session of the conversation says it from now on (MCR-548)
         if gone.review_bar == Some(ReviewBar::Barred) {
             let same = |profile: &str, conversations: &[String]| (gone.profile.is_empty() || profile.is_empty() || profile == gone.profile) && share(conversations, &gone.conversations);
@@ -5657,6 +5663,11 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
                 }
             }
             None => {
+                if tracked.unit_run.is_some() && tracked.agent_session.as_deref() != Some(id) {
+                    if let Some(old) = &tracked.agent_session {
+                        store.unit_conversations.insert(crate::profiles::digest(old.as_bytes()));
+                    }
+                }
                 tracked.agent_session = Some(id.to_string());
                 back_on_course(tracked);
             }
@@ -7534,7 +7545,8 @@ impl Harness {
         };
         if let Some(conversation) = resume {
             let store = lock(&self.store);
-            if store.sessions.values().any(|t| t.unit_run.is_some() && t.conversations().iter().any(|c| c == conversation))
+            if store.unit_conversations.contains(&crate::profiles::digest(conversation.as_bytes()))
+                || store.sessions.values().any(|t| t.unit_run.is_some() && t.conversations().iter().any(|c| c == conversation))
                 || store.ended.values().any(|e| e.unit_run.is_some() && e.conversations.iter().any(|c| c == conversation))
             {
                 return Err("A Unit conversation cannot resume outside its run".into());
@@ -8104,6 +8116,7 @@ impl Harness {
         if let Origin::Unit(sent) = origin {
             self.check_unit_spawn(req, &declared.under)?;
             meta["unitRun"] = req["unitRun"].clone();
+            meta["unitMember"] = req["role"].clone();
             sent.set(true);
         }
         // Before the process exists: any conversation it creates is younger (MCR-179)
@@ -15797,7 +15810,9 @@ mod tests {
                         let session = sessions.get_mut(req["id"].as_str().unwrap()).unwrap();
                         if session["exit"].is_null() {
                             if late.is_zero() {
-                                session["exit"] = json!(0);
+                                session["exit"] = if session["meta"]["unitRun"].is_string() {
+                                    json!(runner::Exit { code: 0, signal: None, at: now_ms() })
+                                } else { json!(0) };
                             } else {
                                 leaving.insert(req["id"].as_str().unwrap().into(), Instant::now());
                             }

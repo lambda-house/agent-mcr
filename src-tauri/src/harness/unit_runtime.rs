@@ -23,6 +23,9 @@ enum Action {
     Start,
     Engineer,
     Validate,
+    ReplaceLead,
+    ReplaceValidator,
+    Reconcile,
 }
 
 #[derive(Deserialize)]
@@ -38,6 +41,7 @@ pub(crate) struct Request {
     digest: Option<String>,
     issue: Option<String>,
     run_id: Option<String>,
+    target: Option<String>,
     head: Option<String>,
 }
 
@@ -70,16 +74,29 @@ impl Request {
             );
         }
         crate::worktrees::operator_request(Path::new(&r.repository), "unit-check", Some(&r.base))?;
-        if r.action != Action::Status && !r.digest.as_deref().is_some_and(|s| hex(s, 64)) {
+        if !matches!(r.action, Action::Status | Action::Revoke) && !r.digest.as_deref().is_some_and(|s| hex(s, 64)) {
             return Err(STALE.into());
         }
         if r.action == Action::Start {
             r.reference(r.issue.as_deref().unwrap_or_default())?;
         }
-        if matches!(r.action, Action::Engineer | Action::Validate) && !r.run_id.as_deref().is_some_and(|s| hex(s, 32)) {
+        if matches!(
+            r.action,
+            Action::ReplaceLead | Action::ReplaceValidator | Action::Reconcile
+        ) && !r.target.as_deref().is_some_and(|s| hex(s, 12))
+        {
+            return Err("Choose a session".into());
+        }
+        if matches!(
+            r.action,
+            Action::Engineer | Action::Validate | Action::ReplaceLead | Action::ReplaceValidator | Action::Reconcile
+        ) && !r.run_id.as_deref().is_some_and(|s| hex(s, 32))
+        {
             return Err("Choose a run".into());
         }
-        if r.action == Action::Validate && !r.head.as_deref().is_some_and(|s| hex(s, 40) || hex(s, 64)) {
+        if matches!(r.action, Action::Validate | Action::ReplaceValidator)
+            && !r.head.as_deref().is_some_and(|s| hex(s, 40) || hex(s, 64))
+        {
             return Err("Supply a full lowercase Git commit id".into());
         }
         Ok(r)
@@ -99,6 +116,21 @@ impl Request {
         Ok(reference)
     }
 
+    pub(crate) fn approval_details(&self, status: &Value) -> Result<String, String> {
+        if status["digest"] != json!(self.digest) || status["optedIn"] != true {
+            return Err(STALE.into());
+        }
+        status["roles"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .ok_or(STALE.into())
+    }
+
+    pub(crate) fn approving(&self) -> bool {
+        self.action == Action::Approve
+    }
+
     pub(crate) fn question(&self) -> Option<String> {
         let action = match self.action {
             Action::Status => return None,
@@ -107,20 +139,36 @@ impl Request {
             Action::Approve => "Approve the saved charter for local Claude launches".into(),
             Action::Start => format!("Start the Claude lead for {}", self.issue.as_deref()?),
             Action::Engineer => format!("Start a Claude engineer for run {}", self.run_id.as_deref()?),
+            Action::ReplaceLead => format!(
+                "Replace ended lead {} in run {} under the current charter, keeping all counts",
+                self.target.as_deref()?,
+                self.run_id.as_deref()?
+            ),
+            Action::ReplaceValidator => format!(
+                "Replace ended validator {} without a verdict in run {} at {} and spend another review round",
+                self.target.as_deref()?,
+                self.run_id.as_deref()?,
+                self.head.as_deref()?
+            ),
+            Action::Reconcile => format!(
+                "Confirm the recorded launch of {} in run {} only if the runner matches it",
+                self.target.as_deref()?,
+                self.run_id.as_deref()?
+            ),
             Action::Validate => format!(
                 "Start an independent Claude validator for run {} at {}",
                 self.run_id.as_deref()?,
                 self.head.as_deref()?
             ),
         };
+        let charter = if self.action == Action::Revoke {
+            String::new()
+        } else {
+            format!("\n\nCharter {}", self.digest.as_deref()?)
+        };
         Some(format!(
-            "{action}?\n{}\n{}\nBase {} · Build {} · CI {}\n\n{LIMIT}\n\nCharter {}",
-            self.project,
-            self.repository,
-            self.base,
-            self.local_build,
-            self.ci_environment,
-            self.digest.as_deref().unwrap_or_default()
+            "{action}?\n{}\n{}\nBase {} · Build {} · CI {}\n\n{LIMIT}{charter}",
+            self.project, self.repository, self.base, self.local_build, self.ci_environment
         ))
     }
 
@@ -184,6 +232,8 @@ fn limited(mut role: Launchable, member: &str, skills: &Snapshot, max: u32) -> R
 }
 
 struct Plan {
+    charter: String,
+    details: String,
     digest: String,
     blockers: Vec<String>,
     limitations: Vec<String>,
@@ -235,6 +285,7 @@ fn plan(dir: &Path, r: &Request, unit: Definition, sign_in: &str) -> Result<Plan
         lower.ceiling = Some(lead.reference());
         roles.insert("engineer".into(), lower);
     }
+    let first_role = limitations.len();
     for (member, l) in &roles {
         let p = &l.profile;
         limitations.push(format!(
@@ -252,12 +303,11 @@ fn plan(dir: &Path, r: &Request, unit: Definition, sign_in: &str) -> Result<Plan
             .map(|(m, l)| (m.clone(), l.digest.clone()))
             .collect::<BTreeMap<_, _>>()
     };
-    let digest = digest(
+    let charter = digest(
         &serde_json::to_vec(&(
             "local-only-v1",
             &r.project,
             &r.revision,
-            sign_in,
             &charter.digest,
             skills.digest(),
             hashes(&raw),
@@ -265,7 +315,11 @@ fn plan(dir: &Path, r: &Request, unit: Definition, sign_in: &str) -> Result<Plan
         ))
         .map_err(|e| e.to_string())?,
     );
+    // Only the consent challenge expires with this service and Work connection.
+    let digest = digest(&serde_json::to_vec(&(&charter, sign_in)).map_err(|e| e.to_string())?);
     Ok(Plan {
+        charter,
+        details: limitations[first_role..].join("\n"),
         digest,
         blockers,
         limitations,
@@ -295,6 +349,7 @@ struct Record {
     head: Option<String>,
     at: u64,
     confirmed: bool,
+    replaces: Option<String>,
 }
 
 // A vault entry names the committed image. Replacing, deleting or rolling
@@ -338,9 +393,46 @@ impl Book {
         self.binding.is_some() && self.approved.as_ref() == Some(&p.digest) && p.blockers.is_empty()
     }
 
+    fn in_scope(&self, e: &Record, r: &Request) -> bool {
+        self.pins
+            .get(&e.digest)
+            .is_some_and(|pin| pin["binding"] == json!(r.binding()) && pin["project"] == r.project)
+    }
+
+    fn reconcile(&mut self, r: &Request, live: &[Value]) -> Result<(), String> {
+        let i = self
+            .records
+            .iter()
+            .position(|e| {
+                !e.confirmed
+                    && self.in_scope(e, r)
+                    && Some(&e.run_id) == r.run_id.as_ref()
+                    && Some(&e.session) == r.target.as_ref()
+            })
+            .ok_or(STALE)?;
+        let e = &mut self.records[i];
+        if !live.iter().any(|row| {
+            row["id"] == e.session && row["meta"]["unitRun"] == e.run_id && row["meta"]["unitMember"] == e.member
+        }) {
+            return Err("Runner has no matching session. The reservation stays blocked.".into());
+        }
+        e.confirmed = true;
+        Ok(())
+    }
+
+    fn uncertain(&self, p: &Plan) -> bool {
+        self.records.iter().any(|e| !e.confirmed && e.digest == p.charter)
+    }
+
     fn reserve(&mut self, r: &Request, p: &Plan, live: &[Value]) -> Result<Value, String> {
         if !self.approved(p) || r.digest.as_ref() != Some(&p.digest) {
             return Err(STALE.into());
+        }
+        if self.uncertain(p) {
+            return Err("Check the unconfirmed launch before starting another session".into());
+        }
+        if live.iter().any(|row| row["id"].as_str().is_none_or(str::is_empty)) {
+            return Err("Incomplete runner list".into());
         }
         let session = runner::random_id()[..12].to_string();
         let mut up = None;
@@ -353,43 +445,70 @@ impl Book {
                 }
                 (runner::random_id(), issue, "supervisor")
             }
-            Action::Engineer | Action::Validate => {
+            Action::Engineer | Action::Validate | Action::ReplaceLead | Action::ReplaceValidator => {
                 let id = r.run_id.as_ref().ok_or("Missing run")?;
-                let mut records = self.records.iter().filter(|e| &e.run_id == id);
-                let lead = records
-                    .next()
-                    .filter(|e| e.member == "supervisor" && e.confirmed && e.digest == p.digest)
-                    .ok_or("No lead for that run and charter")?;
-                let active = |e: &Record| live.iter().any(|s| s["id"] == e.session && s["exit"].is_null());
-                if !live
-                    .iter()
-                    .any(|s| s["id"] == lead.session && s["exit"].is_null() && s["meta"]["unitRun"] == *id)
-                {
-                    return Err("The lead for that run is no longer active".into());
+                let records = || self.records.iter().filter(|e| &e.run_id == id);
+                if records().any(|e| !e.confirmed) {
+                    return Err("Resolve the uncertain launch in this run first".into());
                 }
-                let member = if r.action == Action::Engineer {
-                    let max = p.roles["supervisor"].profile.limits.max_executors.unwrap_or(0);
-                    if records.filter(|e| e.member == "engineer").count() >= max as usize {
-                        return Err("Engineer limit reached".into());
+                let lead = records()
+                    .rfind(|e| e.member == "supervisor")
+                    .filter(|e| self.in_scope(e, r))
+                    .ok_or("No lead for this project and run")?;
+                let active = |e: &Record| {
+                    live.iter()
+                        .any(|s| s["id"] == e.session && runner::Exit::deserialize(&s["exit"]).is_err())
+                };
+                let member = if r.action == Action::ReplaceLead {
+                    if r.target.as_ref() != Some(&lead.session)
+                        || records().any(|e| e.member == "supervisor" && active(e))
+                    {
+                        return Err("Only the latest ended lead can be replaced".into());
                     }
-                    up = Some(&lead.session);
-                    "engineer"
+                    "supervisor"
                 } else {
-                    for v in records.filter(|e| e.member == "validator") {
-                        if !v.confirmed || active(v) {
-                            return Err("Finish the previous validator or resolve its uncertain start first".into());
-                        }
-                        if v.head == r.head {
-                            return Err("That head already has a validator".into());
-                        }
-                        previous.push(format!("{} at {}", v.session, v.head.as_deref().ok_or("Missing head")?));
+                    if lead.digest != p.charter
+                        || !live
+                            .iter()
+                            .any(|s| s["id"] == lead.session && s["exit"].is_null() && s["meta"]["unitRun"] == *id)
+                    {
+                        return Err("This run needs a live lead under the current charter".into());
                     }
-                    if previous.len() >= p.unit.spec.delivery.max_rounds.min(4) as usize {
-                        return Err(
-                            "Four review rounds reached. Escalate to the operator before any further review.".into(),
-                        );
+                    if r.action == Action::Engineer {
+                        let mut max = p.roles["supervisor"].profile.limits.max_executors.unwrap_or(0) as u64;
+                        for e in records().filter(|e| e.member == "supervisor") {
+                            max = max.min(self.pins[&e.digest]["engineers"].as_u64().ok_or(STALE)?);
+                        }
+                        if records().filter(|e| e.member == "engineer").count() >= max as usize {
+                            return Err("Engineer limit reached".into());
+                        }
+                        up = Some(&lead.session);
+                        "engineer"
+                    } else {
+                        let mut latest = None;
+                        for v in records().filter(|e| e.member == "validator") {
+                            if active(v) {
+                                return Err("Finish the previous validator first".into());
+                            }
+                            if v.head == r.head && r.action == Action::Validate {
+                                return Err("That head already has a validator".into());
+                            }
+                            latest = Some(v);
+                            previous.push(format!("{} at {}", v.session, v.head.as_deref().ok_or("Missing head")?));
+                        }
+                        if r.action == Action::ReplaceValidator
+                            && !latest.is_some_and(|v| Some(&v.session) == r.target.as_ref() && v.head == r.head)
+                        {
+                            return Err("Only the latest ended validator on the same head can be replaced".into());
+                        }
+                        if previous.len() >= p.unit.spec.delivery.max_rounds.min(4) as usize {
+                            return Err(
+                                "Four review rounds reached. Escalate to the operator before any further review."
+                                    .into(),
+                            );
+                        }
+                        "validator"
                     }
-                    "validator"
                 };
                 (id.clone(), lead.issue.clone(), member)
             }
@@ -415,16 +534,20 @@ impl Book {
         let request = json!({"profile":p.roles[member].profile.id,"agent":"claude","role":member,
             "name":format!("{issue} · {member} · {}",&run_id[..8]),"task":task,"refs":[reference],
             "supervisor":up,"worktree":tree,"unitRun":run_id,"unitSession":session});
-        self.pins.entry(p.digest.clone()).or_insert_with(|| {
+        self.pins.entry(p.charter.clone()).or_insert_with(|| {
             json!({
-                "definition":p.unit,"skills":p.skills.text(),"skillDigest":p.skills.digest(),
+                "engineers":p.roles["supervisor"].profile.limits.max_executors, "definition":p.unit,"skills":p.skills.text(),"skillDigest":p.skills.digest(),
                 "roles":p.roles.iter().map(|(name,l)|(name,&l.text)).collect::<BTreeMap<_,_>>(),
                 "project":r.project,"binding":r.binding(),"revision":r.revision
             })
         });
         self.records.push(Record {
             run_id,
-            digest: p.digest.clone(),
+            digest: p.charter.clone(),
+            replaces: r
+                .target
+                .clone()
+                .filter(|_| matches!(r.action, Action::ReplaceLead | Action::ReplaceValidator)),
             issue,
             member: member.into(),
             session,
@@ -462,6 +585,29 @@ impl Harness {
         let sign_in = refs::Declared::of(&json!({}), under)?.under;
         self.check_unit_identity(&sign_in)?;
         let _guard = SERIAL.lock().map_err(|_| "Units state unavailable")?;
+        let account = format!(
+            "unit-{}",
+            digest(&serde_json::to_vec(&(&self.dir, &r.project)).map_err(|e| e.to_string())?)
+        );
+        let journal = Journal {
+            dir: &self.dir,
+            vault: self.roles_known.as_ref(),
+            account,
+        };
+        let mut book = journal.load()?;
+        let binding = digest(&serde_json::to_vec(&(&sign_in, r.binding())).map_err(|e| e.to_string())?);
+        let opted = book.binding.as_ref() == Some(&binding);
+        self.check_unit_identity(&sign_in)?;
+        // Withdrawal needs no valid preset, roles, approval or fresh preview.
+        if r.action == Action::Revoke {
+            if !opted {
+                return Err("No matching opt-in under this sign-in".into());
+            }
+            book.binding = None;
+            book.approved = None;
+            journal.save(&book)?;
+            return Ok(json!({"revision":r.revision,"optedIn":false,"approved":false,"runs":[]}));
+        }
         let (yaml, revision) = units::load_revision(&self.dir)?;
         if r.revision != revision {
             return Err(STALE.into());
@@ -470,23 +616,11 @@ impl Harness {
         if r.action != Action::Status && r.digest.as_ref() != Some(&p.digest) {
             return Err(STALE.into());
         }
-        let account = format!(
-            "unit-{}",
-            digest(&serde_json::to_vec(&(&self.dir, &sign_in, &r.project)).map_err(|e| e.to_string())?)
-        );
-        let journal = Journal {
-            dir: &self.dir,
-            vault: self.roles_known.as_ref(),
-            account,
-        };
-        let mut book = journal.load()?;
-        let binding = digest(&serde_json::to_vec(&r.binding()).map_err(|e| e.to_string())?);
-        let opted = book.binding.as_ref() == Some(&binding);
         self.check_unit_identity(&sign_in)?;
         match r.action {
             Action::Status => {}
-            Action::OptIn | Action::Revoke => {
-                book.binding = (r.action == Action::OptIn).then(|| binding.clone());
+            Action::OptIn => {
+                book.binding = Some(binding.clone());
                 book.approved = None;
                 journal.save(&book)?;
             }
@@ -497,15 +631,23 @@ impl Harness {
                 book.approved = Some(p.digest.clone());
                 journal.save(&book)?;
             }
+            Action::Reconcile => {
+                if !opted {
+                    return Err(STALE.into());
+                }
+                book.reconcile(&r, &self.runner_sessions()?)?;
+                self.check_unit_identity(&sign_in)?;
+                journal.save(&book)?;
+            }
             _ => {
-                if !opted || !book.approved(&p) || book.records.iter().any(|e| !e.confirmed && e.digest == p.digest) {
+                if !opted || !book.approved(&p) {
                     return Err("Approve this project and charter first".into());
                 }
                 let repo = Path::new(&r.repository);
                 if self.resolve(repo).as_deref().ok() != Some(repo) || !agent_found("claude", repo) {
                     return Err("Check the repository folder and Claude installation".into());
                 }
-                let mut req = book.reserve(&r, &p, &self.sessions()?)?;
+                let mut req = book.reserve(&r, &p, &self.runner_sessions()?)?;
                 req["unitRequest"] = value;
                 let declared = refs::Declared::of(&req, under)?;
                 if let Some((project, id)) = refs::work_item(&declared.refs[0]) {
@@ -548,21 +690,15 @@ impl Harness {
             }
         }
         self.check_unit_identity(&sign_in)?;
-        // Edits invalidate approval and prevent further launches into older
-        // runs, but their sessions still belong to this exact project binding.
-        let scope = json!(r.binding());
-        let runs: Vec<_> = book
-            .records
-            .iter()
-            .filter(|e| e.confirmed && book.pins.get(&e.digest).is_some_and(|pin| pin["binding"] == scope))
-            .collect();
+        let opted = book.binding.as_ref() == Some(&binding);
+        let runs: Vec<_> = book.records.iter().filter(|e| opted && book.in_scope(e, &r)).collect();
         let mut blockers = p.blockers.clone();
-        if book.records.iter().any(|e| !e.confirmed && e.digest == p.digest) {
-            blockers.push("A launch is unconfirmed. Check Live before continuing.".into());
+        if opted && book.uncertain(&p) {
+            blockers.push("Check the unconfirmed launch before starting another session".into());
         }
         Ok(
-            json!({"revision":revision,"digest":p.digest,"optedIn":book.binding.as_ref()==Some(&binding),
-            "approved":book.approved(&p),"blockers":blockers,"limitations":p.limitations,"runs":runs}),
+            json!({"revision":revision,"digest":p.digest,"charter":p.charter,"optedIn":opted,
+            "approved":opted && book.approved(&p),"blockers":blockers,"limitations":p.limitations,"roles":p.details,"runs":runs}),
         )
     }
 }
@@ -712,6 +848,85 @@ mod tests {
     }
 
     #[test]
+    fn recovery_needs_exact_runner_identity_and_preserves_rounds() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut r = Request::parse(request(temp.path())).unwrap();
+        let p = prepare(temp.path(), &r, "first");
+        let mut book = Book {
+            binding: Some("bound".into()),
+            approved: Some(p.digest.clone()),
+            ..Book::default()
+        };
+        r.digest = book.approved.clone();
+        r.action = Action::Start;
+        r.issue = Some("MCR-482".into());
+        let start = book.reserve(&r, &p, &[]).unwrap();
+        r.run_id = Some(book.records[0].run_id.clone());
+        r.target = Some(book.records[0].session.clone());
+        let row = json!({"id":start["unitSession"],"meta":{"unitRun":start["unitRun"],"unitMember":"supervisor"}});
+        r.issue = Some("MCR-501".into());
+        assert!(book.reserve(&r, &p, &[]).unwrap_err().contains("unconfirmed"));
+        r.action = Action::Reconcile;
+        assert!(book.reconcile(&r, &[]).is_err());
+        let mut wrong = row.clone();
+        wrong["meta"]["unitRun"] = json!("other");
+        assert!(book.reconcile(&r, &[wrong]).is_err());
+        book.reconcile(&r, std::slice::from_ref(&row)).unwrap();
+        assert!(book.reconcile(&r, std::slice::from_ref(&row)).is_err());
+        r.action = Action::ReplaceLead;
+        let mut bad = row.clone();
+        bad["exit"] = json!({});
+        assert!(book.reserve(&r, &p, &[bad]).is_err());
+        let replaced = book.reserve(&r, &p, &[]).unwrap();
+        book.records.last_mut().unwrap().confirmed = true;
+        assert!(book.reserve(&r, &p, &[]).is_err());
+        let live = [json!({"id":replaced["unitSession"],"meta":{"unitRun":start["unitRun"]}})];
+        r.action = Action::Validate;
+        r.head = Some("b".repeat(40));
+        for _ in 0..4 {
+            book.reserve(&r, &p, &live).unwrap();
+            let last = book.records.last_mut().unwrap();
+            last.confirmed = true;
+            r.target = Some(last.session.clone());
+            r.action = Action::ReplaceValidator;
+        }
+        assert!(book.reserve(&r, &p, &live).unwrap_err().contains("Four"));
+    }
+
+    #[test]
+    fn cleared_and_expired_unit_conversations_stay_blocked() {
+        use super::super::{apply_hook, read_store, Store, Tracked};
+        let mut store = Store::default();
+        store.sessions.insert(
+            "lead".into(),
+            Tracked {
+                profile: "claude".into(),
+                unit_run: Some("run".into()),
+                launch_conversation: Some("first".into()),
+                agent_session: Some("first".into()),
+                ..Tracked::default()
+            },
+        );
+        for id in ["middle", "last"] {
+            apply_hook(
+                &mut store,
+                "lead",
+                "SessionStart",
+                &json!({"session_id":id,"source":"clear"}),
+            );
+        }
+        assert_eq!(store.sessions["lead"].agent_session.as_deref(), Some("last"));
+        store.remember_ended("lead", runner::now_ms());
+        store.sessions.remove("lead");
+        store.drop_ended("lead");
+        let (stored, lost) = read_store(&serde_json::to_vec(&store).unwrap()).unwrap();
+        assert!(lost.is_empty());
+        for id in ["first", "middle", "last"] {
+            assert!(stored.unit_conversations.contains(&digest(id.as_bytes())));
+        }
+    }
+
+    #[test]
     fn the_vault_receipt_rejects_an_edited_or_missing_record() {
         let temp = tempfile::tempdir().unwrap();
         let vault = crate::vault::Held::default();
@@ -844,20 +1059,85 @@ mod tests {
             assert!(pin.profile.definition.contains(LIMIT));
         }
         assert_eq!(lock(&spawned).len(), 3);
+        // The runner stays up while Work changes identity.
+        h.memory.disconnect();
+        rig.sign_in();
+        req["action"] = json!("status");
+        let renewed = call(&h, &req).unwrap();
+        assert_eq!(renewed["optedIn"], false);
+        assert_eq!(renewed["approved"], false);
+        assert_eq!(renewed["runs"], json!([]));
+        assert_eq!(renewed["charter"], started["charter"]);
+        req["action"] = json!("optIn");
+        assert!(call(&h, &req).is_err());
+        req["digest"] = renewed["digest"].clone();
+        assert_eq!(call(&h, &req).unwrap()["runs"], reviewed["runs"]);
+        req["action"] = json!("start");
+        assert!(call(&h, &req).is_err());
+        req["action"] = json!("approve");
+        let r = Request::parse(req.clone()).unwrap();
+        let details = r.approval_details(&call(&h, &req).unwrap()).unwrap();
+        for member in ["supervisor", "engineer", "validator"] {
+            assert!(details.contains(member));
+        }
+        assert!(r.approval_details(&started).is_err());
+        req["action"] = json!("start");
+        assert!(call(&h, &req).unwrap_err().contains("already"));
+        req["action"] = json!("replaceValidator");
+        req["target"] = json!(validator);
+        assert!(call(&h, &req).is_err());
+        h.runner(json!({"op":"signal","id":validator,"signal":"HUP"})).unwrap();
+        req["head"] = json!("a".repeat(40));
+        assert!(call(&h, &req).unwrap_err().contains("same head"));
+        req["head"] = json!(commit);
+        let retry = call(&h, &req).unwrap();
+        assert_eq!(retry["runs"][3]["replaces"], validator);
+        assert_eq!(retry["runs"][3]["runId"], lead["runId"]);
+        assert_ne!(retry["runs"][3]["session"], validator);
+        assert_eq!(retry["runs"][3]["head"], commit);
+        assert!(call(&h, &req).is_err());
         let imported = units::save(&dir, with_backlog(), &rev).unwrap();
         req["revision"] = json!(imported);
         req["action"] = json!("status");
         let edited = call(&h, &req).unwrap();
         assert_eq!(edited["approved"], false);
-        assert_eq!(edited["runs"], reviewed["runs"]);
+        assert_eq!(edited["runs"], retry["runs"]);
         req["digest"] = edited["digest"].clone();
         req["action"] = json!("approve");
         call(&h, &req).unwrap();
         req["action"] = json!("engineer");
         assert!(call(&h, &req).is_err());
-        assert_eq!(lock(&spawned).len(), 3);
+        assert_eq!(lock(&spawned).len(), 4);
+        req["action"] = json!("replaceLead");
+        req["target"] = json!(id);
+        assert!(call(&h, &req).is_err());
+        h.runner(json!({"op":"signal","id":id,"signal":"HUP"})).unwrap();
+        let replaced = call(&h, &req).unwrap();
+        let new_lead = &replaced["runs"][4];
+        assert_eq!(new_lead["replaces"], id);
+        assert_eq!(new_lead["runId"], lead["runId"]);
+        assert_ne!(new_lead["session"], id);
+        assert!(call(&h, &req).is_err());
+        req["action"] = json!("engineer");
+        for _ in 0..2 {
+            let workers = call(&h, &req).unwrap();
+            let latest = workers["runs"].as_array().unwrap().last().unwrap()["session"]
+                .as_str()
+                .unwrap();
+            assert_eq!(json!(lock(&h.store).sessions[latest].supervisor), new_lead["session"]);
+        }
+        assert!(call(&h, &req).unwrap_err().contains("limit"));
+        assert_eq!(lock(&spawned).len(), 7);
         req["action"] = json!("revoke");
+        req["revision"] = json!("obsolete");
+        req["digest"] = Value::Null;
         assert_eq!(call(&h, &req).unwrap()["optedIn"], false);
+        req["revision"] = edited["revision"].clone();
+        req["digest"] = edited["digest"].clone();
+        req["action"] = json!("status");
+        let revoked = call(&h, &req).unwrap();
+        assert_eq!(revoked["optedIn"], false);
+        assert_eq!(revoked["approved"], false);
         req["action"] = json!("engineer");
         assert!(call(&h, &req).is_err());
         assert!(!dir.join("roles.yaml").exists());
