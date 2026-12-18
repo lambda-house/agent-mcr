@@ -21,10 +21,10 @@ Native consent covers opt-in, charter and launches. Reconnect clears consent, ed
 - `tell_waiting` tells the operator and the session's supervisor that it waits, also when no input box was seen for a task or notice. That mark (`Attention::own`) keeps D6 but asks nothing: a key there starts a line ([typing-holds.md](typing-holds.md)).
 
 **Reading the terminal (`look`, MCR-71)**
-- Codex’s notify hook misses approval requests and the entire first turn until it ends.
-- Removing a mark restores `Attention.was` so idle sessions can drain their queues. A Codex title clears a reported mark only if it asked at the previous look under that mark.
-- Claude (MCR-539): only an empty composer clears a mark; look for it before claim and paste, and for the sent words before Enter. A suggestion counts as empty only by its drawing (`claude_faint_text`); an Enter alone could send it.
-- Rejected: making Codex announce always (`tui.notification_condition`). It then announces every turn end too.
+- Codex's notify hook misses approval requests, and the first turn until its end.
+- Removing a mark restores `Attention.was`, so idle sessions drain their queues. A Codex title clears a reported mark only if it asked at the last look under it.
+- Claude (MCR-539): only an empty composer clears a mark; look for it before claim and paste, for the sent words before Enter. A suggestion is empty only by its drawing (`claude_faint_text`); an Enter could send it: a raw one goes alone or after plain text.
+- Rejected: `tui.notification_condition` always: Codex announces every turn end too.
 
 **Codex's own hooks (MCR-74)**
 - Off by default. `harness_codex_hooks` turns them on after a native dialog (owner, 18 Nov 2026); no MCP tool may set it.
@@ -43,7 +43,7 @@ Codex's folder question offers "Back to Agent Command Center", a list of every C
 - Before a Codex session named its conversation, and later for an idle one without hooks of its own (`conversation_unwatched`), text is typed only on proof (`own_conversation_shown`): a fresh screen in its own folder, or its own rollout open in its process and no other but its subagents'. The proof is read again under the writer lock just before the text.
 - The harness doesn't trust folders for Codex (MCR-181, the owner's decision).
 
-**Known limits**: only Claude's box is proved again between text and Enter. An unknown Claude screen delays work and keeps its mark; a paste not drawn in 3 s holds the session (more blocks the timer). `open_files` works on macOS and Linux only.
+**Known limits**: only Claude's box is proved again between text and Enter. Raw input trusts the last frame and knows no rebound submit key. An unknown Claude screen delays work; a paste not drawn in 3 s holds it (more blocks the timer). `open_files`: macOS and Linux only.
 
 ## The state file and session ends
 

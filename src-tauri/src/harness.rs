@@ -4841,6 +4841,10 @@ const PROMPT_LINE: &str = "Refused: the session is waiting for the operator. Onl
 /// no prompt is known there, so it claims none.
 const NO_COMPOSER_LINE: &str = "Refused: the harness cannot see that session's input box ready on its screen. It may show a menu, a question or other text, and only the operator answers there. Nothing was typed; look at its terminal";
 
+/// Why an Enter for Claude Code is refused in one write with other keys
+/// (`hides_enter`, MCR-539).
+const HIDDEN_ENTER_LINE: &str = "Refused: Claude Code's input box takes an Enter only alone or right after plain text, and only once. With other keys in the same input, or in another encoding, it could send text nobody here typed. Nothing was typed; send the keys first, look at the terminal, then press Enter with submit";
+
 /// The session's permission mark stops a write too (D6, MCR-339). Not the
 /// mark in `standing`, which stood when a notice was claimed and is no open
 /// prompt: the harness's own ("a task waits"), or an old approval of an
@@ -8837,24 +8841,27 @@ impl Harness {
     /// `place` sets the draft under the same lock. Nor into a permission
     /// prompt that opened while this waited for the lock (D6, MCR-339). Into
     /// Claude Code only where its input box is seen, empty or with text; a key
-    /// to a menu is refused, and an Enter needs `enter_takes` (MCR-539).
+    /// to a menu is refused, an Enter alone needs `enter_takes`, and one among
+    /// other keys is refused (`hides_enter`, MCR-539).
     fn write_raw(&self, session: &str, input: &str) -> Result<(), String> {
         let writer = self.writer(session);
         let _typing = lock(&writer);
         let keys = self.keys_so_far(session)?;
         let claude = self.is_claude(session);
-        let enter = input.contains('\r');
+        let hidden = claude && hides_enter(input);
+        // What is typed before the one Enter at its end
+        let before = input.strip_suffix('\r');
         // What stands in the box after this, where all of it is the harness's
         let (mut stands, mut missing_box) = (None, false);
-        if claude && enter && input.trim_matches('\r').is_empty() {
+        if claude && before.is_some_and(|text| text.trim().is_empty()) {
             missing_box = !self.enter_takes(session, keys, None);
         } else if claude {
             let own = self.own_text(session, keys);
             missing_box = !self.claude_screen(session).is_ok_and(|now| {
                 let own = own.filter(|text| now.shows(text));
                 let clear = now.empty() || now.suggests();
-                let seen = clear || own.is_some() || (!enter && now.with_text());
-                if !input.contains(|c: char| c.is_control() && c != '\n') {
+                let seen = clear || own.is_some() || (before.is_none() && now.with_text());
+                if plain_text(input) {
                     stands = own.or(clear.then(String::new)).map(|before| before + input);
                 }
                 seen
@@ -8862,7 +8869,7 @@ impl Harness {
         }
         let (refused, typed) = {
             let store = lock(&self.store);
-            let refused = write_refusal(&store, session).or_else(|| prompt_refusal(&store, session, None)).or(missing_box.then_some(NO_COMPOSER_LINE));
+            let refused = write_refusal(&store, session).or_else(|| prompt_refusal(&store, session, None)).or(hidden.then_some(HIDDEN_ENTER_LINE)).or(missing_box.then_some(NO_COMPOSER_LINE));
             (refused, store.sessions.get(session).map_or(0, |t| t.typed))
         };
         if let Some(why) = refused {
@@ -13049,6 +13056,35 @@ fn submit_writes(text: &str, bracketed: bool) -> Vec<String> {
     writes
 }
 
+/// No key in it: printable characters and line breaks
+fn plain_text(input: &str) -> bool {
+    !input.contains(|c: char| c.is_control() && c != '\n')
+}
+
+/// Whether raw input for Claude Code holds an Enter that is not simply the
+/// last key after plain text or nothing (MCR-539): a key before it may accept
+/// a suggestion, and what comes after it goes to a screen nobody looked at
+fn hides_enter(input: &str) -> bool {
+    encoded_enter(input) || (input.contains('\r') && !input.strip_suffix('\r').is_some_and(plain_text))
+}
+
+/// Whether `input` may hold an Enter other than CR: the keypad's (`ESC O M`),
+/// a key as `CSI ... u` or as xterm's `CSI 27;...~`. Which key those two name
+/// is not read: each counts. So does one cut short, which more input could end.
+fn encoded_enter(input: &str) -> bool {
+    let input = input.replace('\u{9b}', "\x1b[").replace('\u{8f}', "\x1bO");
+    input.split('\x1b').skip(1).any(|key| {
+        if let Some(csi) = key.strip_prefix('[') {
+            return match csi.chars().find(|c| ('@'..='~').contains(c)) {
+                Some('~') => csi.starts_with("27;"),
+                end => end.is_none_or(|c| c == 'u'),
+            };
+        }
+        let keypad = key.strip_prefix('O').map(|key| key.trim_start_matches(|c: char| c.is_ascii_digit() || c == ';'));
+        keypad.is_some_and(|key| key.is_empty() || key.starts_with('M'))
+    })
+}
+
 /// `terminal_write`'s input and whether to submit it. A model can't always
 /// produce a CR byte through tool arguments: a trailing `\r` or `\n` written
 /// out as two characters, or a trailing newline, means Enter.
@@ -13202,7 +13238,7 @@ fn supervisor_tools() -> Value {
         tool("task_status", "A task's state: queued, working, completed (with the agent's last message as result), delivered (the session reports no turn end) or failed.", json!({"task": {"type": "string"}}), &["task"]),
         tool("task_wait", "Wait until a task ends or the time is up, then return it.", json!({"task": {"type": "string"}, "timeout_seconds": wait}), &["task"]),
         tool("terminal_read", "The session's terminal as text (last lines).", json!({"session": session, "lines": {"type": "integer", "description": "Default 60, at most 2000"}}), &["session"]),
-        tool("terminal_write", "Type raw input into a session's terminal. Escape sequences in input are not interpreted: to press Enter, set submit to true (a trailing \\r or \\n written out as two characters counts as submit too). Refused while the session waits on a permission prompt, and for Claude Code while its input box is not on the screen (a menu, a question). There an Enter alone goes only onto text this tool typed, with no key of the operator's since, or into an empty box.", json!({"session": session, "input": {"type": "string"}, "submit": {"type": "boolean", "description": "Press Enter after the text, as a separate key 250 ms later; the text goes in as a paste when the program asked for that"}}), &["session", "input"]),
+        tool("terminal_write", "Type raw input into a session's terminal. Escape sequences in input are not interpreted: to press Enter, set submit to true (a trailing \\r or \\n written out as two characters counts as submit too). Refused while the session waits on a permission prompt, and for Claude Code while its input box is not on the screen (a menu, a question). There an Enter alone goes only onto text this tool typed, with no key of the operator's since, or into an empty box, and an Enter in one input with other keys is refused.", json!({"session": session, "input": {"type": "string"}, "submit": {"type": "boolean", "description": "Press Enter after the text, as a separate key 250 ms later; the text goes in as a paste when the program asked for that"}}), &["session", "input"]),
         tool("session_interrupt", "Stop the current turn (Esc for Claude, Ctrl-C otherwise).", json!({"session": session}), &["session"]),
         tool("session_restart", "End a session's agent and continue its conversation in a new process, so it loads its settings, MCP servers and the harness tools as they are now. Returns the new session: its id changes, the name, queued tasks and messages move over. Refused in the middle of a turn unless force is true. Without a saved conversation it starts fresh in the same folder (resumed: false).", json!({"session": session, "force": {"type": "boolean", "description": "Restart even while a turn is running; the turn is cut off"}, "refresh_profile": {"type": "boolean", "description": "A session started from an agent profile restarts with the version it ran; true takes the profile as it is now"}}), &["session"]),
         tool("session_end", "End a session by sending HUP. A managed worktree is checked after exit, with estimated bytes freed or the reason it was kept. Terminal output stays until session_forget.", json!({"session": session}), &["session"]),
@@ -23375,6 +23411,88 @@ Esc to cancel";
             assert!(h.tool("terminal_write", &json!({"session": "p", "input": input})).is_err());
         }
         assert_eq!(enters(&h), 1);
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-539 review 3, P2: an Enter in one write with another key, or in
+    /// another encoding, goes nowhere: that key may accept the suggestion the
+    /// Enter then sends. Plain text with its Enter, and a key alone, still go in
+    #[cfg(unix)]
+    #[test]
+    fn claude_takes_no_enter_hidden_among_other_keys() {
+        let write = |h: &Harness, input: &str| h.tool("terminal_write", &json!({"session": "p", "input": input})).map(|_| ());
+        let typed = |h: &Harness| lock(&h.typed).as_ref().unwrap().iter().map(|(_, d)| d.clone()).collect::<Vec<_>>();
+        let hidden = [
+            "\t\r", "\x1b[C\r", "\x1b[F\r", "\x05\r", "\x1b\r", "\r\r", "\rmore", "more\rmore", "more\t\r", "\x1b[200~more\x1b[201~\r",
+            "\x1b[13u", "\x1b[13;1u", "\x1b[13;1:1u", "\x1b[57414u", "\x1b[27;1;13~", "\x1bOM", "\u{9b}13u", "\u{8f}M", "\t\x1bOM", "more\x1b[13u", "\x1b[13", "\x1bO",
+        ];
+        let screens = [
+            ("a suggestion", claude_suggests("delete the branch", true)),
+            ("a suggestion, no cursor", claude_suggests("delete the branch", false)),
+            ("other words", claude_screen_with("their words")),
+            ("an empty box", claude_idle_screen()),
+        ];
+        for (what, screen) in screens {
+            let (dir, runner, h) = prompted_rig("claude");
+            lock(&h.shown).insert("p".into(), screen);
+            for input in hidden {
+                assert_eq!(write(&h, input), Err(HIDDEN_ENTER_LINE.into()), "{what}: {input:?}");
+            }
+            assert!(typed(&h).is_empty(), "{what}");
+            // What guards the operator's line and their prompt speaks first
+            h.control(&json!({"op": "operator_draft", "id": "p", "draft": true})).unwrap();
+            assert!(write(&h, "\t\r").unwrap_err().contains("unsent line"), "{what}");
+            assert_eq!(h.write_raw("p", "\t\r"), Err(HELD_LINE.into()), "{what}");
+            h.control(&json!({"op": "operator_draft", "id": "p", "draft": false})).unwrap();
+            Opens::Own.ask(&h);
+            assert_eq!(h.write_raw("p", "\x1b[13u"), Err(PROMPT_LINE.into()), "{what}");
+            assert!(typed(&h).is_empty(), "{what}");
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        // On a suggestion: blanks before an Enter make it no text of ours, a
+        // key alone goes in, and the Enter after it does not
+        for (input, goes) in [(" \r", false), ("more\r", true), ("\t", true), ("\x1b[C", true), ("\x1b[1;5C", true), ("\x1bOC", true), ("\x1b[3~", true), ("\x1b", true)] {
+            let (dir, runner, h) = prompted_rig("claude");
+            lock(&h.shown).insert("p".into(), claude_suggests("delete the branch", true));
+            assert_eq!(write(&h, input), if goes { Ok(()) } else { Err(NO_COMPOSER_LINE.into()) }, "{input:?}");
+            for shown in [claude_suggests("delete the branch", true), claude_screen_with("delete the branch")] {
+                lock(&h.shown).insert("p".into(), shown);
+                assert_eq!(write(&h, "\r"), Err(NO_COMPOSER_LINE.into()), "{input:?}");
+            }
+            assert_eq!(typed(&h), if goes { vec![input.to_string()] } else { vec![] });
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        // With submit the keys go in as a paste, and no Enter follows one that is not seen
+        for input in ["\t\\r", "\r\n", "\x1b[C\\n"] {
+            let (dir, runner, h) = prompted_rig("claude");
+            lock(&h.shown).insert("p".into(), claude_suggests("delete the branch", true));
+            assert_eq!(write(&h, input), Err(NOT_SENT.into()), "{input:?}");
+            assert_eq!((enters(&h), typed(&h).iter().all(|d| d.starts_with("\x1b[200~"))), (0, true), "{input:?}");
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        // A refusal forgets nothing: the Enter alone still sends the harness's own text
+        let (dir, runner, h) = prompted_rig("claude");
+        write(&h, "fix the test").unwrap();
+        assert_eq!(write(&h, "\x1b[C\r"), Err(HIDDEN_ENTER_LINE.into()));
+        write(&h, "\r").unwrap();
+        assert_eq!(typed(&h), ["fix the test", "\r"]);
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+        // Other agents have their own checks
+        let (dir, runner, h) = prompted_rig("qwen");
+        for input in ["\t\r", "\x1b[13u"] {
+            write(&h, input).unwrap();
+        }
+        assert_eq!(typed(&h), ["\t\r", "\x1b[13u"]);
         drop(h);
         drop(runner);
         let _ = std::fs::remove_dir_all(&dir);
