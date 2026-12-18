@@ -1,3 +1,4 @@
+import { useIncidentState } from '../utils/incidents';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Button } from '@lambda-house/ui';
 import { SettingsSection } from '@lambda-house/workbench';
@@ -17,10 +18,10 @@ export default function RolesSettings({ initialRole }: { initialRole?: string })
   const [info, setInfo] = useState<Info[]>([]);
   const [selected, setSelected] = useState(initialRole ?? '');
   const [view, setView] = useState<'form' | 'yaml'>('form');
-  const [yamlError, setYamlError] = useState('');
+  const [yamlError, setYamlError] = useIncidentState('roles.yaml.invalid', '');
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState('');
-  const [error, setError] = useState('');
+  const [error, setError] = useIncidentState('roles.edit.failed', '');
   const [cleared, setCleared] = useState('');
   const [formEdited, setFormEdited] = useState(false);
   // Settings → Inference's endpoints, for the endpoint picker; null until read, or when they could not be
@@ -192,7 +193,7 @@ function RoleForm({ name, def, info, agents, endpoints: read, file, busy, cleare
   onChange: (def: RoleDef, cleared?: string) => void; onRename: (to: string) => void; onDelete: () => void;
 }) {
   const [nameDraft, setNameDraft] = useState(name);
-  const [nameError, setNameError] = useState('');
+  const [nameError, setNameError] = useIncidentState('roles.name.invalid', '');
   const supervisor = name === SUPERVISOR;
   const a = agents.find(x => x.id === def.agent);
   // The Supervisor is never in plan mode or auto: the file check refuses both (review r12, r13)

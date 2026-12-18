@@ -1,3 +1,4 @@
+import { incident } from '../utils/incidents';
 import { useEffect, useState, type CSSProperties, type ReactNode } from 'react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { cacheState, compact, contextWindow, isIndexedAgent, sessionApi, usageSource, type Session, type Usage } from '../utils/sessions';
@@ -126,7 +127,7 @@ export default function SessionStats({ session, active, all }: {
     let live = true;
     const load = () => sessionApi.stats(provider, id)
       .then(s => { if (live) { setStats(held => keepSame(held, s)); setNote(''); } })
-      .catch(e => { if (live) setNote(err(e)); });
+      .catch(e => { if (live) setNote(incident('usage.read.failed', err(e), session.id)); });
     void load();
     const timer = setInterval(() => { if (!document.hidden) void load(); }, 10_000);
     return () => { live = false; clearInterval(timer); };

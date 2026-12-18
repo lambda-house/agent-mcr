@@ -1,3 +1,4 @@
+import { startIncidentLog } from './utils/incidents';
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App';
@@ -25,6 +26,8 @@ import { startRuntimePlugins } from './plugins/runtime';
 
 initPluginHost();
 if ('__TAURI_INTERNALS__' in window) void startRuntimePlugins();
+
+if ('__TAURI_INTERNALS__' in window) startIncidentLog();
 
 // Apply the persisted theme before the first paint (no dark flash in light
 // mode), and follow later changes

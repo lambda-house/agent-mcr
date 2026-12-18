@@ -1,3 +1,4 @@
+import { useIncidentState } from '../utils/incidents';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { GitBranch, RotateCw, ShieldAlert } from 'lucide-react';
 import { aheadBehind, changesApi, counts, diffLines, fileKey, findFile, pickFile, sideTotals, stagedLabel, treeLabel, type ChangedFile, type Changes, type ChangeSide, type Which } from '../utils/changes';
@@ -35,7 +36,7 @@ export default function ChangesPane({ session, active, hint }: { session: Hosted
 
 function GitChanges({ session, active, hint }: { session: Hosted; active: boolean; hint?: string }) {
   const [data, setData] = useState<Changes | null>(null);
-  const [error, setError] = useState('');
+  const [error, setError] = useIncidentState('changes.read.failed', '', session.id);
   // Only a press of Refresh shows that a read is under way: a read on focus
   // that brings the same answer changes no state, so nothing renders
   const [busy, setBusy] = useState(false);

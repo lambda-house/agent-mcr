@@ -54,6 +54,7 @@ mod features;
 mod units;
 mod harness_commands;
 mod app_counters;
+mod incidents;
 mod session_analysis;
 mod session_analysis_commands;
 mod session_mcp;
@@ -1389,6 +1390,7 @@ fn main() {
             listen_for_banners(app.handle());
             install_app_menu(app)?;
             harness_commands::window_opened();
+            incidents::start();
             session_analysis_commands::start_scanner(app.handle().clone());
             if let Ok(config_dir) = get_config_dir() {
                 let handle = app.handle().clone();
@@ -1420,6 +1422,7 @@ fn main() {
             serve_local_image(&ctx.app_handle().state::<AccessState>(), request.uri().path())
         })
         .invoke_handler(tauri::generate_handler![
+            incidents::record_incidents,
             terminal_fonts,
             harness_commands::harness_status,
             harness_commands::harness_launch_profile,

@@ -1,3 +1,4 @@
+import { useIncidentState } from '../utils/incidents';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button } from '@lambda-house/ui';
 import { SESSIONS_MOVED, harnessApi, type UpdateCheck } from '../utils/harness';
@@ -26,7 +27,7 @@ export default function UpdateBar({ home, ready, onStarted }: { home: string | u
   const [later, setLater] = useState(false);
   const [runner, setRunner] = useState<{ text: string; button: string } | null>(null);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
+  const [error, setError] = useIncidentState('updates.apply.failed', '');
   const began = useRef(false);
   // After an update: what changed since the version that last opened this window (`since`, '' for this version's own)
   const welcome = useStore(s => s.liveList.welcome);

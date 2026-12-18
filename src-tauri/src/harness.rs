@@ -32234,6 +32234,83 @@ mod tests {
         }
     }
 
+    /// MCR-231 slice 0. Exercise the first real reconciliation after the
+    /// persisted runner rows disappear. The test runner only answers IPC.
+    /// No macOS shutdown ordering is assumed. Print observations rather
+    /// than requiring the current loss of records to remain a feature.
+    #[test]
+    #[cfg(unix)]
+    fn runner_loss_baseline() {
+        for exit in ["none", "listed", "event"] {
+            let base = crate::ipc::test_socket_dir("mcr231");
+            std::fs::create_dir_all(&base).unwrap();
+            let temp = tempfile::tempdir_in(base).unwrap();
+            let dir = temp.path();
+            runner::set_consent(dir, true).unwrap();
+            let cwd = dir.display().to_string();
+            let lead = crate::profiles::choose(dir, "backlog@claude-opus").unwrap();
+            crate::profiles::pin(dir, &lead).unwrap();
+            let h = Harness::open(dir);
+            h.update(|s| {
+                for (id, profile, parent) in [
+                    ("root", "claude", None), ("lead", "claude", Some("root")),
+                    ("child", "claude", Some("lead")), ("worker", "codex", Some("lead")),
+                    ("shell", "terminal", None), ("deliberate", "claude", None),
+                ] {
+                    let conv = (id != "shell").then(|| format!("conversation-{id}"));
+                    s.sessions.insert(id.into(), Tracked {
+                        profile: profile.into(), state: if id == "worker" { "working" } else { "idle" }.into(),
+                        agent_session: conv.clone(), launch_conversation: conv, cwd: cwd.clone(),
+                        agent_profile: (id == "lead").then(|| lead.reference()), supervisor: parent.map(str::to_owned),
+                        ..Tracked::default()
+                    });
+                }
+                s.add_task_for_test("child", "queued");
+                s.add_task_for_test("worker", "working");
+                for task in s.tasks.values_mut() {
+                    task.by = "lead".into();
+                    if task.session == "worker" { task.state = "working".into(); task.started = now_ms(); }
+                }
+                s.waits.insert("wait".into(), Wait { id: "wait".into(), session: "lead".into(), created: now_ms(), ..Wait::default() });
+                s.end("deliberate");
+                if exit == "listed" { s.end("worker"); }
+            });
+            if exit == "event" {
+                h.runner_event(&json!({"event": "exited", "id": "worker", "exit": {"code": 0, "at": now_ms()}}));
+            }
+            drop(h);
+            let h = Harness::open(dir);
+            {
+                let s = lock(&h.store);
+                assert_eq!(s.sessions.len(), 6);
+                assert!(s.sessions["lead"].agent_profile.is_some());
+                assert_eq!(s.sessions["worker"].supervisor.as_deref(), Some("lead"));
+                assert_eq!(s.sessions["worker"].state == ENDED, exit != "none");
+                assert_eq!(s.sessions["deliberate"].state, ENDED);
+                assert_eq!(s.tasks.values().filter(|t| t.open()).count(), if exit == "event" { 1 } else { 2 });
+            }
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let (_, server) = codex_root_runner(dir, events.clone());
+            let listed = h.runner_sessions();
+            stop_test_runner(dir, server);
+            assert!(listed.unwrap().is_empty());
+            assert!(lock(&events).is_empty(), "reconciliation must neither spawn nor signal");
+            let (after, lost) = read_store(&std::fs::read(dir.join(STATE_FILE)).unwrap()).unwrap();
+            assert!(lost.is_empty());
+            assert_eq!(after.former_of("conversation-deliberate"), ["deliberate"]);
+            assert!(after.tasks.values().all(|t| t.finished == 0 || t.state == "failed"));
+            eprintln!("MCR-231 prior_worker_exit={exit} tracked={} ended={} folders={} conversations={} work={} pins={} links={} queued={} working={} failed={} cleared_waits={} messages={}",
+                after.sessions.len(), after.ended.len(), after.ended.values().filter(|e| e.cwd == cwd).count(),
+                after.ended.values().map(|e| e.conversations.len()).sum::<usize>(),
+                after.ended.values().filter(|e| e.work.is_some()).count(),
+                after.sessions.values().filter(|t| t.agent_profile.is_some()).count(),
+                after.sessions.values().filter(|t| t.supervisor.is_some()).count(),
+                after.tasks.values().filter(|t| t.state == "queued").count(),
+                after.tasks.values().filter(|t| t.state == "working").count(), after.tasks.values().filter(|t| t.state == "failed").count(),
+                after.waits.values().filter(|w| w.cleared != 0).count(), after.messages.len());
+        }
+    }
+
     // MCR-403: a session that is forgotten is remembered by its
     // conversations, and the session that resumes one answers to its ids
     #[test]

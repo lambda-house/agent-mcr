@@ -1,3 +1,4 @@
+import { incident } from '../utils/incidents';
 import { useEffect, useMemo, useState } from 'react';
 import { ArrowRight, ClipboardList, ListTodo, StickyNote, X } from 'lucide-react';
 import { create } from 'zustand';
@@ -46,7 +47,7 @@ export async function refreshBoard(): Promise<void> {
   try {
     const [b, list] = await Promise.all([harnessApi.board(), harnessApi.list()]);
     useBoard.setState(held => ({ board: keepSame(held.board, b), hosted: keepSame(held.hosted, list), error: '' }));
-  } catch (e) { useBoard.setState({ error: err(e) }); }
+  } catch (e) { useBoard.setState({ error: incident('board.update.failed', err(e)) }); }
 }
 
 const useBoardPoll = sharedPoll(refreshBoard, 3000);
@@ -149,13 +150,13 @@ export function NotesPanel() {
     setPosting(true);
     harnessApi.postNote(draft, hours, folders.includes(scope) ? scope : undefined)
       .then(() => { setDraft(''); return refreshBoard(); })
-      .catch(e => useBoard.setState({ error: err(e) }))
+      .catch(e => useBoard.setState({ error: incident('board.update.failed', err(e)) }))
       .finally(() => setPosting(false));
   };
   const remove = (id: string) => {
     if (removing !== id) { setRemoving(id); setTimeout(() => setRemoving(r => r === id ? '' : r), 3000); return; }
     setRemoving('');
-    harnessApi.removeNote(id).then(refreshBoard).catch(e => useBoard.setState({ error: err(e) }));
+    harnessApi.removeNote(id).then(refreshBoard).catch(e => useBoard.setState({ error: incident('board.update.failed', err(e)) }));
   };
 
   return <Pane as="section" className="hs-board" aria-label="Bulletin board" title="Bulletin board">

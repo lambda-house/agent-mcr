@@ -1,4 +1,5 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useIncidentState } from '../utils/incidents';
+import { useEffect, type ReactNode } from 'react';
 import { Button, SettingRow } from '@lambda-house/ui';
 import { SettingsSection, type Plugin, type SettingsTab } from '@lambda-house/workbench';
 import { disableAgents, enableAgents, refreshAgents, useAgents } from '@lambda-house/agents';
@@ -21,7 +22,7 @@ const errorText = (e: unknown) => e instanceof Error ? e.message : String(e);
 
 export default function AgentDocumentsAccess() {
   const enabled = useAgents(agents, s => s.enabled);
-  const [error, setError] = useState('');
+  const [error, setError] = useIncidentState('documents.access.failed', '');
   const available = agents.host.available;
   // Not scanned yet in this window: ask the backend whether reading is on
   useEffect(() => {

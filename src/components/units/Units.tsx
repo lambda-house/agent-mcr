@@ -1,3 +1,4 @@
+import { incident, useIncidentState, useVisibleIncident } from '../../utils/incidents';
 import { type ReactNode, useEffect, useId, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { Badge, Button, EmptyState, Tabs } from '@lambda-house/ui';
@@ -36,13 +37,13 @@ export default function Units({ shipped, codec, onImport, onExport, preset, onSa
   const [replaced, setReplaced] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState('');
-  const [failure, setFailure] = useState('');
+  const [failure, setFailure] = useIncidentState('units.definition.failed', '');
 
   useEffect(() => {
     let live = true;
     codec.parse(asked.text).then(
       read => { if (live) setAnswer({ asked, read }); },
-      e => { if (live) setAnswer({ asked, failed: String(e) }); },
+      e => { if (live) setAnswer({ asked, failed: incident('units.preview.failed', String(e)) }); },
     );
     return () => { live = false; };
   }, [asked, codec]);
@@ -52,6 +53,7 @@ export default function Units({ shipped, codec, onImport, onExport, preset, onSa
   const current = answer?.asked === asked ? answer : null;
   const unit = current?.read && 'definition' in current.read ? current.read : null;
   const error = current?.read && 'error' in current.read ? current.read.error : null;
+  useVisibleIncident('units.yaml.invalid', error !== null);
   const line = error === null ? null : faultLine(error);
 
   const say = (done: string, failed = '') => { setNote(done); setFailure(failed); };

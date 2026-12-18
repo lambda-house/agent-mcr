@@ -1,3 +1,4 @@
+import { useIncidentState } from '../utils/incidents';
 import { useEffect, useState } from 'react';
 import { SettingRow } from '@lambda-house/ui';
 import { HARNESS_PREFERENCES_CHANGED, harnessApi, heldCheckout, heldCheckoutsNote, type HarnessStatus } from '../utils/harness';
@@ -42,7 +43,7 @@ export default function HarnessSettingsSection() {
   const [forgetting, setForgetting] = useState(false);
   // Ended sessions the last forget left because each holds a managed worktree (MCR-233): only Close session in Live checks one
   const [held, setHeld] = useState<string[]>([]);
-  const [error, setError] = useState('');
+  const [error, setError] = useIncidentState('settings.harness.failed', '');
   // The first answer came: after that the card stays, also once Stop background processes clears the status (MCR-406 review r1)
   const [loaded, setLoaded] = useState(false);
   const hideNoise = useStore(s => s.liveList.hideNoise);

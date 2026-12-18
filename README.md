@@ -2,6 +2,8 @@
 
 **Agent Mission Control Room.** A local harness for a group of coding agents on macOS or Windows.
 
+Developed by Lambda House. Published by Paystream B.V.
+
 ![Agent MCR's Live view: the sessions of one folder with their state, context size and cost on the left, a session's terminal in the middle, and its Usage pane with context, cache, tokens and tool calls on the right](docs/images/live.png)
 
 - **Sessions.** The Claude Code and Codex sessions on this machine: active and inactive, who started whom, models, tokens, tool calls, and ticket mentions.

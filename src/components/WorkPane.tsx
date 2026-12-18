@@ -1,3 +1,4 @@
+import { incident, useIncidentState } from '../utils/incidents';
 import { useEffect, useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { create } from 'zustand';
@@ -97,7 +98,7 @@ export async function refreshWork(): Promise<void> {
     useWork.setState(held => ({ answer: keepSame(held.answer, answer), error: '' }));
   } catch (e) {
     // What was shown is not shown under a failed read: it may be another sign-in's. The sign-in the pane holds stays
-    if (mine === asked) useWork.setState({ answer: null, error: err(e) });
+    if (mine === asked) useWork.setState({ answer: null, error: incident('work.refresh.failed', err(e)) });
   }
 }
 
@@ -142,7 +143,7 @@ function JiraLink({ labels }: { labels: string[] }) {
 /** What an opened row shows: memory's `work_show`, as text */
 function Opened({ project, id, signIn }: { project: string; id: string; signIn?: string }) {
   const [shown, setShown] = useState<WorkItem | WorkAway | null>(null);
-  const [error, setError] = useState('');
+  const [error, setError] = useIncidentState('work.read.failed', '');
   useEffect(() => {
     let live = true;
     harnessApi.workItem(project, id, signIn ?? '').then(r => {
@@ -235,7 +236,7 @@ export function WorkPanel() {
   useEffect(() => setDraft(project ?? ''), [project]);
   const show = () => {
     const name = draft.trim();
-    if (!projectNameOk(name)) { setTypo('A project’s name has lower-case letters, digits and . _ - only, at most 40'); return; }
+    if (!projectNameOk(name)) { setTypo(incident('work.project.invalid', 'A project’s name has lower-case letters, digits and . _ - only, at most 40')); return; }
     setTypo('');
     // The sign-in held now, at the submit: none held yet, nothing is taken (Show is off until one is)
     const under = useWork.getState().chosenUnder;

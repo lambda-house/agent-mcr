@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { act } from 'react';
+import { startIncidentLog } from '../utils/incidents';
 import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -1977,6 +1978,21 @@ describe('Live workspace', () => {
       expect(needsBox()!.textContent).toContain('from the last good read');
       expect(needsBox()!.querySelectorAll('[data-done]')).toHaveLength(1);
       answer([]);
+    });
+
+    it('records an unavailable service through the app without logging the service error', async () => {
+      vi.mocked(harnessApi.status).mockRejectedValue(new Error('No answer: curl --token=secret'));
+      const writes: unknown[] = [];
+      mockIPC((command, args) => { if (command === 'record_incidents') writes.push(args); });
+      const stop = startIncidentLog();
+      try {
+        await start();
+        expect(host.textContent).toContain('No answer: curl --token=secret');
+        expect(writes).toEqual([{ events: [{ site: 'live.list.service', count: 1 }] }]);
+      } finally {
+        stop();
+        clearMocks();
+      }
     });
 
     // Without the service's status the list is not even asked for

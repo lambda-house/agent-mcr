@@ -1,3 +1,4 @@
+import { useIncidentState } from '../utils/incidents';
 import { useEffect, useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Button } from '@lambda-house/ui';
@@ -52,7 +53,7 @@ export default function TaskCopyDialog({ source, name, excerpt, ask, onDone, onC
   onCancel: () => void;
 }) {
   const [instruction, setInstruction] = useState('');
-  const [error, setError] = useState('');
+  const [error, setError] = useIncidentState('task.copy.failed', '', source);
   const [busy, setBusy] = useState(false);
   const field = useRef<HTMLTextAreaElement>(null);
   const titleId = useId();
