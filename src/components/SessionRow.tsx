@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { BellRing, Check, Hourglass, SquareKanban } from 'lucide-react';
+import LaunchPermissions from './LaunchPermissions';
 import AgentMark from './AgentMark';
 import { SessionFigures } from './SessionMetrics';
 import { formatAge } from '../utils/agent';
@@ -75,13 +76,13 @@ export function HostedRow({ hosted: h, label, tooltip = label, session, detail =
   const state = hostedState(h);
   const mark = stateMark(h, now);
   const summary = sessionSummary(h, now);
+  const mode = !h.exit && h.harness?.effectiveMode && agentInfo(h.harness.profile)?.guard === 'sandbox'
+    ? h.harness.effectiveMode : undefined;
   return <>
     <span className="hs-item-text">
       <strong title={tooltip}>{before}<AgentMark profile={h.harness?.profile || h.meta.profile || ''}/> {label}{after}</strong>
       {under}
-      {/* Of an agent that works in a sandbox of its own: what that is at launch, and who reviews a way out of it */}
-      {!h.exit && h.harness?.effectiveMode && agentInfo(h.harness.profile)?.guard === 'sandbox' &&
-        <small title={`Permissions at launch · ${h.harness.effectiveMode}`}>{h.harness.effectiveMode}</small>}
+      {mode && <small className="hs-permission-detail" aria-hidden="true">Permissions at launch · {mode}</small>}
       {detail && <small>{detail}</small>}
       {needsYou(h) && <small className="hs-needs">{h.harness?.attention?.text}</small>}
       {!h.exit && (h.waits ?? []).map(w => <small key={w.id} className={`hs-wait${w.overdue ? ' overdue' : ''}`}
@@ -97,6 +98,7 @@ export function HostedRow({ hosted: h, label, tooltip = label, session, detail =
         <span className="hs-state-text">{mark.label}</span>
       </span>
       {session && <SessionFigures session={session} cache={!h.exit}/>}
+      {mode && <LaunchPermissions mode={mode}/>}
       {!!board?.entries && <span className={`hs-board-mark${board.needs ? ' needs' : ''}`}
         title={`Its cockpit holds ${board.entries} ${board.entries > 1 ? 'entries' : 'entry'}${board.needs ? `, ${board.needs} for you to act on` : ''}: over its terminal`}>
         <SquareKanban size={11} aria-hidden="true"/>Cockpit {board.entries}
