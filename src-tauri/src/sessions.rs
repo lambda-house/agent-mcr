@@ -1,6 +1,10 @@
 //! Local transcript index. No credential/config files, symlinks, or transcript writes.
 use crate::session_db::Database;
-use crate::transcripts::{qwen_chat_id, qwen_person, Records};
+use crate::transcripts::{antigravity_transcript_id, qwen_chat_id, qwen_person, Records};
+/// Antigravity's sessions (`sessions/antigravity.rs`).
+pub mod antigravity {
+    include!("sessions/antigravity.rs");
+}
 /// OpenCode's sessions (`sessions/opencode.rs`). Included, not a file
 /// module: the examples take this file by `#[path]`, where a child module's
 /// file would be looked for elsewhere
@@ -42,6 +46,16 @@ impl Usage {
         // Qwen Code (MCR-287): the prompt count is the whole input side (the
         // cached count is part of it), the candidates count the whole output
         // side (the thoughts count is part of it): neither part is added again
+        if records == Records::Antigravity {
+            let cached = n("cache_read_tokens");
+            return Self {
+                input: n("input_tokens") + cached,
+                cached,
+                cache_write: 0,
+                output: n("output_tokens"),
+                reasoning: 0,
+            };
+        }
         if records == Records::Qwen {
             return Self {
                 input: n("promptTokenCount"),
@@ -653,6 +667,10 @@ struct Indexed {
     /// starts again, a repeat of the count read before it counts once more
     #[serde(skip)]
     codex_total: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    last_tool: String,
+    #[serde(skip)]
+    last_call_id: String,
     identity: String,
     observed_size: u64,
     caught_up: bool,
@@ -700,9 +718,10 @@ impl Indexed {
                 provider: provider.into(),
                 origin: if parent.is_some() {
                     "subagent"
-                } else if provider == "claude" || provider == "qwen" {
+                } else if provider == "claude" || provider == "qwen" || provider == "antigravity" {
                     // A Qwen Code chat under `chats` is the session's own
-                    // conversation (MCR-287); only those files are indexed
+                    // conversation (MCR-287); only those files are indexed.
+                    // Antigravity chats default to human unless DB says subagent.
                     "human"
                 } else {
                     "unknown"
@@ -719,6 +738,8 @@ impl Indexed {
             cumulative: Usage::default(),
             has_records: false,
             codex_total: 0,
+            last_tool: String::new(),
+            last_call_id: String::new(),
             identity: String::new(),
             observed_size: 0,
             caught_up: false,
@@ -756,7 +777,7 @@ impl Indexed {
         }
     }
     fn row(&mut self, r: Value) {
-        let at = r["timestamp"].as_str().unwrap_or("");
+        let at = r["timestamp"].as_str().or_else(|| r["created_at"].as_str()).unwrap_or("");
         let kind = r["type"].as_str().unwrap_or("");
         let p = &r["payload"];
         if !at.is_empty() {
@@ -955,6 +976,8 @@ impl Indexed {
             }
         } else if self.session.provider == "qwen" {
             self.qwen_row(&r);
+        } else if self.session.provider == "antigravity" {
+            self.antigravity_row(&r);
         } else {
             if let Some(cwd) = r["cwd"].as_str() {
                 self.session.cwd = cwd.into();
@@ -1086,6 +1109,77 @@ impl Indexed {
     /// so every response here is the main conversation's. A compaction is
     /// the `system` record `chat_compression`; the cache lifetime is not
     /// recorded, so a cold wakeup is a response after a pause (as Codex's)
+    /// Antigravity (`agy`): JSONL rows in `transcript_full.jsonl`
+    /// (`USER_INPUT`, `PLANNER_RESPONSE`, `GENERIC`).
+    fn antigravity_row(&mut self, r: &Value) {
+        let at = r["created_at"].as_str().unwrap_or("");
+        match r["type"].as_str().unwrap_or("") {
+            "USER_INPUT" => {
+                let text = antigravity::strip_user_request_tags(r["content"].as_str().unwrap_or(""));
+                self.session.title_from(&text);
+                self.session.event(at, "user", text, None);
+                self.session.status = "working".into();
+            }
+            "PLANNER_RESPONSE" => {
+                let model = strv(r, "model");
+                if !model.is_empty() {
+                    self.session.model = model.clone();
+                }
+                if let Some(step) = r["step_index"].as_u64() {
+                    let key = format!("agy-step:{step}");
+                    let usage = Usage::from(r, Records::Antigravity);
+                    let input = usage.input;
+                    self.session.context.response(input);
+                    let is_new = self.usage(key, usage.clone(), model);
+                    if is_new {
+                        self.session.context.counted(input);
+                        self.session.context.paused_response(
+                            millis(at),
+                            usage.cached,
+                            input.saturating_sub(usage.cached),
+                        );
+                        if let Some(text) = r["content"].as_str().filter(|s| !s.is_empty()) {
+                            self.session.event(at, "assistant", text.into(), None);
+                        }
+                        let mut calls = false;
+                        for call in r["tool_calls"].as_array().into_iter().flatten() {
+                            calls = true;
+                            let name = strv(call, "name");
+                            *self.session.tools.entry(name.clone()).or_default() += 1;
+                            let text = call["args"].to_string();
+                            let fact = tool_fact(call, &text, &name, self.offset);
+                            let call_id = call["id"].as_str().unwrap_or("");
+                            self.called(call_id, &name, &fact);
+                            self.last_tool = name.clone();
+                            self.last_call_id = call_id.to_string();
+                            self.session.tool_event(at, "tool", text, Some(name), fact);
+                        }
+                        self.session.status = if calls { "working" } else { "idle" }.into();
+                    }
+                }
+            }
+            "GENERIC" => {
+                let text = r["content"].as_str().unwrap_or("").to_string();
+                let bytes = text.len();
+                let tool = if self.last_tool.is_empty() {
+                    "tool".to_string()
+                } else {
+                    self.last_tool.clone()
+                };
+                *self.session.context.held.entry(tool.clone()).or_default() += bytes as u64;
+                *self.session.context.tool_bytes.entry(tool).or_default() += bytes as u64;
+                let mut fact = tool_fact(r, &text, "", self.offset);
+                if fact.call_id.is_empty() && !self.last_call_id.is_empty() {
+                    fact.call_id = std::mem::take(&mut self.last_call_id);
+                }
+                fact.exit_code = r["exit_code"].as_i64();
+                fact.explicit_error = fact.exit_code.map(|v| v != 0);
+                self.session.tool_event(at, "result", text, None, fact);
+            }
+            _ => {}
+        }
+    }
+
     fn qwen_row(&mut self, r: &Value) {
         let at = r["timestamp"].as_str().unwrap_or("");
         if let Some(cwd) = r["cwd"].as_str().filter(|c| !c.is_empty()) {
@@ -1381,6 +1475,9 @@ impl Indexed {
                             || r.kind == "tool_result"
                             || (r.kind == "system" && (r.subtype == "ui_telemetry" || r.subtype == "chat_compression"))
                     })
+                    .unwrap_or(true),
+                "antigravity" => serde_json::from_slice::<RecordType>(&line)
+                    .map(|r| matches!(r.kind.as_str(), "USER_INPUT" | "PLANNER_RESPONSE" | "GENERIC"))
                     .unwrap_or(true),
                 _ => true,
             };
@@ -1918,7 +2015,14 @@ impl Index {
         let began = std::time::Instant::now();
         let began_wall = SystemTime::now();
         let mut discovered = vec![];
-        for (relative, provider) in [(".codex/sessions", "codex"), (".claude/projects", "claude"), (".qwen/projects", "qwen")] {
+        let agy_meta = antigravity::load_summaries(home);
+        let agy_root = home.join(".gemini/antigravity-cli/brain");
+        for (relative, provider, walk_depth) in [
+            (".codex/sessions", "codex", 8),
+            (".claude/projects", "claude", 8),
+            (".qwen/projects", "qwen", 8),
+            (".gemini/antigravity-cli/brain", "antigravity", 4),
+        ] {
             let root = home.join(relative);
             let mut found = vec![];
             // Only a root that is not there is empty: a lookup that failed
@@ -1936,12 +2040,15 @@ impl Index {
                 }
                 Ok(_) => {}
             }
-            walk(&root, 8, &mut found, &mut errors);
+            walk(&root, walk_depth, &mut found, &mut errors);
             for path in found {
                 // Qwen Code: only the person's conversations, the same rule
                 // its adapter resumes by (MCR-287)
                 // exactly <project>/chats/<uuid>.jsonl below the root (MCR-285 review 18019, 7)
                 if provider == "qwen" && path.strip_prefix(&root).ok().and_then(qwen_chat_id).is_none() {
+                    continue;
+                }
+                if provider == "antigravity" && path.strip_prefix(&root).ok().and_then(antigravity_transcript_id).is_none() {
                     continue;
                 }
                 let modified = path.metadata().ok().and_then(|m| m.modified().ok());
@@ -1965,6 +2072,31 @@ impl Index {
                 match item.refresh(&path, self.database.as_mut(), &mut self.counters) {
                     Ok(bytes) => bytes_read += bytes,
                     Err(e) => errors.push(format!("{}: {e}", path.display())),
+                }
+                if provider == "antigravity" {
+                    if let Some(conv_id) = path.strip_prefix(&agy_root).ok().and_then(antigravity_transcript_id) {
+                        if item.session.id != conv_id {
+                            item.session.id = conv_id.to_string();
+                            item.dirty = true;
+                        }
+                        if let Some(meta) = agy_meta.get(conv_id) {
+                            if !meta.cwd.is_empty() && item.session.cwd != meta.cwd {
+                                item.session.cwd = meta.cwd.clone();
+                                item.session.directories.insert(meta.cwd.clone());
+                                item.dirty = true;
+                            }
+                            if !meta.title.is_empty() && item.session.title != meta.title {
+                                item.session.title = meta.title.chars().take(220).collect();
+                                item.dirty = true;
+                            }
+                            let parent = (!meta.parent_id.is_empty()).then(|| meta.parent_id.clone());
+                            if item.session.parent_id != parent {
+                                item.session.origin = if parent.is_some() { "subagent" } else { "human" }.into();
+                                item.session.parent_id = parent;
+                                item.dirty = true;
+                            }
+                        }
+                    }
                 }
                 #[cfg(test)]
                 if let Some((hooked, hook)) = &self.after_read {
@@ -3595,5 +3727,81 @@ mod tests {
         assert!(!index.files.contains_key(&gone));
         drop(index);
         fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn antigravity_sessions_and_subagents_are_indexed_with_summaries_db() {
+        let home = std::env::temp_dir().join(format!("amcr-agy-sess-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let parent_id = "11111111-2222-4333-8444-555555555555";
+        let child_id = "22222222-2222-4333-8444-555555555555";
+        let agy_root = home.join(".gemini/antigravity-cli");
+        for (id, rows) in [
+            (
+                parent_id,
+                vec![
+                    json!({"type":"USER_INPUT","created_at":"2026-12-15T10:00:00Z","content":"<USER_REQUEST>\nInspect parser\n</USER_REQUEST>"}),
+                    json!({"type":"PLANNER_RESPONSE","step_index":0,"created_at":"2026-12-15T10:00:05Z","model":"gemini-4-hydrogen-low","input_tokens":100,"cache_read_tokens":400,"output_tokens":30,"content":"Reading file","tool_calls":[{"id":"c1","name":"read_file","args":{"path":"a.rs"}}]}),
+                    json!({"type":"GENERIC","created_at":"2026-12-15T10:00:06Z","content":"fn main() {}","exit_code":0}),
+                ],
+            ),
+            (
+                child_id,
+                vec![
+                    json!({"type":"USER_INPUT","created_at":"2026-12-15T10:01:00Z","content":"Check child"}),
+                    json!({"type":"PLANNER_RESPONSE","step_index":0,"created_at":"2026-12-15T10:01:05Z","model":"gemini-4-hydrogen-low","input_tokens":20,"cache_read_tokens":80,"output_tokens":5,"content":"Done"}),
+                ],
+            ),
+        ] {
+            let log_dir = agy_root.join("brain").join(id).join(".system_generated/logs");
+            fs::create_dir_all(&log_dir).unwrap();
+            let path = log_dir.join("transcript_full.jsonl");
+            for r in rows {
+                append(&path, r);
+            }
+        }
+        let mut db = Database::open(&agy_root.join("conversation_summaries.db"), false, false).unwrap();
+        db.batch(
+            "CREATE TABLE conversation_summaries(
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT,
+                workspace_uris TEXT,
+                parent_conversation_id TEXT,
+                status TEXT,
+                not_fully_idle INTEGER,
+                last_modified_time TEXT
+            );",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            &[parent_id, "DB Title", "[\"file:///work/agy%20app\"]", "", "CASCADE_RUN_STATUS_IDLE", "0", "2026-12-15 10:00:07+00:00"],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            &[child_id, "Subagent work", "[\"file:///work/agy%20app\"]", parent_id, "CASCADE_RUN_STATUS_RUNNING", "1", "2026-12-15 10:01:06+00:00"],
+        )
+        .unwrap();
+        drop(db);
+
+        let mut index = Index::default();
+        let res = index.scan(&home, None);
+        assert!(res.errors.is_empty(), "{:?}", res.errors);
+        assert_eq!(res.sessions.len(), 2);
+        let parent = res.sessions.iter().find(|s| s.id == parent_id).unwrap();
+        assert_eq!(parent.provider, "antigravity");
+        assert_eq!(parent.cwd, "/work/agy app");
+        assert_eq!(parent.title, "DB Title");
+        assert_eq!(parent.usage.input, 500);
+        assert_eq!(parent.usage.cached, 400);
+        assert_eq!(parent.usage.output, 30);
+        let child = res.sessions.iter().find(|s| s.id == child_id).unwrap();
+        assert_eq!(child.parent_id.as_deref(), Some(parent_id));
+        let subs = crate::sessions::antigravity::list_subagent_summaries(&home, parent_id, 0);
+        assert_eq!(subs.len(), 1);
+        assert_eq!((subs[0].id.as_str(), subs[0].finished()), (child_id, false));
+        drop(index);
+        let _ = fs::remove_dir_all(home);
     }
 }

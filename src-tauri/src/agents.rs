@@ -159,7 +159,17 @@ fn transcript_summary(path: &Path, records: Records) -> TranscriptSummary {
             break;
         }
         if line.len() <= 32 * 1024 {
-            if records == Records::Qwen {
+            if records == Records::Antigravity {
+                if first_user.is_none() && line.contains("\"USER_INPUT\"") {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                        if v.get("type").and_then(|t| t.as_str()) == Some("USER_INPUT") {
+                            if let Some(raw) = v.get("content").and_then(|c| c.as_str()) {
+                                first_user = clean_title(&crate::sessions::antigravity::strip_user_request_tags(raw));
+                            }
+                        }
+                    }
+                }
+            } else if records == Records::Qwen {
                 // No custom-title record: the title is the person's first prompt
                 if first_user.is_none() && line.contains("\"type\":\"user\"") {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
@@ -196,23 +206,24 @@ fn transcript_summary(path: &Path, records: Records) -> TranscriptSummary {
         }
 
         // Activity & scope fingerprinting from tool calls (0 LLM tokens).
-        // Qwen Code names its calls `functionCall` (MCR-287)
-        if line.contains("\"tool_use\"") || line.contains("\"function_call\"") || line.contains("\"functionCall\"") || line.contains("\"apply_patch\"") {
-            if ["\"Read\"", "\"Grep\"", "\"Glob\"", "\"WebSearch\"", "\"WebFetch\"", "\"read_file\"", "\"grep_search\"", "\"glob\""]
+        // Qwen Code names its calls `functionCall` (MCR-287); Antigravity names
+        // its calls array `tool_calls`.
+        if line.contains("\"tool_use\"") || line.contains("\"function_call\"") || line.contains("\"functionCall\"") || line.contains("\"apply_patch\"") || line.contains("\"tool_calls\"") {
+            if ["\"Read\"", "\"Grep\"", "\"Glob\"", "\"WebSearch\"", "\"WebFetch\"", "\"read_file\"", "\"grep_search\"", "\"glob\"", "\"find_by_name\"", "\"list_dir\"", "\"view_file\""]
                 .iter().any(|k| line.contains(k))
             {
                 reads += 1;
             }
-            if ["\"Edit\"", "\"Write\"", "\"MultiEdit\"", "\"apply_patch\"", "\"edit\"", "\"write_file\""].iter().any(|k| line.contains(k)) {
+            if ["\"Edit\"", "\"Write\"", "\"MultiEdit\"", "\"apply_patch\"", "\"edit\"", "\"write_file\"", "\"edit_file\"", "\"write_to_file\"", "\"replace_file_content\"", "\"multi_replace_file_content\""].iter().any(|k| line.contains(k)) {
                 edits += 1;
             }
-            if line.contains("\"Bash\"") || line.contains("\"exec_command\"") || line.contains("\"run_shell_command\"") {
+            if line.contains("\"Bash\"") || line.contains("\"exec_command\"") || line.contains("\"run_shell_command\"") || line.contains("\"run_command\"") {
                 shell += 1;
                 if ["cargo test", "vitest", "jest", "pytest", "npm test", "playwright"].iter().any(|k| line.contains(k)) {
                     tests += 1;
                 }
             }
-            if line.contains("\"Agent\"") || line.contains("\"Task\"") || line.contains("\"subagent_type\"") {
+            if line.contains("\"Agent\"") || line.contains("\"Task\"") || line.contains("\"subagent_type\"") || line.contains("\"invoke_subagent\"") {
                 subagents += 1;
             }
             if [".css", ".scss", ".tsx", ".jsx"].iter().any(|ext| line.contains(ext)) {
@@ -3446,7 +3457,7 @@ mod tests {
             assert_eq!(adapter(p.id).id(), p.id);
         }
         assert_eq!(adapter("something new").id(), "shell", "an unknown profile is never typed into as an agent");
-        assert!(adapter("claude").is_agent() && adapter("codex").is_agent() && !adapter("antigravity").is_agent() && !adapter("shell").is_agent());
+        assert!(adapter("claude").is_agent() && adapter("codex").is_agent() && adapter("antigravity").is_agent() && !adapter("shell").is_agent());
         // Claude reports through hooks from the start; Codex only once a turn has ended
         assert!(adapter("claude").reports_from_start() && !adapter("claude").silent_until_first_turn());
         assert!(adapter("codex").silent_until_first_turn() && !adapter("codex").reports_from_start());
@@ -3723,8 +3734,8 @@ mod tests {
         for other in adapters().filter(|a| a.id() != "qwen") {
             // OpenCode's config comes by environment on every system (`plugins::opencode`)
             assert_eq!(other.env(&l).is_empty(), other.id() != "opencode", "{}", other.id());
-            // OpenCode's plugin reaches it through its config, as Qwen's hooks do (`plugins::opencode`)
-            assert_eq!(other.nested_marker().is_none(), other.id() != "opencode", "{}", other.id());
+            // OpenCode's and Antigravity's plugin hooks identify nested launches
+            assert_eq!(other.nested_marker().is_none(), !matches!(other.id(), "opencode" | "antigravity"), "{}", other.id());
             assert!(other.title_prefix().is_none(), "{}", other.id());
             assert_eq!(other.conversation_hook(), (other.id() == "opencode").then_some(OPENCODE_HOOK), "{}", other.id());
         }
@@ -3767,8 +3778,9 @@ mod tests {
         assert_ne!(Qwen.file_names(false, true).1, Qwen.file_names(false, false).1);
         // The files a launch names are its adapter's own
         assert_eq!(Claude.file_names(true, false), claude_file_names(true, false));
-        // OpenCode's file is its plugin (`plugins::opencode`)
-        for a in adapters().filter(|a| !["claude", "qwen", "opencode"].contains(&a.id())) {
+        // OpenCode's file is its plugin (`plugins::opencode`); Antigravity writes a settings path
+        assert_eq!(adapter("antigravity").file_names(false, false), ("antigravity-settings.json", ""));
+        for a in adapters().filter(|a| !["claude", "qwen", "opencode", "antigravity"].contains(&a.id())) {
             assert_eq!(a.file_names(false, true), ("", ""), "{}", a.id());
         }
     }
@@ -4582,15 +4594,21 @@ mod tests {
                         let bare = || bare_of(a.id(), &settings, &mcp);
                         for l in [bare(), Launch { auto_root: Some("~/work"), ..bare() }, Launch { plan_first: true, ..bare() }, Launch { agent_session: None, resume: id, ..bare() }] {
                             let words = shell_words(&command_line(&l).unwrap());
-                            let guard: Vec<_> = words.iter().filter(|w| w.contains("(//cfg/**)")).collect();
-                            assert_eq!(guard, [&flag("Edit(//cfg/**)")], "{}: {words:?}", a.id());
+                            if a.id() == "antigravity" {
+                                let at = words.iter().position(|w| w == "--settings").unwrap();
+                                let s: serde_json::Value = serde_json::from_str(&words[at + 1]).unwrap();
+                                assert_eq!(s["permissions"]["deny"], serde_json::json!(["write_file(/cfg/**)"]), "{words:?}");
+                            } else {
+                                let guard: Vec<_> = words.iter().filter(|w| w.contains("(//cfg/**)")).collect();
+                                assert_eq!(guard, [&flag("Edit(//cfg/**)")], "{}: {words:?}", a.id());
+                            }
                         }
                     }
                     Guard::Sandbox => assert_eq!(words[2..4], ["--sandbox", "workspace-write"], "{}", a.id()),
                     Guard::PermissionBestEffort => {
                         assert!(env.contains("\"/cfg/**\":\"deny\"") && env.contains("\"external_directory\":\"ask\""), "{}: {env}", a.id());
                     }
-                    Guard::None => assert_eq!(a.id(), "antigravity", "only Antigravity has no guard (D7)"),
+                    Guard::None => panic!("unexpected Guard::None on agent {}", a.id()),
                 }
                 // Never a word that skips the prompts, and never the Supervisor's tools pre-approved
                 for w in &words {
@@ -4627,12 +4645,18 @@ mod tests {
                     let (settings, mcp) = (format!("/cfg/{settings}"), format!("/cfg/{mcp}"));
                     let l = Launch { supervisor, memory, ..bare_of(a.id(), &settings, &mcp) };
                     let words = shell_words(&command_line(&l).unwrap());
-                    let allowed: Vec<&str> = words.iter().filter_map(|w| w.strip_prefix("--allowed-tools=")).chain(words.iter().skip_while(|w| *w != "--allowedTools").skip(1).take_while(|w| !w.starts_with('-')).map(String::as_str)).collect();
-                    let mut expected = vec!["mcp__mcr"];
-                    if memory {
-                        expected.push("mcp__mcr-memory");
+                    if a.id() == "antigravity" {
+                        let at = words.iter().position(|w| w == "--settings").unwrap();
+                        let s: serde_json::Value = serde_json::from_str(&words[at + 1]).unwrap();
+                        assert_eq!(s["permissions"]["allow"], serde_json::json!(["mcp(agent-mcr_mcr/*)"]), "{} supervisor={supervisor} memory={memory}", a.id());
+                    } else {
+                        let allowed: Vec<&str> = words.iter().filter_map(|w| w.strip_prefix("--allowed-tools=")).chain(words.iter().skip_while(|w| *w != "--allowedTools").skip(1).take_while(|w| !w.starts_with('-')).map(String::as_str)).collect();
+                        let mut expected = vec!["mcp__mcr"];
+                        if memory {
+                            expected.push("mcp__mcr-memory");
+                        }
+                        assert_eq!(allowed, expected, "{} supervisor={supervisor} memory={memory}", a.id());
                     }
-                    assert_eq!(allowed, expected, "{} supervisor={supervisor} memory={memory}", a.id());
                 }
             }
         });

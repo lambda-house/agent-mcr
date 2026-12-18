@@ -186,6 +186,17 @@ fn classify_rel(tool: Tool, parts: &[String]) -> Option<Kind> {
         (Tool::Codex, "AGENTS.md") if rest.is_empty() => Some(Kind::Instructions),
         (Tool::Codex, "prompts") if !rest.is_empty() => Some(Kind::Command),
         (Tool::Gemini, "GEMINI.md") if rest.is_empty() => Some(Kind::Instructions),
+        (Tool::Gemini, "config") if rest.len() >= 2 => match rest[0].as_str() {
+            "skills" => Some(Kind::Skill),
+            "rules" => Some(Kind::Rule),
+            "plugins" if rest.len() >= 4 => match rest[2].as_str() {
+                "skills" => Some(Kind::Skill),
+                "rules" => Some(Kind::Rule),
+                _ => None,
+            },
+            _ => None,
+        },
+        (Tool::Gemini, "antigravity-cli") if rest.len() >= 2 && rest[0] == "skills" => Some(Kind::Skill),
         // Qwen Code 0.29 (MCR-287): QWEN.md, else AGENTS.md; project memory
         // under projects/<project>/memory; skills. QWEN.local.md is read only
         // at <project root>/.qwen/QWEN.local.md (the bundle's localContextPath),
@@ -583,6 +594,17 @@ fn decode_project_dir(name: &str, home: Option<&Path>, qwen: bool) -> Option<Pat
     walk(Path::new(&root), rest, &mut budget, home, qwen)
 }
 
+fn scan_skills_and_rules(dir: &Path, group: &str, scope: &'static str, out: &mut Vec<AgentEntry>) {
+    for file in skill_files(&dir.join("skills")) {
+        out.push(make_entry(&file, Kind::Skill, group.to_string(), scope));
+    }
+    let mut rules = Vec::new();
+    markdown_files(&dir.join("rules"), 2, &mut rules);
+    for file in rules {
+        out.push(make_entry(&file, Kind::Rule, group.to_string(), scope));
+    }
+}
+
 /// Agent files under a folder the user opened: `CLAUDE.md`, `AGENTS.md`,
 /// `GEMINI.md`, `QWEN.md`, `.claude/{skills,agents,commands,plans,rules}`,
 /// `.qwen/skills` and Cursor's `.cursor/rules` and `.cursorrules` at any
@@ -641,6 +663,15 @@ fn scan_project(root: &Path, out: &mut Vec<AgentEntry>, visited: &mut HashSet<Pa
             markdown_files(&claude.join(sub), 2, &mut files);
             for file in files {
                 out.push(make_entry(&file, kind, group.clone(), "project"));
+            }
+        }
+        for dot_name in [".agents", ".agent"] {
+            let dot = dir.join(dot_name);
+            if dot.is_dir() {
+                scan_skills_and_rules(&dot, &group, "project", out);
+                for plugin in sub_dirs(&dot.join("plugins")) {
+                    scan_skills_and_rules(&plugin, &group, "project", out);
+                }
             }
         }
         if depth == 0 {
@@ -741,9 +772,24 @@ fn scan_user(out: &mut Vec<AgentEntry>) {
         }
     }
 
-    let gemini = home.join(".gemini").join("GEMINI.md");
+    let gemini_dir = home.join(".gemini");
+    let gemini = gemini_dir.join("GEMINI.md");
     if gemini.is_file() {
         out.push(make_entry(&gemini, Kind::Instructions, Tool::Gemini.label().to_string(), "user"));
+    }
+    let agy_config = gemini_dir.join("config");
+    if agy_config.is_dir() {
+        scan_skills_and_rules(&agy_config, "Antigravity", "user", out);
+        for plugin in sub_dirs(&agy_config.join("plugins")) {
+            let pgroup = plugin.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            scan_skills_and_rules(&plugin, &pgroup, "plugin", out);
+        }
+    }
+    let agy_cli_skills = gemini_dir.join("antigravity-cli").join("skills");
+    if agy_cli_skills.is_dir() {
+        for file in skill_files(&agy_cli_skills) {
+            out.push(make_entry(&file, Kind::Skill, "Antigravity".to_string(), "user"));
+        }
     }
 
     let qwen = home.join(".qwen");
@@ -1064,6 +1110,7 @@ pub fn is_project_agent_file(rel: &Path) -> bool {
                 (w[0].as_str(), w[1].as_str()),
                 (".claude", "skills" | "agents" | "commands" | "plans" | "rules")
                     | (".qwen", "skills")
+                    | (".agents" | ".agent", "skills" | "rules" | "plugins")
                     | (".cursor", "rules")
                     | (".github", "copilot-instructions.md")
             )
@@ -1082,7 +1129,7 @@ fn watch_roots(opened_dirs: &[PathBuf]) -> Vec<(PathBuf, RecursiveMode)> {
         let subs: &[&str] = match tool {
             Tool::Claude => &["projects", "plans", "skills", "agents", "commands", "rules", "plugins"],
             Tool::Codex => &["prompts", "skills"],
-            Tool::Gemini => &[],
+            Tool::Gemini => &["config", "antigravity-cli/skills"],
             Tool::Qwen => &["projects", "skills"],
         };
         for sub in subs {
@@ -1197,6 +1244,13 @@ mod tests {
         assert_eq!(classify_rel(Tool::Codex, &parts("AGENTS.md")), Some(Kind::Instructions));
         assert_eq!(classify_rel(Tool::Codex, &parts("auth.md")), None);
         assert_eq!(classify_rel(Tool::Gemini, &parts("GEMINI.md")), Some(Kind::Instructions));
+        // Antigravity skills/rules under ~/.gemini/config and ~/.gemini/antigravity-cli/skills
+        assert_eq!(classify_rel(Tool::Gemini, &parts("config/skills/review/SKILL.md")), Some(Kind::Skill));
+        assert_eq!(classify_rel(Tool::Gemini, &parts("config/rules/safety.md")), Some(Kind::Rule));
+        assert_eq!(classify_rel(Tool::Gemini, &parts("config/plugins/agent-mcr/README.md")), None);
+        assert_eq!(classify_rel(Tool::Gemini, &parts("config/plugins/agent-mcr/skills/s/SKILL.md")), Some(Kind::Skill));
+        assert_eq!(classify_rel(Tool::Gemini, &parts("antigravity-cli/skills/custom/SKILL.md")), Some(Kind::Skill));
+        assert_eq!(classify_rel(Tool::Gemini, &parts("antigravity-cli/brain/id/note.md")), None);
 
         // Qwen Code (MCR-287): the places its bundle reads, and nothing else
         let qwen = |p: &str| classify_rel(Tool::Qwen, &parts(p));
@@ -1276,6 +1330,12 @@ mod tests {
         assert!(!yes("QWEN.local.md"));
         assert!(!yes("apps/web/QWEN.local.md"));
         assert!(!yes(".qwen/notes.md"));
+        // Antigravity project files (.agents/ and .agent/)
+        assert!(yes(".agents/skills/review/SKILL.md"));
+        assert!(yes(".agents/rules/testing.md"));
+        assert!(yes(".agent/skills/local/SKILL.md"));
+        assert!(yes("apps/web/.agent/rules/web.md"));
+        assert!(!yes(".agents/skills/review/run.sh"));
     }
 
     #[test]

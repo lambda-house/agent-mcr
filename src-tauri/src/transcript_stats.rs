@@ -122,6 +122,46 @@ impl Stats {
             crate::agents::Records::Claude => self.claude_row(r, kind, at),
             crate::agents::Records::Codex => self.codex_row(r, kind, at),
             crate::agents::Records::Qwen => self.qwen_row(r, kind, at),
+            crate::agents::Records::Antigravity => self.antigravity_row(r, kind),
+        }
+    }
+    /// Antigravity (`agy`): `PLANNER_RESPONSE` rows carry `created_at`,
+    /// uncached `input_tokens`, `cache_read_tokens` and `output_tokens`
+    /// (`total_input = input_tokens + cache_read_tokens`). Deduplicated by
+    /// `step_index`.
+    fn antigravity_row(&mut self, r: &Value, kind: &str) {
+        if kind != "PLANNER_RESPONSE" {
+            return;
+        }
+        let Some(step) = r["step_index"].as_u64() else {
+            return;
+        };
+        if !r["input_tokens"].is_u64() && !r["cache_read_tokens"].is_u64() && !r["output_tokens"].is_u64() {
+            return;
+        }
+        let at = millis(r["created_at"].as_str().unwrap_or(""));
+        self.model(r["model"].as_str().unwrap_or(""));
+        let uncached = r["input_tokens"].as_u64().unwrap_or(0);
+        let cached = r["cache_read_tokens"].as_u64().unwrap_or(0);
+        let output = r["output_tokens"].as_u64().unwrap_or(0);
+        let total_input = uncached + cached;
+        let now = [total_input, cached, output, 0, 0];
+        let key = key_of(&format!("agy-step:{step}"));
+        let new = !self.keys.contains_key(&key);
+        let seen = self.keys.entry(key).or_insert([0; 5]);
+        for (s, a) in seen.iter_mut().zip(now) {
+            *s = (*s).max(a);
+        }
+        if new {
+            self.order.push_back(key);
+            if self.order.len() > MAX_KEYS {
+                if let Some(old) = self.order.pop_front() {
+                    self.keys.remove(&old);
+                }
+            }
+            self.turn(at);
+            self.size(total_input);
+            self.last_turn_at = self.last_turn_at.max(at);
         }
     }
     /// Qwen Code (0.29, MCR-287): one assistant record per response, with
@@ -379,6 +419,7 @@ impl Follow {
                 crate::agents::Records::Claude => serde_json::from_slice::<Kind>(&line).is_ok_and(|k| matches!(k.kind.as_str(), "assistant" | "user" | "system")),
                 crate::agents::Records::Codex => true,
                 crate::agents::Records::Qwen => serde_json::from_slice::<Kind>(&line).is_ok_and(|k| k.kind == "assistant" || (k.kind == "system" && k.subtype == "chat_compression")),
+                crate::agents::Records::Antigravity => serde_json::from_slice::<Kind>(&line).is_ok_and(|k| k.kind == "PLANNER_RESPONSE"),
             };
             if wanted {
                 if let Ok(r) = serde_json::from_slice::<Value>(&line) {
@@ -445,7 +486,7 @@ impl Stats {
             compactions: self.compactions,
             cache_ttl: self.cache_ttl,
             last_turn_at: self.last_turn_at,
-            input_equivalent: (self.records != crate::agents::Records::Qwen).then(|| self.input_equivalent()),
+            input_equivalent: (!matches!(self.records, crate::agents::Records::Qwen | crate::agents::Records::Antigravity)).then(|| self.input_equivalent()),
             turns: self.turns.iter().copied().collect(),
             turns_dropped: self.turns_dropped,
         }
@@ -493,10 +534,17 @@ pub fn locate(want: &Want, deadline: Instant) -> Found {
     // (Codex's rollouts carry a time before it)
     let names = |rel: &Path| match want.records {
         crate::agents::Records::Qwen => crate::transcripts::qwen_chat_id(rel) == Some(id),
+        crate::agents::Records::Antigravity => crate::transcripts::antigravity_transcript_id(rel) == Some(id),
         _ => rel.extension().is_some_and(|e| e == "jsonl") && rel.file_stem().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(id)),
     };
     if let Some(rel) = want.reported.as_deref().map(Path::new).and_then(|p| below(&root, p)).filter(|rel| names(rel)) {
         return Found::At(root, rel);
+    }
+    if want.records == crate::agents::Records::Antigravity {
+        let direct = root.join(crate::transcripts::antigravity_transcript_rel(id));
+        return below(&root, &direct)
+            .filter(|rel| direct.is_file() && names(rel))
+            .map_or(Found::Nothing, |rel| Found::At(root, rel));
     }
     let mut files = Vec::new();
     if !jsonl_files_until(&root, want.depth, &mut files, deadline) {
@@ -1340,5 +1388,42 @@ mod tests {
         assert!(matches!(ask(), Answer::Current(Some(f)) if f.now == 100));
         rewrite_in_place(&path, "\"input_tokens\":100", "\"input_tokens\":900");
         assert!(matches!(ask(), Answer::Current(Some(f)) if f.now == 900));
+    }
+
+    #[test]
+    fn antigravity_counts_steps_and_locates_brain_transcript() {
+        let root = std::env::temp_dir().join(format!("mcr-stats-agy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let id = "11111111-2222-4333-8444-555555555555";
+        let logs = root.join(".gemini/antigravity-cli/brain").join(id).join(".system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let path = logs.join("transcript_full.jsonl");
+        let root = dunce::canonicalize(&root).unwrap();
+        append(&path, &[
+            json!({"type":"USER_INPUT","created_at":"2026-12-15T10:00:00Z","content":"<USER_REQUEST>\nFix bug\n</USER_REQUEST>"}),
+            json!({"type":"PLANNER_RESPONSE","step_index":0,"created_at":"2026-12-15T10:00:01Z","model":"gemini-4-hydrogen-low","input_tokens":100,"cache_read_tokens":900,"output_tokens":20}),
+            // Repeated step_index is deduplicated
+            json!({"type":"PLANNER_RESPONSE","step_index":0,"created_at":"2026-12-15T10:00:02Z","model":"gemini-4-hydrogen-low","input_tokens":100,"cache_read_tokens":900,"output_tokens":20}),
+            json!({"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-12-15T10:01:00Z","model":"gemini-4-hydrogen-low","input_tokens":50,"cache_read_tokens":1000,"output_tokens":10}),
+        ]);
+        let want = Want {
+            home: root.clone(),
+            folder: ".gemini/antigravity-cli/brain",
+            depth: 3,
+            records: Records::Antigravity,
+            conversation: id.into(),
+            reported: None,
+        };
+        let Found::At(found_root, rel) = locate(&want, Instant::now() + Duration::from_secs(5)) else {
+            panic!("antigravity transcript not located");
+        };
+        assert_eq!(rel, PathBuf::from(id).join(".system_generated/logs/transcript_full.jsonl"));
+        let mut f = Follow::new(&found_root, &rel, Records::Antigravity);
+        read_all(&mut f);
+        let s = &f.stats;
+        assert_eq!((s.now, s.peak, s.turn_count()), (1050, 1050, 2));
+        assert_eq!(s.model, "gemini-4-hydrogen-low");
+        assert_eq!(s.last_turn_at, millis("2026-12-15T10:01:00Z"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

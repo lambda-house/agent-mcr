@@ -761,10 +761,9 @@ mod tests {
         assert_eq!((agent("codex")["supervises"].as_bool(), agent("codex")["takesTasks"].as_bool()), (Some(false), Some(true)));
         assert!(all.iter().all(|a| a.get("enabled").is_none()), "every agent is on");
         assert!(all.iter().all(|a| a["id"] != "shell" && a["id"] != "pi"), "a terminal runs no role");
+        assert_eq!((agent("antigravity")["takesTasks"].as_bool(), agent("antigravity")["supervises"].as_bool()), (Some(true), Some(false)), "antigravity");
         // An agent without a turn signal may run a custom role, so the form offers it (review r3)
-        for id in ["opencode", "antigravity"] {
-            assert_eq!((agent(id)["takesTasks"].as_bool(), agent(id)["supervises"].as_bool()), (Some(false), Some(false)), "{id}");
-        }
+        assert_eq!((agent("opencode")["takesTasks"].as_bool(), agent("opencode")["supervises"].as_bool()), (Some(false), Some(false)), "opencode");
     }
 
     #[test]

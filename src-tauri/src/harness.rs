@@ -867,6 +867,10 @@ pub fn find_resumable(home: &Path, id: &str) -> Option<Resumable> {
     let suffix = format!("{id}.jsonl");
     adapters().find_map(|agent| {
         let (folder, depth) = agent.transcripts()?;
+        if agent.records() == Some(crate::agents::Records::Antigravity) {
+            let direct = home.join(folder).join(crate::transcripts::antigravity_transcript_rel(id));
+            return direct.is_file().then(|| agent.resumable(&direct)).flatten().filter(|r| r.id == id);
+        }
         let mut files = Vec::new();
         jsonl_files(&home.join(folder), depth, &mut files);
         files.iter().filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(&suffix))).find_map(|p| agent.resumable(p)).filter(|r| r.id == id)
@@ -1955,6 +1959,10 @@ pub struct Tracked {
     /// yet (MCR-339, `Store::claim`)
     #[serde(skip)]
     claimed: Option<Claimed>,
+    /// Minimum `hook-depth` seen on this session's `agy-hook` calls; deeper
+    /// calls come from nested `agy` processes started by a shell tool.
+    #[serde(skip)]
+    agy_depth: Option<u32>,
 }
 
 /// What the harness typed and did not send (`Tracked::unsent`, MCR-339)
@@ -4420,7 +4428,7 @@ fn conversation_unknown(t: &Tracked) -> bool {
 /// (review 17365, 1). Its own hooks report the switch as a start.
 fn conversation_unwatched(t: &Tracked) -> bool {
     let agent = adapter(&t.profile);
-    agent.is_agent() && !agent.names_conversation() && t.launched != 0 && t.agent_session.is_some() && !t.own_hooks
+    agent.is_agent() && !agent.names_conversation() && !agent.reports_from_start() && t.launched != 0 && t.agent_session.is_some() && !t.own_hooks
 }
 
 /// The thread a Codex rollout is of, by its file name
@@ -5150,7 +5158,10 @@ fn conversation_found(home: &Path, id: &str, named: Option<&str>) -> Found {
     let recorded = String::from_utf8_lossy(&head)
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter_map(|v| chrono::DateTime::parse_from_rfc3339(v["timestamp"].as_str()?).ok())
+        .filter_map(|v| {
+            let ts = v["timestamp"].as_str().or_else(|| v["created_at"].as_str())?;
+            chrono::DateTime::parse_from_rfc3339(ts).ok()
+        })
         .map(|at| at.timestamp_millis().max(0) as u64)
         .min();
     // A head that holds no time tells nothing of the records after it
@@ -5182,10 +5193,17 @@ fn transcript_of(home: &Path, id: &str, named: Option<&str>) -> Option<PathBuf> 
         return None;
     }
     let suffix = format!("{id}.jsonl");
-    let ours = |p: &Path| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(&suffix));
+    let ours = |p: &Path| {
+        p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(&suffix))
+            || crate::transcripts::antigravity_transcript_file(p)
+    };
     named.map(PathBuf::from).filter(|p| ours(p) && p.is_file()).or_else(|| {
         adapters().find_map(|agent| {
             let (folder, depth) = agent.transcripts()?;
+            if agent.records() == Some(crate::agents::Records::Antigravity) {
+                let direct = home.join(folder).join(crate::transcripts::antigravity_transcript_rel(id));
+                return direct.is_file().then_some(direct);
+            }
             let mut files = Vec::new();
             jsonl_files(&home.join(folder), depth, &mut files);
             files.into_iter().find(|p| ours(p))
@@ -5236,7 +5254,9 @@ fn takes_conversation(store: &Store, session: &str, event: &str, id: &str, paylo
     if t.foreign.as_deref() == Some(id) || t.launched == u64::MAX {
         return false;
     }
-    let start = (event == "SessionStart" || payload["hook_event_name"] == "SessionStart").then(|| payload["source"].as_str().unwrap_or(""));
+    let start = (event == "SessionStart" || payload["hook_event_name"] == "SessionStart").then(|| {
+        if event == crate::agent_plugin::HOOK { "startup" } else { payload["source"].as_str().unwrap_or("") }
+    });
     // A fork with no conversation yet (Codex's `fork` names none) starts with
     // what its agent may call a resume: the proof below still holds (MCR-125 S1)
     if start == Some("resume") && !(t.forked && t.agent_session.is_none()) {
@@ -5311,6 +5331,95 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
             _ => {}
         }
         return false;
+    }
+    if event == crate::agent_plugin::HOOK {
+        // An `agy` launched by another hosted agent inherits AGENT_MCR_SESSION
+        // and must never mutate that other session (MCR-319 slice 5).
+        if adapter(&tracked.profile).id() != "antigravity" {
+            return false;
+        }
+        if let Some(depth) = payload["hook-depth"].as_u64().and_then(|d| u32::try_from(d).ok()) {
+            match tracked.agy_depth {
+                Some(top) if depth > top => return false,
+                None => tracked.agy_depth = Some(depth),
+                _ => {}
+            }
+        }
+        match (reported_conversation(event, payload), &foreign) {
+            (Some(_), Some(conversation)) => {
+                mark_foreign(tracked, conversation);
+                return false;
+            }
+            (Some(id), None) => {
+                tracked.agent_session = Some(id.to_string());
+                back_on_course(tracked);
+            }
+            _ => {}
+        }
+        tracked.hooked = true;
+        tracked.precise = true;
+        let kept = store.early.get(session);
+        let came = kept.map(|kept| kept.came);
+        let asked_since = kept.is_some_and(|kept| {
+            tracked.attention.as_ref().is_some_and(|a| {
+                a.kind == "permission" && (kept.older_than(a) || (payload["hook_event_name"] == "SessionStart" && a.since > kept.came))
+            })
+        });
+        return match payload["hook_event_name"].as_str().unwrap_or("") {
+            "SessionStart" => {
+                tracked.child_asks.clear();
+                if asked_since {
+                    return false;
+                }
+                drop_prompt(tracked, came);
+                if ["starting", "unknown", "waiting"].contains(&tracked.state.as_str()) {
+                    let busy = store.tasks.values().any(|t| t.session == session && t.state == "working");
+                    store.set_state_as(session, if busy { "working" } else { "idle" }, seq::Source::Start);
+                    return !busy;
+                }
+                false
+            }
+            "PreInvocation" => {
+                if payload["invocation_num"].as_u64() == Some(0) {
+                    took(tracked, true);
+                    if tracked.claimed.is_some() {
+                        tracked.claimed = Some(Claimed::Turn);
+                    }
+                    if !asked_since && now_ms().saturating_sub(tracked.injected) > INJECTED_PROMPT_MS {
+                        tracked.attention = tracked.attention.take().filter(untaken_mark);
+                        tracked.pending_report = None;
+                    }
+                }
+                if !asked_since {
+                    drop_prompt(tracked, came);
+                }
+                store.moved_to(session, "working", seq::Source::Agent, asked_since);
+                false
+            }
+            "PostToolUse" => {
+                if !asked_since {
+                    drop_prompt(tracked, came);
+                }
+                store.moved_to(session, "working", seq::Source::Agent, asked_since);
+                false
+            }
+            "Stop" => {
+                if payload["fully_idle"] == false || payload["continuation_active"] == true {
+                    return false;
+                }
+                if !asked_since {
+                    drop_prompt(tracked, came);
+                }
+                tracked.turn_ended = now_ms();
+                let untyped = tracked.claimed.is_some();
+                store.moved_to(session, "idle", seq::Source::TurnEnd, asked_since);
+                if !untyped && store.awaiting(session).is_empty() {
+                    store.finish(session, "completed", None);
+                }
+                true
+            }
+            _ => false,
+        };
     }
     let text = |v: &Value| v.as_str().map(|s| s.chars().take(MAX_TEXT).collect::<String>());
     // A tool's start is asked of Claude for its plan tool alone (MCR-318),
@@ -7769,6 +7878,10 @@ impl Harness {
         // What the session's plan bit begins as: the mode this start is in
         let planning = install.is_none() && launch.starts_in_plan();
         let (argv, mut spawn_env) = match install {
+            Some(id) if id == crate::agent_plugin::INSTALL_ID => {
+                let staged = crate::agent_plugin::stage(&self.dir, &exe)?;
+                crate::agent_plugin::launch(&staged)?
+            }
             Some(id) => crate::agent_install::launch(id)?,
             None => {
                 let (argv, mut env) = launch_for(&launch)?;
@@ -10449,10 +10562,7 @@ impl Harness {
 
     fn hook(&self, session: &str, event: &str, payload: &Value) {
         self.perf.hook();
-        // The Antigravity plugin's hooks change nothing yet (MCR-319): the
-        // rules that read them come with the next slice, and until then a
-        // plugin somebody installed by hand must not reach the generic rules
-        if event == crate::agent_plugin::HOOK || self.keep_early(session, event, payload) {
+        if self.keep_early(session, event, payload) {
             return;
         }
         if self.apply(session, event, payload) {
@@ -10659,8 +10769,10 @@ impl Harness {
             if !quiet || now.saturating_sub(info["started"].as_u64().unwrap_or(now)) < 10_000 {
                 continue;
             }
-            // A kept hook says that it started (MCR-465)
-            let candidate = |s: &Store| !s.early.contains_key(id) && s.sessions.get(id).is_some_and(|t| adapter(&t.profile).reports_from_start() && !t.hooked && mark_free(&t.attention));
+            // A kept hook says that it started (MCR-465); an idle screen-watched
+            // agent (Antigravity at `? for shortcuts` before its first prompt)
+            // is not stalled either.
+            let candidate = |s: &Store| !s.early.contains_key(id) && s.sessions.get(id).is_some_and(|t| adapter(&t.profile).reports_from_start() && !t.hooked && t.state != "idle" && mark_free(&t.attention));
             if !candidate(&lock(&self.store)) {
                 continue;
             }
@@ -10831,14 +10943,33 @@ impl Harness {
     /// the service's timer, which also covers a prompt that was up while the
     /// service restarted.
     fn look(&self, id: &str, title: &str, output: Option<u64>) {
-        let (profile, hooked, hooks_identify_prompts, prompt) = {
+        fn settle_idle_from_screen(s: &mut Store, id: &str, allow_starting: bool) -> bool {
+            let Some(t) = s.sessions.get_mut(id) else { return false };
+            if t.state != "working" && !(allow_starting && t.state == "starting") {
+                return false;
+            }
+            let was_working = t.state == "working";
+            let untyped = t.claimed.is_some();
+            if t.attention.as_ref().is_some_and(|a| a.guess) {
+                t.attention = None;
+            }
+            s.set_state_as(id, "idle", seq::Source::Screen);
+            if was_working && !untyped && s.awaiting(id).is_empty() {
+                s.finish(id, "completed", None);
+            }
+            true
+        }
+        let (profile, hooked, hooks_identify_prompts, prompt, state) = {
             let store = lock(&self.store);
             let Some(t) = store.sessions.get(id) else { return };
-            (t.profile.clone(), t.hooked, t.own_hooks && !t.codex_auto_review, prompt_mark(t).cloned())
+            (t.profile.clone(), t.hooked, t.own_hooks && !t.codex_auto_review, prompt_mark(t).cloned(), t.state.clone())
         };
         let agent = adapter(&profile);
         let titled = agent.title_asks(title);
         let unreported = agent.is_agent() && !hooked;
+        // Antigravity reports turn hooks via its plugin, but permission dialogs
+        // and Esc/rejected interrupts come only from the screen (MCR-319 slice 8).
+        let screen_watched = agent.is_agent() && agent.sees_prompt() && agent.reports_from_start();
         let asked = match titled {
             Some(true) => lock(&self.titled).insert(id.into(), prompt.is_none()),
             _ => lock(&self.titled).remove(id),
@@ -10852,7 +10983,7 @@ impl Harness {
         if hooks_identify_prompts && prompt.is_none() && !(titled == Some(true) && asked == Some(true)) {
             return;
         }
-        if titled.is_none() && !unreported {
+        if titled.is_none() && !unreported && !screen_watched {
             return;
         }
         let now = now_ms();
@@ -10860,15 +10991,8 @@ impl Harness {
         // The mark on the session is the question found on its screen
         let from_screen = prompt.as_ref().is_some_and(|a| a.guess) && last.as_ref().is_some_and(|s| s.question.is_some());
         let quiet = output.is_some_and(|at| at > 0 && now.saturating_sub(at) > LOOK_QUIET_MS);
-        // A whole read of the screen's question (MCR-362). `None`: no read,
-        // because it failed or because one was tried for `LOOK_AGAIN_MS`, by
-        // this look or another (the title watcher's and the timer's run on
-        // their own threads): the check and the stamp are one step under the
-        // lock, so overlapping looks usually make one read (not after an
-        // older list's cleanup in `stalled` or past `LOOK_AGAIN_MS`: review
-        // 18604, MCR-383). A whole read removes its own stamp; a failed one
-        // keeps it. `Some(None)`: read, no question on it
-        let screen_question = || -> Option<Option<String>> {
+        // A whole read of the screen's question and prompt state (MCR-362).
+        let read_screen = || -> Option<(Option<String>, bool)> {
             {
                 let mut tried = lock(&self.look_tried);
                 if tried.get(id).is_some_and(|at| now.saturating_sub(*at) <= LOOK_AGAIN_MS) {
@@ -10877,15 +11001,17 @@ impl Harness {
                 tried.insert(id.into(), now);
             }
             let screen = self.screen_read(id, LOOK_LINES).ok()?;
-            // Its own stamp only: a read slower than `LOOK_AGAIN_MS` leaves a
-            // newer attempt's stamp in place
             let mut tried = lock(&self.look_tried);
             if tried.get(id) == Some(&now) {
                 tried.remove(id);
             }
             drop(tried);
-            Some(agent.question(&screen).map(|q| format!("Seen in its terminal: {q}")))
+            Some((
+                agent.question(&screen).map(|q| format!("Seen in its terminal: {q}")),
+                agent.at_prompt(&screen),
+            ))
         };
+        let screen_question = || -> Option<Option<String>> { read_screen().map(|(q, _)| q) };
         // The words are the terminal's, and the mark says where they are from
         let question = || screen_question().flatten();
         let read = |at: u64| {
@@ -10912,6 +11038,7 @@ impl Harness {
         };
         // At most one read every `LOOK_AGAIN_MS`, but for a read not after `since`
         let just_read = |since: u64| last.as_ref().is_some_and(|s| s.read > since && now.saturating_sub(s.read) <= LOOK_AGAIN_MS);
+        let mut to_idle = false;
         let seen = if titled == Some(true) {
             match &prompt {
                 // A question beside an open input box may stand for hours
@@ -10944,20 +11071,39 @@ impl Harness {
         } else if from_screen {
             // Still there while nothing was printed; after new output the screen says
             let (Some(at), was) = (output, last.map(|s| s.output).unwrap_or(0)) else { return };
-            if at == was || read(at).is_some() {
+            if at == was {
+                return;
+            }
+            if screen_watched {
+                let Some((q, at_prompt)) = read_screen() else { return };
+                lock(&self.screens).insert(id.into(), Screen { output: at, read: now, question: q.clone() });
+                if q.is_some() {
+                    return;
+                }
+                to_idle = at_prompt;
+            } else if read(at).is_some() {
                 return;
             }
             Seen::Answered { announced: false }
-        } else if unreported && prompt.is_none() && output.is_some() {
+        } else if (unreported || screen_watched) && prompt.is_none() && output.is_some() {
             let at = output.unwrap_or(0);
             let fresh = last.as_ref().is_none_or(|s| s.output != at);
             let due = agent.reports_from_start() && last.as_ref().is_none_or(|s| now.saturating_sub(s.read) > LOOK_AGAIN_MS);
             if !((quiet && fresh) || (!quiet && due)) {
                 return;
             }
-            match read_whole(at) {
-                Some(Some(question)) => Seen::Asking(question),
-                _ => return,
+            let Some((q, at_prompt)) = read_screen() else { return };
+            lock(&self.screens).insert(id.into(), Screen { output: at, read: now, question: q.clone() });
+            if let Some(question) = q {
+                Seen::Asking(question)
+            } else if screen_watched && ((state == "starting" && at_prompt) || (state == "working" && quiet && at_prompt)) {
+                if self.update(|s| settle_idle_from_screen(s, id, true)) {
+                    self.pump(id);
+                    self.nudge(id);
+                }
+                return;
+            } else {
+                return;
             }
         } else if titled == Some(false) && prompt.is_some() {
             Seen::Answered { announced: asked == Some(false) }
@@ -10966,8 +11112,23 @@ impl Harness {
         };
         // What was read while a hook changed the mark is not about the new one
         let read_for = |s: &Store| !(hooks_identify_prompts && titled == Some(true)) || s.sessions.get(id).is_some_and(|t| prompt_mark(t) == prompt.as_ref());
-        if self.update(|s| read_for(s) && apply_look(s, id, seen, now)) {
+        let mut became_idle = false;
+        let waited = self.update(|s| {
+            if !read_for(s) {
+                return false;
+            }
+            let waited = apply_look(s, id, seen, now);
+            if to_idle {
+                became_idle = settle_idle_from_screen(s, id, false);
+            }
+            waited
+        });
+        if waited {
             self.tell_waiting(id);
+        }
+        if became_idle {
+            self.pump(id);
+            self.nudge(id);
         }
     }
 
@@ -12023,6 +12184,9 @@ fn install_request(req: &Value, origin: Origin, supervisor: bool, relaunch: bool
     if extra {
         return Err("An install takes no task, resume, worktree or supervisor".into());
     }
+    if asked == crate::agent_plugin::INSTALL_ID {
+        return Ok(Some(crate::agent_plugin::INSTALL_ID));
+    }
     crate::agent_install::runnable(asked, crate::agent_install::System::here()).map(|i| Some(i.id))
 }
 
@@ -12866,7 +13030,7 @@ const PLUGIN_HELLO: fn() -> Value = || json!({ "op": "hello", "plugin": true });
 
 /// The `plugin` part of the service's `hello`: only a process inside a hosted session
 fn hosted_reply(caller: &Caller) -> Value {
-    json!({ "hosted": matches!(caller, Caller::Session { .. }), "hooks": [crate::agents::OPENCODE_HOOK] })
+    json!({ "hosted": matches!(caller, Caller::Session { .. }), "hooks": [crate::agents::OPENCODE_HOOK, crate::agent_plugin::HOOK] })
 }
 
 /// Whether a `hello` answer says the asking process is hosted: a service
@@ -13036,12 +13200,13 @@ fn trim_hook(event: &str, payload: &mut Value) {
 /// The facts of an Antigravity hook that leave the hook's process, under
 /// Antigravity's names and the service's (MCR-319): which conversation,
 /// which event, and how a turn ended
-const AGY_FACTS: [(&str, &str); 5] = [
+const AGY_FACTS: [(&str, &str); 6] = [
     ("conversationId", "session_id"),
     ("hookEventName", "hook_event_name"),
     ("fullyIdle", "fully_idle"),
     ("continuationActive", "continuation_active"),
     ("terminationReason", "termination_reason"),
+    ("invocationNum", "invocation_num"),
 ];
 
 /// What of an Antigravity hook's input goes to the service: `AGY_FACTS` and
@@ -13075,6 +13240,7 @@ fn agy_word(v: &Value) -> Option<String> {
 fn agy_fact(ours: &str, v: &Value) -> Option<Value> {
     match ours {
         "fully_idle" | "continuation_active" => v.as_bool().map(Value::Bool),
+        "invocation_num" => v.as_u64().map(|n| json!(n)),
         _ => agy_word(v).map(Value::String),
     }
 }
@@ -13182,14 +13348,20 @@ pub fn hook_bridge(event: &str, argument: Option<String>) {
 /// this process: one of an earlier build would take it for any agent's hook
 /// (review of the split slices 2-4, r1, 4). Every other hook is sent as before
 fn send_hook(path: &Path, event: &str, request: &Value, within: Duration) {
-    let Some(mut stream) = connect_for_hook(path, within) else { return };
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let agy = event == crate::agent_plugin::HOOK;
+    let deadline = agy.then(|| Instant::now() + Duration::from_secs(3));
+    let connect_within = deadline.map_or(within, |d| within.min(d.saturating_duration_since(Instant::now())));
+    let Some(mut stream) = connect_for_hook(path, connect_within) else { return };
+    let budget = |d: Option<Instant>| d.map_or(Duration::from_secs(2), |end| end.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)));
+    let _ = stream.set_write_timeout(Some(budget(deadline)));
+    let _ = stream.set_read_timeout(Some(budget(deadline)));
     let Ok(answers) = stream.try_clone() else { return };
     let mut answers = BufReader::new(answers.take(4096));
-    if event == crate::agent_plugin::HOOK || event == crate::agents::OPENCODE_HOOK {
+    if agy || event == crate::agents::OPENCODE_HOOK {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return;
+        }
         let mut line = String::new();
-        let agy = event == crate::agent_plugin::HOOK;
         let known = ipc::write_line(&mut stream, &PLUGIN_HELLO()).is_ok()
             && answers.read_line(&mut line).is_ok_and(|n| n > 0 && line.ends_with('\n'))
             && serde_json::from_str::<Value>(&line).is_ok_and(|answer| if agy { says_hosted(&answer) } else { knows_hook(&answer, event) });
@@ -13197,6 +13369,11 @@ fn send_hook(path: &Path, event: &str, request: &Value, within: Duration) {
             return;
         }
     }
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return;
+    }
+    let _ = stream.set_write_timeout(Some(budget(deadline)));
+    let _ = stream.set_read_timeout(Some(budget(deadline)));
     if ipc::write_line(&mut stream, request).is_ok() {
         let _ = answers.read_line(&mut String::new());
     }
@@ -13404,8 +13581,8 @@ mod tests {
         assert_eq!(replies[2]["error"]["message"], "Unknown tool", "{}", replies[2]);
         assert_eq!(replies[3]["result"], json!({}));
         // The service's answer: a process inside a hosted session, and nobody else
-        // with the hooks besides Antigravity's it knows
-        let hooks = json!([crate::agents::OPENCODE_HOOK]);
+        // with every hook it knows
+        let hooks = json!([crate::agents::OPENCODE_HOOK, crate::agent_plugin::HOOK]);
         assert_eq!(hosted_reply(&Caller::Session { id: "a".into(), supervisor: false }), json!({"hosted": true, "hooks": hooks}));
         assert_eq!(hosted_reply(&Caller::Outside), json!({"hosted": false, "hooks": hooks}));
         assert_eq!(hosted_reply(&Caller::Unknown), json!({"hosted": false, "hooks": hooks}));
@@ -13550,21 +13727,98 @@ mod tests {
         assert_eq!((path, request), (PathBuf::from("/tmp/x.sock"), json!({"op": "hook", "session": "s1", "event": "Stop", "payload": {"session_id": "c1"}})));
     }
 
-    /// MCR-319 slice 4: until the rules that read them are there, an
-    /// Antigravity hook changes nothing of a session, whatever it says
+    /// MCR-319: Antigravity's `agy-hook` tracks session start, turns, tools,
+    /// and stop; ignores non-antigravity sessions, deeper nested `hook-depth`,
+    /// and foreign conversations; and `Harness::look` recovers from prompt or
+    /// interrupted screens.
     #[test]
-    fn an_antigravity_hook_changes_nothing_yet() {
+    fn antigravity_hooks_track_session_turns_and_ignore_foreign_or_nested() {
         let dir = state_dir(None);
         let h = Harness::open(&dir);
+        let cid = "0d9c8a52-6f0e-4d27-9c57-2a1b3c4d5e6f";
+        let other = "11111111-2222-4333-8444-555555555555";
         h.update(|s| {
-            s.sessions.insert("a".into(), Tracked { profile: "antigravity".into(), state: "unknown".into(), launched: 1, ..Tracked::default() });
+            s.sessions.insert("a".into(), Tracked { profile: "antigravity".into(), state: "starting".into(), launched: 1, launch_conversation: Some(cid.into()), ..Tracked::default() });
+            s.sessions.insert("b".into(), Tracked { profile: "antigravity".into(), state: "idle".into(), launched: 1, agent_session: Some(other.into()), ..Tracked::default() });
+            s.sessions.insert("c".into(), Tracked { profile: "claude".into(), state: "starting".into(), launched: 1, ..Tracked::default() });
         });
-        let before = serde_json::to_value(lock(&h.store).sessions.get("a").unwrap()).unwrap();
-        for event in crate::agent_plugin::EVENTS {
-            let payload = served_payload(crate::agent_plugin::HOOK, &json!({"hookEventName": event, "conversationId": "0d9c8a52-6f0e-4d27-9c57-2a1b3c4d5e6f", "fullyIdle": true}), Some(2));
-            h.hook("a", crate::agent_plugin::HOOK, &payload);
+        // A non-antigravity profile ignores `agy-hook` (nested launch isolation)
+        let foreign_start = served_payload(crate::agent_plugin::HOOK, &json!({"hookEventName": "SessionStart", "conversationId": cid, "hookDepth": 1}), Some(1));
+        h.hook("c", crate::agent_plugin::HOOK, &foreign_start);
+        assert_eq!(lock(&h.store).sessions["c"].state, "starting");
+        assert!(lock(&h.store).sessions["c"].agent_session.is_none());
+
+        // Foreign conversation marks `foreign` and does not mutate state
+        let wrong_conv = served_payload(crate::agent_plugin::HOOK, &json!({"hookEventName": "SessionStart", "conversationId": other}), Some(0));
+        h.hook("a", crate::agent_plugin::HOOK, &wrong_conv);
+        assert_eq!(lock(&h.store).sessions["a"].foreign.as_deref(), Some(other));
+        assert_eq!(lock(&h.store).sessions["a"].state, "starting");
+
+        // Own conversation binds and moves `starting` -> `idle`
+        let start = served_payload(crate::agent_plugin::HOOK, &json!({"hookEventName": "SessionStart", "conversationId": cid}), Some(0));
+        h.hook("a", crate::agent_plugin::HOOK, &start);
+        {
+            let store = lock(&h.store);
+            let t = &store.sessions["a"];
+            assert_eq!(t.agent_session.as_deref(), Some(cid));
+            assert_eq!(t.state, "idle");
+            assert!(t.hooked && t.precise && t.foreign.is_none());
         }
-        assert_eq!(serde_json::to_value(lock(&h.store).sessions.get("a").unwrap()).unwrap(), before);
+
+        // Deeper `hook-depth` (a nested child `agy` call) is ignored
+        let nested_pre = served_payload(crate::agent_plugin::HOOK, &json!({"hookEventName": "PreInvocation", "conversationId": other, "invocationNum": 0}), Some(1));
+        h.hook("a", crate::agent_plugin::HOOK, &nested_pre);
+        assert_eq!(lock(&h.store).sessions["a"].state, "idle");
+        assert_eq!(lock(&h.store).sessions["a"].agent_session.as_deref(), Some(cid));
+
+        // PreInvocation (invocationNum 0) claims turn -> working
+        h.update(|s| {
+            let t = s.sessions.get_mut("a").unwrap();
+            t.claimed = Some(Claimed::Alone);
+            t.injected = now_ms();
+        });
+        let pre0 = served_payload(crate::agent_plugin::HOOK, &json!({"hookEventName": "PreInvocation", "conversationId": cid, "invocationNum": 0}), Some(0));
+        h.hook("a", crate::agent_plugin::HOOK, &pre0);
+        {
+            let store = lock(&h.store);
+            let t = &store.sessions["a"];
+            assert_eq!(t.state, "working");
+            assert_eq!(t.claimed, Some(Claimed::Turn));
+        }
+        // Once submit finishes, the claim clears so Stop completes normally
+        h.update(|s| s.sessions.get_mut("a").unwrap().claimed = None);
+
+        // PostToolUse keeps working; Stop with fullyIdle: false keeps working
+        let tool = served_payload(crate::agent_plugin::HOOK, &json!({"hookEventName": "PostToolUse", "conversationId": cid}), Some(0));
+        h.hook("a", crate::agent_plugin::HOOK, &tool);
+        assert_eq!(lock(&h.store).sessions["a"].state, "working");
+
+        let partial_stop = served_payload(crate::agent_plugin::HOOK, &json!({"hookEventName": "Stop", "conversationId": cid, "fullyIdle": false}), Some(0));
+        h.hook("a", crate::agent_plugin::HOOK, &partial_stop);
+        assert_eq!(lock(&h.store).sessions["a"].state, "working");
+
+        // Final Stop transitions back to `idle`
+        let done = served_payload(crate::agent_plugin::HOOK, &json!({"hookEventName": "Stop", "conversationId": cid, "fullyIdle": true, "continuationActive": false}), Some(0));
+        h.hook("a", crate::agent_plugin::HOOK, &done);
+        {
+            let store = lock(&h.store);
+            let t = &store.sessions["a"];
+            assert_eq!(t.state, "idle");
+            assert!(t.claimed.is_none());
+        }
+
+        // Screen fallback: `starting` at prompt -> idle; `working` on interrupted prompt -> idle
+        let quiet_output = Some(now_ms().saturating_sub(LOOK_QUIET_MS + 1000));
+        h.update(|s| s.sessions.get_mut("a").unwrap().state = "starting".into());
+        lock(&h.shown).insert("a".into(), "Antigravity CLI 1.5.32\n> \n? for shortcuts  accept-edits · Orchestrator".into());
+        h.look("a", "agy", quiet_output);
+        assert_eq!(lock(&h.store).sessions["a"].state, "idle");
+
+        h.update(|s| s.sessions.get_mut("a").unwrap().state = "working".into());
+        lock(&h.shown).insert("a".into(), "Interrupted\nWhat should Antigravity CLI do instead?".into());
+        lock(&h.look_tried).clear();
+        h.look("a", "agy", Some(now_ms().saturating_sub(LOOK_QUIET_MS + 500)));
+        assert_eq!(lock(&h.store).sessions["a"].state, "idle");
     }
 
     /// An OpenCode id dates itself: what its store recorded as the
@@ -20032,8 +20286,8 @@ mod tests {
             assert_eq!(agent.sees_prompt(), ["codex", "antigravity"].contains(&id), "{id}");
             assert!(agent.sees_prompt() || !(agent.at_prompt(prompt) || agent.at_prompt(codex_prompt)), "{id} finds a prompt it says it cannot see");
             let untracked = !agent.is_agent();
-            assert_eq!(reads_screen(untracked, false, agent.sees_prompt()), id == "antigravity", "{id}");
-            assert_eq!(reads_screen(untracked, agent.silent_until_first_turn(), agent.sees_prompt()), ["codex", "antigravity"].contains(&id), "{id}");
+            assert!(!reads_screen(untracked, false, agent.sees_prompt()), "{id}");
+            assert_eq!(reads_screen(untracked, agent.silent_until_first_turn(), agent.sees_prompt()), id == "codex", "{id}");
         }
         assert!(adapter("codex").at_prompt(codex_prompt));
         // Untracked: the screen decides, whatever the (never updated) state
@@ -21666,44 +21920,40 @@ mod tests {
         }
     }
 
-    /// MCR-339: the mark of an untracked agent's approval (Antigravity) has
-    /// no hook that ends it. Where its terminal shows the input box a notice
-    /// still goes in, as before; it does not where the approval is new since
-    /// the look, or the box is gone by the time of the write
+    /// MCR-319 / MCR-339: an open Antigravity approval screen blocks notices;
+    /// once `Harness::look` sees the input box again, the permission mark
+    /// clears and the waiting notice goes in.
     #[cfg(unix)]
     #[test]
     fn an_untracked_agents_old_approval_mark_does_not_stop_its_notices() {
-        let (ready, menu) = ("> \n? for shortcuts  auto \u{b7} Gemini", "Run this command?\n  \u{2191}/\u{2193} Navigate \u{b7} enter Confirm");
-        for (old, since, goes_in) in [(true, None, true), (true, Some("menu"), false), (false, Some("approval"), false)] {
-            let what = format!("old mark: {old}, since: {since:?}");
-            let (dir, runner, h) = prompted_rig("antigravity");
-            let approval = || h.runner_event(&json!({"event": "notify", "id": "p", "title": "", "body": "Approve the command?"}));
-            let show = |screen: &str| lock(&h.shown).insert("p".into(), screen.into());
-            if old {
-                approval();
-            }
-            show(ready);
-            h.update(|s| s.post(Message { from: "lead".into(), to: "p".into(), text: "hello".into(), ..Message::default() }));
-            let writer = h.writer("p");
-            std::thread::scope(|scope| {
-                let typing = lock(&writer);
-                let told = scope.spawn(|| h.nudge("p"));
-                until_at_the_writer(&writer);
-                match since {
-                    Some("menu") => drop(show(menu)),
-                    Some(_) => approval(),
-                    None => {}
-                }
-                drop(typing);
-                told.join().unwrap();
-            });
-            assert_eq!(typed_lines(&h, "p").len(), usize::from(goes_in), "{what}");
-            assert!(lock(&h.store).messages.values().all(|m| m.notified == goes_in), "{what}");
-            assert_eq!(lock(&h.store).sessions["p"].attention.as_ref().map(|a| a.kind.as_str()), Some("permission"), "{what}");
-            drop(h);
-            drop(runner);
-            let _ = std::fs::remove_dir_all(&dir);
-        }
+        let (ready, menu) = (
+            "> \n? for shortcuts  auto \u{b7} Gemini",
+            "Run this command?\n  1. Allow once\n  \u{2191}/\u{2193} Navigate \u{b7} enter Confirm",
+        );
+        // An open menu on screen turns into a permission mark and stops `nudge`
+        let (dir, runner, h) = prompted_rig("antigravity");
+        let quiet_output = Some(now_ms().saturating_sub(LOOK_QUIET_MS + 1000));
+        lock(&h.shown).insert("p".into(), menu.into());
+        h.look("p", menu, quiet_output);
+        assert_eq!(lock(&h.store).sessions["p"].state, "waiting");
+        assert_eq!(lock(&h.store).sessions["p"].attention.as_ref().map(|a| a.kind.as_str()), Some("permission"));
+        h.update(|s| s.post(Message { from: "lead".into(), to: "p".into(), text: "hello".into(), ..Message::default() }));
+        h.nudge("p");
+        assert!(typed_lines(&h, "p").is_empty());
+        assert!(lock(&h.store).messages.values().all(|m| !m.notified));
+
+        // Once the screen returns to the prompt, `Harness::look` clears the mark and `nudge` delivers
+        lock(&h.shown).insert("p".into(), ready.into());
+        lock(&h.look_tried).clear();
+        h.look("p", ready, Some(now_ms().saturating_sub(LOOK_QUIET_MS + 500)));
+        assert_eq!(lock(&h.store).sessions["p"].state, "idle");
+        assert!(lock(&h.store).sessions["p"].attention.is_none());
+        h.nudge("p");
+        assert_eq!(typed_lines(&h, "p").len(), 1);
+        assert!(lock(&h.store).messages.values().all(|m| m.notified));
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
@@ -22510,10 +22760,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_line_begun_while_the_screen_is_read_stops_the_text() {
-        let (dir, runner, h) = prompted_rig("antigravity");
-        h.runner_event(&json!({"event": "notify", "id": "p", "title": "", "body": "Approve the command?"}));
-        lock(&h.shown).insert("p".into(), "> \n? for shortcuts  auto \u{b7} Gemini".into());
-        h.update(|s| s.post(Message { from: "lead".into(), to: "p".into(), text: "hello".into(), ..Message::default() }));
+        let (dir, runner, h) = prompted_rig("codex");
+        h.update(|s| {
+            s.sessions.get_mut("p").unwrap().state = "unknown".into();
+            s.post(Message { from: "lead".into(), to: "p".into(), text: "hello".into(), ..Message::default() });
+        });
+        lock(&h.shown).insert("p".into(), "\u{203a} \n  ? for shortcuts\n".into());
         let writer = h.writer("p");
         std::thread::scope(|scope| {
             let typing = lock(&writer);
@@ -29567,13 +29819,9 @@ mod tests {
         let wait = lock(&harness.store).turn_wait_ms();
         let enters = |id: &str| lock(&harness.typed).as_ref().unwrap().iter().filter(|(to, d)| to == id && d == "\r").count();
         let message = |to: &str| harness.update(|s| s.post(Message { from: "up".into(), to: to.into(), text: "one".into(), ..Message::default() }));
-        // A frozen Antigravity still shows its input box: `nudge` claims each
-        // message and types its notice, which is awaited, and the first one's
-        // time stands (17958, 3; 17942, 3; 17961, 4)
         harness.update(|s| {
-            s.sessions.insert("agy".into(), Tracked { profile: "antigravity".into(), state: "unknown".into(), ..Tracked::default() });
+            s.sessions.insert("agy".into(), Tracked { profile: "antigravity".into(), state: "idle".into(), hooked: true, agent_session: Some("c1".into()), ..Tracked::default() });
         });
-        lock(&harness.shown).insert("agy".into(), "\n> \n? for shortcuts\n".into());
         let agy = || lock(&harness.store).sessions["agy"].clone();
         message("agy");
         harness.nudge("agy");
@@ -29581,6 +29829,7 @@ mod tests {
         assert_eq!(awaited(&agy()), ["notice"]);
         let since = agy().awaits[0].since;
         age_awaited(&harness, "agy", wait - 10_000);
+        harness.update(|s| s.set_state("agy", "idle"));
         message("agy");
         harness.nudge("agy");
         assert_eq!(enters("agy"), 2);
@@ -29588,7 +29837,7 @@ mod tests {
         age_awaited(&harness, "agy", 10_000);
         harness.check_notices();
         assert_eq!(agy().attention.and_then(|a| a.untaken), Some("notice".into()));
-        assert_eq!(agy().state, "unknown");
+        assert_eq!(agy().state, "working");
         // Its sign is reading the inbox
         assert_eq!(harness.update(|s| s.take_unread("agy")).len(), 2);
         assert!(agy().attention.is_none());
@@ -30823,13 +31072,13 @@ mod tests {
         h.launch_home = Some(dir.join("home"));
         *lock(&h.typed) = Some(Vec::new());
         h.update(|s| {
-            s.sessions.insert("agy".into(), Tracked { profile: "antigravity".into(), state: "unknown".into(), ..Tracked::default() });
+            s.sessions.insert("agy".into(), Tracked { profile: "codex".into(), state: "idle".into(), cwd: "/w".into(), launched: 1, ..Tracked::default() });
             let earlier = s.post(Message { from: "up".into(), to: "agy".into(), text: "one".into(), ..Message::default() });
             s.messages.get_mut(&earlier.id).unwrap().notified = true;
             s.post(Message { from: "up".into(), to: "agy".into(), text: "two".into(), ..Message::default() });
         });
         *lock(&fake.list) = vec![runner_row("agy")];
-        let prompt = screen_bytes("\n> \n? for shortcuts\n");
+        let prompt = screen_bytes(">_ OpenAI Codex\n\u{203a} \n  gpt-5 \u{b7} /w\n  ? for shortcuts\n");
         lock(&fake.replies).insert("agy".into(), Reply::Then(Box::new(Reply::Whole(prompt.clone())), Box::new(short_by_two(&prompt))));
         h.nudge("agy");
         assert_eq!(fake.asked.load(Ordering::SeqCst), 2, "the prompt read, then the bracketed-paste read");
