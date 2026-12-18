@@ -70,6 +70,8 @@ pub const REFERENCE_LINKS: &str = "reference-links";
 pub const ASK_IN_SESSION: &str = "ask-in-session";
 pub const WORK_UNITS: &str = "work-units";
 pub const CONVERSATION_VIEW: &str = "conversation-view";
+/// Also checked by `ui_plugins.rs`: off, no plugin's code reaches the page
+pub const RUNTIME_PLUGINS: &str = "runtime-plugins";
 
 /// Every feature that is not offered to everyone. A stable feature has no
 /// entry: it is always on. Keep docs/FEATURES.md in step.
@@ -151,6 +153,12 @@ pub const FEATURES: &[Feature] = &[
         channel: Channel::Beta,
         label: "Conversation view",
         summary: "A session's pane can show its messages in place of its terminal, with a draft to write beside them.",
+    },
+    Feature {
+        id: RUNTIME_PLUGINS,
+        channel: Channel::Alpha,
+        label: "Runtime plugins",
+        summary: "Plugins from Agent MCR's plugins folder run inside the app with its full access. Each one waits for your approval, and again after every change to it.",
     },
 ];
 
@@ -408,6 +416,9 @@ mod tests {
         assert!(resolve(&alpha, &[], SUPERVISION));
         assert!(resolve(&alpha, &[], MEMORY));
         assert_eq!([&stable, &beta, &alpha].map(|c| resolve(c, &[], CONVERSATION_VIEW)), [false, true, true]);
+        // A plugin's code has full access: only Experimental or a switch of one's own offers it
+        assert_eq!([&stable, &beta, &alpha].map(|c| resolve(c, &[], RUNTIME_PLUGINS)), [false, false, true]);
+        assert!(!resolve(&Choice::default(), &[], RUNTIME_PLUGINS));
         // Stable and unknown ids are always on
         assert!(resolve(&stable, &[], "live"));
     }

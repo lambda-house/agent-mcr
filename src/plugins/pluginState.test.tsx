@@ -3,7 +3,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createPlugin, pluginRegistry } from './index';
-import { RuntimePluginManager, type UiPluginBundle } from './runtime';
+import { RuntimePluginManager, type UiPluginView } from './runtime';
 import { usePluginState } from './pluginState';
 
 const ID = 'state-demo';
@@ -23,15 +23,17 @@ function Counter() {
   );
 }
 
-const bundle = (code: string): UiPluginBundle => ({
+const bundle = (code: string): UiPluginView => ({
   manifest: { id: ID, name: 'State demo', version: '1.0.0', hostApi: '0', dev: true },
+  digest: code,
+  approvedDigest: code,
   code,
 });
 
 describe('usePluginState', () => {
   let root: Root;
   let host: HTMLDivElement;
-  let current: UiPluginBundle | null;
+  let current: UiPluginView | null;
   let mgr: RuntimePluginManager;
 
   const read = () => host.querySelector('button')!;
@@ -46,7 +48,7 @@ describe('usePluginState', () => {
     document.body.appendChild(host);
     current = bundle('v1');
     mgr = new RuntimePluginManager({
-      listBundles: async () => ({ dir: '/plugins', plugins: current ? [current] : [], errors: [] }),
+      listBundles: async () => ({ dir: '/plugins', enabled: true, plugins: current ? [current] : [], errors: [] }),
       readBundle: async () => current,
       importBlob: async (code) => ({ plugin: createPlugin({ id: ID, name: code, setup: () => {} }) }),
     });

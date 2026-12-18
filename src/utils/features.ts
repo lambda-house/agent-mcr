@@ -22,6 +22,7 @@ export const FEATURE = {
   askInSession: 'ask-in-session',
   workUnits: 'work-units',
   conversationView: 'conversation-view',
+  runtimePlugins: 'runtime-plugins',
 } as const;
 export type FeatureId = typeof FEATURE[keyof typeof FEATURE];
 
@@ -52,7 +53,7 @@ export const CHANNEL_LABEL: Record<Channel, string> = { stable: 'Stable', beta: 
 export const PRESET_SUMMARY: Record<Channel, string> = {
   stable: 'What is ready for everyone: agent sessions, Live, Past, Changes, Documents, Usage and the tools sessions use to talk to each other.',
   beta: 'Also roles and supervision (Supervisor, Cockpit, executors), plan first by default, links for tickets and pull requests, asking about a selection in a sub-session, and the Conversation view. Working, still being checked.',
-  alpha: 'Also memory, Slack, the local model server, Codex hooks, program status queries, outside supervisors, delivering leads and Agent Units. Early: expect rough edges.',
+  alpha: 'Also memory, Slack, the local model server, Codex hooks, program status queries, outside supervisors, delivering leads, Agent Units and runtime plugins (each one still waits for your approval). Early: expect rough edges.',
 };
 
 export const featuresApi = {
@@ -105,7 +106,7 @@ export const useFeatures = create<FeaturesStore>((set, get) => ({
 export function featureOn(status: FeaturesStatus | null, id: FeatureId): boolean {
   const f = status?.features.find(x => x.id === id);
   if (f) return f.on;
-  if (id === FEATURE.workUnits) return false; // Requires explicit backend support
+  if (id === FEATURE.workUnits || id === FEATURE.runtimePlugins) return false; // Requires explicit backend support
   if (status) return true; // A stable feature, or one this build's backend does not know
   return id === FEATURE.supervision || id === FEATURE.planFirst;
 }

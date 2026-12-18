@@ -1,10 +1,13 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createPlugin, isBuiltInOrRequiredPlugin, pluginRegistry } from './index';
-import { RuntimePluginManager, type UiPluginBundle } from './runtime';
+import { RuntimePluginManager, type UiPluginView } from './runtime';
 
-function makeBundle(overrides: Partial<UiPluginBundle['manifest']> & { code?: string; css?: string } = {}): UiPluginBundle {
+/** As the backend answers for a plugin whose files are approved; `unapproved` takes the code away as it does */
+function makeBundle(overrides: Partial<UiPluginView['manifest']> & { code?: string; css?: string } = {}): UiPluginView {
   const id = overrides.id ?? 'ext-demo';
+  const code = overrides.code ?? `// ${id}`;
+  const digest = `${id}|${overrides.version}|${overrides.dev}|${code}|${overrides.css}`;
   return {
     manifest: {
       id,
@@ -15,8 +18,23 @@ function makeBundle(overrides: Partial<UiPluginBundle['manifest']> & { code?: st
       description: overrides.description,
       defaultDisabled: overrides.defaultDisabled,
     },
-    code: overrides.code ?? `// ${id}`,
+    digest,
+    approvedDigest: digest,
+    code,
     css: overrides.css,
+  };
+}
+
+const unapproved = (view: UiPluginView, approvedDigest?: string): UiPluginView =>
+  ({ manifest: view.manifest, digest: view.digest, approvedDigest });
+
+/** The backend over a folder that the test may change */
+function folder(views: () => UiPluginView[], errors: { id: string; message: string }[] = []) {
+  return {
+    listBundles: async () => ({ dir: '/plugins', enabled: true, errors, plugins: views().map((v) => unapproved(v, v.approvedDigest)) }),
+    readBundle: async (id: string) => views().find((v) => v.manifest.id === id) ?? null,
+    onChanged: async () => () => {},
+    onPolicy: async () => () => {},
   };
 }
 
@@ -38,7 +56,7 @@ describe('RuntimePluginManager', () => {
     const bundle = makeBundle({ id: 'ext-one', css: '.ext-one { color: red; }' });
 
     const mgr = new RuntimePluginManager({
-      listBundles: async () => ({ dir: '/plugins', plugins: [bundle], errors: [] }),
+      ...folder(() => [bundle]),
       importBlob: async () => ({
         plugin: createPlugin({
           id: 'ext-one',
@@ -76,11 +94,7 @@ describe('RuntimePluginManager', () => {
     const valid = makeBundle({ id: 'ext-ok' });
 
     const mgr = new RuntimePluginManager({
-      listBundles: async () => ({
-        dir: '/plugins',
-        plugins: [collideBuiltin, spoofBuiltin, collideRequired, valid],
-        errors: [],
-      }),
+      ...folder(() => [collideBuiltin, spoofBuiltin, collideRequired, valid]),
       isReservedId: (id) => isBuiltInOrRequiredPlugin(id) || id === 'agent-mcr',
       importBlob: async (_code, id) => {
         if (id === 'ext-spoof') {
@@ -113,11 +127,7 @@ describe('RuntimePluginManager', () => {
     const good = makeBundle({ id: 'ext-good' });
 
     const mgr = new RuntimePluginManager({
-      listBundles: async () => ({
-        dir: '/plugins',
-        plugins: [importFail, setupFail, good],
-        errors: [{ id: 'ext-rust-err', message: 'missing index.js' }],
-      }),
+      ...folder(() => [importFail, setupFail, good], [{ id: 'ext-rust-err', message: 'missing index.js' }]),
       importBlob: async (_code, id) => {
         if (id === 'ext-import-fail') throw new SyntaxError('Unexpected token');
         if (id === 'ext-setup-fail') {
@@ -161,22 +171,16 @@ describe('RuntimePluginManager', () => {
     expect(errSpy).toHaveBeenCalled();
   });
 
-  it('hot-swaps dev:true plugins, skips dev:false, and handles broken swap + removal', async () => {
+  it('hot-swaps approved files, dev or not, and handles broken swap + removal', async () => {
     const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
 
     const cleanups: string[] = [];
-    let devBundle: UiPluginBundle | null = makeBundle({ id: 'ext-dev', dev: true, code: 'v1', css: '.v1{}' });
-    let prodBundle: UiPluginBundle | null = makeBundle({ id: 'ext-prod', dev: false, code: 'p1', css: '.p1{}' });
+    let devBundle: UiPluginView | null = makeBundle({ id: 'ext-dev', dev: true, code: 'v1', css: '.v1{}' });
+    let prodBundle: UiPluginView | null = makeBundle({ id: 'ext-prod', dev: false, code: 'p1', css: '.p1{}' });
     let emitChange: ((id: string) => void) | null = null;
 
     const mgr = new RuntimePluginManager({
-      listBundles: async () => ({
-        dir: '/plugins',
-        plugins: [devBundle!, prodBundle!],
-        errors: [],
-      }),
-      readBundle: async (id) => (id === 'ext-dev' ? devBundle : id === 'ext-prod' ? prodBundle : null),
+      ...folder(() => [devBundle, prodBundle].filter((b) => b !== null)),
       onChanged: async (handler) => {
         emitChange = handler;
         return () => {
@@ -203,12 +207,17 @@ describe('RuntimePluginManager', () => {
     expect(pluginRegistry.getTopTabs().find((t) => t.id === 'ext-dev-tab')?.label).toBe('v1');
     expect(document.querySelector('style[data-mcr-plugin="ext-dev"]')?.textContent).toBe('.v1{}');
 
-    // 1. Non-dev change is ignored
-    prodBundle = makeBundle({ id: 'ext-prod', dev: false, code: 'p2', css: '.p2{}' });
-    emitChange!('ext-prod');
+    // 1. A change is not followed until it is approved, then it is, whatever `dev` says
+    const p2 = makeBundle({ id: 'ext-prod', dev: false, code: 'p2', css: '.p2{}' });
+    const p1Digest = prodBundle.approvedDigest;
+    prodBundle = unapproved(p2, p1Digest);
     await mgr.handleChanged('ext-prod');
     expect(pluginRegistry.getTopTabs().find((t) => t.id === 'ext-prod-tab')?.label).toBe('p1');
-    expect(infoSpy).toHaveBeenCalled();
+    prodBundle = p2;
+    emitChange!('ext-prod');
+    await mgr.handleChanged('ext-prod');
+    expect(pluginRegistry.getTopTabs().find((t) => t.id === 'ext-prod-tab')?.label).toBe('p2');
+    expect(cleanups.splice(0)).toEqual(['p1']);
 
     // 2. Dev change swaps cleanly and calls v1 cleanup
     devBundle = makeBundle({ id: 'ext-dev', dev: true, code: 'v2', css: '.v2{}' });
@@ -248,7 +257,7 @@ describe('RuntimePluginManager', () => {
     });
 
     const mgr = new RuntimePluginManager({
-      listBundles: async () => ({ dir: '/plugins', plugins: [bundle], errors: [] }),
+      ...folder(() => [bundle]),
       importBlob: async () => ({
         plugin: createPlugin({
           id: 'ext-lazy-fail',
@@ -287,8 +296,7 @@ describe('RuntimePluginManager', () => {
     const bundle = makeBundle({ id: 'ext-recover', dev: true });
 
     const mgr = new RuntimePluginManager({
-      listBundles: async () => ({ dir: '/plugins', plugins: [bundle], errors: [] }),
-      readBundle: async () => bundle,
+      ...folder(() => [bundle]),
       importBlob: async () => ({
         plugin: createPlugin({
           id: 'ext-recover',
@@ -319,6 +327,7 @@ describe('RuntimePluginManager', () => {
     const v1Bundle = makeBundle({ id: 'ext-race', dev: true, code: 'v1' });
     const v2Bundle = makeBundle({ id: 'ext-race', dev: true, code: 'v2' });
 
+    let reads = 0;
     let resolveV1Import!: () => void;
     const v1Gate = new Promise<void>((resolve) => {
       resolveV1Import = resolve;
@@ -326,8 +335,8 @@ describe('RuntimePluginManager', () => {
     let emitChange: ((id: string) => void) | null = null;
 
     const mgr = new RuntimePluginManager({
-      listBundles: async () => ({ dir: '/plugins', plugins: [v1Bundle], errors: [] }),
-      readBundle: async () => v2Bundle,
+      ...folder(() => [v1Bundle]),
+      readBundle: async () => (++reads === 1 ? v1Bundle : v2Bundle),
       onChanged: async (handler) => {
         emitChange = handler;
         return () => {
@@ -366,5 +375,123 @@ describe('RuntimePluginManager', () => {
     expect(registrations).toEqual(['v1', 'v2']);
     expect(cleanups).toEqual(['v1']);
     expect(pluginRegistry.getTopTabs().find((t) => t.id === 'ext-race-tab')?.label).toBe('v2');
+  });
+
+  /** A manager over `view`, which the test changes, recording every import: an import runs the plugin's code */
+  const gated = (first: UiPluginView | null) => {
+    const state = { view: first, enabled: true };
+    const imported: string[] = [];
+    let changed!: (id: string) => void;
+    let policy!: () => void;
+    const mgr = new RuntimePluginManager({
+      listBundles: async () => ({
+        dir: '/plugins', enabled: state.enabled, errors: [],
+        plugins: state.enabled && state.view ? [unapproved(state.view, state.view.approvedDigest)] : [],
+      }),
+      readBundle: async () => (state.enabled ? state.view : null),
+      onChanged: async (handler) => { changed = handler; return () => {}; },
+      onPolicy: async (handler) => { policy = handler; return () => {}; },
+      importBlob: async (code, id) => {
+        imported.push(code);
+        return { plugin: createPlugin({ id, name: id, setup: (api) => {
+          api.registerTopTab({ id: 'gated-tab', label: code, icon: null, render: () => null });
+        } }) };
+      },
+    });
+    managers.push(mgr);
+    const tab = () => pluginRegistry.getTopTabs().find((t) => t.id === 'gated-tab')?.label;
+    return { mgr, state, imported, tab, changed: () => changed('ext-demo'), policy: () => policy() };
+  };
+
+  it('runs nothing of a plugin at startup or on hot reload before it is approved', async () => {
+    const v1 = makeBundle({ code: 'v1' });
+    const v2 = makeBundle({ code: 'v2' });
+    // Even disabled by default: importing it would already run its top level
+    const g = gated(unapproved({ ...v1, manifest: { ...v1.manifest, defaultDisabled: true } }));
+    await g.mgr.start();
+    expect(g.mgr.getSnapshot().known.get('ext-demo')).toEqual(expect.objectContaining({ digest: v1.digest, approvedDigest: undefined }));
+
+    g.state.view = unapproved(v2);
+    g.changed();
+    await vi.waitFor(() => expect(g.mgr.getSnapshot().known.get('ext-demo')?.digest).toBe(v2.digest));
+    expect(g.imported).toEqual([]);
+    expect(g.mgr.getSnapshot().loaded.size).toBe(0);
+
+    g.state.view = v2;
+    g.changed();
+    await vi.waitFor(() => expect(g.tab()).toBe('v2'));
+    expect(g.imported).toEqual(['v2']);
+  });
+
+  it('keeps the approved version while a change waits, swaps once it is approved, and never runs other code', async () => {
+    const v1 = makeBundle({ code: 'v1' });
+    const v2 = makeBundle({ code: 'v2' });
+    const v3 = makeBundle({ code: 'v3' });
+    const g = gated(v1);
+    await g.mgr.start();
+
+    g.state.view = unapproved(v2, v1.digest);
+    await g.mgr.handleChanged('ext-demo');
+    expect(g.tab()).toBe('v1');
+    // Written back as it was: the same files, not run a second time
+    g.state.view = v1;
+    await g.mgr.handleChanged('ext-demo');
+    expect(g.imported).toEqual(['v1']);
+
+    // v2 was approved and v3 written before this window looked: neither v1 nor v3 is the approved one
+    g.state.view = unapproved(v3, v2.digest);
+    await g.mgr.handleChanged('ext-demo');
+    expect(g.tab()).toBeUndefined();
+
+    // Code beside a digest that is not the approved one is not run either
+    g.state.view = { ...v3, approvedDigest: v2.digest };
+    await g.mgr.handleChanged('ext-demo');
+    expect(g.imported).toEqual(['v1']);
+
+    g.state.view = v3;
+    await g.mgr.handleChanged('ext-demo');
+    expect(g.tab()).toBe('v3');
+    expect(g.imported).toEqual(['v1', 'v3']);
+  });
+
+  it.each([true, false])('unloads a revoked plugin (dev: %s)', async (dev) => {
+    const v1 = makeBundle({ code: 'v1', css: '.v1{}', dev });
+    const g = gated(v1);
+    await g.mgr.start();
+    expect(document.querySelector('style[data-mcr-plugin="ext-demo"]')).not.toBeNull();
+
+    g.state.view = unapproved(v1);
+    await g.mgr.handleChanged('ext-demo');
+    expect(g.tab()).toBeUndefined();
+    expect(pluginRegistry.listPlugins().some((p) => p.id === 'ext-demo')).toBe(false);
+    expect(document.querySelector('style[data-mcr-plugin="ext-demo"]')).toBeNull();
+    expect(g.mgr.getSnapshot().known.has('ext-demo')).toBe(true);
+  });
+
+  it('follows the feature: off at start runs nothing, on loads what is approved, off unloads it', async () => {
+    const g = gated(makeBundle({ code: 'v1' }));
+    g.state.enabled = false;
+    await g.mgr.start();
+    expect(g.imported).toEqual([]);
+
+    g.state.enabled = true;
+    g.policy();
+    await vi.waitFor(() => expect(g.tab()).toBe('v1'));
+
+    g.state.enabled = false;
+    g.policy();
+    await vi.waitFor(() => expect(g.mgr.getSnapshot().known.size).toBe(0));
+    expect(g.tab()).toBeUndefined();
+    expect(g.mgr.getSnapshot().loaded.size).toBe(0);
+  });
+
+  it('unloads a plugin that can no longer be read', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const g = gated(makeBundle({ code: 'v1', dev: false }));
+    await g.mgr.start();
+    Object.defineProperty(g.state, 'view', { get: () => { throw new Error('unreadable'); } });
+    await g.mgr.handleChanged('ext-demo');
+    expect(g.tab()).toBeUndefined();
+    expect(g.mgr.getSnapshot().errors.get('ext-demo')).toBe('unreadable');
   });
 });

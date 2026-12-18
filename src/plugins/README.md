@@ -22,7 +22,7 @@ When pulling or moving to a newer version of `agent-mcr`, only these core files 
 3. **`src-tauri/src/agents.rs` & `src-tauri/src/harness.rs`** (optional Rust backend enrichment)
    - `transcript_summary` (`title`, `role`, `tags` on `Resumable`) and `antigravity` harness support.
 4. **`index.html` & `public/plugin-shims/` & `src/main.tsx` & `src-tauri/src/ui_plugins.rs`**
-   - Static import map + shims over `globalThis.__MCR_HOST__` (`initPluginHost()`), CSP `blob:`, Rust `ui_plugins_list` / `ui_plugin_read` / debounced watcher (`ui-plugin-changed`), and `startRuntimePlugins()`.
+   - Static import map + shims over `globalThis.__MCR_HOST__` (`initPluginHost()`), CSP `blob:`, Rust `ui_plugins_list` / `ui_plugin_read` / `ui_plugin_approve` / `ui_plugin_revoke` / debounced watcher (`ui-plugin-changed`), and `startRuntimePlugins()`.
 
 ## 3. Built-in vs. external runtime plugins
 
@@ -51,9 +51,11 @@ Create `plugins/<name>/manifest.json` (`id`, `name`, `version`, `hostApi: "0"`, 
 
 ```bash
 npm run plugin:build <name>   # writes index.js, optional style.css, manifest.json (dev: true)
-npm run plugin:dev <name>     # watch mode; rebuilds atomically and hot-reloads in the running app
+npm run plugin:dev <name>     # watch mode; rebuilds atomically; the running app swaps it in once you approve it
 ```
 
-For persistent dev rebuilds that survive terminal, runner, and window restarts, open **Settings → Plugins → Linked plugin sources** and click **Link plugin source…** to let the background `--harness` service watch the source folder, rebuild on edits (`MCR_PLUGINS_DIR`), and report build status/output.
+A runtime plugin runs with the app's full access, so it runs only when you allow it: turn on **Runtime plugins** (Experimental, off by default), then use **Review and approve…** in **Settings → Plugins**. The approval is for exactly those files: after each rebuild, approve again (the version you approved runs on meanwhile). **Revoke** unloads the plugin.
+
+For persistent dev rebuilds that survive terminal, runner, and window restarts, open **Settings → Plugins → Linked plugin sources** and click **Link plugin source…** to let the background `--harness` service watch the source folder, rebuild on edits (`MCR_PLUGINS_DIR`), and report build status/output. Linking allows the build only; the built plugin still needs your approval.
 
 Output lands in `~/Library/Application Support/agent-mcr/plugins/<id>/` on macOS (override with `--out <dir>` or `MCR_PLUGINS_DIR`; pass `--prod` for `dev: false`). See `docs/architecture/runtime-plugins.md` for architecture, containment rules, and security notes.

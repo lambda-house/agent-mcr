@@ -1539,6 +1539,8 @@ fn main() {
             mark_read,
             ui_plugins::ui_plugins_list,
             ui_plugins::ui_plugin_read,
+            ui_plugins::ui_plugin_approve,
+            ui_plugins::ui_plugin_revoke,
             harness_commands::harness_plugin_links,
             harness_commands::harness_plugin_links_rebuild,
             harness_commands::plugin_links_pick_source,

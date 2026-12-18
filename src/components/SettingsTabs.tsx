@@ -12,7 +12,7 @@ import { openExternal } from '../utils/tauri';
 import { useStore } from '../store';
 import { useSessionsView } from '../sessionsView';
 import { pluginRegistry } from '../plugins';
-import { useRuntimePluginState } from '../plugins/runtime';
+import RuntimePluginsSection from './RuntimePluginsSection';
 import { PluginLinksSection } from './PluginLinksSection';
 import HarnessSettingsSection from './HarnessSettingsSection';
 import InferenceSettingsPage from './InferenceSettings';
@@ -85,36 +85,11 @@ const About: React.FC = () => {
   );
 };
 
-const RuntimePluginsNotice: React.FC = () => {
-  const { dir, loaded, errors } = useRuntimePluginState();
-  const loadedList = [...loaded.values()];
-  const errorList = [...errors.entries()];
-
-  return (
-    <>
-      <div>
-        Built-in plugins live in <code>src/plugins/*/index.ts(x)</code>. Runtime plugins load from{' '}
-        <code>{dir || '~/Library/Application Support/agent-mcr/plugins/<id>/'}</code>
-        {loadedList.length > 0 && (
-          <>
-            {' '}
-            ({loadedList.map((p) => `${p.manifest.id}${p.manifest.dev ? ' [dev hot-reload]' : ''}`).join(', ')})
-          </>
-        )}
-        .
-      </div>
-      {errorList.length > 0 && (
-        <div className="settings-plugin-errors" role="alert">
-          {errorList.map(([id, msg]) => (
-            <div key={id}>
-              <strong>{id}</strong>: {msg}
-            </div>
-          ))}
-        </div>
-      )}
-    </>
-  );
-};
+const RuntimePluginsNotice: React.FC = () => (
+  <div>
+    Built-in plugins live in <code>src/plugins/*/index.ts(x)</code>. Runtime plugins are listed here only while they run.
+  </div>
+);
 
 export function appSettingsTabs(): SettingsTab[] {
   const basePluginsTab = pluginsTab(pluginRegistry.workbench, <RuntimePluginsNotice />);
@@ -133,6 +108,7 @@ export function appSettingsTabs(): SettingsTab[] {
       render: () => (
         <>
           {basePluginsTab.render()}
+          <RuntimePluginsSection />
           <PluginLinksSection />
         </>
       ),

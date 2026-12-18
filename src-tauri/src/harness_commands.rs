@@ -496,11 +496,15 @@ pub async fn features_status() -> Result<Value, String> {
 /// A preset, or one feature's switch. What it changes is what the app offers;
 /// a feature that changes what the service does keeps its own confirmation
 #[tauri::command]
-pub async fn features_set(change: crate::features::Change) -> Result<Value, String> {
+pub async fn features_set(app: tauri::AppHandle, change: crate::features::Change) -> Result<Value, String> {
     blocking(move || {
+        use tauri::Emitter;
         let dir = config_dir()?;
         let settings = settings_if_running();
-        crate::features::set(&dir, &change, settings.as_ref())
+        let status = crate::features::set(&dir, &change, settings.as_ref())?;
+        // Each window runs plugins of its own: all of them load or unload now
+        let _ = app.emit(crate::ui_plugins::PLUGINS_POLICY_EVENT, ());
+        Ok(status)
     })
     .await
 }
@@ -784,7 +788,7 @@ pub fn harness_notifications_ask() {
     crate::banner::ask();
 }
 
-fn confirmed(app: &tauri::AppHandle, title: &str, message: String, ok: &str, warn: bool) -> bool {
+pub(crate) fn confirmed(app: &tauri::AppHandle, title: &str, message: String, ok: &str, warn: bool) -> bool {
     use tauri::Manager;
     use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
     let mut dialog = app

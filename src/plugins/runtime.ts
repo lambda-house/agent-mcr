@@ -7,6 +7,8 @@ import { clearPluginState } from './pluginState';
 
 export const SUPPORTED_HOST_API = '0';
 export const PLUGIN_CHANGED_EVENT = 'ui-plugin-changed';
+/** The feature may have been switched, in this window or another */
+export const PLUGINS_POLICY_EVENT = 'ui-plugins-policy';
 
 export interface UiPluginManifest {
   id: string;
@@ -18,9 +20,14 @@ export interface UiPluginManifest {
   defaultDisabled?: boolean;
 }
 
-export interface UiPluginBundle {
+/** A plugin as ui_plugins.rs shows it: with `code` only while the person's approval is for exactly these files */
+export interface UiPluginView {
   manifest: UiPluginManifest;
-  code: string;
+  /** The files as they are now */
+  digest: string;
+  /** The files the person approved; other than `digest` once they changed */
+  approvedDigest?: string;
+  code?: string;
   css?: string;
 }
 
@@ -31,25 +38,33 @@ export interface UiPluginError {
 
 export interface UiPluginsList {
   dir: string;
-  plugins: UiPluginBundle[];
+  /** Whether the Runtime plugins feature is on; off, nothing is listed and nothing runs */
+  enabled: boolean;
+  plugins: UiPluginView[];
   errors: UiPluginError[];
 }
 
 export interface LoadedRuntimePlugin {
   manifest: UiPluginManifest;
+  digest: string;
 }
+
+/** A plugin in the folder, approved or not; never its code */
+export type KnownRuntimePlugin = Pick<UiPluginView, 'manifest' | 'digest' | 'approvedDigest'>;
 
 export interface RuntimePluginState {
   dir: string;
+  known: ReadonlyMap<string, KnownRuntimePlugin>;
   loaded: ReadonlyMap<string, LoadedRuntimePlugin>;
   errors: ReadonlyMap<string, string>;
 }
 
 export interface RuntimePluginDeps {
   listBundles?: () => Promise<UiPluginsList>;
-  readBundle?: (id: string) => Promise<UiPluginBundle | null>;
+  readBundle?: (id: string) => Promise<UiPluginView | null>;
   importBlob?: (code: string, id: string) => Promise<{ plugin?: McrPlugin; default?: McrPlugin }>;
   onChanged?: (handler: (id: string) => void) => Promise<() => void>;
+  onPolicy?: (handler: () => void) => Promise<() => void>;
   registry?: Pick<typeof pluginRegistry, 'register' | 'unregister' | 'setEnabled'>;
   isReservedId?: (id: string) => boolean;
 }
@@ -82,31 +97,33 @@ function injectPluginStyle(id: string, css: string | undefined): void {
 
 export class RuntimePluginManager {
   private readonly listBundles: () => Promise<UiPluginsList>;
-  private readonly readBundle: (id: string) => Promise<UiPluginBundle | null>;
+  private readonly readBundle: (id: string) => Promise<UiPluginView | null>;
   private readonly importBlob: (code: string, id: string) => Promise<{ plugin?: McrPlugin; default?: McrPlugin }>;
   private readonly onChanged: (handler: (id: string) => void) => Promise<() => void>;
+  private readonly onPolicy: (handler: () => void) => Promise<() => void>;
   private readonly registry: Pick<typeof pluginRegistry, 'register' | 'unregister' | 'setEnabled'>;
   private readonly isReservedId: (id: string) => boolean;
 
   private dir = '';
+  private known = new Map<string, KnownRuntimePlugin>();
   private loaded = new Map<string, LoadedRuntimePlugin>();
   private errors = new Map<string, string>();
-  private snapshot: RuntimePluginState = { dir: '', loaded: this.loaded, errors: this.errors };
+  private snapshot: RuntimePluginState = { dir: '', known: this.known, loaded: this.loaded, errors: this.errors };
   private listeners = new Set<() => void>();
   private queues = new Map<string, Promise<void>>();
-  private loadingAll = false;
-  private pendingStartupChanges = new Set<string>();
-  private unlisten: (() => void) | null = null;
+  private syncing: Promise<void> = Promise.resolve();
+  private unlisten: (() => void)[] = [];
   private startPromise: Promise<void> | null = null;
 
   constructor(deps: RuntimePluginDeps = {}) {
     this.listBundles = deps.listBundles ?? (() => invoke<UiPluginsList>('ui_plugins_list'));
-    this.readBundle = deps.readBundle ?? ((id) => invoke<UiPluginBundle | null>('ui_plugin_read', { id }));
+    this.readBundle = deps.readBundle ?? ((id) => invoke<UiPluginView | null>('ui_plugin_read', { id }));
     this.importBlob = deps.importBlob ?? ((code) => defaultImportBlob(code));
     this.onChanged = deps.onChanged ?? (async (handler) =>
       listen<{ id: string }>(PLUGIN_CHANGED_EVENT, (event) => {
         if (event.payload?.id) handler(event.payload.id);
       }));
+    this.onPolicy = deps.onPolicy ?? (async (handler) => listen(PLUGINS_POLICY_EVENT, () => handler()));
     this.registry = deps.registry ?? pluginRegistry;
     this.isReservedId = deps.isReservedId ?? isBuiltInOrRequiredPlugin;
   }
@@ -123,6 +140,7 @@ export class RuntimePluginManager {
   private notify(): void {
     this.snapshot = {
       dir: this.dir,
+      known: new Map(this.known),
       loaded: new Map(this.loaded),
       errors: new Map(this.errors),
     };
@@ -134,38 +152,41 @@ export class RuntimePluginManager {
     this.errors.set(id, message);
   }
 
-  async loadAll(): Promise<void> {
-    const res = await this.listBundles();
-    this.dir = res.dir;
-    this.errors.clear();
-    for (const err of res.errors) {
-      this.failPlugin(err.id, err.message);
-    }
-    for (const bundle of res.plugins) {
-      await this.enqueue(bundle.manifest.id, async () => {
-        try {
-          await this.loadBundle(bundle);
-        } catch (error) {
-          this.failPlugin(bundle.manifest.id, errorText(error), error);
-        }
-      });
-    }
-    this.notify();
+  /**
+   * Brings this window in line with the folder, the feature and the
+   * approvals, at start and when the feature is switched. Every plugin is
+   * read in its own queue, so a change that arrives meanwhile is never
+   * overtaken by what the list said.
+   */
+  loadAll(): Promise<void> {
+    const next = this.syncing.catch(() => {}).then(async () => {
+      const res = await this.listBundles();
+      this.dir = res.dir;
+      this.errors.clear();
+      for (const err of res.errors) {
+        this.failPlugin(err.id, err.message);
+      }
+      // What runs here but is no longer listed is read as well, and unloaded by the answer
+      const ids = new Set([...res.plugins.map((p) => p.manifest.id), ...this.known.keys(), ...this.loaded.keys()]);
+      for (const id of ids) {
+        await this.handleChanged(id);
+      }
+      this.notify();
+    });
+    this.syncing = next;
+    return next;
   }
 
-  async loadBundle(bundle: UiPluginBundle): Promise<boolean> {
+  private unload(id: string): void {
+    if (!this.loaded.has(id)) return;
+    this.registry.unregister(id);
+    this.loaded.delete(id);
+  }
+
+  /** Runs the plugin's code: only `processChanged` calls it, with code the backend gave for the approved files */
+  private async loadBundle(bundle: UiPluginView & { code: string }): Promise<boolean> {
     const { manifest } = bundle;
     const id = manifest.id;
-
-    if (manifest.hostApi !== SUPPORTED_HOST_API) {
-      this.failPlugin(id, `unsupported hostApi "${manifest.hostApi}" (expected "${SUPPORTED_HOST_API}")`);
-      return false;
-    }
-
-    if (this.isReservedId(id)) {
-      this.failPlugin(id, `plugin id "${id}" collides with a built-in plugin`);
-      return false;
-    }
 
     let mod: { plugin?: McrPlugin; default?: McrPlugin };
     try {
@@ -248,7 +269,7 @@ export class RuntimePluginManager {
       return false;
     }
 
-    this.loaded.set(id, { manifest });
+    this.loaded.set(id, { manifest, digest: bundle.digest });
     this.errors.delete(id);
     this.notify();
     return true;
@@ -272,95 +293,89 @@ export class RuntimePluginManager {
   }
 
   private async processChanged(id: string): Promise<void> {
-    if (this.isReservedId(id)) {
-      return;
-    }
-
-    const existing = this.loaded.get(id);
-    if (existing && !existing.manifest.dev) {
-      console.info(`[runtime-plugin:${id}] ignoring change because dev is false`);
-      return;
-    }
-
-    let bundle: UiPluginBundle | null;
+    let bundle: UiPluginView | null;
     try {
       bundle = await this.readBundle(id);
     } catch (error) {
-      if (existing) {
-        this.registry.unregister(id);
-        this.loaded.delete(id);
-      }
+      this.unload(id);
+      this.known.delete(id);
       this.failPlugin(id, errorText(error), error);
       this.notify();
       return;
     }
 
+    if (bundle && this.isReservedId(id)) {
+      this.failPlugin(id, `plugin id "${id}" collides with a built-in plugin`);
+      this.notify();
+      return;
+    }
+
+    // Removed, or the feature is off
     if (!bundle) {
-      if (existing) {
-        this.registry.unregister(id);
-        this.loaded.delete(id);
-      }
-      clearPluginState(id);
+      this.unload(id);
+      this.known.delete(id);
+      if (!this.isReservedId(id)) clearPluginState(id);
       this.errors.delete(id);
       this.notify();
       return;
     }
 
-    if (!bundle.manifest.dev) {
-      console.info(`[runtime-plugin:${id}] skipping auto-swap because dev is false`);
+    const { manifest, digest, approvedDigest, code } = bundle;
+    this.known.set(id, { manifest, digest, approvedDigest });
+
+    if (code === undefined || digest !== approvedDigest) {
+      // Not approved as it is now. The version that runs stays only while it is the approved one
+      if (this.loaded.get(id)?.digest !== approvedDigest) this.unload(id);
+      if (approvedDigest === undefined) clearPluginState(id);
+      this.errors.delete(id);
+      this.notify();
       return;
     }
 
-    const ok = await this.loadBundle(bundle);
-    if (!ok && this.loaded.has(id)) {
-      this.registry.unregister(id);
-      this.loaded.delete(id);
+    if (manifest.hostApi !== SUPPORTED_HOST_API) {
+      this.unload(id);
+      this.failPlugin(id, `unsupported hostApi "${manifest.hostApi}" (expected "${SUPPORTED_HOST_API}")`);
       this.notify();
-    } else if (!ok) {
-      this.notify();
+      return;
     }
+
+    // `dev` decides nothing here: files run only after the person approved exactly them
+    if (this.loaded.get(id)?.digest !== digest && !(await this.loadBundle({ ...bundle, code }))) {
+      this.unload(id);
+    }
+    this.notify();
   }
 
   start(): Promise<void> {
     if (this.startPromise) return this.startPromise;
     this.startPromise = (async () => {
-      this.loadingAll = true;
-      this.pendingStartupChanges.clear();
-      this.unlisten = await this.onChanged((id) => {
-        if (this.loadingAll) {
-          this.pendingStartupChanges.add(id);
-          return;
-        }
-        void this.handleChanged(id);
-      });
-      try {
-        await this.loadAll();
-      } finally {
-        this.loadingAll = false;
-      }
-      const replay = [...this.pendingStartupChanges];
-      this.pendingStartupChanges.clear();
-      await Promise.all(replay.map((id) => this.handleChanged(id)));
+      // Listening first: what changes during the load is read after it
+      this.unlisten.push(await this.onChanged((id) => void this.handleChanged(id)));
+      this.unlisten.push(await this.onPolicy(() => {
+        this.loadAll().catch((error) => console.error('[runtime-plugin] failed to follow the feature', error));
+      }));
+      await this.loadAll();
     })().catch((error) => {
-      this.loadingAll = false;
-      this.pendingStartupChanges.clear();
       console.error('[runtime-plugin] failed to start runtime plugin loader', error);
+      this.stopListening();
       this.startPromise = null;
     });
     return this.startPromise;
   }
 
+  private stopListening(): void {
+    this.unlisten.splice(0).forEach((stop) => stop());
+  }
+
   dispose(): void {
-    this.unlisten?.();
-    this.unlisten = null;
-    this.loadingAll = false;
-    this.pendingStartupChanges.clear();
+    this.stopListening();
     for (const id of [...this.loaded.keys()]) {
       this.registry.unregister(id);
       removePluginStyle(id);
       clearPluginState(id);
     }
     this.loaded.clear();
+    this.known.clear();
     this.errors.clear();
     this.startPromise = null;
     this.notify();
@@ -368,6 +383,12 @@ export class RuntimePluginManager {
 }
 
 export const runtimePlugins = new RuntimePluginManager();
+
+/** The person's approval is asked in a native dialog; every window then hears `ui-plugin-changed` */
+export const runtimePluginApi = {
+  approve: (id: string) => invoke<boolean>('ui_plugin_approve', { id }),
+  revoke: (id: string) => invoke<void>('ui_plugin_revoke', { id }),
+};
 
 export function startRuntimePlugins(): Promise<void> {
   return runtimePlugins.start();

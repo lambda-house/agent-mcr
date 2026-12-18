@@ -166,3 +166,8 @@ it('requires backend support for Agent Units and lets the operator switch it on 
   await act(async () => toggle('Agent Units').click());
   expect(invoke).toHaveBeenCalledWith('features_set', { change: { id: 'work-units', on: true } });
 });
+
+it('takes runtime plugins for off until the backend says they are on', () => {
+  expect(featureOn(null, 'runtime-plugins')).toBe(false);
+  expect(featureOn(status(), 'runtime-plugins')).toBe(false);
+});

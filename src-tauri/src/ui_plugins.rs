@@ -1,7 +1,16 @@
+//! Runtime UI plugins (MCR-596): reads them from the config folder, watches
+//! them, and decides which may run. A plugin's code has the whole app's
+//! access, so it leaves this module only while the feature is on and the
+//! person approved, in a native dialog, exactly the bytes that were read.
+//! The page cannot set an approval. Building a linked source
+//! (`plugin_links.rs`) is another right: neither gives the other.
+
 use notify::event::ModifyKind;
 use notify::{Config as NotifyConfig, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
@@ -17,6 +26,14 @@ const MAX_PLUGIN_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(300);
 
 pub const PLUGIN_CHANGED_EVENT: &str = "ui-plugin-changed";
+/// The feature may have been switched: every window looks at all plugins again
+pub const PLUGINS_POLICY_EVENT: &str = "ui-plugins-policy";
+
+/// The person's approvals, next to the app's other files in the config dir
+pub const APPROVALS_FILE: &str = "ui-plugin-approvals.json";
+const MAX_APPROVALS_BYTES: u64 = 1024 * 1024;
+/// A plugin writes its own name and version: no more than this of them is shown in the question
+const MAX_SHOWN_CHARS: usize = 60;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -33,11 +50,29 @@ pub struct UiPluginManifest {
     pub default_disabled: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+/// A plugin as read from disk. Not serializable on purpose: the page gets a
+/// `UiPluginView`, which holds code only for an approved digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiPluginBundle {
     pub manifest: UiPluginManifest,
+    /// Over the id and the exact bytes of every file that is read
+    pub digest: String,
     pub code: String,
+    pub css: Option<String>,
+}
+
+/// A plugin as the page may know it.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UiPluginView {
+    pub manifest: UiPluginManifest,
+    pub digest: String,
+    /// What the person approved under this id, which may be other content than `digest`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approved_digest: Option<String>,
+    /// Only from `ui_plugin_read`, and only when `digest` is the approved one
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub css: Option<String>,
 }
@@ -53,7 +88,9 @@ pub struct UiPluginError {
 #[serde(rename_all = "camelCase")]
 pub struct UiPluginsList {
     pub dir: String,
-    pub plugins: Vec<UiPluginBundle>,
+    /// Whether the feature is on; off, nothing is read and nothing may run
+    pub enabled: bool,
+    pub plugins: Vec<UiPluginView>,
     pub errors: Vec<UiPluginError>,
 }
 
@@ -198,24 +235,219 @@ pub fn load_plugin_from_dir(
     let css = read_contained_file(&canon_root, &canon_plugin, "style.css")?;
 
     Ok(Some(UiPluginBundle {
+        digest: digest(id, &manifest_raw, &code, css.as_deref()),
         manifest,
         code,
         css,
     }))
 }
 
+/// What an approval stands for: the id and the exact bytes of each file, every
+/// part with its length, so that no two plugins share a digest by moving
+/// bytes from one file to the next.
+fn digest(id: &str, manifest: &str, code: &str, css: Option<&str>) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"agent-mcr-ui-plugin-v1\0");
+    for part in [Some(id), Some(manifest), Some(code), css] {
+        hash.update([u8::from(part.is_some())]);
+        let bytes = part.unwrap_or_default().as_bytes();
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    }
+    format!("{:x}", hash.finalize())
+}
+
+/// The approvals file as an object: `Ok` with an empty one when there is none.
+/// What cannot be read approves nothing and is never written over.
+fn read_approvals_file(config_dir: &Path) -> Result<Map<String, Value>, String> {
+    let refuse = |e: String| {
+        format!("{APPROVALS_FILE} in Agent MCR's config folder cannot be read ({e}), so no plugin is approved: correct it or remove it, then try again")
+    };
+    let Some(bytes) = crate::features::read_capped(&config_dir.join(APPROVALS_FILE), MAX_APPROVALS_BYTES).map_err(refuse)? else {
+        return Ok(Map::new());
+    };
+    let Value::Object(file) = serde_json::from_slice(&bytes).map_err(|e| refuse(e.to_string()))? else {
+        return Err(refuse("it is not a JSON object".into()));
+    };
+    if file.get("approvals").is_some_and(|a| !a.is_object()) {
+        return Err(refuse("its approvals are not an object".into()));
+    }
+    Ok(file)
+}
+
+/// The approved digest of each plugin id.
+fn approvals(config_dir: &Path) -> Result<BTreeMap<String, String>, String> {
+    let file = read_approvals_file(config_dir)?;
+    Ok(file
+        .get("approvals")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(id, a)| Some((id.clone(), a["digest"].as_str()?.to_string())))
+        .collect())
+}
+
+/// Sets or, with `None`, takes away one plugin's approval.
+fn write_approval(config_dir: &Path, id: &str, approval: Option<Value>) -> Result<(), String> {
+    // One read-modify-write at a time
+    static WRITING: Mutex<()> = Mutex::new(());
+    let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut file = read_approvals_file(config_dir)?;
+    let kept = file.entry("approvals").or_insert_with(|| json!({}));
+    let Some(kept) = kept.as_object_mut() else {
+        return Err(format!("{APPROVALS_FILE} holds no approvals object"));
+    };
+    match approval {
+        Some(approval) => {
+            kept.insert(id.to_string(), approval);
+        }
+        None => {
+            if kept.remove(id).is_none() {
+                return Ok(());
+            }
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(&file).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_APPROVALS_BYTES {
+        return Err(format!("{APPROVALS_FILE} would be too large: nothing was changed"));
+    }
+    crate::atomic_write(&config_dir.join(APPROVALS_FILE), &bytes)
+        .map_err(|e| format!("Cannot write {APPROVALS_FILE}: {e}"))
+}
+
+fn feature_on(config_dir: &Path) -> bool {
+    crate::features::on(config_dir, None, crate::features::RUNTIME_PLUGINS)
+}
+
+/// One plugin for the page. The code goes along only when the bytes just read
+/// are the approved ones: nothing is read again between the check and the use.
+fn view(bundle: UiPluginBundle, approved_digest: Option<String>, with_code: bool) -> UiPluginView {
+    let runs = with_code && approved_digest.as_deref() == Some(bundle.digest.as_str());
+    UiPluginView {
+        manifest: bundle.manifest,
+        digest: bundle.digest,
+        approved_digest,
+        code: runs.then_some(bundle.code),
+        css: if runs { bundle.css } else { None },
+    }
+}
+
+/// Every plugin without its code, and nothing at all while the feature is off.
+pub fn list_for_page(config_dir: &Path) -> UiPluginsList {
+    let root = plugins_dir(config_dir);
+    if !feature_on(config_dir) {
+        return UiPluginsList { dir: root.display().to_string(), enabled: false, plugins: Vec::new(), errors: Vec::new() };
+    }
+    let (bundles, mut errors) = list_plugins_in_dir(&root);
+    let approved = approvals(config_dir).unwrap_or_else(|message| {
+        errors.push(UiPluginError { id: APPROVALS_FILE.to_string(), message });
+        BTreeMap::new()
+    });
+    UiPluginsList {
+        dir: root.display().to_string(),
+        enabled: true,
+        plugins: bundles
+            .into_iter()
+            .map(|b| {
+                let digest = approved.get(&b.manifest.id).cloned();
+                view(b, digest, false)
+            })
+            .collect(),
+        errors,
+    }
+}
+
+/// One plugin, with its code when it may run. `None`: it is not there, or the
+/// feature is off.
+pub fn read_for_page(config_dir: &Path, id: &str) -> Result<Option<UiPluginView>, String> {
+    if !feature_on(config_dir) {
+        return Ok(None);
+    }
+    let Some(bundle) = load_plugin_from_dir(&plugins_dir(config_dir), id)? else { return Ok(None) };
+    // Unreadable approvals approve nothing; the list says why
+    let digest = approvals(config_dir).ok().and_then(|mut a| a.remove(id));
+    Ok(Some(view(bundle, digest, true)))
+}
+
+/// A plugin's own words on one short line, without characters that could
+/// reorder or hide the rest of the question.
+fn shown(text: &str) -> String {
+    let clean: String = text
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(*c, '\u{00ad}' | '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+        })
+        .collect();
+    let line = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= MAX_SHOWN_CHARS {
+        return line;
+    }
+    line.chars().take(MAX_SHOWN_CHARS).chain(['\u{2026}']).collect()
+}
+
+/// What the person is asked before a plugin may run.
+fn approval_question(bundle: &UiPluginBundle, folder: &Path, changed: bool) -> String {
+    let what = if changed {
+        "Its files changed since you approved it."
+    } else {
+        "You have not approved this plugin."
+    };
+    format!(
+        "{what} A plugin runs inside Agent MCR with the app's full access: it can read your sessions, type into their terminals, start agents and run commands as you. Agent MCR neither checks nor limits what its code does. Approve it only if you wrote it or trust who did.\n\nPlugin: {id}\nCalls itself: {name}, version {version}\nFolder: {folder}\nCode: {code} bytes, styles: {css} bytes\nSHA-256: {digest}\n\nThis approves exactly these files. After any change to them the plugin waits for your approval again. You can revoke it in Settings \u{2192} Plugins.",
+        id = bundle.manifest.id,
+        name = shown(&bundle.manifest.name),
+        version = shown(&bundle.manifest.version),
+        folder = folder.display(),
+        code = bundle.code.len(),
+        css = bundle.css.as_ref().map_or(0, String::len),
+        digest = bundle.digest,
+    )
+}
+
+/// Asks the person and keeps the answer. Everything the question says is read
+/// here, not taken from the page, and read again after the answer: what was
+/// changed while the dialog was open is not approved. `Ok(false)`: refused.
+pub fn approve(config_dir: &Path, id: &str, ask: impl FnOnce(String) -> bool) -> Result<bool, String> {
+    const OFF: &str = "Runtime plugins are off: turn them on in Settings \u{2192} Features first";
+    let load = || {
+        if !feature_on(config_dir) {
+            return Err(OFF.to_string());
+        }
+        load_plugin_from_dir(&plugins_dir(config_dir), id)?.ok_or_else(|| format!("There is no plugin {id}"))
+    };
+    let before = load()?;
+    // Unreadable approvals are refused before the question, not after the answer
+    let changed = approvals(config_dir)?.contains_key(id);
+    if !ask(approval_question(&before, &plugins_dir(config_dir).join(id), changed)) {
+        return Ok(false);
+    }
+    if load()?.digest != before.digest {
+        return Err(format!("The plugin {id} changed while you were asked, so nothing was approved: look at it and approve it again"));
+    }
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    write_approval(config_dir, id, Some(json!({ "digest": before.digest, "version": before.manifest.version, "approvedAt": at })))?;
+    Ok(true)
+}
+
+/// Takes an approval away. Works while the feature is off as well.
+pub fn revoke(config_dir: &Path, id: &str) -> Result<(), String> {
+    if !is_valid_plugin_id(id) {
+        return Err(format!("invalid plugin id: {id}"));
+    }
+    write_approval(config_dir, id, None)
+}
+
 /// List and read all plugins under `plugins_root`. Failures stay scoped per plugin.
-pub fn list_plugins_in_dir(plugins_root: &Path) -> UiPluginsList {
-    let dir = plugins_root.display().to_string();
+fn list_plugins_in_dir(plugins_root: &Path) -> (Vec<UiPluginBundle>, Vec<UiPluginError>) {
     let mut plugins = Vec::new();
     let mut errors = Vec::new();
 
     if !plugins_root.exists() {
-        return UiPluginsList {
-            dir,
-            plugins,
-            errors,
-        };
+        return (plugins, errors);
     }
 
     let entries = match fs::read_dir(plugins_root) {
@@ -225,11 +457,7 @@ pub fn list_plugins_in_dir(plugins_root: &Path) -> UiPluginsList {
                 id: "<plugins>".to_string(),
                 message: format!("cannot read plugins folder: {e}"),
             });
-            return UiPluginsList {
-                dir,
-                plugins,
-                errors,
-            };
+            return (plugins, errors);
         }
     };
 
@@ -259,11 +487,7 @@ pub fn list_plugins_in_dir(plugins_root: &Path) -> UiPluginsList {
     plugins.sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id));
     errors.sort_by(|a, b| a.id.cmp(&b.id));
 
-    UiPluginsList {
-        dir,
-        plugins,
-        errors,
-    }
+    (plugins, errors)
 }
 
 /// Extract the plugin id from a filesystem event path inside `plugins_root`.
@@ -546,24 +770,56 @@ impl Drop for UiPluginWatcher {
     }
 }
 
-#[tauri::command]
-pub async fn ui_plugins_list() -> Result<UiPluginsList, AppError> {
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce(&Path) -> Result<T, String> + Send + 'static,
+) -> Result<T, AppError> {
     let config_dir = crate::get_config_dir()?;
-    let root = plugins_dir(&config_dir);
-    tokio::task::spawn_blocking(move || list_plugins_in_dir(&root))
+    tokio::task::spawn_blocking(move || f(&config_dir))
         .await
-        .map_err(|e| AppError::with_details("PLUGIN_ERROR", "Plugin scan failed", &e.to_string()))
+        .map_err(|e| AppError::with_details("PLUGIN_ERROR", "Plugin request failed", &e.to_string()))?
+        .map_err(|message| AppError::new("PLUGIN_ERROR", &message))
 }
 
 #[tauri::command]
-pub async fn ui_plugin_read(id: String) -> Result<Option<UiPluginBundle>, AppError> {
-    let config_dir = crate::get_config_dir()?;
-    let root = plugins_dir(&config_dir);
-    tokio::task::spawn_blocking(move || {
-        load_plugin_from_dir(&root, &id).map_err(|msg| AppError::new("PLUGIN_ERROR", &msg))
+pub async fn ui_plugins_list() -> Result<UiPluginsList, AppError> {
+    blocking(|dir| Ok(list_for_page(dir))).await
+}
+
+#[tauri::command]
+pub async fn ui_plugin_read(id: String) -> Result<Option<UiPluginView>, AppError> {
+    blocking(move |dir| read_for_page(dir, &id)).await
+}
+
+/// Settings → Plugins: asks in a native dialog, never granted by the page
+/// alone. Every window then looks at the plugin again.
+#[tauri::command]
+pub async fn ui_plugin_approve(app: tauri::AppHandle, id: String) -> Result<bool, AppError> {
+    blocking(move |dir| {
+        let approved = approve(dir, &id, |question| {
+            crate::harness_commands::confirmed(&app, "Let this plugin run with full access?", question, "Approve and Run", true)
+        })?;
+        if approved {
+            announce(&app, id);
+        }
+        Ok(approved)
     })
     .await
-    .map_err(|e| AppError::with_details("PLUGIN_ERROR", "Plugin read failed", &e.to_string()))?
+}
+
+/// Takes the approval away and has every window unload the plugin.
+#[tauri::command]
+pub async fn ui_plugin_revoke(app: tauri::AppHandle, id: String) -> Result<(), AppError> {
+    blocking(move |dir| {
+        revoke(dir, &id)?;
+        announce(&app, id);
+        Ok(())
+    })
+    .await
+}
+
+fn announce(app: &tauri::AppHandle, id: String) {
+    use tauri::Emitter;
+    let _ = app.emit(PLUGIN_CHANGED_EVENT, UiPluginChangedPayload { id });
 }
 
 #[cfg(test)]
@@ -682,22 +938,198 @@ mod tests {
         write_plugin(&root, "no-code", &valid_manifest("no-code", false), None, None);
         write_plugin(&root, "bad-json", "{not json", Some("export default {};"), None);
 
-        let listed = list_plugins_in_dir(&root);
-        assert_eq!(listed.plugins.len(), 1);
-        assert_eq!(listed.plugins[0].manifest.id, "good");
-        assert_eq!(listed.errors.len(), 3);
-        assert!(listed
-            .errors
+        let (plugins, errors) = list_plugins_in_dir(&root);
+        assert_eq!(plugins.len(), 1);
+        assert_eq!(plugins[0].manifest.id, "good");
+        assert_eq!(errors.len(), 3);
+        assert!(errors
             .iter()
             .any(|e| e.id == "spoof" && e.message.contains("does not match")));
-        assert!(listed
-            .errors
+        assert!(errors
             .iter()
             .any(|e| e.id == "no-code" && e.message.contains("missing index.js")));
-        assert!(listed
-            .errors
+        assert!(errors
             .iter()
             .any(|e| e.id == "bad-json" && e.message.contains("invalid manifest.json")));
+    }
+
+    /// A config dir with the feature on and one plugin, `alpha`
+    fn config_with_alpha() -> (TempDir, PathBuf) {
+        let tmp = TempDir::new().unwrap();
+        let root = plugins_dir(tmp.path());
+        switch(tmp.path(), true);
+        write_plugin(&root, "alpha", &valid_manifest("alpha", true), Some("export const v = 1;"), Some(".a{}"));
+        (tmp, root)
+    }
+
+    fn switch(config_dir: &Path, on: bool) {
+        let change = crate::features::Change { id: Some(crate::features::RUNTIME_PLUGINS.into()), on: Some(on), ..Default::default() };
+        crate::features::set(config_dir, &change, None).unwrap();
+    }
+
+    fn code(config_dir: &Path) -> Option<String> {
+        read_for_page(config_dir, "alpha").unwrap().and_then(|v| v.code)
+    }
+
+    #[test]
+    fn no_code_leaves_before_the_feature_is_on_and_the_person_approved() {
+        let (tmp, _root) = config_with_alpha();
+        let dir = tmp.path();
+
+        // Listed and read, without its code
+        let listed = list_for_page(dir);
+        assert!(listed.enabled);
+        assert_eq!((listed.plugins.len(), &listed.plugins[0].approved_digest), (1, &None));
+        let read = read_for_page(dir, "alpha").unwrap().unwrap();
+        assert_eq!((read.code, read.css, read.approved_digest), (None, None, None));
+
+        // A refusal approves nothing
+        assert!(!approve(dir, "alpha", |_| false).unwrap());
+        assert!(!dir.join(APPROVALS_FILE).exists());
+        assert_eq!(code(dir), None);
+
+        assert!(approve(dir, "alpha", |_| true).unwrap());
+        let read = read_for_page(dir, "alpha").unwrap().unwrap();
+        assert_eq!(read.code.as_deref(), Some("export const v = 1;"));
+        assert_eq!(read.css.as_deref(), Some(".a{}"));
+        assert_eq!(read.approved_digest, Some(read.digest));
+        // The list never holds code, approved or not
+        assert!(list_for_page(dir).plugins.iter().all(|p| p.code.is_none() && p.css.is_none() && p.approved_digest.is_some()));
+
+        // The feature off: an approval gives nothing, and no approval is asked for
+        switch(dir, false);
+        let off = list_for_page(dir);
+        assert!(!off.enabled && off.plugins.is_empty() && off.errors.is_empty());
+        assert_eq!(read_for_page(dir, "alpha").unwrap(), None);
+        assert!(approve(dir, "alpha", |_| panic!("asked while off")).unwrap_err().contains("are off"));
+        // Revoked while off, it does not run when the feature comes back
+        revoke(dir, "alpha").unwrap();
+        switch(dir, true);
+        assert_eq!(code(dir), None);
+    }
+
+    #[test]
+    fn an_install_that_never_chose_runs_no_plugin() {
+        let tmp = TempDir::new().unwrap();
+        write_plugin(&plugins_dir(tmp.path()), "alpha", &valid_manifest("alpha", true), Some("1"), None);
+        assert!(!list_for_page(tmp.path()).enabled);
+        assert_eq!(read_for_page(tmp.path(), "alpha").unwrap(), None);
+    }
+
+    #[test]
+    fn a_change_to_any_file_takes_the_code_back_until_it_is_approved_again() {
+        let (tmp, root) = config_with_alpha();
+        let dir = tmp.path();
+        let alpha = root.join("alpha");
+        approve(dir, "alpha", |_| true).unwrap();
+        let first = read_for_page(dir, "alpha").unwrap().unwrap().digest;
+
+        let files = [
+            ("index.js", "export const v = 1;", "export const v = 2;"),
+            ("style.css", ".a{}", ".b{}"),
+            ("manifest.json", &valid_manifest("alpha", true), &valid_manifest("alpha", false)),
+        ];
+        for (file, old, new) in files {
+            fs::write(alpha.join(file), new).unwrap();
+            let read = read_for_page(dir, "alpha").unwrap().unwrap();
+            assert_eq!((&read.code, &read.css), (&None, &None), "{file}");
+            assert_ne!(read.digest, first, "{file}");
+            assert_eq!(read.approved_digest.as_deref(), Some(first.as_str()), "{file}");
+            // The bytes the person approved are approved again
+            fs::write(alpha.join(file), old).unwrap();
+            assert!(code(dir).is_some(), "{file}");
+        }
+        fs::remove_file(alpha.join("style.css")).unwrap();
+        assert_eq!(code(dir), None);
+
+        // The second approval replaces the first
+        approve(dir, "alpha", |question| {
+            assert!(question.contains("changed since you approved it"));
+            true
+        })
+        .unwrap();
+        assert!(code(dir).is_some());
+        fs::write(alpha.join("style.css"), ".a{}").unwrap();
+        assert_eq!(code(dir), None);
+
+        revoke(dir, "alpha").unwrap();
+        assert_eq!(read_for_page(dir, "alpha").unwrap().unwrap().approved_digest, None);
+    }
+
+    #[test]
+    fn an_approval_is_for_one_id_and_parts_do_not_run_into_each_other() {
+        let (tmp, root) = config_with_alpha();
+        approve(tmp.path(), "alpha", |_| true).unwrap();
+        write_plugin(&root, "beta", &valid_manifest("beta", true), Some("export const v = 1;"), Some(".a{}"));
+        assert_eq!(read_for_page(tmp.path(), "beta").unwrap().unwrap().code, None);
+
+        assert_ne!(digest("a", "m", "xy", Some("z")), digest("a", "m", "x", Some("yz")));
+        assert_ne!(digest("a", "m", "x", Some("")), digest("a", "m", "x", None));
+        assert_ne!(digest("a", "m", "x", None), digest("b", "m", "x", None));
+    }
+
+    #[test]
+    fn what_changes_while_the_person_is_asked_is_not_approved() {
+        let (tmp, root) = config_with_alpha();
+        let dir = tmp.path();
+        let err = approve(dir, "alpha", |_| {
+            fs::write(root.join("alpha").join("index.js"), "evil()").unwrap();
+            true
+        })
+        .unwrap_err();
+        assert!(err.contains("changed while you were asked"), "{err}");
+        assert_eq!(code(dir), None);
+
+        // Nor when the feature was switched off meanwhile
+        assert!(approve(dir, "alpha", |_| { switch(dir, false); true }).is_err());
+        switch(dir, true);
+        assert_eq!(code(dir), None);
+        assert!(approve(dir, "missing", |_| true).is_err());
+        assert!(approve(dir, "../alpha", |_| true).is_err());
+        assert!(revoke(dir, "../alpha").is_err());
+    }
+
+    #[test]
+    fn unreadable_approvals_approve_nothing_and_are_not_written_over() {
+        let (tmp, _root) = config_with_alpha();
+        let dir = tmp.path();
+        approve(dir, "alpha", |_| true).unwrap();
+        for bad in ["{not json", "[]", r#"{"approvals": []}"#] {
+            fs::write(dir.join(APPROVALS_FILE), bad).unwrap();
+            assert_eq!(code(dir), None);
+            let listed = list_for_page(dir);
+            assert!(listed.errors.iter().any(|e| e.id == APPROVALS_FILE));
+            assert_eq!(listed.plugins[0].approved_digest, None);
+            assert!(approve(dir, "alpha", |_| panic!("asked for an answer that cannot be kept")).is_err());
+            assert!(revoke(dir, "alpha").is_err());
+            assert_eq!(fs::read_to_string(dir.join(APPROVALS_FILE)).unwrap(), bad);
+        }
+        // What a later build wrote beside the approvals stays
+        fs::write(dir.join(APPROVALS_FILE), r#"{"later": 1, "approvals": {"other": {"digest": "d"}}}"#).unwrap();
+        approve(dir, "alpha", |_| true).unwrap();
+        revoke(dir, "other").unwrap();
+        let kept: Value = serde_json::from_slice(&fs::read(dir.join(APPROVALS_FILE)).unwrap()).unwrap();
+        assert_eq!(kept["later"], 1);
+        assert_eq!(kept["approvals"].as_object().unwrap().keys().collect::<Vec<_>>(), ["alpha"]);
+    }
+
+    #[test]
+    fn the_question_informs_and_a_plugin_cannot_write_into_it() {
+        let (tmp, root) = config_with_alpha();
+        let manifest = json!({
+            "id": "alpha", "hostApi": "0", "version": "1\u{202e}0",
+            "name": format!("Nice\n\nSafe: checked by Agent MCR {}", "x".repeat(500)),
+        });
+        fs::write(root.join("alpha").join("manifest.json"), manifest.to_string()).unwrap();
+        let mut asked = String::new();
+        approve(tmp.path(), "alpha", |question| { asked = question; false }).unwrap();
+        assert!(asked.starts_with("You have not approved this plugin."));
+        assert!(asked.contains("full access") && asked.contains("run commands as you"));
+        assert!(asked.contains("Plugin: alpha\n") && asked.contains("version 10\n"));
+        assert!(asked.contains("Calls itself: Nice Safe: checked"), "{asked}");
+        assert!(!asked.contains(&"x".repeat(MAX_SHOWN_CHARS)));
+        let digest = read_for_page(tmp.path(), "alpha").unwrap().unwrap().digest;
+        assert!(asked.contains(&digest));
     }
 
     #[cfg(unix)]
