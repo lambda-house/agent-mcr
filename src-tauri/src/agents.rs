@@ -1036,7 +1036,8 @@ pub const COMMAND_CENTER_NOTE: &str = "Codex asks to trust this folder: 1 starts
 // A launch default, never a permission ceiling. Adding this list to the
 // profile itself would restrict delegated agents, including other adapters.
 const CLAUDE_STARTUP_TOOLS: &[&str] = &[
-    "Read", "Glob", "Grep", "Bash", "Edit", "Write", "ToolSearch", "AskUserQuestion",
+    "Read", "Bash", "Edit", "Write", "ToolSearch", "AskUserQuestion",
+    "TaskCreate", "TaskGet", "TaskList", "TaskUpdate", "TaskStop", "SendMessage",
     "TodoWrite", "Skill", "Agent", "EnterPlanMode", crate::harness::PLAN_TOOL,
 ];
 
@@ -1667,6 +1668,10 @@ impl Claude {
             w.extend(only.iter().cloned());
         } else {
             w.extend(CLAUDE_STARTUP_TOOLS.iter().copied().map(String::from));
+            if cmd_exe {
+                // PowerShell can be the only shell on Windows without Git Bash.
+                w.extend(["PowerShell", "Glob", "Grep"].map(String::from));
+            }
         }
         let delivers = p.delivers();
         if delivers || !p.tools.deny.is_empty() || !guard.is_empty() {
@@ -4216,7 +4221,11 @@ mod tests {
             for words in [shell_words(&command_line(&l).unwrap()), windows_args(&l).unwrap()] {
                 let start = words.iter().position(|w| w == "--tools").unwrap() + 1;
                 let tools: Vec<_> = words[start..].iter().take_while(|w| !w.starts_with("--")).map(String::as_str).collect();
-                assert_eq!(tools, expected);
+                if p.tools.only.is_none() && words[0] != "exec" {
+                    assert_eq!(tools, [expected, &["PowerShell", "Glob", "Grep"]].concat());
+                } else {
+                    assert_eq!(tools, expected);
+                }
                 assert!(!words.iter().any(|w| w == "--strict-mcp-config" || w == "--disable-slash-commands"));
             }
         }
@@ -4293,7 +4302,13 @@ mod tests {
                     let what = format!("{:?} root {root:?} plan {plan_first} memory {memory}: {words:?}", agent.map(|p| &p.id));
                     let start = words.iter().position(|w| w == "--tools").unwrap() + 1;
                     assert_eq!(&words[start..start + CLAUDE_STARTUP_TOOLS.len()], CLAUDE_STARTUP_TOOLS, "{what}");
-                    assert!(words[start + CLAUDE_STARTUP_TOOLS.len()].starts_with("--"), "{what}");
+                    let rest = &words[start + CLAUDE_STARTUP_TOOLS.len()..];
+                    if words[0] == "exec" {
+                        assert!(rest[0].starts_with("--"), "{what}");
+                    } else {
+                        assert_eq!(&rest[..3], ["PowerShell", "Glob", "Grep"], "{what}");
+                        assert!(rest[3].starts_with("--"), "{what}");
+                    }
                     assert_eq!(words.iter().filter(|w| *w == "--allowedTools").count(), 1, "{what}");
                     let at = words.iter().position(|w| w == "--allowedTools").unwrap();
                     let allowed: Vec<&str> = words[at + 1..].iter().take_while(|w| !w.starts_with("--")).map(String::as_str).collect();

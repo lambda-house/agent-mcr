@@ -31,7 +31,7 @@ names and content are omitted from results and error messages.
 
 ## Claude startup inventory
 
-MCR starts Claude Code with a smaller set of built-in tools for both ordinary sessions and roles without an explicit tool list. This applies on relaunch too. The default keeps Read, Glob, Grep, Bash, Edit, Write, ToolSearch, AskUserQuestion, TodoWrite, Skill, Agent, EnterPlanMode and ExitPlanMode. Other built-ins such as WebSearch, WebFetch and NotebookEdit need an explicit selection. External MCP servers and skills keep their existing settings.
+MCR starts Claude Code with a smaller set of built-in tools for both ordinary sessions and roles without an explicit tool list. This applies on relaunch too. MCR requests Read, Bash, Edit, Write, ToolSearch, AskUserQuestion, TaskCreate, TaskGet, TaskList, TaskUpdate, TaskStop, SendMessage, TodoWrite, Skill, Agent, EnterPlanMode and ExitPlanMode. Windows also requests PowerShell, Glob and Grep. The client decides which of these tools are available. Other built-ins such as WebSearch, WebFetch and NotebookEdit need an explicit selection. External MCP servers and skills keep their existing settings.
 
 For a comparison, use a control role with `permissions.only: [default]` and an otherwise identical role with `only` omitted. Start both directly under the root Supervisor so a parent list cannot narrow the result. Keep MCP settings identical. Older MCR versions cannot load roles or pinned profiles containing the optional `inventory` field.
 

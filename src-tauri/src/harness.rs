@@ -13383,7 +13383,7 @@ fn supervisor_listed(listed: &Value, asked: u64) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    const COMPACT_TOOLS: &str = "'--tools' 'Read' 'Glob' 'Grep' 'Bash' 'Edit' 'Write' 'ToolSearch' 'AskUserQuestion' 'TodoWrite' 'Skill' 'Agent' 'EnterPlanMode' 'ExitPlanMode'";
+    const COMPACT_TOOLS: &str = "'--tools' 'Read' 'Bash' 'Edit' 'Write' 'ToolSearch' 'AskUserQuestion' 'TaskCreate' 'TaskGet' 'TaskList' 'TaskUpdate' 'TaskStop' 'SendMessage' 'TodoWrite' 'Skill' 'Agent' 'EnterPlanMode' 'ExitPlanMode'";
 
     use super::*;
     use std::sync::atomic::AtomicBool;
