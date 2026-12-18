@@ -1,6 +1,6 @@
 //! Operator-driven Feature Delivery. Unit approval covers the constrained
 //! launches below only. No delivery operation, verdict or evidence writer.
-use super::{agent_found, Harness, Origin};
+use super::{agent_found, Facts, Harness, Origin};
 mod cleanup;
 use crate::profiles::{self, digest, Launchable};
 use crate::units::{self, charter, definition::Definition, resolve, skills::Snapshot};
@@ -629,6 +629,51 @@ impl Harness {
         Ok(())
     }
 
+    // The runner may accept the spawn and lose both its reply and the
+    // following list. Keep the exclusion even if no Tracked row ever exists.
+    pub(super) fn reserve_unit_conversation(&self, conversation: Option<&str>) -> Result<(), String> {
+        let id = conversation.filter(|id| !id.is_empty()).ok_or("Missing Unit conversation")?;
+        self.update(|store| store.unit_conversations.insert(digest(id.as_bytes())));
+        if !super::lock(&self.store).on_disk {
+            return Err("Cannot save the Unit conversation before launch".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_unit_resume(&self, conversation: &str, listed: Option<(&[Value], &str)>) -> Result<(), String> {
+        let store = super::lock(&self.store);
+        if store.unit_conversations.contains(&digest(conversation.as_bytes()))
+            || store.sessions.values().any(|t| t.unit_run.is_some() && t.conversations().iter().any(|c| c == conversation))
+            || store.ended.values().any(|e| e.unit_run.is_some() && e.conversations.iter().any(|c| c == conversation))
+        {
+            return Err("A Unit conversation cannot resume outside its run".into());
+        }
+        let Some((rows, profile)) = listed else { return Ok(()) };
+        // Older spawns lack a durable reservation. Even an exited member
+        // can have changed conversation with /clear before it was tracked.
+        for row in rows {
+            let meta = &row["meta"];
+            if meta.get("unitRun").is_none() && meta.get("unitMember").is_none() {
+                continue;
+            }
+            let agent = meta["profile"].as_str().and_then(super::known_adapter);
+            if agent.is_some_and(|a| a.is_agent() && a.id() != super::adapter(profile).id()) {
+                continue;
+            }
+            let tracked = row["id"].as_str().and_then(|id| store.sessions.get(id));
+            if !tracked.is_some_and(|t| {
+                t.unit_run.as_deref().is_some_and(|run| !run.is_empty() && meta["unitRun"] == run)
+                    && t.unit_member.as_deref().is_some_and(|member| !member.is_empty() && meta["unitMember"] == member)
+                    && meta["profile"] == t.profile
+                    && t.agent_session.as_deref().is_some_and(|id| !id.is_empty())
+                    && t.launch_conversation.as_deref().is_some_and(|id| !id.is_empty())
+            }) {
+                return Err("Cannot verify a Unit member's conversations. Check its launch in Units before resuming.".into());
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn check_unit_spawn(&self, req: &Value, sign_in: &str) -> Result<(), String> {
         let r = Request::parse(req["unitRequest"].clone())?;
         let (yaml, revision) = units::load_revision(&self.dir)?;
@@ -981,6 +1026,40 @@ mod tests {
     }
 
     #[test]
+    fn unit_launch_requires_a_saved_exclusion() {
+        let temp = tempfile::tempdir().unwrap();
+        let h = Harness::open(temp.path());
+        assert!(h.reserve_unit_conversation(None).is_err());
+        std::fs::create_dir(temp.path().join("harness-state.json.tmp")).unwrap();
+        assert!(h.reserve_unit_conversation(Some("first")).is_err());
+    }
+
+    #[test]
+    fn past_requires_a_matching_member_only_for_the_same_agent() {
+        let temp = tempfile::tempdir().unwrap();
+        let h = Harness::open(temp.path());
+        let mut rows = [json!({"id":"lead","meta":{"profile":"claude","unitRun":"run","unitMember":"supervisor"}})];
+        assert!(h.check_unit_resume("other", Some((&rows, "codex"))).is_ok());
+        assert!(h.check_unit_resume("other", Some((&rows, "claude"))).is_err());
+        h.update(|store| {
+            store.sessions.insert("lead".into(), super::super::Tracked {
+                profile: "claude".into(),
+                unit_run: Some("run".into()),
+                unit_member: Some("supervisor".into()),
+                launch_conversation: Some("first".into()),
+                agent_session: Some("last".into()),
+                ..Default::default()
+            });
+        });
+        assert!(h.check_unit_resume("other", Some((&rows, "claude"))).is_ok());
+        for id in ["first", "last"] {
+            assert!(h.check_unit_resume(id, Some((&rows, "claude"))).is_err());
+        }
+        rows[0]["meta"]["unitMember"] = json!("engineer");
+        assert!(h.check_unit_resume("other", Some((&rows, "claude"))).is_err());
+    }
+
+    #[test]
     fn cleared_and_expired_unit_conversations_stay_blocked() {
         use super::super::{apply_hook, read_store, Store, Tracked};
         let mut store = Store::default();
@@ -1078,6 +1157,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn operator_control_uses_real_worktrees_and_a_recording_runner() {
+        exercise_unit_runner(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lost_spawn_and_list_do_not_let_past_resume_a_unit() {
+        exercise_unit_runner(true);
+    }
+
+    #[cfg(unix)]
+    fn exercise_unit_runner(lose_spawn: bool) {
         use crate::runner::lock;
         use std::sync::Arc;
         let base = crate::ipc::test_socket_dir("mcr482");
@@ -1087,7 +1177,7 @@ mod tests {
         let repo = dir.join("track/repo");
         let commit = crate::worktrees::tests::init(&repo);
         runner::set_consent(&dir, true).unwrap();
-        let (spawned, server) = super::super::tests::codex_root_runner(&dir, Arc::new(Mutex::new(Vec::new())));
+        let (spawned, server) = super::super::tests::recording_runner(&dir, Arc::new(Mutex::new(Vec::new())), std::time::Duration::ZERO, lose_spawn);
         let mut h = Harness::open(&dir);
         h.launch_home = Some(dir.join("home"));
         let mut req = request(&repo);
@@ -1115,6 +1205,36 @@ mod tests {
         assert_eq!(call(&h, &req).unwrap()["approved"], true);
         assert!(lock(&spawned).is_empty());
         req["action"] = json!("start");
+        if lose_spawn {
+            let error = call(&h, &req).unwrap_err();
+            assert!(error.contains("launch could not be confirmed"), "{error}");
+            let row = lock(&spawned)[0].clone();
+            let id = row["id"].as_str().unwrap();
+            assert!(!lock(&h.store).sessions.contains_key(id));
+            let command = row["argv"].as_array().unwrap().last().unwrap().as_str().unwrap();
+            let conversation = command.split_once("--session-id").unwrap().1.split_whitespace().next().unwrap().trim_matches('\'');
+            assert!(crate::agents::is_uuid(conversation));
+            let mut reopened = Harness::open(&dir);
+            reopened.launch_home = h.launch_home.clone();
+            let resume = |id: &str| reopened.control(&json!({"op":"create", "resume":id})).unwrap_err();
+            assert!(resume(conversation).contains("outside its run"));
+            // Simulate an older launch with no exclusion. A real transcript
+            // gets through discovery, but the runner still knows the member.
+            let unknown = super::super::new_uuid();
+            let projects = reopened.launch_home.as_ref().unwrap().join(".claude/projects/-example");
+            std::fs::create_dir_all(&projects).unwrap();
+            let line = json!({"type":"user","cwd":row["cwd"]});
+            std::fs::write(projects.join(format!("{unknown}.jsonl")), format!("{line}\n")).unwrap();
+            let refusal = resume(&unknown);
+            assert!(refusal.contains("Cannot verify a Unit"), "{refusal}");
+            reopened.runner(json!({"op":"signal","id":id})).unwrap();
+            assert!(resume(&unknown).contains("Cannot verify a Unit"));
+            reopened.runner(json!({"op":"forget","id":id})).unwrap();
+            assert!(resume(conversation).contains("outside its run"));
+            assert_eq!(lock(&spawned).len(), 1);
+            super::super::tests::stop_test_runner(&dir, server);
+            return;
+        }
         let started = call(&h, &req).unwrap();
         let lead = &started["runs"][0];
         let id = lead["session"].as_str().unwrap();
