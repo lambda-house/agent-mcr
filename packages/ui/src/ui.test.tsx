@@ -126,6 +126,27 @@ describe('Menu', () => {
     expect(document.activeElement?.textContent).toBe('Copy as task');
   });
 
+  describe('stays inside the window', () => {
+    const place = (at: { top: number; left?: number; right?: number }, box: { left: number; top: number; width: number; height: number }) => {
+      const spy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(box.left, box.top, box.width, box.height));
+      try {
+        render(<Menu at={at} onClose={() => {}} items={[{ label: 'Copy', onSelect: () => {} }]} />);
+      } finally { spy.mockRestore(); }
+      const { left, right } = all('[role="menu"]')[0].style;
+      return { left, right };
+    };
+
+    it('moves a menu opened by its right edge to the left edge when it is too wide', () => {
+      const right = window.innerWidth - 200;
+      expect(place({ top: 10, right }, { left: -100, top: 10, width: 300, height: 90 })).toEqual({ left: '4px', right: '' });
+    });
+
+    it('leaves a menu opened by its right edge there when it fits', () => {
+      const right = window.innerWidth - 400;
+      expect(place({ top: 10, right }, { left: 100, top: 10, width: 300, height: 90 })).toEqual({ left: '', right: `${right}px` });
+    });
+  });
+
   it('closes, then runs the chosen item', () => {
     const { calls } = setup();
     act(() => all('[role="menuitem"]')[2].click());
