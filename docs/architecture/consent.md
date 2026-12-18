@@ -27,8 +27,8 @@ Related: [runner.md](runner.md) (the units, `may_manage`), [harness-service.md](
 
 - "Another build" is another version or another program file, downgrades included, because two builds of main carry the same version (`upgrade::differs`).
 - The app restarts a service of another build by itself, once per app process and before its first call to it (`upgrade::settle`), and only its own: launchd runs it from the LaunchAgent this app would write (`runner::unit_is_ours`).
-- Only the person restarts the runner. In the app that is `harness_runner_restart`, whose native dialog says how many sessions continue and how many end.
-- The order of a runner restart is fixed (`upgrade::restart_runner`): record what to resume, end the sessions, stop the runner, start it, resume. Idle sessions without pending attention stay stopped when a complete transcript read shows the recorded or assumed cache lifetime has elapsed. Unknown expiry stays eligible for recovery. Manual resume remains available. A changed plan cancels before any stop. Terminals and failed resumes end (`give_up`).
+- Only the person restarts the runner. The native dialog shows resume and end counts.
+- `upgrade::restart_runner` plans, ends sessions, cycles the runner and resumes. Plan changes cancel before any stop. Idle sessions without attention stay stopped only on a complete read showing recorded or assumed expiry. Manual resume remains available. Terminals and failed resumes end (`give_up`).
 - No other launch starts meanwhile (`not_while_runner_restarts`): it would start in the dying runner, or start a runner in the middle of the stop. Ask it right before the lifecycle lock and again under it.
 - While a session is `restarting`, the store keeps its record although no runner lists it (`keep_listed_of`), and its conversation counts as taken (`taken_conversations`). Otherwise Earlier lists it, and the app keeps that answer (MCR-277).
 - Panes, focus and history follow the old and new ids (`SESSIONS_MOVED`, `moveSessions`, MCR-271). Known limit: only in the window whose Settings or update bar started the restart.

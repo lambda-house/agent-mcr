@@ -39,7 +39,7 @@ Two things stand beside that, and neither is a wall:
 **Rules**
 - A profile's fields reach a command line only through `Adapter::profile_words`, a fixed mapping, on both launch paths (`command_line`, `windows_args`). Tool flags are variadic, so the harness's own flags follow them, and a rule never starts with `-`.
 - `profile_fits` checks the profile again at every launch. The Supervisor role starts the root Supervisor only, and the root takes no other role.
-- The launched text is pinned by digest (`pin`), and a restart starts those same bytes, checked by this build's ceiling. A missing service record or a missing, changed or refused pin prevents a restart. Runner metadata alone cannot distinguish a bare agent from one with a role. The new session keeps the folder and takes over the worktree record.
+- Restart requires the service record and rechecks the digest-pinned text against this build’s ceiling before stopping. Runner metadata alone cannot prove a bare launch. The replacement keeps the folder and worktree record.
 - Only `refresh_profile` takes the role as it is now. It is lowered again to the recorded ceiling, also when it fitted at the start: it may have widened since. Without that ceiling's pin it refuses. A lead that only lost its delivery has no ceiling; `undelivered` records that, and a refresh takes delivery out again.
 - A role with `worktree = "scratch"` needs `worktree: {repo, commit}` when an agent starts it. The operator's own launch and a resume don't (MCR-174).
 - What a session shows of its profile (`Tracked.agent_profile`, `session_facts`) comes from the harness's record, never from what the agent says. The record is read leniently, so one a later build wrote never costs the session.
