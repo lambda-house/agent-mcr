@@ -6211,16 +6211,18 @@ pub struct Resume {
 /// The runner restart's parts for this service (`upgrade::restart_runner`).
 impl crate::upgrade::RunnerRestart for Harness {
     type Plan = Resume;
-    fn plan(&self) -> Vec<crate::upgrade::Planned<Resume>> {
+    fn plan(&self, preview: &Value) -> Result<Vec<crate::upgrade::Planned<Resume>>, String> {
         let _lifecycle = lock(&self.worktree_lifecycle);
-        live_sessions(&self.dir)
-            .into_iter()
-            .map(|id| {
-                // Only a conversation that can be found again is resumed: else it would start afresh
-                let plan = self.restart_plan(&id, true, false).ok().filter(|p| p.resumed).filter(|_| self.update(|s| s.restarting.insert(id.clone())));
-                crate::upgrade::Planned { id, plan }
-            })
-            .collect()
+        let planned = self.runner_plans(live_sessions(&self.dir));
+        // A cache can expire or a slow transcript can finish loading while
+        // the dialog is open. Check identities too, before marking any session.
+        if &Self::restart_preview(&planned) != preview {
+            return Err("The sessions to resume changed. Nothing was stopped. Open Restart Runner again to review the new counts.".into());
+        }
+        Ok(planned.into_iter().map(|mut entry| {
+            entry.plan = entry.plan.filter(|_| self.update(|s| s.restarting.insert(entry.id.clone())));
+            entry
+        }).collect())
     }
     fn end_sessions(&self) {
         end_sessions(&self.dir);
@@ -7153,6 +7155,31 @@ impl Harness {
         Ok(out)
     }
 
+    // The preview and the confirmed restart use the same policy. Ask once
+    // for the batch, outside the store lock. Manual restarts never use this.
+    fn runner_plans(&self, live: Vec<String>) -> Vec<crate::upgrade::Planned<Resume>> {
+        let figures = self.contexts(&live.iter().map(String::as_str).collect::<Vec<_>>());
+        live.into_iter().map(|id| {
+            let cold = figures.get(&id).is_some_and(|c| self.cold_for_restart(&id, c));
+            let plan = if cold { None } else { self.restart_plan(&id, true, false).ok().filter(|p| p.resumed) };
+            crate::upgrade::Planned { id, plan }
+        }).collect()
+    }
+
+    fn restart_preview(plans: &[crate::upgrade::Planned<Resume>]) -> Value {
+        json!(plans.iter().map(|p| (&p.id, p.plan.is_some())).collect::<BTreeMap<_, _>>())
+    }
+
+    fn cold_for_restart(&self, id: &str, context: &Value) -> bool {
+        // Match Live's cold indication. An assumed lifetime is not evidence
+        // of expiry. A working agent can be refreshing its cache right now.
+        if context["complete"] != true || context["cacheTtlFrom"] != "transcript" || context["cacheLikelyWarm"] != false {
+            return false;
+        }
+        let store = lock(&self.store);
+        store.sessions.get(id).is_some_and(|t| t.state == "idle" && t.child_was.is_none() && t.child_asks.is_empty() && t.attention.is_none())
+    }
+
     /// The person's runner restart (MCR-251 S3, owner's answer 4 of Jira
     /// 17782), asked by the app after its native dialog. What to resume is
     /// recorded first, then every session is ended, the runner is stopped
@@ -7161,12 +7188,13 @@ impl Harness {
     /// whose resume fails, simply ends and is listed under Earlier. With
     /// `dry_run` it only says how many sessions run. It takes longer than
     /// the control client's ten seconds: the app waits for it longer.
-    fn runner_restart(&self, dry_run: bool) -> Result<Value, String> {
+    fn runner_restart(&self, dry_run: bool, preview: &Value) -> Result<Value, String> {
         let live = live_sessions(&self.dir);
         if dry_run {
             // How many would resume: the same plan, without marking anything
-            let resuming = live.iter().filter(|id| self.restart_plan(id, true, false).is_ok_and(|p| p.resumed)).count();
-            return Ok(json!({"sessions": live.len(), "resuming": resuming}));
+            let plans = self.runner_plans(live);
+            let resuming = plans.iter().filter(|p| p.plan.is_some()).count();
+            return Ok(json!({"sessions": plans.len(), "resuming": resuming, "preview": Self::restart_preview(&plans)}));
         }
         if self.runner_restarting.swap(true, Ordering::SeqCst) {
             return Err("The runner is already being restarted".into());
@@ -7179,7 +7207,7 @@ impl Harness {
             }
         }
         let _down = Down(&self.runner_restarting);
-        let outcome = crate::upgrade::restart_runner(self);
+        let outcome = crate::upgrade::restart_runner(self, preview)?;
         let mut moved = serde_json::Map::new();
         for (id, result) in outcome {
             match result {
@@ -11304,7 +11332,7 @@ impl Harness {
             "supervisor" => self.supervisor(req),
             "restart" => self.restart(req["id"].as_str().unwrap_or(""), req["force"] == true, req["refreshProfile"] == true),
             // The person's runner restart, after the app's native dialog (MCR-251 S3)
-            "runner_restart" => self.runner_restart(req["dryRun"] == true),
+            "runner_restart" => self.runner_restart(req["dryRun"] == true, &req["preview"]),
             // `close`: Live's Close session, the one forget that checks a managed worktree (MCR-233)
             "forget_ended" => self.forget_ended(id()?, req["close"] == true),
             "settings" => {
@@ -27666,6 +27694,48 @@ mod tests {
             "usage": {"input_tokens": input, "cache_read_input_tokens": read, "cache_creation_input_tokens": written_1h, "cache_creation": {"ephemeral_1h_input_tokens": written_1h}, "output_tokens": output}}})
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn cold_sessions_stay_stopped_only_on_a_runner_restart() {
+        use crate::upgrade::RunnerRestart;
+        let dir = socket_test_dir("mcr-619-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let home = dir.join("home");
+        let conversation = "0b8c9630-d8ae-4b6f-a765-44266a0929e0";
+        let transcript = home.join(format!(".claude/projects/-w/{conversation}.jsonl"));
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(home);
+        let server = listing_runner(&dir, "/w", &["idle"]);
+        append_rows(&transcript, &[
+            json!({"type": "user", "cwd": "/w", "message": {"role": "user", "content": "task"}}),
+            claude_response("before", now_ms() - 7_200_000, 10, 0, 1000, 50),
+        ]);
+        h.update(|s| {
+            s.sessions.insert("idle".into(), Tracked { profile: "claude".into(), state: "idle".into(), transcript: Some(transcript.display().to_string()), agent_session: Some(conversation.into()), ..Tracked::default() });
+        });
+        assert!(h.restart_plan("idle", false, false).unwrap().resumed);
+        let (tx, rx) = std::sync::mpsc::channel();
+        *lock(&h.contexts.stall) = Some(("idle".into(), rx));
+        let pending = h.runner_restart(true, &Value::Null).unwrap();
+        assert_eq!(pending["resuming"], 1);
+        tx.send(()).unwrap();
+        let cold = h.runner_restart(true, &Value::Null).unwrap();
+        assert_eq!(cold["resuming"], 0);
+        assert!(h.plan(&pending["preview"]).is_err());
+        assert!(lock(&h.store).restarting.is_empty());
+        assert!(h.plan(&cold["preview"]).unwrap()[0].plan.is_none());
+        assert!(lock(&h.store).restarting.is_empty());
+        append_rows(&transcript, &[claude_response("after", now_ms(), 10, 0, 1000, 50)]);
+        let warm = h.runner_restart(true, &Value::Null).unwrap();
+        assert_eq!(warm["resuming"], 1);
+        assert!(h.plan(&cold["preview"]).is_err());
+        assert!(lock(&h.store).restarting.is_empty());
+        assert!(h.plan(&warm["preview"]).unwrap()[0].plan.is_some());
+        assert!(lock(&h.store).restarting.contains("idle"));
+        stop_test_runner(&dir, server);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// MCR-149: the context figures of a hosted Claude executor come from its
     /// transcript (responses deduplicated, read on from where the last read
     /// stopped) and its rounds from the tasks it was given.
@@ -27698,6 +27768,26 @@ mod tests {
         // 10 + 2×1000 + 5×50, then 5 + 2×200 + 0.1×1000 + 5×20
         assert_eq!(c["inputEquivalent"], 2_865);
         assert_eq!((c["cacheTtlSeconds"].as_u64(), c["cacheTtlFrom"].as_str(), c["cacheLikelyWarm"].as_bool(), c["complete"].as_bool()), (Some(3600), Some("transcript"), Some(false), Some(true)));
+        assert!(h.cold_for_restart("ex", &c));
+        h.update(|s| s.sessions.get_mut("ex").unwrap().state = "working".into());
+        assert!(!h.cold_for_restart("ex", &c));
+        h.update(|s| s.sessions.get_mut("ex").unwrap().state = "waiting".into());
+        assert!(!h.cold_for_restart("ex", &c));
+        h.update(|s| {
+            let t = s.sessions.get_mut("ex").unwrap();
+            t.state = "working".into();
+            t.child_asks.insert("child".into());
+        });
+        assert_eq!(lock(&h.store).sessions["ex"].child_was.as_deref(), Some("working"));
+        assert!(!h.cold_for_restart("ex", &c));
+        h.update(|s| s.sessions.get_mut("ex").unwrap().child_asks.clear());
+        h.update(|s| s.sessions.get_mut("ex").unwrap().state = "idle".into());
+        assert!(h.cold_for_restart("ex", &c));
+        for (key, value) in [("complete", json!(false)), ("cacheTtlFrom", json!("assumed")), ("cacheLikelyWarm", Value::Null)] {
+            let mut uncertain = c.clone();
+            uncertain[key] = value;
+            assert!(!h.cold_for_restart("ex", &uncertain));
+        }
         assert!(c["lastTurnAgeSeconds"].as_u64().unwrap() > 45 * 60);
         let why = c["freshRecommended"].as_array().unwrap();
         assert!(why.len() == 1 && why[0].as_str().unwrap().contains("minutes ago"), "{why:?}");
@@ -27706,6 +27796,7 @@ mod tests {
         append_rows(&transcript, &[claude_response("m3", now_ms() - 60_000, 5, 1_200, 0, 10)]);
         let c = h.contexts(&["ex"]).remove("ex").unwrap();
         assert_eq!((c["tokens"].as_u64(), c["turns"].as_u64(), c["roundTurns"].as_u64(), c["cacheLikelyWarm"].as_bool()), (Some(1_205), Some(3), Some(2), Some(true)));
+        assert!(!h.cold_for_restart("ex", &c));
         assert_eq!(c["freshRecommended"], json!([]));
 
         // A third round, a long round and a compaction each recommend a fresh one

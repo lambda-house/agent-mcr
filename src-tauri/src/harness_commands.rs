@@ -771,7 +771,7 @@ pub async fn harness_runner_restart(app: tauri::AppHandle) -> Result<Option<Valu
         settle_service();
         harness::ensure(&dir)?;
         // Ending, restarting and resuming take longer than an ordinary call
-        let done = Client::connect_with_timeout(&harness::socket(&dir), std::time::Duration::from_secs(120))?.call(with_window_generation(json!({"op": "runner_restart"})))?;
+        let done = Client::connect_with_timeout(&harness::socket(&dir), std::time::Duration::from_secs(120))?.call(with_window_generation(json!({"op": "runner_restart", "preview": counts["preview"]})))?;
         Ok(Some(json!({"moved": moved_ids(&done["moved"])})))
     })
     .await
