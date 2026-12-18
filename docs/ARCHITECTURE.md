@@ -21,6 +21,7 @@ How to use it: read the index, then only the file for the code you touch. A chan
 - [consent.md](architecture/consent.md): Background consent and upgrades; The welcome card; the agent check and install panel (`agent_check.rs`, `agent_install.rs`, MCR-281); the in-app update (`update.rs`, MCR-401)
 - [features.md](architecture/features.md): Feature channels (`features.rs`); Update history
 - [harness-service.md](architecture/harness-service.md): The harness service (`harness.rs`): hooks and reading the terminal; a session's conversation (MCR-179); the state file and session ends (MCR-99, MCR-75); facts about the agents
+- [units.md](architecture/units.md): Feature Delivery runs (`harness/unit_runtime.rs`): consent and history, the `unit` tool, delivery by the lead, recorded verdicts (MCR-666)
 - [typing-holds.md](architecture/typing-holds.md): When nothing is typed into a session: the operator's unsent line (`held`, drafts); which key answers a question (MCR-375); the proof of Codex's empty box (MCR-355)
 - [auto-mode.md](architecture/auto-mode.md): Auto-mode roots (MCR-152, MCR-162): `auto-mode.json`, Codex approval review under a root; Codex sockets (`codex_sockets.rs`)
 - [plan-first.md](architecture/plan-first.md): Plan first (MCR-318): who starts in plan mode, the plan in Reports

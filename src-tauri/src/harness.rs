@@ -1822,6 +1822,9 @@ pub struct Tracked {
     /// Immutable seat from launch. The visible role can change via set_status.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_foreign")]
     unit_member: Option<String>,
+    /// The Work project of its run: where the `unit` tool finds the run's records (MCR-666)
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_foreign")]
+    unit_project: Option<String>,
     /// Final report for this Unit turn. Another assignment or prompt cancels cleanup.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_foreign")]
     unit_handoff: Option<String>,
@@ -8550,6 +8553,7 @@ impl Harness {
             let mut row = Tracked {
                 unit_member: if matches!(origin, Origin::Unit(_)) { req["role"].as_str().map(str::to_owned) } else { None },
                 unit_run: if matches!(origin, Origin::Unit(_)) { req["unitRun"].as_str().map(str::to_owned) } else { None },
+                unit_project: if matches!(origin, Origin::Unit(_)) { req["unitRequest"]["project"].as_str().map(str::to_owned) } else { None },
                 name,
                 former_ids,
                 profile: profile.clone(),
@@ -10851,6 +10855,8 @@ impl Harness {
                 let name = lock(&self.store).sessions.get(me).map(label).unwrap_or_default();
                 self.resolve_wait(id, text("note")?, me, &format!("your supervisor {name:?}"))?
             }
+            // A Feature Delivery member's records and launches (MCR-666)
+            "unit" => self.unit_tool(me, args, under)?,
             // End an executor this session started itself, when it is idle (MCR-46)
             "executor_end" => {
                 let wanted = text("session")?.trim();
@@ -11042,7 +11048,11 @@ impl Harness {
                 Ok(me) => self.agent_tool_at(me, name, &args, &under, &mut taken),
                 Err(e) => Err(e.clone()),
             };
+            // Listed to the members of a Feature Delivery run only
+            let unlisted = frame["method"] == "tools/list"
+                && !me.as_ref().is_ok_and(|me| lock(&self.store).sessions.get(me).is_some_and(|t| t.unit_run.is_some()));
             if let Some(reply) = protocol.dispatch_for(&AGENT, frame, call) {
+                let reply = if unlisted { without_tool(reply, "unit") } else { reply };
                 let written = ipc::write_line(&mut writer, &reply);
                 if !taken.is_empty() {
                     match (&written, request) {
@@ -13117,9 +13127,14 @@ fn summaries_for(who: &Caller) -> bool {
 }
 
 /// A `tools/list` answer of the Supervisor surface without `terminal_write`.
-fn without_terminal_write(mut reply: Value) -> Value {
+fn without_terminal_write(reply: Value) -> Value {
+    without_tool(reply, "terminal_write")
+}
+
+/// A `tools/list` answer without the tool `name`; any other answer as it is.
+fn without_tool(mut reply: Value, name: &str) -> Value {
     if let Some(tools) = reply.get_mut("result").and_then(|r| r.get_mut("tools")).and_then(Value::as_array_mut) {
-        tools.retain(|t| t["name"] != "terminal_write");
+        tools.retain(|t| t["name"] != name);
     }
     reply
 }
@@ -13333,6 +13348,17 @@ fn agent_tools() -> Value {
             "ref": {"type": "string", "description": "A pull request, run id, ticket or session id, if there is one"},
             "expect_hours": {"type": "number", "description": "When you expect it to be over, in hours from now (0.25 is a quarter of an hour)"},
         }), &["kind", "on", "expect_hours"], false),
+        tool("unit", "For a member of a Feature Delivery run only: the run's records. Each member's record is its own word, kept with its session; the harness checks none of it against git or GitHub. status: the pull request, heads, verdicts, findings and what is still open. Lead: engineer (start an engineer on its own unit branch), review (head, pr: start a fresh validator for that pushed head), followup (finding, issue: the issue filed for a P3 finding), check (head, pr: whether the records allow the merge, once you saw the pull request's CI green on the merge result of that head), merged (commit: the merge commit, after the merge). Engineer: ready (head: the build and the tests passed on this commit). Validator: verdict (verdict, findings, resolved), once.", json!({
+            "action": {"type": "string", "enum": ["status", "engineer", "ready", "review", "verdict", "followup", "check", "merged"]},
+            "head": {"type": "string", "description": "ready, review, check: the full lowercase commit id"},
+            "pr": {"type": "integer", "description": "review, check: the pull request's number"},
+            "verdict": {"type": "string", "enum": ["approve", "request-changes", "reject"]},
+            "findings": {"type": "array", "description": "verdict: what this head still has wrong. The harness numbers them", "items": {"type": "object", "properties": {"severity": {"type": "string", "enum": ["P1", "P2", "P3"]}, "title": {"type": "string", "description": "One plain line"}, "where": {"type": "string", "description": "File and line, or the place, in one line"}}, "required": ["severity", "title", "where"], "additionalProperties": false}},
+            "resolved": {"type": "array", "items": {"type": "string"}, "description": "verdict: the ids of earlier findings this head fixes"},
+            "finding": {"type": "string", "description": "followup: the finding's id"},
+            "issue": {"type": "string", "description": "followup: the Jira key or Work item you filed"},
+            "commit": {"type": "string", "description": "merged: the merge commit's full id"},
+        }), &["action"], false),
         tool("wait_clear", "Clear a wait of yours that is over.", json!({"wait": {"type": "string"}, "outcome": {"type": "string", "description": "How it ended, in a few words"}}), &["wait"], false),
         tool("wait_list", "Your open waits, and those of your executors.", json!({}), &[], true),
         tool("wait_resolve", "End a wait of one of your executors after you unblocked it or found it is over; the executor is told with your note.", json!({"wait": {"type": "string"}, "note": {"type": "string", "description": "What happened or what you did"}}), &["wait", "note"], false),

@@ -1,7 +1,7 @@
 //! The Feature Delivery gate (MCR-482): which step of a delivery the recorded
 //! evidence allows. Pure decisions over typed values: nothing here reads a
-//! file, runs a command or asks GitHub, and nothing in the app calls it yet,
-//! so it stops no push, merge or completion today.
+//! file, runs a command or asks GitHub. A run's `unit` tool asks `may_merge`
+//! with what its members recorded (MCR-666); the answer stops no command.
 //!
 //! It compares evidence and fails closed: what is missing, unfinished or about
 //! another commit blocks the step. It believes the records it is given. Their

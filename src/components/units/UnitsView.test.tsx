@@ -122,6 +122,39 @@ it('requires runtime opt-in, approval and no blockers, and drops stale project a
   expect(button('Start supervisor…')).toBeUndefined();
 });
 
+it('shows what a run recorded: the pull request, each verdict with its findings, and the merge', async () => {
+  runtime = true; toggle(true);
+  await act(async () => root.render(<UnitsView/>));
+  await click('Choose repository…');
+  await type('Work project', 'demo'); await type('Base branch', 'main');
+  await type('Local build', 'build'); await type('CI environment', 'test');
+  const lead = { confirmed: true, runId: 'abcdef0123456789', digest: status.charter, issue: 'w-2', member: 'supervisor', session: 'lead', head: null };
+  const delivery = { runId: lead.runId, pullRequest: 7, head: 'b'.repeat(40), ready: [], checked: null as string | null, merged: null as string | null,
+    rounds: [{ round: 1, validator: 'v1', head: 'a'.repeat(40), verdict: 'request-changes', resolved: [],
+      findings: [{ id: '1.1', severity: 'P1', title: '<b>Loses data</b>', where: 'src/a.rs:3' }, { id: '1.2', severity: 'P3', title: 'Slow list', where: 'src/b.rs' }] },
+    { round: 2, validator: 'v2', head: 'b'.repeat(40), verdict: 'approve', resolved: ['1.1'], findings: [] }],
+    open: { '1.2': 'P3' }, followUps: { '1.2': 'jira:MCR-2' } };
+  Object.assign(result = { ...status, optedIn: true, approved: true, runs: [lead] }, { delivery: [{ ...delivery, runId: 'other', pullRequest: null, rounds: [] }, delivery] });
+  await click('Check project');
+  const shown = host.querySelectorAll('.units-delivery');
+  expect(shown).toHaveLength(1);
+  const text = shown[0].textContent!;
+  expect(text).toContain('Run abcdef01 · Pull request #7 · as the members recorded it');
+  expect(text).toContain('Round 1 · request-changes · aaaaaaaaaaaa · validator v1');
+  // A validator's words are text, never markup
+  expect(text).toContain('1.1 · P1 · <b>Loses data</b> · src/a.rs:3');
+  expect(shown[0].querySelector('b')).toBeNull();
+  expect(text).toContain('Round 2 · approve');
+  expect(text).toContain('Resolved: 1.1');
+  expect(text).toContain('Open: 1.2 (P3, filed as jira:MCR-2)');
+  Object.assign(result = { ...result }, { delivery: [{ ...delivery, checked: 'b'.repeat(40) }] });
+  await click('Check project');
+  expect(host.textContent).toContain('Merge allowed for bbbbbbbbbbbb');
+  Object.assign(result = { ...result }, { delivery: [{ ...delivery, checked: 'b'.repeat(40), merged: 'c'.repeat(40) }] });
+  await click('Check project');
+  expect(host.textContent).toContain('Merged as cccccccccccc');
+});
+
 it('keeps launches unavailable across revocation, failed recovery and verified restore', async () => {
   runtime = true; toggle(true);
   await act(async () => root.render(<UnitsView/>));
