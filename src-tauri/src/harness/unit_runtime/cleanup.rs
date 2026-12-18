@@ -9,12 +9,13 @@ impl Store {
     fn finished_unit(&self, id: &str) -> Option<(&str, &str, &str)> {
         let t = self.sessions.get(id)?;
         let run = t.unit_run.as_deref().filter(|run| super::hex(run, 32))?;
+        let member = t.unit_member.as_deref()?;
         let handoff = t.unit_handoff.as_deref().filter(|s| !s.is_empty())?;
         let report = self.reports.iter().rev().find(|r| r.session == id)?;
         if report.id != handoff
             || report.kind != "done"
             || report.created < t.launched
-            || !matches!(t.role.as_str(), "engineer" | "validator" | "supervisor")
+            || !matches!(member, "engineer" | "validator" | "supervisor")
             || !t.hooked
             || !t.precise
             || t.turn_ended < report.created
@@ -39,7 +40,7 @@ impl Store {
                 .tasks
                 .values()
                 .any(|task| (task.by == id && task.open()) || (task.session == id && task.created > report.created))
-            || (t.role == "supervisor"
+            || (member == "supervisor"
                 && self
                     .sessions
                     .iter()
@@ -47,7 +48,7 @@ impl Store {
         {
             return None;
         }
-        Some((run, &t.role, handoff))
+        Some((run, member, handoff))
     }
 }
 
@@ -69,6 +70,10 @@ fn matches_member(rows: &[Value], id: &str, run: &str, member: &str) -> bool {
 
 impl Harness {
     pub(in crate::harness) fn close_finished_units(&self) {
+        self.close_units_at(now_ms());
+    }
+
+    pub(super) fn close_units_at(&self, now: u64) {
         let candidates: Vec<_> = {
             let store = lock(&self.store);
             store
@@ -76,6 +81,10 @@ impl Harness {
                 .keys()
                 .filter_map(|id| {
                     let (run, member, report) = store.finished_unit(id)?;
+                    let t = &store.sessions[id];
+                    if now.saturating_sub(t.turn_ended) < 5000 || crate::harness::held(t, now) {
+                        return None;
+                    }
                     Some((id.clone(), run.to_owned(), member.to_owned(), report.to_owned()))
                 })
                 .collect()
@@ -93,11 +102,43 @@ impl Harness {
             if !matches_member(&rows, &id, &run, &member) {
                 continue;
             }
+            // The first cached subagent list may still be empty after a service restart.
+            let (transcript, conversation) = {
+                let store = lock(&self.store);
+                let Some(t) = store.sessions.get(&id) else { continue };
+                if t.profile != "claude" || t.endpoint_home.is_some() {
+                    continue;
+                }
+                (t.transcript.clone(), t.agent_session.clone())
+            };
+            let Ok(home) = self.launch_home() else { return };
+            if crate::agents::adapter("claude")
+                .subagents(
+                    &home,
+                    transcript.as_deref(),
+                    conversation.as_deref(),
+                    now.saturating_sub(3_600_000),
+                )
+                .iter()
+                .any(|a| !a.finished)
+            {
+                continue;
+            }
             {
                 let writer = self.writer(&id);
                 let Ok(_typing) = writer.try_lock() else { continue };
-                if lock(&self.store).finished_unit(&id) != Some((&run, &member, &report)) {
+                if self.keys_so_far(&id).is_err() {
                     continue;
+                }
+                {
+                    let store = lock(&self.store);
+                    if store.finished_unit(&id) != Some((&run, &member, &report)) {
+                        continue;
+                    }
+                    let t = &store.sessions[&id];
+                    if crate::harness::held(t, now_ms()) || now.saturating_sub(t.turn_ended) < 5000 {
+                        continue;
+                    }
                 }
                 if self.runner(json!({"op":"signal","id":id,"signal":"HUP"})).is_err() {
                     continue;
@@ -146,7 +187,8 @@ mod tests {
             id.into(),
             Tracked {
                 unit_run: Some("a".repeat(32)),
-                role: role.into(),
+                unit_member: Some(role.into()),
+                role: "custom status".into(),
                 state: "idle".into(),
                 profile: "claude".into(),
                 hooked: true,

@@ -1744,6 +1744,9 @@ pub struct Tracked {
     /// A known Unit conversation cannot be resumed as an ordinary session.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_foreign")]
     unit_run: Option<String>,
+    /// Immutable seat from launch. The visible role can change via set_status.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_foreign")]
+    unit_member: Option<String>,
     /// Final report for this Unit turn. Another assignment or prompt cancels cleanup.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_foreign")]
     unit_handoff: Option<String>,
@@ -8303,6 +8306,7 @@ impl Harness {
                 _ => "unknown",
             };
             let mut row = Tracked {
+                unit_member: if matches!(origin, Origin::Unit(_)) { req["role"].as_str().map(str::to_owned) } else { None },
                 unit_run: if matches!(origin, Origin::Unit(_)) { req["unitRun"].as_str().map(str::to_owned) } else { None },
                 name,
                 former_ids,
@@ -11694,7 +11698,7 @@ impl Harness {
                         t.state != ENDED
                             && ((t.draft != draft && (draft || may_clear(t)))
                                 || (enter && draft && !stays(t))
-                                || (enter && (t.injected != 0 || t.pending_report.is_some() || t.attention.as_ref().is_some_and(|a| a.kind != "permission")))
+                                || (enter && (t.unit_handoff.is_some() || t.injected != 0 || t.pending_report.is_some() || t.attention.as_ref().is_some_and(|a| a.kind != "permission")))
                                 || (enter && (now.saturating_sub(t.operator_sent) >= SENT_STEP_MS || store.cockpit.points_at(id))))
                     })
                 };
@@ -11723,6 +11727,7 @@ impl Harness {
                                 t.entered = entered;
                             }
                             if enter {
+                                t.unit_handoff = None;
                                 t.operator_sent = now;
                                 t.injected = 0;
                                 // The owner's Enter answers a report kept behind a prompt too
