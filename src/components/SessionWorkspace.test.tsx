@@ -5,7 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import SessionWorkspace, { sessionViews } from './SessionWorkspace';
 import { sessionApi, type Session } from '../utils/sessions';
 import { harnessApi, slackApi, type Hosted } from '../utils/harness';
-import { useFeatures } from '../utils/features';
+import FeaturesSettings from './FeaturesSettings';
+import { featuresApi, useFeatures } from '../utils/features';
 import { useSlack } from './SlackView';
 import { createPlugin, pluginRegistry } from '../plugins';
 import { journal } from '../journal';
@@ -251,11 +252,20 @@ describe('the Integrations tab', () => {
     const connected = (own: boolean | null) => useFeatures.setState({ status: { preset: 'stable', chosen: true, features: [{ id: 'slack', channel: 'alpha', label: 'Slack', summary: '', on: true, inUse: true, own }] } });
     useSessionsView.getState().show('slack');
     connected(null);
-    await act(async () => root.render(<SessionWorkspace/>)); await flush();
+    const read = vi.spyOn(featuresApi, 'status').mockResolvedValue(useFeatures.getState().status!);
+    const write = vi.spyOn(featuresApi, 'set').mockImplementation(async () => {
+      connected(true);
+      return useFeatures.getState().status!;
+    });
+    await act(async () => root.render(<><SessionWorkspace/><FeaturesSettings/></>)); await flush();
     expect(savedView()).toBe('live');
-    expect(button('integrations')).toBeUndefined();
+    expect([...host.querySelectorAll('button')].some(b => b.textContent?.startsWith('Integrations'))).toBe(false);
     expect(slackApi.waiting).not.toHaveBeenCalled();
-    await act(async () => connected(true)); await flush();
+    await act(async () => button('show integrations tab').click()); await flush();
+    expect(write).toHaveBeenCalledWith({ id: 'slack', on: true });
+    read.mockRestore();
+    write.mockRestore();
+    expect(button('show integrations tab')).toBeUndefined();
     expect(button('integrations')).toBeDefined();
   });
 

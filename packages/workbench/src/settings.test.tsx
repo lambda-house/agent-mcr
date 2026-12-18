@@ -39,6 +39,9 @@ describe('the Settings dialog', () => {
       grip.dispatchEvent(new PointerEvent(type, { bubbles: true, isPrimary: true, pointerId: 1, clientX, clientY }));
     });
     point('pointerdown', 800, 600);
+    point('lostpointercapture', 800, 600);
+    expect(localStorage.getItem('workbench.settings.size')).toBeNull();
+    point('pointerdown', 800, 600);
     point('pointermove', 850, 580);
     expect([box.style.width, box.style.height]).toEqual(['960px', '580px']);
     Object.defineProperties(box, { offsetWidth: { value: 960 }, offsetHeight: { value: 580 } });

@@ -53,7 +53,7 @@ function savedSize(): DialogSize | undefined {
 
 export function SettingsDialog({ open, onClose, tabs, initialTab }: SettingsDialogProps) {
   const dialog = useRef<HTMLDivElement>(null);
-  const drag = useRef<{ id: number; x: number; y: number; width: number; height: number } | null>(null);
+  const drag = useRef<{ prior?: DialogSize; id: number; x: number; y: number; width: number; height: number } | null>(null);
   const [size, setSize] = useState<DialogSize | undefined>(savedSize);
   const remember = (next?: DialogSize) => {
     setSize(next);
@@ -108,7 +108,7 @@ export function SettingsDialog({ open, onClose, tabs, initialTab }: SettingsDial
             if (e.button !== 0 || !e.isPrimary || !dialog.current) return;
             e.currentTarget.setPointerCapture(e.pointerId);
             const { offsetWidth: width, offsetHeight: height } = dialog.current;
-            drag.current = { id: e.pointerId, x: e.clientX, y: e.clientY, width, height };
+            drag.current = { prior: size, id: e.pointerId, x: e.clientX, y: e.clientY, width, height };
           }}
           onPointerMove={e => {
             const start = drag.current;
@@ -117,10 +117,18 @@ export function SettingsDialog({ open, onClose, tabs, initialTab }: SettingsDial
             setSize({ width: Math.max(0, start.width + 2 * (e.clientX - start.x)), height: Math.max(0, start.height + 2 * (e.clientY - start.y)) });
           }}
           onLostPointerCapture={e => {
-            if (drag.current?.id !== e.pointerId) return;
+            const start = drag.current;
+            if (!start || start.id !== e.pointerId) return;
             drag.current = null;
             const box = dialog.current;
-            if (box) remember({ width: box.offsetWidth, height: box.offsetHeight });
+            if (!box || (start.width === box.offsetWidth && start.height === box.offsetHeight)) {
+              setSize(start.prior);
+              return;
+            }
+            remember({
+              width: start.width === box.offsetWidth ? start.prior?.width ?? start.width : box.offsetWidth,
+              height: start.height === box.offsetHeight ? start.prior?.height ?? start.height : box.offsetHeight,
+            });
           }}
           onDoubleClick={() => remember()}
           onKeyDown={e => {

@@ -69,7 +69,10 @@ export const FeaturesSettings: React.FC = () => {
         {(['beta', 'alpha'] as const).map(channel => (
           <div key={channel} className="settings-card" aria-label={`${CHANNEL_LABEL[channel]} features`}>
             {status.features.filter(f => f.channel === channel).map(f => (
-              <SettingRow key={f.id} label={<>{f.label} <ChannelBadge channel={f.channel}/></>} description={<>{f.summary} <em>{why(f)}</em>{f.id === 'supervision' && status.previewsSupervisionOff ? <> <b>previews.json in Agent MCR's config folder turns it off.</b></> : null}</>} control={
+              <SettingRow key={f.id} label={<>{f.label} <ChannelBadge channel={f.channel}/></>} description={<>{f.summary} <em>{why(f)}</em>
+                {f.id === 'slack' && f.inUse && status.preset === 'stable' && f.own !== true && <>
+                  {' '}<Button size="sm" disabled={busy} onClick={() => change({ id: 'slack', on: true })}>Show Integrations tab</Button>
+                </>}{f.id === 'supervision' && status.previewsSupervisionOff ? <> <b>previews.json in Agent MCR's config folder turns it off.</b></> : null}</>} control={
                 <label className="settings-toggle">
                   <input type="checkbox" aria-label={f.label} checked={f.on} disabled={busy || (f.inUse && f.on) || (f.id === 'supervision' && !!status.previewsSupervisionOff)} onChange={e => change({ id: f.id, on: e.target.checked })}/>
                   <span className="settings-toggle-slider"/>
