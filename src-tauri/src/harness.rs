@@ -27133,15 +27133,7 @@ mod tests {
         ex.shows(QUESTION);
         ex.hook("PermissionRequest", "git fetch");
         ex.title(ASKS[0]);
-        h.update(|s| s.sessions.get_mut("ex").unwrap().state = "waiting".into());
-        assert!(!h.cold_for_restart("ex", &c));
-        h.update(|s| {
-            let t = s.sessions.get_mut("ex").unwrap();
-            t.state = "idle".into();
-            t.child_was = Some("working".into());
-        });
-        assert!(!h.cold_for_restart("ex", &c));
-        h.update(|s| s.sessions.get_mut("ex").unwrap().child_was = None);
+        h.update(|s| s.sessions.get_mut("ex").unwrap().state = "idle".into());
         for _ in 0..2 {
             ex.hook("PostToolUse", "");
             std::thread::sleep(Duration::from_millis(5));
@@ -27777,7 +27769,15 @@ mod tests {
         assert!(h.cold_for_restart("ex", &c));
         h.update(|s| s.sessions.get_mut("ex").unwrap().state = "working".into());
         assert!(!h.cold_for_restart("ex", &c));
-        h.update(|s| s.sessions.get_mut("ex").unwrap().state = "idle".into());
+        h.update(|s| s.sessions.get_mut("ex").unwrap().state = "waiting".into());
+        assert!(!h.cold_for_restart("ex", &c));
+        h.update(|s| {
+            let t = s.sessions.get_mut("ex").unwrap();
+            t.state = "idle".into();
+            t.child_was = Some("working".into());
+        });
+        assert!(!h.cold_for_restart("ex", &c));
+        h.update(|s| s.sessions.get_mut("ex").unwrap().child_was = None);
         for (key, value) in [("complete", json!(false)), ("cacheTtlFrom", json!("assumed")), ("cacheLikelyWarm", Value::Null)] {
             let mut uncertain = c.clone();
             uncertain[key] = value;
