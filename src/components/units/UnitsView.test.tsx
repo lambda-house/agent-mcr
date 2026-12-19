@@ -61,6 +61,7 @@ it('requires runtime opt-in, approval and no blockers, and drops stale project a
   runtime = true; toggle(true);
   await act(async () => root.render(<UnitsView/>));
   await click('Choose repository…');
+  await click('Work project');
   await type('Work project', 'demo'); await type('Base branch', 'main');
   await type('Local build', 'build'); await type('CI environment', 'test');
   await click('Check project');
@@ -126,6 +127,7 @@ it('shows what a run recorded: the pull request, each verdict with its findings,
   runtime = true; toggle(true);
   await act(async () => root.render(<UnitsView/>));
   await click('Choose repository…');
+  await click('Work project');
   await type('Work project', 'demo'); await type('Base branch', 'main');
   await type('Local build', 'build'); await type('CI environment', 'test');
   const lead = { confirmed: true, runId: 'abcdef0123456789', digest: status.charter, issue: 'w-2', member: 'supervisor', session: 'lead', head: null };
@@ -159,6 +161,7 @@ it('keeps launches unavailable across revocation, failed recovery and verified r
   runtime = true; toggle(true);
   await act(async () => root.render(<UnitsView/>));
   await click('Choose repository…');
+  await click('Work project');
   await type('Work project', 'demo'); await type('Base branch', 'main');
   await type('Local build', 'build'); await type('CI environment', 'test');
   vi.mocked(invoke).mockRejectedValueOnce('Units history damaged');
@@ -180,4 +183,27 @@ it('keeps launches unavailable across revocation, failed recovery and verified r
   expect(button('Review and approve charter…')).toBeUndefined();
   await click('Check project');
   expect(button('Opt in…')).toBeDefined();
+});
+
+it('defaults to a local repository and discards approval when changing mode', async () => {
+  runtime = true; toggle(true);
+  await act(async () => root.render(<UnitsView/>));
+  expect(host.querySelector('[aria-pressed=true]')?.textContent).toBe('Local');
+  expect(host.querySelector('.units-project')?.textContent).not.toContain('CI environment');
+  await click('Choose repository…');
+  result = { ...status, optedIn: true, approved: true };
+  await click('Check project');
+  await type('Local task', 'Fix addition');
+  result = { ...result, ...{ delivery: [{
+    runId: 'local-run', pullRequest: null, rounds: [], open: {},
+    ready: [{ branch: 'unit-engineer', head: 'a'.repeat(40) }],
+  }] } };
+  await click('Start supervisor…');
+  expect(invoke).toHaveBeenLastCalledWith('unit_runtime', { request: expect.objectContaining({
+    action: 'start', local: true, issue: 'Fix addition', project: '', repository: '/repo', base: 'main',
+  }) });
+  expect(host.querySelector('.units-delivery')?.textContent).toContain('unit-engineer');
+  await click('Work project');
+  expect(button('Start supervisor…')).toBeUndefined();
+  expect(host.querySelector('.units-project')?.textContent).toContain('CI environment');
 });

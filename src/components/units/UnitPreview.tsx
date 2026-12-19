@@ -28,7 +28,8 @@ export default function UnitPreview({ definition, gaps, onCheckAgain, draft }: {
     <header className="units-head">
       <h2>{spec.label}</h2>
       <code>{definition.metadata.name}</code>
-      <p>{spec.summary}</p>
+      <p>A lead directs engineers on one task. An independent validator reviews each submitted commit.</p>
+      <p className="units-hint">The evaluator is inactive in this pilot. Runs skip deployment and automatic evaluation.</p>
     </header>
 
     {gaps === null && <Notice tone="warn" title="The roles were not checked">
@@ -65,7 +66,7 @@ export default function UnitPreview({ definition, gaps, onCheckAgain, draft }: {
             <h4>{id}{gap && <Badge tone="warn">Role gap</Badge>}</h4>
             <DescList items={[
               { label: 'Role', value: <><code>{member.role}</code>{gap && <span className="units-gap">{gap}</span>}</> },
-              { label: 'Starts', value: STARTS[member.activation] },
+              { label: 'Starts', value: id === 'evaluator' ? 'Inactive in this pilot' : STARTS[member.activation] },
               { label: 'At once', value: `${member.max_sessions} session${member.max_sessions === 1 ? '' : 's'}` },
               { label: 'Skills', value: member.skills.length ? member.skills.join(', ') : 'None' },
               { label: 'Asks to', value: <Words of={member.requests}/> },
