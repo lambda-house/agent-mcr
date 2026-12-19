@@ -61,6 +61,8 @@
 .hs-session-pick { display: flex; align-items: flex-start; gap: 9px; padding: 9px 11px; border-radius: 9px; border: 1px solid var(--line); background: var(--surface-2); color: var(--text); text-align: left; cursor: pointer; }
 .hs-session-pick:hover { background: var(--input); color: var(--text); }
 .hs-session-pick.active { border-color: var(--accent); background: var(--accent-bg); color: var(--text); }
+/* Past sessions below the two choices that start something (MCR-670) */
+.hs-session-picks-rule { flex-shrink: 0; height: 1px; margin: 3px 0; background: var(--line); }
 .hs-session-pick svg { flex-shrink: 0; color: var(--text-muted); margin-top: 2px; }
 .hs-session-pick-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .hs-session-pick-text strong { font-size: 12.5px; font-weight: 500; line-height: 1.35; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
@@ -603,6 +605,12 @@ textarea.hs-local-ids { resize: vertical; line-height: 1.4; }
 .hs-list li.hs-nested.needs-you { border-left-color: var(--warn); }
 .hs-rel { display: inline-flex; align-items: center; gap: 2px; margin: 0 3px 0 0; font-size: 10px; font-weight: 600; vertical-align: -1px; }
 .hs-rel.executor { color: var(--text-muted); }
+/* A unit member's seat, as its launch recorded it (MCR-670) */
+.hs-rel.unit { margin: 0 0 0 5px; padding: 0 4px; border: 1px solid var(--line); border-radius: 7px; color: var(--text-muted); font-weight: 500; }
+/* A start menu's group name, and a choice with a line that says what it is */
+.hs-menu-group { font-size: 10px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--text-muted); }
+.hs-menu-two { display: flex; flex-direction: column; gap: 1px; text-align: left; }
+.hs-menu-two small { font-size: 11px; color: var(--text-muted); }
 .hs-rel.supervisor { margin: 0 0 0 5px; padding: 0 4px; border-radius: 7px; color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
 /* An executor or earlier conversation listed in a section above its own folder (MCR-133): the last folder of the rest of its path */
 .hs-rel.subdir { display: inline-block; max-width: min(100%, 26ch); margin: 1px 0 0; padding: 0 4px; overflow: hidden; border: 1px solid var(--line); border-radius: 7px; color: var(--text-muted); font-weight: 500; text-overflow: ellipsis; white-space: nowrap; vertical-align: 0; }

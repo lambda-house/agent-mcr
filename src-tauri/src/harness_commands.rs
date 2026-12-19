@@ -383,21 +383,44 @@ fn service(req: Value) -> Result<Value, String> {
     harness::call(&config_dir()?, with_window_generation(req))
 }
 
+/// A unit's repository is a canonical folder the person opened: a path the page suggests or
+/// a person types grants nothing, and a subfolder's grant does not reach its parent.
+fn unit_repository(access: &AccessState, repository: &str) -> Result<(), String> {
+    let dir = dunce::canonicalize(repository).map_err(|e| e.to_string())?;
+    if dir.to_str() != Some(repository) || !dir.is_dir() || !access.may_list(&dir) {
+        return Err("Choose the repository with the folder picker".into());
+    }
+    Ok(())
+}
+
+/// Why `repository` cannot hold a unit's checkouts, asked of Git before the opt-in and not
+/// at the first launch: a member starts in a worktree of the checkout's top folder.
+fn unit_root(repository: &str) -> Option<String> {
+    let dir = std::path::Path::new(repository);
+    match crate::changes::top(&crate::changes::SharedGit::started(), dir) {
+        Ok(Some(top)) if top == dir => None,
+        Ok(_) => Some(format!("{repository} is not the top folder of a Git checkout. Choose the checkout's top folder")),
+        Err(e) => Some(format!("Git did not answer for {repository}: {e}")),
+    }
+}
+
 /// No general create fields cross this boundary. The service builds the
 /// launch from its own role selection, run record and checked definition.
 #[tauri::command]
 pub async fn unit_runtime(app: tauri::AppHandle, request: Value, access: State<'_, AccessState>) -> Result<Value, String> {
     let checked = harness::unit_runtime::Request::parse(request.clone())?;
-    let dir = dunce::canonicalize(&checked.repository).map_err(|e| e.to_string())?;
-    if dir.to_str() != Some(&checked.repository) || !dir.is_dir() || !access.may_list(&dir) {
-        return Err("Choose the repository with the folder picker".into());
-    }
+    unit_repository(&access, &checked.repository)?;
     blocking(move || {
         let config = config_dir()?;
         if !crate::features::on(&config, None, crate::features::WORK_UNITS) || runner::consent(&config) != Some(true) {
             return Err("Enable Agent Units and background processes first".into());
         }
+        let root = if checked.prepares() { unit_root(&checked.repository) } else { None };
         if let Some(mut message) = checked.question() {
+            // Refused before the question: a confirmation is never asked for a step that cannot follow
+            if let Some(why) = &root {
+                return Err(why.clone());
+            }
             if checked.approving() {
                 let mut preview = request.clone();
                 preview["action"] = json!("status");
@@ -409,8 +432,34 @@ pub async fn unit_runtime(app: tauri::AppHandle, request: Value, access: State<'
                 return Err("Cancelled".into());
             }
         }
-        service(json!({"op":"unit_runtime","request":request}))
+        let mut out = service(json!({"op":"unit_runtime","request":request}))?;
+        // A check shows it with the service's own blockers; a history in recovery has none to add to
+        if let (Some(why), Some(blockers)) = (root, out["blockers"].as_array_mut()) {
+            blockers.push(json!(why));
+        }
+        Ok(out)
     }).await
+}
+
+/// The binding Live asks `unit_runtime` with (MCR-670): a member session's, or a repository's
+/// local ones. The service answers from its own records. A repository named here is checked
+/// as `unit_runtime` checks it; a session's answer grants no folder, the status request does that check.
+#[tauri::command]
+pub async fn unit_context(session: Option<String>, repository: Option<String>, access: State<'_, AccessState>) -> Result<Value, String> {
+    if let Some(repository) = &repository {
+        unit_repository(&access, repository)?;
+    }
+    blocking(move || {
+        let config = config_dir()?;
+        if !crate::features::on(&config, None, crate::features::WORK_UNITS) || runner::consent(&config) != Some(true) {
+            return Err("Enable Agent Units and background processes first".into());
+        }
+        service(match session {
+            Some(session) => json!({"op":"unit_context","session":session}),
+            None => json!({"op":"unit_context","repository":repository}),
+        })
+    })
+    .await
 }
 
 #[tauri::command]
@@ -2415,6 +2464,47 @@ mod tests {
         // The service's word for a tool's argument is said in the operator's
         assert_eq!(branch_refusal(crate::worktrees::NOT_A_ROOT.into(), dir), "/work/repo is not the top folder of a Git checkout. To start on a branch, choose the checkout's top folder");
         assert_eq!(branch_refusal("Invalid worktree branch name".into(), dir), "Invalid worktree branch name");
+    }
+
+    /// MCR-670: a unit's repository is the top folder of a checkout, and Git says so before the
+    /// opt-in. A folder inside one, or outside any, is named as the blocker.
+    #[test]
+    fn a_units_repository_is_the_top_of_a_git_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = dunce::canonicalize(tmp.path()).unwrap();
+        let repo = dir.join("repo");
+        crate::worktrees::tests::init(&repo);
+        std::fs::create_dir_all(repo.join("inside")).unwrap();
+        std::fs::create_dir_all(dir.join("plain")).unwrap();
+        assert_eq!(unit_root(repo.to_str().unwrap()), None);
+        for folder in [repo.join("inside"), dir.join("plain")] {
+            let why = unit_root(folder.to_str().unwrap()).unwrap();
+            assert_eq!(why, format!("{} is not the top folder of a Git checkout. Choose the checkout's top folder", folder.display()));
+        }
+    }
+
+    /// MCR-670: a unit's repository is one the person opened. A typed or suggested path grants
+    /// nothing, a subfolder's grant does not reach its parent, and only the canonical path is taken.
+    #[test]
+    fn a_units_repository_needs_the_folders_own_grant() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = dunce::canonicalize(tmp.path()).unwrap();
+        let (repo, inside, other) = (dir.join("repo"), dir.join("repo/inside"), dir.join("other"));
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let access = crate::AccessState { access: Default::default(), file: None };
+        let asked = |folder: &std::path::Path| unit_repository(&access, folder.to_str().unwrap());
+        const PICK: &str = "Choose the repository with the folder picker";
+        assert_eq!(asked(&repo).unwrap_err(), PICK);
+        access.grant([&inside]);
+        assert!(asked(&inside).is_ok());
+        assert_eq!(asked(&repo).unwrap_err(), PICK);
+        assert_eq!(asked(&other).unwrap_err(), PICK);
+        access.grant([&repo]);
+        assert!(asked(&repo).is_ok());
+        // Not as named: the same folder through `..`, or one that is gone
+        assert_eq!(asked(&inside.join("..")).unwrap_err(), PICK);
+        assert!(asked(&dir.join("gone")).is_err());
     }
 
     /// MCR-246: the Connect dialog names exactly the address the service is

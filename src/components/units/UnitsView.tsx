@@ -4,10 +4,9 @@ import { invoke } from '@tauri-apps/api/core';
 import { Button } from '@lambda-house/ui';
 import { FEATURE, useFeature } from '../../utils/features';
 import Units from './Units';
-import UnitProject from './UnitProject';
 import type { UnitCodec } from './unit';
 
-interface Preset { shipped: string; yaml: string; revision: string; runtime: boolean }
+interface Preset { shipped: string; yaml: string; revision: string }
 const codec: UnitCodec = { parse: text => invoke('units_preview', { text }) };
 
 export default function UnitsView() {
@@ -33,6 +32,5 @@ function Editor() {
   return <Units shipped={preset.shipped} preset={preset} codec={codec}
     onImport={() => invoke('units_import')}
     onSave={(text, previous) => invoke('units_save', { text, previous })}
-    onExport={(_, text) => invoke('units_export', { text })}
-    project={preset.runtime ? (revision, busy) => <UnitProject key={revision} revision={revision} busy={busy}/> : undefined}/>;
+    onExport={(_, text) => invoke('units_export', { text })}/>;
 }

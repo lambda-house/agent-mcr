@@ -456,6 +456,11 @@ fn tree_at(git: &dyn Git, dir: &Path) -> Result<Option<(PathBuf, PathBuf)>, Stri
     Ok(real(top).zip(real(common)))
 }
 
+/// The top folder of the work tree that holds `dir`, canonical; None when `dir` is in none
+pub fn top(git: &dyn Git, dir: &Path) -> Result<Option<PathBuf>, String> {
+    Ok(tree_at(git, dir)?.map(|(top, _)| top))
+}
+
 /// A small regular file's text: a `gitdir`, `.git` or `HEAD` file holds one
 /// line. An agent can put anything there: a named pipe or a device is
 /// refused without waiting (opened without blocking, then checked).
