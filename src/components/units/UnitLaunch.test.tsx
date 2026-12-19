@@ -1,0 +1,344 @@
+// @vitest-environment happy-dom
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { invoke } from '@tauri-apps/api/core';
+import { pickDirectory } from '../../utils/tauri';
+import UnitLaunch from './UnitLaunch';
+import { definition, shipped } from './fixture';
+import type { Status } from './runtime';
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
+vi.mock('../../utils/tauri', () => ({ pickDirectory: vi.fn(async () => '/picked') }));
+
+let root: Root;
+let host: HTMLDivElement;
+let result: unknown;
+let revision: string;
+let gaps: string[];
+let contexts: unknown[];
+const onStarted = vi.fn();
+const onOpenSession = vi.fn();
+const onLaunched = vi.fn();
+const status: Status = { revision: 'r', digest: 'abc', charter: 'abc', optedIn: false, approved: false, blockers: [], limitations: ['Local only'], runs: [] };
+const ready: Status = { ...status, optedIn: true, approved: true };
+
+const button = (label: string) => [...host.querySelectorAll('button')].find(b => b.textContent === label);
+const click = (label: string) => act(async () => button(label)!.click());
+const field = (label: string) => document.getElementById([...host.querySelectorAll('label')].find(l => l.textContent === label)!.htmlFor) as HTMLInputElement;
+const type = (label: string, value: string) => act(async () => {
+  const input = field(label);
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+});
+const primary = () => host.querySelector<HTMLButtonElement>('button[type=submit]')!;
+/** What was asked of the runtime, in order */
+const asked = () => vi.mocked(invoke).mock.calls.filter(([command]) => command === 'unit_runtime').map(([, args]) => (args as { request: Record<string, unknown> }).request);
+const commands = () => vi.mocked(invoke).mock.calls.map(([command]) => command);
+const show = (props: Partial<Parameters<typeof UnitLaunch>[0]> = {}) => act(async () => root.render(
+  <UnitLaunch folder="/repo" home="/home/me" isLive={() => true} onStarted={onStarted} onOpenSession={onOpenSession} onLaunched={onLaunched} {...props}/>));
+/** An answer the test gives when it chooses */
+function held<T>() {
+  let give!: (value: T) => void;
+  let refuse!: (reason: unknown) => void;
+  const promise = new Promise<T>((yes, no) => { give = yes; refuse = no; });
+  return { promise, give, refuse };
+}
+
+beforeEach(() => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host);
+  result = status; revision = 'r'; gaps = []; contexts = [];
+  onStarted.mockReset(); onOpenSession.mockReset(); onLaunched.mockReset();
+  vi.mocked(pickDirectory).mockReset().mockResolvedValue('/picked');
+  vi.mocked(invoke).mockReset().mockImplementation(async command => {
+    switch (command) {
+      case 'units_load': return { shipped, yaml: shipped, revision, runtime: true };
+      case 'units_preview': return { definition, gaps };
+      case 'unit_context': return { contexts };
+      case 'unit_runtime': return result;
+      default: throw new Error(command);
+    }
+  });
+});
+afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
+
+it('shows the task at once, before any repository, with the saved unit and who runs', async () => {
+  await show({ folder: '' });
+  expect(field('Task').placeholder).toBe('Describe the change and how to test it');
+  expect(field('Task').disabled).toBe(false);
+  expect(host.textContent).toContain('Feature delivery');
+  // The member that starts at a run's end is not part of this runtime
+  expect(host.querySelector('.units-launch-line')!.textContent).toBe('Claude lead → engineers → independent review');
+  expect(host.textContent).toContain('Local branch only. No delegated push or merge.');
+  expect(host.textContent).toContain('Saved unit r; unsaved edits in Units are not started.');
+  expect(host.querySelector('[aria-pressed=true]')!.textContent).toBe('Local');
+  expect(host.textContent).toContain('None chosen');
+  expect(primary().textContent).toBe('Check project');
+  expect(primary().disabled).toBe(true);
+  // Typing needs no repository, and asks the runtime nothing
+  await type('Task', 'Fix addition');
+  expect(commands()).toEqual(['units_load', 'units_preview']);
+  // Only the picker names a folder
+  await click('Choose…');
+  expect(host.querySelector('.units-launch-value code')!.getAttribute('title')).toBe('/picked');
+  expect(field('Task').value).toBe('Fix addition');
+  expect(primary().disabled).toBe(false);
+  expect(asked()).toEqual([]);
+});
+
+it('takes one step at a click and never goes on by itself', async () => {
+  await show();
+  expect(host.querySelector('.units-launch-value code')!.textContent).toBe('/repo');
+  await type('Task', 'Fix addition');
+  expect(asked()).toEqual([]);
+  await click('Check project');
+  expect(asked().map(r => r.action)).toEqual(['status']);
+  expect(asked()[0]).toEqual(expect.objectContaining({ local: true, project: '', repository: '/repo', base: 'main', localBuild: 'local', ciEnvironment: 'none', revision: 'r', digest: undefined, issue: undefined }));
+  expect(host.textContent).toContain('Opt-in required · Approval required');
+  expect(host.textContent).toContain('Local only');
+  result = { ...status, optedIn: true };
+  await click('Opt in…');
+  // The opt-in's answer starts no approval
+  expect(asked().map(r => r.action)).toEqual(['status', 'optIn']);
+  expect(asked()[1]).toEqual(expect.objectContaining({ digest: 'abc', issue: undefined }));
+  result = ready;
+  await click('Review charter…');
+  // And an approval starts nothing
+  expect(asked().map(r => r.action)).toEqual(['status', 'optIn', 'approve']);
+  expect(onStarted).not.toHaveBeenCalled();
+  result = { ...ready, started: { runId: 'run-1', member: 'supervisor', session: 'lead-1' } };
+  await click('Start unit…');
+  expect(asked().map(r => r.action)).toEqual(['status', 'optIn', 'approve', 'start']);
+  // Only the start carries the task
+  expect(asked()[3]).toEqual(expect.objectContaining({ action: 'start', local: true, issue: 'Fix addition', project: '', repository: '/repo', base: 'main', revision: 'r', digest: 'abc' }));
+  expect(asked().slice(0, 3).every(r => r.issue === undefined)).toBe(true);
+  // The lead is the session the service named for this start
+  expect(onStarted).toHaveBeenCalledTimes(1);
+  expect(onStarted).toHaveBeenCalledWith('lead-1', true);
+  expect(field('Task').value).toBe('');
+});
+
+it('skips the steps a fresh status shows done, and stays at the check while something blocks', async () => {
+  await show();
+  result = { ...ready, blockers: ['Claude is not signed in'] };
+  await click('Check project');
+  expect(host.textContent).toContain('Claude is not signed in');
+  expect(primary().textContent).toBe('Check project');
+  expect(button('Start unit…')).toBeUndefined();
+  result = ready;
+  await click('Check project');
+  expect(host.textContent).toContain('Project opted in · Charter approved');
+  expect(primary().textContent).toBe('Start unit…');
+  // No task, no start
+  expect(primary().disabled).toBe(true);
+  await type('Task', '  ');
+  expect(primary().disabled).toBe(true);
+  await type('Task', 'Fix addition');
+  expect(primary().disabled).toBe(false);
+});
+
+it('keeps the task and the checked status when the person says no', async () => {
+  await show();
+  result = ready;
+  await click('Check project');
+  await type('Task', 'Fix addition');
+  vi.mocked(invoke).mockRejectedValueOnce('Cancelled');
+  await click('Start unit…');
+  expect(host.textContent).toContain('Cancelled. Nothing was changed.');
+  expect(host.querySelector('[role=alert]')).toBeNull();
+  expect(field('Task').value).toBe('Fix addition');
+  expect(primary().textContent).toBe('Start unit…');
+  expect(onStarted).not.toHaveBeenCalled();
+});
+
+it('keeps the task after a refusal, asks for a new check and never sends the start again by itself', async () => {
+  await show();
+  result = ready;
+  await click('Check project');
+  await type('Task', 'Fix addition');
+  vi.mocked(invoke).mockRejectedValueOnce('The runner did not answer');
+  await click('Start unit…');
+  expect(host.querySelector('[role=alert]')!.textContent).toContain('The runner did not answer Nothing is started twice: check the project, and open Unit runs if a launch is unconfirmed.');
+  expect(field('Task').value).toBe('Fix addition');
+  expect(primary().textContent).toBe('Check project');
+  expect(asked().filter(r => r.action === 'start')).toHaveLength(1);
+  expect(onStarted).not.toHaveBeenCalled();
+  // The check shows what the service knows of the launch
+  result = { ...ready, blockers: ['Check the unconfirmed launch before starting another session'] };
+  await click('Check project');
+  expect(host.textContent).toContain('Check the unconfirmed launch before starting another session');
+  expect(button('Start unit…')).toBeUndefined();
+  expect(asked().filter(r => r.action === 'start')).toHaveLength(1);
+});
+
+it('sends one request for two clicks', async () => {
+  await show();
+  result = ready;
+  await click('Check project');
+  await type('Task', 'Fix addition');
+  const answer = held<Status>();
+  vi.mocked(invoke).mockImplementationOnce(() => answer.promise);
+  await act(async () => { primary().click(); primary().click(); });
+  expect(primary().disabled).toBe(true);
+  await act(async () => { primary().click(); });
+  expect(asked().filter(r => r.action === 'start')).toHaveLength(1);
+  expect(host.textContent).toContain('Waiting for the runtime…');
+  // The task can still be read and changed while the runtime answers
+  expect(field('Task').disabled).toBe(false);
+  await act(async () => answer.give({ ...ready, started: { runId: 'run-1', member: 'supervisor', session: 'lead-1' } }));
+  expect(onStarted).toHaveBeenCalledTimes(1);
+});
+
+it('drops an answer for a binding the form no longer shows', async () => {
+  await show();
+  await type('Task', 'Fix addition');
+  const answer = held<Status>();
+  vi.mocked(invoke).mockImplementationOnce(() => answer.promise);
+  await act(async () => { primary().click(); });
+  // The host points at another folder meanwhile
+  await show({ folder: '/other' });
+  await act(async () => answer.give(ready));
+  expect(host.querySelector('.units-launch-state')).toBeNull();
+  expect(primary().textContent).toBe('Check project');
+  expect(primary().disabled).toBe(false);
+  expect(host.querySelector('.units-launch-value code')!.getAttribute('title')).toBe('/other');
+  expect(field('Task').value).toBe('Fix addition');
+  // A typed base asks for a new check too
+  result = ready;
+  await click('Check project');
+  expect(primary().textContent).toBe('Start unit…');
+  await type('Base', 'release');
+  expect(primary().textContent).toBe('Check project');
+  expect(host.querySelector('.units-launch-state')).toBeNull();
+});
+
+it('reports a start that was confirmed after the form closed without moving the focus', async () => {
+  await show();
+  result = ready;
+  await click('Check project');
+  await type('Task', 'Fix addition');
+  const answer = held<Status>();
+  vi.mocked(invoke).mockImplementationOnce(() => answer.promise);
+  await act(async () => { primary().click(); });
+  await act(async () => root.unmount());
+  await act(async () => answer.give({ ...ready, started: { runId: 'run-1', member: 'supervisor', session: 'lead-1' } }));
+  expect(onStarted).toHaveBeenCalledWith('lead-1', false);
+  root = createRoot(host);
+});
+
+it('acts on nothing of an answer for another saved revision', async () => {
+  await show();
+  await type('Task', 'Fix addition');
+  revision = 'newer';
+  result = { ...ready, revision: 'newer' };
+  await click('Check project');
+  expect(host.textContent).toContain('The saved unit changed. Check the project again: a changed charter needs a new approval.');
+  expect(host.querySelector('.units-launch-state')).toBeNull();
+  expect(primary().textContent).toBe('Check project');
+  // The saved unit is read again, and the next check names the new revision
+  expect(host.textContent).toContain('Saved unit newer;');
+  await click('Check project');
+  expect(asked()[1]).toEqual(expect.objectContaining({ action: 'status', revision: 'newer' }));
+  expect(primary().textContent).toBe('Start unit…');
+  expect(field('Task').value).toBe('Fix addition');
+});
+
+it('does not guess a lead the service did not name', async () => {
+  await show();
+  result = ready;
+  await click('Check project');
+  await type('Task', 'Fix addition');
+  result = { ...ready, runs: [{ confirmed: true, runId: 'run-1', digest: 'abc', issue: 'Fix addition', member: 'supervisor', session: 'lead-1', head: null }] };
+  await click('Start unit…');
+  expect(onStarted).not.toHaveBeenCalled();
+  expect(host.textContent).toContain("The unit started. This service did not name the lead's session: open Unit runs to find it.");
+  expect(field('Task').value).toBe('');
+});
+
+it('asks for a Work project explicitly, and a change of mode discards the task and the approval', async () => {
+  await show();
+  result = ready;
+  await click('Check project');
+  await type('Task', 'Fix addition');
+  expect(host.textContent).not.toContain('CI environment');
+  await click('Work project');
+  expect(primary().textContent).toBe('Check project');
+  expect(field('Backlog issue').value).toBe('');
+  expect(field('Backlog issue').placeholder).toBe('Jira key or Work item');
+  expect(host.textContent).toContain('Approving this charter lets the lead push, open a pull request and merge without another prompt.');
+  // Nothing of a project is assumed from the folder
+  expect(primary().disabled).toBe(true);
+  await type('Work project', 'demo'); await type('Local build', 'build'); await type('CI environment', 'test');
+  await click('Check project');
+  expect(asked()[1]).toEqual(expect.objectContaining({ action: 'status', project: 'demo', repository: '/repo', base: 'main', localBuild: 'build', ciEnvironment: 'test' }));
+  expect(asked()[1].local).toBeUndefined();
+  await type('Backlog issue', 'w-1');
+  result = { ...ready, started: { runId: 'run-2', member: 'supervisor', session: 'lead-2' } };
+  await click('Start unit…');
+  expect(asked()[2]).toEqual(expect.objectContaining({ action: 'start', issue: 'w-1', project: 'demo', revision: 'r', digest: 'abc' }));
+  expect(onStarted).toHaveBeenCalledWith('lead-2', true);
+});
+
+it('says why nothing can start, starts nothing, and keeps the runs reachable', async () => {
+  const unavailable = vi.fn((agent?: string) => agent === 'claude' ? 'Claude Code is not installed. No other agent is started in its place.' : '');
+  await show({ unavailable });
+  expect(unavailable).toHaveBeenCalledWith('claude');
+  expect(host.querySelector('[role=status]')!.textContent).toBe('Claude Code is not installed. No other agent is started in its place.');
+  expect(primary().disabled).toBe(true);
+  await type('Task', 'Fix addition');
+  expect(primary().disabled).toBe(true);
+  await act(async () => { host.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); });
+  expect(asked()).toEqual([]);
+  // History and recovery need no agent
+  expect(button('Unit runs…')!.disabled).toBe(false);
+});
+
+it('shows the roles this installation lacks, but not the inactive member\'s', async () => {
+  gaps = ['members.evaluator.role: no role evaluator-claude', 'members.validator.role: no role validator-claude'];
+  await show();
+  const text = host.textContent!;
+  expect(text).toContain('This installation lacks roles the unit needs: members.validator.role: no role validator-claude');
+  expect(text).not.toContain('evaluator');
+});
+
+it('takes the base of the repository\'s earlier runs until one is typed', async () => {
+  contexts = [{ local: true, project: 'local:1', repository: '/repo', base: 'develop', localBuild: 'local', ciEnvironment: 'none' }];
+  await show();
+  expect(invoke).toHaveBeenCalledWith('unit_context', { repository: '/repo' });
+  expect(field('Base').value).toBe('develop');
+  // The saved unit is read whatever the binding became meanwhile
+  expect(host.textContent).toContain('Feature delivery');
+  expect(primary().disabled).toBe(false);
+  await type('Base', 'release');
+  await click('Check project');
+  expect(asked()[0]).toEqual(expect.objectContaining({ base: 'release' }));
+});
+
+it('shows the runs in place and keeps the task for the way back', async () => {
+  await show();
+  await type('Task', 'Fix addition');
+  result = { ...ready, runs: [{ confirmed: true, runId: 'abcdef0123', digest: 'abc', issue: 'Earlier task', member: 'supervisor', session: 'lead-0', head: null }] };
+  await click('Unit runs…');
+  expect(host.querySelector('form')!.hidden).toBe(true);
+  expect(host.querySelector('.units-run h4')!.textContent).toBe('Run abcdef01 · Earlier task');
+  await click('lead · lead-0');
+  expect(onOpenSession).toHaveBeenCalledWith('lead-0');
+  await click('Back to the task');
+  expect(host.querySelector('form')!.hidden).toBe(false);
+  expect(field('Task').value).toBe('Fix addition');
+  // What was done among the runs may have changed the project
+  expect(primary().textContent).toBe('Check project');
+});
+
+it('offers a retry when the saved unit cannot be read, and sends no request without it', async () => {
+  vi.mocked(invoke).mockRejectedValueOnce('The preset file is locked');
+  await show();
+  expect(host.querySelector('[role=alert]')!.textContent).toContain('The preset file is locked');
+  expect(primary().disabled).toBe(true);
+  expect(field('Task').disabled).toBe(false);
+  await click('Retry');
+  expect(host.querySelector('[role=alert]')).toBeNull();
+  expect(primary().disabled).toBe(false);
+  expect(asked()).toEqual([]);
+});

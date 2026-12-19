@@ -1,0 +1,286 @@
+// @vitest-environment happy-dom
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { invoke } from '@tauri-apps/api/core';
+import { pickDirectory } from '../../utils/tauri';
+import UnitRuns from './UnitRuns';
+import { definition, shipped } from './fixture';
+import { localBinding, type Binding, type Run, type Status } from './runtime';
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
+vi.mock('../../utils/tauri', () => ({ pickDirectory: vi.fn(async () => '/repo') }));
+
+let root: Root;
+let host: HTMLDivElement;
+let result: unknown;
+let revision: string;
+let live: string[];
+const onOpenSession = vi.fn();
+const onLaunched = vi.fn();
+const status: Status = { revision: 'r', digest: 'abc', charter: 'stable', optedIn: false, approved: false, blockers: [], limitations: ['Local only'], runs: [] };
+const work: Binding = { local: false, project: 'demo', repository: '/repo', base: 'main', localBuild: 'build', ciEnvironment: 'test' };
+const lead: Run = { confirmed: true, runId: 'old', digest: 'before', issue: 'w-2', member: 'supervisor', session: 'previous', head: null };
+
+const button = (label: string) => [...host.querySelectorAll('button')].find(b => b.textContent === label);
+const click = (label: string) => act(async () => button(label)!.click());
+const type = (input: HTMLInputElement, value: string) => act(async () => {
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+});
+const asked = () => vi.mocked(invoke).mock.calls.filter(([command]) => command === 'unit_runtime').map(([, args]) => (args as { request: Record<string, unknown> }).request);
+const last = () => asked()[asked().length - 1];
+const show = (props: Partial<Parameters<typeof UnitRuns>[0]> = {}) => act(async () => root.render(
+  <UnitRuns binding={work} home="/home/me" isLive={id => live.includes(id)} onOpenSession={onOpenSession} onLaunched={onLaunched} {...props}/>));
+
+beforeEach(() => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host);
+  result = status; revision = 'r'; live = [];
+  onOpenSession.mockReset(); onLaunched.mockReset();
+  vi.mocked(pickDirectory).mockReset().mockResolvedValue('/repo');
+  vi.mocked(invoke).mockReset().mockImplementation(async command => {
+    switch (command) {
+      case 'units_load': return { shipped, yaml: shipped, revision, runtime: true };
+      case 'units_preview': return { definition, gaps: [] };
+      case 'unit_runtime': return result;
+      default: throw new Error(command);
+    }
+  });
+});
+afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
+
+it('reads a project without a task, and offers each recovery only where the records allow it', async () => {
+  await show();
+  // Opening is the request to see the runs: one check, which asks the person nothing
+  expect(asked()).toEqual([expect.objectContaining({ action: 'status', project: 'demo', repository: '/repo', base: 'main', localBuild: 'build', ciEnvironment: 'test', revision: 'r', digest: undefined, issue: undefined })]);
+  expect(host.textContent).toContain("A project's runs are listed while it is opted in.");
+  expect(host.querySelector('input[placeholder*="Describe"]')).toBeNull();
+  expect(button('Review charter…')).toBeUndefined();
+  result = { ...status, optedIn: true };
+  await click('Opt in…');
+  expect(last()).toEqual(expect.objectContaining({ action: 'optIn', digest: 'abc' }));
+  expect(host.textContent).toContain('No run is recorded for this project.');
+  result = { ...status, optedIn: true, approved: true, blockers: ['Missing role'], runs: [lead] };
+  await click('Review charter…');
+  expect(last()).toEqual(expect.objectContaining({ action: 'approve', digest: 'abc' }));
+  expect(host.textContent).toContain('Missing role');
+  // Nothing is started while something blocks
+  expect(button('Replace ended lead…')).toBeUndefined();
+  result = { ...status, optedIn: true, approved: true, runs: [lead] };
+  await click('Check project');
+  expect(host.querySelector('.units-run h4')!.textContent).toBe('Run old · w-2');
+  expect(host.textContent).toContain('Earlier charter');
+  // A lead of an earlier charter is replaced, and starts no one under it
+  expect(button('Start engineer…')).toBeUndefined();
+  await click('Replace ended lead…');
+  expect(last()).toEqual(expect.objectContaining({ action: 'replaceLead', runId: 'old', target: 'previous', digest: 'abc' }));
+  const validator = { ...lead, member: 'validator', session: 'review', head: 'a'.repeat(40) };
+  result = { ...status, optedIn: true, approved: true, runs: [lead, { ...lead, session: 'new', digest: status.charter }, validator] };
+  await click('Check project');
+  expect(host.textContent).toContain('lead · previous');
+  expect(host.textContent).toContain('validator · review');
+  await click('Replace ended validator without verdict…');
+  expect(last()).toEqual(expect.objectContaining({ action: 'replaceValidator', runId: 'old', target: 'review', head: validator.head }));
+});
+
+it('checks or closes an unconfirmed launch before anything else starts in its run', async () => {
+  result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, confirmed: false, digest: status.charter }] };
+  await show();
+  expect(host.textContent).toContain('Launch unconfirmed');
+  // Recovery is open where a launch waits for it, and links to no session nobody confirmed
+  expect(host.querySelector<HTMLDetailsElement>('.units-recovery')!.open).toBe(true);
+  expect(button('lead · previous')!.disabled).toBe(true);
+  expect(button('Start engineer…')).toBeUndefined();
+  expect(button('Replace ended lead…')).toBeUndefined();
+  await click('Close missing launch…');
+  expect(last()).toEqual(expect.objectContaining({ action: 'closeMissing', runId: 'old', target: 'previous' }));
+  await click('Check unconfirmed launch…');
+  expect(last()).toEqual(expect.objectContaining({ action: 'reconcile', runId: 'old', target: 'previous' }));
+  result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, confirmed: false, closed: true, digest: status.charter }] };
+  await click('Check project');
+  expect(host.textContent).toContain('Missing launch closed');
+  expect(button('Close missing launch…')).toBeUndefined();
+});
+
+it('keeps manual validation under Recovery, for a full commit the person chooses', async () => {
+  live = ['previous'];
+  result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, digest: status.charter }] };
+  await show();
+  const recovery = host.querySelector<HTMLDetailsElement>('.units-recovery')!;
+  // Closed until asked for: the lead does these itself
+  expect(recovery.open).toBe(false);
+  expect(recovery.querySelector('summary')!.textContent).toBe('Recovery');
+  expect(recovery.textContent).toContain('Manual validation is recovery for a commit you choose. The lead asks for each review itself.');
+  for (const label of ['Replace ended lead…', 'Start engineer…', 'Start validator…']) expect(recovery.contains(button(label)!)).toBe(true);
+  expect(button('Start validator…')!.disabled).toBe(true);
+  const commit = host.querySelector<HTMLInputElement>('input[aria-label="Commit to validate in run old"]')!;
+  await type(commit, 'abc123');
+  expect(button('Start validator…')!.disabled).toBe(true);
+  await type(commit, 'c'.repeat(40));
+  result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, digest: status.charter }], started: { runId: 'old', member: 'validator', session: 'review-2' } };
+  await click('Start validator…');
+  expect(last()).toEqual(expect.objectContaining({ action: 'validate', runId: 'old', head: 'c'.repeat(40), digest: 'abc' }));
+  // The list is read again; the dialog stays and no focus moves
+  expect(onLaunched).toHaveBeenCalledTimes(1);
+  expect(onOpenSession).not.toHaveBeenCalled();
+  expect(host.textContent).toContain('Started the validator as review-2.');
+  await click('Start engineer…');
+  expect(last()).toEqual(expect.objectContaining({ action: 'engineer', runId: 'old' }));
+  // A member the list holds can be shown
+  await click('lead · previous');
+  expect(onOpenSession).toHaveBeenCalledWith('previous');
+});
+
+it('starts no member while none can start, and still closes, checks and revokes', async () => {
+  result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, digest: status.charter }, { ...lead, runId: 'lost', session: 'gone', confirmed: false, digest: status.charter }] };
+  await show({ unavailable: agent => agent === 'claude' ? 'Claude Code is not installed.' : '' });
+  expect(host.textContent).toContain('Claude Code is not installed.');
+  for (const label of ['Replace ended lead…', 'Start engineer…']) expect(button(label)!.disabled).toBe(true);
+  for (const label of ['Check unconfirmed launch…', 'Close missing launch…', 'Revoke opt-in…', 'Check project']) expect(button(label)!.disabled).toBe(false);
+  // The latest run first
+  expect([...host.querySelectorAll('.units-run')].map(run => run.getAttribute('aria-label'))).toEqual(['Run lost', 'Run old']);
+});
+
+it('shows what a run recorded: the pull request, each verdict with its findings, and the merge', async () => {
+  const mine = { ...lead, runId: 'abcdef0123456789', digest: status.charter, session: 'lead' };
+  const delivery = { runId: mine.runId, pullRequest: 7, head: 'b'.repeat(40), ready: [], checked: null as string | null, merged: null as string | null,
+    rounds: [{ round: 1, validator: 'v1', head: 'a'.repeat(40), verdict: 'request-changes', resolved: [],
+      findings: [{ id: '1.1', severity: 'P1', title: '<b>Loses data</b>', where: 'src/a.rs:3' }, { id: '1.2', severity: 'P3', title: 'Slow list', where: 'src/b.rs' }] },
+    { round: 2, validator: 'v2', head: 'b'.repeat(40), verdict: 'approve', resolved: ['1.1'], findings: [] }],
+    open: { '1.2': 'P3' }, followUps: { '1.2': 'jira:MCR-2' } };
+  result = { ...status, optedIn: true, approved: true, runs: [mine], delivery: [{ ...delivery, runId: 'other', pullRequest: null, rounds: [] }, delivery] };
+  await show();
+  const shown = host.querySelectorAll('.units-delivery');
+  expect(shown).toHaveLength(1);
+  const text = shown[0].textContent!;
+  expect(text).toContain('Run abcdef01 · Pull request #7 · as the members recorded it');
+  expect(text).toContain('Round 1 · request-changes · aaaaaaaaaaaa · validator v1');
+  // A validator's words are text, never markup
+  expect(text).toContain('1.1 · P1 · <b>Loses data</b> · src/a.rs:3');
+  expect(shown[0].querySelector('b')).toBeNull();
+  expect(text).toContain('Round 2 · approve');
+  expect(text).toContain('Resolved: 1.1');
+  expect(text).toContain('Open: 1.2 (P3, filed as jira:MCR-2)');
+  result = { ...status, optedIn: true, approved: true, runs: [mine], delivery: [{ ...delivery, checked: 'b'.repeat(40) }] };
+  await click('Check project');
+  expect(host.textContent).toContain('Merge allowed for bbbbbbbbbbbb');
+  result = { ...status, optedIn: true, approved: true, runs: [mine], delivery: [{ ...delivery, checked: 'b'.repeat(40), merged: 'c'.repeat(40) }] };
+  await click('Check project');
+  expect(host.textContent).toContain('Merged as cccccccccccc');
+});
+
+it('shows a local run\'s tested branch and commit after its sessions are gone', async () => {
+  const done = { ...lead, runId: 'local-run-1', digest: status.charter, issue: 'Fix addition', session: 'ended-lead' };
+  result = { ...status, optedIn: true, approved: true, runs: [done], delivery: [{
+    runId: done.runId, pullRequest: null, head: null, checked: null, merged: null, open: {}, followUps: {},
+    ready: [{ branch: 'unit-engineer', head: 'a'.repeat(40) }],
+    rounds: [{ round: 1, validator: 'v1', head: 'a'.repeat(40), verdict: 'approve', resolved: [], findings: [] }],
+  }] };
+  await show({ binding: localBinding('/repo') });
+  expect(asked()[0]).toEqual(expect.objectContaining({ action: 'status', local: true, project: '', repository: '/repo', base: 'main' }));
+  const text = host.querySelector('.units-run')!.textContent!;
+  expect(text).toContain('Run local-ru · Fix addition');
+  expect(text).toContain('Run local-ru · Local review · as the members recorded it');
+  expect(text).toContain(`Tested unit-engineer · ${'a'.repeat(40)}`);
+  expect(text).toContain('Round 1 · approve · aaaaaaaaaaaa · validator v1');
+  // A session that left the list is named and not linked
+  expect(button('lead · ended-lead')!.disabled).toBe(true);
+  expect(button('lead · ended-lead')!.title).toBe('This session has ended and left the list');
+});
+
+it('keeps launches unavailable across revocation, failed recovery and verified restore', async () => {
+  vi.mocked(invoke).mockImplementation(async command => {
+    switch (command) {
+      case 'units_load': return { shipped, yaml: shipped, revision, runtime: true };
+      case 'units_preview': return { definition, gaps: [] };
+      default: throw 'Units history damaged';
+    }
+  });
+  await show();
+  expect(host.querySelector('[role=alert]')!.textContent).toBe('Units history damaged');
+  // Damaged history can still be revoked: no approval or status is needed for it
+  vi.mocked(invoke).mockResolvedValueOnce({ revision: 'r', recovery: { digest: 'receipt', backup: 'unit-test.backup' } });
+  await click('Revoke opt-in…');
+  expect(last()).toEqual(expect.objectContaining({ action: 'revoke', digest: undefined }));
+  expect(host.textContent).toContain('unit-test.backup');
+  expect(button('Opt in…')).toBeUndefined();
+  expect(button('Revoke opt-in…')).toBeUndefined();
+  vi.mocked(invoke).mockRejectedValueOnce('Wrong backup');
+  await click('Restore verified history…');
+  expect(host.textContent).toContain('Wrong backup');
+  expect(button('Replace ended lead…')).toBeUndefined();
+  // The receipt stays: the restore is offered again
+  vi.mocked(invoke).mockResolvedValueOnce({ revision: 'r', restored: true });
+  await click('Restore verified history…');
+  expect(last()).toEqual(expect.objectContaining({ action: 'recover', digest: 'receipt', project: 'demo' }));
+  expect(host.textContent).toContain('History restored. Check the project and opt in again before approving the charter.');
+  expect(button('Review charter…')).toBeUndefined();
+  vi.mocked(invoke).mockImplementation(async command => command === 'unit_runtime' ? status : { shipped, yaml: shipped, revision, runtime: true });
+  await click('Check project');
+  expect(button('Opt in…')).toBeDefined();
+});
+
+it('revokes a project\'s opt-in with no live member and no task', async () => {
+  result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, digest: status.charter }] };
+  await show();
+  result = status;
+  await click('Revoke opt-in…');
+  expect(last()).toEqual(expect.objectContaining({ action: 'revoke', project: 'demo', repository: '/repo', digest: undefined }));
+  expect(host.textContent).toContain('Project opt-in revoked.');
+  expect(host.querySelector('.units-run')).toBeNull();
+  // A no changes nothing
+  result = { ...status, optedIn: true };
+  await click('Check project');
+  vi.mocked(invoke).mockRejectedValueOnce('Cancelled');
+  await click('Revoke opt-in…');
+  expect(host.textContent).toContain('Cancelled. Nothing was changed.');
+  expect(host.textContent).toContain('Project opted in');
+});
+
+it('acts on nothing of an answer for another saved revision', async () => {
+  result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, digest: status.charter }] };
+  await show();
+  revision = 'newer';
+  result = { ...status, revision: 'newer', optedIn: true, approved: true, runs: [{ ...lead, digest: status.charter }] };
+  await click('Start engineer…');
+  expect(host.textContent).toContain('The saved unit changed. Check the project again: a changed charter needs a new approval.');
+  expect(host.querySelector('.units-run')).toBeNull();
+  expect(onLaunched).not.toHaveBeenCalled();
+  await click('Check project');
+  expect(last()).toEqual(expect.objectContaining({ action: 'status', revision: 'newer' }));
+  expect(host.querySelector('.units-run')).not.toBeNull();
+});
+
+it('shows a member\'s run with the binding the service recorded, and takes the picker only for that folder', async () => {
+  const other = { ...lead, runId: 'second', session: 'other-lead', digest: status.charter };
+  result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, digest: status.charter }, other] };
+  await show({ run: 'old' });
+  // The binding is read, not edited
+  expect(host.querySelector('input:not([aria-label^="Commit"])')).toBeNull();
+  expect(host.querySelector('[aria-label="Run mode"]')).toBeNull();
+  expect(host.textContent).toContain('demo');
+  // Its own run alone, until the rest is asked for
+  expect([...host.querySelectorAll('.units-run')].map(run => run.getAttribute('aria-label'))).toEqual(['Run old']);
+  await click('All runs of this project (2)');
+  expect(host.querySelectorAll('.units-run')).toHaveLength(2);
+  vi.mocked(pickDirectory).mockResolvedValueOnce('/elsewhere');
+  await click('Change…');
+  expect(host.querySelector('[role=alert]')!.textContent).toBe('This run belongs to /repo. Choose that folder.');
+  expect(host.querySelector('.units-launch-value code')!.getAttribute('title')).toBe('/repo');
+  // Access that lapsed is given again by the picker, for the same folder, and the check is asked again
+  const before = asked().length;
+  await click('Change…');
+  expect(asked().length).toBe(before + 1);
+  expect(last()).toEqual(expect.objectContaining({ action: 'status', project: 'demo', repository: '/repo' }));
+});
+
+it('asks for a Work project explicitly when a folder alone is known', async () => {
+  await show({ binding: localBinding('/repo') });
+  expect(host.querySelector('[aria-pressed=true]')!.textContent).toBe('Local');
+  await click('Work project');
+  // Nothing is asked with half a binding
+  expect(button('Check project')!.disabled).toBe(true);
+  const fields = [...host.querySelectorAll('label')].map(l => l.textContent);
+  expect(fields).toEqual(['Work project', 'Base branch', 'Local build', 'CI environment']);
+});

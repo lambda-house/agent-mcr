@@ -1,0 +1,213 @@
+import { useEffect, useId, useRef, useState } from 'react';
+import { Button } from '@lambda-house/ui';
+import { useIncidentState } from '../../utils/incidents';
+import { pickDirectory } from '../../utils/tauri';
+import { tildePath } from '../../utils/paths';
+import { FULL_COMMIT, WORK_FIELDS, bound, cancelled, loadSavedUnit, unitRuntime, type Action, type Binding, type Delivery, type Recovery, type Run, type SavedUnit, type Status, type Unavailable } from './runtime';
+import './units.css';
+
+export interface UnitRunsProps {
+  /** What to ask the runtime with: a member row's, from the service's records, or a folder's */
+  binding: Binding;
+  /** The run a member row asked for. Its binding is the service's own and is not edited here. */
+  run?: string;
+  home?: string;
+  /** Why no member can be started on this installation now; history, closing and revoking stay */
+  unavailable?: Unavailable;
+  /** Whether Live lists this session now: a link goes only to one it can show */
+  isLive: (session: string) => boolean;
+  onOpenSession: (session: string) => void;
+  /** A recovery action started a member: the list is read again. No focus moves. */
+  onLaunched: () => void;
+}
+
+interface Group { runId: string; runs: Run[]; delivery?: Delivery }
+const seat = (member: string) => member === 'supervisor' ? 'lead' : member;
+
+/**
+ * A project's unit runs (MCR-670): what its members recorded, links to their sessions, and
+ * under Recovery what the lead normally does itself. It needs no task and no live member:
+ * a first launch that went missing is closed here, completed work is read here, and the
+ * opt-in is revoked here. Every action but the check is asked again in the app's own dialog.
+ */
+export default function UnitRuns({ binding: given, run: asked, home = '', unavailable: why, isLive, onOpenSession, onLaunched }: UnitRunsProps) {
+  const id = useId();
+  const [binding, setBinding] = useState(given);
+  const [saved, setSaved] = useState<SavedUnit>();
+  const unavailable = why?.(saved?.agent) ?? '';
+  const [status, setStatus] = useState<Status>();
+  const [recovery, setRecovery] = useState<Recovery>();
+  const [pending, setPending] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [heads, setHeads] = useState<Record<string, string>>({});
+  const [all, setAll] = useState(!asked);
+  const [error, setError] = useIncidentState('units.project.failed', '');
+  const epoch = useRef(0);
+  const sending = useRef(false);
+  const fixed = !!asked;
+
+  const forget = () => { epoch.current++; setStatus(undefined); setRecovery(undefined); setNotice(''); setError(''); };
+  const rebind = (patch: Partial<Binding>) => { forget(); setBinding(b => ({ ...b, ...patch })); };
+  const perform = async (action: Action, run?: Run, unit = saved, on = binding) => {
+    if (sending.current || !unit) return;
+    sending.current = true;
+    const at = epoch.current;
+    const here = () => at === epoch.current;
+    setPending(true); setNotice(''); setError('');
+    try {
+      const next = await unitRuntime({ action, binding: on, revision: unit.revision, digest: action === 'recover' ? recovery?.digest : status?.digest, run, head: run ? heads[run.runId] : undefined });
+      if ('started' in next && next.started) onLaunched();
+      if (!here()) return;
+      if (next.revision !== unit.revision) {
+        forget(); setSaved(undefined);
+        setNotice('The saved unit changed. Check the project again: a changed charter needs a new approval.');
+        return;
+      }
+      setStatus(undefined); setRecovery(undefined);
+      if ('recovery' in next) setRecovery(next.recovery);
+      else if ('restored' in next) setNotice('History restored. Check the project and opt in again before approving the charter.');
+      else if (action === 'revoke') setNotice('Project opt-in revoked.');
+      else {
+        setStatus(next);
+        if (next.started) setNotice(`Started the ${seat(next.started.member)} as ${next.started.session}.`);
+      }
+    } catch (reason) {
+      if (!here()) return;
+      if (cancelled(reason)) { setNotice('Cancelled. Nothing was changed.'); return; }
+      // A fresh check comes before anything else is tried: no launch is asked for twice
+      setStatus(undefined); setError(String(reason));
+    } finally { sending.current = false; setPending(false); }
+  };
+  // Opening this is the request to see the runs: the check asks nothing of the person
+  const check = async () => {
+    let unit = saved;
+    if (!unit) {
+      const at = epoch.current;
+      try { unit = await loadSavedUnit(); } catch (reason) { if (at === epoch.current) setError(String(reason)); return; }
+      if (at !== epoch.current) return;
+      setSaved(unit);
+    }
+    if (bound(binding)) await perform('status', undefined, unit);
+  };
+  useEffect(() => { void check(); return () => { epoch.current++; }; }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  const choose = async () => {
+    if (sending.current) return;
+    const repository = await pickDirectory().catch(() => null);
+    if (!repository) return;
+    // A run's repository is the service's record: the picker only gives the app that folder again
+    if (fixed && repository !== binding.repository) { setError(`This run belongs to ${binding.repository}. Choose that folder.`); return; }
+    if (fixed) { forget(); await check(); }
+    else rebind({ repository });
+  };
+
+  const ready = !!status?.optedIn && status.approved && !status.blockers.length;
+  const latest = new Map<string, Run>();
+  const uncertain = new Set<string>();
+  const groups: Group[] = [];
+  const group = (runId: string) => groups.find(g => g.runId === runId) ?? groups[groups.push({ runId, runs: [] }) - 1];
+  for (const run of status?.runs ?? []) {
+    latest.set(run.runId + '/' + run.member, run);
+    if (!run.confirmed && !run.closed) uncertain.add(run.runId);
+    group(run.runId).runs.push(run);
+  }
+  for (const d of status?.delivery ?? []) {
+    if (d.pullRequest !== null || d.rounds.length > 0 || (binding.local && d.ready?.length)) group(d.runId).delivery = d;
+  }
+  // The latest run first; a member row's own run alone until the rest is asked for
+  const shown = groups.filter(g => g.runs.length || g.delivery).reverse().filter(g => all || g.runId === asked);
+  const hidden = groups.length - shown.length;
+
+  return <div className="units-runs">
+    <fieldset className="units-launch-grid" disabled={pending}>
+      <span>Repository</span>
+      <span className="units-launch-value"><code title={binding.repository}>{binding.repository ? tildePath(binding.repository, home) : 'None chosen'}</code>
+        <Button size="xs" onClick={() => void choose()}>{binding.repository ? 'Change…' : 'Choose…'}</Button></span>
+      {!fixed && <>
+        <span>Mode</span>
+        <span role="group" aria-label="Run mode" className="units-launch-mode">
+          {[true, false].map(mode => <Button key={String(mode)} size="xs" variant={binding.local === mode ? 'primary' : undefined} aria-pressed={binding.local === mode}
+            onClick={() => { if (mode !== binding.local) rebind({ local: mode }); }}>{mode ? 'Local' : 'Work project'}</Button>)}
+        </span>
+      </>}
+      {(Object.keys(WORK_FIELDS) as (keyof typeof WORK_FIELDS)[]).filter(field => !binding.local || field === 'base').map(field => [
+        <label key={`${field}-label`} htmlFor={`${id}-${field}`}>{field === 'base' && binding.local ? 'Base' : WORK_FIELDS[field]}</label>,
+        fixed ? <code key={field} id={`${id}-${field}`}>{binding[field]}</code>
+          : <input key={field} id={`${id}-${field}`} value={binding[field]} spellCheck={false} onChange={e => rebind({ [field]: e.target.value })}/>,
+      ])}
+    </fieldset>
+    <div className="units-launch-actions units-runs-actions">
+      <Button size="sm" disabled={pending || !bound(binding)} onClick={() => void check()}>Check project</Button>
+      {status && !status.optedIn && <Button size="sm" disabled={pending} onClick={() => void perform('optIn')}>Opt in…</Button>}
+      {status?.optedIn && !status.approved && <Button size="sm" disabled={pending || status.blockers.length > 0} onClick={() => void perform('approve')}>Review charter…</Button>}
+      {!recovery && (status?.optedIn || error) && <Button size="sm" disabled={pending || !saved || !bound(binding)} onClick={() => void perform('revoke')}>Revoke opt-in…</Button>}
+    </div>
+    {unavailable && <p className="units-gap" role="status">{unavailable}</p>}
+    {notice && <p role="status">{notice}</p>}
+    {pending && <p role="status">Waiting for the runtime…</p>}
+    {error && <p role="alert" className="units-error">{error}</p>}
+    {recovery && <div>
+      <p>Project opt-in revoked. Restore the verified backup to keep all runs and review counts. You must opt in and approve again.</p>
+      <p>If the local backup is unavailable, place an exact copy of the last saved history in the Agent MCR config folder as <code className="units-wrap">{recovery.backup}</code>. Keep the original file.</p>
+      <Button size="sm" disabled={pending} onClick={() => void perform('recover')}>Restore verified history…</Button>
+    </div>}
+    {status && <>
+      <p className="units-launch-state">{status.optedIn ? 'Project opted in' : 'Opt-in required'} · {status.approved ? 'Charter approved' : 'Approval required'} · charter <code>{status.digest.slice(0, 12)}</code></p>
+      {status.blockers.map(line => <p key={line} className="units-gap">{line}</p>)}
+      {!status.optedIn && <p className="units-hint">A project's runs are listed while it is opted in. Opting in asks you first and starts nothing.</p>}
+      {status.optedIn && !groups.length && <p className="units-hint">No run is recorded for this project.</p>}
+      {shown.map(({ runId, runs, delivery: d }) => {
+        const lead = runs.find(r => r.member === 'supervisor');
+        const open = Object.entries(d?.open ?? {});
+        const tools = runs.map(run => {
+          const available = ready && latest.get(run.runId + '/' + run.member) === run && !uncertain.has(run.runId);
+          const current = run.digest === status.charter;
+          const launch = pending || !!unavailable;
+          return [
+            ...(!run.confirmed && !run.closed ? [
+              <Button key={`check-${run.session}`} size="xs" disabled={pending} onClick={() => void perform('reconcile', run)}>Check unconfirmed launch…</Button>,
+              <Button key={`close-${run.session}`} size="xs" disabled={pending} onClick={() => void perform('closeMissing', run)}>Close missing launch…</Button>] : []),
+            ...(available && run.member === 'supervisor' ? [
+              <Button key={`lead-${run.session}`} size="xs" disabled={launch} onClick={() => void perform('replaceLead', run)}>Replace ended lead…</Button>,
+              ...(current ? [
+                <Button key={`engineer-${run.session}`} size="xs" disabled={launch} onClick={() => void perform('engineer', run)}>Start engineer…</Button>,
+                <label key={`head-${run.session}`} className="units-recovery-commit">Manual validation is recovery for a commit you choose. The lead asks for each review itself.
+                  <input aria-label={`Commit to validate in run ${runId.slice(0, 8)}`} placeholder="Full commit id" spellCheck={false} value={heads[runId] ?? ''} onChange={e => setHeads({ ...heads, [runId]: e.target.value.trim() })}/></label>,
+                <Button key={`validate-${run.session}`} size="xs" disabled={launch || !FULL_COMMIT.test(heads[runId] ?? '')} onClick={() => void perform('validate', run)}>Start validator…</Button>] : [])] : []),
+            ...(available && run.member === 'validator' ? [
+              <Button key={`validator-${run.session}`} size="xs" disabled={launch} onClick={() => void perform('replaceValidator', run)}>Replace ended validator without verdict…</Button>] : []),
+          ];
+        }).flat();
+        return <section key={runId} className="units-run" aria-label={`Run ${runId.slice(0, 8)}`}>
+          <h4>Run {runId.slice(0, 8)}{lead ? ` · ${lead.issue}` : ''}</h4>
+          {d && <div className="units-delivery">
+            <p>Run {d.runId.slice(0, 8)} · {binding.local ? 'Local review' : d.pullRequest === null ? 'No pull request recorded' : `Pull request #${d.pullRequest}`}
+              {d.merged ? ` · Merged as ${d.merged.slice(0, 12)}` : d.checked ? ` · Merge allowed for ${d.checked.slice(0, 12)}` : ''} · as the members recorded it</p>
+            {binding.local && d.ready?.map(({ branch, head }) => <p key={branch + head}>Tested <code>{branch}</code> · <code>{head}</code></p>)}
+            {d.rounds.map(round => <div key={round.round}>
+              <p>Round {round.round} · {round.verdict} · {round.head.slice(0, 12)} · validator {round.validator}</p>
+              {round.findings.map(f => <p key={f.id}>{f.id} · {f.severity} · {f.title} · {f.where}</p>)}
+              {round.resolved.length > 0 && <p>Resolved: {round.resolved.join(', ')}</p>}
+            </div>)}
+            {open.length > 0 && <p className="units-gap">Open: {open.map(([finding, severity]) => `${finding} (${severity}${d.followUps[finding] ? ', filed as ' + d.followUps[finding] : ''})`).join(', ')}</p>}
+          </div>}
+          <ul className="units-run-members">
+            {runs.map(run => <li key={run.session}>
+              <Button size="xs" disabled={!run.confirmed || !isLive(run.session)} title={!run.confirmed ? 'This launch was not confirmed' : isLive(run.session) ? 'Show this session in Live' : 'This session has ended and left the list'}
+                onClick={() => onOpenSession(run.session)}>{seat(run.member)} · {run.session}</Button>
+              {run.head && <code title={run.head}>{run.head.slice(0, 12)}</code>}
+              {run.replaces && <span> · Replaces {run.replaces}</span>}
+              {run.digest !== status.charter && <span> · Earlier charter</span>}
+              {run.closed && <span> · Missing launch closed</span>}
+              {!run.confirmed && !run.closed && <span className="units-gap"> · Launch unconfirmed</span>}
+            </li>)}
+          </ul>
+          {tools.length > 0 && <details className="units-recovery" open={uncertain.has(runId)}>
+            <summary>Recovery</summary>
+            <div className="units-recovery-tools">{tools}</div>
+          </details>}
+        </section>;
+      })}
+      {hidden > 0 && !all && <Button size="xs" onClick={() => setAll(true)}>All runs of this project ({groups.length})</Button>}
+    </>}
+  </div>;
+}

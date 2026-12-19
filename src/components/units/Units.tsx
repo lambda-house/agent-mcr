@@ -1,5 +1,5 @@
 import { incident, useIncidentState, useVisibleIncident } from '../../utils/incidents';
-import { type ReactNode, useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { Badge, Button, EmptyState, Tabs } from '@lambda-house/ui';
 import UnitPreview from './UnitPreview';
@@ -15,15 +15,14 @@ export interface UnitsProps {
   onImport: () => Promise<string | null>;
   preset?: { yaml: string; revision: string };
   onSave?: (text: string, previous: string) => Promise<string>;
-  project?: (revision: string, busy: boolean) => ReactNode;
   /** Rust serializes the checked editor text and writes to the chosen file. False on cancellation. */
   onExport: (fileName: string, yaml: string) => Promise<boolean>;
 }
 
 type View = 'preview' | 'yaml';
 
-/** Units (MCR-576): one unit as a preview and as YAML. Only the current saved revision may reach project controls. */
-export default function Units({ shipped, codec, onImport, onExport, preset, onSave, project }: UnitsProps) {
+/** Units (MCR-576): one unit as a preview and as YAML. It configures and starts nothing: Live starts the saved revision (MCR-670). */
+export default function Units({ shipped, codec, onImport, onExport, preset, onSave }: UnitsProps) {
   const id = useId();
   const editor = useRef<HTMLTextAreaElement>(null);
   const [view, setView] = useState<View>('preview');
@@ -137,7 +136,9 @@ export default function Units({ shipped, codec, onImport, onExport, preset, onSa
     <div role="tabpanel" id={`${id}-preview-panel`} aria-labelledby={`${id}-preview`} className="units-panel" tabIndex={0} hidden={view !== 'preview'}>
       {unit
         ? <>
-          {project && (dirty || !saved ? <p className="units-hint">Save the preset to check a project.</p> : project(saved.revision, busy))}
+          {saved && <p className="units-hint" data-launch-hint>Start a saved unit from Live → +. {dirty
+            ? `Live starts the saved revision ${saved.revision.slice(0, 8)}, not these unsaved edits.`
+            : `Saved revision ${saved.revision.slice(0, 8)}.`}</p>}
           <UnitPreview definition={unit.definition} gaps={unit.gaps} onCheckAgain={checkAgain} draft={unit}/>
         </>
         : current && <EmptyState title="No preview">Only a unit that passed the check is shown.</EmptyState>}

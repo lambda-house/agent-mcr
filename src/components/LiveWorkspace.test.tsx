@@ -3164,3 +3164,363 @@ describe('tile colours', () => {
     expect(useStore.getState().liveList.colours).toEqual({ 'hosted:r1': 'green', c1: 'green', c2: 'green' });
   });
 });
+
+// A unit starts from the same + as a session, through `unit_runtime` and its native confirmations:
+// never through a session's spawn, and its task never leaves the form (MCR-670)
+describe('a unit from + (MCR-670)', () => {
+  const units = (on: boolean) => useFeatures.setState({ status: { preset: 'stable', chosen: true, features: [{ id: 'work-units', label: 'Agent Units', summary: '', channel: 'alpha', on, own: on, inUse: false }] } });
+  const lead: Hosted = { ...running, id: 'lead-1', started: 9, title: 'Unit lead', meta: { label: 'Claude Code', profile: 'claude', unitRun: 'run-abcdef-1', unitMember: 'supervisor' } };
+  const checked = { revision: 'r', digest: 'd'.repeat(64), charter: 'c', optedIn: false, approved: false, blockers: [] as string[], limitations: ['Local only'], runs: [] as unknown[] };
+  const ready = { ...checked, optedIn: true, approved: true };
+  const started = { ...ready, started: { runId: 'run-abcdef-1', member: 'supervisor', session: 'lead-1' } };
+  const TASK = 'Add the export button; test with npm test';
+  /** Every command the page sent to Rust, in order */
+  let sent: [string, Record<string, unknown>][];
+  let label: string;
+  let revision: string;
+  let contexts: unknown[];
+  let answer: (request: Record<string, unknown>) => unknown;
+  const requests = () => sent.filter(([command]) => command === 'unit_runtime').map(([, args]) => args.request as Record<string, unknown>);
+  const unitCommands = () => sent.map(([command]) => command).filter(command => command.startsWith('unit'));
+  const form = () => document.querySelector<HTMLFormElement>('form[aria-label="Start a unit"]');
+  const primary = () => form()!.querySelector<HTMLButtonElement>('button[type=submit]')!;
+  const taskField = () => document.getElementById([...form()!.querySelectorAll('label')].find(l => l.textContent === 'Task')!.htmlFor) as HTMLInputElement;
+  const type = (value: string) => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(taskField(), value);
+    taskField().dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const step = async (name: string) => { expect(primary().textContent).toBe(name); await act(async () => primary().click()); await flush(); };
+  const menu = () => [...host.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
+  const item = (text: string) => menu().find(b => b.textContent?.includes(text));
+  const plus = async (dir = '/work/repo') => { await act(async () => button(`Start a session in ${dir}`).click()); };
+  const pick = (name: string) => [...document.querySelectorAll<HTMLButtonElement>('.hs-session-pick')].find(b => b.querySelector('strong')?.textContent === name);
+  const shown = () => [...host.querySelectorAll('.hs-layout-root [data-terminal]')].map(t => t.getAttribute('data-terminal'));
+  const show = async (props: Partial<Parameters<typeof LiveWorkspace>[0]> = {}) => { await act(async () => root.render(<LiveWorkspace active recentDirectories={[]} {...props}/>)); await flush(); };
+  /** An answer the test gives when it chooses */
+  function held<T>() {
+    let give!: (value: T) => void;
+    let refuse!: (reason: unknown) => void;
+    const promise = new Promise<T>((yes, no) => { give = yes; refuse = no; });
+    return { promise, give, refuse };
+  }
+  /** The dialog as a plugin's sidebar opens it for a folder */
+  const withDialog = async (run: (open: (dir: string) => Promise<void>) => Promise<void>) => {
+    let controller: LiveControllerContext | undefined;
+    pluginRegistry.register(createPlugin({ id: 'mcr-670-dialog', name: 'Dialog', setup(api) { api.overrideComponent('live:sidebar', ctx => { controller = ctx.controller; return ctx.defaultRender(); }); } }));
+    try { await run(async dir => { await act(async () => controller!.sidebarState!.openNewAgentInDir(dir)); await flush(); }); }
+    finally { pluginRegistry.unregister('mcr-670-dialog'); }
+  };
+
+  beforeEach(async () => {
+    const { definition } = await import('./units/fixture');
+    sent = []; label = 'Feature delivery'; revision = 'r'; contexts = [];
+    answer = request => ({ status: checked, optIn: { ...checked, optedIn: true }, approve: ready, start: started } as Record<string, unknown>)[request.action as string];
+    mockIPC((command, args) => {
+      sent.push([command, args as Record<string, unknown>]);
+      switch (command) {
+        case 'units_load': return { shipped: 'yaml', yaml: 'yaml', revision, runtime: true };
+        case 'units_preview': return { definition: { ...definition, spec: { ...definition.spec, label } }, gaps: [] };
+        case 'unit_context': return { contexts };
+        case 'unit_runtime': return answer((args as { request: Record<string, unknown> }).request);
+        default: throw new Error(command);
+      }
+    });
+    units(true);
+  });
+  afterEach(() => clearMocks());
+
+  it('a folder\'s + offers the saved unit below the agents, and choosing it starts nothing', async () => {
+    await show();
+    await plus();
+    const texts = menu().map(b => b.textContent?.trim());
+    expect(texts.slice(-3)).toEqual(['Units', 'Feature delivery…Claude lead, engineers and independent review', 'Unit runs…']);
+    // Agents, profiles and the terminal as before, above the group; its heading is no choice
+    expect(texts).toContain('Claude Code');
+    expect(item('Units')!.disabled).toBe(true);
+    expect(host.querySelectorAll('[role="separator"]').length).toBeGreaterThan(0);
+    await act(async () => item('Feature delivery…')!.click()); await flush();
+    // The form for that folder, with the task at once: nothing was asked of the runtime, nothing started
+    expect(form()).not.toBeNull();
+    expect(form()!.textContent).toContain('/work/repo');
+    expect(taskField().placeholder).toBe('Describe the change and how to test it');
+    expect(primary().textContent).toBe('Check project');
+    expect(form()!.textContent).toContain('Saved unit r; unsaved edits in Units are not started.');
+    expect(requests()).toEqual([]);
+    expect(harnessApi.spawn).not.toHaveBeenCalled();
+  });
+
+  it('starts step by step through the runtime only, then shows the confirmed lead; no session is spawned and no plugin reads the task', async () => {
+    const emitted = vi.spyOn(pluginRegistry, 'emitEvent');
+    await show();
+    await plus();
+    await act(async () => item('Feature delivery…')!.click()); await flush();
+    await type(TASK);
+    await step('Check project');
+    await step('Opt in…');
+    await step('Review charter…');
+    // Approval starts nothing: the start is a click of its own, and only it carries the task
+    expect(requests().map(r => r.action)).toEqual(['status', 'optIn', 'approve']);
+    expect(form()).not.toBeNull();
+    vi.mocked(harnessApi.list).mockResolvedValue([ended, running, lead]);
+    await step('Start unit…');
+    expect(requests().map(r => [r.action, r.issue ?? ''])).toEqual([['status', ''], ['optIn', ''], ['approve', ''], ['start', TASK]]);
+    expect(requests()[3]).toMatchObject({ repository: '/work/repo', local: true, revision: 'r', digest: 'd'.repeat(64) });
+    // Closed on the confirmed start, with the lead the service named in the pane
+    expect(form()).toBeNull();
+    expect(shown()).toEqual(['lead-1']);
+    expect(host.querySelector('.hs-dir li.selected')?.textContent).toContain('Unit lead');
+    expect(harnessApi.spawn).not.toHaveBeenCalled();
+    expect(JSON.stringify(emitted.mock.calls)).not.toContain('export button');
+    expect(emitted.mock.calls.filter(([name]) => name === 'session:started')).toEqual([]);
+    expect(JSON.stringify({ ...localStorage })).not.toContain('export button');
+  });
+
+  it('never shows a session the service did not name: not the newest row, and no later poll moves the focus', async () => {
+    await show();
+    await act(async () => rows().find(r => r.textContent?.includes('Fixing tests'))!.querySelector<HTMLButtonElement>('.hs-item')!.click()); await flush();
+    answer = request => request.action === 'start' ? ready : ready;
+    await plus();
+    await act(async () => item('Feature delivery…')!.click()); await flush();
+    await type(TASK);
+    await step('Check project');
+    // An older service names no lead: a newer row is there, and stays unopened
+    vi.mocked(harnessApi.list).mockResolvedValue([ended, running, { ...lead, id: 'newest' }]);
+    await step('Start unit…');
+    expect(form()!.textContent).toContain('did not name the lead\'s session');
+    expect(shown()).toEqual(['r1']);
+    expect(harnessApi.spawn).not.toHaveBeenCalled();
+  });
+
+  it('a no in the native confirmation keeps the task and the dialog; two clicks send one request', async () => {
+    answer = request => { if (request.action === 'start') throw 'Cancelled'; return ready; };
+    await show();
+    await plus();
+    await act(async () => item('Feature delivery…')!.click()); await flush();
+    await type(TASK);
+    await step('Check project');
+    await step('Start unit…');
+    expect(form()!.textContent).toContain('Cancelled. Nothing was changed.');
+    expect(taskField().value).toBe(TASK);
+    expect(primary().textContent).toBe('Start unit…');
+    // Two clicks while the confirmation is open: one start
+    const wait = held<unknown>();
+    answer = () => wait.promise;
+    await act(async () => { primary().click(); primary().click(); });
+    expect(requests().filter(r => r.action === 'start')).toHaveLength(2);
+    expect(primary().disabled).toBe(true);
+    vi.mocked(harnessApi.list).mockResolvedValue([ended, running, lead]);
+    await act(async () => wait.give(started)); await flush();
+    expect(requests().filter(r => r.action === 'start')).toHaveLength(2);
+    expect(shown()).toEqual(['lead-1']);
+    expect(harnessApi.spawn).not.toHaveBeenCalled();
+  });
+
+  it('a start confirmed after its dialog closed lists the lead and leaves the focus alone', async () => {
+    const wait = held<unknown>();
+    answer = request => request.action === 'start' ? wait.promise : ready;
+    await show();
+    await act(async () => rows().find(r => r.textContent?.includes('Fixing tests'))!.querySelector<HTMLButtonElement>('.hs-item')!.click()); await flush();
+    await plus();
+    await act(async () => item('Feature delivery…')!.click()); await flush();
+    await type(TASK);
+    await step('Check project');
+    await act(async () => primary().click());
+    await act(async () => [...document.querySelectorAll('button')].find(b => b.textContent === 'Close')!.click());
+    expect(form()).toBeNull();
+    vi.mocked(harnessApi.list).mockResolvedValue([ended, running, lead]);
+    await act(async () => wait.give(started)); await flush();
+    // The row is there with its unit, the pane still shows what the person was looking at
+    expect(host.textContent).toContain('Unit lead');
+    expect(shown()).toEqual(['r1']);
+  });
+
+  it('New agent offers the unit beside New session, apart from past sessions, with the same form in place of the session\'s controls', async () => {
+    vi.mocked(harnessApi.resumable).mockResolvedValue([{ agent: 'claude', id: 'past-1', cwd: '/work/repo', modified: 1 }]);
+    await withDialog(async open => {
+      await show({ recentDirectories: ['/work/repo'] });
+      await open('/work/repo');
+      const picks = () => [...document.querySelectorAll('.hs-session-picks > *')].map(e => e.getAttribute('role') === 'separator' ? '—' : e.querySelector('strong')?.textContent);
+      expect(picks().slice(0, 3)).toEqual(['New session', 'Feature delivery', '—']);
+      expect(picks()).toHaveLength(4);
+      // An ordinary session is the default, with its controls
+      expect(pick('New session')!.className).toContain('active');
+      expect(document.querySelector('[aria-label="Launch profile"]')).not.toBeNull();
+      const start = () => [...document.querySelectorAll('button')].find(b => b.textContent?.trim().startsWith('Start ') && b.getAttribute('type') !== 'submit');
+      expect(start()!.textContent?.trim()).toBe('Start Claude Code');
+      expect(form()).toBeNull();
+      expect(pick('Feature delivery')!.textContent).toContain('Claude lead, engineers and independent review');
+      await act(async () => pick('Feature delivery')!.click()); await flush();
+      // The same form, for the dialog's folder; the profile, plan-first and branch controls and the session's Start are gone
+      expect(pick('Feature delivery')!.className).toContain('active');
+      expect(form()!.textContent).toContain('/work/repo');
+      expect(taskField().disabled).toBe(false);
+      expect(primary().textContent).toBe('Check project');
+      expect(document.querySelector('[aria-label="Launch profile"]')).toBeNull();
+      expect(start()).toBeUndefined();
+      expect(requests()).toEqual([]);
+      // A past session, or New session, brings the session's controls back
+      await act(async () => pick('New session')!.click()); await flush();
+      expect(form()).toBeNull();
+      expect(document.querySelector('[aria-label="Launch profile"]')).not.toBeNull();
+      expect(start()!.textContent?.trim()).toBe('Start Claude Code');
+      // A unit started from the dialog closes it and shows the lead
+      await act(async () => pick('Feature delivery')!.click()); await flush();
+      answer = request => request.action === 'start' ? started : ready;
+      await type(TASK);
+      await step('Check project');
+      vi.mocked(harnessApi.list).mockResolvedValue([ended, running, lead]);
+      await step('Start unit…');
+      expect(form()).toBeNull();
+      expect(pick('New session')).toBeUndefined();
+      expect(shown()).toEqual(['lead-1']);
+      expect(harnessApi.spawn).not.toHaveBeenCalled();
+      // The next dialog is a session's again
+      await open('/work/repo');
+      expect(pick('New session')!.className).toContain('active');
+      expect(form()).toBeNull();
+    });
+  });
+
+  it('with the feature off offers no unit anywhere and sends no Units command', async () => {
+    units(false);
+    vi.mocked(harnessApi.list).mockResolvedValue([ended, running, lead]);
+    await withDialog(async open => {
+      await show({ recentDirectories: ['/work/repo'] });
+      await plus();
+      expect(menu().map(b => b.textContent?.trim()).filter(t => /Unit|Feature delivery/.test(t ?? ''))).toEqual([]);
+      await act(async () => button('Start a session in /work/repo').click());
+      await act(async () => button('Actions for Unit lead').click());
+      expect(item('View unit run')).toBeUndefined();
+      await open('/work/repo');
+      expect(pick('New session')).not.toBeUndefined();
+      expect(pick('Feature delivery')).toBeUndefined();
+      expect(document.querySelector('.hs-session-picks-rule')).toBeNull();
+      expect(unitCommands()).toEqual([]);
+    });
+  });
+
+  it('names the saved unit, and reads it again when Live is shown again; an edit that was not saved is not there', async () => {
+    label = 'Bug fixing'; revision = 'saved-one';
+    await show();
+    await plus();
+    expect(item('Bug fixing…')).not.toBeUndefined();
+    expect(item('Feature delivery…')).toBeUndefined();
+    await act(async () => button('Start a session in /work/repo').click());
+    // The Units tab shows meanwhile, and saves another revision: Live asks for it when it is back
+    await show({ active: false });
+    label = 'Hotfix'; revision = 'saved-two';
+    await show({ active: true });
+    await plus();
+    await act(async () => item('Hotfix…')!.click()); await flush();
+    expect(form()!.textContent).toContain('Hotfix');
+    expect(form()!.textContent).toContain('Saved unit saved-tw; unsaved edits in Units are not started.');
+    await step('Check project');
+    expect(requests()[0]).toMatchObject({ action: 'status', revision: 'saved-two' });
+    // Every revision came from `units_load`: the page holds no draft to send
+    expect(sent.filter(([command]) => command === 'units_save')).toEqual([]);
+  });
+
+  it('says why when Claude is missing, starts nothing in its place, and still offers the runs', async () => {
+    const status = await harnessApi.status();
+    vi.mocked(harnessApi.status).mockResolvedValue({ ...status, profiles: status.profiles.filter(p => p.id !== 'claude') });
+    await show();
+    await plus();
+    await act(async () => item('Feature delivery…')!.click()); await flush();
+    expect(form()!.textContent).toContain('Claude Code is not installed: the claude command was not found.');
+    expect(form()!.textContent).toContain('No other agent is started in its place.');
+    await type(TASK);
+    expect(primary().disabled).toBe(true);
+    await act(async () => form()!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+    expect(requests()).toEqual([]);
+    expect(harnessApi.spawn).not.toHaveBeenCalled();
+    // Recovery stays reachable
+    expect([...form()!.querySelectorAll('button')].find(b => b.textContent === 'Unit runs…')!.disabled).toBe(false);
+  });
+
+  it('keeps + open for a unit\'s runs when no agent can start at all', async () => {
+    const status = await harnessApi.status();
+    vi.mocked(harnessApi.status).mockResolvedValue({ ...status, profiles: [] });
+    await show();
+    expect(button('Start a session in /work/repo').disabled).toBe(false);
+    await plus();
+    expect(menu().map(b => b.textContent?.trim())).toEqual(['Units', 'Feature delivery…Claude lead, engineers and independent review', 'Unit runs…']);
+    contexts = [{ local: true, project: '', repository: '/work/repo', base: 'develop', localBuild: 'local', ciEnvironment: 'none' }];
+    await act(async () => item('Unit runs…')!.click()); await flush();
+    // The project's runs with the base its earlier runs used, read without a task
+    expect(document.querySelector('.units-runs')).not.toBeNull();
+    expect(form()).toBeNull();
+    expect(sent.find(([command]) => command === 'unit_context')![1]).toEqual({ repository: '/work/repo' });
+    expect(requests()).toEqual([expect.objectContaining({ action: 'status', repository: '/work/repo', base: 'develop' })]);
+    expect(requests()[0].issue ?? '').toBe('');
+  });
+
+  it('a plugin that draws New agent does not take the folder\'s unit away', async () => {
+    pluginRegistry.register(createPlugin({ id: 'mcr-670-own-dialog', name: 'Own dialog', setup(api) { api.overrideComponent('live:new-agent', () => <div data-own-dialog/>); } }));
+    try {
+      await show();
+      await plus();
+      await act(async () => item('Feature delivery…')!.click()); await flush();
+      expect(form()).not.toBeNull();
+      expect(primary().textContent).toBe('Check project');
+    } finally {
+      pluginRegistry.unregister('mcr-670-own-dialog');
+    }
+  });
+
+  it('goes to the pane that asked for the unit, whichever has the focus when the start is confirmed', async () => {
+    const shell: Hosted = { ...ended, id: 's1', started: 3, exit: null, title: 'Second shell' };
+    vi.mocked(harnessApi.list).mockResolvedValue([shell, running]);
+    const row = (name: string) => [...host.querySelectorAll('.hs-item')].find(b => b.textContent?.includes(name)) as HTMLButtonElement;
+    await show();
+    await act(async () => row('Fixing tests').click()); await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>('.hs-list button[aria-label$="pane menu"]')!.click());
+    await act(async () => [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(b => b.textContent === 'Split Right')!.click()); await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>('.hs-pane-pick')!.click()); await flush();
+    expect(shown()).toEqual(['s1', 'r1']);
+    const [, first, second] = leaves(useSessionsLayout.getState().layouts.live);
+    // Asked from the first pane…
+    act(() => useSessionsLayout.getState().focus('live', first.id));
+    const wait = held<unknown>();
+    answer = request => request.action === 'start' ? wait.promise : ready;
+    await plus();
+    await act(async () => item('Feature delivery…')!.click()); await flush();
+    await type(TASK);
+    await step('Check project');
+    await act(async () => primary().click());
+    // …and the person looks at the other one while the confirmation is open
+    act(() => useSessionsLayout.getState().focus('live', second.id));
+    vi.mocked(harnessApi.list).mockResolvedValue([shell, running, lead]);
+    await act(async () => wait.give(started)); await flush(); await flush();
+    expect(shown()).toEqual(['lead-1', 'r1']);
+    expect(useSessionsLayout.getState().focused.live).toBe(first.id);
+  });
+
+  it('marks a unit\'s member in its row and opens its run with the binding the service holds, never the row\'s folder', async () => {
+    const validator: Hosted = { ...lead, id: 'val-1', title: 'Checking the commit', cwd: '/elsewhere/scratch', meta: { label: 'Claude Code', profile: 'claude', unitRun: 'run-abcdef-1', unitMember: 'validator' } };
+    vi.mocked(harnessApi.list).mockResolvedValue([running, lead, validator]);
+    contexts = [{ local: true, project: '', repository: '/work/repo', base: 'main', localBuild: 'local', ciEnvironment: 'none', runId: 'run-abcdef-1', member: 'validator' }];
+    answer = () => ({ ...ready, runs: [{ confirmed: true, runId: 'run-abcdef-1', member: 'supervisor', session: 'lead-1', issue: 'Add the export button', branch: 'unit/run-abcdef-1' }, { confirmed: true, runId: 'run-abcdef-1', member: 'validator', session: 'val-1', issue: 'Add the export button' }] });
+    await show();
+    const mark = (title: string) => rows().find(r => r.textContent?.includes(title))!.querySelector('.hs-rel.unit');
+    expect(mark('Unit lead')!.textContent).toBe('lead');
+    expect(mark('Checking the commit')!.getAttribute('aria-label')).toBe('Unit validator');
+    expect(mark('Fixing tests')).toBeNull();
+    await act(async () => button('Actions for Checking the commit').click());
+    await act(async () => item('View unit run')!.click()); await flush();
+    expect(sent.find(([command]) => command === 'unit_context')![1]).toEqual({ session: 'val-1' });
+    expect(requests()).toEqual([expect.objectContaining({ action: 'status', repository: '/work/repo', base: 'main', local: true })]);
+    const run = document.querySelector('.units-run')!;
+    expect(run.getAttribute('aria-label')).toBe('Run run-abcd');
+    expect(run.textContent).toContain('Add the export button');
+    // A session of the run opens from there
+    await act(async () => [...run.querySelectorAll('button')].find(b => b.textContent?.includes('lead-1'))!.click()); await flush();
+    expect(document.querySelector('.units-runs')).toBeNull();
+    expect(shown()).toEqual(['lead-1']);
+    // A session the service holds no run for says so, and opens nothing
+    contexts = [];
+    await act(async () => button('Actions for Checking the commit').click());
+    await act(async () => item('View unit run')!.click()); await flush();
+    expect(host.textContent).toContain('The service holds no unit run for this session.');
+    expect(document.querySelector('.units-runs')).toBeNull();
+  });
+});

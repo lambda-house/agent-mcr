@@ -194,6 +194,12 @@ impl Request {
             .ok_or(STALE.into())
     }
 
+    /// A step toward a launch: the repository must hold checkouts by then. History, recovery and
+    /// revocation are read and decided without asking Git.
+    pub(crate) fn prepares(&self) -> bool {
+        matches!(self.action, Action::Status | Action::OptIn | Action::Approve | Action::Start)
+    }
+
     pub(crate) fn approving(&self) -> bool {
         self.action == Action::Approve
     }
@@ -1593,6 +1599,7 @@ impl Harness {
             return Err(STALE.into());
         }
         self.check_unit_identity(&sign_in)?;
+        let mut started = None;
         match r.action {
             Action::Status => {}
             Action::OptIn => {
@@ -1636,7 +1643,13 @@ impl Harness {
                 if !opted || !book.approved(&p) {
                     return Err("Approve this project and charter first".into());
                 }
-                self.unit_launch(&r, value, &p, &mut book, &journal, &sign_in, under)?;
+                let session = self.unit_launch(&r, value, &p, &mut book, &journal, &sign_in, under)?;
+                // The launch's own word for what it started: the page selects this session and guesses none
+                started = book
+                    .records
+                    .iter()
+                    .rfind(|e| e.session == session && e.confirmed)
+                    .map(|e| json!({"runId":e.run_id,"member":e.member,"session":e.session}));
             }
         }
         self.check_unit_identity(&sign_in)?;
@@ -1652,11 +1665,67 @@ impl Harness {
                 delivery.push(book.state(&e.run_id));
             }
         }
-        Ok(
-            json!({"revision":revision,"digest":p.digest,"charter":p.charter,"optedIn":opted,
+        let mut out = json!({"revision":revision,"digest":p.digest,"charter":p.charter,"optedIn":opted,
             "approved":opted && book.approved(&p),"blockers":blockers,"limitations":p.limitations,"roles":p.details,"runs":runs,
-            "delivery":delivery}),
-        )
+            "delivery":delivery});
+        if let Some(started) = started {
+            out["started"] = started;
+        }
+        Ok(out)
+    }
+
+    /// The binding to ask `unit_runtime` with, as a launch pinned it: for the run of a member
+    /// session, or for each local binding a repository has history under, the latest first.
+    /// It is read from the service's own records, so a row's metadata or a member's folder
+    /// (often a managed worktree) selects nothing. It grants nothing either: the status
+    /// request that follows is checked as any other, the folder's access included.
+    pub(super) fn unit_context(&self, req: &Value) -> Result<Value, String> {
+        const NOT_A_MEMBER: &str = "No Units run is recorded for this session";
+        self.check_unit_identity(LOCAL_SCOPE)?;
+        let context = |pin: &Value, project: &str| {
+            let word = |v: &Value| v.as_str().map(str::to_owned);
+            let local = project.starts_with("local:");
+            Some(json!({"local":local,"project":if local { "" } else { project },
+                "repository":word(&pin["binding"]["repository"])?,"base":word(&pin["binding"]["base"])?,
+                "localBuild":word(&pin["binding"]["local_build"])?,"ciEnvironment":word(&pin["binding"]["ci_environment"])?}))
+        };
+        if let Some(session) = req["session"].as_str() {
+            let seat = super::lock(&self.store)
+                .sessions
+                .get(session)
+                .and_then(|t| Some((t.unit_run.clone()?, t.unit_member.clone()?, t.unit_project.clone()?)));
+            let (run, member, project) = seat.ok_or(NOT_A_MEMBER)?;
+            let _guard = SERIAL.lock().map_err(|_| "Units state unavailable")?;
+            let Opened::Ready(book) = self.unit_journal(&project)?.open_for(Action::Status, None, "")? else {
+                return Err("This project's Units history is revoked. Open Unit runs from the project's + to restore it.".into());
+            };
+            let record = book
+                .records
+                .iter()
+                .rfind(|e| e.session == session && e.run_id == run && e.member == member)
+                .ok_or(NOT_A_MEMBER)?;
+            let pin = book.pins.get(&record.digest).filter(|pin| pin["project"] == json!(project));
+            let mut found = pin.and_then(|pin| context(pin, &project)).ok_or(NOT_A_MEMBER)?;
+            found["runId"] = json!(run);
+            found["member"] = json!(member);
+            return Ok(json!({"contexts":[found]}));
+        }
+        let repository = req["repository"].as_str().filter(|s| !s.is_empty()).ok_or("Name a session or a repository")?;
+        let project = local_project(repository);
+        let _guard = SERIAL.lock().map_err(|_| "Units state unavailable")?;
+        let mut contexts: Vec<Value> = Vec::new();
+        if let Opened::Ready(book) = self.unit_journal(&project)?.open_for(Action::Status, None, "")? {
+            for e in book.records.iter().rev() {
+                let pin = book
+                    .pins
+                    .get(&e.digest)
+                    .filter(|pin| pin["project"] == json!(project) && pin["binding"]["repository"] == json!(repository));
+                if let Some(found) = pin.and_then(|pin| context(pin, &project)).filter(|c| !contexts.contains(c)) {
+                    contexts.push(found);
+                }
+            }
+        }
+        Ok(json!({"contexts":contexts}))
     }
 }
 
@@ -2313,6 +2382,118 @@ mod tests {
         req["action"] = json!("revoke");
         call(&req).unwrap();
         assert!(unit(lead,json!({"action":"status"})).is_err());
+        super::super::tests::stop_test_runner(&dir, server);
+    }
+
+    // MCR-670: Live selects the session a start names, and finds a run's binding in the service's records
+    #[cfg(unix)]
+    #[test]
+    fn live_takes_the_started_session_and_a_runs_binding_from_the_service() {
+        use crate::runner::lock;
+        use std::sync::Arc;
+        let base = crate::ipc::test_socket_dir("unitlive");
+        std::fs::create_dir_all(&base).unwrap();
+        let temp = tempfile::tempdir_in(base).unwrap();
+        let dir = dunce::canonicalize(temp.path()).unwrap();
+        let repo = dir.join("track/repo");
+        crate::worktrees::tests::init(&repo);
+        runner::set_consent(&dir, true).unwrap();
+        std::fs::write(dir.join("features.json"), r#"{"preset":"alpha"}"#).unwrap();
+        let (spawned, server) = super::super::tests::recording_runner(
+            &dir,
+            Arc::new(Mutex::new(Vec::new())),
+            std::time::Duration::ZERO,
+            false,
+        );
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+        let call = |req: &Value| h.control(&json!({"op":"unit_runtime","request":req}));
+        let context = |mut ask: Value| {
+            ask["op"] = json!("unit_context");
+            h.control(&ask).map(|found| found["contexts"].clone())
+        };
+        let mut req = request(&repo);
+        req["local"] = json!(true);
+        req["project"] = json!("");
+        // No launch yet: nothing to find, and no binding is made up
+        assert_eq!(context(json!({"repository":repo})).unwrap(), json!([]));
+        let status = call(&req).unwrap();
+        assert!(status.get("started").is_none());
+        req["digest"] = status["digest"].clone();
+        for action in ["optIn", "approve"] {
+            req["action"] = json!(action);
+            assert!(call(&req).unwrap().get("started").is_none());
+        }
+        req["action"] = json!("start");
+        req["issue"] = json!("Correct addition and run the fixture tests");
+        // Another revision than the saved one starts nothing
+        let mut stale = req.clone();
+        stale["revision"] = json!("0".repeat(32));
+        assert!(call(&stale).is_err());
+        assert!(lock(&spawned).is_empty());
+        let answer = call(&req).unwrap();
+        let started = answer["started"].clone();
+        let lead = started["session"].as_str().unwrap();
+        assert_eq!(started, json!({"runId":answer["runs"][0]["runId"],"member":"supervisor","session":answer["runs"][0]["session"]}));
+        assert_eq!(lock(&spawned)[0]["id"], lead);
+        assert_eq!(lock(&spawned).len(), 1);
+        req["action"] = json!("status");
+        assert!(call(&req).unwrap().get("started").is_none());
+
+        // The member's run and the binding its launch pinned
+        let binding = json!({"local":true,"project":"","repository":repo,"base":"main","localBuild":"local","ciEnvironment":"none"});
+        let mut seat = binding.clone();
+        seat["runId"] = started["runId"].clone();
+        seat["member"] = json!("supervisor");
+        assert_eq!(context(json!({"session":lead})).unwrap(), json!([seat]));
+        // A repository's own history, and none for its parent folder
+        assert_eq!(context(json!({"repository":repo})).unwrap(), json!([binding]));
+        assert_eq!(context(json!({"repository":dir.join("track")})).unwrap(), json!([]));
+        // Out of scope: no session, no member, a seat of another project or of another run
+        assert!(context(json!({})).is_err());
+        assert!(context(json!({"session":"000000000000"})).is_err());
+        let own = lock(&h.store).sessions[lead].clone();
+        h.update(|s| s.sessions.get_mut(lead).unwrap().unit_project = Some(local_project("/elsewhere")));
+        assert!(context(json!({"session":lead})).is_err());
+        h.update(|s| s.sessions.get_mut(lead).unwrap().unit_project = Some("sample".into()));
+        assert!(context(json!({"session":lead})).is_err());
+        h.update(|s| s.sessions.get_mut(lead).unwrap().unit_project = own.unit_project.clone());
+        h.update(|s| s.sessions.get_mut(lead).unwrap().unit_run = Some("f".repeat(32)));
+        assert!(context(json!({"session":lead})).is_err());
+        h.update(|s| s.sessions.get_mut(lead).unwrap().unit_run = own.unit_run.clone());
+        h.update(|s| s.sessions.get_mut(lead).unwrap().unit_member = None);
+        assert!(context(json!({"session":lead})).is_err());
+        h.update(|s| s.sessions.get_mut(lead).unwrap().unit_member = own.unit_member.clone());
+
+        // A preset saved since: the history keeps its binding, and the earlier revision starts nothing more
+        let edited = units::save(&dir, FEATURE_DELIVERY.replace("label: Feature delivery", "label: Delivery"), "shipped").unwrap();
+        assert_eq!(context(json!({"session":lead})).unwrap(), json!([seat]));
+        req["action"] = json!("engineer");
+        req["runId"] = started["runId"].clone();
+        assert!(call(&req).is_err());
+        assert_eq!(lock(&spawned).len(), 1);
+        req["revision"] = json!(edited);
+        req["action"] = json!("status");
+        let later = call(&req).unwrap();
+        assert_eq!(later["approved"], false);
+        assert_eq!(later["runs"][0]["session"], lead);
+
+        // Opted out: the binding is still found, and the status asked with it lists no run
+        req["action"] = json!("revoke");
+        call(&req).unwrap();
+        assert_eq!(context(json!({"session":lead})).unwrap(), json!([seat]));
+        req["action"] = json!("status");
+        let revoked = call(&req).unwrap();
+        assert_eq!(revoked["optedIn"], false);
+        assert_eq!(revoked["runs"], json!([]));
+        // Without the experiment or the background consent nothing is answered
+        std::fs::remove_file(dir.join("features.json")).unwrap();
+        assert!(context(json!({"session":lead})).is_err());
+        assert!(context(json!({"repository":repo})).is_err());
+        std::fs::write(dir.join("features.json"), r#"{"preset":"alpha"}"#).unwrap();
+        assert!(context(json!({"session":lead})).is_ok());
+        runner::set_consent(&dir, false).unwrap();
+        assert!(context(json!({"session":lead})).is_err());
         super::super::tests::stop_test_runner(&dir, server);
     }
 

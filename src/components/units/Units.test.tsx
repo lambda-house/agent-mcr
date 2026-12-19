@@ -245,20 +245,23 @@ it('reads the words of the file and the line of an error', () => {
   expect(faultLine('spec.relations: nobody reviews engineer')).toBeNull();
 });
 
-it('isolates even identical imports from the saved project until a new revision is returned', async () => {
+it('names the saved revision Live starts, and says that unsaved edits are not started', async () => {
   const save = vi.fn().mockRejectedValueOnce('stale revision').mockResolvedValueOnce('second');
   onImport.mockResolvedValue(shipped);
   await act(async () => root.render(<Units shipped={shipped} codec={fixtureCodec([])} onImport={onImport} onExport={onExport}
-    preset={{ yaml: shipped, revision: 'first' }} onSave={save} project={revision => <span data-project>{revision}</span>}/>));
-  expect(q('[data-project]').textContent).toBe('first');
+    preset={{ yaml: shipped, revision: 'first' }} onSave={save}/>));
+  const hint = () => q('[data-launch-hint]').textContent;
+  expect(hint()).toBe('Start a saved unit from Live → +. Saved revision first.');
   await click('Import…');
-  expect(host.querySelector('[data-project]')).toBeNull();
+  expect(hint()).toBe('Start a saved unit from Live → +. Live starts the saved revision first, not these unsaved edits.');
   expect(save).not.toHaveBeenCalled();
   await click('Save preset');
   expect(save).toHaveBeenCalledWith(shipped, 'first');
-  expect(host.querySelector('[data-project]')).toBeNull();
+  expect(hint()).toContain('saved revision first, not these unsaved edits');
   expect(q('[role="alert"]').textContent).toContain('stale revision');
   await click('Save preset');
-  expect(q('[data-project]').textContent).toBe('second');
+  expect(hint()).toBe('Start a saved unit from Live → +. Saved revision second.');
   expect(button('Save preset')!.disabled).toBe(true);
+  // The editor holds no repository, task, approval, run or session control
+  expect(host.querySelector('.units-launch, .units-runs')).toBeNull();
 });

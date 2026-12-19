@@ -1,0 +1,100 @@
+// What Live asks the Units runtime (MCR-670): the saved preset, a project's status and every
+// action on it. The editor (`Units.tsx`) imports nothing from here: it configures the preset,
+// and only Live starts and manages its runs. Each action but `status` asks the person in a
+// native dialog of the app's own (`harness_commands::unit_runtime`); nothing here confirms one.
+import { invoke } from '@tauri-apps/api/core';
+import type { UnitActivation, UnitRead } from './unit';
+
+export interface Run { confirmed: boolean; closed?: boolean; replaces?: string; runId: string; digest: string; issue: string; member: string; session: string; head: string | null }
+export interface Finding { id: string; severity: string; title: string; where: string }
+export interface Round { round: number; validator: string; head: string; verdict: string; findings: Finding[]; resolved: string[] }
+/** What a run's members recorded with the `unit` tool: their word, not checked against git or GitHub. */
+export interface Delivery { ready?: { branch: string; head: string }[]; runId: string; pullRequest: number | null; head: string | null; rounds: Round[]; open: Record<string, string>; followUps: Record<string, string>; checked: string | null; merged: string | null }
+/** The session a start confirmed, in the launch's own words: the page selects this one and guesses none. */
+export interface Started { runId: string; member: string; session: string }
+export interface Status {
+  revision: string;
+  digest: string;
+  charter: string;
+  optedIn: boolean;
+  approved: boolean;
+  blockers: string[];
+  limitations: string[];
+  runs: Run[];
+  delivery?: Delivery[];
+  started?: Started;
+}
+export interface Recovery { digest: string; backup: string }
+export type Answer = Status | { revision: string; recovery: Recovery } | { revision: string; restored: true };
+export type Action = 'recover' | 'status' | 'optIn' | 'revoke' | 'approve' | 'start' | 'engineer' | 'validate' | 'replaceLead' | 'replaceValidator' | 'reconcile' | 'closeMissing';
+
+/** What a project is bound to. A local run names no Work project, build or environment. */
+export interface Binding { local: boolean; project: string; repository: string; base: string; localBuild: string; ciEnvironment: string }
+/** A binding the service recorded, and for a member session its run and seat. */
+export interface Context extends Binding { runId?: string; member?: string }
+
+export const WORK_FIELDS = { project: 'Work project', base: 'Base branch', localBuild: 'Local build', ciEnvironment: 'CI environment' } as const;
+export const localBinding = (repository: string, base = 'main'): Binding => ({ local: true, project: '', repository, base, localBuild: '', ciEnvironment: '' });
+/** Whether a binding names all the runtime needs to check it */
+export const bound = (b: Binding) => !!b.repository && !!b.base.trim() && (b.local || [b.project, b.localBuild, b.ciEnvironment].every(v => v.trim()));
+
+export interface SavedMember { id: string; role: string; activation: UnitActivation; sessions: number }
+/** The one saved unit, as `units_load` and `units_preview` give it. An editor's unsaved text is never here. */
+export interface SavedUnit { revision: string; label: string; summary: string; agent: string; members: SavedMember[]; gaps: string[] | null }
+
+/** The saved revision and what it says of itself. Live starts this and nothing the editor holds unsaved. */
+export async function loadSavedUnit(): Promise<SavedUnit> {
+  const { yaml, revision } = await invoke<{ yaml: string; revision: string }>('units_load');
+  const read = await invoke<UnitRead>('units_preview', { text: yaml });
+  if ('error' in read) throw new Error(`The saved unit cannot be read: ${read.error}`);
+  const { label, summary, agent, members } = read.definition.spec;
+  return { revision, label, summary, agent,
+    members: Object.entries(members).map(([id, m]) => ({ id, role: m.role, activation: m.activation, sessions: m.max_sessions })),
+    gaps: read.gaps };
+}
+
+const seats = (unit: SavedUnit) => unit.members.filter(m => m.activation !== 'run-end')
+  .map(m => m.activation === 'run-start' ? 'lead' : m.activation === 'harness' ? 'independent review' : m.sessions > 1 ? `${m.id}s` : m.id);
+const agentName = (unit: SavedUnit) => unit.agent.charAt(0).toUpperCase() + unit.agent.slice(1);
+/** Who runs, in the order they start. A member that starts at a run's end is out of this runtime. */
+export const lineUp = (unit: SavedUnit) => `${agentName(unit)} ${seats(unit).join(' → ')}`;
+/** The same as one phrase, for a menu: "Claude lead, engineers and independent review" */
+export function whoRuns(unit: SavedUnit): string {
+  const all = seats(unit);
+  return `${agentName(unit)} ${all.length > 1 ? `${all.slice(0, -1).join(', ')} and ${all[all.length - 1]}` : all.join('')}`;
+}
+/** Why no member of a unit can be started on this installation now, given the unit's agent once it is read; '' when one can */
+export type Unavailable = (agent?: string) => string;
+
+/** The roles a start needs and this installation lacks. The inactive member's role is not asked for. */
+export const roleGaps = (unit: SavedUnit) => (unit.gaps ?? []).filter(g => !unit.members.some(m => m.activation === 'run-end' && g.startsWith(`members.${m.id}.`)));
+
+export interface Ask { action: Action; binding: Binding; revision: string; digest?: string; run?: Run; issue?: string; head?: string }
+
+/** One request to the runtime. The app checks the folder and asks the person; the service checks the rest. */
+export function unitRuntime({ action, binding, revision, digest, run, issue, head }: Ask): Promise<Answer> {
+  const { local, ...work } = binding;
+  const request = {
+    ...work,
+    ...(local ? { local: true, project: '', localBuild: 'local', ciEnvironment: 'none' } : {}),
+    revision, action, runId: run?.runId,
+    target: ['replaceLead', 'replaceValidator', 'reconcile', 'closeMissing'].includes(action) ? run?.session : undefined,
+    // A check and a revocation depend on no charter: they are asked whatever was last read
+    digest: action === 'status' || action === 'revoke' ? undefined : digest,
+    issue: action === 'start' ? issue?.trim() : undefined,
+    head: action === 'validate' ? head : action === 'replaceValidator' ? run?.head ?? undefined : undefined,
+  };
+  return invoke<Answer>('unit_runtime', { request });
+}
+
+/** The binding a member session's run was started with, from the service's records. A row's own mark is only a hint. */
+export const sessionContext = async (session: string): Promise<Context | undefined> =>
+  (await invoke<{ contexts: Context[] }>('unit_context', { session })).contexts[0];
+
+/** The local bindings this repository has history under, latest first. */
+export const repositoryContexts = async (repository: string): Promise<Context[]> =>
+  (await invoke<{ contexts: Context[] }>('unit_context', { repository })).contexts;
+
+/** The person said no in the app's own dialog: nothing changed and nothing failed. */
+export const cancelled = (reason: unknown) => String(reason) === 'Cancelled';
+export const FULL_COMMIT = /^[a-f0-9]{40}([a-f0-9]{24})?$/;

@@ -12410,6 +12410,8 @@ impl Harness {
             // The Work pane (MCR-426): a work-graph project of memory, read only (work.rs)
             "work" => crate::work::read(&self.memory, req).map(|answer| self.bound(answer)),
             "unit_runtime" => self.unit_runtime(req["request"].clone(), under),
+            // Which binding Live asks `unit_runtime` with (MCR-670): it starts nothing and grants nothing
+            "unit_context" => self.unit_context(req),
             "work_sign_in" => crate::work::sign_in_now(&self.memory),
             "work_item" => crate::work::item(&self.memory, req),
             // Memory is a preview the person turns on and off (MCR-246); off ends a sign-in

@@ -1,8 +1,8 @@
 import { incident, useIncidentState, useVisibleIncident } from '../utils/incidents';
 import { basename as base, isAbsolutePath } from '../utils/paths';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
-import { ArrowLeft, ArrowRight, Brain, Check, ChevronDown, ChevronRight, Copy, CornerDownRight, Eraser, Eye, EyeOff, Folder, FolderOpen, FolderPlus, GitCompare, History, IdCard, Link2, ListTree, MoreHorizontal, Network, Palette, Play, Plus, Radar, RotateCw, Search, Settings, ShieldCheck, ShieldOff, SquareDashed, Terminal, Unlink, X } from 'lucide-react';
-import { Button, Dialog, Menu, keepSame } from '@lambda-house/ui';
+import { ArrowLeft, ArrowRight, Brain, Check, ChevronDown, ChevronRight, Copy, CornerDownRight, Eraser, Eye, EyeOff, Folder, FolderOpen, FolderPlus, GitCompare, History, IdCard, Link2, ListChecks, ListTree, MoreHorizontal, Network, Palette, Play, Plus, Radar, RotateCw, Search, Settings, ShieldCheck, ShieldOff, SquareDashed, Terminal, Unlink, Users, X } from 'lucide-react';
+import { Button, Dialog, Menu, keepSame, type MenuItem } from '@lambda-house/ui';
 import { LayoutView, Pane, PaneMenu, PaneTitle, ShellTools, closeLeaf, findLeaf, leaves as leavesOf, splitLeaf, usePaneTypes, type Layout, type LayoutNode, type PaneContext, type PaneRef, type PaneType } from '@lambda-house/workbench';
 import type { ConversationDrafts } from './ConversationComposer';
 import { LiveSession, ViewSwitchPlace, ViewSwitchScope, type ReadingPlaces } from './LiveConversation';
@@ -26,6 +26,9 @@ import { cacheClass, indexedSession, useSessionMetrics } from './SessionMetrics'
 import { EarlierRow, HostedRow, hostedDetail, needsYou, ProgramLine } from './SessionRow';
 import { RowReferences } from './RowReferences';
 import UpdateBar from './UpdateBar';
+import UnitLaunch from './units/UnitLaunch';
+import UnitRuns from './units/UnitRuns';
+import { loadSavedUnit, localBinding, repositoryContexts, sessionContext, whoRuns, type Binding, type SavedUnit } from './units/runtime';
 import { UpdateRun } from './UpdateRun';
 import { isUpdateInstall, sessionResolver, branchRequest, keptWorktreeNote, heldCheckoutNote, agentProfileLabel, agentProfileTitle, canRestart, clearableHold, directorySections, ENDED_ROW_GRACE_MS, endedExecutor, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, AGENTS_CHECKED, harnessApi, LEGACY_SERVICE_HINT, SESSIONS_MOVED, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type AgentCheck, type HarnessStatus, type OnBranch, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
 import { useStore } from '../store';
@@ -105,6 +108,10 @@ const rowUsesClock = (h: Hosted, session?: Session) => {
 /** The pane beside a terminal */
 
 interface Action { label: string; icon: React.ReactNode; run: () => void; title?: string; disabled?: boolean;
+  /** A second line below the label: what the choice is */
+  detail?: string;
+  /** The first action of a named group: a rule and the group's name stand above it */
+  group?: string;
   /** About what the person saw when the menu opened: shown only if it was there then, and run as it was then */
   asOpened?: boolean }
 /** An agent's name in a menu, with its channel when it is not stable (features.rs: a badge, never a switch) */
@@ -125,11 +132,14 @@ function RowMenu({ label, actions, icon, title = 'Actions', className = 'hs-acti
   return <span className={className} ref={wrap}>
     <button type="button" className={buttonClassName} aria-haspopup="menu" aria-expanded={!!at} aria-label={label} title={title} disabled={disabled} onClick={toggle}>{icon ?? <MoreHorizontal size={14}/>}</button>
     {at && <Menu label={label} at={at} anchorRef={wrap} onClose={() => setAt(null)}
-      items={list().filter(a => !a.asOpened || opened.current.some(o => o.label === a.label)).map(a => ({ key: a.label, label: a.label, title: a.title, icon: a.icon, disabled: a.disabled, onSelect: () => {
-        // The latest action of that name: a memoized row's menu still acts on the current Live state
-        const current = a.asOpened ? opened.current.find(o => o.label === a.label) : typeof actions === 'function' ? actions().find(next => next.label === a.label) : a;
-        current?.run();
-      } }))}/>}
+      items={list().filter(a => !a.asOpened || opened.current.some(o => o.label === a.label)).flatMap((a): MenuItem[] => [
+        // The Menu has no heading of its own: an item nobody can choose names the group
+        ...(a.group ? ['separator' as const, { key: `group-${a.group}`, label: <span className="hs-menu-group">{a.group}</span>, disabled: true, onSelect: () => {} }] : []),
+        { key: a.label, label: a.detail ? <span className="hs-menu-two"><span>{a.label}</span><small>{a.detail}</small></span> : a.label, title: a.title, icon: a.icon, disabled: a.disabled, onSelect: () => {
+          // The latest action of that name: a memoized row's menu still acts on the current Live state
+          const current = a.asOpened ? opened.current.find(o => o.label === a.label) : typeof actions === 'function' ? actions().find(next => next.label === a.label) : a;
+          current?.run();
+        } }])}/>}
   </span>;
 }
 
@@ -185,6 +195,11 @@ interface LiveSessionRowProps {
   handlers: RowHandlers;
 }
 
+/** How long a confirmed lead may take to reach the list and still be shown in the pane that asked */
+const LEAD_WAIT_MS = 10_000;
+/** A unit member's seat as a row says it: the member that leads is the lead */
+const unitSeat = (member: string | undefined) => !member ? 'member' : member === 'supervisor' ? 'lead' : member;
+
 /** Row props describe one session so a selection only changes the old and new rows. */
 const LiveSessionRow = memo(function LiveSessionRow({
   h, depth, executors, section, elsewhereCwd, elsewhereLabel, home, label, selected, copied,
@@ -206,7 +221,11 @@ const LiveSessionRow = memo(function LiveSessionRow({
       title={`${STATE_LABEL[state]} · pid ${h.pid ?? '?'}\n${h.argv.join(' ')}\n${h.cwd}${h.peers?.length ? `\nIn contact with: ${peerNames}` : ''}${h.exit ? '' : '\nDrag into a terminal to point its agent at this session'}`}>
       <HostedRow workOutside hosted={h} label={label} session={session} detail={detail} board={boardEntries ? { entries: boardEntries, needs: boardNeeds } : undefined}
         before={works && <span className="hs-rel executor" title={`Executor of ${supervisorName}${depth > 4 ? ` · level ${depth}` : ''}`} aria-label="Executor"><CornerDownRight size={11}/>{depth > 4 ? depth : ''}</span>}
-        after={executors > 0 && <span className="hs-rel supervisor" title={`Supervises ${executors} executor${executors > 1 ? 's' : ''}`} aria-label={`Supervisor of ${executors}`}><Network size={11}/>{executors}</span>}
+        after={<>
+          {executors > 0 && <span className="hs-rel supervisor" title={`Supervises ${executors} executor${executors > 1 ? 's' : ''}`} aria-label={`Supervisor of ${executors}`}><Network size={11}/>{executors}</span>}
+          {/* What the launch wrote on the session: a mark to read, and no right to anything (MCR-670) */}
+          {h.meta.unitRun && <span className="hs-rel unit" title={`Unit run ${h.meta.unitRun.slice(0, 8)} · ${unitSeat(h.meta.unitMember)}, as its launch recorded it`} aria-label={`Unit ${unitSeat(h.meta.unitMember)}`}><Users size={11}/>{unitSeat(h.meta.unitMember)}</span>}
+        </>}
         // Its folder below the section's on a line of its own: in the name it would be the first thing the ellipsis cuts (MCR-133)
       under={elsewhereCwd !== undefined ? <small className="hs-under" title={elsewhereCwd}>under {elsewhereLabel} · {shortPath(tildePath(elsewhereCwd, home))}</small>
           : sub && <small className="hs-under"><span className="hs-rel subdir" title={`Works in ${sub.path}`}>{sub.tag}</span></small>}/>
@@ -435,6 +454,25 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
   const [copied, setCopied] = useState(false);
   const [referenced, setReferenced] = useState('');
   const [newAgentOpen, setNewAgentOpen] = useState(false);
+  // Units (MCR-670): Live starts a saved unit and shows its runs. Off, no choice is drawn and no Units command is sent
+  const unitsOn = useFeature(FEATURE.workUnits);
+  /** A unit asked from a folder's + or a member's row, in a dialog of its own: whatever a plugin draws for New agent */
+  const [unit, setUnit] = useState<{ view: 'launch'; folder: string; pane: string } | { view: 'runs'; binding: Binding; run?: string } | null>(null);
+  /** New agent dialog: the saved unit, not a session. Off in every new dialog */
+  const [asUnit, setAsUnit] = useState(false);
+  /** The pane the New agent dialog was asked from */
+  const unitPane = useRef('');
+  useEffect(() => { if (newAgentOpen) { setAsUnit(false); unitPane.current = focusedPane; } }, [newAgentOpen]); // eslint-disable-line react-hooks/exhaustive-deps
+  /** The saved unit as the menus name it; the form reads it again at each opening */
+  const [savedUnit, setSavedUnit] = useState<SavedUnit>();
+  useEffect(() => {
+    if (!unitsOn || !active) return;
+    let current = true;
+    loadSavedUnit().then(read => { if (current) setSavedUnit(read); }, () => { if (current) setSavedUnit(undefined); });
+    return () => { current = false; };
+  }, [unitsOn, active]);
+  /** A lead whose start was confirmed, to show in the pane that asked once the list holds it */
+  const [lead, setLead] = useState<{ session: string; pane: string } | null>(null);
   // Each New agent dialog starts with it on: turning it off is for the one session
   useEffect(() => { if (newAgentOpen) setPlanFirst(planFirstOn); }, [newAgentOpen, planFirstOn]);
   /** New agent dialog: the session works on a branch, in a worktree the harness makes (MCR-233). Off in every new dialog */
@@ -698,6 +736,51 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
     setHistory(h => visit(h, selected));
   }, [selected]);
   const running = (id: string) => hosted.some(h => h.id === id && !h.exit);
+  // The lead a unit's start confirmed goes to the pane that asked for the unit, once the list holds it.
+  // Only the session the service named is shown: never the newest row or one that looks like the task
+  useEffect(() => {
+    if (!lead || !hosted.some(h => h.id === lead.session)) return;
+    if (lead.pane !== focusedPane && slots.some(l => l.id === lead.pane)) { setFocusedPane(lead.pane); return; }
+    setLead(null);
+    select(lead.session);
+  }, [lead, hosted, focusedPane, slots]); // eslint-disable-line react-hooks/exhaustive-deps
+  // A lead the list does not hold soon is found in the list or under Unit runs: no later poll moves the focus
+  useEffect(() => {
+    if (!lead) return;
+    const timer = setTimeout(() => setLead(null), LEAD_WAIT_MS);
+    return () => clearTimeout(timer);
+  }, [lead]);
+  /** Why no unit member can be started here now. The unit's agent is never replaced by another: a missing one starts nothing */
+  const unitUnavailable = (agent?: string) =>
+    gate ? 'Allow the background process first: a unit\'s members run in it.'
+      : !status ? 'The harness service has not answered yet.'
+        : status.legacyService ? `The running harness service is from an earlier build and starts no unit with this one. ${LEGACY_SERVICE_HINT}`
+          : agent && !lookingForAgents && !startable.some(p => p.id === agent) ? `${agentLabel(agent)} is not installed: the ${agentProgram(agent)} command was not found. Install it, then check the project again. No other agent is started in its place.`
+            : '';
+  /** A unit's start, confirmed by the service with the lead's session. The task stays in the form: no plugin is told of it */
+  const unitStarted = (session: string, current: boolean, pane: string) => {
+    void refresh();
+    loadResumable();
+    if (!current) return;
+    setUnit(null); closeNewAgent();
+    setLead({ session, pane });
+  };
+  const listsSession = (session: string) => hosted.some(h => h.id === session);
+  const openUnitSession = (session: string) => { setUnit(null); closeNewAgent(); select(session); };
+  /** A folder's runs. The base is the one its last local run used, where the service has one: the dialog checks either */
+  const openUnitRuns = async (folder: string) => {
+    const known = await repositoryContexts(folder).then(all => all[0], () => undefined);
+    setUnit({ view: 'runs', binding: localBinding(folder, known?.base) });
+  };
+  /** A member's run, asked with the binding the service recorded for it: the row's own mark and folder decide nothing */
+  const viewUnitRun = async (h: Hosted) => {
+    try {
+      const context = await sessionContext(h.id);
+      if (!context?.runId) { setError('The service holds no unit run for this session.'); return; }
+      const { runId, member: _member, ...binding } = context;
+      setUnit({ view: 'runs', binding, run: runId });
+    } catch (e) { setError(err(e)); }
+  };
   const backTo = step(history, -1, running);
   const forwardTo = step(history, 1, running);
   /** Show the session at that place: as a row click does. Nothing is typed, and its terminal does not take the keyboard */
@@ -1221,6 +1304,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
     ...(!h.exit && h.harness?.supervisor ? [{ label: 'Detach from supervisor', icon: <Unlink size={13}/>, run: () => connect_to(h.id, null) }] : []),
     ...reviewGrant(h),
     ...clearHold(h),
+    ...(unitsOn && h.meta.unitRun ? [{ label: 'View unit run', icon: <ListChecks size={13}/>, title: 'The task, branch, tested commit, verdict and findings of this member\'s run', run: () => void viewUnitRun(h) }] : []),
     { label: 'Colour…', icon: <Palette size={13}/>, run: () => setColouring(h.id) },
     { label: 'Copy reference', icon: <Copy size={13}/>, run: () => copyReference(h) },
     ...(canRestart(h, !!status?.legacyService) ? [{ label: 'Restart (reload settings)', icon: <RotateCw size={13}/>, run: () => restart(h) }] : []),
@@ -1369,12 +1453,15 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
   /** A branch of its own is offered for a new session of an agent (the service gives a terminal no worktree), with the managed worktrees of roles and supervision (MCR-233) */
   const branchOffered = supervisionOn && !selectedResume && !!knownAgents().find(a => a.id === profile)?.isAgent;
   const branchAsked = branchOffered && onBranch;
+  /** The New agent dialog shows the unit's form in place of the session's controls */
+  const unitChosen = unitsOn && asUnit && !selectedResume;
   const defaultNewAgent = () => (
     <Dialog open={newAgentOpen} onClose={closeNewAgent} title="New agent" size="lg" footerLayout="spread" footer={<>
       <Button variant="ghost" size="sm" onClick={closeNewAgent}>Cancel</Button>
-      <Button variant="primary" size="sm" icon={<Play size={12}/>} disabled={!status || (!selectedResume && !startable.some(p => p.id === profile)) || (!cwd && !selectedResume) || starting || (branchAsked && !branch.trim())} onClick={() => void start(profile, cwd, selectedResume?.id ?? '', 'app', true, plansFirst ? planFirst : undefined, undefined, undefined, branchAsked ? branchRequest(branch, branchBase) : undefined)}>
+      {/* A unit has one action at a time, in its own form: this button starts sessions only */}
+      {!unitChosen && <Button variant="primary" size="sm" icon={<Play size={12}/>} disabled={!status || (!selectedResume && !startable.some(p => p.id === profile)) || (!cwd && !selectedResume) || starting || (branchAsked && !branch.trim())} onClick={() => void start(profile, cwd, selectedResume?.id ?? '', 'app', true, plansFirst ? planFirst : undefined, undefined, undefined, branchAsked ? branchRequest(branch, branchBase) : undefined)}>
         {starting ? 'Starting…' : selectedResume ? `Resume ${agentShort(selectedResume.agent)}` : `Start ${(status?.profiles ?? []).find(p => p.id === profile)?.label ?? profile}`}
-      </Button>
+      </Button>}
     </>}>
       <div className="hs-modal-body">
         <div className="hs-palette-search">
@@ -1413,16 +1500,25 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
           <div className="hs-split-col">
             <div className="hs-modal-label">Session in {cwd ? base(cwd) : 'project'}</div>
             <div className="hs-session-picks">
-              <button type="button" className={`hs-session-pick${!selectedResume ? ' active' : ''}`} onClick={() => setResume('')}>
+              <button type="button" className={`hs-session-pick${!selectedResume && !unitChosen ? ' active' : ''}`} onClick={() => { setResume(''); setAsUnit(false); }}>
                 <Plus size={14}/>
                 <span className="hs-session-pick-text">
                   <strong>New session</strong>
                   <small>Start fresh</small>
                 </span>
               </button>
+              {unitsOn && <button type="button" className={`hs-session-pick${unitChosen ? ' active' : ''}`} onClick={() => { setResume(''); setAsUnit(true); }}>
+                <Users size={14}/>
+                <span className="hs-session-pick-text">
+                  <strong>{savedUnit?.label ?? 'Feature delivery'}</strong>
+                  <small>{savedUnit ? whoRuns(savedUnit) : 'Claude lead, engineers and independent review'}</small>
+                </span>
+              </button>}
+              {/* Past conversations are continued, not started: a line apart from the two that start */}
+              {unitsOn && projectResumables.length > 0 && <div className="hs-session-picks-rule" role="separator" aria-label="Past sessions"/>}
               {projectResumables.map(r => {
                 const info = formatPastLabel(r);
-                return <button key={r.id} type="button" className={`hs-session-pick${resume === r.id ? ' active' : ''}`} onClick={() => setResume(r.id)} title={info.title}>
+                return <button key={r.id} type="button" className={`hs-session-pick${resume === r.id ? ' active' : ''}`} onClick={() => { setResume(r.id); setAsUnit(false); }} title={info.title}>
                   <AgentMark profile={r.agent} size={14}/>
                   <span className="hs-session-pick-text">
                     {info.role && <span className="hs-role-pill" title="Guessed from the tools the session used, not reported by the agent">{info.role}</span>}
@@ -1438,7 +1534,11 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
             </div>
           </div>
         </div>
-        {!selectedResume && <div className="hs-modal-sec">
+        {unitChosen && <div className="hs-modal-sec">
+          <UnitLaunch folder={cwd} home={home} unavailable={unitUnavailable} isLive={listsSession} onOpenSession={openUnitSession} onLaunched={() => void refresh()}
+            onStarted={(session, current) => unitStarted(session, current, unitPane.current)}/>
+        </div>}
+        {!selectedResume && !unitChosen && <div className="hs-modal-sec">
           <div className="hs-modal-label">Harness</div>
           <div className="hs-pills" role="radiogroup" aria-label="Launch profile">
             {lookingForAgents && <p className="hs-modal-hint">Looking for agents…</p>}
@@ -1538,13 +1638,18 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
             <header className="hs-dir-head">
               <span className="hs-dir-path" title={d.path}>{shortPath(name)}</span>
               <span className="hs-dir-rule"/>
-              <RowMenu className="hs-dir-tools" label={`Start a session in ${d.path}`} title={`Start a session in ${name}`} icon={<Plus size={13}/>} disabled={!startable.length || starting}
+              <RowMenu className="hs-dir-tools" label={`Start a session in ${d.path}`} title={`Start a session in ${name}`} icon={<Plus size={13}/>} disabled={(!startable.length && !unitsOn) || starting}
                 actions={[
                   ...startable.map(p => ({ label: withChannel(p.id === 'shell' ? 'Terminal' : p.label, status?.agentChannels?.[p.id]), icon: <AgentMark profile={p.id} size={13}/>, run: () => void start(p.id, d.path, undefined, 'app', true, quickPlan(p.id)) })),
                   // Agent profiles (MCR-126 P2): the id goes to the service, which starts the session from it
                   // Only while their agent is installed (MCR-406)
                   ...(status?.agentProfiles ?? []).filter(p => startable.some(s => s.id === p.adapter)).map(p => ({ label: agentProfileLabel(p), title: agentProfileTitle(p), icon: <AgentMark profile={p.adapter} size={13}/>, run: () => void start(p.id, d.path) })),
                   ...(lookingForAgents ? [{ label: 'Looking for agents…', icon: <Search size={13}/>, run: () => {}, disabled: true }] : []),
+                  // A saved unit (MCR-670): choosing it opens the form for this folder and starts nothing. Its runs need no agent installed
+                  ...(unitsOn ? [
+                    { group: 'Units', label: `${savedUnit?.label ?? 'Feature delivery'}…`, detail: savedUnit ? whoRuns(savedUnit) : 'Claude lead, engineers and independent review', icon: <Users size={13}/>, run: () => setUnit({ view: 'launch', folder: d.path, pane: focusedPane }) },
+                    { label: 'Unit runs…', title: 'Runs, recovery and this project\'s opt-in', icon: <ListChecks size={13}/>, run: () => void openUnitRuns(d.path) },
+                  ] : []),
                 ]}/>
               {onSearch && <button type="button" className="hs-dir-start" title={`Search the history of ${name}`} aria-label={`Search the history of ${d.path}`} onClick={() => onSearch(d.path)}><Search size={12}/></button>}
               {d.pinned && !d.sessions.length && <button type="button" className="hs-dir-start" title="Remove this folder from the list" aria-label={`Remove folder ${d.path}`} onClick={() => pin(pinned.filter(x => x !== d.path))}><X size={12}/></button>}
@@ -1643,6 +1748,14 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
 
   return <div className="hs-live">
     {newAgentOverride ? newAgentOverride({ open: newAgentOpen, onClose: closeNewAgent, controller, defaultRender: defaultNewAgent }) : defaultNewAgent()}
+    {/* A unit from a folder's + or a member's row: this dialog is the app's own, whatever draws New agent */}
+    {unitsOn && unit && <Dialog open onClose={() => setUnit(null)} title={unit.view === 'launch' ? 'Start a unit' : 'Unit runs'} size="lg"
+      footer={<Button variant="ghost" size="sm" onClick={() => setUnit(null)}>Close</Button>}>
+      {unit.view === 'launch'
+        ? <UnitLaunch folder={unit.folder} home={home} unavailable={unitUnavailable} isLive={listsSession} onOpenSession={openUnitSession} onLaunched={() => void refresh()}
+          onStarted={(session, current) => unitStarted(session, current, unit.pane)}/>
+        : <UnitRuns key={`${unit.binding.project}\n${unit.binding.repository}\n${unit.run ?? ''}`} binding={unit.binding} run={unit.run} home={home} unavailable={unitUnavailable} isLive={listsSession} onOpenSession={openUnitSession} onLaunched={() => void refresh()}/>}
+    </Dialog>}
     {tools}
     <main className="hs-live-layout">
       {(() => {
