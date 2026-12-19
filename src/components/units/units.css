@@ -37,3 +37,6 @@
 .units-project { display: grid; justify-items: start; gap: var(--sp-2); padding: var(--sp-3); min-width: 0; border: 1px solid var(--line); }
 .units-project label { display: grid; gap: var(--sp-1); width: min(100%, 480px); }
 .units-project input { padding: var(--sp-2); color: var(--text); background: var(--surface-1); border: 1px solid var(--line); border-radius: var(--r-md); }
+
+.units-project .units-actions { margin-left: 0; }
+.units-project input { min-width: 0; }

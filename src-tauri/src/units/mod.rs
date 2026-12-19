@@ -126,15 +126,11 @@ fn preview(dir: &Path, text: &str) -> Result<Preview, String> {
     let (mut gaps, mut blockers) = (Vec::new(), Vec::new());
     for blocker in charter.blockers {
         match blocker {
+            charter::Blocker::Role(gap) if gap.starts_with("members.evaluator.") => {}
+            charter::Blocker::Request { member, .. } if member == "evaluator" => {}
             charter::Blocker::Role(gap) => gaps.push(gap),
             other => blockers.push(other.to_string()),
         }
-    }
-    if unit.spec.members["evaluator"].role == "evaluator-claude"
-        && !here.roles.contains_key("evaluator-claude")
-        && dir.join("roles.yaml").symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-    {
-        gaps.push("The evaluator's role evaluator-claude is not among your roles. A run starts no evaluator, so nothing is needed: automatic evaluation is unavailable.".into());
     }
     Ok(Preview::Valid {
         definition: Box::new(unit),
@@ -257,7 +253,7 @@ mod tests {
         opt_in(dir);
         let read = |text: &str| serde_json::to_value(preview(dir, text).unwrap()).unwrap();
         let first = read(FEATURE_DELIVERY);
-        assert!(first["gaps"].to_string().contains("starts no evaluator"));
+        assert_eq!(first["gaps"], serde_json::json!([]));
         let lines = first["blockers"].to_string();
         assert!(lines.contains("not opted in") && lines.contains("not approved"));
         assert!(first["skills"].as_str().unwrap().contains("engineer (implementer)"));

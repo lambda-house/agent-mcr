@@ -15,9 +15,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, path::Path, sync::Mutex};
 
+const LOCAL_LIMIT: &str = "Local task only. Read the operator's task with the unit tool, action status, field issue. Work in the assigned checkout. No Work memory, publishing, pull request, merge, release or deployment. Use only local tests. Report done after your final handoff. The lead reports the tested branch, commit and verdict and finishes last.";
+const LOCAL_SCOPE: &str = "local-repository-v1";
+
+fn local_project(repo: &str) -> String {
+    // The colon is not legal in a Work project name.
+    format!("local:{}", digest(repo.as_bytes()))
+}
+
 const LIMIT: &str = "Delivery for this run's issue only. The lead alone pushes unit branches, opens one pull request against the base and merges it with gh pr merge --merge, and only after the unit tool's check allows that head. Engineers build, test and commit on their unit branch, record the commit with the unit tool and never push. The harness starts one fresh validator per head, and the validator records its verdict with the unit tool. No release, tag, deployment, force push, issue closure or evaluation. Other owner words and permission prompts still apply. Use status for progress. Report done only at your final handoff when you are no longer needed. Units automatically ends your idle session after that turn. The lead reports done last, after it recorded the merge and processed all member handoffs. Report done again after any follow-up.";
 /// How each member uses the `unit` tool. Typed into its task, so fixed text only
-fn tool_guide(member: &str) -> &'static str {
+fn tool_guide(member: &str, local: bool) -> &'static str {
+    if local && member == "supervisor" {
+        return " Use the unit tool. Start an engineer with engineer. Once ready, request review with the tested head only, without pr. Read status for the verdict, address findings and request a new review on a new commit as needed. Leave the branch for the operator.";
+    }
     match member {
         "supervisor" => " Use the unit tool. engineer starts an engineer on its own unit branch. When an engineer has recorded a commit as ready, push its branch and open or update the pull request, then call review with that head and the pull request number: the harness starts a fresh validator. status shows verdicts and findings. followup records the issue you filed for a P3 finding. When the pull request's CI is green on the merge result of that head, call check with it. Merge only if it allows and the pull request's head is still that commit. After the merge call merged with the merge commit.",
         "engineer" => " When the build and the tests pass on a commit, call the unit tool with action ready and the full commit id, then tell the lead.",
@@ -65,6 +76,8 @@ enum Action {
 pub(crate) struct Request {
     action: Action,
     revision: String,
+    #[serde(default)]
+    local: bool,
     project: String,
     pub(crate) repository: String,
     base: String,
@@ -82,7 +95,7 @@ impl Request {
         if !value.is_object() {
             return Err("Expected a Units request".into());
         }
-        let r: Self = serde_json::from_value(value).map_err(|_| "Invalid Units request")?;
+        let mut r: Self = serde_json::from_value(value).map_err(|_| "Invalid Units request")?;
         let label = |s: &str| {
             !s.is_empty()
                 && s.trim() == s
@@ -90,9 +103,18 @@ impl Request {
                 && s.bytes().all(|b| (32..127).contains(&b))
                 && !crate::secret_shape::looks_secret(s)
         };
-        if !crate::work::project_ok(&r.project)
-            || !refs::ok(&format!("{}/w-1", r.project))
-            || ![&r.base, &r.local_build, &r.ci_environment, &r.repository]
+        if r.local {
+            let key = local_project(&r.repository);
+            if !r.project.is_empty() && r.project != key {
+                return Err("A local run cannot name a Work project".into());
+            }
+            r.project = key;
+            r.local_build = "local".into();
+            r.ci_environment = "none".into();
+        } else if !crate::work::project_ok(&r.project) || !refs::ok(&format!("{}/w-1", r.project)) {
+            return Err("Use a valid Work project".into());
+        }
+        if ![&r.base, &r.local_build, &r.ci_environment, &r.repository]
                 .iter()
                 .all(|s| label(s))
             || !Path::new(&r.repository).is_absolute()
@@ -102,7 +124,7 @@ impl Request {
                 .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
         {
             return Err(
-                "Use a Work project, absolute repository folder, Git base and plain build and environment names".into(),
+                "Use an absolute repository folder, Git base and plain build and environment names".into(),
             );
         }
         crate::worktrees::operator_request(Path::new(&r.repository), "unit-check", Some(&r.base))?;
@@ -140,6 +162,14 @@ impl Request {
     }
 
     fn reference(&self, issue: &str) -> Result<String, String> {
+        if self.local {
+            if issue.trim().is_empty() || issue.len() > 1024 || issue.chars().any(char::is_control)
+                || crate::secret_shape::looks_secret(issue) {
+                return Err("Enter a short, single-line local task without secrets".into());
+            }
+            // The description is available as data in status, never a link or terminal input.
+            return Ok("the local task".into());
+        }
         let reference = if refs::jira_key_ok(issue) {
             format!("jira:{issue}")
         } else if refs::item_ok(issue) {
@@ -172,9 +202,11 @@ impl Request {
         let action = match self.action {
             Action::Status => return None,
             Action::OptIn => "Opt this project into Feature Delivery".to_string(),
-            Action::Revoke => "Revoke approval for future launches and opt out. Members already running lose the unit tool and keep the rights they started with until you end them. If history cannot be read, block this entire Work project until verified recovery".into(),
-            Action::Recover => "Restore the exact saved history for this Work project from its local backup, keeping all runs and limits. Leave the project opted out and require new approval".into(),
+            Action::Revoke => "Revoke approval for future launches and opt out. Members already running lose the unit tool and keep the rights they started with until you end them. If history cannot be read, block this project until verified recovery".into(),
+            Action::Recover => "Restore the exact saved history for this project from its local backup, keeping all runs and limits. Leave the project opted out and require new approval".into(),
+            Action::Approve if self.local => "Approve local tasks with a lead, engineers and independent review, without publishing or merging".into(),
             Action::Approve => "Approve the saved charter: Claude members that start each other, and a lead that pushes, opens the pull request and merges".into(),
+            Action::Start if self.local => format!("Start the Claude lead for this local task?\n\n{}", self.issue.as_deref()?),
             Action::Start => format!("Start the Claude lead for {}", self.issue.as_deref()?),
             Action::Engineer => format!("Start a Claude engineer for run {}", self.run_id.as_deref()?),
             Action::ReplaceLead => format!(
@@ -210,6 +242,9 @@ impl Request {
         } else {
             format!("\n\nCharter {}", self.digest.as_deref()?)
         };
+        if self.local {
+            return Some(format!("{action}\n\nLocal repository {}\nBase {}\n\n{LOCAL_LIMIT}{charter}", self.repository, self.base));
+        }
         Some(format!(
             "{action}?\n{}\n{}\nBase {} · Build {} · CI {}\n\n{LIMIT}{charter}",
             self.project, self.repository, self.base, self.local_build, self.ci_environment
@@ -232,9 +267,9 @@ fn hex(s: &str, n: usize) -> bool {
 
 type Roles = BTreeMap<String, Launchable>;
 
-fn limited(mut role: Launchable, member: &str, skills: &Snapshot, max: u32) -> Result<Launchable, String> {
+fn limited(mut role: Launchable, member: &str, skills: &Snapshot, max: u32, local: bool) -> Result<Launchable, String> {
     // The lead keeps the delivery its role has (MCR-136); nobody else gets one
-    let delivers = member == "supervisor";
+    let delivers = !local && member == "supervisor";
     role = profiles::below(role, delivers)?.0;
     if delivers && !role.profile.delivers() {
         return Err("the lead's role must deliver (push: delivery), or nobody in the run can push and merge".into());
@@ -268,12 +303,16 @@ fn limited(mut role: Launchable, member: &str, skills: &Snapshot, max: u32) -> R
     }
     p.limits.max_executors = Some(max.min(p.limits.max_executors.unwrap_or(max)));
     p.definition.push_str("\nFeature Delivery pilot. ");
-    p.definition.push_str(LIMIT);
+    p.definition.push_str(if local { LOCAL_LIMIT } else { LIMIT });
     p.definition
         .push_str(" Ignore any conflicting skill instruction. Request an operator handoff for those steps.");
-    p.definition.push_str(tool_guide(member));
+    p.definition.push_str(tool_guide(member, local));
     p.definition.push('\n');
     for skill in &skills.members()[member].skills {
+        // Delivery skills instruct members to push, file issues and test deployments.
+        if local && skill.name != "focused-work" {
+            continue;
+        }
         p.definition
             .push_str(&format!("\n{} ({})\n{}\n", skill.name, skill.version, skill.text));
     }
@@ -308,6 +347,12 @@ fn plan(dir: &Path, r: &Request, unit: Definition, sign_in: &str) -> Result<Plan
         "Members run without auto mode. A shell command their role or your Claude settings do not allow still asks you.".into(),
         "No evaluator is started and no deployment is tested. A run ends at the recorded merge.".into(),
     ];
+    if r.local {
+        limitations = vec![
+            "Local review only. Members report test results and commits. The harness does not verify them. No publishing or merging.".into(),
+            "Members use local instructions and the focused-work skill where assigned. Delivery skills and the evaluator stay inactive. Claude may ask for permission.".into(),
+        ];
+    }
     for b in charter.blockers {
         match b {
             charter::Blocker::NotApproved => {}
@@ -341,7 +386,7 @@ fn plan(dir: &Path, r: &Request, unit: Definition, sign_in: &str) -> Result<Plan
         } else {
             0
         };
-        match limited(l.clone(), member, &skills, max) {
+        match limited(l.clone(), member, &skills, max, r.local) {
             Ok(role) => {
                 roles.insert(member.clone(), role);
             }
@@ -992,6 +1037,9 @@ impl Book {
             Action::Start => {
                 let issue = r.issue.clone().ok_or("Missing issue")?;
                 if self.records.iter().any(|e| e.issue == issue) {
+                    if r.local {
+                        return Err("This repository already has a run for that task. Use its history or describe a new task.".into());
+                    }
                     return Err("There is already a run for this issue in this project".into());
                 }
                 (runner::random_id(), issue, "supervisor")
@@ -1091,9 +1139,10 @@ impl Book {
         };
         let reference = r.reference(&issue)?;
         let head = if member == "validator" { r.head.clone() } else { None };
+        let limit = if r.local { LOCAL_LIMIT } else { LIMIT };
         let mut task = format!(
-            "Feature Delivery run {run_id}, {member}, only {reference}. Read the pinned role guide and skills. {LIMIT}{}",
-            tool_guide(member)
+            "Feature Delivery run {run_id}, {member}, only {reference}. Read the pinned role guide. {limit}{}",
+            tool_guide(member, r.local)
         );
         if r.action == Action::ReplaceLead {
             task.push_str(&format!(" Replacing lead {}. Review the earlier handoff and inspect existing engineer checkouts before assigning work.", r.target.as_deref().ok_or(STALE)?));
@@ -1117,8 +1166,10 @@ impl Book {
             crate::worktrees::operator_request(Path::new(&r.repository), &format!("unit-{session}"), Some(&r.base))?
         };
         super::plain_prompt(&task)?;
+        let links = if r.local { Vec::new() } else { vec![reference] };
+        let label = if r.local { "Local" } else { &issue };
         let request = json!({"profile":p.roles[member].profile.id,"agent":"claude","role":member,
-            "name":format!("{issue} · {member} · {}",&run_id[..8]),"task":task,"refs":[reference],
+            "name":format!("{label} · {member} · {}",&run_id[..8]),"task":task,"refs":links,
             "supervisor":up,"worktree":tree,"unitRun":run_id,"unitSession":session});
         self.pins.entry(p.charter.clone()).or_insert_with(|| {
             json!({
@@ -1170,7 +1221,9 @@ impl Harness {
     }
 
     fn check_unit_identity(&self, sign_in: &str) -> Result<(), String> {
-        if self.memory.app_connected().is_err() || self.sign_in() != sign_in {
+        // Work identities always contain a service nonce and a colon. Local
+        // approval is bound to the repository and charter, independent of login.
+        if sign_in != LOCAL_SCOPE && (self.memory.app_connected().is_err() || self.sign_in() != sign_in) {
             return Err("Connect Work memory and refresh Units under the current sign-in".into());
         }
         if runner::consent(&self.dir) != Some(true) || !features::on(&self.dir, None, features::WORK_UNITS) {
@@ -1226,6 +1279,7 @@ impl Harness {
 
     pub(super) fn check_unit_spawn(&self, req: &Value, sign_in: &str) -> Result<(), String> {
         let r = Request::parse(req["unitRequest"].clone())?;
+        let sign_in = if r.local { LOCAL_SCOPE } else { sign_in };
         let (yaml, revision) = units::load_revision(&self.dir)?;
         let current = plan(&self.dir, &r, units::parse_pilot(&yaml)?, sign_in)?;
         if revision != r.revision || !current.blockers.is_empty() || r.digest.as_ref() != Some(&current.digest) {
@@ -1253,8 +1307,9 @@ impl Harness {
         }
         let mut req = book.reserve(r, p, &self.runner_sessions()?)?;
         req["unitRequest"] = value;
+        req["unitRequest"]["project"] = json!(r.project);
         let declared = refs::Declared::of(&req, under)?;
-        if let Some((project, id)) = refs::work_item(&declared.refs[0]) {
+        if let Some((project, id)) = declared.refs.first().and_then(|key| refs::work_item(key)) {
             let item = crate::work::item(&self.memory, &json!({"project":project,"id":id,"signIn":sign_in}))?;
             if item["state"] != "ok" || item["signIn"] != *sign_in || item["item"]["id"] != id {
                 return Err("Work could not verify this item".into());
@@ -1317,8 +1372,9 @@ impl Harness {
             .get(me)
             .and_then(|t| Some((t.unit_run.clone()?, t.unit_member.clone()?, t.unit_project.clone()?)));
         let (run, member, project) = seat.ok_or("Only a member of a Feature Delivery run has this tool")?;
+        let local = project.starts_with("local:");
         let act = args["action"].as_str().ok_or("action is required")?;
-        let sign_in = refs::Declared::of(&json!({}), under)?.under;
+        let sign_in = if local { LOCAL_SCOPE.to_owned() } else { refs::Declared::of(&json!({}), under)?.under };
         self.check_unit_identity(&sign_in)?;
         let _guard = SERIAL.lock().map_err(|_| "Units state unavailable")?;
         let journal = self.unit_journal(&project)?;
@@ -1339,6 +1395,7 @@ impl Harness {
         let word = |v: &Value| v.as_str().map(str::to_owned).ok_or(GONE);
         let mut r = Request {
             action: Action::Status,
+            local,
             revision: word(&pin["revision"])?,
             project,
             repository: word(&pin["binding"]["repository"])?,
@@ -1387,6 +1444,9 @@ impl Harness {
             *r = Request::parse(value.clone())?;
             self.unit_launch(r, value, &p, book, &journal, &sign_in, under)
         };
+        if local && (matches!(act, "followup" | "check" | "merged") || args.get("pr").is_some()) {
+            return Err("Local runs stop at review. No pull request or merge is permitted.".into());
+        }
         let mut out = match (member.as_str(), act) {
             (_, "status") => json!({}),
             ("supervisor", "engineer") => {
@@ -1415,9 +1475,18 @@ impl Harness {
                 if judged.contains(&true) && judged.last() != Some(&true) {
                     return Err("This head has its verdict and a later head has one too. Review a new commit.".into());
                 }
-                book.opened(&run, me, &head, number()?)?;
-                // Kept even when the launch is refused: the pull request is at this head now
-                journal.save(&book)?;
+                if local {
+                    if !book.facts(&run).any(|f| matches!(&f.what, What::Ready { head: h } if h == &head)) {
+                        return Err("Review needs a commit recorded by an engineer as built and tested".into());
+                    }
+                    if judged.contains(&true) {
+                        return Err("This local commit already has a verdict".into());
+                    }
+                } else {
+                    book.opened(&run, me, &head, number()?)?;
+                    // Keep the new PR head even when the launch is refused.
+                    journal.save(&book)?;
+                }
                 if judged.contains(&true) {
                     json!({"validator":null,"recorded":"This head has its verdict, and the pull request is recorded at it again. That is right only if this commit is the pull request's head: a merge merges whatever it holds."})
                 } else {
@@ -1485,13 +1554,15 @@ impl Harness {
             out[key] = value.clone();
         }
         out["member"] = json!(member);
+        out["local"] = json!(local);
         out["issue"] = json!(issue);
         Ok(out)
     }
 
     pub(super) fn unit_runtime(&self, value: Value, under: &refs::Entered) -> Result<Value, String> {
         let r = Request::parse(value.clone())?;
-        let sign_in = refs::Declared::of(&json!({}), under)?.under;
+        let local = r.local;
+        let sign_in = if local { LOCAL_SCOPE.to_owned() } else { refs::Declared::of(&json!({}), under)?.under };
         self.check_unit_identity(&sign_in)?;
         let _guard = SERIAL.lock().map_err(|_| "Units state unavailable")?;
         let journal = self.unit_journal(&r.project)?;
@@ -1661,7 +1732,7 @@ mod tests {
                     .all(|d| l.profile.tools.deny.iter().any(|x| x == d)),
                 id != "supervisor"
             );
-            assert!(l.profile.definition.contains(tool_guide(id).trim()));
+            assert!(l.profile.definition.contains(tool_guide(id, false).trim()));
             assert_eq!(
                 l.profile.limits.max_executors,
                 Some(if id == "supervisor" { 3 } else { 0 })
@@ -2168,6 +2239,83 @@ mod tests {
     }
 
     /// MCR-666: after the operator's start the members go on by themselves.
+    #[cfg(unix)]
+    #[test]
+    fn local_run_without_memory_reviews_a_commit_and_never_grants_delivery() {
+        use crate::runner::lock;
+        use std::sync::Arc;
+        let base = crate::ipc::test_socket_dir("localunit");
+        std::fs::create_dir_all(&base).unwrap();
+        let temp = tempfile::tempdir_in(base).unwrap();
+        let dir = dunce::canonicalize(temp.path()).unwrap();
+        let repo = dir.join("track/repo");
+        let commit = crate::worktrees::tests::init(&repo);
+        runner::set_consent(&dir, true).unwrap();
+        std::fs::write(dir.join("features.json"), r#"{"preset":"alpha"}"#).unwrap();
+        let (spawned, server) = super::super::tests::recording_runner(
+            &dir,
+            Arc::new(Mutex::new(Vec::new())),
+            std::time::Duration::ZERO,
+            false,
+        );
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+
+        let mut req = request(&repo);
+        let call = |req: &Value| h.control(&json!({"op":"unit_runtime","request":req}));
+        assert!(call(&req).is_err());
+        req["local"] = json!(true);
+        assert!(call(&req).is_err());
+        req["project"] = json!("");
+        let status = call(&req).unwrap();
+        assert_eq!(status["blockers"], json!([]));
+        req["digest"] = status["digest"].clone();
+        for action in ["optIn", "approve"] {
+            req["action"] = json!(action);
+            call(&req).unwrap();
+        }
+        req["action"] = json!("start");
+        for bad in [" ".to_owned(), "two\nlines".to_owned(), "x".repeat(1025)] {
+            req["issue"] = json!(bad);
+            assert!(call(&req).is_err());
+        }
+        req["issue"] = json!("Correct addition and run the fixture tests");
+        let started = call(&req).unwrap();
+        let lead = started["runs"][0]["session"].as_str().unwrap();
+        let unit = |who: &str, args: Value| h.agent_tool(who, "unit", &args);
+        assert_eq!(unit(lead, json!({"action":"status"})).unwrap()["issue"], req["issue"]);
+        let made = unit(lead, json!({"action":"engineer"})).unwrap();
+        let engineer = made["started"].as_str().unwrap();
+        let review = json!({"action":"review","head":commit});
+        assert!(unit(lead, review.clone()).is_err());
+        unit(engineer, json!({"action":"ready","head":commit})).unwrap();
+        assert!(unit(lead, json!({"action":"review","head":commit,"pr":1})).is_err());
+        let validation = unit(lead, review).unwrap();
+        let validator = validation["validator"].as_str().unwrap();
+        assert!(lock(&h.store).sessions[validator].supervisor.is_none());
+        let result = unit(validator, json!({"action":"verdict","verdict":"approve"})).unwrap();
+        assert_eq!(result["rounds"][0]["head"], commit);
+        assert!(result["pullRequest"].is_null());
+        for action in ["check","merged","followup"] {
+            assert!(unit(lead,json!({"action":action,"head":commit})).is_err());
+        }
+        assert_eq!(lock(&spawned).len(), 3);
+        for row in lock(&spawned).iter() {
+            let tracked = lock(&h.store).sessions[row["id"].as_str().unwrap()].clone();
+            let pin = profiles::pinned(&dir, &tracked.agent_profile.unwrap()).unwrap();
+            assert!(!pin.profile.delivers());
+            assert!(pin.profile.definition.contains(LOCAL_LIMIT));
+            assert!(!pin.profile.definition.contains("Route every change through a pull request"));
+            let argv = row["argv"].to_string();
+            assert!(argv.contains("'Bash(git push:*)' 'Bash(gh pr merge:*)'"));
+            assert!(!argv.contains("mcp__mcr-memory"));
+        }
+        req["action"] = json!("revoke");
+        call(&req).unwrap();
+        assert!(unit(lead,json!({"action":"status"})).is_err());
+        super::super::tests::stop_test_runner(&dir, server);
+    }
+
     #[cfg(unix)]
     #[test]
     fn members_deliver_with_the_unit_tool() {
