@@ -2489,7 +2489,8 @@ mod tests {
     fn a_units_repository_needs_the_folders_own_grant() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = dunce::canonicalize(tmp.path()).unwrap();
-        let (repo, inside, other) = (dir.join("repo"), dir.join("repo/inside"), dir.join("other"));
+        // Joined part by part: on Windows "repo/inside" is not the folder's canonical name
+        let (repo, inside, other) = (dir.join("repo"), dir.join("repo").join("inside"), dir.join("other"));
         std::fs::create_dir_all(&inside).unwrap();
         std::fs::create_dir_all(&other).unwrap();
         let access = crate::AccessState { access: Default::default(), file: None };
