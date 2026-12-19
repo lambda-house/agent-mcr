@@ -15,6 +15,8 @@ export interface UnitLaunchProps {
   unavailable?: Unavailable;
   /** The lead a start confirmed. `current` is false when the form was closed before the answer came: change no focus then. */
   onStarted: (session: string, current: boolean) => void;
+  /** A start that failed after the form was closed: it may have left a launch to check, and no form is there to say so */
+  onUnconfirmed?: (message: string) => void;
   /** For the runs of this binding, shown in place of the form: see `UnitRuns` */
   isLive: (session: string) => boolean;
   onOpenSession: (session: string) => void;
@@ -30,7 +32,7 @@ const STEP: Record<Step, string> = { status: 'Check project', optIn: 'Opt in…'
  * step. What is typed here lives in this component only: it is sent once, with Start unit…,
  * and is kept nowhere else.
  */
-export default function UnitLaunch({ folder, home = '', unavailable: why, onStarted, isLive, onOpenSession, onLaunched }: UnitLaunchProps) {
+export default function UnitLaunch({ folder, home = '', unavailable: why, onStarted, onUnconfirmed, isLive, onOpenSession, onLaunched }: UnitLaunchProps) {
   const id = useId();
   const [binding, setBinding] = useState<Binding>(() => localBinding(folder));
   const [task, setTask] = useState('');
@@ -49,8 +51,10 @@ export default function UnitLaunch({ folder, home = '', unavailable: why, onStar
   // Read at the click, not at the render: two clicks in one frame send one request
   const sending = useRef(false);
   const baseTouched = useRef(false);
-  const callbacks = useRef({ onStarted });
-  callbacks.current = { onStarted };
+  const callbacks = useRef({ onStarted, onUnconfirmed, onLaunched });
+  callbacks.current = { onStarted, onUnconfirmed, onLaunched };
+  const open = useRef(true);
+  const taskField = useRef<HTMLInputElement>(null);
   const shown = useRef(binding);
   shown.current = binding;
 
@@ -66,7 +70,13 @@ export default function UnitLaunch({ folder, home = '', unavailable: why, onStar
     );
   };
   // The saved revision, read when the form opens: never what an editor holds unsaved
-  useEffect(() => { load(); return () => { epoch.current++; reads.current++; }; }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    open.current = true;
+    load();
+    // A dialog that opens with this form gives its first control the focus in its own effect, after this one: the task takes it back
+    queueMicrotask(() => { if (open.current) taskField.current?.focus(); });
+    return () => { open.current = false; epoch.current++; reads.current++; };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
   // Another folder from the host, or a change in what may start, asks for a new check. The task stays.
   const first = useRef(true);
   useEffect(() => {
@@ -82,8 +92,8 @@ export default function UnitLaunch({ folder, home = '', unavailable: why, onStar
     repositoryContexts(binding.repository).then(
       ([known]) => {
         const b = shown.current;
-        // As a typed base would: whatever was checked under the other base is asked again
-        if (current && known && !baseTouched.current && b.local && b.repository === known.repository && b.base !== known.base) rebind({ base: known.base });
+        // As a typed base would: whatever was checked under the other base is asked again. Never under a request in flight
+        if (current && known && !sending.current && !baseTouched.current && b.local && b.repository === known.repository && b.base !== known.base) rebind({ base: known.base });
       },
       () => { /* No history, or a folder the app has not been given: the check says which */ },
     );
@@ -92,6 +102,9 @@ export default function UnitLaunch({ folder, home = '', unavailable: why, onStar
 
   const blocked = !!status?.blockers.length;
   const step: Step = !status || blocked ? 'status' : !status.optedIn ? 'optIn' : !status.approved ? 'approve' : 'start';
+  // A run this project already holds for the task as typed: a start whose answer was lost shows up here at the next check.
+  // The service refuses the same task twice; the form says where it runs and asks for no second start
+  const held = task.trim() ? status?.runs.filter(r => r.member === 'supervisor' && r.issue === task.trim()).pop() : undefined;
   const perform = async (action: Step) => {
     if (sending.current || !saved) return;
     sending.current = true;
@@ -101,7 +114,10 @@ export default function UnitLaunch({ folder, home = '', unavailable: why, onStar
     try {
       const next = await unitRuntime({ action, binding, revision: saved.revision, digest: status?.digest, issue: task });
       // A confirmed start is a fact whoever still looks: the list shows it, and only this form's own request moves the focus
-      if (action === 'start' && 'started' in next && next.started) callbacks.current.onStarted(next.started.session, here());
+      if (action === 'start') {
+        if ('started' in next && next.started) callbacks.current.onStarted(next.started.session, here());
+        else if (!here()) callbacks.current.onLaunched();
+      }
       if (!here()) return;
       if (next.revision !== saved.revision) {
         // The preset was saved again meanwhile: nothing of the old answer is acted on
@@ -120,12 +136,15 @@ export default function UnitLaunch({ folder, home = '', unavailable: why, onStar
         }
       }
     } catch (reason) {
-      if (!here()) return;
       // A no in the app's dialog changes nothing: the checked status and the task stay
-      if (cancelled(reason)) { setNotice('Cancelled. Nothing was changed.'); return; }
+      if (cancelled(reason)) { if (here()) setNotice('Cancelled. Nothing was changed.'); return; }
+      const said = action === 'start' ? `${String(reason)} Nothing is started twice: check the project, and open Unit runs if a launch is unconfirmed.` : String(reason);
+      // A start that failed may have left a launch to check: that is said whatever changed meanwhile, to the host once the form is closed
+      if (action === 'start' && !open.current) { callbacks.current.onUnconfirmed?.(said); return; }
+      if (action !== 'start' && !here()) return;
       // Anything else needs a fresh check before the next step, and a start is never sent again by itself
       setStatus(undefined); setRecovery(undefined);
-      setError(action === 'start' ? `${String(reason)} Nothing is started twice: check the project, and open Unit runs if a launch is unconfirmed.` : String(reason));
+      setError(said);
       load();
     } finally {
       sending.current = false;
@@ -144,7 +163,7 @@ export default function UnitLaunch({ folder, home = '', unavailable: why, onStar
 
   const busy = pending !== null;
   const gaps = saved ? roleGaps(saved) : [];
-  const able = !unavailable && !!saved && bound(binding) && !busy && (step !== 'start' || !!task.trim());
+  const able = !unavailable && !!saved && bound(binding) && !busy && (step !== 'start' || (!!task.trim() && !held));
   return <>
     {runs && <div className="units-launch-runs">
       {/* What was done there may have changed the project: the form checks it again */}
@@ -171,7 +190,7 @@ export default function UnitLaunch({ folder, home = '', unavailable: why, onStar
       ])}
       <label htmlFor={`${id}-task`}>{binding.local ? 'Task' : 'Backlog issue'}</label>
       {/* Editable at every step: a check, a no or a refusal never takes the text away */}
-      <input id={`${id}-task`} value={task} maxLength={1024} autoFocus
+      <input id={`${id}-task`} ref={taskField} value={task} maxLength={1024} autoFocus
         placeholder={binding.local ? 'Describe the change and how to test it' : 'Jira key or Work item'} onChange={e => setTask(e.target.value)}/>
     </div>
     {saved && <p className="units-launch-line" title={saved.members.map(m => `${m.id}: ${m.role}`).join(' · ')}>{lineUp(saved)}</p>}
@@ -186,6 +205,8 @@ export default function UnitLaunch({ folder, home = '', unavailable: why, onStar
       {status.blockers.map(line => <p key={line} className="units-gap">{line}</p>)}
       {status.limitations.map(line => <p key={line} className="units-hint">{line}</p>)}
     </>}
+    {held && <p className="units-gap" role="status">Run {held.runId.slice(0, 8)} already holds this task{held.confirmed ? '' : ', and its launch is unconfirmed'}. Describe a new task, or open Unit runs for this one.
+      {held.confirmed && isLive(held.session) && <> <Button size="xs" onClick={() => onOpenSession(held.session)}>Show its lead</Button></>}</p>}
     {recovery && <p className="units-gap">This project's opt-in is revoked and its history waits for a verified restore. Open Unit runs to restore it.</p>}
     {notice && <p role="status">{notice}</p>}
     {busy && pending !== 'choose' && <p role="status">Waiting for the runtime…</p>}
@@ -193,7 +214,7 @@ export default function UnitLaunch({ folder, home = '', unavailable: why, onStar
     <div className="units-launch-actions">
       <Button size="sm" disabled={!bound(binding) || busy || !saved} title="Runs, recovery and this project's opt-in" onClick={() => setRuns(binding)}>Unit runs…</Button>
       <Button type="submit" variant="primary" size="sm" disabled={!able}
-        title={step === 'start' && !task.trim() ? 'Enter the task first' : step === 'status' && blocked ? 'Check again once the blockers are cleared' : undefined}>{STEP[step]}</Button>
+        title={step === 'start' && !task.trim() ? 'Enter the task first' : step === 'start' && held ? 'This task already has a run' : step === 'status' && blocked ? 'Check again once the blockers are cleared' : undefined}>{STEP[step]}</Button>
     </div>
   </form>
   </>;

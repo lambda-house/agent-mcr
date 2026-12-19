@@ -284,3 +284,25 @@ it('asks for a Work project explicitly when a folder alone is known', async () =
   const fields = [...host.querySelectorAll('label')].map(l => l.textContent);
   expect(fields).toEqual(['Work project', 'Base branch', 'Local build', 'CI environment']);
 });
+
+it('reads the saved unit again after a refusal, so the next check names the revision saved now', async () => {
+  result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, digest: status.charter }] };
+  await show();
+  // Saved again elsewhere: the service refuses the old revision, and never answers under the new one
+  revision = 'newer';
+  vi.mocked(invoke).mockImplementationOnce(async () => { throw 'The project, preset, sign-in or roles changed. Review the current charter again.'; });
+  await click('Start engineer…');
+  expect(host.querySelector('[role=alert]')!.textContent).toContain('The project, preset, sign-in or roles changed.');
+  expect(host.querySelector('.units-run')).toBeNull();
+  expect(onLaunched).not.toHaveBeenCalled();
+  result = { ...status, revision: 'newer', optedIn: true, approved: true, runs: [{ ...lead, digest: status.charter }] };
+  await click('Check project');
+  expect(last()).toEqual(expect.objectContaining({ action: 'status', revision: 'newer' }));
+  expect(host.querySelector('[role=alert]')).toBeNull();
+  expect(host.querySelector('.units-run')).not.toBeNull();
+  // Revoking stays possible after a refusal, under the revision saved now
+  vi.mocked(invoke).mockImplementationOnce(async () => { throw 'History cannot be read'; });
+  await click('Check project');
+  await click('Revoke opt-in…');
+  expect(last()).toEqual(expect.objectContaining({ action: 'revoke', revision: 'newer' }));
+});

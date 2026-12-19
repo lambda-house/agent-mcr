@@ -76,6 +76,8 @@ export default function UnitRuns({ binding: given, run: asked, home = '', unavai
       if (cancelled(reason)) { setNotice('Cancelled. Nothing was changed.'); return; }
       // A fresh check comes before anything else is tried: no launch is asked for twice
       setStatus(undefined); setError(String(reason));
+      // The refusal may be for a preset saved again meanwhile: the next request names the revision saved now
+      loadSavedUnit().then(read => { if (here()) setSaved(read); }, () => { /* The next check reads it and says why */ });
     } finally { sending.current = false; setPending(false); }
   };
   // Opening this is the request to see the runs: the check asks nothing of the person

@@ -3179,6 +3179,8 @@ describe('a unit from + (MCR-670)', () => {
   let label: string;
   let revision: string;
   let contexts: unknown[];
+  /** What the service says to `unit_context`: at once unless a test holds it */
+  let context: (args: Record<string, unknown>) => unknown;
   let answer: (request: Record<string, unknown>) => unknown;
   const requests = () => sent.filter(([command]) => command === 'unit_runtime').map(([, args]) => args.request as Record<string, unknown>);
   const unitCommands = () => sent.map(([command]) => command).filter(command => command.startsWith('unit'));
@@ -3214,13 +3216,14 @@ describe('a unit from + (MCR-670)', () => {
   beforeEach(async () => {
     const { definition } = await import('./units/fixture');
     sent = []; label = 'Feature delivery'; revision = 'r'; contexts = [];
+    context = () => ({ contexts });
     answer = request => ({ status: checked, optIn: { ...checked, optedIn: true }, approve: ready, start: started } as Record<string, unknown>)[request.action as string];
     mockIPC((command, args) => {
       sent.push([command, args as Record<string, unknown>]);
       switch (command) {
         case 'units_load': return { shipped: 'yaml', yaml: 'yaml', revision, runtime: true };
         case 'units_preview': return { definition: { ...definition, spec: { ...definition.spec, label } }, gaps: [] };
-        case 'unit_context': return { contexts };
+        case 'unit_context': return context(args as Record<string, unknown>);
         case 'unit_runtime': return answer((args as { request: Record<string, unknown> }).request);
         default: throw new Error(command);
       }
@@ -3522,5 +3525,154 @@ describe('a unit from + (MCR-670)', () => {
     await act(async () => item('View unit run')!.click()); await flush();
     expect(host.textContent).toContain('The service holds no unit run for this session.');
     expect(document.querySelector('.units-runs')).toBeNull();
+  });
+
+  const close = () => act(async () => [...document.querySelectorAll('button')].find(b => b.textContent === 'Close')!.click());
+  const here = { local: true, project: '', repository: '/work/repo', base: 'main', localBuild: 'local', ciEnvironment: 'none' };
+
+  it('a late answer for a folder\'s runs opens nothing over the form opened meanwhile, and the task stays', async () => {
+    const wait = held<unknown>();
+    context = () => wait.promise;
+    await show();
+    await plus();
+    await act(async () => item('Unit runs…')!.click()); await flush();
+    // The click shows at once: the service is asked, and the dialog says so
+    expect(document.querySelector('[role="dialog"]')!.textContent).toContain('Asking the service for these runs…');
+    expect(requests()).toEqual([]);
+    await close();
+    context = () => ({ contexts });
+    await plus();
+    await act(async () => item('Feature delivery…')!.click()); await flush();
+    await type(TASK);
+    await act(async () => wait.give({ contexts: [{ ...here, base: 'develop' }] })); await flush();
+    expect(document.querySelector('.units-runs')).toBeNull();
+    expect(taskField().value).toBe(TASK);
+    expect(requests()).toEqual([]);
+  });
+
+  it('a late answer for a folder\'s runs opens nothing after the dialog was closed, and one in time opens the runs', async () => {
+    const wait = held<unknown>();
+    context = () => wait.promise;
+    await show();
+    await plus();
+    await act(async () => item('Unit runs…')!.click()); await flush();
+    await close();
+    await act(async () => wait.give({ contexts: [here] })); await flush();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(requests()).toEqual([]);
+    // Asked again and answered while it waits: the runs, under the base the service holds
+    const again = held<unknown>();
+    context = () => again.promise;
+    await plus();
+    await act(async () => item('Unit runs…')!.click()); await flush();
+    await act(async () => again.give({ contexts: [{ ...here, base: 'develop' }] })); await flush();
+    expect(document.querySelector('.units-runs')).not.toBeNull();
+    expect(requests()).toEqual([expect.objectContaining({ action: 'status', repository: '/work/repo', base: 'develop' })]);
+  });
+
+  it('shows the run that was asked for last, whichever answer comes last', async () => {
+    const validator: Hosted = { ...lead, id: 'val-1', title: 'Checking the commit', meta: { label: 'Claude Code', profile: 'claude', unitRun: 'run-zzzzzz-2', unitMember: 'validator' } };
+    vi.mocked(harnessApi.list).mockResolvedValue([running, lead, validator]);
+    const waits: Record<string, ReturnType<typeof held<unknown>>> = { 'val-1': held<unknown>(), 'lead-1': held<unknown>() };
+    context = args => waits[args.session as string].promise;
+    answer = request => ({ ...ready, runs: [
+      { confirmed: true, runId: 'run-abcdef-1', member: 'supervisor', session: 'lead-1', issue: 'First task' },
+      { confirmed: true, runId: 'run-zzzzzz-2', member: 'supervisor', session: 'lead-2', issue: 'Second task' },
+      { confirmed: true, runId: 'run-zzzzzz-2', member: 'validator', session: 'val-1', issue: 'Second task' }], _for: request.repository });
+    await show();
+    await act(async () => button('Actions for Checking the commit').click());
+    await act(async () => item('View unit run')!.click()); await flush();
+    await close();
+    await act(async () => button('Actions for Unit lead').click());
+    await act(async () => item('View unit run')!.click()); await flush();
+    await act(async () => waits['lead-1'].give({ contexts: [{ ...here, runId: 'run-abcdef-1', member: 'supervisor' }] })); await flush();
+    expect(document.querySelector('.units-run')!.getAttribute('aria-label')).toBe('Run run-abcd');
+    // The first row's answer comes last, and fails: neither its run nor its error takes the place of what is shown
+    await act(async () => waits['val-1'].refuse('The service did not answer')); await flush();
+    expect([...document.querySelectorAll('.units-run')].map(r => r.getAttribute('aria-label'))).toEqual(['Run run-abcd']);
+    expect(host.textContent).not.toContain('The service did not answer');
+  });
+
+  it('turned off, closes the unit\'s dialog for good: it does not come back when the feature is on again', async () => {
+    const wait = held<unknown>();
+    await show();
+    await plus();
+    await act(async () => item('Feature delivery…')!.click()); await flush();
+    expect(form()).not.toBeNull();
+    await act(async () => units(false)); await flush();
+    expect(form()).toBeNull();
+    await act(async () => units(true)); await flush();
+    expect(form()).toBeNull();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    // Nor does an answer that was asked for before it was turned off
+    context = () => wait.promise;
+    await plus();
+    await act(async () => item('Unit runs…')!.click()); await flush();
+    await act(async () => units(false)); await flush();
+    await act(async () => units(true)); await flush();
+    await act(async () => wait.give({ contexts: [here] })); await flush();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(requests()).toEqual([]);
+  });
+
+  it('puts the keyboard in the task when a folder\'s + opens the form', async () => {
+    await show();
+    await plus();
+    await act(async () => item('Feature delivery…')!.click()); await flush();
+    expect(document.activeElement).toBe(taskField());
+  });
+
+  it('says in Live that a start failed after its dialog was closed, and reads the list for what it left', async () => {
+    const wait = held<unknown>();
+    answer = request => request.action === 'start' ? wait.promise : ready;
+    await show();
+    await plus();
+    await act(async () => item('Feature delivery…')!.click()); await flush();
+    await type(TASK);
+    await step('Check project');
+    await act(async () => primary().click());
+    await close();
+    const lists = vi.mocked(harnessApi.listSince).mock.calls.length;
+    await act(async () => wait.refuse('The runner did not answer. Unit launch unconfirmed. Check Live for lead-1 before proceeding.')); await flush();
+    // It stays through the list reads that follow, until the person dismisses it
+    const said = () => [...host.querySelectorAll('[role="alert"]')].find(a => a.textContent?.includes('Unit launch unconfirmed. Check Live for lead-1 before proceeding. Nothing is started twice'));
+    expect(said()).toBeDefined();
+    expect(vi.mocked(harnessApi.listSince).mock.calls.length).toBeGreaterThan(lists);
+    await act(async () => [...said()!.querySelectorAll('button')].find(b => b.textContent === 'Dismiss')!.click());
+    expect(said()).toBeUndefined();
+    expect(requests().filter(r => r.action === 'start')).toHaveLength(1);
+    expect(harnessApi.spawn).not.toHaveBeenCalled();
+    expect(host.textContent).not.toContain('export button');
+  });
+
+  it('leaves the other panes alone when the pane that asked is closed before the lead is listed', async () => {
+    const shell: Hosted = { ...ended, id: 's1', started: 3, exit: null, title: 'Second shell' };
+    vi.mocked(harnessApi.list).mockResolvedValue([shell, running]);
+    const row = (name: string) => [...host.querySelectorAll('.hs-item')].find(b => b.textContent?.includes(name)) as HTMLButtonElement;
+    await show();
+    await act(async () => row('Fixing tests').click()); await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>('.hs-list button[aria-label$="pane menu"]')!.click());
+    await act(async () => [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(b => b.textContent === 'Split Right')!.click()); await flush();
+    // The new, empty pane asks for the unit
+    const [, empty, kept] = leaves(useSessionsLayout.getState().layouts.live);
+    expect(shown()).toEqual(['r1']);
+    act(() => useSessionsLayout.getState().focus('live', empty.id));
+    const wait = held<unknown>();
+    answer = request => request.action === 'start' ? wait.promise : ready;
+    await plus();
+    await act(async () => item('Feature delivery…')!.click()); await flush();
+    await type(TASK);
+    await step('Check project');
+    await act(async () => primary().click());
+    // …and is closed while the confirmation is open
+    await act(async () => host.querySelector<HTMLButtonElement>('.hs-pane-title--empty button[aria-label$="pane menu"]')!.click());
+    await act(async () => [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(b => b.textContent === 'Close Pane')!.click()); await flush();
+    expect(shown()).toEqual(['r1']);
+    vi.mocked(harnessApi.list).mockResolvedValue([shell, running, lead]);
+    await act(async () => wait.give(started)); await flush(); await flush();
+    // The lead is in the list; the pane the person kept shows what it showed
+    expect(host.textContent).toContain('Unit lead');
+    expect(shown()).toEqual(['r1']);
+    expect(leaves(useSessionsLayout.getState().layouts.live).map(l => l.id)).toContain(kept.id);
   });
 });

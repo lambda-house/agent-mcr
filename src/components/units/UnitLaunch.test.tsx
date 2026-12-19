@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act } from 'react';
+import { act, useEffect, useRef, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
@@ -20,6 +20,7 @@ let contexts: unknown[];
 const onStarted = vi.fn();
 const onOpenSession = vi.fn();
 const onLaunched = vi.fn();
+const onUnconfirmed = vi.fn();
 const status: Status = { revision: 'r', digest: 'abc', charter: 'abc', optedIn: false, approved: false, blockers: [], limitations: ['Local only'], runs: [] };
 const ready: Status = { ...status, optedIn: true, approved: true };
 
@@ -36,7 +37,7 @@ const primary = () => host.querySelector<HTMLButtonElement>('button[type=submit]
 const asked = () => vi.mocked(invoke).mock.calls.filter(([command]) => command === 'unit_runtime').map(([, args]) => (args as { request: Record<string, unknown> }).request);
 const commands = () => vi.mocked(invoke).mock.calls.map(([command]) => command);
 const show = (props: Partial<Parameters<typeof UnitLaunch>[0]> = {}) => act(async () => root.render(
-  <UnitLaunch folder="/repo" home="/home/me" isLive={() => true} onStarted={onStarted} onOpenSession={onOpenSession} onLaunched={onLaunched} {...props}/>));
+  <UnitLaunch folder="/repo" home="/home/me" isLive={() => true} onStarted={onStarted} onOpenSession={onOpenSession} onLaunched={onLaunched} onUnconfirmed={onUnconfirmed} {...props}/>));
 /** An answer the test gives when it chooses */
 function held<T>() {
   let give!: (value: T) => void;
@@ -49,7 +50,7 @@ beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   host = document.createElement('div'); document.body.append(host); root = createRoot(host);
   result = status; revision = 'r'; gaps = []; contexts = [];
-  onStarted.mockReset(); onOpenSession.mockReset(); onLaunched.mockReset();
+  onStarted.mockReset(); onOpenSession.mockReset(); onLaunched.mockReset(); onUnconfirmed.mockReset();
   vi.mocked(pickDirectory).mockReset().mockResolvedValue('/picked');
   vi.mocked(invoke).mockReset().mockImplementation(async command => {
     switch (command) {
@@ -341,4 +342,140 @@ it('offers a retry when the saved unit cannot be read, and sends no request with
   expect(host.querySelector('[role=alert]')).toBeNull();
   expect(primary().disabled).toBe(false);
   expect(asked()).toEqual([]);
+});
+
+// What the service says to a revision saved over (`unit_runtime.rs`, STALE): a refusal, never an answer under the new one
+const STALE = 'The project, preset, sign-in or roles changed. Review the current charter again.';
+
+it('reads the saved unit again when the service refuses the revision it was asked with', async () => {
+  await show();
+  await type('Task', 'Fix addition');
+  revision = 'newer';
+  vi.mocked(invoke).mockImplementationOnce(async () => { throw STALE; });
+  await click('Check project');
+  expect(host.querySelector('[role=alert]')!.textContent).toContain(STALE);
+  expect(host.textContent).toContain('Saved unit newer;');
+  result = { ...ready, revision: 'newer' };
+  await click('Check project');
+  expect(asked().map(r => r.revision)).toEqual(['r', 'newer']);
+  expect(primary().textContent).toBe('Start unit…');
+  expect(field('Task').value).toBe('Fix addition');
+});
+
+it('names the run that already holds the task after a lost answer, and asks for no second start', async () => {
+  const live = vi.fn(() => true);
+  await show({ isLive: live });
+  result = ready;
+  await click('Check project');
+  await type('Task', 'Fix addition');
+  // The start reached the service; its answer did not reach the form
+  vi.mocked(invoke).mockRejectedValueOnce('The service did not answer');
+  await click('Start unit…');
+  result = { ...ready, runs: [{ confirmed: true, runId: 'run-12345678', digest: 'abc', issue: 'Fix addition', member: 'supervisor', session: 'lead-1', head: null }] };
+  await click('Check project');
+  expect(host.textContent).toContain('Run run-1234 already holds this task. Describe a new task, or open Unit runs for this one.');
+  expect(primary().textContent).toBe('Start unit…');
+  expect(primary().disabled).toBe(true);
+  expect(primary().title).toBe('This task already has a run');
+  await act(async () => primary().form!.requestSubmit());
+  expect(asked().filter(r => r.action === 'start')).toHaveLength(1);
+  // Its lead is the one the service recorded, and is shown on a click only
+  expect(onStarted).not.toHaveBeenCalled();
+  await click('Show its lead');
+  expect(onOpenSession).toHaveBeenCalledWith('lead-1');
+  // Another task is another run
+  await type('Task', 'Fix subtraction');
+  expect(host.textContent).not.toContain('already holds this task');
+  expect(primary().disabled).toBe(false);
+});
+
+it('says an unconfirmed launch of the same task is unconfirmed, and links to no session', async () => {
+  await show();
+  result = { ...ready, runs: [{ confirmed: false, runId: 'run-12345678', digest: 'abc', issue: 'Fix addition', member: 'supervisor', session: 'lead-1', head: null }] };
+  await click('Check project');
+  await type('Task', '  Fix addition ');
+  expect(host.textContent).toContain('Run run-1234 already holds this task, and its launch is unconfirmed.');
+  expect(button('Show its lead')).toBeUndefined();
+  expect(primary().disabled).toBe(true);
+});
+
+it('tells the host of a start that failed after the form closed', async () => {
+  await show();
+  result = ready;
+  await click('Check project');
+  await type('Task', 'Fix addition');
+  const answer = held<Status>();
+  vi.mocked(invoke).mockImplementationOnce(() => answer.promise);
+  await act(async () => { primary().click(); });
+  await act(async () => root.unmount());
+  await act(async () => answer.refuse('The runner did not answer. Unit launch unconfirmed. Check Live for lead-1 before proceeding.'));
+  expect(onUnconfirmed).toHaveBeenCalledTimes(1);
+  expect(onUnconfirmed.mock.calls[0][0]).toContain('Unit launch unconfirmed. Check Live for lead-1 before proceeding. Nothing is started twice');
+  expect(onStarted).not.toHaveBeenCalled();
+  root = createRoot(host);
+});
+
+it('tells the host nothing of a no or of a failed check after the form closed', async () => {
+  for (const [label, reason] of [['Start unit…', 'Cancelled'], ['Check project', 'The service did not answer']] as const) {
+    await show();
+    result = ready;
+    if (label === 'Start unit…') { await click('Check project'); await type('Task', 'Fix addition'); }
+    const answer = held<Status>();
+    vi.mocked(invoke).mockImplementationOnce(() => answer.promise);
+    await act(async () => { button(label)!.click(); });
+    await act(async () => root.unmount());
+    await act(async () => answer.refuse(reason));
+    root = createRoot(host);
+  }
+  expect(onUnconfirmed).not.toHaveBeenCalled();
+});
+
+it('shows a start that failed while the base was being changed: the failure is a fact about the launch', async () => {
+  await show();
+  result = ready;
+  await click('Check project');
+  await type('Task', 'Fix addition');
+  const answer = held<Status>();
+  vi.mocked(invoke).mockImplementationOnce(() => answer.promise);
+  await act(async () => { primary().click(); });
+  // Another folder from the host while the confirmation is open
+  await show({ folder: '/other' });
+  await act(async () => answer.refuse('Unit launch unconfirmed. Check Live for lead-1 before proceeding.'));
+  expect(host.querySelector('[role=alert]')!.textContent).toContain('Unit launch unconfirmed.');
+  expect(onUnconfirmed).not.toHaveBeenCalled();
+  expect(field('Task').value).toBe('Fix addition');
+  expect(primary().textContent).toBe('Check project');
+});
+
+it('gives the task the keyboard when it opens, after the dialog around it took the focus for its first control', async () => {
+  // As `Dialog` does: its effect runs after the form's and focuses the first control it holds
+  function Around({ children }: { children: ReactNode }) {
+    const first = useRef<HTMLButtonElement>(null);
+    useEffect(() => { first.current!.focus(); }, []);
+    return <><button ref={first}>Close dialog</button>{children}</>;
+  }
+  await act(async () => root.render(
+    <Around><UnitLaunch folder="/repo" isLive={() => true} onStarted={onStarted} onOpenSession={onOpenSession} onLaunched={onLaunched}/></Around>));
+  expect(document.activeElement).toBe(field('Task'));
+});
+
+it('does not take the base of earlier runs under a request in flight', async () => {
+  const known = held<{ contexts: unknown[] }>();
+  const answer = held<Status>();
+  vi.mocked(invoke).mockImplementation(async (command) => {
+    switch (command) {
+      case 'units_load': return { shipped, yaml: shipped, revision, runtime: true };
+      case 'units_preview': return { definition, gaps };
+      case 'unit_context': return known.promise;
+      case 'unit_runtime': return answer.promise;
+      default: throw new Error(command);
+    }
+  });
+  await show();
+  await act(async () => { primary().click(); });
+  await act(async () => known.give({ contexts: [{ local: true, project: '', repository: '/repo', base: 'develop', localBuild: 'local', ciEnvironment: 'none' }] }));
+  await act(async () => answer.give(ready));
+  // The check that was asked is the one that is shown: under the base it named
+  expect(field('Base').value).toBe('main');
+  expect(host.querySelector('.units-launch-state')).not.toBeNull();
 });
