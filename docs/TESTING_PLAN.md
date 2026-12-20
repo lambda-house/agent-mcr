@@ -82,6 +82,7 @@ Use a narrow split layout and both themes. Seed conversations with tool calls, l
 | A17 | Switch Conversation and Terminal using title controls (MCR-530). | Controls precede Changes, Memory and Profile. Terminal content and immediate keyboard input survive. |
 | A18 | Narrow both columns, hover the truncated name, open the menu and tab through the title. | Icons fit, tooltip shows the full name, menu stays anchored and focus is visible in both themes. |
 | A19 | In a disposable selected Claude or Codex transcript, append a complete message record under 256 bytes. Once indexed, replace its text in place with equal-length text and restore the modification time before polling (MCR-500). | Live resets the cursor and shows the new message once. Another poll without changes keeps the revision. |
+| A20 | In Settings → Links add a Jira site, a GitHub and a GitLab folder with Add a link, one from a running session (MCR-675). Type a key another site has and a folder already set. Edit a row, remove one and undo. With the app closed, write a file that names one key and one folder twice, then mend both from the page. | The table shows by kind what an agent writes and what it opens, and a terminal links exactly those. The dialog names the conflict and offers the other entry. Escape closes the dialog only. The file's rows are shown marked, and links work once the last one is mended. Both themes, a narrow window. |
 
 ## B · Launch, review and cleanup
 

@@ -12124,7 +12124,14 @@ impl Harness {
                 }
                 Ok(match Settings::read(&self.dir) {
                     Ok(settings) => json!({ "settings": settings }),
-                    Err(crate::inference::Unreadable::Invalid(error)) => json!({ "settings": Settings::default(), "error": error }),
+                    // Nothing is set by a file that is not valid; what it holds goes to the page beside that, to be mended there (MCR-675)
+                    Err(crate::inference::Unreadable::Invalid(error)) => {
+                        let mut answer = json!({ "settings": Settings::default(), "error": error });
+                        if let Some(found) = Settings::found(&self.dir) {
+                            answer["found"] = json!(found);
+                        }
+                        answer
+                    }
                     Err(crate::inference::Unreadable::Io(error)) => return Err(error),
                 })
             }
@@ -15539,6 +15546,15 @@ mod tests {
         let broken = h.control(&read).unwrap();
         assert!(broken["error"].as_str().unwrap().contains("not valid"));
         assert_eq!(broken["settings"], json!({"jira": [], "repos": []}));
+        assert!(whoami("lead").get("references").is_none());
+        assert!(broken.get("found").is_none());
+        // One that reads as a setting and is refused: still nothing set, and the page is given what it holds
+        let twice = json!({"jira": [{"site": "https://teob.atlassian.net", "projects": ["MCR"]}, {"site": "https://other.example", "projects": ["MCR"]}], "repos": []});
+        std::fs::write(&file, twice.to_string()).unwrap();
+        let refused = h.control(&read).unwrap();
+        assert!(refused["error"].as_str().unwrap().contains("named twice"));
+        assert_eq!(refused["settings"], json!({"jira": [], "repos": []}));
+        assert_eq!(refused["found"], twice);
         assert!(whoami("lead").get("references").is_none());
         // One that cannot be read (a link here) is an error, never written over, and a session is told nothing
         let real = dir.join("elsewhere.json");

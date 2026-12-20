@@ -1,62 +1,59 @@
 import { useIncidentState } from '../utils/incidents';
 import { useEffect, useState } from 'react';
-import { Button, SettingRow } from '@lambda-house/ui';
+import { Pencil, Plus } from 'lucide-react';
+import { Button } from '@lambda-house/ui';
 import { SettingsSection } from '@lambda-house/workbench';
-import { harnessApi, shortPath, type Hosted } from '../utils/harness';
-import { referenceLinksApi, type ReferenceRead, type RemoteSuggestion } from '../utils/referenceLinks';
-import { referenceFor, type FolderRepo, type JiraSite, type ReferenceSettings, type RepoKind } from '../utils/terminalLinks';
+import { harnessApi, type Hosted } from '../utils/harness';
+import { homePath } from '../utils/paths';
+import { referenceLinksApi, type ReferenceRead } from '../utils/referenceLinks';
+import { applied, conflicts, entries, GROUPS, refOf, removed, restored, type LinkDraft, type LinkEntry, type LinkForm, type LinkMark, type LinkRef } from '../utils/linkTable';
+import type { ReferenceSettings } from '../utils/terminalLinks';
+import ReferenceLinkDialog from './ReferenceLinkDialog';
 
-export const LINKS_DESCRIPTION = 'Agents name a ticket as MCR-417, a pull request as #88 and a commit by its hash. Name your Jira site and each folder\'s repository here, and those are links in a session\'s terminal: a click opens the address in your browser. In the cockpit and the list of what needs you a link asks first. On a Jira site named here only the page of one issue, such as /browse/MCR-417, asks without the stronger warning: a board, a filter, a project and any other page there keep it. Agent MCR sends nothing to these sites and keeps no key for them. Agents see the forms with whoami.';
+export const LINKS_DESCRIPTION = 'Name your Jira site and each folder\'s repository, and what agents write in short (MCR-417, #88, a commit hash) is a link in a session\'s terminal.';
+export const LINKS_MORE = 'A click opens the address in your browser. In the cockpit and the list of what needs you a link asks first. On a Jira site named here only the page of one issue, such as /browse/MCR-417, asks without the stronger warning: a board, a filter, a project and any other page there keep it. owner/repo#88 opens that repository on the same host. Agent MCR sends nothing to these sites and keeps no key for them. Agents see the forms with whoami. Up to 16 Jira sites and 64 folders.';
 
-const KINDS: { kind: RepoKind; label: string }[] = [{ kind: 'github', label: 'GitHub' }, { kind: 'gitlab', label: 'GitLab' }];
+const NOTHING: ReferenceSettings = { jira: [], repos: [] };
+const WORST = { error: 2, warn: 1, note: 0 };
+const count = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+/** A row for an entry with nothing to write (a site whose keys were taken out of the file by hand) */
+const NO_FORM: LinkForm = { writes: [], opens: null };
 
-/** The keys typed with spaces or commas between them, in capitals, without repeats. */
-export const parseKeys = (text: string): string[] => [...new Set(text.toUpperCase().split(/[\s,]+/).filter(Boolean))];
+/**
+ * Settings → Links (MCR-455, as one table since MCR-675): what an agent
+ * writes and what it opens, by Jira, GitHub and GitLab, with one dialog to
+ * add, change or remove an entry. Each change is saved at once, whole: the
+ * setting is read again first, so a change made elsewhere is not written
+ * over. A setting that could not be read is never written over. One that was
+ * read and is not valid is shown as the file holds it, with what stands in
+ * what's way marked; changes are then kept here until the service takes them.
+ */
+/** The service's reason as a sentence: it comes without the full stop */
+const sentence = (text: string) => /[.!?]$/.test(text) ? text : `${text}.`;
 
-/** Drafts keep the keys as typed, and a folder's remotes when a session offered them */
-export interface SiteDraft { key: number; site: string; keys: string }
-export interface RepoDraft { key: number; repo: FolderRepo; offered?: RemoteSuggestion['remotes'] }
-export const fromDrafts = (sites: SiteDraft[], repos: RepoDraft[]): ReferenceSettings => ({
-  jira: sites.map(s => ({ site: s.site.trim(), projects: parseKeys(s.keys) })),
-  repos: repos.map(({ repo }) => ({ folder: repo.folder.trim(), kind: repo.kind, url: repo.url.trim() })),
-});
-const nextKey = (drafts: { key: number }[]) => Math.max(-1, ...drafts.map(d => d.key)) + 1;
-
-/** What a site's first key opens, as the terminal will: said under the row, so a wrong address is seen before a click */
-const siteExample = (s: JiraSite) => {
-  const key = s.projects[0];
-  const opens = key && s.site ? referenceFor(`${key}-123`, { jira: [s], repo: null }) : null;
-  return opens ? `${key}-123 opens ${opens}` : '';
-};
-const repoExample = (r: FolderRepo) => {
-  if (!r.url) return '';
-  const rules = { jira: [], repo: r };
-  const request = r.kind === 'gitlab' ? '!123' : '#123';
-  const opens = referenceFor(request, rules), commit = referenceFor('1a2b3c4', rules);
-  return opens && commit ? `${request} opens ${opens}, and a commit hash ${commit.replace(/1a2b3c4$/, '…')}` : '';
-};
-
-/** Settings → Links (MCR-455): the Jira sites and each folder's repository. One Save. */
 export default function ReferenceLinksSettings() {
-  const [saved, setSaved] = useState<ReferenceSettings | null>(null);
-  const [sites, setSites] = useState<SiteDraft[]>([]);
-  const [repos, setRepos] = useState<RepoDraft[]>([]);
+  // What the table shows: the setting, or what a file that is not valid holds
+  const [held, setHeld] = useState<ReferenceSettings>(NOTHING);
   const [loaded, setLoaded] = useState(false);
   // A setting the page could not read is never written over
   const [unread, setUnread] = useState(false);
   // reference-links.json is there but not valid: shown until a save replaces it
   const [broken, setBroken] = useIncidentState('settings.links.invalid', '');
+  // Why the service refused the last change to a file that is not valid: the change is kept in the table
+  const [pending, setPending] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useIncidentState('settings.links.failed', '');
-  const [note, setNote] = useState('');
+  const [note, setNote] = useState<{ text: string; undo?: LinkRef } | null>(null);
+  const [more, setMore] = useState(false);
+  // The open dialog; `n` makes a new one of each opening, so no field of the last is left in it
+  const [dialog, setDialog] = useState<{ editing: LinkRef | null; n: number } | null>(null);
   // The running sessions whose folder may be added: asked once, when the page opens
   const [sessions, setSessions] = useState<Hosted[]>([]);
 
   const show = (r: ReferenceRead) => {
     setBroken(r.error ?? '');
-    setSaved(r.settings);
-    setSites(r.settings.jira.map((j, key) => ({ key, site: j.site, keys: j.projects.join(' ') })));
-    setRepos(r.settings.repos.map((repo, key) => ({ key, repo })));
+    setPending('');
+    setHeld(r.error ? r.found ?? NOTHING : r.settings);
   };
   useEffect(() => {
     let active = true;
@@ -66,103 +63,105 @@ export default function ReferenceLinksSettings() {
     return () => { active = false; };
   }, []);
 
-  const next = fromDrafts(sites, repos);
-  // A file that is not valid is replaced by any save, even of nothing
-  const changed = !!saved && (!!broken || JSON.stringify(next) !== JSON.stringify(saved));
-  // What the service would refuse anyway, said before the click
-  const missing = next.jira.map(j => !j.site ? 'Give every Jira site its address.' : j.projects.length === 0 ? `Add at least one project key to ${j.site}.` : '').find(Boolean)
-    ?? next.repos.map(r => !r.folder ? 'Give every repository its folder.' : !r.url ? `Give ${r.folder} its repository's address.` : '').find(Boolean) ?? '';
-  // An edit makes the last refusal or note stale
-  const touched = () => { if (!unread) setError(''); setNote(''); };
-  const editSite = (i: number, patch: Partial<SiteDraft>) => { setSites(ds => ds.map((d, j) => j === i ? { ...d, ...patch } : d)); touched(); };
-  const editRepo = (i: number, patch: Partial<FolderRepo>) => { setRepos(ds => ds.map((d, j) => j === i ? { ...d, repo: { ...d.repo, ...patch } } : d)); touched(); };
-  const addSite = () => { setSites(ds => [...ds, { key: nextKey(ds), site: '', keys: '' }]); touched(); };
-  const addRepo = (repo: FolderRepo, offered?: RemoteSuggestion['remotes']) => { setRepos(ds => [...ds, { key: nextKey(ds), repo, offered }]); touched(); };
-  // The folder of a running session, with the project page of its first remote; the others are offered beside it
-  const addFrom = async (id: string) => {
-    setBusy(true); touched();
+  /**
+   * One change, saved whole. `saved`: the service took it. `why`: it did
+   * not, and nothing changed; unless the file was not valid already, where
+   * the change is kept in the table (`kept`) for the next one to complete.
+   */
+  const change = async (make: (now: ReferenceSettings) => ReferenceSettings | null): Promise<{ saved: boolean; kept: boolean; why: string }> => {
+    setBusy(true); setError(''); setNote(null);
     try {
-      const found = await referenceLinksApi.suggest(id);
-      const first = found.remotes[0];
-      addRepo({ folder: found.folder, kind: first?.kind ?? 'github', url: first?.url ?? '' }, found.remotes);
-      if (!first) setNote('That folder has no git remote that names a project page: type the repository\'s address.');
-    } catch (e) { setError(String(e)); }
+      let base = held;
+      if (!broken) {
+        // As it is now, not as this page read it: another window may have changed it
+        const now = await referenceLinksApi.read();
+        if (now.error) { show(now); return { saved: false, kept: false, why: 'The saved links changed meanwhile and are not valid now: look at the table again.' }; }
+        setHeld(base = now.settings);
+      }
+      const next = make(base);
+      if (!next) return { saved: false, kept: false, why: 'That entry is no longer there.' };
+      try {
+        show(await referenceLinksApi.save(next));
+        return { saved: true, kept: false, why: '' };
+      } catch (e) {
+        if (!broken) return { saved: false, kept: false, why: String(e) };
+        setHeld(next); setPending(String(e));
+        return { saved: false, kept: true, why: String(e) };
+      }
+    } catch (e) { return { saved: false, kept: false, why: String(e) }; }
     finally { setBusy(false); }
   };
 
-  const save = async () => {
-    setBusy(true); setError(''); setNote('');
-    try {
-      show(await referenceLinksApi.save(next));
-      setNote('Saved. Terminals link them from now on.');
-    } catch (e) { setError(String(e)); }
-    finally { setBusy(false); }
+  const submit = async (draft: LinkDraft, editing: LinkRef | null) => {
+    const done = await change(now => applied(now, draft, editing).settings);
+    if (!done.saved && !done.kept) return done.why;
+    setDialog(null);
+    if (done.saved) setNote({ text: `${editing ? 'Saved' : 'Added'}. Terminals link it from now on.` });
+    return null;
+  };
+  const remove = async (ref: LinkRef) => {
+    setDialog(null);
+    const got: { taken?: LinkRef } = {};
+    const done = await change(now => { const r = removed(now, ref); got.taken = r?.taken; return r?.settings ?? null; });
+    if (!done.saved && !done.kept) { setError(done.why); return; }
+    const name = ref.list === 'jira' ? ref.entry.site : ref.entry.folder;
+    setNote({ text: `Removed ${name}.`, undo: got.taken });
+  };
+  const undo = async (taken: LinkRef) => {
+    const done = await change(now => restored(now, taken));
+    if (!done.saved && !done.kept) setError(done.why);
+    else setNote({ text: 'Put back.' });
   };
 
   if (!loaded) return null;
-  const status = error
-    ? <span role="alert" className="hs-local-error">{unread ? `The saved links could not be read, so nothing can be saved over them: ${error}` : error}</span>
-    : broken ? <span role="alert" className="hs-local-error">{`The saved links are not valid, so nothing is linked until they are fixed: ${broken} Set them here and save to replace the file.`}{missing && changed ? ` ${missing}` : ''}</span>
-    // A note is about the last thing done and goes with the next edit: it is said before what is still missing
-    : note ? <span role="status">{note}</span>
-    : missing && changed ? <span role="status">{missing}</span>
-    : changed ? 'Not saved yet.' : next.jira.length || next.repos.length ? 'Saved.' : 'Nothing is set: no ticket, request or commit is a link.';
-  // One row per folder: sessions of the same folder would add the same thing
-  const folders = sessions.filter((h, i) => sessions.findIndex(o => o.cwd === h.cwd) === i && !repos.some(r => r.repo.folder.trim() === h.cwd));
-  return <SettingsSection title="Links" description={LINKS_DESCRIPTION}>
-    {sites.map((s, i) => <div className="settings-card" key={s.key} aria-label={`Jira site ${s.site}`}>
-      <SettingRow label="Jira site" description="The address before /browse/, with no user name, password or query: https://example.atlassian.net." control={
-        <input type="url" className="hs-local-field hs-local-url" aria-label="Jira site address" value={s.site} maxLength={512} placeholder="https://example.atlassian.net" spellCheck={false} disabled={busy} onChange={ev => editSite(i, { site: ev.target.value })}/>
-      }/>
-      <SettingRow label="Project keys" description={<>The part before the number, as in MCR-417, with spaces between them. Only these keys are links, so UTF-8 never is.{siteExample(next.jira[i]) ? <><br/>{siteExample(next.jira[i])}</> : null}</>} control={
-        <span className="hs-local-actions">
-          <input type="text" className="hs-local-field hs-local-url" aria-label="Jira project keys" value={s.keys} placeholder="MCR MEM" spellCheck={false} disabled={busy} onChange={ev => editSite(i, { keys: ev.target.value })}/>
-          <Button size="sm" disabled={busy || unread} onClick={() => { setSites(sites.filter((_, j) => j !== i)); touched(); }}>Remove</Button>
-        </span>
-      }/>
-    </div>)}
-    <div className="settings-card">
-      <SettingRow label="Add a Jira site" description="Up to 16. A project key opens one site." control={
-        <Button size="sm" disabled={busy || unread || sites.length >= 16} onClick={addSite}>Add</Button>
-      }/>
-    </div>
-    {repos.map(({ key, repo: r, offered }, i) => <div className="settings-card" key={key} aria-label={`Repository of ${r.folder}`}>
-      <SettingRow label="Folder" description="Sessions in this folder and below it (its worktrees too) link to the repository. The longest folder wins." control={
-        <input type="text" className="hs-local-field hs-local-url" aria-label="Repository folder" value={r.folder} maxLength={1024} placeholder="/Users/you/work/project" spellCheck={false} disabled={busy} onChange={ev => editRepo(i, { folder: ev.target.value })}/>
-      }/>
-      <SettingRow label="Kind" description="GitHub: #88 is a pull request or an issue. GitLab: !42 is a merge request, #88 an issue." control={
-        <select aria-label="Repository kind" value={r.kind} disabled={busy} onChange={ev => editRepo(i, { kind: ev.target.value as RepoKind })}>
-          {KINDS.map(k => <option key={k.kind} value={k.kind}>{k.label}</option>)}
-        </select>
-      }/>
-      <SettingRow label="Repository" description={<>The project's page, without .git: https://github.com/owner/repo.{repoExample(next.repos[i]) ? <><br/>{repoExample(next.repos[i])}</> : null}</>} control={
-        <span className="hs-local-actions">
-          <input type="url" className="hs-local-field hs-local-url" aria-label="Repository address" value={r.url} maxLength={512} placeholder="https://github.com/owner/repo" spellCheck={false} disabled={busy} onChange={ev => editRepo(i, { url: ev.target.value })}/>
-          <Button size="sm" disabled={busy || unread} onClick={() => { setRepos(repos.filter((_, j) => j !== i)); touched(); }}>Remove</Button>
-        </span>
-      }/>
-      {offered && offered.length > 1 && <SettingRow label="Its git remotes" description="This folder has more than one remote. Pick the one whose pull requests and commits your agents mean." control={
-        <select aria-label="Repository remote" value={offered.some(o => o.url === r.url.trim()) ? r.url.trim() : ''} disabled={busy} onChange={ev => { const o = offered.find(o => o.url === ev.target.value); if (o) editRepo(i, { url: o.url, kind: o.kind }); }}>
-          <option value="">Another address</option>
-          {offered.map(o => <option key={o.url} value={o.url}>{o.name}: {o.url}</option>)}
-        </select>
-      }/>}
-    </div>)}
-    <div className="settings-card">
-      <SettingRow label="Add a folder's repository" description="Up to 64. From a running session: its folder, and the project page its git remotes name (read from the folder, nothing is asked of the site)." control={
-        <span className="hs-local-actions">
-          {folders.length > 0 && <select aria-label="Add from a running session" value="" disabled={busy || unread || repos.length >= 64} onChange={ev => { if (ev.target.value) void addFrom(ev.target.value); }}>
-            <option value="">From a session…</option>
-            {folders.map(h => <option key={h.id} value={h.id}>{shortPath(h.cwd)}</option>)}
-          </select>}
-          <Button size="sm" disabled={busy || unread || repos.length >= 64} onClick={() => addRepo({ folder: '', kind: 'github', url: '' })}>Add</Button>
-        </span>
-      }/>
-    </div>
-    <div className="settings-card">
-      <SettingRow label="Changes" description={status} control={
-        <Button variant="primary" size="sm" disabled={busy || unread || !changed || !!missing} onClick={() => void save()}>Save</Button>
-      }/>
-    </div>
+  const list = entries(held);
+  const marks = conflicts(held);
+  const marksOf = (e: LinkEntry) => marks.filter(m => m.list === e.list && m.index === e.index);
+  const doubtful = new Set(marks.filter(m => m.level === 'warn').map(m => `${m.list} ${m.index}`)).size;
+  const open = (e: LinkEntry | null) => { if (!busy && !unread) setDialog(d => ({ editing: e && refOf(held, e.list, e.index), n: (d?.n ?? 0) + 1 })); };
+  const level = (of: LinkMark[]) => of.map(m => m.level).sort((a, b) => WORST[b] - WORST[a])[0] ?? '';
+
+  return <SettingsSection title="Links"
+    badge={<Button className="hs-links-add" variant="primary" size="sm" icon={<Plus size={14}/>} disabled={busy || unread} onClick={() => open(null)}>Add a link</Button>}
+    description={<>{LINKS_DESCRIPTION}{more ? ` ${LINKS_MORE}` : ''} <Button variant="ghost" size="xs" aria-expanded={more} onClick={() => setMore(!more)}>{more ? 'Less' : 'More'}</Button></>}>
+    {unread && <p role="alert" className="hs-links-say hs-links-say--error">{`The saved links could not be read, so nothing can be saved over them: ${error}`}</p>}
+    {broken && <p role="alert" className="hs-links-say hs-links-say--error">
+      {`${sentence(broken)} Nothing is a link until then. `}
+      {list.length ? 'What the file holds is below: mend the rows marked in it, and the file is replaced as soon as all of it is right.' : 'Add a link to replace the file.'}
+      {pending && ` Not saved yet: ${pending}`}
+    </p>}
+    {doubtful > 0 && <p role="status" className="hs-links-say hs-links-say--warn">{`${count(doubtful, 'row', 'rows')} may not be what you meant: see the note under ${doubtful === 1 ? 'it' : 'each'}.`}</p>}
+    {list.length === 0 && !unread && !broken && <p className="hs-links-say">Nothing is set: no ticket, request or commit is a link.</p>}
+    {list.length > 0 && <table className="hs-links">
+      <colgroup><col className="hs-links-col-writes"/><col/><col className="hs-links-col-in"/><col className="hs-links-col-edit"/></colgroup>
+      <thead><tr><th scope="col">An agent writes</th><th scope="col">It opens</th><th scope="col">In</th><th scope="col"><span className="hs-links-hidden">Edit</span></th></tr></thead>
+      {GROUPS.map(({ group, label }) => {
+        const mine = list.filter(e => e.group === group);
+        if (!mine.length) return null;
+        return [
+          <tbody key={group} className="hs-links-group">
+            <tr><th colSpan={4} scope="rowgroup">{label} <span>{group === 'jira' ? count(mine.length, 'site', 'sites') : count(mine.length, 'repository', 'repositories')}</span></th></tr>
+          </tbody>,
+          ...mine.map(e => {
+            const of = marksOf(e), forms = e.forms.length ? e.forms : [NO_FORM];
+            return <tbody key={`${e.list} ${e.index}`} className={`hs-links-entry${level(of) ? ` hs-links-entry--${level(of)}` : ''}`} aria-label={e.name} onClick={() => open(e)}>
+              {forms.map((f, i) => <tr key={f.writes.join(' ')}>
+                <td>{f.writes.length ? f.writes.map(w => <code key={w} className="hs-links-token">{w}</code>) : '—'}</td>
+                <td>{f.opens ? <code className="hs-links-address" title={f.opens}>{f.opens.replace(/^https?:\/\//i, '')}</code> : <span className="hs-local-error">{f.writes.length ? 'Not a link: the terminal does not take this key or address' : 'Nothing: the site has no project key'}</span>}</td>
+                {i === 0 && <td rowSpan={forms.length} className="hs-links-in" title={e.folder}>{e.folder === undefined ? 'every session' : homePath(e.folder)}</td>}
+                {i === 0 && <td rowSpan={forms.length}><Button variant="ghost" size="xs" icon={<Pencil size={13}/>} aria-label={`Edit ${e.name}`} disabled={busy || unread} onClick={ev => { ev.stopPropagation(); open(e); }}/></td>}
+              </tr>)}
+              {of.length > 0 && <tr className="hs-links-marks"><td colSpan={4}>
+                {of.map(m => <p key={m.text} className={`hs-links-say hs-links-say--${m.level}`}>{m.text}</p>)}
+              </td></tr>}
+            </tbody>;
+          }),
+        ];
+      })}
+    </table>}
+    {!unread && error && <p role="alert" className="hs-links-say hs-links-say--error">{error}</p>}
+    {note && <p role="status" className="hs-links-say">{note.text}{note.undo && <> <Button size="xs" disabled={busy} onClick={() => void undo(note.undo!)}>Undo</Button></>}</p>}
+    {dialog && <ReferenceLinkDialog key={dialog.n} settings={held} editing={dialog.editing} sessions={sessions}
+      onSubmit={submit} onRemove={ref => void remove(ref)} onEdit={ref => setDialog(d => ({ editing: ref, n: (d?.n ?? 0) + 1 }))} onClose={() => setDialog(null)}/>}
   </SettingsSection>;
 }
