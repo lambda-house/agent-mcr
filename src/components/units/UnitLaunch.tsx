@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { Button } from '@lambda-house/ui';
-import { useIncidentState } from '../../utils/incidents';
+import { incident, useIncidentState } from '../../utils/incidents';
 import { pickDirectory } from '../../utils/tauri';
 import { tildePath } from '../../utils/paths';
 import { WORK_FIELDS, bound, cancelled, lineUp, loadSavedUnit, localBinding, repositoryContexts, roleGaps, unitRuntime, type Binding, type Recovery, type SavedUnit, type Status, type Unavailable } from './runtime';
@@ -48,7 +48,7 @@ export default function UnitLaunch({ folder, home = '', unavailable: why, onStar
   // Why the saved unit could not be read. A new binding forgets what was checked, never this: Retry stays until a read succeeds (MCR-671)
   const [unread, setUnread] = useIncidentState('units.read.failed', '');
   // A member's launch that failed after its runs were left. Neither a new binding nor the way back to the task forgets it
-  const [lost, setLost] = useIncidentState('units.project.failed', '');
+  const [lost, setLost] = useState<string[]>([]);
   // A start confirmed for what this form no longer shows: said until the next request, whatever is bound meanwhile
   const [left, setLeft] = useState('');
   // An answer counts only for the question it was given: a change of the binding, of the saved
@@ -178,14 +178,15 @@ export default function UnitLaunch({ folder, home = '', unavailable: why, onStar
   // while either is shown, until the person dismisses it; else by the host
   const runsUnconfirmed = (said: string) => {
     if (!open.current) { callbacks.current.onUnconfirmed?.(said); return; }
-    setLost(said);
+    incident('units.project.failed', said);
+    setLost(all => all.includes(said) ? all : [...all, said]);
     callbacks.current.onLaunched();
   };
   const busy = pending !== null;
   const gaps = saved ? roleGaps(saved) : [];
   const able = !unavailable && !!saved && bound(binding) && !busy && (step !== 'start' || (!!task.trim() && !held));
   return <>
-    {lost && <p role="alert" className="units-error">{lost} <Button variant="ghost" size="xs" onClick={() => setLost('')}>Dismiss</Button></p>}
+    {lost.map(said => <p key={said} role="alert" className="units-error">{said} <Button variant="ghost" size="xs" onClick={() => setLost(all => all.filter(one => one !== said))}>Dismiss</Button></p>)}
     {runs && <div className="units-launch-runs">
       {/* What was done there may have changed the project: the form checks it again */}
       <Button size="xs" onClick={() => { setRuns(null); forget(); }}>Back to the task</Button>
@@ -226,7 +227,7 @@ export default function UnitLaunch({ folder, home = '', unavailable: why, onStar
       {status.blockers.map(line => <p key={line} className="units-gap">{line}</p>)}
       {status.limitations.map(line => <p key={line} className="units-hint">{line}</p>)}
     </>}
-    {held && <p className="units-gap" role="status">Run {held.runId.slice(0, 8)} already holds this task{held.confirmed ? '' : held.closed ? ', though its launch was closed as missing' : ', and its launch is unconfirmed'}. Describe a new task, or open Unit runs for this one.
+    {held && <p className="units-gap" role="status">Run {held.runId.slice(0, 8)} already holds this task{held.confirmed ? '' : held.closed ? ', though its launch was closed as missing' : ', and its launch is unconfirmed'}. Describe a new task, or open Unit runs {held.closed && !held.confirmed ? 'and replace its ended lead' : 'for this one'}.
       {held.confirmed && isLive(held.session) && <> <Button size="xs" onClick={() => onOpenSession(held.session)}>Show its lead</Button></>}</p>}
     {recovery && <p className="units-gap">This project's opt-in is revoked and its history waits for a verified restore. Open Unit runs to restore it.</p>}
     {notice && <p role="status">{notice}</p>}
@@ -235,7 +236,7 @@ export default function UnitLaunch({ folder, home = '', unavailable: why, onStar
     {unread && <p role="alert" className="units-error">{unread} {!busy && <Button size="xs" onClick={load}>Retry</Button>}</p>}
     {error && <p role="alert" className="units-error">{error}</p>}
     <div className="units-launch-actions">
-      <Button size="sm" disabled={!bound(binding) || busy || !saved} title="Runs, recovery and this project's opt-in" onClick={() => setRuns(binding)}>Unit runs…</Button>
+      <Button size="sm" disabled={!bound(binding) || busy || (!saved && !unread)} title="Runs, recovery and this project's opt-in" onClick={() => setRuns(binding)}>Unit runs…</Button>
       <Button type="submit" variant="primary" size="sm" disabled={!able}
         title={step === 'start' && !task.trim() ? 'Enter the task first' : step === 'start' && held ? 'This task already has a run' : step === 'status' && blocked ? 'Check again once the blockers are cleared' : undefined}>{STEP[step]}</Button>
     </div>

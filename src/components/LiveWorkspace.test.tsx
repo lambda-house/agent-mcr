@@ -3723,9 +3723,11 @@ describe('a unit from + (MCR-670)', () => {
   });
 
   it('says in Live that a member\'s launch failed after its runs were closed, and reads the list for what it left (MCR-671)', async () => {
-    const wait = held<unknown>();
+    const waits = [held<unknown>(), held<unknown>()];
+    const wait = waits[0];
+    let launches = 0;
     const runs = { ...ready, charter: 'c', runs: [{ confirmed: true, runId: 'run-abcdef-1', digest: 'c', member: 'supervisor', session: 'lead-1', issue: 'Add the export button', head: null }] };
-    answer = request => request.action === 'engineer' ? wait.promise : runs;
+    answer = request => request.action === 'engineer' ? waits[launches++].promise : runs;
     contexts = [here];
     await show();
     await plus();
@@ -3734,11 +3736,21 @@ describe('a unit from + (MCR-670)', () => {
     await close();
     const lists = vi.mocked(harnessApi.listSince).mock.calls.length;
     await act(async () => wait.refuse('The runner did not answer. Unit launch unconfirmed. Check Live for eng-1 before proceeding.')); await flush();
-    const said = () => [...host.querySelectorAll('[role="alert"]')].find(a => a.textContent?.includes('Check Live for eng-1 before proceeding. Nothing is started twice: open Unit runs to check the launch.'));
+    const line = (start: string) => [...host.querySelectorAll('[role="alert"]')].find(a => a.textContent?.startsWith(start) && /Nothing is started twice: open Unit runs for \S+ to check the launch\. Dismiss$/.test(a.textContent));
+    const said = () => line('The runner did not answer. Unit launch unconfirmed. Check Live for eng-1 before proceeding.');
     expect(said()).toBeDefined();
     expect(vi.mocked(harnessApi.listSince).mock.calls.length).toBeGreaterThan(lists);
     expect(requests().filter(r => r.action === 'engineer')).toHaveLength(1);
+    // A second one is said beside the first, and each goes when dismissed
+    await plus();
+    await act(async () => item('Unit runs…')!.click()); await flush();
+    await act(async () => [...document.querySelectorAll<HTMLButtonElement>('.units-run button')].find(b => b.textContent === 'Start engineer…')!.click());
+    await close();
+    await act(async () => waits[1].refuse('The service did not answer.')); await flush();
+    expect(said()).toBeDefined();
+    expect(line('The service did not answer.')).toBeDefined();
     await act(async () => [...said()!.querySelectorAll('button')].find(b => b.textContent === 'Dismiss')!.click());
     expect(said()).toBeUndefined();
+    expect(line('The service did not answer.')).toBeDefined();
   });
 });

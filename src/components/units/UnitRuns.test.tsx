@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act } from 'react';
+import { StrictMode, act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
@@ -322,7 +322,7 @@ it('tells the host of a member\'s launch that failed after the view was left, an
   };
   await late('Start engineer…', 'The runner did not answer. Unit launch unconfirmed. Check Live for eng-1 before proceeding.');
   expect(onUnconfirmed).toHaveBeenCalledTimes(1);
-  expect(onUnconfirmed).toHaveBeenCalledWith('The runner did not answer. Unit launch unconfirmed. Check Live for eng-1 before proceeding. Nothing is started twice: open Unit runs to check the launch.');
+  expect(onUnconfirmed).toHaveBeenCalledWith('The runner did not answer. Unit launch unconfirmed. Check Live for eng-1 before proceeding. Nothing is started twice: open Unit runs for /repo to check the launch.');
   expect(last()).toEqual(expect.objectContaining({ action: 'engineer' }));
   // A no in the app's dialog started nothing, and a revocation is no launch
   await late('Start engineer…', 'Cancelled');
@@ -336,19 +336,137 @@ it('tells the host of a member\'s launch that failed after the view was left, an
   expect(onUnconfirmed).toHaveBeenCalledTimes(1);
 });
 
-it('says in the view that a member\'s launch failed when another folder was picked under it (MCR-671)', async () => {
-  result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, digest: status.charter }] };
-  await show();
-  // The picker is open while the launch is asked for, and gives another folder before the answer
+// A launch asked for while the folder picker is open, which fails after the picker gave another folder
+const lateUnder = async (folder: string, reason: string) => {
   let pick!: (folder: string) => void;
   vi.mocked(pickDirectory).mockImplementationOnce(() => new Promise(yes => { pick = yes; }));
   await act(async () => { button('Change…')!.click(); });
   let refuse!: (reason: unknown) => void;
   vi.mocked(invoke).mockImplementationOnce(() => new Promise((_, no) => { refuse = no; }));
   await act(async () => { button('Start engineer…')!.click(); });
-  await act(async () => pick('/other'));
-  await act(async () => refuse('The runner did not answer. Unit launch unconfirmed. Check Live for eng-1 before proceeding.'));
-  expect(host.querySelector('[role=alert]')!.textContent).toBe('The runner did not answer. Unit launch unconfirmed. Check Live for eng-1 before proceeding. Nothing is started twice: check the project the launch was asked for.');
+  await act(async () => pick(folder));
+  await act(async () => refuse(reason));
+};
+const alerts = () => [...host.querySelectorAll('[role=alert]')].map(a => a.textContent);
+
+it('says in the view that a member\'s launch failed when another folder was picked under it, and for which folder (MCR-671)', async () => {
+  result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, digest: status.charter }] };
+  await show();
+  await lateUnder('/home/me/other', 'The runner did not answer. Unit launch unconfirmed. Check Live for eng-1 before proceeding.');
+  expect(alerts()).toEqual(['The runner did not answer. Unit launch unconfirmed. Check Live for eng-1 before proceeding. Nothing is started twice: check /repo, where the launch was asked for. Dismiss']);
   expect(onUnconfirmed).not.toHaveBeenCalled();
   expect(asked().filter(r => r.action === 'engineer')).toHaveLength(1);
+  // It is about the launch's folder, not the one shown now: that one was never checked, and nothing offers to revoke its opt-in
+  expect(button('Revoke opt-in…')).toBeUndefined();
+  // A second one is said beside the first, and each goes when dismissed
+  await click('Check project');
+  expect(alerts()).toHaveLength(1);
+  await lateUnder('/third', 'The service did not answer.');
+  expect(alerts()).toEqual([
+    'The runner did not answer. Unit launch unconfirmed. Check Live for eng-1 before proceeding. Nothing is started twice: check /repo, where the launch was asked for. Dismiss',
+    'The service did not answer. Nothing is started twice: check ~/other, where the launch was asked for. Dismiss']);
+  await act(async () => host.querySelector<HTMLButtonElement>('[role=alert] button')!.click());
+  expect(alerts()).toEqual(['The service did not answer. Nothing is started twice: check ~/other, where the launch was asked for. Dismiss']);
+});
+
+it('says it in the view under Strict Mode too, where the first mount is taken down and made again (MCR-671)', async () => {
+  result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, digest: status.charter }] };
+  await act(async () => root.render(<StrictMode>
+    <UnitRuns binding={work} home="/home/me" isLive={id => live.includes(id)} onOpenSession={onOpenSession} onLaunched={onLaunched} onUnconfirmed={onUnconfirmed}/>
+  </StrictMode>));
+  await lateUnder('/other', 'The runner did not answer.');
+  expect(alerts()).toEqual(['The runner did not answer. Nothing is started twice: check /repo, where the launch was asked for. Dismiss']);
+  expect(onUnconfirmed).not.toHaveBeenCalled();
+});
+
+it.each([
+  ['the preset does not parse', () => ({ error: 'members: expected a map' }), 'Error: The saved unit cannot be read: members: expected a map'],
+  ['the preset file cannot be loaded', null, 'The preset file is locked'],
+])('withdraws an opt-in while the saved unit cannot be read (%s), and offers nothing that starts or approves (MCR-671)', async (_, preview, why) => {
+  vi.mocked(invoke).mockImplementation(async command => {
+    switch (command) {
+      case 'units_load': if (!preview) throw 'The preset file is locked'; return { shipped, yaml: shipped, revision, runtime: true };
+      case 'units_preview': return preview!();
+      case 'unit_runtime': if (typeof result === 'string') throw result; return result;
+      default: throw new Error(command);
+    }
+  });
+  await show();
+  expect(alerts()).toEqual([why]);
+  // Nothing was asked of the runtime, and nothing that needs the unit is offered
+  expect(asked()).toEqual([]);
+  expect([...host.querySelectorAll('button')].map(b => b.textContent)).toEqual(['Change…', 'Local', 'Work project', 'Check project', 'Revoke opt-in…']);
+  expect(button('Revoke opt-in…')!.disabled).toBe(false);
+  // The service decides whether there is an opt-in to withdraw, and its refusal is said
+  result = 'No matching opt-in under this sign-in';
+  await click('Revoke opt-in…');
+  expect(asked()).toEqual([expect.objectContaining({ action: 'revoke', project: 'demo', repository: '/repo', revision: '', digest: undefined })]);
+  expect(alerts()).toEqual(['No matching opt-in under this sign-in']);
+  // As the service answers a withdrawal: under the revision the request named
+  result = { revision: '', optedIn: false, approved: false, runs: [] };
+  await click('Revoke opt-in…');
+  expect(host.textContent).toContain('Project opt-in revoked.');
+  expect(asked().map(r => r.action)).toEqual(['revoke', 'revoke']);
+  expect(onLaunched).not.toHaveBeenCalled();
+});
+
+it('points to Replace ended lead once a lead\'s missing launch is closed, and to nothing for a run that has a lead (MCR-671)', async () => {
+  const approved = { ...status, optedIn: true, approved: true };
+  const missing = { ...lead, digest: status.charter, confirmed: false };
+  result = { ...approved, blockers: ['Check the unconfirmed launch before starting another session'], runs: [missing] };
+  await show();
+  const hint = () => host.querySelector('.units-run [role=status]')?.textContent;
+  expect(hint()).toBeUndefined();
+  result = { ...approved, runs: [{ ...missing, closed: true }] };
+  await click('Close missing launch…');
+  expect(hint()).toBe('This run has no lead: its launch was closed as missing. To continue its task, use Replace ended lead… under Recovery.');
+  // Recovery is shown open, with the way on in it
+  const recovery = host.querySelector<HTMLDetailsElement>('.units-recovery')!;
+  expect(recovery.open).toBe(true);
+  expect(recovery.contains(button('Replace ended lead…')!)).toBe(true);
+  expect(button('Replace ended lead…')!.disabled).toBe(false);
+  // While something still stands in the way of a launch, it says what the replacement waits for
+  result = { ...approved, approved: false, runs: [{ ...missing, closed: true }] };
+  await click('Check project');
+  expect(hint()).toBe('This run has no lead: its launch was closed as missing. Replace ended lead… under Recovery continues its task once the project is opted in, its charter approved and nothing blocks.');
+  expect(button('Replace ended lead…')).toBeUndefined();
+  // A replacement is the run's lead: nothing points anywhere, and Recovery is closed again
+  const next: Run = { ...lead, digest: status.charter, session: 'next', replaces: 'previous' };
+  result = { ...approved, runs: [{ ...missing, closed: true }, next], started: { runId: 'old', member: 'supervisor', session: 'next' } };
+  await click('Check project');
+  expect(hint()).toBeUndefined();
+  expect(host.querySelector<HTMLDetailsElement>('.units-recovery')!.open).toBe(false);
+  // A validator's closed launch leaves the run its lead
+  result = { ...approved, runs: [{ ...lead, digest: status.charter }, { ...lead, digest: status.charter, member: 'validator', session: 'review-1', head: 'c'.repeat(40), confirmed: false, closed: true }] };
+  await click('Check project');
+  expect(hint()).toBeUndefined();
+});
+
+it('says whether an engineer recorded the commit chosen for manual validation as built and tested (MCR-671)', async () => {
+  const run = { ...lead, digest: status.charter };
+  const delivery = { runId: 'old', pullRequest: null, head: null, rounds: [], open: {}, followUps: {}, checked: null, merged: null, ready: [{ branch: 'unit-eng-1', head: 'a'.repeat(40) }] };
+  result = { ...status, optedIn: true, approved: true, runs: [run], delivery: [delivery] };
+  await show();
+  const commit = () => host.querySelector<HTMLInputElement>('input[aria-label="Commit to validate in run old"]')!;
+  const said = () => host.querySelector('.units-recovery-commit [role=status]');
+  // Nothing is said of what is no full commit id yet
+  expect(said()).toBeNull();
+  await type(commit(), 'a'.repeat(39));
+  expect(said()).toBeNull();
+  await type(commit(), 'a'.repeat(40));
+  expect(said()!.textContent).toBe('An engineer recorded this commit as built and tested on unit-eng-1.');
+  expect(said()!.className).toBe('');
+  await type(commit(), 'b'.repeat(40));
+  expect(said()!.textContent).toBe('No engineer recorded this commit as built and tested. A validator started here reviews it without that record.');
+  expect(said()!.className).toBe('units-gap');
+  // The choice stays the person's: the service decides the launch
+  expect(button('Start validator…')!.disabled).toBe(false);
+  // A run with no record at all says the same; an answer that holds no such list says nothing either way
+  result = { ...status, optedIn: true, approved: true, runs: [run], delivery: [{ ...delivery, ready: [] }] };
+  await click('Check project');
+  expect(said()!.className).toBe('units-gap');
+  result = { ...status, optedIn: true, approved: true, runs: [run] };
+  await click('Check project');
+  expect(commit().value).toBe('b'.repeat(40));
+  expect(said()).toBeNull();
 });
