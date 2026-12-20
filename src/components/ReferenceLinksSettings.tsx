@@ -178,7 +178,7 @@ export default function ReferenceLinksSettings() {
                 {i === 0 && <td rowSpan={forms.length}><Button variant="ghost" size="xs" icon={<Pencil size={13}/>} aria-label={`Edit ${e.name}`} disabled={busy || unread} onClick={ev => { ev.stopPropagation(); open(e); }}/></td>}
               </tr>)}
               {of.length > 0 && <tr className="hs-links-marks"><td colSpan={4}>
-                {of.map(m => <p key={m.text} className={`hs-links-say hs-links-say--${m.level}`}>{m.text}</p>)}
+                {of.map((m, i) => <p key={i + m.text} className={`hs-links-say hs-links-say--${m.level}`}>{m.text}</p>)}
               </td></tr>}
             </tbody>;
           }),

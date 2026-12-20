@@ -222,6 +222,11 @@ it('offers the folders of running sessions once each, and takes the folder and t
   expect(field<HTMLInputElement>('Repository folder').value).toBe('/work/x');
   expect(field<HTMLInputElement>('Repository address').value).toBe('https://gitlab.com/group/x');
   expect(dialog()!.querySelector('[role="radio"][aria-checked="true"]')!.textContent).toBe('GitLab');
+  vi.mocked(referenceLinksApi.suggest).mockResolvedValueOnce({ folder: '/work/bare', remotes: [] });
+  await choose(from, 'e');
+  expect(field<HTMLInputElement>('Repository address').value).toBe('');
+  expect(button('Add', dialog()!)!.disabled).toBe(true);
+  await choose(from, 'a');
   await choose(field<HTMLSelectElement>('Repository remote'), 'https://github.com/o/x');
   expect(dialog()!.querySelector('[role="radio"][aria-checked="true"]')!.textContent).toBe('GitHub');
   await click(button('Add', dialog()!));

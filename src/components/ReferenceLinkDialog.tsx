@@ -65,7 +65,7 @@ export default function ReferenceLinkDialog({ settings, editing, sessions, onSub
   }, []);
 
   const draft: LinkDraft = group === 'jira' ? { kind: 'jira', site: address, keys } : { kind: group, folder, url };
-  // The service takes an address with its scheme only: said here, so no preview promises a link that cannot be saved
+  // Check the scheme before preview. The service validates the full address on save.
   const web = (text: string) => /^https?:\/\/[^\s/]/i.test(text.trim());
   const typed = group === 'jira' ? address : url;
   const ready = group === 'jira' ? web(address) && parseKeys(keys).length > 0 : !!folder.trim() && web(url);
@@ -91,7 +91,8 @@ export default function ReferenceLinkDialog({ settings, editing, sessions, onSub
       const found = await referenceLinksApi.suggest(id);
       const first = found.remotes[0];
       setFolder(found.folder); setOffered(found.remotes);
-      if (first) { setGroup(first.kind); setUrl(first.url); }
+      setUrl(first?.url ?? '');
+      if (first) setGroup(first.kind);
       else setHint('That folder has no git remote that names a project page: type the repository\'s address.');
     } catch (e) { setError(String(e)); }
     finally { setBusy(false); }
@@ -155,7 +156,7 @@ export default function ReferenceLinkDialog({ settings, editing, sessions, onSub
       </ul>}
       {!!typed.trim() && !web(typed) && <p role="status" className="hs-links-say hs-links-say--warn">An address starts with https:// or http://.</p>}
       {next.merged && ready && !blocked && <p role="status" className="hs-links-say">This site is already here: the keys are added to its row.</p>}
-      {marks.map(m => <p key={m.text} role={m.level === 'error' ? 'alert' : 'status'} className={`hs-links-say hs-links-say--${m.level}`}>
+      {marks.map((m, i) => <p key={i + m.text} role={m.level === 'error' ? 'alert' : 'status'} className={`hs-links-say hs-links-say--${m.level}`}>
         {m.text}
         {m.level === 'error' && m.other !== undefined && refOf(next.settings, m.list, m.other) && <> <Button size="xs" disabled={busy} onClick={() => onEdit(refOf(next.settings, m.list, m.other!)!)}>Edit that one</Button></>}
       </p>)}
