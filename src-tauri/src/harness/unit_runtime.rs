@@ -8,6 +8,7 @@
 //! verified. The merge gate compares those records and stops no command.
 use super::{agent_found, Facts, Harness, Origin};
 mod cleanup;
+use crate::agents::envelope::Rung;
 use crate::profiles::{self, digest, Launchable};
 use crate::units::{self, charter, definition::Definition, delivery, resolve, skills::Snapshot};
 use crate::{features, refs, runner, vault::Vault};
@@ -298,6 +299,12 @@ impl Request {
         } else {
             format!("\n\nCharter {}", self.digest.as_deref()?)
         };
+        // The history is the folder's, whatever base its runs started from, and it is blocked or restored whole. The
+        // request may come from a folder whose base nobody could read (PR 197 review): neither a base nor "no
+        // branch" is stated, and no rule for members no run of this request starts
+        if self.local && matches!(self.action, Action::Revoke | Action::Recover) {
+            return Some(format!("{action}\n\nLocal folder {}\nIts whole Units history: the runs from every branch, and those in the folder itself{charter}", self.repository));
+        }
         if self.shared() {
             return Some(format!("{action}\n\nLocal folder {}\nNo branch to start from: every member works in this folder\n\n{FOLDER_LIMIT}{charter}", self.repository));
         }
@@ -354,6 +361,19 @@ fn limited(mut role: Launchable, member: &str, skills: &Snapshot, max: u32, loca
     }
     if !delivers {
         profiles::with_delivery_denies(p);
+    }
+    // A scratch checkout is the validator's own to run in. In a folder with no branch it reads the
+    // operator's own files, where a mode that lets edits pass also lets a command that writes there
+    // pass (PR 197 review): it starts no higher than the rung that asks, and keeps every deny. What
+    // the operator's own Claude settings allow still runs unasked: this is no wall around the folder
+    if shared && member == "validator" {
+        let surface = crate::agents::adapter(&p.adapter).envelope().surface;
+        if surface.rung_of_mode(p.permissions.mode.as_deref()).is_none_or(|rung| rung > Rung::Ask) {
+            let ask = surface.word(Rung::Ask).ok_or_else(|| {
+                format!("{} has no mode that asks before a command, which a review in your own folder needs", p.adapter)
+            })?;
+            p.permissions.mode = Some(ask.into());
+        }
     }
     for tool in ["Agent", "Task"] {
         if !p.tools.deny.iter().any(|d| d == tool) {
@@ -415,7 +435,7 @@ fn plan(dir: &Path, r: &Request, unit: Definition, sign_in: &str) -> Result<Plan
     }
     if r.shared() {
         limitations[0] = "Local review only. Members report test results. The harness does not verify them. No publishing or merging.".into();
-        limitations.push("This folder has no branch to start from, so every member works in the folder itself: no checkout, branch or commit per member, one engineer at a time, and a review reads the folder as it is.".into());
+        limitations.push("This folder has no branch to start from, so every member works in the folder itself: no checkout, branch or commit per member, one engineer at a time, and a review reads the folder as it is. The validator there starts in manual mode, whatever its role says, and keeps its role's denies: a shell command your Claude settings do not allow asks you first.".into());
     }
     for b in charter.blockers {
         match b {
@@ -2544,6 +2564,8 @@ mod tests {
             assert!(argv.contains("'Bash(git push:*)' 'Bash(gh pr merge:*)'"));
             assert!(!argv.contains("mcp__mcr-memory"));
         }
+        // In its own scratch checkout the validator keeps its role's mode: only one in the operator's folder asks
+        assert!(lock(&spawned)[2]["argv"].to_string().contains("'--permission-mode' 'acceptEdits'"));
         // A Local project has no opt-in to withdraw (MCR-676): with a history that reads, nothing is blocked
         req["action"] = json!("revoke");
         assert!(call(&req).unwrap_err().contains("nothing to block"));
@@ -2722,6 +2744,18 @@ mod tests {
         let first = unit(&lead, json!({"action":"review"})).unwrap()["validator"].as_str().unwrap().to_owned();
         assert!(here(&first));
         assert!(typed(2).contains("Review the work in this folder independently") && !typed(2).contains("Review the whole head"));
+        // PR 197 review: in the operator's own folder the validator starts in the mode that asks, where its
+        // role's acceptEdits would let one that writes there pass. Every deny of the role and the unit stays
+        let pin = |id: &str| profiles::pinned(&dir, &lock(&h.store).sessions[id].agent_profile.clone().unwrap()).unwrap().profile;
+        assert_eq!(pin(&first).permissions.mode.as_deref(), Some("manual"));
+        assert!(typed(2).contains("'--permission-mode' 'manual'") && !typed(2).contains("acceptEdits"), "{}", typed(2));
+        let denied = typed(2).split("'--disallowedTools'").nth(1).unwrap().split("'--allowedTools'").next().unwrap().to_owned();
+        for deny in ["Edit", "Write", "Bash(git push:*)", "Bash(gh pr merge:*)", "Agent", "Task"] {
+            assert!(denied.contains(&format!("'{deny}'")) && pin(&first).tools.deny.iter().any(|d| d == deny), "{deny}: {denied}");
+        }
+        // Only the review is lowered: the lead and the engineer start as their roles say
+        assert!(!typed(0).contains("'--permission-mode' 'manual'") && !typed(1).contains("'--permission-mode' 'manual'"));
+        assert!(status["limitations"].to_string().contains("The validator there starts in manual mode"));
         let found = json!({"action":"verdict","verdict":"request-changes","findings":[{"severity":"P2","title":"A note is missing","where":"notes.md"}]});
         let judged = unit(&first, found).unwrap();
         let round = judged["rounds"][0]["head"].as_str().unwrap().to_owned();
@@ -2865,6 +2899,34 @@ mod tests {
         assert!(context(json!({"repository":repo})).is_err());
         std::fs::write(dir.join("features.json"), r#"{"preset":"alpha"}"#).unwrap();
         assert!(context(json!({"session":lead})).is_ok());
+        // PR 197 review: a history that cannot be read is said for the folder in the service's own words. Unit runs
+        // then knows no base for it, so the block and the restore are asked with none, for the folder's whole
+        // history: their questions state neither a base nor that the folder has no branch
+        let image = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path());
+        let image = image.filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("unit-") && p.extension().is_some_and(|e| e == "json"));
+        let image: Vec<_> = image.collect();
+        assert_eq!(image.len(), 1);
+        std::fs::write(&image[0], "damaged").unwrap();
+        assert!(context(json!({"repository":repo})).unwrap_err().contains("Units history is missing or damaged"));
+        let mut blind = req.clone();
+        (blind["base"], blind["action"]) = (json!(""), json!("revoke"));
+        blind.as_object_mut().unwrap().retain(|key, _| key != "digest" && key != "runId");
+        let stated = |ask: &Value| {
+            let asked = Request::parse(ask.clone()).unwrap().question().unwrap();
+            assert!(asked.contains(&format!("Local folder {}\nIts whole Units history", repo.display())), "{asked}");
+            assert!(!asked.contains("Base") && !asked.contains("No branch") && !asked.contains("every member"), "{asked}");
+            asked
+        };
+        assert!(stated(&blind).starts_with("Block this repository's Units history"));
+        let blocked = call(&blind).unwrap();
+        // Blocked, the folder answers again: Unit runs opens on its branch, where the check offers the restore
+        assert_eq!(context(json!({"repository":repo})).unwrap(), json!([]));
+        req["action"] = json!("status");
+        assert_eq!(call(&req).unwrap()["recovery"], blocked["recovery"]);
+        (blind["action"], blind["digest"]) = (json!("recover"), blocked["recovery"]["digest"].clone());
+        assert!(stated(&blind).contains("History receipt"));
+        assert_eq!(call(&blind).unwrap()["restored"], true);
+        assert_eq!(context(json!({"repository":repo})).unwrap(), json!([binding]));
         runner::set_consent(&dir, false).unwrap();
         assert!(context(json!({"session":lead})).is_err());
         super::super::tests::stop_test_runner(&dir, server);

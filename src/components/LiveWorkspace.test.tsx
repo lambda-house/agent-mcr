@@ -3286,7 +3286,7 @@ describe('a unit from + (MCR-670, MCR-676)', () => {
     context = () => ({ contexts: [earlier], unread: 'Git did not answer for /work/repo: timed out' });
     await startUnit();
     expect(requests()).toEqual([]);
-    const alert = said('No unit started in /work/repo. Git did not answer for /work/repo: timed out. Whether this folder is a Git checkout on a branch decides how the unit works, so nothing was started: start the unit again.')!;
+    const alert = said('No unit started in /work/repo. Git did not answer for /work/repo: timed out. Whether this folder is a Git checkout on a branch decides how the unit works, so nothing was started. A unit needs Git installed and answering, in a folder outside a repository too: start the unit again when it does.')!;
     await act(async () => [...alert.querySelectorAll('button')].find(b => b.textContent === 'Dismiss')!.click());
     // A folder no session may start in, or a service that did not answer: said as it was, and nothing is asked with a guess
     context = () => { throw 'The service did not answer'; };
@@ -3488,6 +3488,50 @@ describe('a unit from + (MCR-670, MCR-676)', () => {
     expect(other().map(b => b.textContent)).toEqual(['main']);
   });
 
+  // PR 197 review: the service refuses a folder whose history it cannot read. Closing Unit runs on that with a line
+  // about the branch lost what it said, and left no way to the restore from the folder's own +
+  it('shows what the service said of a history it cannot read in the folder\'s Unit runs, and blocks and restores it there with no base made up', async () => {
+    const damaged = 'Units history is missing or damaged. Block the project and recover from a verified backup.';
+    context = () => { throw new Error(damaged); };
+    await show();
+    await plus();
+    await act(async () => item('Unit runs…')!.click()); await flush(); await flush();
+    const dialog = () => document.querySelector('.units-runs')!;
+    const press = async (text: string) => { await act(async () => [...document.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === text)!.click()); await flush(); await flush(); };
+    // Its own words, for this folder, and nothing about a branch in their place
+    expect([...dialog().querySelectorAll('[role="alert"]')].map(a => a.textContent)).toEqual([damaged]);
+    expect(dialog().querySelector('code')!.textContent).toBe('/work/repo');
+    expect(host.textContent).not.toContain('Open Unit runs again');
+    // No base was read: none is stated, "no branch" is not said, and nothing is asked with one
+    const base = () => [...dialog().querySelectorAll<HTMLInputElement>('input')].map(i => [i.value, i.placeholder]);
+    expect(base()).toEqual([['', 'Not read: check the project']]);
+    expect(dialog().textContent).not.toMatch(/no branch|folder itself/i);
+    expect(requests()).toEqual([]);
+    // The check asks for the folder again, and still nothing with a base
+    await press('Check project');
+    expect(sent.filter(([command]) => command === 'unit_context').map(([, args]) => args)).toEqual([{ repository: '/work/repo' }, { repository: '/work/repo' }]);
+    expect(requests()).toEqual([]);
+    expect([...dialog().querySelectorAll('[role="alert"]')].map(a => a.textContent)).toEqual([damaged]);
+    // The block and the restore are for the folder's history, asked in the app's own dialogs
+    const digest = 'd'.repeat(64);
+    answer = request => ({ revoke: { revision, recovery: { digest, backup: 'unit-1.backup' } }, recover: { revision, restored: true }, status: ready } as Record<string, unknown>)[request.action as string];
+    await press('Block and restore history…');
+    expect(requests()).toEqual([expect.objectContaining({ action: 'revoke', local: true, repository: '/work/repo', base: '' })]);
+    expect(requests()[0].digest).toBeUndefined();
+    expect(dialog().textContent).toContain('This repository\'s Units history is blocked.');
+    expect(dialog().textContent).not.toMatch(/no branch|folder itself/i);
+    await press('Restore verified history…');
+    expect(requests()[1]).toEqual(expect.objectContaining({ action: 'recover', local: true, repository: '/work/repo', base: '', digest }));
+    expect(dialog().textContent).toContain('History restored. Check the project again.');
+    expect(base()).toEqual([['', 'Not read: check the project']]);
+    // Restored, the check reads the folder: its runs are shown for the branch the app says it is on
+    context = () => ({ contexts, branch: 'main' });
+    await press('Check project');
+    expect(requests().slice(2)).toEqual([expect.objectContaining({ action: 'status', repository: '/work/repo', base: 'main' })]);
+    expect(base()).toEqual([['main', 'None: the members work in this folder itself']]);
+    expect(requests().filter(r => r.action === 'start')).toEqual([]);
+  });
+
   it('on no branch opens the runs started with no base, and offers the bases it has runs from; a start that is answered leaves them open', async () => {
     const at = (base: string) => ({ local: true, project: '', repository: '/work/repo', base, localBuild: 'local', ciEnvironment: 'none' });
     context = () => ({ contexts: [at('develop'), at('main'), at('main'), at('develop')] });
@@ -3515,11 +3559,14 @@ describe('a unit from + (MCR-670, MCR-676)', () => {
     await act(async () => item('Unit runs…')!.click()); await flush();
     expect([requests(), document.querySelector('.units-runs')]).toEqual([[], null]);
     expect(host.textContent).toContain('Git did not answer for /work/repo: timed out. Open Unit runs again.');
+    // The service refused the folder: what it said is shown with the folder, and no base is stated or asked with
     context = () => { throw new Error('down'); };
     await plus();
     await act(async () => item('Unit runs…')!.click()); await flush();
-    expect([requests(), document.querySelector('.units-runs')]).toEqual([[], null]);
-    expect(host.textContent).toContain('The service did not say which branch /work/repo is on. Open Unit runs again.');
+    expect(requests()).toEqual([]);
+    expect([...document.querySelectorAll('.units-runs [role="alert"]')].map(a => a.textContent)).toEqual(['down']);
+    expect(document.querySelector('.units-launch-state')).toBeNull();
+    await act(async () => [...document.querySelectorAll('button')].find(b => b.textContent === 'Close')!.click());
     // A start is on its way when the runs are opened: its answer shows the lead and closes nothing
     context = () => ({ contexts: [], branch: 'main' });
     const start = held<unknown>();

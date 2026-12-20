@@ -643,3 +643,40 @@ it('blocks a Local project\'s history only as the way to its restore, and names 
   expect(host.textContent).toContain('History restored. Check the project again.');
   expect(host.textContent).not.toContain('opt in');
 });
+
+// PR 197 review: Live opens this for a folder the service refused, with what it said and no base read
+it('for a folder nobody read a base for shows what the service said, asks nothing with a base, and blocks and restores the folder\'s history', async () => {
+  const damaged = 'Units history is missing or damaged. Block the project and recover from a verified backup.';
+  const onReread = vi.fn();
+  const here = localBinding('/repo', '');
+  // Mounted twice, as React's strict mode does: the reason is said once and nothing is asked either time
+  await act(async () => root.render(<StrictMode>
+    <UnitRuns binding={here} unread={damaged} onReread={onReread} fresh={1} home="/home/me" isLive={() => false} onOpenSession={onOpenSession} onLaunched={onLaunched}/>
+  </StrictMode>));
+  await settle();
+  expect([...host.querySelectorAll('[role="alert"]')].map(a => a.textContent)).toEqual([damaged]);
+  expect(asked()).toEqual([]);
+  expect(onReread).not.toHaveBeenCalled();
+  // "None" is what a folder with no branch has. Here nobody knows
+  const base = host.querySelector<HTMLInputElement>('input')!;
+  expect([base.value, base.placeholder]).toEqual(['', 'Not read: check the project']);
+  expect(host.textContent).not.toMatch(/no branch|folder itself/i);
+  // The check is the folder asked for again by whoever opened this, never a status with a base made up
+  await click('Check project');
+  expect([onReread.mock.calls.length, asked()]).toEqual([1, []]);
+  result = { revision: 'r', recovery: { digest: 'receipt', backup: 'unit-test.backup' } };
+  await click('Block and restore history…');
+  expect(asked()).toEqual([expect.objectContaining({ action: 'revoke', local: true, repository: '/repo', base: '', revision: 'r', digest: undefined })]);
+  result = { revision: 'r', restored: true };
+  await click('Restore verified history…');
+  expect(last()).toEqual(expect.objectContaining({ action: 'recover', local: true, repository: '/repo', base: '', digest: 'receipt' }));
+  expect(host.textContent).toContain('History restored. Check the project again.');
+  await click('Check project');
+  expect([onReread.mock.calls.length, asked().length]).toEqual([2, 2]);
+  // A base the person types is their own word: the check asks with it, here
+  result = status;
+  await type(host.querySelector<HTMLInputElement>('input')!, 'main');
+  await click('Check project');
+  expect(last()).toEqual(expect.objectContaining({ action: 'status', base: 'main' }));
+  expect(onReread).toHaveBeenCalledTimes(2);
+});

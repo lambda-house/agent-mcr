@@ -197,7 +197,7 @@ interface LiveSessionRowProps {
 /** How long a confirmed lead may take to reach the list and still be shown in the pane that asked */
 const LEAD_WAIT_MS = 10_000;
 /** The unit dialog: a project's runs, or the wait for the binding the service holds for them */
-type UnitDialog = { view: 'runs'; binding: Binding; run?: string; bases?: string[]; fresh?: number } | { view: 'wait' };
+type UnitDialog = { view: 'runs'; binding: Binding; run?: string; bases?: string[]; fresh?: number; unread?: string } | { view: 'wait' };
 /** What a unit's lead does first, for the menus: a start asks nothing more (MCR-676) */
 const UNIT_START = 'Starts the lead for this folder at once. It says how the unit works and asks you for the task. Local only: nothing is pushed or merged.';
 /** A unit member's seat as a row says it: the member that leads is the lead */
@@ -809,9 +809,10 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
       if (gaps.length) { stopped(`This installation lacks roles the unit needs: ${gaps.join('; ')}`); return; }
       // From the branch the folder is on, where it is a checkout's top folder on one: each member gets a checkout of
       // its own. Anywhere else there is no base, and the members work in the folder itself. The app reads which: none
-      // is guessed from an earlier run, and Git that gave no answer starts nothing, in either way of working
+      // is guessed from an earlier run, and Git that gave no answer starts nothing, in either way of working. Known
+      // limit: that holds where Git is not installed too, so no unit starts in any folder there
       const known = await repositoryContexts(folder);
-      if (known.unread) { stopped(`${known.unread}. Whether this folder is a Git checkout on a branch decides how the unit works, so nothing was started: start the unit again.`); return; }
+      if (known.unread) { stopped(`${known.unread}. Whether this folder is a Git checkout on a branch decides how the unit works, so nothing was started. A unit needs Git installed and answering, in a folder outside a repository too: start the unit again when it does.`); return; }
       const binding = localBinding(folder, known.branch ?? '');
       const checked = await unitRuntime({ action: 'status', binding, revision: saved.revision });
       if (!('digest' in checked)) { stopped('Its Units history waits for a verified restore: open Unit runs from this folder\'s + to restore it.'); return; }
@@ -838,13 +839,19 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
   const openUnitRuns = async (folder: string) => {
     showUnit({ view: 'wait' });
     const at = unitAsk.current;
-    const known = await repositoryContexts(folder).catch(() => undefined);
-    // What Git did not say is not taken for "no base": the folder's recorded runs are shown, the latest first
-    const now = known && !known.unread ? [known.branch ?? ''] : [];
-    const bases = [...new Set([...now, ...(known?.contexts ?? []).map(c => c.base)])];
+    let known: Awaited<ReturnType<typeof repositoryContexts>> | undefined;
+    let refused = '';
+    try { known = await repositoryContexts(folder); } catch (reason) { refused = err(reason) || 'The service gave no answer for this folder.'; }
     if (at !== unitAsk.current) return;
+    // The service refused the folder, as it does for a history it cannot read (PR 197 review): its own words are shown
+    // with the folder, where that history is blocked and restored. No base was read, so the binding carries none as
+    // the address of the folder's history only: the dialog states no base and asks nothing with one
+    if (!known) { showUnit({ view: 'runs', binding: localBinding(folder, ''), unread: refused }); return; }
+    // What Git did not say is not taken for "no base": the folder's recorded runs are shown, the latest first
+    const now = known.unread ? [] : [known.branch ?? ''];
+    const bases = [...new Set([...now, ...(known.contexts ?? []).map(c => c.base)])];
     // Nothing says which runs to show: neither Git nor a recorded run. "No base" is not stated for a folder nobody read
-    if (!bases.length) { showUnit(null); setError(`${known?.unread ?? `The service did not say which branch ${tildePath(folder, home)} is on`}. Open Unit runs again.`); return; }
+    if (!bases.length) { showUnit(null); setError(`${known.unread}. Open Unit runs again.`); return; }
     showUnit({ view: 'runs', binding: localBinding(folder, bases[0]), bases });
   };
   /** A member's run, asked with the binding the service recorded for it: the row's own mark and folder decide nothing */
@@ -1833,7 +1840,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
     {unitsOn && unit && <Dialog open onClose={() => showUnit(null)} title="Unit runs" size="lg"
       footer={<Button variant="ghost" size="sm" onClick={() => showUnit(null)}>Close</Button>}>
       {unit.view === 'wait' ? <p role="status">Asking the service for these runs…</p>
-        : <UnitRuns key={`${unit.binding.project}\n${unit.binding.repository}\n${unit.run ?? ''}`} binding={unit.binding} run={unit.run} bases={unit.bases} fresh={unit.fresh} home={home} unavailable={unitUnavailable} isLive={listsSession} onOpenSession={openUnitSession} onLaunched={() => void refresh()} onUnconfirmed={unitUnconfirmed}/>}
+        : <UnitRuns key={`${unit.binding.project}\n${unit.binding.repository}\n${unit.run ?? ''}`} binding={unit.binding} run={unit.run} bases={unit.bases} fresh={unit.fresh} unread={unit.unread} onReread={() => void openUnitRuns(unit.binding.repository)} home={home} unavailable={unitUnavailable} isLive={listsSession} onOpenSession={openUnitSession} onLaunched={() => void refresh()} onUnconfirmed={unitUnconfirmed}/>}
     </Dialog>}
     {tools}
     <main className="hs-live-layout">

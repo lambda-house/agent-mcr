@@ -439,6 +439,8 @@ fn unit_branch(git: &dyn crate::changes::Git, repository: &str) -> Result<Option
 /// refusal looks like "not a work tree" here, and Git refuses the members there as well. Git
 /// that could not run or ran out of time is an error and not "no branch": the page starts
 /// nothing then, so a checkout nobody had time to read is not worked in without its worktrees.
+/// Known limit: Git that is not installed is such an error as well, so no unit starts in any
+/// folder there, one outside every repository included.
 fn unit_base(git: &dyn crate::changes::Git, repository: &str) -> Result<Option<String>, String> {
     let dir = std::path::Path::new(repository);
     let unread = |e: String| format!("Git did not answer for {repository}: {e}");

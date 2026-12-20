@@ -15,6 +15,13 @@ export interface UnitRunsProps {
   bases?: string[];
   /** Counts the starts confirmed elsewhere while this is open: each one has the runs read again */
   fresh?: number;
+  /**
+   * The service's own words for why it said nothing about this folder, as for a history it cannot read. No base is
+   * known then: none is shown or asked with, and only the block and the restore of the folder's history are offered
+   */
+  unread?: string;
+  /** Asks for this folder again, where `unread` left its base unknown: the check does that and no more */
+  onReread?: () => void;
   home?: string;
   /** Why no member can be started on this installation now; history, closing and revoking stay */
   unavailable?: Unavailable;
@@ -32,6 +39,8 @@ const seat = (member: string) => member === 'supervisor' ? 'lead' : member;
 const LAUNCHES: Action[] = ['engineer', 'validate', 'replaceLead', 'replaceValidator'];
 /** A Local unit with no base, as a folder with no branch to start from gives it (MCR-676) */
 const NO_BASE = 'None: the members work in this folder itself';
+/** A folder the service said nothing about: "none" is not stated for a base nobody read */
+const UNREAD_BASE = 'Not read: check the project';
 
 /**
  * A project's unit runs (MCR-670): what its members recorded, links to their sessions, and
@@ -40,7 +49,7 @@ const NO_BASE = 'None: the members work in this folder itself';
  * project has no opt-in and no approval (MCR-676): only a Work project's are given and
  * revoked here. Every action but the check is asked again in the app's own dialog.
  */
-export default function UnitRuns({ binding: given, run: asked, bases = [], fresh = 0, home = '', unavailable: why, isLive, onOpenSession, onLaunched, onUnconfirmed }: UnitRunsProps) {
+export default function UnitRuns({ binding: given, run: asked, bases = [], fresh = 0, unread = '', onReread, home = '', unavailable: why, isLive, onOpenSession, onLaunched, onUnconfirmed }: UnitRunsProps) {
   const id = useId();
   const [binding, setBinding] = useState(given);
   const [saved, setSaved] = useState<SavedUnit>();
@@ -59,6 +68,8 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
   const sending = useRef(false);
   const mounted = useRef(true);
   const fixed = !!asked;
+  // Until a repository, a mode or a base is given here, which is the person's own word for what to ask with
+  const unknown = !!unread && !fixed && binding.local && binding.repository === given.repository && !binding.base;
 
   const forget = () => { epoch.current++; setStatus(undefined); setRecovery(undefined); setNotice(''); setError(''); };
   const rebind = (patch: Partial<Binding>) => { forget(); setBinding(b => ({ ...b, ...patch })); };
@@ -108,6 +119,8 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
   };
   // Opening this is the request to see the runs: the check asks nothing of the person
   const check = async (on = binding) => {
+    // No base was read for this folder: nothing is asked with one that is made up. The folder is asked for again
+    if (unknown && on === binding) { onReread?.(); return; }
     let unit = saved;
     if (!unit) {
       const at = epoch.current;
@@ -117,9 +130,18 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
     }
     if (bound(on)) await perform('status', undefined, unit, on);
   };
-  useEffect(() => { mounted.current = true; void check(); return () => { mounted.current = false; epoch.current++; }; }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    mounted.current = true;
+    if (unknown) {
+      // What the service said stays on show with the way to a restore. A restore names the saved unit; a block needs none
+      const at = epoch.current;
+      setError(unread);
+      loadSavedUnit().then(read => { if (at === epoch.current) setSaved(read); }, () => { /* The block is still asked; the next check says why */ });
+    } else void check();
+    return () => { mounted.current = false; epoch.current++; };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
   // A lead started from Live while this is open is not in the list read before it. An action under way answers with it
-  useEffect(() => { if (fresh) void check(); }, [fresh]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (fresh && !unknown) void check(); }, [fresh]); // eslint-disable-line react-hooks/exhaustive-deps
   const choose = async () => {
     if (sending.current) return;
     const repository = await pickDirectory().catch(() => null);
@@ -171,7 +193,7 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
       {(Object.keys(WORK_FIELDS) as (keyof typeof WORK_FIELDS)[]).filter(field => !binding.local || field === 'base').map(field => [
         <label key={`${field}-label`} htmlFor={`${id}-${field}`}>{field === 'base' && binding.local ? 'Base' : WORK_FIELDS[field]}</label>,
         fixed ? <code key={field} id={`${id}-${field}`}>{field === 'base' && inFolder ? NO_BASE : binding[field]}</code>
-          : <input key={field} id={`${id}-${field}`} value={binding[field]} spellCheck={false} placeholder={field === 'base' && binding.local ? NO_BASE : undefined} onChange={e => rebind({ [field]: e.target.value })}/>,
+          : <input key={field} id={`${id}-${field}`} value={binding[field]} spellCheck={false} placeholder={field === 'base' && binding.local ? unknown ? UNREAD_BASE : NO_BASE : undefined} onChange={e => rebind({ [field]: e.target.value })}/>,
       ])}
     </fieldset>
     {elsewhere.length > 0 && <p className="units-hint units-runs-bases">Runs from another base: {elsewhere.map(base =>
