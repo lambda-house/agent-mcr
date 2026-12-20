@@ -749,12 +749,14 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
   // Only the session the service named is shown: never the newest row or one that looks like the task
   useEffect(() => {
     if (!lead || !hosted.some(h => h.id === lead.session)) return;
-    // The pane that asked was closed: the lead stays in the list, and no other pane's session is replaced
-    if (!leaves.some(l => l.id === lead.pane)) { setLead(null); return; }
+    // No pane can show a session: one is added beside the list, as for any start (MCR-671)
+    if (!slots.length) { setLead(null); select(lead.session); return; }
+    // The pane that asked was closed, or shows a panel now: the lead stays in the list, and no other pane's session is replaced
+    if (!slots.some(l => l.id === lead.pane)) { setLead(null); return; }
     if (lead.pane !== focusedPane) { setFocusedPane(lead.pane); return; }
     setLead(null);
     select(lead.session);
-  }, [lead, hosted, focusedPane, leaves]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [lead, hosted, focusedPane, slots]); // eslint-disable-line react-hooks/exhaustive-deps
   // A lead the list does not hold soon is found in the list or under Unit runs: no later poll moves the focus
   useEffect(() => {
     if (!lead) return;
@@ -1774,7 +1776,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
         : unit.view === 'launch'
         ? <UnitLaunch folder={unit.folder} home={home} unavailable={unitUnavailable} isLive={listsSession} onOpenSession={openUnitSession} onLaunched={() => void refresh()}
           onStarted={(session, current) => unitStarted(session, current, unit.pane)} onUnconfirmed={unitUnconfirmed}/>
-        : <UnitRuns key={`${unit.binding.project}\n${unit.binding.repository}\n${unit.run ?? ''}`} binding={unit.binding} run={unit.run} home={home} unavailable={unitUnavailable} isLive={listsSession} onOpenSession={openUnitSession} onLaunched={() => void refresh()}/>}
+        : <UnitRuns key={`${unit.binding.project}\n${unit.binding.repository}\n${unit.run ?? ''}`} binding={unit.binding} run={unit.run} home={home} unavailable={unitUnavailable} isLive={listsSession} onOpenSession={openUnitSession} onLaunched={() => void refresh()} onUnconfirmed={unitUnconfirmed}/>}
     </Dialog>}
     {tools}
     <main className="hs-live-layout">

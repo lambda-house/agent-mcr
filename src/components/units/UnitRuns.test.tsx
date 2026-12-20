@@ -18,6 +18,7 @@ let revision: string;
 let live: string[];
 const onOpenSession = vi.fn();
 const onLaunched = vi.fn();
+const onUnconfirmed = vi.fn();
 const status: Status = { revision: 'r', digest: 'abc', charter: 'stable', optedIn: false, approved: false, blockers: [], limitations: ['Local only'], runs: [] };
 const work: Binding = { local: false, project: 'demo', repository: '/repo', base: 'main', localBuild: 'build', ciEnvironment: 'test' };
 const lead: Run = { confirmed: true, runId: 'old', digest: 'before', issue: 'w-2', member: 'supervisor', session: 'previous', head: null };
@@ -31,13 +32,13 @@ const type = (input: HTMLInputElement, value: string) => act(async () => {
 const asked = () => vi.mocked(invoke).mock.calls.filter(([command]) => command === 'unit_runtime').map(([, args]) => (args as { request: Record<string, unknown> }).request);
 const last = () => asked()[asked().length - 1];
 const show = (props: Partial<Parameters<typeof UnitRuns>[0]> = {}) => act(async () => root.render(
-  <UnitRuns binding={work} home="/home/me" isLive={id => live.includes(id)} onOpenSession={onOpenSession} onLaunched={onLaunched} {...props}/>));
+  <UnitRuns binding={work} home="/home/me" isLive={id => live.includes(id)} onOpenSession={onOpenSession} onLaunched={onLaunched} onUnconfirmed={onUnconfirmed} {...props}/>));
 
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   host = document.createElement('div'); document.body.append(host); root = createRoot(host);
   result = status; revision = 'r'; live = [];
-  onOpenSession.mockReset(); onLaunched.mockReset();
+  onOpenSession.mockReset(); onLaunched.mockReset(); onUnconfirmed.mockReset();
   vi.mocked(pickDirectory).mockReset().mockResolvedValue('/repo');
   vi.mocked(invoke).mockReset().mockImplementation(async command => {
     switch (command) {
@@ -238,7 +239,8 @@ it('revokes a project\'s opt-in with no live member and no task', async () => {
   expect(host.textContent).toContain('Project opted in');
 });
 
-it('acts on nothing of an answer for another saved revision', async () => {
+// Defensive only: the service refuses a revision saved over with STALE (the last test here) and never answers under another one
+it('acts on nothing of a success under another saved revision, which the service does not send', async () => {
   result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, digest: status.charter }] };
   await show();
   revision = 'newer';
@@ -305,4 +307,31 @@ it('reads the saved unit again after a refusal, so the next check names the revi
   await click('Check project');
   await click('Revoke opt-in…');
   expect(last()).toEqual(expect.objectContaining({ action: 'revoke', revision: 'newer' }));
+});
+
+it('tells the host of a member\'s launch that failed after the view was left, and of nothing else (MCR-671)', async () => {
+  result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, digest: status.charter }] };
+  const late = async (label: string, reason: string) => {
+    await show();
+    let refuse!: (reason: unknown) => void;
+    vi.mocked(invoke).mockImplementationOnce(() => new Promise((_, no) => { refuse = no; }));
+    await act(async () => { button(label)!.click(); });
+    await act(async () => root.unmount());
+    await act(async () => refuse(reason));
+    root = createRoot(host);
+  };
+  await late('Start engineer…', 'The runner did not answer. Unit launch unconfirmed. Check Live for eng-1 before proceeding.');
+  expect(onUnconfirmed).toHaveBeenCalledTimes(1);
+  expect(onUnconfirmed).toHaveBeenCalledWith('The runner did not answer. Unit launch unconfirmed. Check Live for eng-1 before proceeding. Nothing is started twice: open Unit runs to check the launch.');
+  expect(last()).toEqual(expect.objectContaining({ action: 'engineer' }));
+  // A no in the app's dialog started nothing, and a revocation is no launch
+  await late('Start engineer…', 'Cancelled');
+  await late('Revoke opt-in…', 'The service did not answer');
+  expect(onUnconfirmed).toHaveBeenCalledTimes(1);
+  // While the view is shown it says so itself
+  await show();
+  vi.mocked(invoke).mockRejectedValueOnce('The runner did not answer.');
+  await click('Start engineer…');
+  expect(host.querySelector('[role=alert]')!.textContent).toContain('The runner did not answer.');
+  expect(onUnconfirmed).toHaveBeenCalledTimes(1);
 });

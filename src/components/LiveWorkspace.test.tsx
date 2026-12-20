@@ -18,7 +18,7 @@ import { DEFAULT_LIVE_LIST } from '../utils/harness';
 import { liveNav } from '../utils/liveNav';
 import { hostedDetail } from './SessionRow';
 import { useSessionsLayout } from '../sessionsLayout';
-import { closeLeaf, leaves } from '@lambda-house/workbench';
+import { closeLeaf, leaves, setPane } from '@lambda-house/workbench';
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { useReferenceLinks } from '../utils/referenceLinks';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -3674,5 +3674,71 @@ describe('a unit from + (MCR-670)', () => {
     expect(host.textContent).toContain('Unit lead');
     expect(shown()).toEqual(['r1']);
     expect(leaves(useSessionsLayout.getState().layouts.live).map(l => l.id)).toContain(kept.id);
+  });
+
+  it('opens the confirmed lead in a new pane when Live has none left for a session (MCR-671)', async () => {
+    await show();
+    const layout = () => useSessionsLayout.getState().layouts.live;
+    await act(async () => { useSessionsLayout.getState().setLayout('live', closeLeaf(layout(), leaves(layout())[1].id)); }); await flush();
+    expect(leaves(layout()).map(l => l.pane?.type)).toEqual(['live-sessions']);
+    vi.mocked(harnessApi.list).mockResolvedValue([running, lead]);
+    answer = request => request.action === 'start' ? started : ready;
+    await plus();
+    await act(async () => item('Feature delivery…')!.click()); await flush();
+    await type(TASK);
+    await step('Check project');
+    await step('Start unit…'); await flush();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(shown()).toEqual(['lead-1']);
+    expect(leaves(layout()).map(l => l.pane?.type)).toEqual(['live-sessions', 'session']);
+  });
+
+  it('leaves the other panes alone when the pane that asked shows a panel before the lead is listed (MCR-671)', async () => {
+    const shell: Hosted = { ...ended, id: 's1', started: 3, exit: null, title: 'Second shell' };
+    vi.mocked(harnessApi.list).mockResolvedValue([shell, running]);
+    const row = (name: string) => [...host.querySelectorAll('.hs-item')].find(b => b.textContent?.includes(name)) as HTMLButtonElement;
+    await show();
+    await act(async () => row('Fixing tests').click()); await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>('.hs-list button[aria-label$="pane menu"]')!.click());
+    await act(async () => [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(b => b.textContent === 'Split Right')!.click()); await flush();
+    const layout = () => useSessionsLayout.getState().layouts.live;
+    const [, empty, kept] = leaves(layout());
+    act(() => useSessionsLayout.getState().focus('live', empty.id));
+    const wait = held<unknown>();
+    answer = request => request.action === 'start' ? wait.promise : ready;
+    await plus();
+    await act(async () => item('Feature delivery…')!.click()); await flush();
+    await type(TASK);
+    await step('Check project');
+    await act(async () => primary().click());
+    // …and the pane that asked is given to a panel while the confirmation is open: a session cannot open there any more
+    await act(async () => { useSessionsLayout.getState().setLayout('live', setPane(layout(), empty.id, { type: 'board', key: 'board' })); }); await flush();
+    expect(shown()).toEqual(['r1']);
+    vi.mocked(harnessApi.list).mockResolvedValue([shell, running, lead]);
+    await act(async () => wait.give(started)); await flush(); await flush();
+    // The lead is in the list; the panel and the pane the person kept show what they showed
+    expect(host.textContent).toContain('Unit lead');
+    expect(shown()).toEqual(['r1']);
+    expect(leaves(layout()).map(l => [l.id, l.pane?.type])).toEqual([[expect.any(String), 'live-sessions'], [empty.id, 'board'], [kept.id, 'session']]);
+  });
+
+  it('says in Live that a member\'s launch failed after its runs were closed, and reads the list for what it left (MCR-671)', async () => {
+    const wait = held<unknown>();
+    const runs = { ...ready, charter: 'c', runs: [{ confirmed: true, runId: 'run-abcdef-1', digest: 'c', member: 'supervisor', session: 'lead-1', issue: 'Add the export button', head: null }] };
+    answer = request => request.action === 'engineer' ? wait.promise : runs;
+    contexts = [here];
+    await show();
+    await plus();
+    await act(async () => item('Unit runs…')!.click()); await flush();
+    await act(async () => [...document.querySelectorAll<HTMLButtonElement>('.units-run button')].find(b => b.textContent === 'Start engineer…')!.click());
+    await close();
+    const lists = vi.mocked(harnessApi.listSince).mock.calls.length;
+    await act(async () => wait.refuse('The runner did not answer. Unit launch unconfirmed. Check Live for eng-1 before proceeding.')); await flush();
+    const said = () => [...host.querySelectorAll('[role="alert"]')].find(a => a.textContent?.includes('Check Live for eng-1 before proceeding. Nothing is started twice: open Unit runs to check the launch.'));
+    expect(said()).toBeDefined();
+    expect(vi.mocked(harnessApi.listSince).mock.calls.length).toBeGreaterThan(lists);
+    expect(requests().filter(r => r.action === 'engineer')).toHaveLength(1);
+    await act(async () => [...said()!.querySelectorAll('button')].find(b => b.textContent === 'Dismiss')!.click());
+    expect(said()).toBeUndefined();
   });
 });

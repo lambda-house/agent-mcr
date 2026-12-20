@@ -19,10 +19,13 @@ export interface UnitRunsProps {
   onOpenSession: (session: string) => void;
   /** A recovery action started a member: the list is read again. No focus moves. */
   onLaunched: () => void;
+  /** A member's launch that failed after this view was left: it may have left one to check, and nothing here can say so */
+  onUnconfirmed?: (message: string) => void;
 }
 
 interface Group { runId: string; runs: Run[]; delivery?: Delivery }
 const seat = (member: string) => member === 'supervisor' ? 'lead' : member;
+const LAUNCHES: Action[] = ['engineer', 'validate', 'replaceLead', 'replaceValidator'];
 
 /**
  * A project's unit runs (MCR-670): what its members recorded, links to their sessions, and
@@ -30,7 +33,7 @@ const seat = (member: string) => member === 'supervisor' ? 'lead' : member;
  * a first launch that went missing is closed here, completed work is read here, and the
  * opt-in is revoked here. Every action but the check is asked again in the app's own dialog.
  */
-export default function UnitRuns({ binding: given, run: asked, home = '', unavailable: why, isLive, onOpenSession, onLaunched }: UnitRunsProps) {
+export default function UnitRuns({ binding: given, run: asked, home = '', unavailable: why, isLive, onOpenSession, onLaunched, onUnconfirmed }: UnitRunsProps) {
   const id = useId();
   const [binding, setBinding] = useState(given);
   const [saved, setSaved] = useState<SavedUnit>();
@@ -72,7 +75,11 @@ export default function UnitRuns({ binding: given, run: asked, home = '', unavai
         if (next.started) setNotice(`Started the ${seat(next.started.member)} as ${next.started.session}.`);
       }
     } catch (reason) {
-      if (!here()) return;
+      if (!here()) {
+        // The view is gone (MCR-671): the service keeps what the launch reserved, and the host says where to check it
+        if (LAUNCHES.includes(action) && !cancelled(reason)) onUnconfirmed?.(`${String(reason)} Nothing is started twice: open Unit runs to check the launch.`);
+        return;
+      }
       if (cancelled(reason)) { setNotice('Cancelled. Nothing was changed.'); return; }
       // A fresh check comes before anything else is tried: no launch is asked for twice
       setStatus(undefined); setError(String(reason));
