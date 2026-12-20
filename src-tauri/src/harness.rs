@@ -8151,7 +8151,14 @@ impl Harness {
             None => None,
         };
         *branch_made = pending.as_ref().and_then(|pending| pending.created_branch()).map(str::to_owned);
-        if matches!(origin, Origin::Unit(_)) {
+        // A Local unit asked for with no base has no checkout to make: each member starts in the
+        // unit's own folder, as a session does (owner, 20 Dec 2026, MCR-676)
+        if matches!(origin, Origin::Unit(_)) && local_unit && req["worktree"].is_null() && req["unitRequest"]["base"] == "" {
+            let folder = req["unitRequest"]["repository"].as_str().ok_or("Missing Unit repository")?;
+            if original_dir.as_deref() != Some(Path::new(folder)) {
+                return Err("The folder does not match the Unit's".into());
+            }
+        } else if matches!(origin, Origin::Unit(_)) {
             let repo = req["worktree"]["repo"].as_str().ok_or("Missing Unit repository")?;
             if !pending.as_ref().is_some_and(|tree| tree.matches_unit(Path::new(repo), req["worktree"]["commit"].as_str())) {
                 return Err("The checkout does not match the Unit repository, new branch or exact head".into());
@@ -13351,9 +13358,9 @@ fn agent_tools() -> Value {
             "ref": {"type": "string", "description": "A pull request, run id, ticket or session id, if there is one"},
             "expect_hours": {"type": "number", "description": "When you expect it to be over, in hours from now (0.25 is a quarter of an hour)"},
         }), &["kind", "on", "expect_hours"], false),
-        tool("unit", "For a member of a Feature Delivery run only: the run's records. Each member's record is its own word, kept with its session; the harness checks none of it against git or GitHub. status: the pull request, heads, verdicts, findings and what is still open. Lead: engineer (start an engineer on its own unit branch), review (head only for a local run, head and pr for a published one: start an independent validator), followup (finding, issue: the issue filed for a P3 finding), check (head, pr: whether the records allow the merge, once you saw the pull request's CI green on the merge result of that head), merged (commit: the merge commit, after the merge). Engineer: ready (head: the build and the tests passed on this commit). Validator: verdict (verdict, findings, resolved), once.", json!({
-            "action": {"type": "string", "enum": ["status", "engineer", "ready", "review", "verdict", "followup", "check", "merged"]},
-            "head": {"type": "string", "description": "ready, review, check: the full lowercase commit id"},
+        tool("unit", "For a member of a Feature Delivery run only: the run's records. Each member's record is its own word, kept with its session; the harness checks none of it against git or GitHub. status: the pull request, heads, verdicts, findings and what is still open. Lead: task (task: the operator's task in one line, once, for a local run that started without one), engineer (start an engineer: on its own unit branch, or in the unit's folder where your task says the unit works in one folder with no branch), review (head only for a local run, head and pr for a published one, neither in a folder with no branch: start an independent validator), followup (finding, issue: the issue filed for a P3 finding), check (head, pr: whether the records allow the merge, once you saw the pull request's CI green on the merge result of that head), merged (commit: the merge commit, after the merge). Engineer: ready (head: the build and the tests passed on this commit; no head in a folder with no branch). Validator: verdict (verdict, findings, resolved), once.", json!({
+            "action": {"type": "string", "enum": ["status", "task", "engineer", "ready", "review", "verdict", "followup", "check", "merged"]},
+            "head": {"type": "string", "description": "ready, review, check: the full lowercase commit id. Left out where the unit works in one folder with no branch"},
             "pr": {"type": "integer", "description": "review, check: the pull request's number"},
             "verdict": {"type": "string", "enum": ["approve", "request-changes", "reject"]},
             "findings": {"type": "array", "description": "verdict: what this head still has wrong. The harness numbers them", "items": {"type": "object", "properties": {"severity": {"type": "string", "enum": ["P1", "P2", "P3"]}, "title": {"type": "string", "description": "One plain line"}, "where": {"type": "string", "description": "File and line, or the place, in one line"}}, "required": ["severity", "title", "where"], "additionalProperties": false}},
@@ -13361,6 +13368,7 @@ fn agent_tools() -> Value {
             "finding": {"type": "string", "description": "followup: the finding's id"},
             "issue": {"type": "string", "description": "followup: the Jira key or Work item you filed"},
             "commit": {"type": "string", "description": "merged: the merge commit's full id"},
+            "task": {"type": "string", "description": "task: what the operator asked for, in one line, without secrets"},
         }), &["action"], false),
         tool("wait_clear", "Clear a wait of yours that is over.", json!({"wait": {"type": "string"}, "outcome": {"type": "string", "description": "How it ended, in a few words"}}), &["wait"], false),
         tool("wait_list", "Your open waits, and those of your executors.", json!({}), &[], true),

@@ -82,7 +82,7 @@ export default function Units({ shipped, codec, onImport, onExport, preset, onSa
     const revision = await onSave(text, saved.revision);
     setSaved({ yaml: text, revision });
     setImported(false);
-    return 'Saved locally. The new revision requires charter approval.';
+    return 'Saved locally. A unit started from now on uses it; a Work project approves the new charter first.';
   });
   const exportFile = () => unit && run('Export', async () => {
     const name = `${unit.definition.metadata.name}.yaml`;

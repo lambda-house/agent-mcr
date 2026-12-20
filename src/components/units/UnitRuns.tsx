@@ -3,7 +3,7 @@ import { Button } from '@lambda-house/ui';
 import { incident, useIncidentState } from '../../utils/incidents';
 import { pickDirectory } from '../../utils/tauri';
 import { tildePath } from '../../utils/paths';
-import { FULL_COMMIT, WORK_FIELDS, bound, cancelled, loadSavedUnit, unitRuntime, type Action, type Binding, type Delivery, type Recovery, type Run, type SavedUnit, type Status, type Unavailable } from './runtime';
+import { FULL_COMMIT, WORK_FIELDS, bound, cancelled, loadSavedUnit, shared, unitRuntime, type Action, type Binding, type Delivery, type Recovery, type Run, type SavedUnit, type Status, type Unavailable } from './runtime';
 import './units.css';
 
 export interface UnitRunsProps {
@@ -11,6 +11,17 @@ export interface UnitRunsProps {
   binding: Binding;
   /** The run a member row asked for. Its binding is the service's own and is not edited here. */
   run?: string;
+  /** The base a start in this folder takes now and the bases it has local runs from, latest first ('' is none: the folder itself). Each has its own runs, and one is shown at a time */
+  bases?: string[];
+  /** Counts the starts confirmed elsewhere while this is open: each one has the runs read again */
+  fresh?: number;
+  /**
+   * The service's own words for why it said nothing about this folder, as for a history it cannot read. No base is
+   * known then: none is shown or asked with, and only the block and the restore of the folder's history are offered
+   */
+  unread?: string;
+  /** Asks for this folder again, where `unread` left its base unknown: the check does that and no more */
+  onReread?: () => void;
   home?: string;
   /** Why no member can be started on this installation now; history, closing and revoking stay */
   unavailable?: Unavailable;
@@ -26,14 +37,19 @@ export interface UnitRunsProps {
 interface Group { runId: string; runs: Run[]; delivery?: Delivery }
 const seat = (member: string) => member === 'supervisor' ? 'lead' : member;
 const LAUNCHES: Action[] = ['engineer', 'validate', 'replaceLead', 'replaceValidator'];
+/** A Local unit with no base, as a folder with no branch to start from gives it (MCR-676) */
+const NO_BASE = 'None: the members work in this folder itself';
+/** A folder the service said nothing about: "none" is not stated for a base nobody read */
+const UNREAD_BASE = 'Not read: check the project';
 
 /**
  * A project's unit runs (MCR-670): what its members recorded, links to their sessions, and
  * under Recovery what the lead normally does itself. It needs no task and no live member:
- * a first launch that went missing is closed here, completed work is read here, and the
- * opt-in is revoked here. Every action but the check is asked again in the app's own dialog.
+ * a first launch that went missing is closed here and completed work is read here. A Local
+ * project has no opt-in and no approval (MCR-676): only a Work project's are given and
+ * revoked here. Every action but the check is asked again in the app's own dialog.
  */
-export default function UnitRuns({ binding: given, run: asked, home = '', unavailable: why, isLive, onOpenSession, onLaunched, onUnconfirmed }: UnitRunsProps) {
+export default function UnitRuns({ binding: given, run: asked, bases = [], fresh = 0, unread = '', onReread, home = '', unavailable: why, isLive, onOpenSession, onLaunched, onUnconfirmed }: UnitRunsProps) {
   const id = useId();
   const [binding, setBinding] = useState(given);
   const [saved, setSaved] = useState<SavedUnit>();
@@ -52,6 +68,8 @@ export default function UnitRuns({ binding: given, run: asked, home = '', unavai
   const sending = useRef(false);
   const mounted = useRef(true);
   const fixed = !!asked;
+  // Until a repository, a mode or a base is given here, which is the person's own word for what to ask with
+  const unknown = !!unread && !fixed && binding.local && binding.repository === given.repository && !binding.base;
 
   const forget = () => { epoch.current++; setStatus(undefined); setRecovery(undefined); setNotice(''); setError(''); };
   const rebind = (patch: Partial<Binding>) => { forget(); setBinding(b => ({ ...b, ...patch })); };
@@ -69,12 +87,12 @@ export default function UnitRuns({ binding: given, run: asked, home = '', unavai
       if (!here()) return;
       if (next.revision !== revision) {
         forget(); setSaved(undefined);
-        setNotice('The saved unit changed. Check the project again: a changed charter needs a new approval.');
+        setNotice(on.local ? 'The saved unit changed. Check the project again.' : 'The saved unit changed. Check the project again: a changed charter needs a new approval.');
         return;
       }
       setStatus(undefined); setRecovery(undefined);
       if ('recovery' in next) setRecovery(next.recovery);
-      else if ('restored' in next) setNotice('History restored. Check the project and opt in again before approving the charter.');
+      else if ('restored' in next) setNotice(on.local ? 'History restored. Check the project again.' : 'History restored. Check the project and opt in again before approving the charter.');
       else if (action === 'revoke') setNotice('Project opt-in revoked.');
       else {
         setStatus(next);
@@ -100,7 +118,9 @@ export default function UnitRuns({ binding: given, run: asked, home = '', unavai
     } finally { sending.current = false; setPending(false); }
   };
   // Opening this is the request to see the runs: the check asks nothing of the person
-  const check = async () => {
+  const check = async (on = binding) => {
+    // No base was read for this folder: nothing is asked with one that is made up. The folder is asked for again
+    if (unknown && on === binding) { onReread?.(); return; }
     let unit = saved;
     if (!unit) {
       const at = epoch.current;
@@ -108,9 +128,20 @@ export default function UnitRuns({ binding: given, run: asked, home = '', unavai
       if (at !== epoch.current) return;
       setSaved(unit);
     }
-    if (bound(binding)) await perform('status', undefined, unit);
+    if (bound(on)) await perform('status', undefined, unit, on);
   };
-  useEffect(() => { mounted.current = true; void check(); return () => { mounted.current = false; epoch.current++; }; }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    mounted.current = true;
+    if (unknown) {
+      // What the service said stays on show with the way to a restore. A restore names the saved unit; a block needs none
+      const at = epoch.current;
+      setError(unread);
+      loadSavedUnit().then(read => { if (at === epoch.current) setSaved(read); }, () => { /* The block is still asked; the next check says why */ });
+    } else void check();
+    return () => { mounted.current = false; epoch.current++; };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  // A lead started from Live while this is open is not in the list read before it. An action under way answers with it
+  useEffect(() => { if (fresh && !unknown) void check(); }, [fresh]); // eslint-disable-line react-hooks/exhaustive-deps
   const choose = async () => {
     if (sending.current) return;
     const repository = await pickDirectory().catch(() => null);
@@ -121,7 +152,16 @@ export default function UnitRuns({ binding: given, run: asked, home = '', unavai
     else rebind({ repository });
   };
 
+  // A run belongs to the base it started from (MCR-676: the branch its folder was on, or none). Another base's runs,
+  // and a launch left to check there, are one click away and never mixed into this list
+  // The bases were read for the folder this opened with: another repository chosen here has its own, not asked for
+  const elsewhere = fixed || !binding.local || binding.repository !== given.repository ? [] : bases.filter(base => base !== binding.base);
+  // Through the check: it reads the saved unit where none is held, and says why where it cannot
+  const rebase = (base: string) => { const on = { ...binding, base }; forget(); setBinding(on); void check(on); };
+
   const ready = !!status?.optedIn && status.approved && !status.blockers.length;
+  // No commit is named where the members share the folder: a head the service gives there is its name for a review
+  const inFolder = shared(binding);
   const latest = new Map<string, Run>();
   const uncertain = new Set<string>();
   const groups: Group[] = [];
@@ -152,15 +192,19 @@ export default function UnitRuns({ binding: given, run: asked, home = '', unavai
       </>}
       {(Object.keys(WORK_FIELDS) as (keyof typeof WORK_FIELDS)[]).filter(field => !binding.local || field === 'base').map(field => [
         <label key={`${field}-label`} htmlFor={`${id}-${field}`}>{field === 'base' && binding.local ? 'Base' : WORK_FIELDS[field]}</label>,
-        fixed ? <code key={field} id={`${id}-${field}`}>{binding[field]}</code>
-          : <input key={field} id={`${id}-${field}`} value={binding[field]} spellCheck={false} onChange={e => rebind({ [field]: e.target.value })}/>,
+        fixed ? <code key={field} id={`${id}-${field}`}>{field === 'base' && inFolder ? NO_BASE : binding[field]}</code>
+          : <input key={field} id={`${id}-${field}`} value={binding[field]} spellCheck={false} placeholder={field === 'base' && binding.local ? unknown ? UNREAD_BASE : NO_BASE : undefined} onChange={e => rebind({ [field]: e.target.value })}/>,
       ])}
     </fieldset>
+    {elsewhere.length > 0 && <p className="units-hint units-runs-bases">Runs from another base: {elsewhere.map(base =>
+      <Button key={base} size="xs" disabled={pending} title={base ? `Show the runs started from ${base}` : 'Show the runs started with no base, in the folder itself'} onClick={() => rebase(base)}>{base || 'none (the folder itself)'}</Button>)}</p>}
     <div className="units-launch-actions units-runs-actions">
       <Button size="sm" disabled={pending || !bound(binding)} onClick={() => void check()}>Check project</Button>
-      {status && !status.optedIn && <Button size="sm" disabled={pending} onClick={() => void perform('optIn')}>Opt in…</Button>}
-      {status?.optedIn && !status.approved && <Button size="sm" disabled={pending || status.blockers.length > 0} onClick={() => void perform('approve')}>Review charter…</Button>}
-      {!recovery && (status?.optedIn || error) && <Button size="sm" disabled={pending || !bound(binding)} onClick={() => void perform('revoke')}>Revoke opt-in…</Button>}
+      {!binding.local && status && !status.optedIn && <Button size="sm" disabled={pending} onClick={() => void perform('optIn')}>Opt in…</Button>}
+      {!binding.local && status?.optedIn && !status.approved && <Button size="sm" disabled={pending || status.blockers.length > 0} onClick={() => void perform('approve')}>Review charter…</Button>}
+      {!binding.local && !recovery && (status?.optedIn || error) && <Button size="sm" disabled={pending || !bound(binding)} onClick={() => void perform('revoke')}>Revoke opt-in…</Button>}
+      {/* A Local project has no opt-in to revoke: the same request is only the way to a restore, for a history that cannot be read */}
+      {binding.local && !recovery && error && <Button size="sm" disabled={pending || !bound(binding)} title="Only for a history the service says is missing or damaged: one it can read is not blocked" onClick={() => void perform('revoke')}>Block and restore history…</Button>}
     </div>
     {unavailable && <p className="units-gap" role="status">{unavailable}</p>}
     {notice && <p role="status">{notice}</p>}
@@ -168,14 +212,16 @@ export default function UnitRuns({ binding: given, run: asked, home = '', unavai
     {error && <p role="alert" className="units-error">{error}</p>}
     {late.map(said => <p key={said} role="alert" className="units-error">{said} <Button variant="ghost" size="xs" onClick={() => setLate(all => all.filter(one => one !== said))}>Dismiss</Button></p>)}
     {recovery && <div>
-      <p>Project opt-in revoked. Restore the verified backup to keep all runs and review counts. You must opt in and approve again.</p>
+      <p>{binding.local
+        ? 'This repository\'s Units history is blocked. Restore the verified backup to keep all runs and review counts.'
+        : 'Project opt-in revoked. Restore the verified backup to keep all runs and review counts. You must opt in and approve again.'}</p>
       <p>If the local backup is unavailable, place an exact copy of the last saved history in the Agent MCR config folder as <code className="units-wrap">{recovery.backup}</code>. Keep the original file.</p>
       <Button size="sm" disabled={pending} onClick={() => void perform('recover')}>Restore verified history…</Button>
     </div>}
     {status && <>
-      <p className="units-launch-state">{status.optedIn ? 'Project opted in' : 'Opt-in required'} · {status.approved ? 'Charter approved' : 'Approval required'} · charter <code>{status.digest.slice(0, 12)}</code></p>
+      <p className="units-launch-state">{inFolder ? 'Local review only · no branch to start from: the members work in the folder itself, one engineer at a time' : binding.local ? 'Local review only' : `${status.optedIn ? 'Project opted in' : 'Opt-in required'} · ${status.approved ? 'Charter approved' : 'Approval required'}`} · charter <code>{status.digest.slice(0, 12)}</code></p>
       {status.blockers.map(line => <p key={line} className="units-gap">{line}</p>)}
-      {!status.optedIn && <p className="units-hint">A project's runs are listed while it is opted in. Opting in asks you first and starts nothing.</p>}
+      {!binding.local && !status.optedIn && <p className="units-hint">A project's runs are listed while it is opted in. Opting in asks you first and starts nothing.</p>}
       {status.optedIn && !groups.length && <p className="units-hint">No run is recorded for this project.</p>}
       {shown.map(({ runId, runs, delivery: d }) => {
         const lead = runs.find(r => r.member === 'supervisor');
@@ -189,6 +235,8 @@ export default function UnitRuns({ binding: given, run: asked, home = '', unavai
           const available = ready && latest.get(run.runId + '/' + run.member) === run && !uncertain.has(run.runId);
           const current = run.digest === status.charter;
           const launch = pending || !!unavailable;
+          // No member works on a task nobody recorded (MCR-676): the service refuses it, so it is not asked for
+          const untold = run.issue ? undefined : 'The lead records the task first: it asks you for it in its session';
           return [
             ...(!run.confirmed && !run.closed ? [
               <Button key={`check-${run.session}`} size="xs" disabled={pending} onClick={() => void perform('reconcile', run)}>Check unconfirmed launch…</Button>,
@@ -196,25 +244,27 @@ export default function UnitRuns({ binding: given, run: asked, home = '', unavai
             ...(available && run.member === 'supervisor' ? [
               <Button key={`lead-${run.session}`} size="xs" disabled={launch} onClick={() => void perform('replaceLead', run)}>Replace ended lead…</Button>,
               ...(current ? [
-                <Button key={`engineer-${run.session}`} size="xs" disabled={launch} onClick={() => void perform('engineer', run)}>Start engineer…</Button>,
-                <label key={`head-${run.session}`} className="units-recovery-commit">Manual validation is recovery for a commit you choose. The lead asks for each review itself.
+                <Button key={`engineer-${run.session}`} size="xs" disabled={launch || !!untold} title={untold} onClick={() => void perform('engineer', run)}>Start engineer…</Button>,
+                ...(inFolder ? [<span key={`head-${run.session}`} className="units-recovery-commit">Manual validation is recovery: the validator reviews the folder as it is now. The lead asks for each review itself.
+                  {tested && !tested.some(t => !d?.rounds.some(r => r.head === t.head)) && <span role="status" className="units-gap">No engineer recorded the work as built and tested{d?.rounds.length ? ' since the last verdict' : ''}. A validator started here reviews the folder without that record.</span>}</span>] : [<label key={`head-${run.session}`} className="units-recovery-commit">Manual validation is recovery for a commit you choose. The lead asks for each review itself.
                   <input aria-label={`Commit to validate in run ${runId.slice(0, 8)}`} placeholder="Full commit id" spellCheck={false} value={head} onChange={e => setHeads({ ...heads, [runId]: e.target.value.trim() })}/>
                   {tested && FULL_COMMIT.test(head) && (tested.some(t => t.head === head)
                     ? <span role="status">An engineer recorded this commit as built and tested on {tested.filter(t => t.head === head).map(t => t.branch).join(', ')}.</span>
-                    : <span role="status" className="units-gap">No engineer recorded this commit as built and tested. A validator started here reviews it without that record.</span>)}</label>,
-                <Button key={`validate-${run.session}`} size="xs" disabled={launch || !FULL_COMMIT.test(head)} onClick={() => void perform('validate', run)}>Start validator…</Button>] : [])] : []),
+                    : <span role="status" className="units-gap">No engineer recorded this commit as built and tested. A validator started here reviews it without that record.</span>)}</label>]),
+                <Button key={`validate-${run.session}`} size="xs" disabled={launch || !!untold || (!inFolder && !FULL_COMMIT.test(head))} title={untold} onClick={() => void perform('validate', run)}>Start validator…</Button>] : [])] : []),
             ...(available && run.member === 'validator' ? [
               <Button key={`validator-${run.session}`} size="xs" disabled={launch} onClick={() => void perform('replaceValidator', run)}>Replace ended validator without verdict…</Button>] : []),
           ];
         }).flat();
         return <section key={runId} className="units-run" aria-label={`Run ${runId.slice(0, 8)}`}>
-          <h4>Run {runId.slice(0, 8)}{lead ? ` · ${lead.issue}` : ''}</h4>
+          <h4>Run {runId.slice(0, 8)}{lead ? ` · ${lead.issue || 'No task recorded yet'}` : ''}</h4>
           {d && <div className="units-delivery">
             <p>Run {d.runId.slice(0, 8)} · {binding.local ? 'Local review' : d.pullRequest === null ? 'No pull request recorded' : `Pull request #${d.pullRequest}`}
               {d.merged ? ` · Merged as ${d.merged.slice(0, 12)}` : d.checked ? ` · Merge allowed for ${d.checked.slice(0, 12)}` : ''} · as the members recorded it</p>
-            {binding.local && d.ready?.map(({ branch, head }) => <p key={branch + head}>Tested <code>{branch}</code> · <code>{head}</code></p>)}
+            {inFolder ? !!d.ready?.length && <p>Recorded as built and tested in the folder: {d.ready.length === 1 ? 'once' : `${d.ready.length} times`}</p>
+              : binding.local && d.ready?.map(({ branch, head }) => <p key={branch + head}>Tested <code>{branch}</code> · <code>{head}</code></p>)}
             {d.rounds.map(round => <div key={round.round}>
-              <p>Round {round.round} · {round.verdict} · {round.head.slice(0, 12)} · validator {round.validator}</p>
+              <p>Round {round.round} · {round.verdict} · {inFolder ? 'the folder as it was' : round.head.slice(0, 12)} · validator {round.validator}</p>
               {round.findings.map(f => <p key={f.id}>{f.id} · {f.severity} · {f.title} · {f.where}</p>)}
               {round.resolved.length > 0 && <p>Resolved: {round.resolved.join(', ')}</p>}
             </div>)}
@@ -224,7 +274,7 @@ export default function UnitRuns({ binding: given, run: asked, home = '', unavai
             {runs.map(run => <li key={run.session}>
               <Button size="xs" disabled={!run.confirmed || !isLive(run.session)} title={!run.confirmed ? 'This launch was not confirmed' : isLive(run.session) ? 'Show this session in Live' : 'This session has ended and left the list'}
                 onClick={() => onOpenSession(run.session)}>{seat(run.member)} · {run.session}</Button>
-              {run.head && <code title={run.head}>{run.head.slice(0, 12)}</code>}
+              {run.head && !inFolder && <code title={run.head}>{run.head.slice(0, 12)}</code>}
               {run.replaces && <span> · Replaces {run.replaces}</span>}
               {run.digest !== status.charter && <span> · Earlier charter</span>}
               {run.closed && <span> · Missing launch closed</span>}
@@ -233,7 +283,8 @@ export default function UnitRuns({ binding: given, run: asked, home = '', unavai
           </ul>
           {leadless && <p className="units-gap" role="status">This run has no lead: its launch was closed as missing. {ready
             ? 'To continue its task, use Replace ended lead… under Recovery.'
-            : 'Replace ended lead… under Recovery continues its task once the project is opted in, its charter approved and nothing blocks.'}</p>}
+            : binding.local ? 'Replace ended lead… under Recovery continues its task once nothing blocks.'
+              : 'Replace ended lead… under Recovery continues its task once the project is opted in, its charter approved and nothing blocks.'}</p>}
           {tools.length > 0 && <details className="units-recovery" open={uncertain.has(runId) || leadless}>
             <summary>Recovery</summary>
             <div className="units-recovery-tools">{tools}</div>
