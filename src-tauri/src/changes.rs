@@ -40,9 +40,18 @@
 //! which a commit would still take). A file git status lists is never
 //! dropped: a diff git refuses says so. Logs are read with
 //! `--encoding=UTF-8`, and a count git refuses is an error, never "even".
+//!
+//! Files git does not track are shown as all added. Git only names them
+//! (`status --untracked-files=all`, ignored files left out); the pane reads
+//! them itself (`Added`), since `git diff --no-index` would follow a link
+//! put there after the list was made. They are read last, under a time
+//! limit and a byte limit of their own, and whatever fails there leaves
+//! names without content, never an error: a flood of new files costs the
+//! tracked changes nothing.
 
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Bytes of one diff call (all files of one side); the rest is not loaded
 pub const PATCH_LIMIT: usize = 2 * 1024 * 1024;
@@ -56,6 +65,13 @@ const LINE_LIMIT: usize = 64 * 1024;
 const COUNT_LIMIT: usize = 8 * 1024 * 1024;
 pub const MAX_FILES: usize = 500;
 pub const MAX_COMMITS: usize = 100;
+/// The time git may take to name every untracked file, and then the time
+/// the pane may take to read them. Long in tests: a busy machine must not
+/// turn a listed file into its folder's name.
+const UNTRACKED_TIME: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 3 });
+/// Bytes at a file's start looked at before the rest is read (git's own
+/// look for a NUL takes as many)
+const SNIFF: usize = 8000;
 
 /// What a diff line says instead of a credential
 pub const HIDDEN: &str = "··· hidden: this line has the shape of a credential";
@@ -69,26 +85,31 @@ pub trait Git {
     /// otherwise (no such ref, not a work tree); `Err` when it could not run
     /// or ran out of time.
     fn run(&self, dir: &Path, args: &[String], limit: usize) -> Result<Option<Out>, String>;
+
+    /// The same call, given up after `most` when that comes first.
+    fn run_within(&self, _most: Duration, dir: &Path, args: &[String], limit: usize) -> Result<Option<Out>, String> {
+        self.run(dir, args, limit)
+    }
 }
 
 /// Git through the shared runner (MCR-174), with one deadline for the
 /// whole read: each call gets the time that is left.
 pub struct SharedGit {
-    pub until: std::time::Instant,
+    pub until: Instant,
 }
 
 /// The time one read of the pane may take, all its git calls together
-pub const DEADLINE: std::time::Duration = std::time::Duration::from_secs(8);
+pub const DEADLINE: Duration = Duration::from_secs(8);
 
 impl SharedGit {
     pub fn started() -> Self {
-        SharedGit { until: std::time::Instant::now() + DEADLINE }
+        SharedGit { until: Instant::now() + DEADLINE }
     }
 }
 
 impl Git for SharedGit {
     fn run(&self, dir: &Path, args: &[String], limit: usize) -> Result<Option<Out>, String> {
-        let left = self.until.saturating_duration_since(std::time::Instant::now());
+        let left = self.until.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err("Reading the work tree took too long.".into());
         }
@@ -100,6 +121,10 @@ impl Git for SharedGit {
             Err(crate::git::Error::Other(e)) if e.kind() == std::io::ErrorKind::TimedOut => Err("Reading the work tree took too long.".into()),
             Err(e) => Err(e.to_string()),
         }
+    }
+
+    fn run_within(&self, most: Duration, dir: &Path, args: &[String], limit: usize) -> Result<Option<Out>, String> {
+        SharedGit { until: self.until.min(Instant::now() + most) }.run(dir, args, limit)
     }
 }
 
@@ -150,8 +175,9 @@ pub struct Repo {
     pub commits_more: bool,
     /// From the merge base with the base to the head
     pub committed: Side,
-    /// From the head to the work tree, staged or not
+    /// From the head to the work tree, staged or not, then the untracked files
     pub uncommitted: Side,
+    /// Untracked, by name only: not among the files of `uncommitted`
     pub untracked: Vec<String>,
     pub untracked_more: bool,
     /// Lines, subjects and names hidden as credential shapes
@@ -191,7 +217,7 @@ pub struct Side {
 #[serde(rename_all = "camelCase")]
 pub struct File {
     pub path: String,
-    /// Git's letter: M, A, D, T (type), U (unmerged)
+    /// Git's letter: M, A, D, T (type), U (unmerged), ? (untracked)
     pub status: String,
     /// Uncommitted only: in the index / in the work tree
     pub staged: bool,
@@ -210,13 +236,20 @@ pub struct File {
     /// diff is the staged one, then the work tree's. Nothing here says the
     /// head and the work tree agree: the file can change during the read.
     pub undone: bool,
+    /// Uncommitted only: git does not track it. Its diff is its content, read from the file
+    pub untracked: bool,
 }
 
-const TOO_LARGE: &str = "too large to show here: run git diff in a terminal";
+const TOO_LARGE: &str = "too large to show here: read it in a terminal";
 const NOT_LOADED: &str = "not loaded: the diff of all files passed the limit";
 const UNMATCHED: &str = "not shown: its part of the diff could not be told apart";
 const NOT_AVAILABLE: &str = "diff not available: git refused it; staged or not as git status said";
 const CHANGED_DURING: &str = "no diff now: git status listed it, then it changed while the pane read; Refresh";
+
+const SYMLINK: &str = "a symbolic link: not followed";
+const NOT_A_FILE: &str = "not a regular file: not read";
+const UNREADABLE: &str = "not shown: it could not be read as a regular file of this work tree";
+const NAME_HIDDEN: &str = "(hidden: has the shape of a credential)";
 
 /// Everything the pane shows for the folder `cwd`.
 pub fn read(git: &dyn Git, cwd: &Path) -> Result<Changes, String> {
@@ -268,9 +301,6 @@ pub fn read(git: &dyn Git, cwd: &Path) -> Result<Changes, String> {
     }
 
     let (status, status_more) = r.tracked()?;
-    let (untracked, more) = r.untracked()?;
-    repo.untracked = untracked;
-    repo.untracked_more = more;
     if let Some(head) = repo.head.clone() {
         repo.uncommitted = r.side(&[&head], true)?;
         for file in &mut repo.uncommitted.files {
@@ -298,12 +328,14 @@ pub fn read(git: &dyn Git, cwd: &Path) -> Result<Changes, String> {
     if status_more {
         repo.uncommitted.more = true;
     }
+    // Last, so that new files take neither time nor rows from tracked ones
+    r.untracked(&mut repo);
 
     // Names, subjects and authors are shown too: hide those with the shape as well
     let mut hidden = 0;
     let mut name = |s: &mut String| {
         if crate::secret_shape::looks_secret(s) {
-            *s = "(hidden: has the shape of a credential)".into();
+            *s = NAME_HIDDEN.into();
             hidden += 1;
         }
     };
@@ -365,7 +397,8 @@ pub fn place(git: &dyn Git, folder: &Path, hint: Option<&str>) -> Place {
 
 /// The work trees of the repository whose common directory is `common`,
 /// main first, at most `MAX_TREES`, and `shown` always. Read from files,
-/// with no git process: the main tree holds `common` as its `.git`; a
+/// with no git process (`git::run` confines `git worktree list` on Unix
+/// only): the main tree holds `common` as its `.git`; a
 /// linked one is named by `<common>/worktrees/<name>/gitdir` (absolute, or
 /// relative to that folder with `worktree.useRelativePaths`) and kept only
 /// when its own `.git` file points back there, so a stale or foreign entry
@@ -554,8 +587,9 @@ impl Reader<'_> {
 
     /// `git status -z` entries, without the one an output cut at its limit
     /// left half written; and whether it was cut
-    fn status(&self, untracked: &str) -> Result<(Vec<(String, String)>, bool), String> {
-        let Some(out) = self.run(&["status", "--porcelain=v1", "-z", "--no-renames", untracked, "--ignore-submodules=dirty"], LIST_LIMIT)? else {
+    fn status(&self, untracked: &str, most: Duration) -> Result<(Vec<(String, String)>, bool), String> {
+        let args = ["status", "--porcelain=v1", "-z", "--no-renames", untracked, "--ignore-submodules=dirty"].map(String::from);
+        let Some(out) = self.git.run_within(most, self.dir, &args, LIST_LIMIT)? else {
             return Ok((vec![], false));
         };
         let text = String::from_utf8_lossy(&out.stdout);
@@ -569,16 +603,39 @@ impl Reader<'_> {
     /// XY letters per tracked path. Read apart from the untracked names, so
     /// that a flood of those cannot push the tracked ones out of the list.
     fn tracked(&self) -> Result<(Vec<(String, String)>, bool), String> {
-        let (all, cut) = self.status("--untracked-files=no")?;
+        let (all, cut) = self.status("--untracked-files=no", DEADLINE)?;
         Ok((all.into_iter().filter(|(_, xy)| xy != "??" && xy != "!!").collect(), cut))
     }
 
-    fn untracked(&self) -> Result<(Vec<String>, bool), String> {
-        let (all, cut) = self.status("--untracked-files=normal")?;
-        let mut names: Vec<String> = all.into_iter().filter(|(_, xy)| xy == "??").map(|(path, _)| path).collect();
-        let more = names.len() > MAX_FILES || cut;
-        names.truncate(MAX_FILES);
-        Ok((names, more))
+    /// Adds the untracked files to `repo`: a row with its content for each
+    /// file, up to `MAX_FILES` rows with the tracked ones, and a name alone
+    /// for what has no row. Those are the files past that limit, a
+    /// repository inside this one (git names its folder), a path that has a
+    /// row already (`git rm --cached` leaves the file) and a name that is
+    /// not UTF-8, which would not open as the page spells it. When there are
+    /// too many to name one by one in the time or the bytes allowed, git
+    /// names untracked folders whole, as it does by default.
+    fn untracked(&self, repo: &mut Repo) {
+        let names = |mode: &str, most: Duration| -> Option<Vec<String>> {
+            let (all, cut) = self.status(mode, most).ok()?;
+            (!cut).then(|| all.into_iter().filter(|(_, xy)| xy == "??").map(|(path, _)| path).collect())
+        };
+        let Some(found) = names("--untracked-files=all", UNTRACKED_TIME).or_else(|| names("--untracked-files=normal", DEADLINE)) else {
+            repo.untracked_more = true;
+            return;
+        };
+        let listed: std::collections::HashSet<String> = repo.uncommitted.files.iter().map(|f| f.path.clone()).collect();
+        let mut added = Added::new(self.dir);
+        for name in found {
+            let by_name = name.ends_with('/') || name.contains('\u{FFFD}') || listed.contains(&name);
+            if !by_name && repo.uncommitted.files.len() < MAX_FILES {
+                repo.uncommitted.files.push(added.file(name));
+            } else if repo.untracked.len() < MAX_FILES {
+                repo.untracked.push(name);
+            } else {
+                repo.untracked_more = true;
+            }
+        }
     }
 
     /// A tracked file the net diff from `head` leaves out: its staged diff,
@@ -689,6 +746,131 @@ impl Reader<'_> {
         }
         Ok(side)
     }
+}
+
+/// Reads untracked files as all-added diffs. Git named them, but an agent
+/// can put anything at such a path before it is opened, so the path is not
+/// trusted: `open_confined` takes no link in any folder of it nor at its
+/// end, never waits on a named pipe, and checks the opened file itself.
+struct Added {
+    root: PathBuf,
+    /// Bytes that may still be read and sent, of all these files together
+    left: usize,
+    until: Instant,
+}
+
+impl Added {
+    fn new(dir: &Path) -> Self {
+        // `open_confined` compares real paths on Windows, where git's may be
+        // a short one. Elsewhere it walks git's path, real already, and a
+        // folder swapped for a link since then must not be resolved here.
+        let root = if cfg!(windows) { dunce::canonicalize(dir).unwrap_or_else(|_| dir.into()) } else { dir.into() };
+        Added { root, left: PATCH_LIMIT, until: Instant::now() + UNTRACKED_TIME }
+    }
+
+    fn file(&mut self, path: String) -> File {
+        let mut file = File { path, status: "?".into(), unstaged: true, untracked: true, ..File::default() };
+        match self.read(&file.path) {
+            Ok((text, executable)) => {
+                let (diff, lines, hidden) = all_added(&file.path, &text, executable);
+                // The marks, and the words for a hidden line, can make it longer than the file
+                if diff.len() > FILE_DIFF {
+                    file.diff_note = Some(TOO_LARGE.into());
+                    return file;
+                }
+                self.left = self.left.saturating_sub(diff.len().saturating_sub(text.len()));
+                (file.added, file.removed) = (Some(lines), Some(0));
+                file.diff = Some(diff);
+                file.hidden = hidden;
+            }
+            Err(why) => {
+                file.binary = why == "binary";
+                file.diff_note = Some(why.into());
+            }
+        }
+        file
+    }
+
+    /// The file's text and whether it is executable; or why it is not shown.
+    fn read(&mut self, path: &str) -> Result<(String, bool), &'static str> {
+        if self.left == 0 || Instant::now() >= self.until {
+            return Err(NOT_LOADED);
+        }
+        let failed = |e: std::io::Error| if e.kind() == std::io::ErrorKind::NotFound { CHANGED_DURING } else { UNREADABLE };
+        // For the words, and so that no device is opened; what is opened is checked again
+        let kind = std::fs::symlink_metadata(self.root.join(path)).map_err(failed)?.file_type();
+        if kind.is_symlink() {
+            return Err(SYMLINK);
+        }
+        if !kind.is_file() {
+            return Err(NOT_A_FILE);
+        }
+        let open = crate::transcript_stats::open_confined(&self.root, Path::new(path)).map_err(failed)?;
+        let meta = open.metadata().map_err(failed)?;
+        let room = self.left;
+        let mut bytes = Vec::new();
+        let mut fill = |to: usize| -> Result<bool, &'static str> {
+            use std::io::Read;
+            let more = to.saturating_sub(bytes.len());
+            let got = (&open).take(more as u64).read_to_end(&mut bytes).map_err(failed);
+            self.left = self.left.saturating_sub(*got.as_ref().unwrap_or(&0));
+            got.map(|_| bytes.contains(&0))
+        };
+        let size = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+        if fill(SNIFF.min(room))? {
+            return Err("binary");
+        }
+        if size > FILE_DIFF {
+            return Err(TOO_LARGE);
+        }
+        if size > room {
+            return Err(NOT_LOADED);
+        }
+        // One byte more than may be shown, for a file that grows meanwhile
+        let most = FILE_DIFF.min(room);
+        if fill(most + 1)? {
+            return Err("binary");
+        }
+        if bytes.len() > most {
+            return Err(if most == FILE_DIFF { TOO_LARGE } else { NOT_LOADED });
+        }
+        #[cfg(unix)]
+        let executable = std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o100 != 0;
+        #[cfg(not(unix))]
+        let executable = false;
+        Ok((String::from_utf8_lossy(&bytes).into_owned(), executable))
+    }
+}
+
+/// `text` as git shows a new file, credentials hidden (`hide`), with its
+/// lines and the hidden ones counted. The whole file is one hunk, so a key
+/// block is seen from its BEGIN to its END.
+fn all_added(path: &str, text: &str, executable: bool) -> (String, u64, usize) {
+    // A name with a newline must not end its header line, and the escape in
+    // its place must not keep `hide` from seeing a token after it: the name
+    // is judged here, unescaped
+    let quoted = |side: &str| match path {
+        p if crate::secret_shape::looks_secret(p) => format!("{side}/{NAME_HIDDEN}"),
+        p if p.contains(|c: char| c.is_control() || matches!(c, '"' | '\\')) => format!("\"{side}/{}\"", p.escape_debug()),
+        p => format!("{side}/{p}"),
+    };
+    let mut diff = format!("diff --git {} {}\nnew file mode {}\n", quoted("a"), quoted("b"), if executable { "100755" } else { "100644" });
+    let lines = text.split_inclusive('\n').count() as u64;
+    if lines == 0 {
+        return (diff, 0, 0);
+    }
+    let range = if lines == 1 { "+1".to_string() } else { format!("+1,{lines}") };
+    let mut hunk = format!("@@ -0,0 {range} @@\n");
+    for l in text.split_inclusive('\n') {
+        hunk.push('+');
+        hunk.push_str(l);
+    }
+    if !text.ends_with('\n') {
+        hunk.push_str("\n\\ No newline at end of file\n");
+    }
+    let (shown, hidden) = hide(&hunk);
+    diff.push_str(&format!("--- /dev/null\n+++ {}\n{shown}", quoted("b")));
+    (diff, lines, hidden)
 }
 
 /// Files whose diffs are read one by one after the diff of all passed its limit
@@ -919,6 +1101,7 @@ mod tests {
     #[test]
     fn a_folder_outside_git_is_said_so() {
         let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "new.txt", "not shown: no git here\n");
         let c = read(&SharedGit::started(), tmp.path()).unwrap();
         assert!(c.repo.is_none());
         assert!(c.note.unwrap().contains("not in a git work tree"));
@@ -946,11 +1129,11 @@ mod tests {
         write(&work, "c/untracked.txt", "x\n");
         let r = repo(&work);
         let files: Vec<_> = r.uncommitted.files.iter().map(|f| (f.path.as_str(), f.status.as_str(), f.staged, f.unstaged, f.added, f.removed)).collect();
-        assert_eq!(files, vec![("a.txt", "M", false, true, Some(2), Some(1)), ("b.txt", "A", true, false, Some(1), Some(0))]);
+        assert_eq!(files, vec![("a.txt", "M", false, true, Some(2), Some(1)), ("b.txt", "A", true, false, Some(1), Some(0)), ("c/untracked.txt", "?", false, true, Some(1), Some(0))]);
         let diff = r.uncommitted.files[0].diff.as_deref().unwrap();
         assert!(diff.starts_with("diff --git a/a.txt b/a.txt") && diff.contains("-two\n+TWO\n") && diff.contains("+four\n"), "{diff}");
         assert!(r.uncommitted.files[1].diff.as_deref().unwrap().contains("+new"));
-        assert_eq!(r.untracked, vec!["c/"]);
+        assert!(r.untracked.is_empty() && !r.untracked_more);
         assert!(r.committed.files.is_empty());
     }
 
@@ -1500,10 +1683,259 @@ mod tests {
         write(&work, "a.txt", "one\ntwo\nthree\n");
         write(&work, "u.txt", "u\n");
         // The untracked list passed its limit: the runner keeps none of it
-        let flood = Hooked { instead: |args: &[String]| args.iter().any(|a| a == "--untracked-files=normal").then(|| Ok(Some(Out { stdout: vec![], truncated: true }))), after: |_: &[String]| {} };
-        let r = read(&flood, &work).unwrap().repo.unwrap();
-        assert!(r.untracked.is_empty() && r.untracked_more);
-        assert_eq!(r.uncommitted.files.iter().map(|f| (f.path.as_str(), f.undone)).collect::<Vec<_>>(), vec![("a.txt", true)]);
+        let lists = |args: &[String]| args.iter().any(|a| a == "--untracked-files=normal" || a == "--untracked-files=all");
+        let flood = Hooked { instead: |args: &[String]| lists(args).then(|| Ok(Some(Out { stdout: vec![], truncated: true }))), after: |_: &[String]| {} };
+        // Or git ran out of time there
+        let slow = Hooked { instead: |args: &[String]| lists(args).then(|| Err("Reading the work tree took too long.".into())), after: |_: &[String]| {} };
+        for r in [read(&flood, &work), read(&slow, &work)] {
+            let r = r.unwrap().repo.unwrap();
+            assert!(r.untracked.is_empty() && r.untracked_more);
+            assert_eq!(r.uncommitted.files.iter().map(|f| (f.path.as_str(), f.undone)).collect::<Vec<_>>(), vec![("a.txt", true)]);
+        }
+    }
+
+    #[test]
+    fn too_many_untracked_files_to_list_fall_back_to_folder_names() {
+        let (_tmp, work) = clone();
+        write(&work, "a.txt", "changed\n");
+        write(&work, "deep/er/x.txt", "x\n");
+        write(&work, "u.txt", "u\n");
+        for answer in [Ok(()), Err(())] {
+            let flood = Hooked {
+                instead: |args: &[String]| args.iter().any(|a| a == "--untracked-files=all").then(|| answer.map(|()| Some(Out { stdout: vec![], truncated: true })).map_err(|()| "too long".to_string())),
+                after: |_: &[String]| {},
+            };
+            let r = read(&flood, &work).unwrap().repo.unwrap();
+            assert_eq!(r.uncommitted.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), vec!["a.txt", "u.txt"]);
+            assert_eq!((r.untracked, r.untracked_more), (vec!["deep/".to_string()], false));
+        }
+    }
+
+    /// The row of `path`, which must be there once
+    fn row<'a>(r: &'a Repo, path: &str) -> &'a File {
+        let found: Vec<&File> = r.uncommitted.files.iter().filter(|f| f.path == path).collect();
+        assert_eq!(found.len(), 1, "{path}: {:?}", r.uncommitted.files);
+        found[0]
+    }
+
+    #[test]
+    fn untracked_files_are_shown_as_git_shows_them_once_added() {
+        let (_tmp, work) = clone();
+        // `index` lines aside, the diff of the staged file is the reference
+        let texts = [("one.txt", "one\n"), ("dir/deep/two.md", "@@ -1 +1 @@\n\n-- x\n+++ y\n"), ("no-newline.txt", "a\nb"), ("empty.txt", ""), ("crlf.txt", "a\r\nb\r\n"), ("sp ace.txt", "é\n")];
+        for (name, text) in texts {
+            write(&work, name, text);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            write(&work, "run.sh", "true\n");
+            std::fs::set_permissions(work.join("run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        write(&work, ".gitignore", "ignored.txt\n");
+        write(&work, "ignored.txt", "ignored\n");
+        let new = repo(&work);
+        assert!(new.untracked.is_empty() && !new.untracked_more && new.hidden == 0, "{:?}", new.untracked);
+        assert!(!new.uncommitted.files.iter().any(|f| f.path == "ignored.txt"));
+        git(&work, &["add", "."]);
+        let staged = repo(&work);
+        assert_eq!(new.uncommitted.files.len(), staged.uncommitted.files.len());
+        // Git ends a name with a space in a tab, and has an `index` line
+        let plain = |f: &File| f.diff.as_deref().unwrap().split_inclusive('\n').filter(|l| !l.starts_with("index ")).map(|l| l.replace("\t\n", "\n")).collect::<String>();
+        for f in &staged.uncommitted.files {
+            let n = row(&new, &f.path);
+            assert_eq!(plain(n), plain(f));
+            assert_eq!((n.added, n.removed, n.binary), (f.added, f.removed, f.binary), "{}", f.path);
+            assert_eq!((n.status.as_str(), n.staged, n.unstaged, n.untracked, f.untracked), ("?", false, true, true, false));
+        }
+    }
+
+    #[test]
+    fn untracked_files_are_shown_before_the_first_commit() {
+        let tmp = tempfile::tempdir().unwrap();
+        init(tmp.path());
+        write(tmp.path(), "src/a.txt", "a\n");
+        assert!(row(&repo(tmp.path()), "src/a.txt").diff.as_deref().unwrap().ends_with("@@ -0,0 +1 @@\n+a\n"));
+    }
+
+    #[test]
+    fn untracked_binary_and_large_files_have_no_diff_and_do_not_hide_the_others() {
+        let (_tmp, work) = clone();
+        std::fs::write(work.join("b.bin"), b"text\0more").unwrap();
+        // A NUL past the first look, and a binary file too large to show
+        std::fs::write(work.join("late.bin"), [vec![b'x'; SNIFF + 10], vec![0]].concat()).unwrap();
+        std::fs::write(work.join("large.bin"), vec![0; FILE_DIFF * 2]).unwrap();
+        write(&work, "large.txt", &"line\n".repeat(FILE_DIFF / 5 + 1));
+        // Within the limit itself, past it with a mark on each line
+        write(&work, "lines.txt", &"\n".repeat(FILE_DIFF - 10));
+        write(&work, "z.txt", "z\n");
+        let r = repo(&work);
+        for name in ["b.bin", "late.bin", "large.bin"] {
+            let f = row(&r, name);
+            assert_eq!((f.binary, f.diff.as_deref(), f.diff_note.as_deref(), f.added), (true, None, Some("binary"), None), "{name}");
+        }
+        for name in ["large.txt", "lines.txt"] {
+            let f = row(&r, name);
+            assert_eq!((f.binary, f.diff.as_deref(), f.diff_note.as_deref()), (false, None, Some(TOO_LARGE)), "{name}");
+        }
+        assert!(row(&r, "z.txt").diff.is_some());
+    }
+
+    #[test]
+    fn untracked_files_past_the_limit_of_all_are_not_loaded() {
+        let (_tmp, work) = clone();
+        let text = format!("{}\n", "x".repeat(99)).repeat(2000);
+        for i in 0..12 {
+            write(&work, &format!("n{i:02}.txt"), &text);
+        }
+        write(&work, "z.txt", "z\n");
+        let r = repo(&work);
+        let shown = r.uncommitted.files.iter().filter(|f| f.path.starts_with('n') && f.diff.is_some()).count();
+        assert_eq!(shown, PATCH_LIMIT / 202_000);
+        assert!(r.uncommitted.files.iter().filter(|f| f.diff.is_none()).all(|f| f.diff_note.as_deref() == Some(NOT_LOADED)));
+        // A small one after them still fits
+        assert!(row(&r, "z.txt").diff.is_some());
+        // Out of time: nothing more is opened
+        let mut late = Added::new(&work);
+        late.until = Instant::now();
+        assert_eq!(late.file("z.txt".into()).diff_note.as_deref(), Some(NOT_LOADED));
+        assert_eq!(late.left, PATCH_LIMIT);
+    }
+
+    #[test]
+    fn untracked_files_past_the_row_limit_are_named_and_tracked_ones_keep_their_rows() {
+        let (_tmp, work) = clone();
+        write(&work, "a.txt", "changed\n");
+        for i in 0..MAX_FILES * 2 {
+            write(&work, &format!("0/{i:04}"), "n\n");
+        }
+        let r = repo(&work);
+        assert_eq!(r.uncommitted.files.len(), MAX_FILES);
+        assert_eq!(r.uncommitted.files[0].path, "a.txt");
+        assert!(!r.uncommitted.more);
+        assert_eq!((r.untracked.len(), r.untracked_more), (MAX_FILES, true));
+        // The names go on where the rows end
+        assert_eq!(r.untracked[0], format!("0/{:04}", MAX_FILES - 1));
+    }
+
+    #[test]
+    fn credentials_in_untracked_files_and_their_names_are_hidden() {
+        let (_tmp, work) = clone();
+        let t = token();
+        write(&work, "env", &format!("NAME=demo\nTOKEN={t}\n"));
+        write(&work, &format!("{t}/x.txt"), "x\n");
+        let mut key = vec![["-----BEGIN RSA ", "PRIVATE KEY-----"].concat()];
+        key.extend(key_lines(5));
+        key.push(["-----END RSA ", "PRIVATE KEY-----"].concat());
+        write(&work, "id_rsa", &key.join("\n"));
+        let r = repo(&work);
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(!json.contains(&t), "{json}");
+        assert!(key.iter().all(|l| !json.contains(&l[..20])), "{json}");
+        let env = row(&r, "env");
+        assert!(env.diff.as_deref().unwrap().ends_with(&format!("+NAME=demo\n+{HIDDEN}\n")));
+        assert_eq!((env.hidden, env.added), (1, Some(2)));
+        assert_eq!(row(&r, "id_rsa").hidden, 7);
+        assert!(row(&r, NAME_HIDDEN).diff.as_deref().unwrap().ends_with("+x\n"));
+        // The name once, the token, the key's lines
+        assert_eq!(r.hidden, 9);
+    }
+
+    #[test]
+    fn a_name_cannot_add_lines_to_its_diff_or_slip_a_token_past_the_header() {
+        let t = token();
+        let (diff, ..) = all_added("a\n@@ -1 +1 @@\n+b\"", "x\n", false);
+        assert_eq!(diff.lines().count(), 6, "{diff}");
+        let (diff, ..) = all_added(&format!("a\n{t}"), "x\n", false);
+        assert!(!diff.contains(&t), "{diff}");
+    }
+
+    #[test]
+    fn a_file_taken_out_of_the_index_keeps_one_row_and_its_name() {
+        let (_tmp, work) = clone();
+        git(&work, &["rm", "-q", "--cached", "a.txt"]);
+        let r = repo(&work);
+        let f = row(&r, "a.txt");
+        assert_eq!((f.status.as_str(), f.untracked), ("D", false));
+        assert_eq!(r.untracked, vec!["a.txt"]);
+    }
+
+    #[test]
+    fn a_repository_inside_an_untracked_folder_is_only_named() {
+        let (_tmp, work, _linked) = with_linked();
+        write(&work, ".claude/note.txt", "n\n");
+        let r = repo(&work);
+        assert_eq!(r.uncommitted.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), vec![".claude/note.txt"]);
+        assert_eq!(r.untracked, vec![".claude/tracks/t/wt/feature/"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_untracked_link_is_listed_and_never_followed() {
+        let (tmp, work) = clone();
+        write(tmp.path(), "outside/secret.txt", "outside\n");
+        std::os::unix::fs::symlink(tmp.path().join("outside/secret.txt"), work.join("file-link")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("outside"), work.join("dir-link")).unwrap();
+        std::os::unix::fs::symlink("gone", work.join("broken")).unwrap();
+        let r = repo(&work);
+        for name in ["file-link", "dir-link", "broken"] {
+            assert_eq!((row(&r, name).diff.as_deref(), row(&r, name).diff_note.as_deref()), (None, Some(SYMLINK)), "{name}");
+        }
+        assert_eq!(r.uncommitted.files.len(), 3);
+        assert!(!serde_json::to_string(&r).unwrap().contains("secret.txt"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_swapped_after_git_listed_it_is_not_followed_and_never_waited_on() {
+        let (tmp, work) = clone();
+        write(tmp.path(), "outside/f.txt", "outside\n");
+        for name in ["dir/f.txt", "gone.txt", "link.txt", "pipe", "folder", "z.txt"] {
+            write(&work, name, "inside\n");
+        }
+        // An agent acts between git's list and the pane's reads
+        let racing = Hooked {
+            instead: |_: &[String]| None,
+            after: |args: &[String]| {
+                if !args.iter().any(|a| a == "--untracked-files=all") {
+                    return;
+                }
+                std::fs::remove_dir_all(work.join("dir")).unwrap();
+                std::os::unix::fs::symlink(tmp.path().join("outside"), work.join("dir")).unwrap();
+                for name in ["gone.txt", "link.txt", "pipe", "folder"] {
+                    std::fs::remove_file(work.join(name)).unwrap();
+                }
+                std::os::unix::fs::symlink(tmp.path().join("outside/f.txt"), work.join("link.txt")).unwrap();
+                let pipe = std::ffi::CString::new(work.join("pipe").to_str().unwrap()).unwrap();
+                // SAFETY: a plain call on a path that lives through it
+                assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+                std::fs::create_dir(work.join("folder")).unwrap();
+            },
+        };
+        let r = read(&racing, &work).unwrap().repo.unwrap();
+        let notes: Vec<_> = r.uncommitted.files.iter().map(|f| (f.path.as_str(), f.diff.is_some(), f.diff_note.as_deref())).collect();
+        assert_eq!(
+            notes,
+            vec![
+                ("dir/f.txt", false, Some(UNREADABLE)),
+                ("folder", false, Some(NOT_A_FILE)),
+                ("gone.txt", false, Some(CHANGED_DURING)),
+                ("link.txt", false, Some(SYMLINK)),
+                ("pipe", false, Some(NOT_A_FILE)),
+                ("z.txt", true, None),
+            ]
+        );
+        assert!(!serde_json::to_string(&r).unwrap().contains("+outside"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_untracked_file_that_cannot_be_read_says_so() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_tmp, work) = clone();
+        write(&work, "locked.txt", "x\n");
+        std::fs::set_permissions(work.join("locked.txt"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(row(&repo(&work), "locked.txt").diff_note.as_deref(), Some(UNREADABLE));
     }
 
     #[test]
