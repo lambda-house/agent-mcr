@@ -34654,6 +34654,9 @@ Esc to cancel";
             t.h.update(|s| s.restarting.insert(id.clone()));
             let id = t.h.restart_launch(plan).unwrap()["id"].as_str().unwrap().to_string();
             assert_eq!(t.auto(&id), intact);
+            if !intact {
+                assert!(t.mode(&id).contains("no valid automatic review grant for this restart"), "{}", t.mode(&id));
+            }
             t.ends(&id);
             t.past(&id);
             let resumed = t.start("codex", json!({"resume": conversation}));

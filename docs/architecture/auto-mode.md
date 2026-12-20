@@ -80,21 +80,17 @@ The exception to D6 (owner, 15 Dec 2026): an eligible session's sandbox escalati
 **Rules**
 - Eligible is a workspace-write session under a root (`Launch::codex_could_auto_review`). Never: the root Supervisor; an implementer and all below one (`ProfileRef::allows_auto_review`; a role this build can't read counts as one); a custom inference endpoint, its reviewer unverified; an executor below a delivering lead, since Codex can't enforce the delivery denies; a session whose sandbox check failed without showing the network off.
 - Every other Codex launch pins `approvals_reviewer='user'`: the person's config could select the reviewer.
-- Before a launch, and before a restart stops the old session, a helper asks Codex for its effective config there, within 2 s (`codex_review::check`): no model turn; only a fixed verdict leaves it.
+- Before launch or stopping a session for restart, `codex_review::check` reads effective config via Codex in 2 s. No model turn. Only a fixed verdict leaves it.
 - The operator reviews on a project's reviewer policy, a custom provider, the review feature off, a managed restriction, a folder cmd.exe can't pass, a failed or late helper, or any Codex config of an untrusted project (which can be trusted in the session).
 - Codex calls its permission hook before it chooses a reviewer (0.177.3): only the terminal's approval signal marks a reviewed session as waiting.
 
 **Who may pass it on**
-- Each launch records it (`delegates_auto_review`). New executors and restarts check the whole chain above.
-- The root Supervisor may, by the executor's own role. A lead that delivers may not.
-- A normal restart and a runner restart both keep the session's recorded ceiling. Within it Codex can retry a failed capability check. A later refusal for the same conversation also blocks review. Resume from Past and fork require a grant from the newest recorded launch, with refusals winning ties.
-- An older build can keep the display text (`effectiveMode`) while dropping grant fields on save. A missing grant tells us nothing about who reviewed earlier turns. Never infer one from that text, a backup or socket access. A fresh conversation goes through all checks again.
+- New executors and restarts check every ancestor's `delegates_auto_review`. The root Supervisor may delegate by role. Delivering leads cannot.
+- Resume and fork use the latest launch. Restarts also retain their ceiling. Refusal wins ties and outlives its record. Older builds may drop grants but keep mode text. Missing grants stay denied.
 - Forgetting a session widens nothing (MCR-585): those below lose the right if it had none, else keep whom theirs came through (`review_via`). Not recorded: any withdrawal takes it.
 - A running reviewed session is not bound below a lower ceiling.
 - The operator can give it to a running Claude session in the app (MCR-548, `Store::review_step`). A withdrawal takes it from all that have it through that session, also in Past, but not a fork. No grant if a record shows an implementer ran it (`review_bar`). The dialog names an unknown past.
 - Known limit: that past is lost when nothing of it is listed, or it ran between two `/new`.
-
-**Diagnosing prompts** · Unix sockets and ports describe sandbox access. Codex still uses `on-request`. The reviewer setting selects who handles a request, subject to managed policy. An agent can explicitly request escalation even for a read. [Codex rules](https://developers.openai.com/codex/rules/) apply to command prefixes. A simple chain can be checked command by command, while redirection or substitution can leave a whole shell invocation that a saved `gh` prefix does not cover.
 
 ## A Codex session's own `TMPDIR` (`session_tmp.rs`, MCR-243)
 
