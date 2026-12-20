@@ -1044,3 +1044,693 @@
   flex: 0 0 calc(100% - 20px);
   margin: 0 6px 3px 20px;
 }
+
+/* ------------------------------------------------------------
+   Spatial Grid view: agents as cards on a grid, in project frames
+   ------------------------------------------------------------ */
+
+.rex-grid {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  outline: none;
+  touch-action: none;
+  user-select: none;
+  background: var(--canvas);
+  color: var(--text);
+}
+
+.rex-grid.space {
+  cursor: grab;
+}
+
+.rex-grid.panning {
+  cursor: grabbing;
+}
+
+.rex-grid-bg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.rex-grid-bg pattern rect {
+  fill: none;
+  stroke: var(--line-subtle);
+  stroke-width: 1;
+  opacity: 0.5;
+}
+
+.rex-grid-world {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 0;
+}
+
+.rex-grid-world > * {
+  position: absolute;
+  left: 0;
+  top: 0;
+}
+
+/* Project frames: a dashed outline round a project's cards, its name on a handle above */
+.rex-grid-frame {
+  box-sizing: border-box;
+  border: 1px dashed var(--line);
+  border-radius: var(--r-lg);
+  background: color-mix(in srgb, var(--surface-1) 45%, transparent);
+  transition: transform var(--dur-fast) var(--ease-standard), width var(--dur-fast) var(--ease-standard),
+    height var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard);
+}
+
+.rex-grid-frame.dragging {
+  transition: none;
+}
+
+.rex-grid-frame.selected,
+.rex-grid-frame.flash {
+  border-color: var(--line-strong);
+  background: color-mix(in srgb, var(--surface-2) 60%, transparent);
+}
+
+.rex-grid-frame-label {
+  position: absolute;
+  left: 4px;
+  bottom: 100%;
+  max-width: calc(100% - 8px);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  margin-bottom: 2px;
+  padding: 0 2px 0 7px;
+  box-sizing: border-box;
+  border-radius: var(--r-sm);
+  color: var(--text-muted);
+  font-size: var(--fs-11);
+  font-weight: 500;
+  cursor: grab;
+}
+
+.rex-grid-frame-label:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.rex-grid-frame-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rex-grid-frame-label .rex-window-btn {
+  width: 18px;
+  height: 18px;
+}
+
+/* A collapsed project: one tile with its sessions as dots */
+.rex-grid-tile {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  box-sizing: border-box;
+  padding: 0 6px 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-1);
+  color: var(--text-muted);
+  font-size: var(--fs-12);
+  cursor: grab;
+  box-shadow: var(--shadow-sm);
+  transition: transform var(--dur-fast) var(--ease-standard), opacity var(--dur-fast) var(--ease-standard);
+}
+
+.rex-grid-tile:hover,
+.rex-grid-tile.selected {
+  background: var(--surface-2);
+}
+
+.rex-grid-tile.selected {
+  border-color: var(--line-strong);
+}
+
+.rex-grid-tile.needs-you {
+  border-color: var(--warn-line);
+  box-shadow: inset 2px 0 0 var(--warn), var(--shadow-sm);
+}
+
+.rex-grid-tile.dimmed {
+  opacity: 0.45;
+}
+
+.rex-grid-tile.dragging {
+  z-index: 5;
+  transition: none;
+}
+
+.rex-grid-tile-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  font-weight: 500;
+}
+
+.rex-grid-tile-needs {
+  flex-shrink: 0;
+  color: var(--warn);
+  font-size: var(--fs-11);
+}
+
+.rex-grid-tile-dots {
+  display: inline-flex;
+  gap: 4px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+/* Cards: the Live row inside a fixed cell span */
+.rex-canvas-world .rex-grid-card {
+  align-content: flex-start;
+  left: 0;
+  top: 0;
+  transition: transform var(--dur-fast) var(--ease-standard), width var(--dur-fast) var(--ease-standard),
+    height var(--dur-fast) var(--ease-standard), opacity var(--dur-fast) var(--ease-standard),
+    background 0.12s ease, border-color 0.12s ease;
+}
+
+.rex-canvas-world .rex-grid-card.dragging {
+  z-index: 6;
+  transition: none;
+  box-shadow: var(--shadow-lg);
+}
+
+.rex-canvas-world .rex-grid-card.selected {
+  border-color: var(--accent-line);
+  box-shadow: 0 0 0 1px var(--accent-line), 0 6px 18px rgba(0, 0, 0, 0.12);
+}
+
+.rex-canvas-world .rex-grid-card.dimmed {
+  opacity: 0.45;
+}
+
+.rex-canvas-world .rex-grid-card:is(.flash, .msg-in) {
+  border-color: var(--text-muted);
+}
+
+.rex-canvas-world .rex-grid-card.msg-out {
+  border-color: var(--line-strong);
+}
+
+.rex-grid-card .hs-item-text small.hs-needs {
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.rex-grid-compact {
+  flex: 0 0 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 2px 30px 0 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.rex-grid-compact-top {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.rex-grid-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.rex-grid-compact-top .hs-state {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.rex-grid-compact-sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--text-muted);
+  font-size: var(--fs-11);
+}
+
+.rex-grid-compact-sub .rex-branch-tag {
+  flex: 0 1 auto;
+  max-width: 55%;
+  font-size: 10px;
+}
+
+.rex-grid-compact-status {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rex-grid-card.needs-you .rex-grid-compact-status {
+  color: var(--warn);
+}
+
+.rex-grid-subs {
+  flex: 0 0 100%;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  box-sizing: border-box;
+  padding: 3px 10px 0 24px;
+}
+
+.rex-grid-sub {
+  max-width: 100%;
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  color: var(--text-muted);
+  font-size: 10px;
+  line-height: 1.6;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* A session that needs you: its question is on the row; these open it or mark it seen */
+.rex-grid-hitl {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 7px;
+  display: flex;
+  gap: 6px;
+}
+
+.rex-grid-hitl-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  color: var(--text-muted);
+  font-size: var(--fs-11);
+  font-family: var(--font-sans);
+  cursor: pointer;
+}
+
+.rex-grid-hitl-btn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.rex-grid-hitl-btn.primary {
+  border-color: var(--warn-line);
+  background: var(--warn-bg);
+  color: var(--text);
+}
+
+.rex-grid-hitl-btn:focus-visible,
+.rex-grid-selbar button:focus-visible,
+.rex-grid-toolbar button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.rex-grid-card > .rex-agent-card-actions {
+  display: inline-flex;
+  gap: 1px;
+}
+
+.rex-grid-resize {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 14px;
+  height: 14px;
+  cursor: nwse-resize;
+  opacity: 0;
+  background: linear-gradient(135deg, transparent 0 55%, var(--line-strong) 55% 62%, transparent 62% 100%);
+}
+
+.rex-grid-card:hover > .rex-grid-resize {
+  opacity: 1;
+}
+
+/* Where a dragged card or tile lands; red where it cannot */
+.rex-grid-ghost {
+  box-sizing: border-box;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+  pointer-events: none;
+  transition: transform 90ms ease-out, width 90ms ease-out, height 90ms ease-out;
+}
+
+.rex-grid-ghost.invalid {
+  border: 1px dashed var(--danger-line);
+  background: var(--danger-bg);
+}
+
+.rex-grid-selection {
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--accent) 7%, transparent);
+  cursor: grab;
+}
+
+.rex-grid-selbar {
+  z-index: 9;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-full);
+  background: var(--surface-1);
+  box-shadow: var(--shadow-md);
+  white-space: nowrap;
+}
+
+.rex-grid-selbar-count {
+  padding: 0 8px;
+  color: var(--text-muted);
+  font-size: var(--fs-11);
+}
+
+.rex-grid-selbar button {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: var(--r-full);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--fs-11);
+  font-family: var(--font-sans);
+  cursor: pointer;
+}
+
+.rex-grid-selbar button:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+/* Links: solid from a supervisor to its executors, dashed between sessions that talk */
+.rex-grid-links {
+  overflow: visible;
+  pointer-events: none;
+}
+
+.rex-grid-link path {
+  fill: none;
+  stroke: var(--line-strong);
+  stroke-width: 1.25;
+  transition: stroke var(--dur-fast) var(--ease-standard);
+}
+
+.rex-grid-link.peer path {
+  stroke-dasharray: 4 4;
+}
+
+.rex-grid-link circle {
+  fill: var(--line-strong);
+}
+
+.rex-grid-link.hi path {
+  stroke: var(--text-muted);
+  stroke-width: 1.6;
+}
+
+.rex-grid-link.hi circle {
+  fill: var(--text-muted);
+}
+
+.rex-grid-link.dim path {
+  stroke: var(--line-subtle);
+}
+
+.rex-grid-link.dim circle {
+  fill: var(--line-subtle);
+}
+
+/* What passes between sessions: a packet along the link, its kind on a pill */
+.rex-grid-msg {
+  color: var(--text-muted);
+  animation: rex-grid-fade 5.2s ease forwards;
+}
+
+.rex-grid-msg.task {
+  color: var(--accent);
+}
+
+.rex-grid-msg.message {
+  color: var(--cat-blue);
+}
+
+.rex-grid-msg.done {
+  color: var(--ok);
+}
+
+.rex-grid-msg.needs {
+  color: var(--warn);
+}
+
+.rex-grid-msg path {
+  fill: none;
+  stroke: currentColor;
+}
+
+.rex-grid-msg path.trail {
+  stroke-opacity: 0.3;
+  stroke-width: 1.5;
+}
+
+.rex-grid-msg path.flow {
+  stroke-opacity: 0.75;
+  stroke-width: 1.25;
+  stroke-dasharray: 4 6;
+  animation: rex-grid-flow 0.7s linear infinite;
+}
+
+.rex-grid-msg polygon,
+.rex-grid-msg circle {
+  fill: currentColor;
+}
+
+.rex-grid-msg circle.halo {
+  opacity: 0.25;
+}
+
+.rex-grid-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 260px;
+  padding: 1px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-full);
+  background: var(--surface-1);
+  box-shadow: var(--shadow-sm);
+  color: var(--text);
+  font-size: 10px;
+  font-family: var(--font-mono);
+  white-space: nowrap;
+  pointer-events: none;
+  animation: rex-grid-fade 5.2s ease forwards;
+}
+
+.rex-grid-pill-dot {
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--text-muted);
+}
+
+.rex-grid-pill.task .rex-grid-pill-dot {
+  background: var(--accent);
+}
+
+.rex-grid-pill.message .rex-grid-pill-dot {
+  background: var(--cat-blue);
+}
+
+.rex-grid-pill.done .rex-grid-pill-dot {
+  background: var(--ok);
+}
+
+.rex-grid-pill.needs .rex-grid-pill-dot {
+  background: var(--warn);
+}
+
+.rex-grid-pill-tag {
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+.rex-grid-pill-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@keyframes rex-grid-fade {
+  0% { opacity: 0; }
+  4% { opacity: 1; }
+  83% { opacity: 1; }
+  100% { opacity: 0; }
+}
+
+@keyframes rex-grid-flow {
+  from { stroke-dashoffset: 20; }
+  to { stroke-dashoffset: 0; }
+}
+
+.rex-grid-marquee {
+  position: absolute;
+  box-sizing: border-box;
+  border: 1px solid var(--accent-line);
+  border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  pointer-events: none;
+}
+
+.rex-grid-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--sp-5);
+  color: var(--text-muted);
+  font-size: var(--fs-12);
+  text-align: center;
+  pointer-events: none;
+}
+
+.rex-grid-toolbar {
+  position: absolute;
+  top: 8px;
+  right: 10px;
+  z-index: 20;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 3px 2px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-full);
+  background: var(--surface-1);
+  box-shadow: var(--shadow-sm);
+}
+
+.rex-grid-toolbar-count {
+  padding-right: 4px;
+  color: var(--text-muted);
+  font-size: var(--fs-11);
+  white-space: nowrap;
+}
+
+.rex-grid-toolbar-needs {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--r-full);
+  background: var(--warn-bg);
+  color: var(--text);
+  font-size: var(--fs-11);
+  font-family: var(--font-sans);
+  cursor: pointer;
+}
+
+.rex-grid-command {
+  position: absolute;
+  top: 44px;
+  left: 50%;
+  z-index: 30;
+  width: min(480px, calc(100% - 32px));
+  max-height: min(380px, calc(100% - 60px));
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-lg);
+  background: var(--surface-1);
+  box-shadow: var(--shadow-lg);
+  font-size: var(--fs-13);
+  overflow: hidden;
+}
+
+.rex-grid-command > [data-slot="command"] {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  max-width: none;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  overflow: hidden;
+  outline: none;
+}
+
+.rex-grid-command .rex-palette-item-meta {
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: 55%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rex-grid-frame,
+  .rex-grid-tile,
+  .rex-canvas-world .rex-grid-card,
+  .rex-grid-ghost,
+  .rex-grid-link path {
+    transition: none;
+  }
+
+  .rex-grid-msg,
+  .rex-grid-pill,
+  .rex-grid-msg path.flow {
+    animation: none;
+  }
+}
+
+/* Packets and pills fly above the cards (which sit at z-index 1 on the canvas) */
+.rex-grid-messages {
+  z-index: 3;
+}
+
+.rex-grid-pill {
+  z-index: 4;
+}

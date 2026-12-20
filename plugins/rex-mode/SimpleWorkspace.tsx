@@ -10,6 +10,7 @@ import {
   GitCompare,
   History,
   IdCard,
+  LayoutGrid,
   ListTodo,
   Moon,
   Network,
@@ -89,6 +90,7 @@ import {
   type TitleBar,
 } from '@agent-mcr/host';
 import RexCanvas, { type CanvasWindowChrome } from './RexCanvas';
+import SpatialGrid, { type GridSession } from './SpatialGrid';
 import {
   SCOPED_VIEWS,
   addWindow,
@@ -173,6 +175,7 @@ const isAgentProfile = (h: Hosted) => (h.harness?.profile || h.meta.profile || '
 const modSymbol = PLATFORM === 'macos' ? '⌘' : 'Ctrl+';
 
 const WORKSPACE_VIEWS: { view: CanvasView; label: string; meta: string }[] = [
+  { view: 'grid', label: 'Spatial Grid', meta: 'Agents by project, with their links' },
   { view: 'history', label: 'Past Sessions (Session Inspector)', meta: 'Search transcripts & resume' },
   { view: 'slack', label: 'Integrations (Slack)', meta: 'Approvals & channels' },
   { view: 'board-reports', label: 'Reports', meta: 'Board reports' },
@@ -182,6 +185,7 @@ const WORKSPACE_VIEWS: { view: CanvasView; label: string; meta: string }[] = [
 ];
 
 const QUICK_VIEWS: CanvasView[] = [
+  'grid',
   'board-reports',
   'board-work',
   'board-notes',
@@ -210,6 +214,8 @@ function ViewIcon({ view, size = 13 }: { view: CanvasView; size?: number }) {
       return <ListTodo size={size} />;
     case 'stats':
       return <BarChart3 size={size} />;
+    case 'grid':
+      return <LayoutGrid size={size} />;
   }
 }
 
@@ -602,6 +608,25 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     return counts;
   }, [hosted]);
 
+  // The Spatial Grid shows every running agent, named and measured as its Live row is
+  const gridSessions = useMemo<GridSession[]>(
+    () =>
+      activeSessions
+        .filter((f) => isAgentProfile(f.session))
+        .map(({ session: h, projectRoot, branchTag }) => {
+          const profile = h.harness?.profile || h.meta.profile || '';
+          return {
+            hosted: h,
+            project: projectRoot,
+            projectName: shortPath(tildePath(projectRoot, status?.home ?? '')),
+            branch: branchTag,
+            label: liveSessionLabel(h, sessionTitles),
+            indexed: h.harness?.agentSession ? indexedByKey.get(`${profile}:${h.harness.agentSession}`) : undefined,
+          };
+        }),
+    [activeSessions, status?.home, sessionTitles, indexedByKey],
+  );
+
   // Running agents whose window is closed stay on the canvas as compact cards
   const openSessionIds = useMemo(
     () => new Set(canvas.windows.flatMap((w) => (w.content.kind === 'session' ? [w.content.sessionId] : []))),
@@ -959,6 +984,9 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
           </FeatureGate>
         </div>
       );
+    }
+    if (view === 'grid') {
+      return <SpatialGrid sessions={gridSessions} onOpen={openSession} />;
     }
     if (view === 'stats') {
       return (

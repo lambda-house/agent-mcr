@@ -1,0 +1,422 @@
+import type React from 'react';
+import { Check, CornerDownRight, ExternalLink, Folder, GitBranch, Maximize2, Minimize2, Network, X } from 'lucide-react';
+import { AgentMark, STATE_LABEL, hostedState, needsYou, sessionSummary, type Hosted } from '@agent-mcr/host';
+import type { Session } from '@lambda-house/journal';
+import { RexHostedRow, cacheClass, rowIdle, stateMark } from './liveRow';
+import { samplePolyline, type Point, type PxRect, type RoutedEdge } from './gridGeometry';
+import type { LinkKind, MessageKind } from './gridModel';
+
+/** A session as the grid shows it: its live record and how the rest of rex-mode names it. */
+export interface GridSession {
+  hosted: Hosted;
+  /** The project root it works in */
+  project: string;
+  projectName: string;
+  branch?: string;
+  label: string;
+  indexed?: Session;
+}
+
+/** A message on its way: drawn along its link for `TRAVEL_MS`, its label kept until `SHOWN_MS`. */
+export const TRAVEL_MS = 1150;
+export const SHOWN_MS = 5200;
+
+export interface FlyingMessage {
+  id: string;
+  from: string | null;
+  to: string;
+  kind: MessageKind;
+  text: string;
+  at: number;
+}
+
+const MESSAGE_TAG: Record<MessageKind, string> = {
+  task: 'task',
+  message: 'message',
+  done: 'done',
+  needs: 'needs you',
+  status: 'status',
+};
+
+const stop = (e: React.SyntheticEvent) => e.stopPropagation();
+
+export function ProjectFrame({
+  name,
+  rect,
+  selected,
+  flash,
+  dragging,
+  onLabelPointerDown,
+  onCollapse,
+}: {
+  name: string;
+  rect: PxRect;
+  selected: boolean;
+  flash: boolean;
+  dragging: boolean;
+  onLabelPointerDown: (e: React.PointerEvent) => void;
+  onCollapse: () => void;
+}) {
+  return (
+    <div
+      className={`rex-grid-frame${selected ? ' selected' : ''}${flash ? ' flash' : ''}${dragging ? ' dragging' : ''}`}
+      style={{ width: rect.width + 16, height: rect.height + 16, transform: `translate(${rect.left - 8}px, ${rect.top - 8}px)` }}
+    >
+      <div className="rex-grid-frame-label" title={name} onPointerDown={onLabelPointerDown}>
+        <Folder size={12} aria-hidden="true" />
+        <span className="rex-grid-frame-name">{name}</span>
+        <button
+          type="button"
+          className="rex-window-btn"
+          aria-label={`Collapse ${name}`}
+          title="Collapse project"
+          onPointerDown={stop}
+          onClick={onCollapse}
+        >
+          <Minimize2 size={11} />
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export function ProjectTile({
+  name,
+  rect,
+  members,
+  selected,
+  dimmed,
+  dragging,
+  onPointerDown,
+  onExpand,
+}: {
+  name: string;
+  rect: PxRect;
+  members: Hosted[];
+  selected: boolean;
+  dimmed: boolean;
+  dragging: boolean;
+  onPointerDown: (e: React.PointerEvent) => void;
+  onExpand: () => void;
+}) {
+  const waiting = members.filter(needsYou).length;
+  return (
+    <div
+      className={`rex-grid-tile${selected ? ' selected' : ''}${dimmed ? ' dimmed' : ''}${dragging ? ' dragging' : ''}${waiting ? ' needs-you' : ''}`}
+      style={{ width: rect.width, height: rect.height, transform: `translate(${rect.left}px, ${rect.top}px)` }}
+      title={name}
+      onPointerDown={onPointerDown}
+      onDoubleClick={onExpand}
+    >
+      <Folder size={13} aria-hidden="true" />
+      <span className="rex-grid-tile-name">{name}</span>
+      {waiting > 0 && <span className="rex-grid-tile-needs">{waiting} need you</span>}
+      <span className="rex-grid-tile-dots" aria-label={`${members.length} sessions`}>
+        {members.map((h) => (
+          <span key={h.id} className={`hs-dot ${hostedState(h)}`} title={STATE_LABEL[hostedState(h)]} />
+        ))}
+      </span>
+      <button
+        type="button"
+        className="rex-window-btn"
+        aria-label={`Expand ${name}`}
+        title="Expand project"
+        onPointerDown={stop}
+        onClick={onExpand}
+      >
+        <Maximize2 size={11} />
+      </button>
+    </div>
+  );
+}
+
+export function LinksLayer({
+  links,
+  routes,
+  highlighted,
+}: {
+  links: Array<{ id: string; kind: LinkKind }>;
+  routes: Record<string, RoutedEdge>;
+  highlighted: ReadonlySet<string> | null;
+}) {
+  return (
+    <svg className="rex-grid-links" width="1" height="1" aria-hidden="true">
+      {links.map((link) => {
+        const r = routes[link.id];
+        if (!r) return null;
+        const state = highlighted ? (highlighted.has(link.id) ? ' hi' : ' dim') : '';
+        return (
+          <g key={link.id} className={`rex-grid-link ${link.kind}${state}`}>
+            <path d={r.d} />
+            <circle cx={r.start.x} cy={r.start.y} r="2.5" />
+            <circle cx={r.end.x} cy={r.end.y} r="2.5" />
+          </g>
+        );
+      })}
+    </svg>
+  );
+}
+
+export function MessagesLayer({
+  messages,
+  clock,
+  reducedMotion,
+}: {
+  messages: Array<FlyingMessage & { route: RoutedEdge | null; pill: Point | null }>;
+  clock: number;
+  reducedMotion: boolean;
+}) {
+  return (
+    <>
+      <svg className="rex-grid-links rex-grid-messages" width="1" height="1" aria-hidden="true">
+        {messages.map((m) => {
+          if (!m.route) return null;
+          const t = reducedMotion ? 1 : Math.min(1, Math.max(0, (clock - m.at) / TRAVEL_MS));
+          const p: Point = samplePolyline(m.route.points, t, m.route.metrics);
+          return (
+            <g key={m.id} className={`rex-grid-msg ${m.kind}`}>
+              <path d={m.route.d} className="trail" />
+              <path d={m.route.d} className="flow" />
+              <polygon points="-6,-3 0,0 -6,3" transform={`translate(${m.route.end.x}, ${m.route.end.y}) rotate(${m.route.angle})`} />
+              {!reducedMotion && (
+                <g transform={`translate(${p.x}, ${p.y})`}>
+                  <circle r="7" className="halo" />
+                  <circle r="3.2" />
+                </g>
+              )}
+            </g>
+          );
+        })}
+      </svg>
+      {messages.map((m) =>
+        m.pill ? (
+          <div
+            key={`pill-${m.id}`}
+            className={`rex-grid-pill ${m.kind}`}
+            style={{ transform: `translate(${m.pill.x}px, ${m.pill.y}px) translate(-50%, -50%)` }}
+          >
+            <span className="rex-grid-pill-dot" />
+            <span className="rex-grid-pill-tag">{MESSAGE_TAG[m.kind]}</span>
+            {m.text !== m.kind && <span className="rex-grid-pill-text">{m.text}</span>}
+          </div>
+        ) : null,
+      )}
+    </>
+  );
+}
+
+export interface GridCardProps {
+  s: GridSession;
+  rect: PxRect;
+  compact: boolean;
+  executors: number;
+  supervisorName: string | null;
+  className: string;
+  onPointerDown: (e: React.PointerEvent, id: string) => void;
+  onResizePointerDown: (e: React.PointerEvent, id: string) => void;
+  onHover: (id: string | null) => void;
+  onToggleCompact: (id: string) => void;
+  onOpen: (id: string) => void;
+  onSeen: (h: Hosted) => void;
+}
+
+export function GridCard({
+  s,
+  rect,
+  compact,
+  executors,
+  supervisorName,
+  className,
+  onPointerDown,
+  onResizePointerDown,
+  onHover,
+  onToggleCompact,
+  onOpen,
+  onSeen,
+}: GridCardProps) {
+  const h = s.hosted;
+  const now = Date.now();
+  const state = hostedState(h);
+  const mark = stateMark(h, now);
+  const asks = needsYou(h);
+  const summary = sessionSummary(h, now);
+  const subs = (h.subagents ?? []).filter((a) => !a.finished);
+  const classes = [
+    'rex-agent-card',
+    'rex-grid-card',
+    'hs-list',
+    'hs-row',
+    compact ? 'compact' : '',
+    asks ? 'needs-you' : '',
+    state === 'waiting' ? 'is-waiting' : '',
+    rowIdle(h) ? 'idle' : '',
+    cacheClass(h, s.indexed, now),
+    className,
+  ]
+    .filter(Boolean)
+    .join(' ');
+  const before = supervisorName ? (
+    <span className="hs-rel executor" title={`Executor of ${supervisorName}`} aria-label="Executor">
+      <CornerDownRight size={11} />
+    </span>
+  ) : undefined;
+  const after =
+    executors > 0 ? (
+      <span
+        className="hs-rel supervisor"
+        title={`Supervises ${executors} executor${executors > 1 ? 's' : ''}`}
+        aria-label={`Supervisor of ${executors}`}
+      >
+        <Network size={11} />
+        {executors}
+      </span>
+    ) : undefined;
+
+  return (
+    <div
+      className={classes}
+      data-session-id={h.id}
+      style={{ width: rect.width, height: rect.height, transform: `translate(${rect.left}px, ${rect.top}px)` }}
+      role="button"
+      tabIndex={0}
+      aria-label={`${s.label}, ${mark.label}`}
+      title={`${s.label} · ${STATE_LABEL[state]}\n${h.cwd}\nDouble-click to open its window`}
+      onPointerDown={(e) => onPointerDown(e, h.id)}
+      onDoubleClick={() => onOpen(h.id)}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') onOpen(h.id);
+      }}
+      onPointerEnter={() => onHover(h.id)}
+      onPointerLeave={() => onHover(null)}
+    >
+      {compact ? (
+        <div className="rex-grid-compact">
+          <span className="rex-grid-compact-top">
+            {before}
+            <AgentMark profile={h.harness?.profile || h.meta.profile || ''} size={12} />
+            <strong className="rex-grid-name">{s.label}</strong>
+            {after}
+            <span className={`hs-state ${mark.kind}`}>
+              {mark.kind === 'done' ? (
+                <Check size={10} strokeWidth={3} aria-label={STATE_LABEL[state]} />
+              ) : (
+                <span className={`hs-dot ${state}`} aria-label={STATE_LABEL[state]} />
+              )}
+              <span className="hs-state-text">{mark.label}</span>
+            </span>
+          </span>
+          <small className="rex-grid-compact-sub">
+            {s.branch && (
+              <span className="rex-branch-tag" title={`Worktree / branch: ${s.branch}`}>
+                {s.branch}
+              </span>
+            )}
+            <span className="rex-grid-compact-status">{asks ? h.harness?.attention?.text : summary?.text}</span>
+          </small>
+        </div>
+      ) : (
+        <>
+          <div className="rex-agent-card-item">
+            <RexHostedRow hosted={h} label={s.label} session={s.indexed} summary={summary} before={before} after={after} />
+          </div>
+          {s.branch && (
+            <span className="rex-branch-row" title={`Worktree / branch: ${s.branch}`}>
+              <GitBranch size={10} aria-hidden="true" />
+              <span className="rex-branch-tag">{s.branch}</span>
+            </span>
+          )}
+          {subs.length > 0 && (
+            <span className="rex-grid-subs" aria-label={`Subagents of ${s.label}`}>
+              {subs.map((a) => (
+                <span key={a.id} className="rex-grid-sub" title={[a.agentType, a.model].filter(Boolean).join(' · ')}>
+                  {a.description || `Subagent ${a.id.slice(0, 8)}`}
+                </span>
+              ))}
+            </span>
+          )}
+        </>
+      )}
+      {asks && !compact && (
+        <span className="rex-grid-hitl" onPointerDown={stop}>
+          <button type="button" className="rex-grid-hitl-btn primary" onClick={() => onOpen(h.id)}>
+            <ExternalLink size={11} aria-hidden="true" />
+            Open to answer
+          </button>
+          <button type="button" className="rex-grid-hitl-btn" onClick={() => onSeen(h)}>
+            <Check size={11} aria-hidden="true" />
+            Mark seen
+          </button>
+        </span>
+      )}
+      <span className="hs-actions rex-agent-card-actions" onPointerDown={stop}>
+        <button
+          type="button"
+          className="rex-window-btn"
+          aria-label={compact ? `Expand ${s.label}` : `Compact ${s.label}`}
+          title={compact ? 'Expand card' : 'Compact card'}
+          onClick={() => onToggleCompact(h.id)}
+        >
+          {compact ? <Maximize2 size={11} /> : <Minimize2 size={11} />}
+        </button>
+        <button
+          type="button"
+          className="rex-window-btn"
+          aria-label={`Open ${s.label}`}
+          title="Open its window"
+          onClick={() => onOpen(h.id)}
+        >
+          <ExternalLink size={11} />
+        </button>
+      </span>
+      <span
+        className="rex-grid-resize"
+        aria-hidden="true"
+        title="Resize card"
+        onPointerDown={(e) => onResizePointerDown(e, h.id)}
+      />
+    </div>
+  );
+}
+
+export function SelectionBar({
+  rect,
+  count,
+  onPointerDown,
+  onPack,
+  onClear,
+}: {
+  rect: PxRect;
+  count: number;
+  onPointerDown: (e: React.PointerEvent) => void;
+  onPack: (mode: 'compact' | 'expand' | 'arrange') => void;
+  onClear: () => void;
+}) {
+  return (
+    <>
+      <div
+        className="rex-grid-selection"
+        style={{ width: rect.width, height: rect.height, transform: `translate(${rect.left}px, ${rect.top}px)` }}
+        onPointerDown={onPointerDown}
+      />
+      <div
+        className="rex-grid-selbar"
+        style={{ transform: `translate(${rect.left + rect.width / 2}px, ${rect.top - 8}px) translate(-50%, -100%)` }}
+        onPointerDown={stop}
+      >
+        <span className="rex-grid-selbar-count">{count} selected</span>
+        <button type="button" onClick={() => onPack('compact')}>
+          Compact
+        </button>
+        <button type="button" onClick={() => onPack('expand')}>
+          Expand
+        </button>
+        <button type="button" onClick={() => onPack('arrange')}>
+          Arrange
+        </button>
+        <button type="button" aria-label="Clear selection" title="Clear selection (Esc)" onClick={onClear}>
+          <X size={11} />
+        </button>
+      </div>
+    </>
+  );
+}
