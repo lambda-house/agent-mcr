@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { Button } from '@lambda-house/ui';
-import { useIncidentState } from '../../utils/incidents';
+import { incident, useIncidentState } from '../../utils/incidents';
 import { pickDirectory } from '../../utils/tauri';
 import { tildePath } from '../../utils/paths';
 import { FULL_COMMIT, WORK_FIELDS, bound, cancelled, loadSavedUnit, unitRuntime, type Action, type Binding, type Delivery, type Recovery, type Run, type SavedUnit, type Status, type Unavailable } from './runtime';
@@ -19,10 +19,13 @@ export interface UnitRunsProps {
   onOpenSession: (session: string) => void;
   /** A recovery action started a member: the list is read again. No focus moves. */
   onLaunched: () => void;
+  /** A member's launch that failed after this view was left: it may have left one to check, and nothing here can say so */
+  onUnconfirmed?: (message: string) => void;
 }
 
 interface Group { runId: string; runs: Run[]; delivery?: Delivery }
 const seat = (member: string) => member === 'supervisor' ? 'lead' : member;
+const LAUNCHES: Action[] = ['engineer', 'validate', 'replaceLead', 'replaceValidator'];
 
 /**
  * A project's unit runs (MCR-670): what its members recorded, links to their sessions, and
@@ -30,7 +33,7 @@ const seat = (member: string) => member === 'supervisor' ? 'lead' : member;
  * a first launch that went missing is closed here, completed work is read here, and the
  * opt-in is revoked here. Every action but the check is asked again in the app's own dialog.
  */
-export default function UnitRuns({ binding: given, run: asked, home = '', unavailable: why, isLive, onOpenSession, onLaunched }: UnitRunsProps) {
+export default function UnitRuns({ binding: given, run: asked, home = '', unavailable: why, isLive, onOpenSession, onLaunched, onUnconfirmed }: UnitRunsProps) {
   const id = useId();
   const [binding, setBinding] = useState(given);
   const [saved, setSaved] = useState<SavedUnit>();
@@ -42,23 +45,29 @@ export default function UnitRuns({ binding: given, run: asked, home = '', unavai
   const [heads, setHeads] = useState<Record<string, string>>({});
   const [all, setAll] = useState(!asked);
   const [error, setError] = useIncidentState('units.project.failed', '');
+  // Launches that failed after the view showed something else. Kept apart from `error`: that one is about what is
+  // shown, is forgotten with it, and offers the opt-in's withdrawal for it
+  const [late, setLate] = useState<string[]>([]);
   const epoch = useRef(0);
   const sending = useRef(false);
+  const mounted = useRef(true);
   const fixed = !!asked;
 
   const forget = () => { epoch.current++; setStatus(undefined); setRecovery(undefined); setNotice(''); setError(''); };
   const rebind = (patch: Partial<Binding>) => { forget(); setBinding(b => ({ ...b, ...patch })); };
   const perform = async (action: Action, run?: Run, unit = saved, on = binding) => {
-    if (sending.current || !unit) return;
+    // Withdrawal needs no saved unit, as in the service: an unreadable preset keeps no project opted in
+    if (sending.current || (!unit && action !== 'revoke')) return;
+    const revision = unit?.revision ?? '';
     sending.current = true;
     const at = epoch.current;
     const here = () => at === epoch.current;
     setPending(true); setNotice(''); setError('');
     try {
-      const next = await unitRuntime({ action, binding: on, revision: unit.revision, digest: action === 'recover' ? recovery?.digest : status?.digest, run, head: run ? heads[run.runId] : undefined });
+      const next = await unitRuntime({ action, binding: on, revision, digest: action === 'recover' ? recovery?.digest : status?.digest, run, head: run ? heads[run.runId] : undefined });
       if ('started' in next && next.started) onLaunched();
       if (!here()) return;
-      if (next.revision !== unit.revision) {
+      if (next.revision !== revision) {
         forget(); setSaved(undefined);
         setNotice('The saved unit changed. Check the project again: a changed charter needs a new approval.');
         return;
@@ -72,7 +81,17 @@ export default function UnitRuns({ binding: given, run: asked, home = '', unavai
         if (next.started) setNotice(`Started the ${seat(next.started.member)} as ${next.started.session}.`);
       }
     } catch (reason) {
-      if (!here()) return;
+      if (!here()) {
+        // A launch that failed may have left one to check (MCR-671): that is said whatever changed meanwhile.
+        // Here while the view is shown, for another binding by now; by the host once it is gone
+        if (!LAUNCHES.includes(action) || cancelled(reason)) return;
+        const where = tildePath(on.repository, home);
+        if (mounted.current) {
+          const said = incident('units.project.failed', `${String(reason)} Nothing is started twice: check ${where}, where the launch was asked for.`);
+          setLate(all => all.includes(said) ? all : [...all, said]);
+        } else onUnconfirmed?.(`${String(reason)} Nothing is started twice: open Unit runs for ${where} to check the launch.`);
+        return;
+      }
       if (cancelled(reason)) { setNotice('Cancelled. Nothing was changed.'); return; }
       // A fresh check comes before anything else is tried: no launch is asked for twice
       setStatus(undefined); setError(String(reason));
@@ -91,7 +110,7 @@ export default function UnitRuns({ binding: given, run: asked, home = '', unavai
     }
     if (bound(binding)) await perform('status', undefined, unit);
   };
-  useEffect(() => { void check(); return () => { epoch.current++; }; }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { mounted.current = true; void check(); return () => { mounted.current = false; epoch.current++; }; }, []); // eslint-disable-line react-hooks/exhaustive-deps
   const choose = async () => {
     if (sending.current) return;
     const repository = await pickDirectory().catch(() => null);
@@ -141,12 +160,13 @@ export default function UnitRuns({ binding: given, run: asked, home = '', unavai
       <Button size="sm" disabled={pending || !bound(binding)} onClick={() => void check()}>Check project</Button>
       {status && !status.optedIn && <Button size="sm" disabled={pending} onClick={() => void perform('optIn')}>Opt in…</Button>}
       {status?.optedIn && !status.approved && <Button size="sm" disabled={pending || status.blockers.length > 0} onClick={() => void perform('approve')}>Review charter…</Button>}
-      {!recovery && (status?.optedIn || error) && <Button size="sm" disabled={pending || !saved || !bound(binding)} onClick={() => void perform('revoke')}>Revoke opt-in…</Button>}
+      {!recovery && (status?.optedIn || error) && <Button size="sm" disabled={pending || !bound(binding)} onClick={() => void perform('revoke')}>Revoke opt-in…</Button>}
     </div>
     {unavailable && <p className="units-gap" role="status">{unavailable}</p>}
     {notice && <p role="status">{notice}</p>}
     {pending && <p role="status">Waiting for the runtime…</p>}
     {error && <p role="alert" className="units-error">{error}</p>}
+    {late.map(said => <p key={said} role="alert" className="units-error">{said} <Button variant="ghost" size="xs" onClick={() => setLate(all => all.filter(one => one !== said))}>Dismiss</Button></p>)}
     {recovery && <div>
       <p>Project opt-in revoked. Restore the verified backup to keep all runs and review counts. You must opt in and approve again.</p>
       <p>If the local backup is unavailable, place an exact copy of the last saved history in the Agent MCR config folder as <code className="units-wrap">{recovery.backup}</code>. Keep the original file.</p>
@@ -159,6 +179,11 @@ export default function UnitRuns({ binding: given, run: asked, home = '', unavai
       {status.optedIn && !groups.length && <p className="units-hint">No run is recorded for this project.</p>}
       {shown.map(({ runId, runs, delivery: d }) => {
         const lead = runs.find(r => r.member === 'supervisor');
+        // A lead's launch closed as missing leaves the run without one: the way on is said, and shown open
+        const leadless = !!latest.get(runId + '/supervisor')?.closed && !d?.merged;
+        // What the engineers recorded as built and tested; nothing is said of a commit where the answer holds no such list
+        const tested = status.delivery?.find(x => x.runId === runId)?.ready;
+        const head = heads[runId] ?? '';
         const open = Object.entries(d?.open ?? {});
         const tools = runs.map(run => {
           const available = ready && latest.get(run.runId + '/' + run.member) === run && !uncertain.has(run.runId);
@@ -173,8 +198,11 @@ export default function UnitRuns({ binding: given, run: asked, home = '', unavai
               ...(current ? [
                 <Button key={`engineer-${run.session}`} size="xs" disabled={launch} onClick={() => void perform('engineer', run)}>Start engineer…</Button>,
                 <label key={`head-${run.session}`} className="units-recovery-commit">Manual validation is recovery for a commit you choose. The lead asks for each review itself.
-                  <input aria-label={`Commit to validate in run ${runId.slice(0, 8)}`} placeholder="Full commit id" spellCheck={false} value={heads[runId] ?? ''} onChange={e => setHeads({ ...heads, [runId]: e.target.value.trim() })}/></label>,
-                <Button key={`validate-${run.session}`} size="xs" disabled={launch || !FULL_COMMIT.test(heads[runId] ?? '')} onClick={() => void perform('validate', run)}>Start validator…</Button>] : [])] : []),
+                  <input aria-label={`Commit to validate in run ${runId.slice(0, 8)}`} placeholder="Full commit id" spellCheck={false} value={head} onChange={e => setHeads({ ...heads, [runId]: e.target.value.trim() })}/>
+                  {tested && FULL_COMMIT.test(head) && (tested.some(t => t.head === head)
+                    ? <span role="status">An engineer recorded this commit as built and tested on {tested.filter(t => t.head === head).map(t => t.branch).join(', ')}.</span>
+                    : <span role="status" className="units-gap">No engineer recorded this commit as built and tested. A validator started here reviews it without that record.</span>)}</label>,
+                <Button key={`validate-${run.session}`} size="xs" disabled={launch || !FULL_COMMIT.test(head)} onClick={() => void perform('validate', run)}>Start validator…</Button>] : [])] : []),
             ...(available && run.member === 'validator' ? [
               <Button key={`validator-${run.session}`} size="xs" disabled={launch} onClick={() => void perform('replaceValidator', run)}>Replace ended validator without verdict…</Button>] : []),
           ];
@@ -203,7 +231,10 @@ export default function UnitRuns({ binding: given, run: asked, home = '', unavai
               {!run.confirmed && !run.closed && <span className="units-gap"> · Launch unconfirmed</span>}
             </li>)}
           </ul>
-          {tools.length > 0 && <details className="units-recovery" open={uncertain.has(runId)}>
+          {leadless && <p className="units-gap" role="status">This run has no lead: its launch was closed as missing. {ready
+            ? 'To continue its task, use Replace ended lead… under Recovery.'
+            : 'Replace ended lead… under Recovery continues its task once the project is opted in, its charter approved and nothing blocks.'}</p>}
+          {tools.length > 0 && <details className="units-recovery" open={uncertain.has(runId) || leadless}>
             <summary>Recovery</summary>
             <div className="units-recovery-tools">{tools}</div>
           </details>}

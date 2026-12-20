@@ -228,7 +228,8 @@ it('reports a start that was confirmed after the form closed without moving the 
   root = createRoot(host);
 });
 
-it('acts on nothing of an answer for another saved revision', async () => {
+// Defensive only: the service refuses a revision saved over with STALE ('reads the saved unit again when the service refuses…') and never answers under another one
+it('acts on nothing of a success under another saved revision, which the service does not send', async () => {
   await show();
   await type('Task', 'Fix addition');
   revision = 'newer';
@@ -344,6 +345,52 @@ it('offers a retry when the saved unit cannot be read, and sends no request with
   expect(asked()).toEqual([]);
 });
 
+it('opens the runs once the saved unit could not be read, so an opt-in can be withdrawn, and starts nothing (MCR-671)', async () => {
+  let fail: ((reason: unknown) => void) | undefined;
+  let reads = 0;
+  vi.mocked(invoke).mockImplementation(async command => {
+    switch (command) {
+      case 'units_load': if (reads++) throw 'The preset file is locked'; return new Promise((_, no) => { fail = no; });
+      case 'unit_context': return { contexts };
+      case 'unit_runtime': return result;
+      default: throw new Error(command);
+    }
+  });
+  await show();
+  // Not while the read is still under way: the runs would read it a second time
+  expect(button('Unit runs…')!.disabled).toBe(true);
+  await act(async () => fail!('The preset file is locked'));
+  expect(primary().disabled).toBe(true);
+  expect(button('Unit runs…')!.disabled).toBe(false);
+  await click('Unit runs…');
+  result = { revision: '', optedIn: false, approved: false, runs: [] };
+  await click('Revoke opt-in…');
+  expect(asked()).toEqual([expect.objectContaining({ action: 'revoke', repository: '/repo', revision: '', digest: undefined })]);
+  expect(host.textContent).toContain('Project opt-in revoked.');
+  await click('Back to the task');
+  expect(primary().disabled).toBe(true);
+  expect(asked()).toHaveLength(1);
+});
+
+it('keeps the reason and the retry of a failed read whatever the binding becomes meanwhile (MCR-671)', async () => {
+  // The read of the saved unit fails, and the repository's earlier base arrives by itself
+  contexts = [{ local: true, project: 'local:1', repository: '/repo', base: 'develop', localBuild: 'local', ciEnvironment: 'none' }];
+  vi.mocked(invoke).mockRejectedValueOnce('The preset file is locked');
+  await show();
+  const alert = () => host.querySelector('[role=alert]');
+  expect(field('Base').value).toBe('develop');
+  expect(alert()!.textContent).toContain('The preset file is locked');
+  expect(primary().disabled).toBe(true);
+  // A typed base and another folder leave it too
+  await type('Base', 'release');
+  await click('Change…');
+  expect(alert()!.textContent).toContain('The preset file is locked');
+  await click('Retry');
+  expect(alert()).toBeNull();
+  expect(primary().disabled).toBe(false);
+  expect(asked()).toEqual([]);
+});
+
 // What the service says to a revision saved over (`unit_runtime.rs`, STALE): a refusal, never an answer under the new one
 const STALE = 'The project, preset, sign-in or roles changed. Review the current charter again.';
 
@@ -394,9 +441,103 @@ it('says an unconfirmed launch of the same task is unconfirmed, and links to no 
   result = { ...ready, runs: [{ confirmed: false, runId: 'run-12345678', digest: 'abc', issue: 'Fix addition', member: 'supervisor', session: 'lead-1', head: null }] };
   await click('Check project');
   await type('Task', '  Fix addition ');
-  expect(host.textContent).toContain('Run run-1234 already holds this task, and its launch is unconfirmed.');
+  expect(host.textContent).toContain('Run run-1234 already holds this task, and its launch is unconfirmed. Describe a new task, or open Unit runs for this one.');
   expect(button('Show its lead')).toBeUndefined();
   expect(primary().disabled).toBe(true);
+});
+
+it('says a launch closed as missing was closed, not that it is unconfirmed (MCR-671)', async () => {
+  await show();
+  result = { ...ready, runs: [{ confirmed: false, closed: true, runId: 'run-12345678', digest: 'abc', issue: 'Fix addition', member: 'supervisor', session: 'lead-1', head: null }] };
+  await click('Check project');
+  await type('Task', 'Fix addition');
+  expect(host.textContent).toContain('Run run-1234 already holds this task, though its launch was closed as missing. Describe a new task, or open Unit runs and replace its ended lead.');
+  expect(host.textContent).not.toContain('unconfirmed');
+  expect(button('Show its lead')).toBeUndefined();
+  expect(primary().disabled).toBe(true);
+});
+
+it('says in the open form that a start was confirmed after its folder changed, and offers the sent task no more (MCR-671)', async () => {
+  await show();
+  result = ready;
+  await click('Check project');
+  await type('Task', 'Fix addition');
+  const answer = held<Status>();
+  vi.mocked(invoke).mockImplementationOnce(() => answer.promise);
+  await act(async () => { primary().click(); });
+  // The host points at another folder while the confirmation is open
+  await show({ folder: '/other' });
+  await act(async () => answer.give({ ...ready, started: { runId: 'run-1', member: 'supervisor', session: 'lead-1' } }));
+  expect(onStarted).toHaveBeenCalledWith('lead-1', false);
+  expect([...host.querySelectorAll('[role=status]')].map(p => p.textContent)).toContain('The unit started in /repo: its lead is in Live\'s list. Check the project again before another start.');
+  expect(field('Task').value).toBe('');
+  expect(host.querySelector('.units-launch-value code')!.getAttribute('title')).toBe('/other');
+  expect(primary().textContent).toBe('Check project');
+  // The next request is about the project shown now
+  await click('Check project');
+  expect(host.textContent).not.toContain('The unit started in /repo');
+  expect(asked().filter(r => r.action === 'start')).toHaveLength(1);
+});
+
+it('keeps a task typed while the start of another one was confirmed for the earlier folder (MCR-671)', async () => {
+  await show();
+  result = ready;
+  await click('Check project');
+  await type('Task', 'Fix addition');
+  const answer = held<Status>();
+  vi.mocked(invoke).mockImplementationOnce(() => answer.promise);
+  await act(async () => { primary().click(); });
+  await show({ folder: '/other' });
+  await type('Task', 'Fix subtraction');
+  await act(async () => answer.give({ ...ready, started: { runId: 'run-1', member: 'supervisor', session: 'lead-1' } }));
+  expect(host.textContent).toContain('The unit started in /repo: its lead is in Live\'s list.');
+  expect(field('Task').value).toBe('Fix subtraction');
+});
+
+it('says in the form that a member\'s launch failed after its runs were left, and tells the host once the form is closed (MCR-671)', async () => {
+  await show();
+  result = { ...ready, runs: [{ confirmed: true, runId: 'abcdef0123', digest: 'abc', issue: 'Earlier task', member: 'supervisor', session: 'lead-0', head: null }] };
+  await click('Unit runs…');
+  const answer = held<Status>();
+  vi.mocked(invoke).mockImplementationOnce(() => answer.promise);
+  await act(async () => { button('Start engineer…')!.click(); });
+  await click('Back to the task');
+  // The runs are opened again before the answer: it is said above them, and stays on the way back and under a new binding
+  await click('Unit runs…');
+  await act(async () => answer.refuse('The runner did not answer. Unit launch unconfirmed. Check Live for eng-1 before proceeding.'));
+  const said = () => [...host.querySelectorAll('[role=alert]')].find(a => a.textContent?.startsWith('The runner did not answer. Unit launch unconfirmed. Check Live for eng-1 before proceeding. Nothing is started twice: open Unit runs for /repo to check the launch.'));
+  expect(said()).toBeDefined();
+  expect(said()!.closest('form')).toBeNull();
+  expect(onLaunched).toHaveBeenCalledTimes(1);
+  expect(onUnconfirmed).not.toHaveBeenCalled();
+  await click('Back to the task');
+  await type('Base', 'release');
+  expect(said()).toBeDefined();
+  // Another one is said beside it, and each goes when dismissed
+  await click('Unit runs…');
+  const other = held<Status>();
+  vi.mocked(invoke).mockImplementationOnce(() => other.promise);
+  await act(async () => { button('Start engineer…')!.click(); });
+  await click('Back to the task');
+  await act(async () => other.refuse('The service did not answer.'));
+  const also = () => [...host.querySelectorAll('[role=alert]')].find(a => a.textContent?.startsWith('The service did not answer. Nothing is started twice: open Unit runs for /repo to check the launch.'));
+  expect(said()).toBeDefined();
+  expect(also()).toBeDefined();
+  await act(async () => [...said()!.querySelectorAll('button')].find(b => b.textContent === 'Dismiss')!.click());
+  expect(said()).toBeUndefined();
+  expect(also()).toBeDefined();
+  await act(async () => [...also()!.querySelectorAll('button')].find(b => b.textContent === 'Dismiss')!.click());
+  expect(also()).toBeUndefined();
+  // The same after the whole form is gone: only the host can say it
+  await click('Unit runs…');
+  const second = held<Status>();
+  vi.mocked(invoke).mockImplementationOnce(() => second.promise);
+  await act(async () => { button('Start engineer…')!.click(); });
+  await act(async () => root.unmount());
+  await act(async () => second.refuse('The runner did not answer.'));
+  expect(onUnconfirmed).toHaveBeenCalledTimes(1);
+  expect(onUnconfirmed).toHaveBeenCalledWith('The runner did not answer. Nothing is started twice: open Unit runs for /repo to check the launch.');
+  root = createRoot(host);
 });
 
 it('tells the host of a start that failed after the form closed', async () => {

@@ -479,7 +479,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
   /** A lead whose start was confirmed, to show in the pane that asked once the list holds it */
   const [lead, setLead] = useState<{ session: string; pane: string } | null>(null);
   /** What a unit's start said when it failed with its form closed. Kept apart from `error`, which the next list read clears */
-  const [unitFailure, setUnitFailure] = useState('');
+  const [unitFailures, setUnitFailures] = useState<string[]>([]);
   // Turned off, nothing of a unit stays behind to come back when it is turned on again
   useEffect(() => { if (!unitsOn) { showUnit(null); setLead(null); setAsUnit(false); } }, [unitsOn]); // eslint-disable-line react-hooks/exhaustive-deps
   // Each New agent dialog starts with it on: turning it off is for the one session
@@ -749,12 +749,14 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
   // Only the session the service named is shown: never the newest row or one that looks like the task
   useEffect(() => {
     if (!lead || !hosted.some(h => h.id === lead.session)) return;
-    // The pane that asked was closed: the lead stays in the list, and no other pane's session is replaced
-    if (!leaves.some(l => l.id === lead.pane)) { setLead(null); return; }
+    // No pane can show a session: one is added beside the list, as for any start (MCR-671)
+    if (!slots.length) { setLead(null); select(lead.session); return; }
+    // The pane that asked was closed, or shows a panel now: the lead stays in the list, and no other pane's session is replaced
+    if (!slots.some(l => l.id === lead.pane)) { setLead(null); return; }
     if (lead.pane !== focusedPane) { setFocusedPane(lead.pane); return; }
     setLead(null);
     select(lead.session);
-  }, [lead, hosted, focusedPane, leaves]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [lead, hosted, focusedPane, slots]); // eslint-disable-line react-hooks/exhaustive-deps
   // A lead the list does not hold soon is found in the list or under Unit runs: no later poll moves the focus
   useEffect(() => {
     if (!lead) return;
@@ -777,7 +779,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
     setLead({ session, pane });
   };
   /** A start that failed after its form was closed: said until it is dismissed, and the list is read for what it left */
-  const unitUnconfirmed = (message: string) => { setUnitFailure(message); void refresh(); loadResumable(); };
+  const unitUnconfirmed = (message: string) => { setUnitFailures(all => all.includes(message) ? all : [...all, message]); void refresh(); loadResumable(); };
   const listsSession = (session: string) => hosted.some(h => h.id === session);
   const openUnitSession = (session: string) => { showUnit(null); closeNewAgent(); select(session); };
   /** A folder's runs. The base is the one its last local run used, where the service has one: the dialog checks either */
@@ -1604,7 +1606,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
     </>}>
       <div className="hs-list-body">
       {error && <div className="hs-error" role="alert">{error}</div>}
-      {unitFailure && <div className="hs-error" role="alert">{unitFailure} <Button variant="ghost" size="xs" onClick={() => setUnitFailure('')}>Dismiss</Button></div>}
+      {unitFailures.map(said => <div key={said} className="hs-error" role="alert">{said} <Button variant="ghost" size="xs" onClick={() => setUnitFailures(all => all.filter(one => one !== said))}>Dismiss</Button></div>)}
       {bannerNote && <div className="hs-error" role="status">{bannerNote}</div>}
       {worktreeNote && <div className="hs-error" role="status">{worktreeNote}</div>}
       {status?.storeNotice && (() => {
@@ -1774,7 +1776,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
         : unit.view === 'launch'
         ? <UnitLaunch folder={unit.folder} home={home} unavailable={unitUnavailable} isLive={listsSession} onOpenSession={openUnitSession} onLaunched={() => void refresh()}
           onStarted={(session, current) => unitStarted(session, current, unit.pane)} onUnconfirmed={unitUnconfirmed}/>
-        : <UnitRuns key={`${unit.binding.project}\n${unit.binding.repository}\n${unit.run ?? ''}`} binding={unit.binding} run={unit.run} home={home} unavailable={unitUnavailable} isLive={listsSession} onOpenSession={openUnitSession} onLaunched={() => void refresh()}/>}
+        : <UnitRuns key={`${unit.binding.project}\n${unit.binding.repository}\n${unit.run ?? ''}`} binding={unit.binding} run={unit.run} home={home} unavailable={unitUnavailable} isLive={listsSession} onOpenSession={openUnitSession} onLaunched={() => void refresh()} onUnconfirmed={unitUnconfirmed}/>}
     </Dialog>}
     {tools}
     <main className="hs-live-layout">

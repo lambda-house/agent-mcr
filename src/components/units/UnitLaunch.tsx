@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { Button } from '@lambda-house/ui';
-import { useIncidentState } from '../../utils/incidents';
+import { incident, useIncidentState } from '../../utils/incidents';
 import { pickDirectory } from '../../utils/tauri';
 import { tildePath } from '../../utils/paths';
 import { WORK_FIELDS, bound, cancelled, lineUp, loadSavedUnit, localBinding, repositoryContexts, roleGaps, unitRuntime, type Binding, type Recovery, type SavedUnit, type Status, type Unavailable } from './runtime';
@@ -45,6 +45,12 @@ export default function UnitLaunch({ folder, home = '', unavailable: why, onStar
   // The runs of the binding as it was when asked for. The form stays mounted below them: the task is kept.
   const [runs, setRuns] = useState<Binding | null>(null);
   const [error, setError] = useIncidentState('units.project.failed', '');
+  // Why the saved unit could not be read. A new binding forgets what was checked, never this: Retry stays until a read succeeds (MCR-671)
+  const [unread, setUnread] = useIncidentState('units.read.failed', '');
+  // A member's launch that failed after its runs were left. Neither a new binding nor the way back to the task forgets it
+  const [lost, setLost] = useState<string[]>([]);
+  // A start confirmed for what this form no longer shows: said until the next request, whatever is bound meanwhile
+  const [left, setLeft] = useState('');
   // An answer counts only for the question it was given: a change of the binding, of the saved
   // preset or of what may start, and the form's close, each make every earlier answer stale
   const epoch = useRef(0);
@@ -64,9 +70,10 @@ export default function UnitLaunch({ folder, home = '', unavailable: why, onStar
   const reads = useRef(0);
   const load = () => {
     const at = ++reads.current;
+    setUnread('');
     loadSavedUnit().then(
       unit => { if (at === reads.current) setSaved(unit); },
-      reason => { if (at === reads.current) { setSaved(undefined); setError(String(reason)); } },
+      reason => { if (at === reads.current) { setSaved(undefined); setUnread(String(reason)); } },
     );
   };
   // The saved revision, read when the form opens: never what an editor holds unsaved
@@ -110,13 +117,19 @@ export default function UnitLaunch({ folder, home = '', unavailable: why, onStar
     sending.current = true;
     const at = epoch.current;
     const here = () => at === epoch.current;
-    setPending(action); setNotice(''); setError('');
+    setPending(action); setNotice(''); setError(''); setLeft('');
     try {
       const next = await unitRuntime({ action, binding, revision: saved.revision, digest: status?.digest, issue: task });
       // A confirmed start is a fact whoever still looks: the list shows it, and only this form's own request moves the focus
       if (action === 'start') {
-        if ('started' in next && next.started) callbacks.current.onStarted(next.started.session, here());
+        const started = 'started' in next ? next.started : undefined;
+        if (started) callbacks.current.onStarted(started.session, here());
         else if (!here()) callbacks.current.onLaunched();
+        // The form forgot what it had checked under the request and is still open (MCR-671): it says what started, and does not offer the sent task again
+        if (!here() && open.current) {
+          setTask(typed => typed === task ? '' : typed);
+          setLeft(`The unit started in ${tildePath(binding.repository, home)}: its lead is in Live's list. Check the project again before another start.`);
+        }
       }
       if (!here()) return;
       if (next.revision !== saved.revision) {
@@ -161,14 +174,23 @@ export default function UnitLaunch({ folder, home = '', unavailable: why, onStar
     finally { sending.current = false; setPending(null); }
   };
 
+  // A member's launch from the runs that failed after that view was left: said above the form and the runs
+  // while either is shown, until the person dismisses it; else by the host
+  const runsUnconfirmed = (said: string) => {
+    if (!open.current) { callbacks.current.onUnconfirmed?.(said); return; }
+    incident('units.project.failed', said);
+    setLost(all => all.includes(said) ? all : [...all, said]);
+    callbacks.current.onLaunched();
+  };
   const busy = pending !== null;
   const gaps = saved ? roleGaps(saved) : [];
   const able = !unavailable && !!saved && bound(binding) && !busy && (step !== 'start' || (!!task.trim() && !held));
   return <>
+    {lost.map(said => <p key={said} role="alert" className="units-error">{said} <Button variant="ghost" size="xs" onClick={() => setLost(all => all.filter(one => one !== said))}>Dismiss</Button></p>)}
     {runs && <div className="units-launch-runs">
       {/* What was done there may have changed the project: the form checks it again */}
       <Button size="xs" onClick={() => { setRuns(null); forget(); }}>Back to the task</Button>
-      <UnitRuns binding={runs} home={home} unavailable={why} isLive={isLive} onOpenSession={onOpenSession} onLaunched={onLaunched}/>
+      <UnitRuns binding={runs} home={home} unavailable={why} isLive={isLive} onOpenSession={onOpenSession} onLaunched={onLaunched} onUnconfirmed={runsUnconfirmed}/>
     </div>}
     <form className="units-launch" aria-label="Start a unit" hidden={!!runs} onSubmit={e => { e.preventDefault(); if (able) void perform(step); }}>
     <div className="units-launch-head">
@@ -205,14 +227,16 @@ export default function UnitLaunch({ folder, home = '', unavailable: why, onStar
       {status.blockers.map(line => <p key={line} className="units-gap">{line}</p>)}
       {status.limitations.map(line => <p key={line} className="units-hint">{line}</p>)}
     </>}
-    {held && <p className="units-gap" role="status">Run {held.runId.slice(0, 8)} already holds this task{held.confirmed ? '' : ', and its launch is unconfirmed'}. Describe a new task, or open Unit runs for this one.
+    {held && <p className="units-gap" role="status">Run {held.runId.slice(0, 8)} already holds this task{held.confirmed ? '' : held.closed ? ', though its launch was closed as missing' : ', and its launch is unconfirmed'}. Describe a new task, or open Unit runs {held.closed && !held.confirmed ? 'and replace its ended lead' : 'for this one'}.
       {held.confirmed && isLive(held.session) && <> <Button size="xs" onClick={() => onOpenSession(held.session)}>Show its lead</Button></>}</p>}
     {recovery && <p className="units-gap">This project's opt-in is revoked and its history waits for a verified restore. Open Unit runs to restore it.</p>}
     {notice && <p role="status">{notice}</p>}
+    {left && <p role="status">{left}</p>}
     {busy && pending !== 'choose' && <p role="status">Waiting for the runtime…</p>}
-    {error && <p role="alert" className="units-error">{error} {!saved && !busy && <Button size="xs" onClick={() => { setError(''); load(); }}>Retry</Button>}</p>}
+    {unread && <p role="alert" className="units-error">{unread} {!busy && <Button size="xs" onClick={load}>Retry</Button>}</p>}
+    {error && <p role="alert" className="units-error">{error}</p>}
     <div className="units-launch-actions">
-      <Button size="sm" disabled={!bound(binding) || busy || !saved} title="Runs, recovery and this project's opt-in" onClick={() => setRuns(binding)}>Unit runs…</Button>
+      <Button size="sm" disabled={!bound(binding) || busy || (!saved && !unread)} title="Runs, recovery and this project's opt-in" onClick={() => setRuns(binding)}>Unit runs…</Button>
       <Button type="submit" variant="primary" size="sm" disabled={!able}
         title={step === 'start' && !task.trim() ? 'Enter the task first' : step === 'start' && held ? 'This task already has a run' : step === 'status' && blocked ? 'Check again once the blockers are cleared' : undefined}>{STEP[step]}</Button>
     </div>
