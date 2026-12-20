@@ -48,6 +48,7 @@
 .units-launch-state { font-size: var(--fs-12); color: var(--text-muted); }
 .units-launch-actions { display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--sp-2); margin-top: var(--sp-1); }
 .units-runs-actions { justify-content: flex-start; }
+.units-runs-bases { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
 .units-run { display: grid; gap: var(--sp-2); min-width: 0; padding: var(--sp-3); border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface-1); overflow-wrap: anywhere; }
 .units-run h4 { font-size: var(--fs-13); }
 .units-delivery { display: grid; gap: var(--sp-1); font-size: var(--fs-12); }

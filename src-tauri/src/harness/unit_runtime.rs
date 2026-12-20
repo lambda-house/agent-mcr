@@ -2507,6 +2507,26 @@ mod tests {
         req["action"] = json!("status");
         let issues: Vec<_> = call(&req).unwrap()["runs"].as_array().unwrap().iter().map(|e| e["issue"].clone()).collect();
         assert_eq!(issues, [json!(task), json!(task), json!("Rename the fixture")]);
+        // A lead that ended before it recorded the task is replaced by one that asks for it, and records it for the run
+        req["action"] = json!("start");
+        let third = call(&req).unwrap();
+        let ended = third["started"]["session"].as_str().unwrap().to_owned();
+        h.runner(json!({"op":"signal","id":ended,"signal":"HUP"})).unwrap();
+        req["action"] = json!("replaceLead");
+        req["target"] = json!(ended);
+        req["runId"] = third["runs"].as_array().unwrap().last().unwrap()["runId"].clone();
+        let replaced = call(&req).unwrap();
+        let heir = replaced["runs"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!((&heir["replaces"], &heir["issue"]), (&json!(ended), &json!("")));
+        let typed = lock(&spawned).last().unwrap()["argv"].to_string();
+        assert!(typed.contains("No task is recorded yet. First tell the operator") && typed.contains(&format!("Replacing lead {ended}")));
+        let heir = heir["session"].as_str().unwrap();
+        assert!(unit(heir, json!({"action":"engineer"})).unwrap_err().contains("No task is recorded"));
+        unit(heir, json!({"action":"task","task":"Document the fixture"})).unwrap();
+        req["action"] = json!("status");
+        req.as_object_mut().unwrap().retain(|key, _| key != "target" && key != "runId");
+        let issues: Vec<_> = call(&req).unwrap()["runs"].as_array().unwrap().iter().skip(3).map(|e| e["issue"].clone()).collect();
+        assert_eq!(issues, [json!("Document the fixture"), json!("Document the fixture")]);
         super::super::tests::stop_test_runner(&dir, server);
     }
 

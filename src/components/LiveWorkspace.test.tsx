@@ -3212,7 +3212,8 @@ describe('a unit from + (MCR-670, MCR-676)', () => {
   beforeEach(async () => {
     const { definition } = await import('./units/fixture');
     sent = []; label = 'Feature delivery'; revision = 'r'; gaps = []; contexts = [];
-    context = () => ({ contexts });
+    // The folder is on `main`, as the app reads it
+    context = () => ({ contexts, branch: 'main' });
     answer = request => ({ status: ready, start: started } as Record<string, unknown>)[request.action as string];
     mockIPC((command, args) => {
       sent.push([command, args as Record<string, unknown>]);
@@ -3256,22 +3257,32 @@ describe('a unit from + (MCR-670, MCR-676)', () => {
     expect(emitted.mock.calls.filter(([name]) => name === 'session:started')).toEqual([]);
   });
 
-  it('starts from the branch the folder is on, as the app read it; on a detached head, from the base its last local run used', async () => {
+  it('starts from the branch the folder is on, as the app read it, and never from a base it guessed', async () => {
     const earlier = { local: true, project: '', repository: '/work/repo', base: 'develop', localBuild: 'local', ciEnvironment: 'none' };
     context = () => ({ contexts: [earlier], branch: 'feature/x' });
     await show();
     await startUnit();
     expect(sent.find(([command]) => command === 'unit_context')![1]).toEqual({ repository: '/work/repo' });
     expect(requests().map(r => [r.action, r.base])).toEqual([['status', 'feature/x'], ['start', 'feature/x']]);
+    // A detached head, or a branch name no base can have: the app names no branch. Neither the base of an earlier
+    // run nor `main` is taken in its place, which would leave the folder's own commits out without a word
+    for (const unread of [() => ({ contexts: [earlier] }), () => ({ contexts: [] }), () => { throw 'The service did not answer'; }]) {
+      sent = [];
+      context = unread;
+      await startUnit();
+      expect(starts()).toEqual([]);
+      const alert = said('No unit started in /work/repo. The app read no branch here that a unit can start from')!;
+      expect(alert.textContent).toContain('detached head');
+      expect(alert.textContent).toContain('Check out a branch with such a name, then start the unit again.');
+      await act(async () => [...alert.querySelectorAll('button')].find(b => b.textContent === 'Dismiss')!.click());
+    }
+    // What the check says of the folder comes first: outside Git there is no branch to speak of
     sent = [];
-    context = () => ({ contexts: [earlier] });
+    answer = () => ({ ...ready, blockers: ['This folder is not a Git checkout.'] });
     await startUnit();
-    expect(requests().map(r => [r.action, r.base])).toEqual([['status', 'develop'], ['start', 'develop']]);
-    // Neither is known, or the service did not say: `main`, and the service answers for it
-    sent = [];
-    context = () => { throw 'The service did not answer'; };
-    await startUnit();
-    expect(requests().map(r => [r.action, r.base])).toEqual([['status', 'main'], ['start', 'main']]);
+    expect(starts()).toEqual([]);
+    expect(said('No unit started in /work/repo. This folder is not a Git checkout.')).toBeDefined();
+    expect(said('The app read no branch')).toBeUndefined();
   });
 
   it('never shows a session the service did not name: not the newest row, and no later poll moves the focus', async () => {
@@ -3454,11 +3465,41 @@ describe('a unit from + (MCR-670, MCR-676)', () => {
     expect(menu().map(b => b.textContent?.trim())).toEqual(['Units', 'Feature deliveryClaude lead, engineers and independent review', 'Unit runs…']);
     contexts = [{ local: true, project: '', repository: '/work/repo', base: 'develop', localBuild: 'local', ciEnvironment: 'none' }];
     await act(async () => item('Unit runs…')!.click()); await flush();
-    // The project's runs with the base its earlier runs used, read without a task
+    // The folder's runs for the branch it is on, where a start from here goes, read without a task
     expect(document.querySelector('.units-runs')).not.toBeNull();
     expect(sent.find(([command]) => command === 'unit_context')![1]).toEqual({ repository: '/work/repo' });
-    expect(requests()).toEqual([expect.objectContaining({ action: 'status', repository: '/work/repo', base: 'develop' })]);
+    expect(requests()).toEqual([expect.objectContaining({ action: 'status', repository: '/work/repo', base: 'main' })]);
     expect(requests()[0].issue ?? '').toBe('');
+    // The base its earlier runs started from is one click away, and is asked for as it is
+    const other = () => [...document.querySelectorAll<HTMLButtonElement>('.units-runs-bases button')];
+    expect(other().map(b => b.textContent)).toEqual(['develop']);
+    await act(async () => other()[0].click()); await flush();
+    expect(requests().map(r => [r.action, r.base])).toEqual([['status', 'main'], ['status', 'develop']]);
+    expect(other().map(b => b.textContent)).toEqual(['main']);
+  });
+
+  it('on no branch opens the runs of the base the last local run used; a start that is answered leaves them open', async () => {
+    const at = (base: string) => ({ local: true, project: '', repository: '/work/repo', base, localBuild: 'local', ciEnvironment: 'none' });
+    context = () => ({ contexts: [at('develop'), at('main'), at('develop')] });
+    await show();
+    await plus();
+    await act(async () => item('Unit runs…')!.click()); await flush();
+    expect(requests()).toEqual([expect.objectContaining({ action: 'status', base: 'develop' })]);
+    expect([...document.querySelectorAll('.units-runs-bases button')].map(b => b.textContent)).toEqual(['main']);
+    await act(async () => [...document.querySelectorAll('button')].find(b => b.textContent === 'Close')!.click());
+    // A start is on its way when the runs are opened: its answer shows the lead and closes nothing
+    context = () => ({ contexts: [], branch: 'main' });
+    const start = held<unknown>();
+    answer = request => request.action === 'start' ? start.promise : ready;
+    sent = [];
+    vi.mocked(harnessApi.list).mockResolvedValue([ended, running, lead]);
+    await startUnit();
+    await plus();
+    await act(async () => item('Unit runs…')!.click()); await flush();
+    expect(document.querySelector('.units-runs')).not.toBeNull();
+    await act(async () => start.give(started)); await flush(); await flush();
+    expect(shown()).toEqual(['lead-1']);
+    expect(document.querySelector('.units-runs')).not.toBeNull();
   });
 
   it('a plugin that draws New agent does not take the folder\'s unit away', async () => {
@@ -3588,7 +3629,7 @@ describe('a unit from + (MCR-670, MCR-676)', () => {
     expect(document.querySelector('[role="dialog"]')).toBeNull();
     expect(requests()).toEqual([]);
     // A start answered after it was turned off lists the lead and leaves the pane alone
-    context = () => ({ contexts });
+    context = () => ({ contexts, branch: 'main' });
     const start = held<unknown>();
     answer = request => request.action === 'start' ? start.promise : ready;
     await startUnit();

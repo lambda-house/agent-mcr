@@ -481,8 +481,37 @@ it('shows a Local project without an opt-in or an approval, and a run whose lead
   expect(host.querySelector('.units-launch-state')!.textContent).toBe('Local review only · charter abc');
   expect(host.textContent).not.toContain('opted in');
   expect(host.querySelector('.units-run h4')!.textContent).toBe('Run old · No task recorded yet');
-  // Recovery is still asked of the service, as for any project
-  expect(button('Start engineer…')).toBeDefined();
+  // No member is asked for before the lead has the task: the service would refuse it after its question
+  const untold = 'The lead records the task first: it asks you for it in its session';
+  expect([button('Start engineer…')!.disabled, button('Start engineer…')!.title]).toEqual([true, untold]);
+  const commit = host.querySelector<HTMLInputElement>('.units-recovery-commit input')!;
+  await act(async () => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(commit, 'b'.repeat(40)); commit.dispatchEvent(new Event('input', { bubbles: true })); });
+  expect([button('Start validator…')!.disabled, button('Start validator…')!.title]).toEqual([true, untold]);
+  // A lead that ended is still replaced: the new one asks for the task
+  expect(button('Replace ended lead…')!.disabled).toBe(false);
+  // With the task recorded, recovery is asked of the service as for any project
+  result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, issue: 'Add the export button', digest: status.charter }] };
+  await click('Check project');
+  expect([button('Start engineer…')!.disabled, button('Start engineer…')!.title]).toEqual([false, '']);
+  expect(button('Start validator…')!.disabled).toBe(false);
+  expect(asked().map(r => r.action)).toEqual(['status', 'status']);
+});
+
+it('offers the other bases a folder has runs from, and asks for the one chosen (MCR-676)', async () => {
+  result = { ...status, optedIn: true, approved: true, runs: [] };
+  await show({ binding: localBinding('/repo', 'feature/x'), bases: ['feature/x', 'develop', 'main'] });
+  const bases = () => [...host.querySelectorAll<HTMLButtonElement>('.units-runs-bases button')];
+  expect(host.querySelector('.units-runs-bases')!.textContent).toBe('Runs from another base: developmain');
+  await act(async () => bases()[1].click());
+  await act(async () => { await Promise.resolve(); });
+  expect(asked().map(r => [r.action, r.base])).toEqual([['status', 'feature/x'], ['status', 'main']]);
+  expect(host.querySelector<HTMLInputElement>('.units-launch-grid input')!.value).toBe('main');
+  expect(bases().map(b => b.textContent)).toEqual(['feature/x', 'develop']);
+});
+
+it('offers no other base for a run a member row asked for, or for a Work project', async () => {
+  await show({ run: 'old', bases: ['main', 'develop'] });
+  expect(host.querySelector('.units-runs-bases')).toBeNull();
 });
 
 it('blocks a Local project\'s history only as the way to its restore, and names no opt-in (MCR-676)', async () => {

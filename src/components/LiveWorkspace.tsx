@@ -197,9 +197,11 @@ interface LiveSessionRowProps {
 /** How long a confirmed lead may take to reach the list and still be shown in the pane that asked */
 const LEAD_WAIT_MS = 10_000;
 /** The unit dialog: a project's runs, or the wait for the binding the service holds for them */
-type UnitDialog = { view: 'runs'; binding: Binding; run?: string } | { view: 'wait' };
+type UnitDialog = { view: 'runs'; binding: Binding; run?: string; bases?: string[] } | { view: 'wait' };
 /** What a unit's lead does first, for the menus: a start asks nothing more (MCR-676) */
 const UNIT_START = 'Starts the lead in this folder at once. It says how the unit works and asks you for the task. Local branch only: nothing is pushed or merged.';
+/** No start from a base nobody named: the last run's or `main` would leave the folder's own commits out, unsaid */
+const NO_UNIT_BRANCH = 'The app read no branch here that a unit can start from: the checkout has a detached head, its branch name has characters other than letters, digits and . _ - /, or Git did not answer. Check out a branch with such a name, then start the unit again.';
 /** A unit member's seat as a row says it: the member that leads is the lead */
 const unitSeat = (member: string | undefined) => !member ? 'member' : member === 'supervisor' ? 'lead' : member;
 
@@ -781,7 +783,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
     void refresh();
     loadResumable();
     if (!current) return;
-    showUnit(null);
+    // Unit runs, opened meanwhile, stays open: it was asked for after the click
     setLead({ session, pane });
   };
   /** A start or a launch that failed with nothing left open to say so: said until it is dismissed, and the list is read for what it left */
@@ -805,12 +807,14 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
       if (why) { stopped(why); return; }
       const gaps = roleGaps(saved);
       if (gaps.length) { stopped(`This installation lacks roles the unit needs: ${gaps.join('; ')}`); return; }
-      // From the branch the folder is on, as a session starts where the folder is; on a detached head, from the base its last local run used
-      const known = await repositoryContexts(folder).catch(() => undefined);
-      const binding = localBinding(folder, known?.branch ?? known?.contexts[0]?.base);
+      // From the branch the folder is on, as a session starts where the folder is. The app reads it: none is guessed
+      // from an earlier run. Without one the check is still asked, for what it says of the folder
+      const branch = (await repositoryContexts(folder).catch(() => undefined))?.branch;
+      const binding = localBinding(folder, branch);
       const checked = await unitRuntime({ action: 'status', binding, revision: saved.revision });
       if (!('digest' in checked)) { stopped('Its Units history waits for a verified restore: open Unit runs from this folder\'s + to restore it.'); return; }
       if (checked.blockers.length) { stopped(checked.blockers.join(' ')); return; }
+      if (!branch) { stopped(NO_UNIT_BRANCH); return; }
       let started;
       try { started = await unitRuntime({ action: 'start', binding, revision: saved.revision, digest: checked.digest }); }
       // A start that failed may have left a launch to check: nothing here sends it again
@@ -826,12 +830,16 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
   };
   const listsSession = (session: string) => hosted.some(h => h.id === session);
   const openUnitSession = (session: string) => { showUnit(null); closeNewAgent(); select(session); };
-  /** A folder's runs. The base is the one its last local run used, where the service has one, else the branch the folder is on: the dialog checks either */
+  /**
+   * A folder's runs, for the branch it is on: the base a start here takes, so a launch to check is where the start said.
+   * On no branch, for the base of its last local run. The bases it has runs from are offered in the dialog.
+   */
   const openUnitRuns = async (folder: string) => {
     showUnit({ view: 'wait' });
     const at = unitAsk.current;
     const known = await repositoryContexts(folder).catch(() => undefined);
-    if (at === unitAsk.current) showUnit({ view: 'runs', binding: localBinding(folder, known?.contexts[0]?.base ?? known?.branch) });
+    const bases = [...new Set([...(known?.branch ? [known.branch] : []), ...(known?.contexts ?? []).map(c => c.base)])];
+    if (at === unitAsk.current) showUnit({ view: 'runs', binding: localBinding(folder, bases[0]), bases });
   };
   /** A member's run, asked with the binding the service recorded for it: the row's own mark and folder decide nothing */
   const viewUnitRun = async (h: Hosted) => {
@@ -1819,7 +1827,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
     {unitsOn && unit && <Dialog open onClose={() => showUnit(null)} title="Unit runs" size="lg"
       footer={<Button variant="ghost" size="sm" onClick={() => showUnit(null)}>Close</Button>}>
       {unit.view === 'wait' ? <p role="status">Asking the service for these runs…</p>
-        : <UnitRuns key={`${unit.binding.project}\n${unit.binding.repository}\n${unit.run ?? ''}`} binding={unit.binding} run={unit.run} home={home} unavailable={unitUnavailable} isLive={listsSession} onOpenSession={openUnitSession} onLaunched={() => void refresh()} onUnconfirmed={unitUnconfirmed}/>}
+        : <UnitRuns key={`${unit.binding.project}\n${unit.binding.repository}\n${unit.run ?? ''}`} binding={unit.binding} run={unit.run} bases={unit.bases} home={home} unavailable={unitUnavailable} isLive={listsSession} onOpenSession={openUnitSession} onLaunched={() => void refresh()} onUnconfirmed={unitUnconfirmed}/>}
     </Dialog>}
     {tools}
     <main className="hs-live-layout">

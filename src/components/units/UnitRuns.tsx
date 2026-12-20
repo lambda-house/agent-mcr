@@ -11,6 +11,8 @@ export interface UnitRunsProps {
   binding: Binding;
   /** The run a member row asked for. Its binding is the service's own and is not edited here. */
   run?: string;
+  /** The branch this folder is on and the bases it has local runs from, latest first: each has its own runs, and one is shown at a time */
+  bases?: string[];
   home?: string;
   /** Why no member can be started on this installation now; history, closing and revoking stay */
   unavailable?: Unavailable;
@@ -34,7 +36,7 @@ const LAUNCHES: Action[] = ['engineer', 'validate', 'replaceLead', 'replaceValid
  * project has no opt-in and no approval (MCR-676): only a Work project's are given and
  * revoked here. Every action but the check is asked again in the app's own dialog.
  */
-export default function UnitRuns({ binding: given, run: asked, home = '', unavailable: why, isLive, onOpenSession, onLaunched, onUnconfirmed }: UnitRunsProps) {
+export default function UnitRuns({ binding: given, run: asked, bases = [], home = '', unavailable: why, isLive, onOpenSession, onLaunched, onUnconfirmed }: UnitRunsProps) {
   const id = useId();
   const [binding, setBinding] = useState(given);
   const [saved, setSaved] = useState<SavedUnit>();
@@ -122,6 +124,11 @@ export default function UnitRuns({ binding: given, run: asked, home = '', unavai
     else rebind({ repository });
   };
 
+  // A run belongs to the base it started from (MCR-676: the branch its folder was on). Another base's runs, and a
+  // launch left to check there, are one click away and never mixed into this list
+  const elsewhere = fixed || !binding.local ? [] : bases.filter(base => base !== binding.base);
+  const rebase = (base: string) => { const on = { ...binding, base }; forget(); setBinding(on); void perform('status', undefined, saved, on); };
+
   const ready = !!status?.optedIn && status.approved && !status.blockers.length;
   const latest = new Map<string, Run>();
   const uncertain = new Set<string>();
@@ -157,6 +164,8 @@ export default function UnitRuns({ binding: given, run: asked, home = '', unavai
           : <input key={field} id={`${id}-${field}`} value={binding[field]} spellCheck={false} onChange={e => rebind({ [field]: e.target.value })}/>,
       ])}
     </fieldset>
+    {elsewhere.length > 0 && <p className="units-hint units-runs-bases">Runs from another base: {elsewhere.map(base =>
+      <Button key={base} size="xs" disabled={pending} title={`Show the runs started from ${base}`} onClick={() => rebase(base)}>{base}</Button>)}</p>}
     <div className="units-launch-actions units-runs-actions">
       <Button size="sm" disabled={pending || !bound(binding)} onClick={() => void check()}>Check project</Button>
       {!binding.local && status && !status.optedIn && <Button size="sm" disabled={pending} onClick={() => void perform('optIn')}>Opt in…</Button>}
@@ -194,6 +203,8 @@ export default function UnitRuns({ binding: given, run: asked, home = '', unavai
           const available = ready && latest.get(run.runId + '/' + run.member) === run && !uncertain.has(run.runId);
           const current = run.digest === status.charter;
           const launch = pending || !!unavailable;
+          // No member works on a task nobody recorded (MCR-676): the service refuses it, so it is not asked for
+          const untold = run.issue ? undefined : 'The lead records the task first: it asks you for it in its session';
           return [
             ...(!run.confirmed && !run.closed ? [
               <Button key={`check-${run.session}`} size="xs" disabled={pending} onClick={() => void perform('reconcile', run)}>Check unconfirmed launch…</Button>,
@@ -201,13 +212,13 @@ export default function UnitRuns({ binding: given, run: asked, home = '', unavai
             ...(available && run.member === 'supervisor' ? [
               <Button key={`lead-${run.session}`} size="xs" disabled={launch} onClick={() => void perform('replaceLead', run)}>Replace ended lead…</Button>,
               ...(current ? [
-                <Button key={`engineer-${run.session}`} size="xs" disabled={launch} onClick={() => void perform('engineer', run)}>Start engineer…</Button>,
+                <Button key={`engineer-${run.session}`} size="xs" disabled={launch || !!untold} title={untold} onClick={() => void perform('engineer', run)}>Start engineer…</Button>,
                 <label key={`head-${run.session}`} className="units-recovery-commit">Manual validation is recovery for a commit you choose. The lead asks for each review itself.
                   <input aria-label={`Commit to validate in run ${runId.slice(0, 8)}`} placeholder="Full commit id" spellCheck={false} value={head} onChange={e => setHeads({ ...heads, [runId]: e.target.value.trim() })}/>
                   {tested && FULL_COMMIT.test(head) && (tested.some(t => t.head === head)
                     ? <span role="status">An engineer recorded this commit as built and tested on {tested.filter(t => t.head === head).map(t => t.branch).join(', ')}.</span>
                     : <span role="status" className="units-gap">No engineer recorded this commit as built and tested. A validator started here reviews it without that record.</span>)}</label>,
-                <Button key={`validate-${run.session}`} size="xs" disabled={launch || !FULL_COMMIT.test(head)} onClick={() => void perform('validate', run)}>Start validator…</Button>] : [])] : []),
+                <Button key={`validate-${run.session}`} size="xs" disabled={launch || !!untold || !FULL_COMMIT.test(head)} title={untold} onClick={() => void perform('validate', run)}>Start validator…</Button>] : [])] : []),
             ...(available && run.member === 'validator' ? [
               <Button key={`validator-${run.session}`} size="xs" disabled={launch} onClick={() => void perform('replaceValidator', run)}>Replace ended validator without verdict…</Button>] : []),
           ];
