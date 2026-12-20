@@ -1,11 +1,10 @@
 /* ============================================================
-   Simple Mode (Rex-style) plugin styles.
+   Simple Mode (Rex-style) — full-window canvas workspace.
    Uses only variables from @lambda-house/tokens.
    ============================================================ */
 
 .rex-shell {
-  display: flex;
-  flex-direction: column;
+  position: relative;
   width: 100%;
   height: 100vh;
   background: var(--canvas);
@@ -15,17 +14,483 @@
   user-select: none;
 }
 
-/* Top bar: macOS overlay title bar = Rex tab bar */
+/* ------------------------------------------------------------
+   Canvas surface
+   ------------------------------------------------------------ */
+
+.rex-canvas {
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  touch-action: none;
+  background: var(--canvas);
+  cursor: default;
+}
+
+.rex-canvas.panning,
+.rex-canvas[data-panning] {
+  cursor: grabbing;
+}
+
+.rex-canvas-grid {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-image: radial-gradient(circle, var(--line) 1px, transparent 1.2px);
+  background-repeat: repeat;
+  opacity: 0.7;
+}
+
+.rex-canvas-world {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 0;
+  transform-origin: 0 0;
+  will-change: transform;
+}
+
+/* ------------------------------------------------------------
+   Windows on the canvas
+   ------------------------------------------------------------ */
+
+.rex-window {
+  position: absolute;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--surface-1);
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  box-shadow: var(--shadow-md);
+  overflow: hidden;
+  user-select: none;
+  transition: border-color var(--dur-fast) var(--ease-standard),
+    box-shadow var(--dur-fast) var(--ease-standard);
+}
+
+.rex-window.focused {
+  border-color: var(--accent-line);
+  box-shadow: var(--shadow-lg), 0 0 0 1px var(--accent-line);
+}
+
+.rex-window-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  min-height: 30px;
+  padding: 0 6px 0 10px;
+  box-sizing: border-box;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--line-subtle);
+  color: var(--text-muted);
+  font-size: var(--fs-11);
+  font-weight: 500;
+  cursor: grab;
+  touch-action: none;
+  flex-shrink: 0;
+}
+
+.rex-window.focused .rex-window-strip {
+  background: var(--surface-1);
+  color: var(--text);
+  border-bottom-color: var(--line);
+}
+
+.rex-window-strip:active {
+  cursor: grabbing;
+}
+
+.rex-window-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.rex-window-title-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.rex-window-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.rex-window-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background var(--dur-fast) var(--ease-standard),
+    color var(--dur-fast) var(--ease-standard);
+}
+
+.rex-window-btn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.rex-window-btn:focus-visible,
+.rex-hud-btn:focus-visible,
+.rex-icon-btn:focus-visible,
+.rex-attention-btn:focus-visible,
+.rex-launch-btn:focus-visible,
+.rex-view-chip:focus-visible,
+.rex-palette-item:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.rex-window-body {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--canvas);
+  user-select: text;
+}
+
+.rex-window-terminal {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.rex-window-terminal > * {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+.rex-window-missing {
+  padding: var(--sp-5);
+  text-align: center;
+  font-size: var(--fs-12);
+  color: var(--text-muted);
+}
+
+/* Resize grip at the bottom-right corner of each window */
+.rex-window-resize {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 18px;
+  height: 18px;
+  cursor: nwse-resize;
+  touch-action: none;
+  z-index: 3;
+  background:
+    linear-gradient(135deg, transparent 0 46%, var(--line-strong) 46% 52%, transparent 52% 100%),
+    linear-gradient(135deg, transparent 0 66%, var(--line-strong) 66% 72%, transparent 72% 100%);
+  background-size: 100% 100%;
+  opacity: 0.75;
+}
+
+.rex-window-resize:hover,
+.rex-window.focused .rex-window-resize {
+  opacity: 1;
+}
+
+/* ------------------------------------------------------------
+   Hosted panels and workspace views inside a window
+   ------------------------------------------------------------ */
+
+.rex-sheet-fill {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.rex-sheet-fill > * {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+.rex-window-view .session-cockpit {
+  height: 100%;
+}
+
+/* Session panels (Changes, Profile & Usage, Memory & Documents) fill the window as they fill a
+   pane in the default app, instead of taking a side column's share of its height */
+.rex-window-view .rex-window-body > .hs-stats {
+  flex: 1 1 auto;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: none;
+  min-height: 0;
+  border-left: 0;
+}
+
+.rex-sheet-stats {
+  flex: 1 1 auto;
+  width: 100%;
+  min-height: 0;
+  overflow: auto;
+  border-left: none;
+  background: var(--canvas);
+}
+
+/* Blank body for terminal windows keeps the old simple-mode notice hidden */
+.rex-shell .hs-terminal-notice {
+  display: none;
+}
+
+/* ------------------------------------------------------------
+   Empty canvas card
+   ------------------------------------------------------------ */
+
+.rex-canvas-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--titlebar-height) var(--sp-5) var(--sp-6);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.rex-empty-card {
+  pointer-events: auto;
+  width: min(540px, 100%);
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+  padding: var(--sp-5);
+  background: color-mix(in srgb, var(--surface-1) 90%, transparent);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: var(--shadow-lg);
+  backdrop-filter: blur(12px);
+}
+
+.rex-empty-head {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.rex-empty-head h2 {
+  margin: 0;
+  font-size: var(--fs-16);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.rex-empty-head p {
+  margin: 0;
+  font-size: var(--fs-13);
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+.rex-empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+}
+
+.rex-launch-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: var(--fs-12);
+  font-weight: 500;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-standard),
+    border-color var(--dur-fast) var(--ease-standard);
+}
+
+.rex-launch-btn:hover:not(:disabled) {
+  background: var(--hover);
+  border-color: var(--line-strong);
+}
+
+.rex-launch-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.rex-empty-views {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding-top: var(--sp-3);
+  border-top: 1px solid var(--line-subtle);
+}
+
+.rex-empty-views-label {
+  font-size: var(--fs-11);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.rex-empty-view-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.rex-view-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--r-full);
+  background: var(--surface-2);
+  color: var(--text-muted);
+  font-size: var(--fs-11);
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-standard),
+    color var(--dur-fast) var(--ease-standard),
+    border-color var(--dur-fast) var(--ease-standard);
+}
+
+.rex-view-chip:hover {
+  background: var(--hover);
+  border-color: var(--line-strong);
+  color: var(--text);
+}
+
+.rex-shortcuts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2) var(--sp-3);
+  font-size: var(--fs-11);
+  color: var(--text-muted);
+}
+
+.rex-shortcuts kbd {
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+  padding: 1px 5px;
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  color: var(--text);
+  margin-right: 4px;
+}
+
+/* ------------------------------------------------------------
+   Floating canvas HUD (zoom controls)
+   ------------------------------------------------------------ */
+
+.rex-canvas-hud {
+  position: absolute;
+  right: 14px;
+  bottom: 14px;
+  z-index: 5;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  background: color-mix(in srgb, var(--surface-1) 88%, transparent);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: var(--shadow-sm);
+  backdrop-filter: blur(10px);
+}
+
+.rex-hud-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  min-width: 26px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--fs-11);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-standard),
+    color var(--dur-fast) var(--ease-standard);
+}
+
+.rex-hud-btn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.rex-hud-zoom {
+  min-width: 46px;
+  color: var(--text);
+}
+
+/* ------------------------------------------------------------
+   Floating top bar
+   ------------------------------------------------------------ */
+
 .rex-topbar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 40;
   display: flex;
   align-items: center;
   box-sizing: border-box;
   height: var(--titlebar-height);
   min-height: var(--titlebar-height);
-  padding: 9px var(--sp-2) 0;
-  gap: var(--sp-1);
-  background: var(--surface-1);
+  padding: 9px 12px 0;
+  gap: var(--sp-2);
+  background: color-mix(in srgb, var(--surface-1) 82%, transparent);
   border-bottom: 1px solid var(--line-subtle);
+  backdrop-filter: blur(14px) saturate(1.2);
+}
+
+.rex-topbar-spacer {
+  flex: 1;
+  min-width: 8px;
+}
+
+.rex-topbar-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
   flex-shrink: 0;
 }
 
@@ -43,7 +508,8 @@
   color: var(--text-muted);
   font-size: var(--fs-12);
   cursor: pointer;
-  transition: background var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
+  transition: background var(--dur-fast) var(--ease-standard),
+    color var(--dur-fast) var(--ease-standard);
 }
 
 .rex-icon-btn:hover:not(:disabled) {
@@ -51,312 +517,38 @@
   color: var(--text);
 }
 
-.rex-icon-btn.active {
-  background: var(--accent-bg);
-  color: var(--accent);
-  border-color: var(--accent-line);
-}
-
-.rex-topbar .rex-sidebar-toggle {
-  margin-left: -6px;
-}
-
 .rex-icon-btn:disabled {
   opacity: 0.45;
   cursor: default;
 }
 
-.rex-mode-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 24px;
-  padding: 0 9px;
-  border: 1px solid var(--line);
-  border-radius: var(--r-full);
-  background: var(--surface-2);
-  color: var(--text);
-  font-size: var(--fs-11);
-  font-weight: 500;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard);
-}
-
-.rex-mode-btn:hover {
-  background: var(--hover);
-  border-color: var(--line-strong);
-}
-
-/* Tabs strip inside the top bar */
-.rex-tabs {
-  display: flex;
-  align-items: center;
-  gap: 3px;
-  flex: 1;
-  min-width: 0;
-  overflow-x: auto;
-  scrollbar-width: none;
-  padding: 0 var(--sp-1);
-}
-
-.rex-tabs::-webkit-scrollbar {
-  display: none;
-}
-
-.rex-tab {
+.rex-attention-btn {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   height: 26px;
-  max-width: 200px;
-  padding: 0 6px 0 8px;
-  border: 1px solid transparent;
-  border-radius: var(--r-md);
-  background: transparent;
-  color: var(--text-muted);
-  font-size: var(--fs-12);
-  cursor: pointer;
-  flex-shrink: 0;
-  transition: background var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
-}
-
-.rex-tab:hover {
-  background: var(--hover);
-  color: var(--text);
-}
-
-.rex-tab.active {
-  background: var(--canvas);
-  color: var(--text);
-  border-color: var(--line);
-}
-
-.rex-tab-title {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.rex-tab-close {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 16px;
-  height: 16px;
-  border: none;
-  border-radius: var(--r-sm);
-  background: transparent;
-  color: var(--text-muted);
-  cursor: pointer;
-  padding: 0;
-  opacity: 0.6;
-}
-
-.rex-tab-close:hover {
-  background: var(--surface-3);
-  color: var(--text);
-  opacity: 1;
-}
-
-.rex-topbar-tools {
-  display: flex;
-  align-items: center;
-  gap: 3px;
-  flex-shrink: 0;
-}
-
-/* Main workspace body */
-.rex-body {
-  display: flex;
-  flex: 1;
-  min-height: 0;
-  overflow: hidden;
-}
-
-/* Left sidebar */
-.rex-sidebar {
-  width: 290px;
-  min-width: 200px;
-  max-width: 50vw;
-  display: flex;
-  flex-direction: column;
-  /* As the standard Live list: rows sit on the canvas, hover is surface-2 */
-  background: var(--canvas);
-  border-right: 1px solid var(--line-subtle);
-  flex-shrink: 0;
-}
-
-/* Drag handle between the sidebar and the stage; only a hover/active line shows */
-.rex-sidebar-resizer {
-  flex: 0 0 5px;
-  margin: 0 -3px 0 -2px;
-  position: relative;
-  z-index: 12;
-  cursor: col-resize;
-  background: transparent;
-}
-
-.rex-sidebar-resizer::after {
-  content: '';
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 2px;
-  width: 1px;
-  background: transparent;
-  transition: background var(--dur-fast) var(--ease-standard);
-}
-
-.rex-sidebar-resizer:hover::after,
-.rex-sidebar-resizer.active::after {
-  background: var(--accent-fill);
-}
-
-body:has(.rex-sidebar-resizer.active) {
-  cursor: col-resize;
-  user-select: none;
-}
-
-.rex-sidebar-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: var(--sp-2) var(--sp-3);
+  padding: 0 10px;
+  border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent);
+  border-radius: var(--r-full);
+  background: color-mix(in srgb, var(--warn) 14%, transparent);
+  color: var(--warn);
   font-size: var(--fs-11);
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: var(--text-muted);
-  border-bottom: 1px solid var(--line-subtle);
-}
-
-.rex-sidebar-head-tools {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-}
-
-.rex-sidebar-list {
-  flex: 1;
-  min-height: 0;
-  overflow: hidden;
-  padding: 8px;
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-2);
-}
-
-.rex-error {
-  padding: var(--sp-2);
-  border-radius: var(--r-md);
-  background: var(--danger-bg);
-  border: 1px solid var(--danger-line);
-  color: var(--danger);
-  font-size: var(--fs-12);
-  line-height: 1.4;
-}
-
-.rex-consent {
-  padding: var(--sp-3);
-  border-radius: var(--r-md);
-  background: var(--surface-2);
-  border: 1px solid var(--line);
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-2);
-  font-size: var(--fs-12);
-  color: var(--text-muted);
-}
-
-.rex-consent strong {
-  color: var(--text);
-}
-
-/* Session rows reuse the standard Live list markup and styles (hs-* in harness.css).
-   Meter column matches standard 122px at default/wide widths and narrows gently down to 200px. */
-.rex-sidebar-list.hs-list {
-  position: relative;
-  background: transparent;
-  --hs-meter-w: clamp(96px, 42%, 122px);
-}
-
-.rex-flat-list {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-height: 0;
-}
-
-/* Mirror .session-cockpit .hs-item from harness.css (rex-mode sits outside .session-cockpit),
-   allowing the full-width branch pill to wrap tightly onto the second line. */
-.rex-sidebar .hs-item {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  column-gap: 8px;
-  row-gap: 3px;
-  padding: 5px 8px;
-  border: 0;
-  background: transparent;
-  color: var(--text);
-  text-align: left;
+  font-weight: 500;
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background var(--dur-fast) var(--ease-standard),
+    border-color var(--dur-fast) var(--ease-standard);
 }
 
-.rex-branch-row {
-  flex: 0 0 100%;
-  width: 100%;
-  min-width: 0;
+.rex-attention-btn:hover {
+  background: color-mix(in srgb, var(--warn) 22%, transparent);
+  border-color: color-mix(in srgb, var(--warn) 65%, transparent);
 }
 
-/* Branch pill: same border and text as the standard subfolder pill, spanning 100% width and wrapping cleanly */
-.rex-branch-row .hs-rel.subdir.rex-branch-tag {
-  display: flex;
-  align-items: flex-start;
-  gap: 4px;
-  width: 100%;
-  max-width: none;
-  margin: 0;
-  box-sizing: border-box;
-  padding: 1px 6px;
-  border-radius: 7px;
-  font-size: 10px;
-  line-height: 1.35;
-  white-space: normal;
-  overflow: visible;
-  text-overflow: clip;
-}
-
-.rex-branch-row .rex-branch-tag > svg {
-  flex: 0 0 auto;
-  margin-top: 2px;
-}
-
-.rex-branch-row .rex-branch-tag > span {
-  flex: 1 1 0;
-  min-width: 0;
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
-
-.rex-sidebar .hs-actions > button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 4px;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--text-muted);
-  cursor: pointer;
-}
-
-.rex-sidebar .hs-actions > button:hover {
-  color: var(--text);
-}
+/* ------------------------------------------------------------
+   Status dots
+   ------------------------------------------------------------ */
 
 @keyframes rex-pulse {
   0%, 100% { opacity: 1; }
@@ -397,297 +589,128 @@ body:has(.rex-sidebar-resizer.active) {
   background: var(--text-faint);
 }
 
-.rex-sidebar-empty {
-  padding: var(--sp-3) var(--sp-2);
-  font-size: var(--fs-12);
-  color: var(--text-muted);
-  line-height: 1.5;
-}
+/* ------------------------------------------------------------
+   Notices (errors / background consent)
+   ------------------------------------------------------------ */
 
-/* Main stage (single or 2-pane split) */
-.rex-stage {
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-  position: relative;
-  overflow: hidden;
-}
-
-.rex-panes {
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-}
-
-/* Arbitrary split tree: vertical/horizontal groups of panes, resized with SplitHandle */
-.rex-split {
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-}
-
-.rex-split-row {
-  flex-direction: row;
-}
-
-.rex-split-col {
-  flex-direction: column;
-}
-
-.rex-split-child {
-  display: flex;
-  min-width: 0;
-  min-height: 0;
-  overflow: hidden;
-}
-
-.rex-pane {
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
+.rex-notices {
+  position: absolute;
+  top: calc(var(--titlebar-height) + 8px);
+  left: 16px;
+  right: 16px;
+  z-index: 60;
   display: flex;
   flex-direction: column;
-  position: relative;
-  background: var(--canvas);
-}
-
-.rex-pane-strip-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  flex-shrink: 0;
-}
-
-/* No notice bar under the terminal in simple mode (dropped-input / session-ended messages) */
-.rex-shell .hs-terminal-notice {
-  display: none;
-}
-
-.rex-pane-strip {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
+  align-items: flex-start;
   gap: var(--sp-2);
-  height: 26px;
-  padding: 0 var(--sp-2);
-  background: var(--surface-1);
-  border-bottom: 1px solid var(--line-subtle);
-  font-size: var(--fs-11);
-  color: var(--text-muted);
-  flex-shrink: 0;
+  pointer-events: none;
 }
 
-.rex-pane.focused .rex-pane-strip {
-  color: var(--text);
-  border-bottom-color: var(--accent-line);
+.rex-notices > * {
+  pointer-events: auto;
 }
 
-.rex-pane-strip-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.rex-pane-terminal {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-}
-
-/* Blank split pane picker */
-.rex-pane-picker {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: var(--sp-3) var(--sp-4);
-  background: var(--canvas);
-  overflow: hidden;
-}
-
-.rex-palette.rex-split-palette {
-  width: 100%;
-  max-width: 440px;
-  max-height: min(30vh, 280px, 100%);
-  margin: 0 auto;
-}
-
-/* Panel / view hosted full size inside a split pane */
-.rex-split-view-body {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: auto;
-  background: var(--canvas);
-}
-
-.rex-split-view-body > * {
-  flex: 1;
-  min-height: 0;
-  min-width: 0;
-}
-
-.rex-split-view-body .hs-stats {
-  width: 100%;
-  border-left: none;
-}
-
-/* Empty state */
-.rex-empty {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: var(--sp-6);
-}
-
-.rex-empty-card {
-  width: 100%;
-  max-width: 440px;
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-4);
-}
-
-.rex-empty-head {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.rex-empty-head h2 {
-  margin: 0;
-  font-size: var(--fs-16);
-  font-weight: 600;
-  color: var(--text);
-}
-
-.rex-empty-head p {
-  margin: 0;
-  font-size: var(--fs-13);
-  color: var(--text-muted);
-}
-
-.rex-empty-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--sp-2);
-}
-
-.rex-launch-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  height: 32px;
-  padding: 0 12px;
-  border: 1px solid var(--line);
+.rex-error {
+  max-width: 560px;
+  padding: var(--sp-2) var(--sp-3);
   border-radius: var(--r-md);
-  background: var(--surface-2);
-  color: var(--text);
+  background: var(--danger-bg);
+  border: 1px solid var(--danger-line);
+  color: var(--danger);
   font-size: var(--fs-12);
-  font-weight: 500;
-  cursor: pointer;
-  transition: background var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard);
+  line-height: 1.4;
+  box-shadow: var(--shadow-sm);
 }
 
-.rex-launch-btn:hover:not(:disabled) {
-  background: var(--hover);
-  border-color: var(--line-strong);
-}
-
-.rex-launch-btn:disabled {
-  opacity: 0.5;
-  cursor: default;
-}
-
-.rex-shortcuts {
+.rex-consent {
+  max-width: 520px;
+  padding: var(--sp-3);
+  border-radius: var(--r-md);
+  background: var(--surface-1);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-md);
   display: flex;
   flex-wrap: wrap;
-  gap: var(--sp-3);
-  font-size: var(--fs-11);
+  align-items: center;
+  gap: var(--sp-2);
+  font-size: var(--fs-12);
   color: var(--text-muted);
 }
 
-.rex-shortcuts kbd {
-  font-family: var(--font-mono);
-  font-size: var(--fs-11);
-  padding: 1px 5px;
-  border-radius: var(--r-sm);
-  background: var(--surface-2);
-  border: 1px solid var(--line);
+.rex-consent strong {
+  flex: 0 0 100%;
   color: var(--text);
-  margin-right: 4px;
 }
 
-/* Changes drawer on the right */
-.rex-drawer {
-  width: 360px;
-  min-width: 280px;
-  max-width: 50vw;
-  display: flex;
-  flex-direction: column;
-  background: var(--surface-1);
-  border-left: 1px solid var(--line);
-  flex-shrink: 0;
-}
-
-.rex-drawer-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 6px var(--sp-3);
-  border-bottom: 1px solid var(--line-subtle);
-  font-size: var(--fs-12);
-  font-weight: 600;
-}
-
-.rex-drawer-body {
+.rex-consent span {
   flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
+  min-width: 180px;
+  line-height: 1.4;
 }
 
-.rex-drawer-body .hs-stats {
-  width: 100%;
-  border-left: none;
-  flex: 1;
+.rex-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 
-/* Quick Palette (Cmd+K) */
 .rex-palette-backdrop {
   position: fixed;
   inset: 0;
-  background: var(--overlay);
-  display: flex;
-  align-items: flex-start;
-  justify-content: center;
-  padding-top: 14vh;
   z-index: 1200;
+  display: block;
+  width: auto;
+  height: auto;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: var(--overlay);
+  backdrop-filter: blur(3px);
 }
 
 .rex-palette {
+  position: fixed;
+  top: 14vh;
+  left: 0;
+  right: 0;
+  bottom: auto;
+  z-index: 1201;
   width: 520px;
   max-width: calc(100vw - 32px);
   max-height: 62vh;
+  height: auto;
+  margin: 0 auto;
+  padding: 0;
   display: flex;
   flex-direction: column;
+  gap: 0;
   background: var(--surface-1);
   border: 1px solid var(--line-strong);
   border-radius: var(--r-lg);
   box-shadow: var(--shadow-lg);
+  color: var(--text);
+  font-size: var(--fs-13);
   overflow: hidden;
+}
+
+.rex-palette > [data-slot="command"] {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  max-width: none;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  overflow: hidden;
+  outline: none;
 }
 
 .rex-palette-input-wrap {
@@ -697,31 +720,49 @@ body:has(.rex-sidebar-resizer.active) {
   padding: 10px var(--sp-3);
   border-bottom: 1px solid var(--line-subtle);
   color: var(--text-muted);
+  flex-shrink: 0;
 }
 
 .rex-palette-input {
   flex: 1;
+  min-width: 0;
+  height: auto;
+  padding: 0;
   border: none;
+  border-radius: 0;
   outline: none;
   background: transparent;
   color: var(--text);
   font-size: var(--fs-14);
   font-family: var(--font-sans);
+  user-select: text;
+}
+
+.rex-palette-input::placeholder {
+  color: var(--text-muted);
 }
 
 .rex-palette-list {
   flex: 1;
   min-height: 0;
+  max-height: none;
   overflow-y: auto;
   padding: var(--sp-1);
 }
 
+.rex-palette-group-wrap {
+  display: block;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
 .rex-palette-item {
   width: 100%;
+  min-height: 0;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: var(--sp-2);
+  gap: 8px;
   padding: 7px 10px;
   border: none;
   border-radius: var(--r-md);
@@ -730,30 +771,47 @@ body:has(.rex-sidebar-resizer.active) {
   font-size: var(--fs-13);
   text-align: left;
   cursor: pointer;
+  outline: none;
+  user-select: none;
 }
 
-.rex-palette-item:hover,
-.rex-palette-item.active {
+.rex-palette-item[data-highlighted] {
   background: var(--selected);
+  color: var(--text);
 }
 
-.rex-palette-item-left {
+.rex-palette-item[data-modality="keyboard"][data-highlighted] {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.rex-palette-item-icon {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  min-width: 0;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--text-muted);
 }
 
 .rex-palette-item-title {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+.rex-palette-item-title mark {
+  background: transparent;
+  color: var(--accent);
+  font-weight: 600;
+}
+
 .rex-palette-item-meta {
+  margin-left: auto;
   font-size: var(--fs-11);
   color: var(--text-muted);
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .rex-palette-group {
@@ -772,59 +830,217 @@ body:has(.rex-sidebar-resizer.active) {
   color: var(--text-muted);
 }
 
-/* Full-mode view overlay sheet (Past, Integrations, Board, Stats) */
-.rex-sheet-backdrop {
-  position: fixed;
-  inset: 0;
-  background: var(--overlay);
+/* Closed agent windows: compact cards on the canvas, drawn like the Live list's agent rows */
+.rex-canvas-world .rex-agent-card {
+  position: absolute;
+  z-index: 1;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  justify-content: center;
-  padding: 40px 28px;
-  z-index: 1100;
-}
-
-.rex-sheet {
-  width: min(1080px, 100%);
-  height: min(760px, 100%);
-  display: flex;
-  flex-direction: column;
-  background: var(--canvas);
-  border: 1px solid var(--line-strong);
-  border-radius: var(--r-lg);
-  box-shadow: var(--shadow-lg);
-  overflow: hidden;
-}
-
-.rex-sheet-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: var(--sp-2) var(--sp-3);
+  gap: 0 2px;
+  box-sizing: border-box;
+  padding: 5px 0 4px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
   background: var(--surface-1);
-  border-bottom: 1px solid var(--line-subtle);
-  font-size: var(--fs-13);
-  font-weight: 600;
   color: var(--text);
+  font-size: var(--fs-12);
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  overflow: hidden;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18), 0 6px 18px rgba(0, 0, 0, 0.12);
+  transition: background 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease;
 }
 
-.rex-sheet-body {
-  flex: 1;
-  min-height: 0;
+.rex-canvas-world .rex-agent-card:hover {
+  background: var(--surface-2);
+}
+
+.rex-canvas-world .rex-agent-card:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.rex-canvas-world .rex-agent-card.needs-you {
+  border-color: var(--warn-line, var(--line));
+  box-shadow: inset 2px 0 0 var(--warn), 0 1px 2px rgba(0, 0, 0, 0.18), 0 6px 18px rgba(0, 0, 0, 0.12);
+}
+
+.rex-canvas-world .rex-agent-card.is-waiting {
+  border-color: var(--warn-line, var(--line));
+}
+
+.rex-canvas-world .rex-agent-card.idle:not(:hover):not(:focus-visible) > .rex-agent-card-item {
+  opacity: 0.62;
+}
+
+.rex-canvas-world .rex-agent-card.idle:hover > .rex-agent-card-item {
+  opacity: 0.92;
+}
+
+/* Prompt cache on a card (a div, not the list's li): warm glows like an ember, cold dims to ashes */
+.rex-canvas-world .rex-agent-card.cache-warm {
+  --ember: var(--cat-orange);
+  background-image: radial-gradient(
+    130% 160% at 0% 50%,
+    color-mix(in srgb, var(--ember) 20%, transparent),
+    transparent 72%
+  );
+  box-shadow: inset 0 0 14px -6px var(--ember), 0 1px 2px rgba(0, 0, 0, 0.18), 0 6px 18px rgba(0, 0, 0, 0.12);
+}
+
+.rex-canvas-world .rex-agent-card.cache-warm::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 20px -6px var(--ember);
+  opacity: 0;
+  pointer-events: none;
+  animation: hs-ember 4.5s ease-in-out 3;
+}
+
+.rex-canvas-world .rex-agent-card.cache-warm.cache-cooling {
+  background-image: radial-gradient(
+    90% 130% at 0% 50%,
+    color-mix(in srgb, var(--ember) 10%, transparent),
+    transparent 60%
+  );
+  box-shadow: inset 0 0 10px -7px var(--ember), 0 1px 2px rgba(0, 0, 0, 0.18), 0 6px 18px rgba(0, 0, 0, 0.12);
+}
+
+.rex-canvas-world .rex-agent-card.cache-warm.needs-you {
+  box-shadow: inset 2px 0 0 var(--warn), inset 0 0 14px -6px var(--ember),
+    0 1px 2px rgba(0, 0, 0, 0.18), 0 6px 18px rgba(0, 0, 0, 0.12);
+}
+
+.rex-canvas-world .rex-agent-card.cache-warm:is(.cache-cooling, .needs-you)::after {
+  animation: none;
+}
+
+.rex-canvas-world .rex-agent-card.cache-warm.idle > .rex-agent-card-item {
+  opacity: 0.9;
+}
+
+.rex-canvas-world .rex-agent-card.cache-cold {
+  background-image: repeating-linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--text-muted) 7%, transparent) 0 2px,
+    transparent 2px 6px
+  );
+}
+
+.rex-canvas-world .rex-agent-card.cache-cold > .rex-agent-card-item {
+  filter: grayscale(1);
+  opacity: 0.5;
+}
+
+.rex-canvas-world .rex-agent-card.cache-cold:hover > .rex-agent-card-item {
+  opacity: 0.8;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rex-canvas-world .rex-agent-card.cache-warm::after {
+    animation: none;
+  }
+}
+
+/* The row inside the card: the words on the left, the meters in one fixed column on the right */
+.rex-agent-card-item {
+  flex: 0 0 100%;
+  min-width: 0;
   display: flex;
-  flex-direction: column;
-  overflow: auto;
+  align-items: flex-start;
+  gap: 8px;
+  box-sizing: border-box;
+  padding: 2px 8px 2px 9px;
 }
 
-.rex-sheet-fill {
-  flex: 1;
-  min-height: 0;
+.rex-agent-card .rex-agent-card-item .hs-item-text {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.rex-agent-card .hs-meters {
+  --hs-meter-w: 122px;
+  flex: 0 0 122px;
+}
+
+.rex-agent-card .hs-under {
+  display: block;
+}
+
+.rex-agent-card .hs-item-text small.hs-permission-detail {
+  display: none;
+}
+
+.rex-agent-card:focus-visible .hs-item-text small.hs-permission-detail {
+  display: block;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* Its Stop button stands over the end of the name, out of sight until the card is pointed at or focused */
+.rex-agent-card > .rex-agent-card-actions {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  padding: 0;
+  border-radius: 6px;
+  background: var(--surface-2);
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.rex-agent-card:hover > .rex-agent-card-actions,
+.rex-agent-card:focus-within > .rex-agent-card-actions,
+.rex-agent-card:focus-visible > .rex-agent-card-actions {
+  opacity: 1;
+}
+
+.rex-agent-card > .rex-agent-card-actions .rex-window-btn {
+  width: 20px;
+  height: 20px;
+}
+
+/* Branch / worktree tag: its own line under the row, the whole width for a long branch name */
+.rex-branch-row {
+  flex: 0 0 100%;
   display: flex;
-  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  box-sizing: border-box;
+  margin: 3px 0 1px;
+  padding: 0 10px 0 24px;
+  color: var(--text-muted);
+  font-size: 10px;
+  line-height: 1.5;
 }
 
-.rex-sheet-stats {
-  padding: var(--sp-4);
-  width: 100%;
-  border-left: none;
+.rex-branch-row > svg {
+  flex: 0 0 auto;
+  color: var(--text-faint);
+}
+
+.rex-branch-tag {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  padding: 0 5px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--surface-2);
+  color: var(--text-muted);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Running shells and subagents keep the list's bracket under the row, inside the card */
+.rex-agent-card > ul.hs-subs {
+  flex: 0 0 calc(100% - 20px);
+  margin: 0 6px 3px 20px;
 }

@@ -1,6 +1,9 @@
 // @vitest-environment happy-dom
+import { readFileSync } from 'node:fs';
 import { act, useEffect, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { LaunchPermissionsBadge } from './liveRow';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { pluginRegistry, harnessApi, type HarnessStatus, type Hosted } from '@agent-mcr/host';
 import SimpleWorkspace from './SimpleWorkspace';
@@ -86,6 +89,32 @@ const flush = async () => {
   });
 };
 
+const windowOf = (pane: Element | null) => pane?.closest<HTMLElement>('.rex-window') ?? null;
+const windowIds = () => [...host.querySelectorAll<HTMLElement>('.rex-window')].map((w) => w.getAttribute('data-window-id'));
+const terminalIds = () =>
+  [...host.querySelectorAll<HTMLElement>('[data-testid="terminal-pane"]')].map((e) => e.getAttribute('data-session-id'));
+const focusedWindow = () => host.querySelector<HTMLElement>('.rex-window.focused');
+const openPalette = async () => {
+  await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Control panel"]')!.click());
+  await flush();
+};
+const palette = () => document.querySelector<HTMLElement>('[role="dialog"]');
+const paletteText = () => palette()?.textContent ?? '';
+const chooseFromPalette = async (label: string) => {
+  const item = [...(palette()?.querySelectorAll<HTMLElement>('[data-slot="command-item"]') ?? [])].find((el) =>
+    el.textContent?.includes(label),
+  );
+  if (!item) throw new Error(`Palette item "${label}" not found in: ${paletteText()}`);
+  await act(async () => item.click());
+  await flush();
+};
+const clickButton = async (selector: string) => {
+  const button = host.querySelector<HTMLButtonElement>(selector);
+  if (!button) throw new Error(`Button not found: ${selector}`);
+  await act(async () => button.click());
+  await flush();
+};
+
 beforeEach(() => {
   vi.resetAllMocks();
   localStorage.clear();
@@ -137,17 +166,40 @@ describe('rex-mode plugin', () => {
     expect(pluginRegistry.getAppWrappers().some((w) => w.id === 'rex-mode')).toBe(false);
   });
 
-  it('Control Panel exposes Full-mode panels & views (without sidebar toggle) and can disable the plugin', async () => {
+  it('opens every active session as its own terminal window on the full-window canvas', async () => {
     pluginRegistry.setEnabled(plugin.id, true);
     await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
     await flush();
 
-    const openPanel = () => host.querySelector<HTMLButtonElement>('button[aria-label="Control panel"]')!;
-    await act(async () => openPanel().click());
+    expect(host.querySelector('.rex-canvas')).not.toBeNull();
+    expect(host.querySelector('.rex-shell > .rex-topbar')).not.toBeNull();
+    expect(host.querySelector('.rex-sidebar')).toBeNull();
+    expect(host.querySelector('.rex-stage')).toBeNull();
 
-    const dialog = host.querySelector('[role="dialog"][aria-label="Control panel"]')!;
+    expect(host.querySelectorAll('.rex-window')).toHaveLength(2);
+    expect(terminalIds().sort()).toEqual(['sess-1', 'sess-2']);
+    const wins = [windowOf(host.querySelector('[data-testid="terminal-pane"][data-session-id="sess-1"]'))!];
+    expect(wins[0].getAttribute('data-window-kind')).toBe('session');
+    expect(focusedWindow()).not.toBeNull();
+    expect(wins[0].textContent).toContain('Fix auth');
+    expect(wins[0].querySelector('button[aria-label="Changes for Fix auth"]')).not.toBeNull();
+    expect(wins[0].querySelector('button[aria-label="Documents for Fix auth"]')).not.toBeNull();
+    expect(wins[0].querySelector('button[aria-label="Profile for Fix auth"]')).not.toBeNull();
+    expect(wins[0].querySelector('button[aria-label="Close Fix auth"]')).not.toBeNull();
+  });
+
+  it('Control Panel lists sessions, panels and workspace views and opens them as canvas windows', async () => {
+    pluginRegistry.setEnabled(plugin.id, true);
+    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await flush();
+
+    await openPalette();
+    const dialog = palette();
     expect(dialog).not.toBeNull();
-    const text = dialog.textContent ?? '';
+    const text = paletteText();
+    expect(text).toContain('Fix auth');
+    expect(text).toContain('Add tests');
+    expect(text).toContain('New Claude Code');
     expect(text).toContain('Changes (Git diff)');
     expect(text).toContain('Memory & Agent Documents');
     expect(text).toContain('Profile & Usage');
@@ -162,29 +214,64 @@ describe('rex-mode plugin', () => {
     expect(text).not.toContain('Hide Sidebar');
     expect(text).not.toContain('Show Sidebar');
 
-    // Open Changes drawer from Control Panel
-    const changesItem = [...dialog.querySelectorAll<HTMLButtonElement>('[role="option"]')].find((b) =>
-      b.textContent?.includes('Changes (Git diff)'),
-    )!;
-    await act(async () => changesItem.click());
-    expect(host.querySelector('[data-testid="changes-pane"]')).not.toBeNull();
+    await chooseFromPalette('Changes (Git diff)');
+    expect(palette()).toBeNull();
+    const changesWindow = windowOf(host.querySelector('[data-testid="changes-pane"]'));
+    expect(changesWindow).not.toBeNull();
+    expect(changesWindow!.getAttribute('data-window-kind')).toBe('view');
+    expect(changesWindow!.textContent).toContain('Changes');
+    expect(changesWindow!.classList.contains('focused')).toBe(true);
+    expect(windowIds()).toHaveLength(3);
+    expect(changesWindow!.querySelector('[data-testid="changes-pane"]')?.getAttribute('data-session-id')).toBe('sess-1');
 
-    // Open All Session Stats overlay from Control Panel
-    await act(async () => openPanel().click());
-    const statsItem = [...host.querySelectorAll<HTMLButtonElement>('[role="option"]')].find((b) =>
-      b.textContent?.includes('All Session Stats'),
-    )!;
-    await act(async () => statsItem.click());
-    expect(host.querySelector('[data-testid="all-stats-view"]')).not.toBeNull();
+    // Opening the same view again focuses the existing window instead of duplicating it
+    await openPalette();
+    await chooseFromPalette('Changes (Git diff)');
+    expect(windowIds()).toHaveLength(3);
+
+    await openPalette();
+    await chooseFromPalette('All Session Stats');
+    const statsWindow = windowOf(host.querySelector('[data-testid="all-stats-view"]'));
+    expect(statsWindow).not.toBeNull();
+    expect(statsWindow!.getAttribute('data-window-kind')).toBe('view');
+    expect(statsWindow!.classList.contains('focused')).toBe(true);
+    expect(windowIds()).toHaveLength(4);
   });
 
-  it('starts a new session from the empty state when no sessions exist', async () => {
+  it('keeps the Control Panel dialog top-anchored with auto height so WebKit does not collapse it', () => {
+    // The dialog is a fixed popover in the top layer. WebKit collapses a
+    // fixed popover with inset: 0 + height: fit-content and a flex-column
+    // child to border height (a 4px strip), so the palette must not rely on
+    // that combination. Verified in WKWebView: dialog height 558px with items
+    // visible and clickable.
+    const css = readFileSync(`${process.cwd()}/plugins/rex-mode/rex-mode.css`, 'utf8');
+    const rule = css.match(/\.rex-palette\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(rule).not.toBe('');
+    const declarations = Object.fromEntries(
+      rule
+        .split(';')
+        .map((line) => line.split(':'))
+        .filter(([prop, value]) => prop?.trim() && value?.trim())
+        .map(([prop, ...rest]) => [prop.trim(), rest.join(':').trim()]),
+    );
+    expect(declarations.position).toBe('fixed');
+    expect(declarations.top).toBe('14vh');
+    expect(declarations.bottom).toBe('auto');
+    expect(declarations.height).toBe('auto');
+    expect(declarations.inset).toBeUndefined();
+  });
+
+  it('starts a new session from the empty state and renders it as a canvas window', async () => {
     vi.mocked(harnessApi.listSince).mockResolvedValue({ stamp: '1', sessions: [] });
     const created = makeSession({ id: 'sess-new', cwd: '/Users/dev' });
     vi.mocked(harnessApi.spawn).mockResolvedValue(created);
+    pluginRegistry.setEnabled(plugin.id, true);
 
     await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
     await flush();
+
+    expect(host.querySelectorAll('.rex-window')).toHaveLength(0);
+    expect(host.querySelector('.rex-canvas-empty')).not.toBeNull();
 
     const claudeBtn = [...host.querySelectorAll<HTMLButtonElement>('.rex-launch-btn')].find((b) =>
       b.textContent?.includes('Claude Code'),
@@ -193,10 +280,58 @@ describe('rex-mode plugin', () => {
     await flush();
 
     expect(harnessApi.spawn).toHaveBeenCalledWith('claude', '/Users/dev', 120, 32, undefined);
+    expect(host.querySelectorAll('.rex-window')).toHaveLength(1);
     expect(host.querySelector('[data-testid="terminal-pane"]')?.getAttribute('data-session-id')).toBe('sess-new');
+    expect(windowOf(host.querySelector('[data-testid="terminal-pane"]'))?.classList.contains('focused')).toBe(true);
   });
 
-  it('renders a flat priority-sorted list of active sessions with project and branch tags', async () => {
+  it('opens session panels from the window toolbar and closes windows from their frame', async () => {
+    pluginRegistry.setEnabled(plugin.id, true);
+    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await flush();
+
+    await clickButton('button[aria-label="Documents for Fix auth"]');
+    expect(host.querySelector('[data-testid="documents-pane"]')?.textContent).toBe('/Users/dev/project-a');
+
+    await clickButton('button[aria-label="Profile for Fix auth"]');
+    expect(host.querySelector('[data-testid="profile-pane"]')?.textContent).toBe('sess-1');
+
+    await clickButton('button[aria-label="Changes for Fix auth"]');
+    expect(windowIds()).toHaveLength(5);
+    expect(host.querySelector('[data-testid="changes-pane"]')).not.toBeNull();
+
+    const profileWindow = windowOf(host.querySelector('[data-testid="profile-pane"]'))!;
+    const closeProfile = profileWindow.querySelector<HTMLButtonElement>('button[aria-label^="Close "]')!;
+    await act(async () => closeProfile.click());
+    await flush();
+    expect(host.querySelector('[data-testid="profile-pane"]')).toBeNull();
+    expect(windowIds()).toHaveLength(4);
+
+    // Closing every window leaves each running agent as a card on the canvas
+    for (const win of [...host.querySelectorAll<HTMLElement>('.rex-window')]) {
+      await act(async () => win.querySelector<HTMLButtonElement>('button[aria-label^="Close "]')!.click());
+      await flush();
+    }
+    expect(windowIds()).toHaveLength(0);
+    expect(host.querySelectorAll('.rex-canvas-world .rex-agent-card')).toHaveLength(2);
+  });
+
+  it('mounts after the reader and journal providers so host panels like Memory & Documents have their context', () => {
+    pluginRegistry.setEnabled(plugin.id, true);
+    const wrapper = pluginRegistry.getAppWrappers().find((w) => w.id === 'rex-mode');
+    expect(wrapper?.order).toBeGreaterThan(20); // reader: 10, journal: 20 (Workbench: first order is outermost)
+  });
+
+  it('mirrors the Live row launch-permissions badge for a sandboxed agent', () => {
+    const html = renderToStaticMarkup(
+      <LaunchPermissionsBadge mode="workspace-write (automatic approval review)" />,
+    );
+    expect(html).toContain('Permissions at launch · workspace-write (automatic approval review)');
+    const restricted = renderToStaticMarkup(<LaunchPermissionsBadge mode="read-only · unix sockets refused: x" />);
+    expect(restricted).toContain('class="warning"');
+  });
+
+  it('renders a flat priority-sorted list of active sessions with project and branch tags', () => {
     const main = makeSession({ id: 's-main', cwd: '/Users/dev/my-app', name: 'Main task', state: 'working' });
     const wt1 = makeSession({ id: 's-wt1', cwd: '/Users/dev/my-app/.worktrees/feat-oauth', name: 'OAuth fix', state: 'working' });
     const wt2 = makeSession({ id: 's-wt2', cwd: '/Users/dev/my-app/.claude/worktrees/ui-polish', name: 'UI polish', state: 'idle' });
@@ -208,20 +343,6 @@ describe('rex-mode plugin', () => {
     expect(flat.map((s) => s.session.id)).toEqual(['s-wt1', 's-main', 's-wt2']);
     expect(flat.every((s) => s.projectRoot === '/Users/dev/my-app')).toBe(true);
     expect(flat.map((s) => s.branchTag)).toEqual(['feat-oauth', undefined, 'ui-polish']);
-
-    vi.mocked(harnessApi.listSince).mockResolvedValue({ stamp: '2', sessions: [main, wt1, wt2, ended] });
-    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
-    await flush();
-
-    const list = host.querySelector('ul[aria-label="Active sessions"]')!;
-    expect(list).not.toBeNull();
-    const rows = list.querySelectorAll('li');
-    expect(rows).toHaveLength(3);
-    expect(rows[0].textContent).toContain('OAuth fix');
-    expect(rows[0].textContent).toContain('Allow npm test?');
-    expect(rows[0].textContent).toContain('feat-oauth');
-    expect(rows[0].textContent).toContain('my-app');
-    expect(list.textContent).not.toContain('Old done task');
   });
 
   it('resolves wt/<branch> worktrees, percent-encoded branches, and harness.worktree.path fallback', () => {
@@ -256,172 +377,122 @@ describe('rex-mode plugin', () => {
     expect(byId.get('s-wt-fallback')?.branchTag).toBe('custom/worktree-branch');
   });
 
-  it('reuses Live hs-* row markup, supervisor/executor badges, subagents, shells, and full-width branch pill', async () => {
-    const longBranch = 'feature/very-long-worktree-branch-name-without-clipping-or-ellipsis';
-    const sup = makeSession({ id: 'sup-1', cwd: '/Users/dev/my-app', name: 'Supervisor', state: 'working' });
-    sup.meta.role = 'supervisor';
-    const exec = makeSession({
-      id: 'exec-1',
-      cwd: `/Users/dev/my-app/.worktrees/${encodeURIComponent(longBranch)}`,
-      name: 'Executor session',
-      state: 'working',
+  it('opens, focuses and zooms canvas windows through the Control Panel and HUD', async () => {
+    pluginRegistry.setEnabled(plugin.id, true);
+    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await flush();
+
+    await openPalette();
+    await chooseFromPalette('Add tests');
+    expect(terminalIds()).toEqual(['sess-1', 'sess-2']);
+    const session2 = windowOf(host.querySelector('[data-testid="terminal-pane"][data-session-id="sess-2"]'))!;
+    expect(session2.classList.contains('focused')).toBe(true);
+    expect(windowIds()).toHaveLength(2);
+
+    const session1 = windowOf(host.querySelector('[data-testid="terminal-pane"][data-session-id="sess-1"]'))!;
+    await act(async () => {
+      session1.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }));
     });
-    (exec as unknown as {
-      harness: Record<string, unknown>;
-      program?: unknown;
-      shells?: unknown[];
-      subagents?: unknown[];
-      waits?: unknown[];
-    }).harness = {
-      profile: 'claude',
-      state: 'waiting',
-      name: 'Executor session',
-      named: true,
-      supervisor: 'sup-1',
-      attention: { text: 'Approve build?', since: 1_700_000_000_000 },
-      status: 'Running sidebar alignment checks',
-      refs: ['mcr/w-596'],
-    };
-    (exec as unknown as { program: unknown }).program = {
-      records: [{ state: 'working', app: 'vite', msg: 'building', progress: 50, at: Date.now() }],
-    };
-    (exec as unknown as { shells: unknown[] }).shells = [
-      { pid: 42, command: 'npm run plugin:build rex-mode', started: Date.now() - 10_000 },
-    ];
-    (exec as unknown as { subagents: unknown[] }).subagents = [
-      {
-        id: 'sub-1',
-        description: 'Inspect CSS parity',
-        agentType: 'research',
-        model: 'sonnet',
-        started: Date.now() - 10_000,
-        lastActivity: Date.now() - 1000,
-      },
-    ];
-    (exec as unknown as { waits: unknown[] }).waits = [
-      {
-        id: 'w-1',
-        kind: 'human',
-        on: 'operator review',
-        ref: 'MCR-596',
-        since: Date.now() - 60_000,
-        expectBy: Date.now() + 60_000,
-        overdue: false,
-        escalated: null,
-      },
-    ];
-
-    vi.mocked(harnessApi.listSince).mockResolvedValue({ stamp: '3', sessions: [sup, exec] });
-    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
     await flush();
+    expect(session1.classList.contains('focused')).toBe(true);
+    expect(session2.classList.contains('focused')).toBe(false);
 
-    const listWrap = host.querySelector('.rex-sidebar-list.hs-list');
-    expect(listWrap).not.toBeNull();
-    const rows = [...listWrap!.querySelectorAll('ul.rex-flat-list > li.hs-row')];
-    expect(rows).toHaveLength(2);
+    const world = host.querySelector<HTMLElement>('.rex-canvas-world')!;
+    const beforeZoom = world.style.transform;
+    await clickButton('button[aria-label="Zoom in"]');
+    expect(world.style.transform).not.toBe(beforeZoom);
+    expect(host.querySelector<HTMLButtonElement>('button[aria-label="Reset zoom"]')?.textContent).toBe('120%');
+    await clickButton('button[aria-label="Reset zoom"]');
+    expect(host.querySelector<HTMLButtonElement>('button[aria-label="Reset zoom"]')?.textContent).toBe('100%');
 
-    const supRow = rows[0];
-    expect(supRow.classList.contains('is-supervisor')).toBe(true);
-    expect(supRow.querySelector('.hs-rel.supervisor')?.textContent).toBe('1');
-    expect(supRow.querySelector('.hs-meters .hs-state')).not.toBeNull();
-
-    const execRow = rows[1];
-    expect(execRow.classList.contains('is-executor')).toBe(true);
-    expect(execRow.classList.contains('needs-you')).toBe(true);
-    expect(execRow.querySelector('button.hs-item .hs-item-text')).not.toBeNull();
-    expect(execRow.querySelector('.hs-rel.executor')).not.toBeNull();
-    expect(execRow.querySelector('.hs-needs')?.textContent).toContain('Approve build?');
-    expect(execRow.querySelector('.hs-wait')?.textContent).toContain('waits for operator review');
-    expect(execRow.querySelector('.hs-work-refs')?.textContent).toContain('on mcr/w-596');
-    expect(execRow.querySelector('.hs-status')?.textContent).toContain('Running sidebar alignment checks');
-    expect(execRow.querySelector('.hs-program')?.textContent).toContain('building');
-    expect(execRow.querySelector('.hs-rel.subdir')?.textContent).toBe('~/my-app');
-    expect(execRow.querySelector('.rex-branch-row .hs-rel.subdir.rex-branch-tag')?.textContent).toBe(longBranch);
-    expect(execRow.querySelector('.hs-actions > button[aria-label="Stop Executor session"]')).not.toBeNull();
-    expect(execRow.querySelector('ul.hs-subs.hs-shells')?.textContent).toContain('npm run plugin:build rex-mode');
-    expect(execRow.querySelector('ul.hs-subs:not(.hs-shells)')?.textContent).toContain('Inspect CSS parity');
+    await openPalette();
+    await chooseFromPalette('Arrange Windows on Canvas');
+    const [first, second] = [...host.querySelectorAll<HTMLElement>('.rex-window')];
+    expect(first.style.left).not.toBe(second.style.left);
+    expect(second.style.left).not.toBe('28px');
+    await clickButton('button[aria-label="Fit windows"]');
+    expect(world.style.transform).toContain('scale(');
   });
 
-  it('opens a new terminal in the blank split when chosen from the split picker', async () => {
-    pluginRegistry.setEnabled(plugin.id, true);
-    const created = makeSession({ id: 'sess-split', cwd: '/Users/dev/project-a', profile: 'shell', label: 'Terminal', name: 'Terminal' });
-    vi.mocked(harnessApi.spawn).mockResolvedValue(created);
-    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
-    await flush();
-
-    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Split down"]')!.click());
-    const splitPicker = host.querySelector('[role="dialog"][aria-label="New split"]')!;
-    const terminalOption = [...splitPicker.querySelectorAll<HTMLButtonElement>('[role="option"]')].find((b) =>
-      b.textContent?.includes('New Terminal'),
-    )!;
-    await act(async () => terminalOption.click());
-    await flush();
-
-    expect(harnessApi.spawn).toHaveBeenCalledWith('shell', '/Users/dev/project-a', 120, 32, undefined);
-    const ids = [...host.querySelectorAll('[data-testid="terminal-pane"]')].map((e) => e.getAttribute('data-session-id'));
-    expect(ids).toEqual(['sess-1', 'sess-split']);
-    expect(host.querySelector('[aria-label="New split"]')).toBeNull();
-  });
-
-  it('opens session panels and workspace views inside the split pane full size', async () => {
+  it('opens Changes, Profile & Usage and Memory & Documents beside the agent they belong to', async () => {
     pluginRegistry.setEnabled(plugin.id, true);
     await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
     await flush();
+    const box = (el: HTMLElement) => ({
+      x: parseFloat(el.style.left),
+      y: parseFloat(el.style.top),
+      w: parseFloat(el.style.width),
+      h: parseFloat(el.style.height),
+    });
+    const overlaps = (a: ReturnType<typeof box>, b: ReturnType<typeof box>) =>
+      a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+    const adjacent = (view: ReturnType<typeof box>, agent: ReturnType<typeof box>) =>
+      !overlaps(view, agent) &&
+      (view.x === agent.x + agent.w + 16 ||
+        view.y === agent.y + agent.h + 16 ||
+        view.x + view.w + 16 === agent.x ||
+        view.y + view.h + 16 === agent.y);
 
-    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Split right"]')!.click());
-    const pickSplitOption = async (label: string) => {
-      const picker = host.querySelector('[role="dialog"][aria-label="New split"]')!;
-      const option = [...picker.querySelectorAll<HTMLButtonElement>('[role="option"]')].find((b) =>
-        b.textContent?.includes(label),
-      )!;
-      await act(async () => option.click());
-    };
+    const agent1 = windowOf(host.querySelector('[data-testid="terminal-pane"][data-session-id="sess-1"]'))!;
+    const agent2 = windowOf(host.querySelector('[data-testid="terminal-pane"][data-session-id="sess-2"]'))!;
+    const b1 = box(agent1);
+    const b2 = box(agent2);
 
-    await pickSplitOption('Changes (Git diff)');
-    expect(host.querySelector('.rex-split-view-pane [data-testid="changes-pane"]')).not.toBeNull();
-    expect(host.querySelector('.rex-drawer')).toBeNull();
-    expect(host.querySelector('[aria-label="New split"]')).toBeNull();
+    for (const [button, pane] of [
+      ['Changes for ', 'changes-pane'],
+      ['Profile for ', 'profile-pane'],
+      ['Documents for ', 'documents-pane'],
+    ] as const) {
+      const btn = agent2.querySelector<HTMLButtonElement>(`button[aria-label^="${button}"]`)!;
+      await act(async () => btn.click());
+      await flush();
+      const view = windowOf(host.querySelector(`[data-testid="${pane}"]`))!;
+      expect(view).not.toBeNull();
+      expect(adjacent(box(view), b2)).toBe(true);
+      expect(overlaps(box(view), b1)).toBe(false);
+    }
+    expect(windowIds()).toHaveLength(5);
 
-    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Close Changes split pane"]')!.click());
-    expect(host.querySelector('.rex-split-view-pane')).toBeNull();
-    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Split down"]')!.click());
-    await pickSplitOption('All Session Stats');
-    expect(host.querySelector('.rex-split-view-pane [data-testid="all-stats-view"]')).not.toBeNull();
-    expect(host.querySelector('.rex-sheet-backdrop')).toBeNull();
+    // Asking again focuses the panel already open beside the agent rather than opening another
+    const changes = agent2.querySelector<HTMLButtonElement>(
+      'button[aria-label^="Changes for "]',
+    )!;
+    await act(async () => changes.click());
+    await flush();
+    expect(windowIds()).toHaveLength(5);
+    expect(focusedWindow()?.querySelector('[data-testid="changes-pane"]')).not.toBeNull();
   });
 
-  it('keeps the open tab, split, drawer and sidebar across a hot swap and does not auto-open again', async () => {
+  it('keeps canvas windows, focus, window bounds and viewport across a hot swap and does not auto-open again', async () => {
     pluginRegistry.setEnabled(plugin.id, true);
     await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
     await flush();
-    const ids = () => [...host.querySelectorAll('[data-testid="terminal-pane"]')].map((e) => e.getAttribute('data-session-id'));
-    expect(ids()).toEqual(['sess-1']);
+    expect(windowIds()).toHaveLength(2);
 
-    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Split right"]')!.click());
-    // A split opens a blank pane with the control panel's choices, minus the Application group
-    const splitPicker = host.querySelector('[role="dialog"][aria-label="New split"]')!;
-    expect(splitPicker).not.toBeNull();
-    expect(host.querySelector('.ui-split-handle')).not.toBeNull();
-    expect(ids()).toEqual(['sess-1']);
-    const splitText = splitPicker.textContent ?? '';
-    expect(splitText).toContain('New Terminal');
-    expect(splitText).toContain('Add tests');
-    expect(splitText).not.toContain('Settings…');
-    expect(splitText).not.toContain('Split Pane Right');
-    expect(splitText).not.toContain('Disable Simple Mode');
-    const splitOption = [...splitPicker.querySelectorAll<HTMLButtonElement>('[role="option"]')].find((b) =>
-      b.textContent?.includes('Add tests'),
-    )!;
-    await act(async () => splitOption.click());
-    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Control panel"]')!.click());
-    const item = [...host.querySelectorAll<HTMLButtonElement>('[role="option"]')].find((b) =>
-      b.textContent?.includes('Changes (Git diff)'),
-    )!;
-    await act(async () => item.click());
-    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Toggle sidebar"]')!.click());
-    expect(ids()).toEqual(['sess-1', 'sess-2']);
+    await openPalette();
+    await chooseFromPalette('Add tests');
+    await openPalette();
+    await chooseFromPalette('Changes (Git diff)');
+    await openPalette();
+    await chooseFromPalette('Arrange Windows on Canvas');
+    await clickButton('button[aria-label="Zoom in"]');
+
+    const snapshot = () => ({
+      ids: windowIds(),
+      geometry: [...host.querySelectorAll<HTMLElement>('.rex-window')].map((w) => [
+        w.style.left,
+        w.style.top,
+        w.style.width,
+        w.style.height,
+      ]),
+      focused: focusedWindow()?.getAttribute('data-window-id') ?? null,
+      terminals: terminalIds(),
+      transform: host.querySelector<HTMLElement>('.rex-canvas-world')!.style.transform,
+    });
+    const before = snapshot();
+    expect(before.ids).toHaveLength(3);
+    expect(before.terminals.sort()).toEqual(['sess-1', 'sess-2']);
     expect(host.querySelector('[data-testid="changes-pane"]')).not.toBeNull();
-    expect(host.querySelector('.rex-sidebar')).toBeNull();
 
     // A swap unmounts the tree and mounts the new one while the plugin stays enabled
     await act(async () => root.unmount());
@@ -429,8 +500,42 @@ describe('rex-mode plugin', () => {
     await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
     await flush();
 
-    expect(ids()).toEqual(['sess-1', 'sess-2']);
+    expect(snapshot()).toEqual(before);
     expect(host.querySelector('[data-testid="changes-pane"]')).not.toBeNull();
-    expect(host.querySelector('.rex-sidebar')).toBeNull();
+    expect(terminalIds()).toEqual(['sess-1', 'sess-2']);
+  });
+
+  it('keeps a compact card for an agent whose window was closed and reopens it on click', async () => {
+    vi.mocked(harnessApi.listSince).mockResolvedValue({
+      stamp: '1',
+      sessions: [
+        makeSession({ id: 'sess-1', cwd: '/Users/dev/wt/feature-x', profile: 'claude', name: 'Fix auth', state: 'working' }),
+        makeSession({ id: 'sess-2', cwd: '/Users/dev/project-b', profile: 'codex', name: 'Add tests', state: 'idle' }),
+      ],
+    });
+    pluginRegistry.setEnabled(plugin.id, true);
+    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await flush();
+    expect(host.querySelector('.rex-agent-card')).toBeNull();
+
+    const win = windowOf(host.querySelector('[data-testid="terminal-pane"][data-session-id="sess-1"]'))!;
+    await act(async () => win.querySelector<HTMLButtonElement>('button[aria-label^="Close "]')!.click());
+    await flush();
+    expect(terminalIds()).toEqual(['sess-2']);
+    const cards = host.querySelectorAll('.rex-agent-card');
+    expect(cards).toHaveLength(1);
+    expect(cards[0].textContent).toContain('Fix auth');
+    expect(cards[0].querySelector('.rex-agent-card-item')).not.toBeNull();
+    expect(cards[0].querySelector('.rex-agent-card-item .hs-item-text')).not.toBeNull();
+    expect(cards[0].querySelector('.rex-agent-card-item .hs-meters .hs-state')).not.toBeNull();
+    expect(cards[0].querySelector('.rex-branch-row .rex-branch-tag')).not.toBeNull();
+
+    expect(cards[0].closest('.rex-canvas-world')).not.toBeNull();
+    await act(async () =>
+      cards[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })),
+    );
+    await flush();
+    expect(terminalIds().sort()).toEqual(['sess-1', 'sess-2']);
+    expect(host.querySelector('.rex-agent-card')).toBeNull();
   });
 });

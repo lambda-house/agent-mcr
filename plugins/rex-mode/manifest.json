@@ -4,6 +4,6 @@
   "version": "1.0.0",
   "hostApi": "0",
   "dev": false,
-  "description": "Minimalist Rex-style workspace (sidebar + tabs + split terminals + Control Panel). Enable this plugin to use Simple Mode; disable it to return to the full Workbench UI.",
+  "description": "Full-window canvas workspace where sessions, terminals, and app views open as movable windows (with a Control Panel). Enable this plugin to use Simple Mode; disable it to return to the full Workbench UI.",
   "defaultDisabled": true
 }

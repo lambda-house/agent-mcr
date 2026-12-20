@@ -1,9 +1,9 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   BarChart3,
   Brain,
+  Check,
   ClipboardList,
-  Columns2,
   CornerDownRight,
   FolderPlus,
   GitBranch,
@@ -13,13 +13,10 @@ import {
   ListTodo,
   Moon,
   Network,
-  PanelLeft,
   Plug,
-  Plus,
   PowerOff,
   Radar,
   RefreshCw,
-  Rows2,
   Search,
   Settings,
   StickyNote,
@@ -27,7 +24,24 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
-import { Button, Menu, SplitHandle } from '@lambda-house/ui';
+import { Button } from '@lambda-house/ui';
+import {
+  Command,
+  CommandEmpty,
+  CommandGroup,
+  CommandGroupLabel,
+  CommandInput,
+  CommandItem,
+  CommandItemIcon,
+  CommandItemText,
+  CommandList,
+} from '@ui-sdk/react/command';
+import {
+  Dialog,
+  DialogBackdrop,
+  DialogContent,
+  DialogTitle,
+} from '@ui-sdk/react/dialog';
 import {
   JournalProvider,
   JournalView,
@@ -74,9 +88,26 @@ import {
   type Resumable,
   type TitleBar,
 } from '@agent-mcr/host';
-import { RexHostedRow, cacheClass, rowIdle, shellHealth } from './liveRow';
-import { flattenActiveSessions } from './projects';
+import RexCanvas, { type CanvasWindowChrome } from './RexCanvas';
+import {
+  SCOPED_VIEWS,
+  addWindow,
+  arrangeWindows,
+  closeWindow,
+  closeWindowsForSession,
+  focusWindow,
+  initialCanvas,
+  pruneWindows,
+  viewTitle,
+  type CanvasContent,
+  type CanvasSize,
+  type CanvasState,
+  type CanvasView,
+  type CanvasWindow,
+} from './canvasModel';
 import './rex-mode.css';
+import { flattenActiveSessions } from './projects';
+import { RexHostedRow, SessionFigures, cacheClass, rowIdle, shellHealth, stateMark } from './liveRow';
 
 const PINNED_KEY = 'agent-mcr-simple-folders';
 const PLUGIN_ID = 'rex-mode';
@@ -99,38 +130,88 @@ function savePinned(folders: string[]) {
   }
 }
 
+
+const CARD_W = 360;
+const CARD_H = 92;
+const CARD_GAP = 14;
+const CARD_COLS = 3;
+
+/** Where each closed-agent card sits: where the person dropped it, else a tidy grid below the windows. */
+function cardRects(
+  windows: CanvasState['windows'],
+  ids: string[],
+  dropped: Record<string, { x: number; y: number }>,
+  heights: Record<string, number> = {},
+): Array<{ id: string; x: number; y: number; w: number; h: number }> {
+  const minX = windows.length ? Math.min(...windows.map((w) => w.x)) : 24;
+  const startY = windows.length ? Math.max(...windows.map((w) => w.y + w.h)) + 24 : 56;
+  const rects: Array<{ id: string; x: number; y: number; w: number; h: number }> = [];
+  let col = 0;
+  let rowY = startY;
+  let rowH = 0;
+  for (const id of ids) {
+    const at = dropped[id];
+    if (at) {
+      rects.push({ id, x: at.x, y: at.y, w: CARD_W, h: heights[id] ?? CARD_H });
+      continue;
+    }
+    if (col >= CARD_COLS) {
+      col = 0;
+      rowY += rowH + CARD_GAP;
+      rowH = 0;
+    }
+    const h = heights[id] ?? CARD_H;
+    rects.push({ id, x: minX + col * (CARD_W + CARD_GAP), y: rowY, w: CARD_W, h });
+    rowH = Math.max(rowH, h);
+    col += 1;
+  }
+  return rects;
+}
+
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const isAgentProfile = (h: Hosted) => (h.harness?.profile || h.meta.profile || 'shell') !== 'shell';
 const modSymbol = PLATFORM === 'macos' ? '⌘' : 'Ctrl+';
-const SIDEBAR_MIN = 200;
-const SIDEBAR_DEFAULT = 290;
-const SIDEBAR_MAX = 560;
-const clampSidebarWidth = (w: number) => {
-  const viewportMax = typeof window !== 'undefined' ? Math.max(240, Math.floor(window.innerWidth * 0.5)) : SIDEBAR_MAX;
-  return Math.min(SIDEBAR_MAX, viewportMax, Math.max(SIDEBAR_MIN, Math.round(w)));
-};
 
-type SideDrawer = '' | 'changes' | 'documents' | 'profile';
-type OverlayView = '' | 'history' | 'slack' | 'board-reports' | 'board-notes' | 'board-work' | 'stats';
-type SplitView = '' | Exclude<SideDrawer, ''> | Exclude<OverlayView, ''>;
+const WORKSPACE_VIEWS: { view: CanvasView; label: string; meta: string }[] = [
+  { view: 'history', label: 'Past Sessions (Session Inspector)', meta: 'Search transcripts & resume' },
+  { view: 'slack', label: 'Integrations (Slack)', meta: 'Approvals & channels' },
+  { view: 'board-reports', label: 'Reports', meta: 'Board reports' },
+  { view: 'board-notes', label: 'Bulletin Board (Notes)', meta: 'Shared live notes' },
+  { view: 'board-work', label: 'Work', meta: 'Work-graph projects' },
+  { view: 'stats', label: 'All Session Stats', meta: 'App-wide counters' },
+];
 
-const OVERLAY_TITLE: Record<Exclude<OverlayView, ''>, string> = {
-  history: 'Past Sessions',
-  slack: 'Integrations (Slack)',
-  'board-reports': 'Reports',
-  'board-notes': 'Bulletin Board',
-  'board-work': 'Work',
-  stats: 'All Session Stats',
-};
+const QUICK_VIEWS: CanvasView[] = [
+  'board-reports',
+  'board-work',
+  'board-notes',
+  'history',
+  'stats',
+  'slack',
+];
 
-const DRAWER_TITLE: Record<Exclude<SideDrawer, ''>, string> = {
-  changes: 'Changes',
-  documents: 'Memory & Documents',
-  profile: 'Profile & Usage',
-};
-
-const viewTitle = (view: Exclude<SplitView, ''>): string =>
-  view in DRAWER_TITLE ? DRAWER_TITLE[view as Exclude<SideDrawer, ''>] : OVERLAY_TITLE[view as Exclude<OverlayView, ''>];
+function ViewIcon({ view, size = 13 }: { view: CanvasView; size?: number }) {
+  switch (view) {
+    case 'changes':
+      return <GitCompare size={size} />;
+    case 'documents':
+      return <Brain size={size} />;
+    case 'profile':
+      return <IdCard size={size} />;
+    case 'history':
+      return <History size={size} />;
+    case 'slack':
+      return <Plug size={size} />;
+    case 'board-reports':
+      return <ClipboardList size={size} />;
+    case 'board-notes':
+      return <StickyNote size={size} />;
+    case 'board-work':
+      return <ListTodo size={size} />;
+    case 'stats':
+      return <BarChart3 size={size} />;
+  }
+}
 
 interface ControlItem {
   id: string;
@@ -139,189 +220,18 @@ interface ControlItem {
   meta?: string;
   icon: React.ReactNode;
   run: () => void;
-  /** Used by a pane's picker so the choice opens in that pane instead of the focused one. */
-  runInPane?: (leafId: string) => void;
-}
-
-// Arbitrary split tree: each leaf is one pane (terminal session, panel/view, or the blank picker)
-type PaneContent =
-  | { kind: 'session'; id: string }
-  | { kind: 'view'; view: Exclude<SplitView, ''> }
-  | { kind: 'picker' };
-interface PaneLeaf {
-  kind: 'leaf';
-  id: string;
-  content: PaneContent;
-}
-interface PaneSplitChild {
-  size: number;
-  node: PaneNode;
-}
-interface PaneSplit {
-  kind: 'split';
-  id: string;
-  dir: 'row' | 'col';
-  children: PaneSplitChild[];
-}
-type PaneNode = PaneLeaf | PaneSplit;
-
-let paneSeq = 0;
-const newPaneId = (prefix: string) => `${prefix}-${Date.now().toString(36)}-${(++paneSeq).toString(36)}`;
-const makeLeaf = (content: PaneContent): PaneLeaf => ({ kind: 'leaf', id: newPaneId('leaf'), content });
-
-function collectLeaves(node: PaneNode | null | undefined): PaneLeaf[] {
-  if (!node) return [];
-  if (node.kind === 'leaf') return [node];
-  return node.children.flatMap((c) => collectLeaves(c.node));
-}
-
-function updateLeafContent(node: PaneNode, leafId: string, content: PaneContent): PaneNode {
-  if (node.kind === 'leaf') return node.id === leafId ? { ...node, content } : node;
-  return { ...node, children: node.children.map((c) => ({ ...c, node: updateLeafContent(c.node, leafId, content) })) };
-}
-
-function splitLeafAt(root: PaneNode, leafId: string, dir: 'row' | 'col', newLeaf: PaneLeaf): PaneNode {
-  const walk = (node: PaneNode): PaneNode => {
-    if (node.kind === 'leaf') {
-      if (node.id !== leafId) return node;
-      return {
-        kind: 'split',
-        id: newPaneId('split'),
-        dir,
-        children: [
-          { size: 0.5, node },
-          { size: 0.5, node: newLeaf },
-        ],
-      };
-    }
-    // A split already running the same way gets the new pane as its sibling (halving the target's share)
-    if (node.dir === dir) {
-      const idx = node.children.findIndex((c) => c.node.kind === 'leaf' && c.node.id === leafId);
-      if (idx >= 0) {
-        const target = node.children[idx];
-        const half = target.size / 2;
-        const children = [...node.children];
-        children.splice(idx, 1, { size: half, node: target.node }, { size: half, node: newLeaf });
-        return { ...node, children };
-      }
-    }
-    return { ...node, children: node.children.map((c) => ({ ...c, node: walk(c.node) })) };
-  };
-  return walk(root);
-}
-
-function removeLeafAt(node: PaneNode, leafId: string): PaneNode | null {
-  if (node.kind === 'leaf') return node.id === leafId ? null : node;
-  const kids = node.children
-    .map((c) => ({ ...c, node: removeLeafAt(c.node, leafId) }))
-    .filter((c): c is PaneSplitChild => c.node !== null);
-  if (kids.length === 0) return null;
-  if (kids.length === 1) return kids[0].node;
-  const total = kids.reduce((sum, c) => sum + c.size, 0);
-  return { ...node, children: kids.map((c) => ({ ...c, size: c.size / total })) };
-}
-
-function updateSplitChildren(node: PaneNode, splitId: string, update: (split: PaneSplit) => PaneSplit): PaneNode {
-  if (node.kind === 'leaf') return node;
-  if (node.id === splitId) return update(node);
-  return { ...node, children: node.children.map((c) => ({ ...c, node: updateSplitChildren(c.node, splitId, update) })) };
-}
-
-/** Renders a split node and its SplitHandle resizers using the same handle the full UI uses. */
-function RexSplitGroup({
-  node,
-  renderChild,
-  onSizes,
-}: {
-  node: PaneSplit;
-  renderChild: (node: PaneNode) => React.ReactNode;
-  onSizes: (splitId: string, sizes: number[]) => void;
-}) {
-  const ref = useRef<HTMLDivElement>(null);
-  const drag = useRef<{ sizes: number[]; total: number } | null>(null);
-  const minShare = 0.08;
-  const resizeBy = (divider: number, fraction: number, base: number[]) => {
-    const sizes = base.slice();
-    const move = Math.max(minShare - sizes[divider], Math.min(sizes[divider + 1] - minShare, fraction));
-    sizes[divider] += move;
-    sizes[divider + 1] -= move;
-    onSizes(node.id, sizes);
-  };
-  const measure = () => {
-    const el = ref.current;
-    if (!el) return 0;
-    return node.dir === 'row' ? el.clientWidth : el.clientHeight;
-  };
-  return (
-    <div ref={ref} className={`rex-split rex-split-${node.dir}`}>
-      {node.children.map((child, index) => (
-        <React.Fragment key={child.node.id}>
-          {index > 0 && (
-            <SplitHandle
-              orientation={node.dir === 'row' ? 'vertical' : 'horizontal'}
-              label="split panes"
-              onDragStart={() => {
-                drag.current = { sizes: node.children.map((c) => c.size), total: measure() };
-              }}
-              onDrag={(delta) => {
-                const start = drag.current;
-                if (!start || start.total <= 0) return;
-                resizeBy(index - 1, delta / start.total, start.sizes);
-              }}
-              onDragEnd={() => {
-                drag.current = null;
-              }}
-              onStep={(delta) => {
-                const total = measure();
-                if (total <= 0) return;
-                resizeBy(index - 1, delta / total, node.children.map((c) => c.size));
-              }}
-              onToggle={() =>
-                onSizes(
-                  node.id,
-                  node.children.map(() => 1 / node.children.length),
-                )
-              }
-            />
-          )}
-          <div className="rex-split-child" style={{ flexGrow: child.size, flexBasis: 0, flexShrink: 1 }}>
-            {renderChild(child.node)}
-          </div>
-        </React.Fragment>
-      ))}
-    </div>
-  );
-}
-
-function filterControlItems(items: ControlItem[], query: string): ControlItem[] {
-  const q = query.trim().toLowerCase();
-  if (!q) return items;
-  return items.filter(
-    (item) =>
-      item.label.toLowerCase().includes(q) ||
-      item.group.toLowerCase().includes(q) ||
-      (item.meta && item.meta.toLowerCase().includes(q)),
-  );
 }
 
 export interface SimpleWorkspaceProps {
   titleBar: TitleBar;
 }
 
-/**
- * Rex-inspired simplified UI for Agent MCR (self-contained plugin):
- * - Collapsible sidebar with folders and live sessions
- * - Top bar = tabs for open sessions + splits + Control Panel
- * - Clean terminal stage with single pane or 2-pane split (right / down)
- * - Control Panel (Cmd+K / Cmd+Shift+P) with everything from Full mode except the sidebar
- */
 export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
   const theme = useStore((s) => s.theme);
   const setTheme = useStore((s) => s.setTheme);
   const setSettingsOpen = useStore((s) => s.setSettingsOpen);
 
   const [status, setStatus] = useState<HarnessStatus | null>(null);
-  // The host's shared list (null until its first read) plus sessions started here that it has not listed yet
   const live = useHostedSessions();
   const [added, setHosted] = useState<Hosted[]>([]);
   useEffect(() => {
@@ -331,58 +241,33 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     () => (live ? [...added.filter((a) => !live.some((l) => l.id === a.id)), ...live] : added),
     [live, added],
   );
+  const hostedById = useMemo(() => new Map(hosted.map((h) => [h.id, h])), [hosted]);
   const [resumable, setResumable] = useState<Resumable[]>([]);
   const [pinned, setPinned] = useState<string[]>(readPinned);
   const [consentNeeded, setConsentNeeded] = useState(false);
   const [error, setError] = useState('');
   const [starting, setStarting] = useState(false);
 
-  // Shared tick for the sidebar's durations (state pill, waits, cache)
-  const [clock, setClock] = useState(() => Date.now());
-  useEffect(() => {
-    const timer = setInterval(() => setClock(Date.now()), 5000);
-    return () => clearInterval(timer);
-  }, []);
-
-  // Session figures (context, cache, compactions, cost) come from the shared journal index, as in full mode
+  // Session figures and titles come from the shared journal index
   const journalState = useSyncExternalStore(journal.store.subscribe, journal.store.getState);
 
-  // Rex layout state lives in the host (usePluginState) so a hot swap of this plugin keeps it
-  const [sidebarOpen, setSidebarOpen] = usePluginState(PLUGIN_ID, 'sidebarOpen', true);
-  const [sidebarWidth, setSidebarWidth] = usePluginState(PLUGIN_ID, 'sidebarWidth', SIDEBAR_DEFAULT);
-  const [tabs, setTabs] = usePluginState<string[]>(PLUGIN_ID, 'tabs', []);
-  // The pane tree lives in the host plugin state so splits, ratios and pane contents survive a hot swap
-  const [layout, setLayout] = usePluginState<PaneNode | null>(PLUGIN_ID, 'paneLayout', null);
-  const [focusedLeafId, setFocusedLeafId] = usePluginState<string>(PLUGIN_ID, 'focusedLeafId', '');
-  // Pre-tree state from earlier builds; only read once to carry the open session over a hot swap
-  const [legacyPrimaryId, setLegacyPrimaryId] = usePluginState<string | null>(PLUGIN_ID, 'primaryId', null);
-
-  // On-demand session drawer & full-mode overlay views (all driven from Control Panel)
-  const [drawer, setDrawer] = usePluginState<SideDrawer>(PLUGIN_ID, 'drawer', '');
-  const [overlay, setOverlay] = usePluginState<OverlayView>(PLUGIN_ID, 'overlay', '');
+  // Canvas windows, focus and viewport live in the host so a hot swap keeps them
+  const [canvas, setCanvas] = usePluginState<CanvasState>(PLUGIN_ID, 'canvas', initialCanvas);
+  const canvasSizeRef = useRef<CanvasSize>({
+    w: typeof window !== 'undefined' ? window.innerWidth : 1200,
+    h: typeof window !== 'undefined' ? window.innerHeight : 800,
+  });
+  const handleCanvasSize = useCallback((size: CanvasSize) => {
+    canvasSizeRef.current = size;
+  }, []);
 
   // Control Panel (Cmd+K / Cmd+Shift+P)
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [paletteQuery, setPaletteQuery] = useState('');
-  const [paletteIndex, setPaletteIndex] = useState(0);
 
-  // Blank split pane picker (shown right after a split until a session is chosen)
-  const [splitQuery, setSplitQuery] = useState('');
-  const [splitIndex, setSplitIndex] = useState(0);
-
-  // Popup menu for "+" buttons (top bar or folder)
-  const [spawnMenu, setSpawnMenu] = useState<{ cwd: string; top: number; left: number } | null>(null);
+  const [fitRequest, setFitRequest] = useState(0);
+  const requestFit = useCallback(() => setFitRequest((n) => n + 1), []);
 
   const mounted = useRef(true);
-  const [sidebarResizing, setSidebarResizing] = useState(false);
-  const sidebarRef = useRef<HTMLElement>(null);
-  const paletteInputRef = useRef<HTMLInputElement>(null);
-  const paneInputs = useRef(new Map<string, HTMLInputElement>());
-  const leaves = useMemo(() => collectLeaves(layout), [layout]);
-  const focusedLeaf = useMemo(
-    () => leaves.find((l) => l.id === focusedLeafId) ?? leaves[0] ?? null,
-    [leaves, focusedLeafId],
-  );
 
   useEffect(() => {
     mounted.current = true;
@@ -429,7 +314,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     };
   }, [journalState.enabled]);
 
-  // Keep the index fresh while the sidebar shows session figures
+  // Keep the index fresh for titles and figures
   useEffect(() => {
     if (!journalState.enabled) return;
     void refreshJournal(journal);
@@ -468,78 +353,65 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
   }, []);
 
   useEffect(() => {
-    if (paletteOpen || tabs.length === 0) loadResumable();
-  }, [paletteOpen, tabs.length, loadResumable]);
+    if (paletteOpen || canvas.windows.length === 0) loadResumable();
+  }, [paletteOpen, canvas.windows.length, loadResumable]);
 
-  const hostedById = useMemo(() => new Map(hosted.map((h) => [h.id, h])), [hosted]);
-
-  const executorCounts = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const h of hosted) {
-      if (h.exit) continue;
-      const supervisorId = h.harness?.supervisor;
-      if (supervisorId) counts.set(supervisorId, (counts.get(supervisorId) ?? 0) + 1);
-    }
-    return counts;
-  }, [hosted]);
-
-  // Drop stale tab / pane references if a session was forgotten
+  // Drop windows whose session was forgotten
   useEffect(() => {
-    if (!live) return; // not read yet: a swap must not drop tabs against an empty list
-    setTabs((prev) => {
-      const next = prev.filter((id) => hostedById.has(id));
-      return next.length === prev.length ? prev : next;
-    });
-    if (!layout) return;
-    const stale = collectLeaves(layout).filter((l) => l.content.kind === 'session' && !hostedById.has(l.content.id));
-    if (stale.length === 0) return;
-    let next: PaneNode | null = layout;
-    for (const leaf of stale) next = next ? removeLeafAt(next, leaf.id) : null;
-    if (!next) {
-      const fallback = hosted.find((h) => !h.exit)?.id ?? hosted[0]?.id ?? null;
-      if (fallback) {
-        const leaf = makeLeaf({ kind: 'session', id: fallback });
-        next = leaf;
-        setTabs((prev) => (prev.includes(fallback) ? prev : [...prev, fallback]));
-        setFocusedLeafId(leaf.id);
+    if (!live) return;
+    setCanvas((prev) => pruneWindows(prev, (id) => hostedById.has(id)));
+  }, [live, hostedById, setCanvas]);
+
+  // Every running session gets its own window: all of them on first mount, new ones as they appear.
+  // Sessions already seen are remembered, so a window closed by hand is not reopened.
+  const [seenSessions, setSeenSessions] = usePluginState<string[] | null>(PLUGIN_ID, 'canvasSeenSessions', null);
+  useEffect(() => {
+    if (!live) return;
+    const running = hosted.filter((h) => !h.exit && !h.meta.install && isAgentProfile(h));
+    const seen = new Set(seenSessions ?? []);
+    const fresh = running.filter((h) => !seen.has(h.id));
+    if (fresh.length === 0) return;
+    const first = seenSessions === null;
+    setSeenSessions([...seen, ...fresh.map((h) => h.id)]);
+    setCanvas((prev) => {
+      let next = prev;
+      for (const h of fresh) {
+        next = addWindow(next, { kind: 'session', sessionId: h.id }, canvasSizeRef.current);
       }
+      if (!first) return next;
+      next = arrangeWindows(next, canvasSizeRef.current);
+      const top = next.windows.find((w) => w.content.kind === 'session' && w.content.sessionId === fresh[0].id);
+      return top ? focusWindow(next, top.id) : next;
+    });
+    if (first) setFitRequest((n) => n + 1);
+  }, [hosted, live, seenSessions, setSeenSessions, setCanvas]);
+
+  const focusedWin = useMemo(() => {
+    const exact = canvas.windows.find((w) => w.id === canvas.focusedId);
+    if (exact) return exact;
+    return [...canvas.windows].sort((a, b) => b.z - a.z)[0] ?? null;
+  }, [canvas.windows, canvas.focusedId]);
+
+  const topSessionWindow = useMemo(() => {
+    let best: CanvasWindow | null = null;
+    for (const w of canvas.windows) {
+      if (w.content.kind !== 'session') continue;
+      if (!best || w.z > best.z) best = w;
     }
-    setLayout(next);
-  }, [live, hosted, hostedById, layout, setTabs, setLayout, setFocusedLeafId]);
+    return best;
+  }, [canvas.windows]);
 
-  // Keep the focused leaf pointing at a pane that still exists
-  useEffect(() => {
-    if (leaves.length === 0) return;
-    if (!leaves.some((l) => l.id === focusedLeafId)) setFocusedLeafId(leaves[0].id);
-  }, [leaves, focusedLeafId, setFocusedLeafId]);
-
-  // Carry the open session over from the single-split state older builds kept
-  useEffect(() => {
-    if (layout || !legacyPrimaryId || !hostedById.has(legacyPrimaryId)) return;
-    const leaf = makeLeaf({ kind: 'session', id: legacyPrimaryId });
-    setLayout(leaf);
-    setFocusedLeafId(leaf.id);
-    setLegacyPrimaryId(null);
-  }, [layout, legacyPrimaryId, hostedById, setLayout, setFocusedLeafId, setLegacyPrimaryId]);
-
-  // Auto-open the first running session on the plugin's first mount only, never after a hot swap
-  const [autoOpened, setAutoOpened] = usePluginState(PLUGIN_ID, 'autoOpened', false);
-  useEffect(() => {
-    if (autoOpened || hosted.length === 0) return;
-    setAutoOpened(true);
-    const first = hosted.find((h) => !h.exit) ?? hosted[0];
-    if (first) {
-      setTabs((prev) => (prev.includes(first.id) ? prev : [...prev, first.id]));
-      const leaf = makeLeaf({ kind: 'session', id: first.id });
-      setLayout((prev) => prev ?? leaf);
-      setFocusedLeafId((prev) => prev || leaf.id);
-    }
-  }, [hosted, autoOpened, setAutoOpened, setTabs, setLayout, setFocusedLeafId]);
-
-  const focusedSessionLeaf = focusedLeaf && focusedLeaf.content.kind === 'session' ? focusedLeaf : null;
-  const fallbackSessionLeaf = focusedSessionLeaf ?? leaves.find((l) => l.content.kind === 'session') ?? null;
-  const focusedSessionId = fallbackSessionLeaf?.content.kind === 'session' ? fallbackSessionLeaf.content.id : null;
-  const focusedSession = focusedSessionId ? hostedById.get(focusedSessionId) ?? null : null;
+  const focusedWindowSessionId = focusedWin
+    ? focusedWin.content.kind === 'session'
+      ? focusedWin.content.sessionId
+      : focusedWin.content.sessionId ?? null
+    : null;
+  const contextSessionId =
+    focusedWindowSessionId ??
+    (topSessionWindow && topSessionWindow.content.kind === 'session'
+      ? topSessionWindow.content.sessionId
+      : null);
+  const focusedSession = contextSessionId ? hostedById.get(contextSessionId) ?? null : null;
 
   const startable = useMemo(() => {
     const profiles = status?.profiles ?? [];
@@ -558,46 +430,15 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     return status?.home ?? '';
   }, [focusedSession, pinned, hosted, status]);
 
-  // Flat priority-sorted list of active live sessions (waiting -> working -> idle -> shell), Supervisor first
-  const flatSessions = useMemo(() => {
-    const flat = flattenActiveSessions(hosted, pinned);
-    const supervisor = (f: (typeof flat)[number]) => f.session.meta.role === 'supervisor';
-    // Supervisors stay on top; the rest keep their order
-    return [...flat.filter(supervisor), ...flat.filter((f) => !supervisor(f))];
-  }, [hosted, pinned]);
-
-  const placeSessionInLeaf = useCallback(
-    (sessionId: string, leafId?: string | null) => {
-      const target = leafId ?? focusedLeafId;
-      if (target && collectLeaves(layout).some((l) => l.id === target)) {
-        setLayout((prev) => (prev ? updateLeafContent(prev, target, { kind: 'session', id: sessionId }) : prev));
-        setFocusedLeafId(target);
-        return;
-      }
-      const current = collectLeaves(layout);
-      if (current.length > 0) {
-        const first = current[0].id;
-        setLayout((prev) => (prev ? updateLeafContent(prev, first, { kind: 'session', id: sessionId }) : prev));
-        setFocusedLeafId(first);
-        return;
-      }
-      const leaf = makeLeaf({ kind: 'session', id: sessionId });
-      setLayout(leaf);
-      setFocusedLeafId(leaf.id);
-    },
-    [focusedLeafId, layout, setLayout, setFocusedLeafId],
-  );
-
   const openSession = useCallback(
-    (id: string, leafId?: string | null) => {
-      setTabs((prev) => (prev.includes(id) ? prev : [...prev, id]));
-      placeSessionInLeaf(id, leafId);
+    (id: string) => {
+      setCanvas((prev) => addWindow(prev, { kind: 'session', sessionId: id }, canvasSizeRef.current));
       const h = hostedById.get(id);
       if (h && needsYou(h)) {
         void harnessApi.ack(h.id, h.harness?.attention?.since).catch(() => {});
       }
     },
-    [hostedById, placeSessionInLeaf, setTabs],
+    [hostedById, setCanvas],
   );
 
   const addFolder = useCallback((dir: string) => {
@@ -619,7 +460,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
   }, [addFolder]);
 
   const startSession = useCallback(
-    async (profile: string, cwd: string, options?: { resume?: string; leafId?: string | null }) => {
+    async (profile: string, cwd: string, options?: { resume?: string }) => {
       const folder = cwd || defaultCwd;
       if (!folder) {
         await pickAndAddFolder();
@@ -631,57 +472,34 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         const created = await harnessApi.spawn(profile, folder, 120, 32, options?.resume);
         if (!mounted.current) return;
         setHosted((prev) => (prev.some((x) => x.id === created.id) ? prev : [created, ...prev]));
-        setTabs((prev) => (prev.includes(created.id) ? prev : [...prev, created.id]));
-        placeSessionInLeaf(created.id, options?.leafId);
+        setCanvas((prev) =>
+          addWindow(prev, { kind: 'session', sessionId: created.id }, canvasSizeRef.current),
+        );
       } catch (e) {
         if (mounted.current) setError(errText(e));
       } finally {
         if (mounted.current) setStarting(false);
       }
     },
-    [defaultCwd, pickAndAddFolder, placeSessionInLeaf],
+    [defaultCwd, pickAndAddFolder, setCanvas],
   );
 
-  const openSupervisor = useCallback(
-    async (leafId?: string | null) => {
-      setStarting(true);
-      setError('');
-      try {
-        const sup = await harnessApi.supervisor(120, 32);
-        if (!mounted.current) return;
-        setHosted((prev) => (prev.some((x) => x.id === sup.id) ? prev : [sup, ...prev]));
-        setTabs((prev) => (prev.includes(sup.id) ? prev : [...prev, sup.id]));
-        placeSessionInLeaf(sup.id, leafId);
-      } catch (e) {
-        if (mounted.current) setError(errText(e));
-      } finally {
-        if (mounted.current) setStarting(false);
-      }
-    },
-    [placeSessionInLeaf],
-  );
-
-  const closeTab = useCallback(
-    (id: string) => {
-      const nextTabs = tabs.filter((x) => x !== id);
-      setTabs(nextTabs);
-      if (!layout) return;
-      let nextLayout: PaneNode | null = layout;
-      for (const leaf of collectLeaves(layout)) {
-        if (leaf.content.kind === 'session' && leaf.content.id === id) {
-          nextLayout = nextLayout ? removeLeafAt(nextLayout, leaf.id) : null;
-        }
-      }
-      if (!nextLayout && nextTabs.length > 0) {
-        const leaf = makeLeaf({ kind: 'session', id: nextTabs[0] });
-        setLayout(leaf);
-        setFocusedLeafId(leaf.id);
-      } else {
-        setLayout(nextLayout);
-      }
-    },
-    [tabs, layout, setTabs, setLayout, setFocusedLeafId],
-  );
+  const openSupervisor = useCallback(async () => {
+    setStarting(true);
+    setError('');
+    try {
+      const sup = await harnessApi.supervisor(120, 32);
+      if (!mounted.current) return;
+      setHosted((prev) => (prev.some((x) => x.id === sup.id) ? prev : [sup, ...prev]));
+      setCanvas((prev) =>
+        addWindow(prev, { kind: 'session', sessionId: sup.id }, canvasSizeRef.current),
+      );
+    } catch (e) {
+      if (mounted.current) setError(errText(e));
+    } finally {
+      if (mounted.current) setStarting(false);
+    }
+  }, [setCanvas]);
 
   const stopOrForgetSession = useCallback(
     async (h: Hosted) => {
@@ -690,70 +508,14 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
           await harnessApi.signal(h.id, 'HUP');
         } else {
           await harnessApi.forget(h.id, true);
-          closeTab(h.id);
+          setCanvas((prev) => closeWindowsForSession(prev, h.id));
         }
         void refresh();
       } catch (e) {
         setError(errText(e));
       }
     },
-    [closeTab, refresh],
-  );
-
-  // Split one pane: the new pane beside/below it starts blank with the picker (right = row, down = col)
-  const splitPane = useCallback(
-    (leafId: string, dir: 'row' | 'col') => {
-      const newLeaf = makeLeaf({ kind: 'picker' });
-      setLayout((prev) => (prev && collectLeaves(prev).some((l) => l.id === leafId) ? splitLeafAt(prev, leafId, dir, newLeaf) : prev));
-      setFocusedLeafId(newLeaf.id);
-      setSplitQuery('');
-    },
-    [setLayout, setFocusedLeafId],
-  );
-
-  const triggerSplit = useCallback(
-    (dir: 'row' | 'col') => {
-      // Top bar/keyboard split acts on the focused pane (or the first real pane while a blank picker is focused)
-      const target =
-        (focusedLeaf && focusedLeaf.content.kind !== 'picker' ? focusedLeaf : null) ??
-        leaves.find((l) => l.content.kind !== 'picker') ??
-        focusedLeaf ??
-        leaves[0] ??
-        null;
-      if (target) splitPane(target.id, dir);
-    },
-    [focusedLeaf, leaves, splitPane],
-  );
-
-  const openSplitView = useCallback(
-    (view: Exclude<SplitView, ''>, leafId?: string | null) => {
-      const target = leafId ?? focusedLeafId;
-      if (!layout || !collectLeaves(layout).some((l) => l.id === target)) return;
-      setLayout((prev) => (prev ? updateLeafContent(prev, target, { kind: 'view', view }) : prev));
-      setFocusedLeafId(target);
-    },
-    [focusedLeafId, layout, setLayout, setFocusedLeafId],
-  );
-
-  const closePane = useCallback(
-    (leafId: string) => {
-      setLayout((prev) => (prev ? removeLeafAt(prev, leafId) : prev));
-    },
-    [setLayout],
-  );
-
-  const resizeSplit = useCallback(
-    (splitId: string, sizes: number[]) => {
-      setLayout((prev) =>
-        prev
-          ? updateSplitChildren(prev, splitId, (split) => ({
-              ...split,
-              children: split.children.map((child, index) => ({ ...child, size: sizes[index] ?? child.size })),
-            }))
-          : prev,
-      );
-    },
-    [setLayout],
+    [refresh, setCanvas],
   );
 
   const allowBackground = useCallback(async () => {
@@ -765,11 +527,48 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     }
   }, [refresh]);
 
-  const toggleDrawer = useCallback((next: Exclude<SideDrawer, ''>) => {
-    setDrawer((cur) => (cur === next ? '' : next));
-  }, []);
+  // Tidy layout: windows are tiled into an even grid whenever one opens or closes, until the person
+  // moves or resizes a window by hand; "Arrange Windows" turns it back on.
+  const [tidy, setTidy] = usePluginState<boolean>(PLUGIN_ID, 'canvasTidy', true);
+  const geometry = (wins: CanvasState['windows']) => wins.map((w) => `${w.x},${w.y},${w.w},${w.h}`).join('|');
+  const tidyRef = useRef({ ids: canvas.windows.map((w) => w.id).join(), geo: geometry(canvas.windows) });
+  useEffect(() => {
+    const ids = canvas.windows.map((w) => w.id).join();
+    const geo = geometry(canvas.windows);
+    const last = tidyRef.current;
+    if (ids !== last.ids) {
+      const before = new Set(last.ids ? last.ids.split(',') : []);
+      const added = canvas.windows.filter((w) => !before.has(w.id));
+      // Changes / Profile / Documents open beside their own agent on purpose: leave them there
+      // and keep the viewport where it is, instead of re-tiling the whole canvas over them.
+      const besideAgent =
+        added.length > 0 && added.every((w) => w.content.kind === 'view' && w.content.sessionId !== undefined);
+      if (tidy && canvas.windows.length > 0 && !besideAgent) {
+        const arranged = arrangeWindows(canvas, canvasSizeRef.current);
+        tidyRef.current = { ids, geo: geometry(arranged.windows) };
+        setCanvas(() => arranged);
+        setFitRequest((n) => n + 1);
+      } else {
+        tidyRef.current = { ids, geo };
+      }
+    } else if (geo !== last.geo) {
+      tidyRef.current = { ids, geo };
+      if (tidy) setTidy(false);
+    }
+  }, [canvas, tidy, setTidy, setCanvas]);
 
-  // Journal wired so resuming a past session opens directly in a Simple Mode tab
+  const arrangeCanvas = useCallback(() => {
+    const surface = canvasSizeRef.current;
+    setTidy(true);
+    setCanvas((prev) => {
+      const arranged = arrangeWindows(prev, surface);
+      tidyRef.current = { ids: arranged.windows.map((w) => w.id).join(), geo: geometry(arranged.windows) };
+      return arranged;
+    });
+    setFitRequest((n) => n + 1);
+  }, [setCanvas, setTidy]);
+
+  // Journal wired so resuming a past session opens directly as a canvas window
   const journalWithResume = useMemo<Journal>(
     () => ({
       store: journal.store,
@@ -779,31 +578,125 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
           const resumed = await harnessApi.spawn('', s.cwd, 120, 32, s.id);
           if (!mounted.current) return;
           setHosted((prev) => (prev.some((x) => x.id === resumed.id) ? prev : [resumed, ...prev]));
-          setTabs((prev) => (prev.includes(resumed.id) ? prev : [...prev, resumed.id]));
-          placeSessionInLeaf(resumed.id);
-          setOverlay('');
+          setCanvas((prev) =>
+            addWindow(prev, { kind: 'session', sessionId: resumed.id }, canvasSizeRef.current),
+          );
         },
       },
     }),
-    [placeSessionInLeaf],
+    [setCanvas],
   );
 
-  // Control Panel: everything from Full mode except the sidebar
+  const activeSessions = useMemo(() => flattenActiveSessions(hosted, pinned), [hosted, pinned]);
+  const flatById = useMemo(
+    () => new Map(activeSessions.map((f) => [f.session.id, f])),
+    [activeSessions],
+  );
+  const executorCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const h of hosted) {
+      if (h.exit) continue;
+      const supervisorId = h.harness?.supervisor;
+      if (supervisorId) counts.set(supervisorId, (counts.get(supervisorId) ?? 0) + 1);
+    }
+    return counts;
+  }, [hosted]);
+
+  // Running agents whose window is closed stay on the canvas as compact cards
+  const openSessionIds = useMemo(
+    () => new Set(canvas.windows.flatMap((w) => (w.content.kind === 'session' ? [w.content.sessionId] : []))),
+    [canvas.windows],
+  );
+  const closedAgents = useMemo(
+    () => activeSessions.filter((f) => isAgentProfile(f.session) && !openSessionIds.has(f.session.id)),
+    [activeSessions, openSessionIds],
+  );
+
+  // Cards live in the canvas world: where the person dropped them, else a tidy grid below the windows
+  const [cardDrops, setCardDrops] = usePluginState<Record<string, { x: number; y: number }>>(PLUGIN_ID, 'canvasCardDrops', () => ({}));
+  const closedIds = useMemo(() => closedAgents.map((f) => f.session.id), [closedAgents]);
+  // Measured card heights keep a row's taller cards from covering the next row
+  const cardEls = useRef(new Map<string, HTMLDivElement>());
+  const [cardHeights, setCardHeights] = useState<Record<string, number>>({});
+  useLayoutEffect(() => {
+    let changed = false;
+    const next: Record<string, number> = {};
+    for (const id of closedIds) {
+      const el = cardEls.current.get(id);
+      const h = el ? Math.round(el.getBoundingClientRect().height) : 0;
+      if (h > 0) {
+        next[id] = h;
+        if (cardHeights[id] !== h) changed = true;
+      }
+    }
+    if (changed || Object.keys(next).length !== Object.keys(cardHeights).length) setCardHeights(next);
+  });
+  const cardBounds = useCallback(
+    (windows: CanvasState['windows']) => cardRects(windows, closedIds, cardDrops, cardHeights),
+    [closedIds, cardDrops, cardHeights],
+  );
+  // Changes, Profile & Usage and Memory & Documents open beside the agent they belong to: next to
+  // its window, or next to its card when the window is closed.
+  const openView = useCallback(
+    (view: CanvasView, sessionId?: string) => {
+      const scoped = SCOPED_VIEWS.includes(view) ? sessionId : undefined;
+      const content: CanvasContent = { kind: 'view', view, sessionId: scoped };
+      setCanvas((prev) => {
+        let anchor: { x: number; y: number; w: number; h: number } | undefined;
+        if (scoped) {
+          anchor =
+            prev.windows.find((w) => w.content.kind === 'session' && w.content.sessionId === scoped) ??
+            cardBounds(prev.windows).find((r) => r.id === scoped);
+        }
+        return addWindow(prev, content, canvasSizeRef.current, anchor);
+      });
+    },
+    [cardBounds, setCanvas],
+  );
+  const cardDrag = useRef<{ id: string; sx: number; sy: number; x: number; y: number; moved: boolean } | null>(null);
+  const zoom = canvas.viewport.zoom || 1;
+  const closedKey = closedIds.join();
+  const lastClosedKey = useRef(closedKey);
+  useEffect(() => {
+    if (lastClosedKey.current === closedKey) return;
+    lastClosedKey.current = closedKey;
+    setFitRequest((n) => n + 1);
+  }, [closedKey]);
+
+  const waitingCount = useMemo(
+    () => hosted.filter((h) => !h.meta.install && needsYou(h)).length,
+    [hosted],
+  );
+
+  const focusNextWaiting = useCallback(() => {
+    const waiting = hosted.filter((h) => !h.meta.install && needsYou(h));
+    if (waiting.length === 0) return;
+    const next = waiting.find((h) => h.id !== contextSessionId) ?? waiting[0];
+    openSession(next.id);
+  }, [hosted, contextSessionId, openSession]);
+
   const allControlItems = useMemo<ControlItem[]>(() => {
     const items: ControlItem[] = [];
     const home = status?.home ?? '';
+    const active = activeSessions;
+    const activeIds = new Set(active.map((entry) => entry.session.id));
+    const ordered = [
+      ...active,
+      ...hosted
+        .filter((h) => !h.meta.install && !activeIds.has(h.id))
+        .map((h) => ({ session: h, branchTag: undefined as string | undefined })),
+    ];
 
     // 1. Live sessions
-    for (const h of hosted) {
-      if (h.meta.install) continue;
+    for (const { session: h, branchTag } of ordered) {
+      const meta = [branchTag, shortPath(tildePath(h.cwd, home))].filter(Boolean).join(' · ');
       items.push({
         id: `session:${h.id}`,
         group: 'Sessions',
         label: liveSessionLabel(h, sessionTitles),
-        meta: shortPath(tildePath(h.cwd, home)),
+        meta,
         icon: <AgentMark profile={h.harness?.profile || h.meta.profile || ''} size={13} />,
         run: () => openSession(h.id),
-        runInPane: (leafId) => openSession(h.id, leafId),
       });
     }
 
@@ -816,7 +709,6 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         meta: defaultCwd ? shortPath(tildePath(defaultCwd, home)) : 'Choose folder',
         icon: <AgentMark profile={p.id} size={13} />,
         run: () => void startSession(p.id, defaultCwd),
-        runInPane: (leafId) => void startSession(p.id, defaultCwd, { leafId }),
       });
     }
     for (const ap of (status?.agentProfiles ?? []).filter((p) => startable.some((s) => s.id === p.adapter))) {
@@ -827,7 +719,6 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         meta: defaultCwd ? shortPath(tildePath(defaultCwd, home)) : 'Choose folder',
         icon: <AgentMark profile={ap.adapter} size={13} />,
         run: () => void startSession(ap.id, defaultCwd),
-        runInPane: (leafId) => void startSession(ap.id, defaultCwd, { leafId }),
       });
     }
     items.push({
@@ -847,7 +738,6 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         meta: shortPath(tildePath(r.cwd, home)),
         icon: <History size={13} />,
         run: () => void startSession('', r.cwd, { resume: r.id }),
-        runInPane: (leafId) => void startSession('', r.cwd, { resume: r.id, leafId }),
       });
     }
 
@@ -857,101 +747,51 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         {
           id: 'panel:changes',
           group: 'Session Panels',
-          label: drawer === 'changes' ? 'Hide Changes (Git diff)' : 'Changes (Git diff)',
+          label: 'Changes (Git diff)',
           meta: `${modSymbol}⇧G`,
           icon: <GitCompare size={13} />,
-          run: () => toggleDrawer('changes'),
-          runInPane: (leafId) => openSplitView('changes', leafId),
+          run: () => openView('changes', focusedSession.id),
         },
         {
           id: 'panel:documents',
           group: 'Session Panels',
-          label: drawer === 'documents' ? 'Hide Memory & Agent Documents' : 'Memory & Agent Documents',
+          label: 'Memory & Agent Documents',
           meta: 'CLAUDE.md, AGENTS.md, plans',
           icon: <Brain size={13} />,
-          run: () => toggleDrawer('documents'),
-          runInPane: (leafId) => openSplitView('documents', leafId),
+          run: () => openView('documents', focusedSession.id),
         },
         {
           id: 'panel:profile',
           group: 'Session Panels',
-          label: drawer === 'profile' ? 'Hide Profile & Usage' : 'Profile & Usage',
+          label: 'Profile & Usage',
           meta: 'Tokens, context, tools',
           icon: <IdCard size={13} />,
-          run: () => toggleDrawer('profile'),
-          runInPane: (leafId) => openSplitView('profile', leafId),
+          run: () => openView('profile', focusedSession.id),
         },
       );
     }
 
-    // 5. Full-mode workspace views (Past, Integrations/Slack, Reports, Notes, Work, Stats, Supervisor)
-    items.push(
-      {
-        id: 'view:history',
+    // 5. Full-mode workspace views
+    for (const def of WORKSPACE_VIEWS) {
+      items.push({
+        id: `view:${def.view}`,
         group: 'Workspace Views',
-        label: 'Past Sessions (Session Inspector)',
-        meta: 'Search transcripts & resume',
-        icon: <History size={13} />,
-        run: () => setOverlay('history'),
-        runInPane: (leafId) => openSplitView('history', leafId),
-      },
-      {
-        id: 'view:slack',
-        group: 'Workspace Views',
-        label: 'Integrations (Slack)',
-        meta: 'Approvals & channels',
-        icon: <Plug size={13} />,
-        run: () => setOverlay('slack'),
-        runInPane: (leafId) => openSplitView('slack', leafId),
-      },
-      {
-        id: 'view:reports',
-        group: 'Workspace Views',
-        label: 'Reports',
-        meta: 'Board reports',
-        icon: <ClipboardList size={13} />,
-        run: () => setOverlay('board-reports'),
-        runInPane: (leafId) => openSplitView('board-reports', leafId),
-      },
-      {
-        id: 'view:notes',
-        group: 'Workspace Views',
-        label: 'Bulletin Board (Notes)',
-        meta: 'Shared live notes',
-        icon: <StickyNote size={13} />,
-        run: () => setOverlay('board-notes'),
-        runInPane: (leafId) => openSplitView('board-notes', leafId),
-      },
-      {
-        id: 'view:work',
-        group: 'Workspace Views',
-        label: 'Work',
-        meta: 'Work-graph projects',
-        icon: <ListTodo size={13} />,
-        run: () => setOverlay('board-work'),
-        runInPane: (leafId) => openSplitView('board-work', leafId),
-      },
-      {
-        id: 'view:stats',
-        group: 'Workspace Views',
-        label: 'All Session Stats',
-        meta: 'App-wide counters',
-        icon: <BarChart3 size={13} />,
-        run: () => setOverlay('stats'),
-        runInPane: (leafId) => openSplitView('stats', leafId),
-      },
-      {
-        id: 'view:supervisor',
-        group: 'Workspace Views',
-        label: 'Open Supervisor',
-        meta: 'Supervise other sessions',
-        icon: <Radar size={13} />,
-        run: () => void openSupervisor(),
-        runInPane: (leafId) => void openSupervisor(leafId),
-      },
-    );
+        label: def.label,
+        meta: def.meta,
+        icon: <ViewIcon view={def.view} />,
+        run: () => openView(def.view),
+      });
+    }
+    items.push({
+      id: 'view:supervisor',
+      group: 'Workspace Views',
+      label: 'Open Supervisor',
+      meta: 'Supervise other sessions',
+      icon: <Radar size={13} />,
+      run: () => void openSupervisor(),
+    });
 
-    // 6. Application & Layout (no sidebar item)
+    // 6. Application
     items.push(
       {
         id: 'app:settings',
@@ -962,20 +802,20 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         run: () => setSettingsOpen(true),
       },
       {
-        id: 'app:split-right',
+        id: 'app:arrange',
         group: 'Application',
-        label: 'Split Pane Right',
-        meta: `${modSymbol}D`,
-        icon: <Columns2 size={13} />,
-        run: () => triggerSplit('row'),
+        label: 'Arrange Windows on Canvas',
+        meta: 'Tile windows',
+        icon: <ListTodo size={13} />,
+        run: () => arrangeCanvas(),
       },
       {
-        id: 'app:split-down',
+        id: 'app:fit',
         group: 'Application',
-        label: 'Split Pane Down',
-        meta: `${modSymbol}⇧D`,
-        icon: <Rows2 size={13} />,
-        run: () => triggerSplit('col'),
+        label: 'Fit Canvas to Windows',
+        meta: `${modSymbol}0`,
+        icon: <Search size={13} />,
+        run: () => requestFit(),
       },
       {
         id: 'app:refresh',
@@ -1007,57 +847,35 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     return items;
   }, [
     hosted,
+    activeSessions,
     sessionTitles,
     status,
     startable,
     defaultCwd,
     resumable,
     focusedSession,
-    drawer,
     theme,
     openSession,
+    openView,
     startSession,
     pickAndAddFolder,
-    toggleDrawer,
     openSupervisor,
-    openSplitView,
-    setSettingsOpen,
-    triggerSplit,
+    arrangeCanvas,
+    requestFit,
     refresh,
+    setSettingsOpen,
     setTheme,
   ]);
 
-  const controlItems = useMemo(
-    () => filterControlItems(allControlItems, paletteQuery),
-    [allControlItems, paletteQuery],
-  );
-
-  // Blank split pane: same choices as the control panel, without the Application group
-  const splitPickerItems = useMemo(
-    () => filterControlItems(allControlItems.filter((item) => item.group !== 'Application'), splitQuery),
-    [allControlItems, splitQuery],
-  );
-
-  useEffect(() => {
-    setPaletteIndex(0);
-  }, [paletteQuery, paletteOpen]);
-
-  useEffect(() => {
-    if (paletteOpen) {
-      requestAnimationFrame(() => paletteInputRef.current?.focus());
+  const controlGroups = useMemo(() => {
+    const groups: { name: string; items: ControlItem[] }[] = [];
+    for (const item of allControlItems) {
+      const last = groups[groups.length - 1];
+      if (last && last.name === item.group) last.items.push(item);
+      else groups.push({ name: item.group, items: [item] });
     }
-  }, [paletteOpen]);
-
-  useEffect(() => {
-    setSplitIndex(0);
-  }, [splitQuery]);
-
-  useEffect(() => {
-    if (focusedLeaf?.content.kind === 'picker') {
-      const id = focusedLeaf.id;
-      requestAnimationFrame(() => paneInputs.current.get(id)?.focus());
-    }
-  }, [focusedLeaf, leaves]);
+    return groups;
+  }, [allControlItems]);
 
   // Rex keyboard shortcuts (capture phase + stopPropagation prevents Workbench useCommandKeys from firing underneath)
   useEffect(() => {
@@ -1070,14 +888,8 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
           e.preventDefault();
           e.stopPropagation();
           setPaletteOpen(false);
-          return;
         }
-        if (overlay) {
-          e.preventDefault();
-          e.stopPropagation();
-          setOverlay('');
-          return;
-        }
+        return;
       }
       if (!mod || e.altKey) return;
 
@@ -1088,35 +900,29 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
 
       if ((!e.shiftKey && key === 'k') || (e.shiftKey && key === 'p')) {
         claim();
-        setPaletteQuery('');
         setPaletteOpen((v) => !v);
       } else if (!e.shiftKey && key === ',') {
         claim();
         setSettingsOpen(true);
-      } else if (!e.shiftKey && key === 'b') {
-        claim();
-        setSidebarOpen((v) => !v);
       } else if (!e.shiftKey && key === 't') {
         claim();
         const firstProfile = startable[0]?.id ?? 'shell';
         void startSession(firstProfile, defaultCwd);
-      } else if (!e.shiftKey && key === 'd') {
+      } else if (!e.shiftKey && key === '0') {
         claim();
-        triggerSplit('row');
-      } else if (e.shiftKey && key === 'd') {
+        setFitRequest((n) => n + 1);
+      } else if (e.shiftKey && key === 'g' && focusedSession) {
         claim();
-        triggerSplit('col');
-      } else if (e.shiftKey && key === 'g') {
+        openView('changes', focusedSession.id);
+      } else if (!e.shiftKey && key === 'w' && focusedWin) {
         claim();
-        toggleDrawer('changes');
-      } else if (!e.shiftKey && key === 'w' && focusedSessionId) {
-        claim();
-        closeTab(focusedSessionId);
+        const id = focusedWin.id;
+        setCanvas((prev) => closeWindow(prev, id));
       } else if (!e.shiftKey && key >= '1' && key <= '9') {
-        const idx = Number(key) - 1;
-        if (tabs[idx]) {
+        const win = canvas.windows[Number(key) - 1];
+        if (win) {
           claim();
-          openSession(tabs[idx]);
+          setCanvas((prev) => focusWindow(prev, win.id));
         }
       }
     };
@@ -1124,222 +930,18 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [
     paletteOpen,
-    overlay,
     setSettingsOpen,
     startable,
     startSession,
     defaultCwd,
-    triggerSplit,
-    toggleDrawer,
-    focusedSessionId,
-    closeTab,
-    tabs,
-    openSession,
+    focusedSession,
+    openView,
+    focusedWin,
+    canvas.windows,
+    setCanvas,
   ]);
 
-  const openSpawnMenu = (cwd: string, e: React.MouseEvent<HTMLButtonElement>) => {
-    e.stopPropagation();
-    const rect = e.currentTarget.getBoundingClientRect();
-    setSpawnMenu({ cwd, top: rect.bottom + 4, left: Math.min(rect.left, window.innerWidth - 200) });
-  };
-
-  const paneStripActions = (leaf: PaneLeaf, closeLabel: string) => (
-    <span className="rex-pane-strip-actions">
-      <button
-        type="button"
-        className="rex-tab-close"
-        aria-label="Split right"
-        title={`Split right (${modSymbol}D)`}
-        onClick={(e) => {
-          e.stopPropagation();
-          splitPane(leaf.id, 'row');
-        }}
-      >
-        <Columns2 size={12} />
-      </button>
-      <button
-        type="button"
-        className="rex-tab-close"
-        aria-label="Split down"
-        title={`Split down (${modSymbol}⇧D)`}
-        onClick={(e) => {
-          e.stopPropagation();
-          splitPane(leaf.id, 'col');
-        }}
-      >
-        <Rows2 size={12} />
-      </button>
-      {leaves.length > 1 && (
-        <button
-          type="button"
-          className="rex-tab-close"
-          aria-label={closeLabel}
-          title="Close pane"
-          onClick={(e) => {
-            e.stopPropagation();
-            closePane(leaf.id);
-          }}
-        >
-          <X size={12} />
-        </button>
-      )}
-    </span>
-  );
-
-  const renderLeafPane = (leaf: PaneLeaf) => {
-    const isFocused = focusedLeaf?.id === leaf.id;
-    const focus = () => {
-      if (focusedLeafId !== leaf.id) setFocusedLeafId(leaf.id);
-    };
-
-    if (leaf.content.kind === 'session') {
-      const h = hostedById.get(leaf.content.id);
-      if (!h) return null;
-      const label = liveSessionLabel(h, sessionTitles);
-      return (
-        <div key={leaf.id} className={`rex-pane${isFocused ? ' focused' : ''}`} onMouseDown={focus}>
-          {leaves.length > 1 && (
-            <div className="rex-pane-strip">
-              <span className="rex-pane-strip-title">
-                <span className={`rex-dot ${hostedState(h)}`} aria-label={STATE_LABEL[hostedState(h)]} />
-                <AgentMark profile={h.harness?.profile || h.meta.profile || ''} size={12} />
-                <span>{label}</span>
-              </span>
-              {paneStripActions(leaf, `Close ${label} split pane`)}
-            </div>
-          )}
-          <div className="rex-pane-terminal">
-            <TerminalPane
-              id={h.id}
-              name={label}
-              active={true}
-              focusOnMount={isFocused}
-              newLineOnShiftEnter={isAgentProfile(h)}
-            />
-          </div>
-        </div>
-      );
-    }
-
-    if (leaf.content.kind === 'picker') {
-      const choose = (item: ControlItem) => {
-        setSplitIndex(0);
-        if (item.runInPane) item.runInPane(leaf.id);
-        else item.run();
-      };
-      return (
-        <div
-          key={leaf.id}
-          className={`rex-pane rex-split-picker-pane${isFocused ? ' focused' : ''}`}
-          onMouseDown={focus}
-        >
-          <div className="rex-pane-strip">
-            <span className="rex-pane-strip-title">
-              <Plus size={12} />
-              <span>New split</span>
-            </span>
-            {paneStripActions(leaf, 'Close split pane')}
-          </div>
-          <div className="rex-pane-picker">
-            <div className="rex-palette rex-split-palette" role="dialog" aria-label="New split">
-              <div className="rex-palette-input-wrap">
-                <Search size={15} />
-                <input
-                  ref={(el) => {
-                    if (el) paneInputs.current.set(leaf.id, el);
-                    else paneInputs.current.delete(leaf.id);
-                  }}
-                  type="text"
-                  className="rex-palette-input"
-                  placeholder="Search sessions, agents, or actions…"
-                  aria-label="Search options for the new split"
-                  value={splitQuery}
-                  onChange={(e) => setSplitQuery(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'ArrowDown') {
-                      e.preventDefault();
-                      setSplitIndex((i) => Math.min(i + 1, Math.max(0, splitPickerItems.length - 1)));
-                    } else if (e.key === 'ArrowUp') {
-                      e.preventDefault();
-                      setSplitIndex((i) => Math.max(i - 1, 0));
-                    } else if (e.key === 'Enter' && splitPickerItems[splitIndex]) {
-                      e.preventDefault();
-                      choose(splitPickerItems[splitIndex]);
-                    } else if (e.key === 'Escape') {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      setSplitQuery('');
-                      closePane(leaf.id);
-                    }
-                  }}
-                />
-              </div>
-              <div className="rex-palette-list" role="listbox">
-                {splitPickerItems.map((item, idx) => {
-                  const showGroup = idx === 0 || splitPickerItems[idx - 1].group !== item.group;
-                  return (
-                    <React.Fragment key={item.id}>
-                      {showGroup && <div className="rex-palette-group">{item.group}</div>}
-                      <button
-                        type="button"
-                        role="option"
-                        aria-selected={idx === splitIndex}
-                        className={`rex-palette-item${idx === splitIndex ? ' active' : ''}`}
-                        onMouseEnter={() => setSplitIndex(idx)}
-                        onClick={() => choose(item)}
-                      >
-                        <span className="rex-palette-item-left">
-                          {item.icon}
-                          <span className="rex-palette-item-title">{item.label}</span>
-                        </span>
-                        {item.meta && <span className="rex-palette-item-meta">{item.meta}</span>}
-                      </button>
-                    </React.Fragment>
-                  );
-                })}
-                {splitPickerItems.length === 0 && (
-                  <div className="rex-palette-empty">No matching sessions, agents, or actions.</div>
-                )}
-              </div>
-            </div>
-          </div>
-        </div>
-      );
-    }
-
-    // Panel or full-mode view hosted in this pane
-    const view = leaf.content.view;
-    const title = viewTitle(view);
-    const session = focusedSession;
-    return (
-      <div
-        key={leaf.id}
-        className={`rex-pane rex-split-view-pane${isFocused ? ' focused' : ''}`}
-        onMouseDown={focus}
-      >
-        <div className="rex-pane-strip">
-          <span className="rex-pane-strip-title">
-            <span>{title}</span>
-          </span>
-          {paneStripActions(leaf, `Close ${title} split pane`)}
-        </div>
-        <div className="rex-split-view-body">
-          {view === 'changes' && session && <ChangesPane session={session} active={true} />}
-          {view === 'documents' && session && <DocumentsPane folder={session.cwd} active={true} />}
-          {view === 'profile' && session && <SessionProfile session={session} active={true} />}
-          {(view === 'history' ||
-            view === 'slack' ||
-            view === 'stats' ||
-            view === 'board-reports' ||
-            view === 'board-notes' ||
-            view === 'board-work') &&
-            renderOverlayBody(view)}
-        </div>
-      </div>
-    );
-  };
-
-  const renderOverlayBody = (view: OverlayView = overlay) => {
+  const renderOverlayBody = (view: Exclude<CanvasView, 'changes' | 'documents' | 'profile'>) => {
     if (view === 'history') {
       return (
         <div className="session-cockpit rex-sheet-fill">
@@ -1369,67 +971,499 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     if (boardPane) {
       return (
         <div className="session-cockpit rex-sheet-fill">
-          {boardPane.render({ leaf: null, pane: { type: boardPane.type, key: view }, visible: true, setState: () => {}, actions: {} } as unknown as Parameters<typeof boardPane.render>[0])}
+          {boardPane.render({
+            leaf: null,
+            pane: { type: boardPane.type, key: view },
+            visible: true,
+            setState: () => {},
+            actions: {},
+          } as unknown as Parameters<typeof boardPane.render>[0])}
         </div>
       );
     }
     return null;
   };
 
-  const renderNode = (node: PaneNode): React.ReactNode => {
-    if (node.kind === 'split') {
-      return <RexSplitGroup key={node.id} node={node} renderChild={renderNode} onSizes={resizeSplit} />;
+  const renderViewBody = (view: CanvasView, sessionId?: string): React.ReactNode => {
+    if (view === 'changes' || view === 'documents' || view === 'profile') {
+      const session = sessionId ? hostedById.get(sessionId) : undefined;
+      if (!session) {
+        return <div className="rex-window-missing">The session for this panel is no longer available.</div>;
+      }
+      if (view === 'changes') return <ChangesPane session={session} active={true} />;
+      if (view === 'documents') return <DocumentsPane folder={session.cwd} active={true} />;
+      return <SessionProfile session={session} active={true} />;
     }
-    return renderLeafPane(node);
+    return renderOverlayBody(view);
+  };
+
+  const renderWindowBody = (win: CanvasWindow, focused: boolean): React.ReactNode => {
+    if (win.content.kind === 'session') {
+      const h = hostedById.get(win.content.sessionId);
+      if (!h) {
+        return <div className="rex-window-missing">This session is no longer running.</div>;
+      }
+      const label = liveSessionLabel(h, sessionTitles);
+      return (
+        <div className="rex-window-terminal">
+          <TerminalPane
+            id={h.id}
+            name={label}
+            active={true}
+            focusOnMount={focused}
+            newLineOnShiftEnter={isAgentProfile(h)}
+          />
+        </div>
+      );
+    }
+    return renderViewBody(win.content.view, win.content.sessionId);
+  };
+
+  const windowChrome = (win: CanvasWindow): CanvasWindowChrome => {
+    if (win.content.kind === 'session') {
+      const h = hostedById.get(win.content.sessionId);
+      if (!h) {
+        return {
+          title: 'Session',
+          heading: <span className="rex-window-title-text">Session</span>,
+        };
+      }
+      const label = liveSessionLabel(h, sessionTitles);
+      const state = hostedState(h);
+      const now = Date.now();
+      const mark = stateMark(h, now);
+      const profile = h.harness?.profile || h.meta.profile || '';
+      const indexed = h.harness?.agentSession ? indexedByKey.get(`${profile}:${h.harness.agentSession}`) : undefined;
+      const executors = executorCounts.get(h.id) ?? 0;
+      const supervisorId = h.harness?.supervisor || '';
+      const supervisorSession = supervisorId ? hostedById.get(supervisorId) : undefined;
+      const supervisorName = supervisorSession ? liveSessionLabel(supervisorSession, sessionTitles) : 'a session';
+      const flat = flatById.get(h.id);
+      const projectName = flat ? shortPath(tildePath(flat.projectRoot, status?.home ?? '')) : '';
+      return {
+        title: label,
+        heading: (
+          <>
+            {supervisorId && (
+              <span
+                className="hs-rel executor"
+                title={`Executor of ${supervisorName}`}
+                aria-label="Executor"
+              >
+                <CornerDownRight size={11} />
+              </span>
+            )}
+            <AgentMark profile={profile} size={12} />
+            <span className="rex-window-title-text">{label}</span>
+            {executors > 0 && (
+              <span
+                className="hs-rel supervisor"
+                title={`Supervises ${executors} executor${executors > 1 ? 's' : ''}`}
+                aria-label={`Supervisor of ${executors}`}
+              >
+                <Network size={11} />
+                {executors}
+              </span>
+            )}
+            {projectName && (
+              <span className="hs-rel subdir rex-window-tag" title={flat?.projectRoot}>
+                {projectName}
+              </span>
+            )}
+            {flat?.branchTag && (
+              <span className="hs-rel subdir rex-window-tag" title={`Worktree / branch: ${flat.branchTag}`}>
+                <GitBranch size={9} aria-hidden="true" />
+                {flat.branchTag}
+              </span>
+            )}
+            <span className={`hs-state ${mark.kind} rex-window-state`}>
+              {mark.kind === 'done' ? (
+                <Check size={10} strokeWidth={3} aria-label={STATE_LABEL[state]} />
+              ) : (
+                <span className={`hs-dot ${state}`} aria-label={STATE_LABEL[state]} />
+              )}
+              <span className="hs-state-text">{mark.label}</span>
+            </span>
+            {indexed && (
+              <span className="rex-window-figures">
+                <SessionFigures session={indexed} cache={!h.exit} />
+              </span>
+            )}
+          </>
+        ),
+        actions: (
+          <>
+            <button
+              type="button"
+              className="rex-window-btn"
+              aria-label={`Changes for ${label}`}
+              title="Open Changes"
+              onClick={(e) => {
+                e.stopPropagation();
+                openView('changes', h.id);
+              }}
+            >
+              <GitCompare size={12} />
+            </button>
+            <button
+              type="button"
+              className="rex-window-btn"
+              aria-label={`Documents for ${label}`}
+              title="Open Memory & Documents"
+              onClick={(e) => {
+                e.stopPropagation();
+                openView('documents', h.id);
+              }}
+            >
+              <Brain size={12} />
+            </button>
+            <button
+              type="button"
+              className="rex-window-btn"
+              aria-label={`Profile for ${label}`}
+              title="Open Profile & Usage"
+              onClick={(e) => {
+                e.stopPropagation();
+                openView('profile', h.id);
+              }}
+            >
+              <IdCard size={12} />
+            </button>
+            <button
+              type="button"
+              className="rex-window-btn"
+              aria-label={`${h.exit ? 'Forget' : 'Stop'} ${label}`}
+              title={h.exit ? 'Forget session' : 'Stop session'}
+              onClick={(e) => {
+                e.stopPropagation();
+                void stopOrForgetSession(h);
+              }}
+            >
+              <PowerOff size={12} />
+            </button>
+          </>
+        ),
+      };
+    }
+    const view = win.content.view;
+    const base = viewTitle(view);
+    const session = win.content.sessionId ? hostedById.get(win.content.sessionId) : undefined;
+    const title = session ? `${base} · ${liveSessionLabel(session, sessionTitles)}` : base;
+    return {
+      title,
+      heading: (
+        <>
+          <ViewIcon view={view} size={12} />
+          <span className="rex-window-title-text">{title}</span>
+        </>
+      ),
+    };
   };
 
   const home = status?.home ?? '';
 
+  const emptyState = (
+    <div className="rex-empty-card">
+      <div className="rex-empty-head">
+        <h2>Simple Mode Canvas</h2>
+        <p>
+          {defaultCwd
+            ? `Start an agent or terminal in ${shortPath(tildePath(defaultCwd, home))}, or open a workspace view on the canvas.`
+            : 'Choose a project folder to start an agent or terminal, or open a workspace view on the canvas.'}
+        </p>
+      </div>
+
+      <div className="rex-empty-actions">
+        {startable.map((p) => (
+          <button
+            key={p.id}
+            type="button"
+            className="rex-launch-btn"
+            disabled={starting || consentNeeded}
+            onClick={() => void startSession(p.id, defaultCwd)}
+          >
+            <AgentMark profile={p.id} size={14} />
+            <span>{p.id === 'shell' ? 'Terminal' : p.label}</span>
+          </button>
+        ))}
+        <button type="button" className="rex-launch-btn" onClick={() => void pickAndAddFolder()}>
+          <FolderPlus size={14} />
+          <span>Add folder…</span>
+        </button>
+      </div>
+
+      <div className="rex-empty-views">
+        <span className="rex-empty-views-label">Workspace views</span>
+        <div className="rex-empty-view-row">
+          {QUICK_VIEWS.map((view) => (
+            <button
+              key={view}
+              type="button"
+              className="rex-view-chip"
+              onClick={() => openView(view)}
+            >
+              <ViewIcon view={view} size={13} />
+              <span>{viewTitle(view)}</span>
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="rex-shortcuts">
+        <span>
+          <kbd>{modSymbol}K</kbd>Control panel
+        </span>
+        <span>
+          <kbd>{modSymbol}T</kbd>New session
+        </span>
+        <span>
+          <kbd>{modSymbol}0</kbd>Fit canvas
+        </span>
+        <span>
+          <kbd>{modSymbol}W</kbd>Close window
+        </span>
+        <span>
+          <kbd>{modSymbol},</kbd>Settings
+        </span>
+      </div>
+    </div>
+  );
+
+  const cardNodes = closedAgents.length > 0 && (
+    <>
+      {cardBounds(canvas.windows).map((rect) => {
+        const f = closedAgents.find((x) => x.session.id === rect.id);
+        if (!f) return null;
+        const { session: h, projectRoot, branchTag } = f;
+        const now = Date.now();
+        const state = hostedState(h);
+        const label = liveSessionLabel(h, sessionTitles);
+        const waiting = needsYou(h) || state === 'waiting';
+        const projectName = shortPath(tildePath(projectRoot, status?.home ?? ''));
+        const subs = (h.subagents ?? []).filter((a) => !a.finished);
+        const shells = h.exit ? [] : h.shells ?? [];
+        const profile = h.harness?.profile || h.meta.profile || '';
+        const indexed = h.harness?.agentSession ? indexedByKey.get(`${profile}:${h.harness.agentSession}`) : undefined;
+        const executors = executorCounts.get(h.id) ?? 0;
+        const supervisorId = h.harness?.supervisor || '';
+        const supervisorSession = supervisorId ? hostedById.get(supervisorId) : undefined;
+        const supervisorName = supervisorSession ? liveSessionLabel(supervisorSession, sessionTitles) : 'a session';
+        const cardClass = [
+          'rex-agent-card',
+          'hs-list',
+          'hs-row',
+          waiting ? 'is-waiting' : '',
+          needsYou(h) ? 'needs-you' : '',
+          rowIdle(h) ? 'idle' : '',
+          cacheClass(h, indexed, now),
+          executors > 0 ? 'is-supervisor' : '',
+          supervisorId ? 'is-executor' : '',
+        ]
+          .filter(Boolean)
+          .join(' ');
+
+        return (
+          <div
+            key={h.id}
+            ref={(el) => {
+              if (el) cardEls.current.set(h.id, el);
+              else cardEls.current.delete(h.id);
+            }}
+            className={cardClass}
+            style={{ left: rect.x, top: rect.y, width: rect.w }}
+            onPointerDown={(e) => {
+              if (e.button !== 0) return;
+              const target = e.target as Element;
+              if (target.closest('button')) return;
+              e.stopPropagation();
+              cardDrag.current = { id: h.id, sx: e.clientX, sy: e.clientY, x: rect.x, y: rect.y, moved: false };
+              e.currentTarget.setPointerCapture?.(e.pointerId);
+            }}
+            onPointerMove={(e) => {
+              const d = cardDrag.current;
+              if (!d || d.id !== h.id) return;
+              const dx = (e.clientX - d.sx) / zoom;
+              const dy = (e.clientY - d.sy) / zoom;
+              if (!d.moved && Math.hypot(dx, dy) * zoom < 4) return;
+              d.moved = true;
+              setCardDrops((prev) => ({ ...prev, [h.id]: { x: Math.round(d.x + dx), y: Math.round(d.y + dy) } }));
+            }}
+            onPointerUp={(e) => {
+              const d = cardDrag.current;
+              cardDrag.current = null;
+              e.currentTarget.releasePointerCapture?.(e.pointerId);
+              if (d && d.id === h.id && !d.moved) openSession(h.id);
+            }}
+            onPointerCancel={() => {
+              cardDrag.current = null;
+            }}
+            role="button"
+            tabIndex={0}
+            aria-label={`Open ${label}`}
+            title={`${STATE_LABEL[state]} · pid ${h.pid ?? '?'}\n${h.argv.join(' ')}\n${h.cwd}`}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                openSession(h.id);
+              }
+            }}
+          >
+            <div className="rex-agent-card-item">
+              <RexHostedRow
+                hosted={h}
+                label={label}
+                session={indexed}
+                summary={sessionSummary(h, now)}
+                before={
+                  supervisorId ? (
+                    <span
+                      className="hs-rel executor"
+                      title={`Executor of ${supervisorName}`}
+                      aria-label="Executor"
+                    >
+                      <CornerDownRight size={11} />
+                    </span>
+                  ) : undefined
+                }
+                after={
+                  executors > 0 ? (
+                    <span
+                      className="hs-rel supervisor"
+                      title={`Supervises ${executors} executor${executors > 1 ? 's' : ''}`}
+                      aria-label={`Supervisor of ${executors}`}
+                    >
+                      <Network size={11} />
+                      {executors}
+                    </span>
+                  ) : undefined
+                }
+                under={
+                  <small className="hs-under" title={projectRoot}>
+                    <span className="hs-rel subdir" title={projectRoot}>
+                      {projectName}
+                    </span>
+                  </small>
+                }
+              />
+            </div>
+            <span className="hs-actions rex-agent-card-actions">
+              <button
+                type="button"
+                className="rex-window-btn"
+                aria-label={`${h.exit ? 'Forget' : 'Stop'} ${label}`}
+                title={h.exit ? 'Forget session' : 'Stop session'}
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void stopOrForgetSession(h);
+                }}
+              >
+                <X size={12} />
+              </button>
+            </span>
+            {branchTag && (
+              <span className="rex-branch-row" title={`Worktree / branch: ${branchTag}`}>
+                <GitBranch size={10} aria-hidden="true" />
+                <span className="rex-branch-tag">{branchTag}</span>
+              </span>
+            )}
+            {shells.length > 0 && (
+              <ul className="hs-subs hs-shells" aria-label={`Running shells of ${label}`}>
+                {shells.map((sh) => {
+                  const health = shellHealth(sh, now);
+                  const quiet = health === 'quiet' ? runningFor(sh.quietSince ?? now, now) : '';
+                  const why =
+                    health === 'stopped'
+                      ? 'Suspended: it is not running until it is continued.'
+                      : health === 'quiet'
+                        ? `No processor use for ${quiet}: it may be waiting (the network, a lock, a sleep) or stuck.`
+                        : 'Using the processor: alive.';
+                  return (
+                    <li
+                      key={sh.pid}
+                      className={health}
+                      title={`${sh.command}\npid ${sh.pid} · running for ${runningFor(sh.started, now)}${sh.cpu !== undefined ? ` · ${sh.cpu < 10 ? sh.cpu.toFixed(1) : Math.round(sh.cpu)}s of processor time` : ''}\n${why}`}
+                    >
+                      <Terminal size={11} aria-label={`${health} shell`} />
+                      <span className="hs-item-text">
+                        <strong>{sh.command}</strong>
+                      </span>
+                      <small>
+                        {health === 'stopped' ? 'stopped · ' : quiet ? `quiet ${quiet} · ` : ''}
+                        {runningFor(sh.started, now)}
+                      </small>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+            {subs.length > 0 && (
+              <ul className="hs-subs" aria-label={`Subagents of ${label}`}>
+                {subs.map((a) => {
+                  const liveSub = subagentActive(a, now);
+                  return (
+                    <li
+                      key={a.id}
+                      className={liveSub ? 'active' : ''}
+                      title={[a.agentType, a.model, liveSub ? 'active' : 'quiet', `started ${runningFor(a.started, now)} ago`]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    >
+                      <span
+                        className={`hs-dot ${liveSub ? 'working' : ''}`}
+                        aria-label={liveSub ? 'active' : 'quiet'}
+                      />
+                      <span className="hs-item-text">
+                        <strong>{a.description || `Subagent ${a.id.slice(0, 8)}`}</strong>
+                      </span>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        );
+      })}
+    </>
+  );
+
   return (
     <div className="rex-shell" data-ui-mode="simple">
-      {/* Top Bar (Titlebar = Tabs, Rex-style) */}
+      <RexCanvas
+        state={canvas}
+        onState={setCanvas}
+        chrome={windowChrome}
+        renderBody={renderWindowBody}
+        empty={closedAgents.length > 0 ? undefined : emptyState}
+        fitRequest={fitRequest}
+        extras={cardNodes || undefined}
+        extrasBounds={cardBounds}
+        onSize={handleCanvasSize}
+      />
+
+      {/* Top bar: floating over the full-window canvas */}
       <header className="rex-topbar" {...topRowProps(titleBar)}>
-        <button
-          type="button"
-          className="rex-icon-btn rex-sidebar-toggle"
-          aria-label="Toggle sidebar"
-          title={`Toggle sidebar (${modSymbol}B)`}
-          {...NO_DRAG}
-          onClick={() => setSidebarOpen((v) => !v)}
-        >
-          <PanelLeft size={14} />
-        </button>
-
-        <div className="rex-tabs" role="tablist" aria-label="Open sessions" {...NO_DRAG} />
-
+        <div className="rex-topbar-spacer" />
+        {waitingCount > 0 && (
+          <button
+            type="button"
+            className="rex-attention-btn"
+            aria-label="Focus next waiting session"
+            title="Focus next waiting session"
+            {...NO_DRAG}
+            onClick={focusNextWaiting}
+          >
+            <span className="rex-dot waiting" />
+            <span>{waitingCount} need you</span>
+          </button>
+        )}
         <div className="rex-topbar-tools" {...NO_DRAG}>
-          <button
-            type="button"
-            className="rex-icon-btn"
-            aria-label="Split right"
-            title={`Split right (${modSymbol}D)`}
-            disabled={leaves.length === 0}
-            onClick={() => triggerSplit('row')}
-          >
-            <Columns2 size={14} />
-          </button>
-          <button
-            type="button"
-            className="rex-icon-btn"
-            aria-label="Split down"
-            title={`Split down (${modSymbol}⇧D)`}
-            disabled={leaves.length === 0}
-            onClick={() => triggerSplit('col')}
-          >
-            <Rows2 size={14} />
-          </button>
           <button
             type="button"
             className="rex-icon-btn"
             aria-label="Control panel"
             title={`Control panel (${modSymbol}K)`}
             onClick={() => {
-              setPaletteQuery('');
               setPaletteOpen(true);
             }}
           >
@@ -1447,461 +1481,71 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         </div>
       </header>
 
-      {/* Workspace Body */}
-      <div className="rex-body">
-        {sidebarOpen && (
-          <aside ref={sidebarRef} className="rex-sidebar" aria-label="Sessions" style={{ width: sidebarWidth }}>
-            <div className="rex-sidebar-head">
-              <span>Agents</span>
-              <div className="rex-sidebar-head-tools">
-                <button
-                  type="button"
-                  className="rex-icon-btn"
-                  aria-label="New session in sidebar"
-                  title={`New session (${modSymbol}T)`}
-                  disabled={starting}
-                  onClick={(e) => openSpawnMenu(defaultCwd, e)}
-                >
-                  <Plus size={14} />
-                </button>
-                <button
-                  type="button"
-                  className="rex-icon-btn"
-                  aria-label="Add folder"
-                  title="Add project folder"
-                  onClick={() => void pickAndAddFolder()}
-                >
-                  <FolderPlus size={14} />
-                </button>
-              </div>
-            </div>
-
-            <div className="rex-sidebar-list hs-list">
-              {error && (
-                <div className="rex-error" role="alert">
-                  {error}
-                </div>
-              )}
-
-              {consentNeeded && (
-                <div className="rex-consent">
-                  <strong>Background service required</strong>
-                  <span>Allow Agent MCR's background runner to host persistent terminal and agent sessions.</span>
-                  <Button variant="primary" size="sm" onClick={() => void allowBackground()}>
-                    Allow background service
-                  </Button>
-                </div>
-              )}
-
-              {flatSessions.length > 0 && (() => {
-                const now = clock;
-                return (
-                  <ul className="rex-flat-list" aria-label="Active sessions">
-                    {flatSessions.map(({ session: h, projectRoot, branchTag }) => {
-                      const state = hostedState(h);
-                      const label = liveSessionLabel(h, sessionTitles);
-                      const projectName = shortPath(tildePath(projectRoot, home));
-                      const active = h.id === focusedSessionId;
-                      const agent = isAgentProfile(h);
-                      const subs = (h.subagents ?? []).filter((a) => !a.finished);
-                      const shells = h.exit ? [] : h.shells ?? [];
-                      const profile = h.harness?.profile || h.meta.profile || '';
-                      const indexed =
-                        h.harness?.agentSession ? indexedByKey.get(`${profile}:${h.harness.agentSession}`) : undefined;
-                      const executors = executorCounts.get(h.id) ?? 0;
-                      const supervisorId = h.harness?.supervisor || '';
-                      const supervisorSession = supervisorId ? hostedById.get(supervisorId) : undefined;
-                      const supervisorName = supervisorSession
-                        ? liveSessionLabel(supervisorSession, sessionTitles)
-                        : 'a session';
-                      const rowClass = [
-                        'rex-session-row',
-                        'hs-row',
-                        active ? 'selected' : '',
-                        needsYou(h) ? 'needs-you' : '',
-                        rowIdle(h) ? 'idle' : '',
-                        cacheClass(h, indexed, now),
-                        executors > 0 ? 'is-supervisor' : '',
-                        supervisorId ? 'is-executor' : '',
-                        !agent ? 'is-shell' : '',
-                      ]
-                        .filter(Boolean)
-                        .join(' ');
-
-                      return (
-                        <li key={h.id} className={rowClass}>
-                          <button
-                            type="button"
-                            className="hs-item rex-session-btn"
-                            title={`${STATE_LABEL[state]} · pid ${h.pid ?? '?'}\n${h.argv.join(' ')}\n${h.cwd}`}
-                            onClick={() => openSession(h.id)}
-                          >
-                            <RexHostedRow
-                              hosted={h}
-                              label={label}
-                              session={indexed}
-                              summary={sessionSummary(h, now)}
-                              before={
-                                supervisorId ? (
-                                  <span
-                                    className="hs-rel executor"
-                                    title={`Executor of ${supervisorName}`}
-                                    aria-label="Executor"
-                                  >
-                                    <CornerDownRight size={11} />
-                                  </span>
-                                ) : undefined
-                              }
-                              after={
-                                executors > 0 ? (
-                                  <span
-                                    className="hs-rel supervisor"
-                                    title={`Supervises ${executors} executor${executors > 1 ? 's' : ''}`}
-                                    aria-label={`Supervisor of ${executors}`}
-                                  >
-                                    <Network size={11} />
-                                    {executors}
-                                  </span>
-                                ) : undefined
-                              }
-                              under={
-                                <small className="hs-under" title={projectRoot}>
-                                  <span className="hs-rel subdir" title={projectRoot}>{projectName}</span>
-                                </small>
-                              }
-                            />
-                            {branchTag && (
-                              <span className="rex-branch-row">
-                                <span className="hs-rel subdir rex-branch-tag" title={`Worktree / branch: ${branchTag}`}>
-                                  <GitBranch size={9} aria-hidden="true" />
-                                  <span>{branchTag}</span>
-                                </span>
-                              </span>
-                            )}
-                          </button>
-                          <span className="hs-actions">
-                            <button
-                              type="button"
-                              className="rex-session-close"
-                              aria-label={`Stop ${label}`}
-                              title="Stop session"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void stopOrForgetSession(h);
-                              }}
-                            >
-                              <X size={12} />
-                            </button>
-                          </span>
-                          {shells.length > 0 && (
-                            <ul className="hs-subs hs-shells" aria-label={`Running shells of ${label}`}>
-                              {shells.map((sh) => {
-                                const health = shellHealth(sh, now);
-                                const quiet = health === 'quiet' ? runningFor(sh.quietSince ?? now, now) : '';
-                                const why =
-                                  health === 'stopped'
-                                    ? 'Suspended: it is not running until it is continued.'
-                                    : health === 'quiet'
-                                      ? `No processor use for ${quiet}: it may be waiting (the network, a lock, a sleep) or stuck.`
-                                      : 'Using the processor: alive.';
-                                return (
-                                  <li
-                                    key={sh.pid}
-                                    className={health}
-                                    title={`${sh.command}\npid ${sh.pid} · running for ${runningFor(sh.started, now)}${sh.cpu !== undefined ? ` · ${sh.cpu < 10 ? sh.cpu.toFixed(1) : Math.round(sh.cpu)}s of processor time` : ''}\n${why}`}
-                                  >
-                                    <Terminal size={11} aria-label={`${health} shell`} />
-                                    <span className="hs-item-text">
-                                      <strong>{sh.command}</strong>
-                                    </span>
-                                    <small>
-                                      {health === 'stopped' ? 'stopped · ' : quiet ? `quiet ${quiet} · ` : ''}
-                                      {runningFor(sh.started, now)}
-                                    </small>
-                                  </li>
-                                );
-                              })}
-                            </ul>
-                          )}
-                          {subs.length > 0 && (
-                            <ul className="hs-subs" aria-label={`Subagents of ${label}`}>
-                              {subs.map((a) => {
-                                const liveSub = subagentActive(a, now);
-                                return (
-                                  <li
-                                    key={a.id}
-                                    className={liveSub ? 'active' : ''}
-                                    title={[a.agentType, a.model, liveSub ? 'active' : 'quiet', `started ${runningFor(a.started, now)} ago`]
-                                      .filter(Boolean)
-                                      .join(' · ')}
-                                  >
-                                    <span className={`hs-dot ${liveSub ? 'working' : ''}`} aria-label={liveSub ? 'active' : 'quiet'} />
-                                    <span className="hs-item-text">
-                                      <strong>{a.description || `Subagent ${a.id.slice(0, 8)}`}</strong>
-                                    </span>
-                                  </li>
-                                );
-                              })}
-                            </ul>
-                          )}
-                        </li>
-                      );
-                    })}
-                  </ul>
-                );
-              })()}
-
-              {flatSessions.length === 0 && !consentNeeded && (
-                <div className="rex-sidebar-empty">
-                  No active sessions. Press <strong>{modSymbol}T</strong> or click <strong>+</strong> to start an agent
-                  or terminal.
-                </div>
-              )}
-            </div>
-          </aside>
-        )}
-        {sidebarOpen && (
-          <div
-            className={`rex-sidebar-resizer${sidebarResizing ? ' active' : ''}`}
-            role="separator"
-            aria-orientation="vertical"
-            aria-label="Resize sidebar"
-            aria-valuemin={SIDEBAR_MIN}
-            aria-valuemax={SIDEBAR_MAX}
-            aria-valuenow={sidebarWidth}
-            title="Drag to resize the sidebar; double-click to reset"
-            onMouseDown={(e) => {
-              e.preventDefault();
-              const startX = e.clientX;
-              const startW = sidebarWidth;
-              setSidebarResizing(true);
-              const onMove = (ev: MouseEvent) => {
-                setSidebarWidth(clampSidebarWidth(startW + ev.clientX - startX));
-              };
-              const onUp = () => {
-                setSidebarResizing(false);
-                window.removeEventListener('mousemove', onMove);
-                window.removeEventListener('mouseup', onUp);
-              };
-              window.addEventListener('mousemove', onMove);
-              window.addEventListener('mouseup', onUp);
-            }}
-            onDoubleClick={() => setSidebarWidth(SIDEBAR_DEFAULT)}
-          />
-        )}
-
-        {/* Main Terminal Stage */}
-        <main className="rex-stage">
-          {layout && leaves.length > 0 ? (
-            <div className="rex-panes">{renderNode(layout)}</div>
-          ) : (
-            <div className="rex-empty">
-              <div className="rex-empty-card">
-                <div className="rex-empty-head">
-                  <h2>Simple Mode</h2>
-                  <p>
-                    {defaultCwd
-                      ? `Start an agent or terminal in ${shortPath(tildePath(defaultCwd, home))}`
-                      : 'Choose a project folder to start an agent or terminal session.'}
-                  </p>
-                </div>
-
-                <div className="rex-empty-actions">
-                  {startable.map((p) => (
-                    <button
-                      key={p.id}
-                      type="button"
-                      className="rex-launch-btn"
-                      disabled={starting || consentNeeded}
-                      onClick={() => void startSession(p.id, defaultCwd)}
-                    >
-                      <AgentMark profile={p.id} size={14} />
-                      <span>{p.id === 'shell' ? 'Terminal' : p.label}</span>
-                    </button>
-                  ))}
-                  <button type="button" className="rex-launch-btn" onClick={() => void pickAndAddFolder()}>
-                    <FolderPlus size={14} />
-                    <span>Add folder…</span>
-                  </button>
-                </div>
-
-                <div className="rex-shortcuts">
-                  <span>
-                    <kbd>{modSymbol}K</kbd>Control panel
-                  </span>
-                  <span>
-                    <kbd>{modSymbol}T</kbd>New tab
-                  </span>
-                  <span>
-                    <kbd>{modSymbol}D</kbd>Split
-                  </span>
-                  <span>
-                    <kbd>{modSymbol}B</kbd>Sidebar
-                  </span>
-                  <span>
-                    <kbd>{modSymbol},</kbd>Settings
-                  </span>
-                </div>
-              </div>
+      {(error || consentNeeded) && (
+        <div className="rex-notices">
+          {error && (
+            <div className="rex-error" role="alert">
+              {error}
             </div>
           )}
-
-          {/* On-demand Session Drawer (Changes / Memory / Profile) */}
-          {drawer && focusedSession && (
-            <aside className="rex-drawer" aria-label={DRAWER_TITLE[drawer]}>
-              <div className="rex-drawer-head">
-                <span>{DRAWER_TITLE[drawer]}</span>
-                <button
-                  type="button"
-                  className="rex-icon-btn"
-                  aria-label={`Close ${DRAWER_TITLE[drawer]}`}
-                  onClick={() => setDrawer('')}
-                >
-                  <X size={14} />
-                </button>
-              </div>
-              <div className="rex-drawer-body">
-                {drawer === 'changes' && <ChangesPane session={focusedSession} active={true} />}
-                {drawer === 'documents' && <DocumentsPane folder={focusedSession.cwd} active={true} />}
-                {drawer === 'profile' && (
-                  <SessionProfile session={focusedSession} active={true} />
-                )}
-              </div>
-            </aside>
-          )}
-        </main>
-      </div>
-
-      {/* Spawn Menu */}
-      {spawnMenu && (
-        <Menu
-          label="Start session"
-          at={{ top: spawnMenu.top, left: spawnMenu.left }}
-          onClose={() => setSpawnMenu(null)}
-          items={[
-            ...startable.map((p) => ({
-              label: p.id === 'shell' ? 'Terminal' : p.label,
-              icon: p.id === 'shell' ? <Terminal size={13} /> : <AgentMark profile={p.id} size={13} />,
-              onSelect: () => void startSession(p.id, spawnMenu.cwd),
-            })),
-            ...(resumable.length > 0
-              ? [
-                  {
-                    label: 'Resume recent…',
-                    icon: <History size={13} />,
-                    onSelect: () => {
-                      setPaletteQuery('Resume:');
-                      setPaletteOpen(true);
-                    },
-                  },
-                ]
-              : []),
-          ]}
-        />
-      )}
-
-      {/* Full-mode Workspace View Overlay (Past, Integrations, Board, Stats) */}
-      {overlay && (
-        <div
-          className="rex-sheet-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label={OVERLAY_TITLE[overlay]}
-          onMouseDown={(e) => {
-            if (e.target === e.currentTarget) setOverlay('');
-          }}
-        >
-          <div className="rex-sheet">
-            <div className="rex-sheet-head">
-              <span>{OVERLAY_TITLE[overlay]}</span>
-              <button
-                type="button"
-                className="rex-icon-btn"
-                aria-label={`Close ${OVERLAY_TITLE[overlay]}`}
-                onClick={() => setOverlay('')}
-              >
-                <X size={15} />
-              </button>
+          {consentNeeded && (
+            <div className="rex-consent">
+              <strong>Background service required</strong>
+              <span>Allow Agent MCR's background runner to host persistent terminal and agent sessions.</span>
+              <Button variant="primary" size="sm" onClick={() => void allowBackground()}>
+                Allow background service
+              </Button>
             </div>
-            <div className="rex-sheet-body">{renderOverlayBody()}</div>
-          </div>
+          )}
         </div>
       )}
 
       {/* Control Panel (Cmd+K / Cmd+Shift+P) */}
-      {paletteOpen && (
-        <div
-          className="rex-palette-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Control panel"
-          onMouseDown={(e) => {
-            if (e.target === e.currentTarget) setPaletteOpen(false);
-          }}
-        >
-          <div className="rex-palette">
+      <Dialog open={paletteOpen} onOpenChange={setPaletteOpen}>
+        <DialogBackdrop className="rex-palette-backdrop" />
+        <DialogContent className="rex-palette">
+          <DialogTitle className="rex-sr-only">Control panel</DialogTitle>
+          <Command
+            onAction={(value) => {
+              const chosen = allControlItems.find((item) => item.id === value);
+              setPaletteOpen(false);
+              chosen?.run();
+            }}
+          >
             <div className="rex-palette-input-wrap">
-              <Search size={15} />
-              <input
-                ref={paletteInputRef}
-                type="text"
+              <Search size={15} aria-hidden="true" />
+              <CommandInput
                 className="rex-palette-input"
-                placeholder="Search sessions, views, panels, or commands…"
                 aria-label="Search control panel"
-                value={paletteQuery}
-                onChange={(e) => setPaletteQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'ArrowDown') {
-                    e.preventDefault();
-                    setPaletteIndex((i) => Math.min(i + 1, Math.max(0, controlItems.length - 1)));
-                  } else if (e.key === 'ArrowUp') {
-                    e.preventDefault();
-                    setPaletteIndex((i) => Math.max(i - 1, 0));
-                  } else if (e.key === 'Enter' && controlItems[paletteIndex]) {
-                    e.preventDefault();
-                    const chosen = controlItems[paletteIndex];
-                    setPaletteOpen(false);
-                    chosen.run();
-                  } else if (e.key === 'Escape') {
-                    e.preventDefault();
-                    setPaletteOpen(false);
-                  }
-                }}
+                placeholder="Search sessions, views, panels, or commands…"
               />
             </div>
-            <div className="rex-palette-list" role="listbox">
-              {controlItems.map((item, idx) => {
-                const showGroup = idx === 0 || controlItems[idx - 1].group !== item.group;
-                return (
-                  <React.Fragment key={item.id}>
-                    {showGroup && <div className="rex-palette-group">{item.group}</div>}
-                    <button
-                      type="button"
-                      role="option"
-                      aria-selected={idx === paletteIndex}
-                      className={`rex-palette-item${idx === paletteIndex ? ' active' : ''}`}
-                      onMouseEnter={() => setPaletteIndex(idx)}
-                      onClick={() => {
-                        setPaletteOpen(false);
-                        item.run();
-                      }}
+            <CommandEmpty className="rex-palette-empty">
+              No matching sessions, views, or commands.
+            </CommandEmpty>
+            <CommandList className="rex-palette-list">
+              {controlGroups.map((group) => (
+                <CommandGroup key={group.name} className="rex-palette-group-wrap">
+                  <CommandGroupLabel className="rex-palette-group">{group.name}</CommandGroupLabel>
+                  {group.items.map((item) => (
+                    <CommandItem
+                      key={item.id}
+                      value={item.id}
+                      label={item.label}
+                      keywords={item.meta ? [item.group, item.meta] : [item.group]}
+                      className="rex-palette-item"
                     >
-                      <span className="rex-palette-item-left">
-                        {item.icon}
-                        <span className="rex-palette-item-title">{item.label}</span>
-                      </span>
+                      <CommandItemIcon className="rex-palette-item-icon">{item.icon}</CommandItemIcon>
+                      <CommandItemText className="rex-palette-item-title">{item.label}</CommandItemText>
                       {item.meta && <span className="rex-palette-item-meta">{item.meta}</span>}
-                    </button>
-                  </React.Fragment>
-                );
-              })}
-              {controlItems.length === 0 && (
-                <div className="rex-palette-empty">No matching sessions, views, or commands.</div>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
+                    </CommandItem>
+                  ))}
+                </CommandGroup>
+              ))}
+            </CommandList>
+          </Command>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
