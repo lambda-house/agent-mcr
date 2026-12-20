@@ -36,11 +36,7 @@
 .units-skill pre { padding: var(--sp-2); border-radius: var(--r-md); background: var(--surface-1); white-space: pre-wrap; }
 
 /* A unit's launch form and its runs, in Live's dialogs (MCR-670) */
-.units-launch, .units-runs, .units-launch-runs { display: grid; gap: var(--sp-2); min-width: 0; color: var(--text); font-size: var(--fs-13); }
-.units-launch[hidden] { display: none; }
-.units-launch-runs { justify-items: start; }
-.units-launch-runs > .units-runs { width: 100%; }
-.units-launch-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); }
+.units-runs { display: grid; gap: var(--sp-2); min-width: 0; color: var(--text); font-size: var(--fs-13); }
 .units-launch-mode { display: inline-flex; gap: var(--sp-1); }
 .units-launch-grid { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: center; gap: var(--sp-2) var(--sp-3); min-width: 0; margin: 0; padding: 0; border: 0; }
 .units-launch-grid > span:first-child, .units-launch-grid > label { color: var(--text-muted); font-size: var(--fs-12); }
@@ -48,8 +44,7 @@
 .units-launch-grid input:focus-visible, .units-recovery-commit input:focus-visible { border-color: var(--focus); }
 .units-launch-value { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; }
 .units-launch-value code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.units-launch code, .units-runs code { font-family: var(--font-mono); font-size: var(--fs-12); }
-.units-launch-line { font-weight: 600; }
+.units-runs code { font-family: var(--font-mono); font-size: var(--fs-12); }
 .units-launch-state { font-size: var(--fs-12); color: var(--text-muted); }
 .units-launch-actions { display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--sp-2); margin-top: var(--sp-1); }
 .units-runs-actions { justify-content: flex-start; }

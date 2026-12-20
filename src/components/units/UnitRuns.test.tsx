@@ -470,3 +470,40 @@ it('says whether an engineer recorded the commit chosen for manual validation as
   expect(commit().value).toBe('b'.repeat(40));
   expect(said()).toBeNull();
 });
+
+it('shows a Local project without an opt-in or an approval, and a run whose lead has not recorded the task yet (MCR-676)', async () => {
+  const here = localBinding('/repo');
+  result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, issue: '', digest: status.charter }] };
+  live = ['previous'];
+  await show({ binding: here });
+  expect(asked()).toEqual([expect.objectContaining({ action: 'status', local: true, repository: '/repo' })]);
+  for (const label of ['Opt in…', 'Review charter…', 'Revoke opt-in…', 'Block and restore history…']) expect(button(label)).toBeUndefined();
+  expect(host.querySelector('.units-launch-state')!.textContent).toBe('Local review only · charter abc');
+  expect(host.textContent).not.toContain('opted in');
+  expect(host.querySelector('.units-run h4')!.textContent).toBe('Run old · No task recorded yet');
+  // Recovery is still asked of the service, as for any project
+  expect(button('Start engineer…')).toBeDefined();
+});
+
+it('blocks a Local project\'s history only as the way to its restore, and names no opt-in (MCR-676)', async () => {
+  const here = localBinding('/repo');
+  vi.mocked(invoke).mockImplementation(async command => {
+    switch (command) {
+      case 'units_load': return { shipped, yaml: shipped, revision, runtime: true };
+      case 'units_preview': return { definition, gaps: [] };
+      default: throw 'Units history is missing or damaged. Block the project and recover from a verified backup.';
+    }
+  });
+  await show({ binding: here });
+  expect(button('Revoke opt-in…')).toBeUndefined();
+  vi.mocked(invoke).mockResolvedValueOnce({ revision: 'r', recovery: { digest: 'receipt', backup: 'unit-test.backup' } });
+  await click('Block and restore history…');
+  expect(last()).toEqual(expect.objectContaining({ action: 'revoke', local: true, digest: undefined }));
+  expect(host.textContent).toContain('This repository\'s Units history is blocked. Restore the verified backup to keep all runs and review counts.');
+  expect(host.textContent).not.toContain('opt in');
+  vi.mocked(invoke).mockResolvedValueOnce({ revision: 'r', restored: true });
+  await click('Restore verified history…');
+  expect(last()).toEqual(expect.objectContaining({ action: 'recover', digest: 'receipt', local: true }));
+  expect(host.textContent).toContain('History restored. Check the project again.');
+  expect(host.textContent).not.toContain('opt in');
+});

@@ -1,7 +1,8 @@
 // What Live asks the Units runtime (MCR-670): the saved preset, a project's status and every
 // action on it. The editor (`Units.tsx`) imports nothing from here: it configures the preset,
-// and only Live starts and manages its runs. Each action but `status` asks the person in a
-// native dialog of the app's own (`harness_commands::unit_runtime`); nothing here confirms one.
+// and only Live starts and manages its runs. A Local unit's `start` asks nothing and sends no
+// task (MCR-676). Each other action but `status` asks the person in a native dialog of the
+// app's own (`harness_commands::unit_runtime`); nothing here confirms one.
 import { invoke } from '@tauri-apps/api/core';
 import type { UnitActivation, UnitRead } from './unit';
 
@@ -56,9 +57,7 @@ export async function loadSavedUnit(): Promise<SavedUnit> {
 const seats = (unit: SavedUnit) => unit.members.filter(m => m.activation !== 'run-end')
   .map(m => m.activation === 'run-start' ? 'lead' : m.activation === 'harness' ? 'independent review' : m.sessions > 1 ? `${m.id}s` : m.id);
 const agentName = (unit: SavedUnit) => unit.agent.charAt(0).toUpperCase() + unit.agent.slice(1);
-/** Who runs, in the order they start. A member that starts at a run's end is out of this runtime. */
-export const lineUp = (unit: SavedUnit) => `${agentName(unit)} ${seats(unit).join(' → ')}`;
-/** The same as one phrase, for a menu: "Claude lead, engineers and independent review" */
+/** Who runs, in the order they start, as one phrase for a menu: "Claude lead, engineers and independent review". A member that starts at a run's end is out of this runtime. */
 export function whoRuns(unit: SavedUnit): string {
   const all = seats(unit);
   return `${agentName(unit)} ${all.length > 1 ? `${all.slice(0, -1).join(', ')} and ${all[all.length - 1]}` : all.join('')}`;
@@ -91,9 +90,11 @@ export function unitRuntime({ action, binding, revision, digest, run, issue, hea
 export const sessionContext = async (session: string): Promise<Context | undefined> =>
   (await invoke<{ contexts: Context[] }>('unit_context', { session })).contexts[0];
 
-/** The local bindings this repository has history under, latest first. */
-export const repositoryContexts = async (repository: string): Promise<Context[]> =>
-  (await invoke<{ contexts: Context[] }>('unit_context', { repository })).contexts;
+/**
+ * The local bindings this repository has history under, latest first, and the branch its checkout is on now
+ * (none on a detached head). The app reads the branch from the folder: the page names no base of its own.
+ */
+export const repositoryContexts = (repository: string) => invoke<{ contexts: Context[]; branch?: string }>('unit_context', { repository });
 
 /** The person said no in the app's own dialog: nothing changed and nothing failed. */
 export const cancelled = (reason: unknown) => String(reason) === 'Cancelled';

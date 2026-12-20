@@ -30,8 +30,9 @@ const LAUNCHES: Action[] = ['engineer', 'validate', 'replaceLead', 'replaceValid
 /**
  * A project's unit runs (MCR-670): what its members recorded, links to their sessions, and
  * under Recovery what the lead normally does itself. It needs no task and no live member:
- * a first launch that went missing is closed here, completed work is read here, and the
- * opt-in is revoked here. Every action but the check is asked again in the app's own dialog.
+ * a first launch that went missing is closed here and completed work is read here. A Local
+ * project has no opt-in and no approval (MCR-676): only a Work project's are given and
+ * revoked here. Every action but the check is asked again in the app's own dialog.
  */
 export default function UnitRuns({ binding: given, run: asked, home = '', unavailable: why, isLive, onOpenSession, onLaunched, onUnconfirmed }: UnitRunsProps) {
   const id = useId();
@@ -69,12 +70,12 @@ export default function UnitRuns({ binding: given, run: asked, home = '', unavai
       if (!here()) return;
       if (next.revision !== revision) {
         forget(); setSaved(undefined);
-        setNotice('The saved unit changed. Check the project again: a changed charter needs a new approval.');
+        setNotice(on.local ? 'The saved unit changed. Check the project again.' : 'The saved unit changed. Check the project again: a changed charter needs a new approval.');
         return;
       }
       setStatus(undefined); setRecovery(undefined);
       if ('recovery' in next) setRecovery(next.recovery);
-      else if ('restored' in next) setNotice('History restored. Check the project and opt in again before approving the charter.');
+      else if ('restored' in next) setNotice(on.local ? 'History restored. Check the project again.' : 'History restored. Check the project and opt in again before approving the charter.');
       else if (action === 'revoke') setNotice('Project opt-in revoked.');
       else {
         setStatus(next);
@@ -158,9 +159,11 @@ export default function UnitRuns({ binding: given, run: asked, home = '', unavai
     </fieldset>
     <div className="units-launch-actions units-runs-actions">
       <Button size="sm" disabled={pending || !bound(binding)} onClick={() => void check()}>Check project</Button>
-      {status && !status.optedIn && <Button size="sm" disabled={pending} onClick={() => void perform('optIn')}>Opt in…</Button>}
-      {status?.optedIn && !status.approved && <Button size="sm" disabled={pending || status.blockers.length > 0} onClick={() => void perform('approve')}>Review charter…</Button>}
-      {!recovery && (status?.optedIn || error) && <Button size="sm" disabled={pending || !bound(binding)} onClick={() => void perform('revoke')}>Revoke opt-in…</Button>}
+      {!binding.local && status && !status.optedIn && <Button size="sm" disabled={pending} onClick={() => void perform('optIn')}>Opt in…</Button>}
+      {!binding.local && status?.optedIn && !status.approved && <Button size="sm" disabled={pending || status.blockers.length > 0} onClick={() => void perform('approve')}>Review charter…</Button>}
+      {!binding.local && !recovery && (status?.optedIn || error) && <Button size="sm" disabled={pending || !bound(binding)} onClick={() => void perform('revoke')}>Revoke opt-in…</Button>}
+      {/* A Local project has no opt-in to revoke: the same request is only the way to a restore, for a history that cannot be read */}
+      {binding.local && !recovery && error && <Button size="sm" disabled={pending || !bound(binding)} title="Only for a history the service says is missing or damaged: one it can read is not blocked" onClick={() => void perform('revoke')}>Block and restore history…</Button>}
     </div>
     {unavailable && <p className="units-gap" role="status">{unavailable}</p>}
     {notice && <p role="status">{notice}</p>}
@@ -168,14 +171,16 @@ export default function UnitRuns({ binding: given, run: asked, home = '', unavai
     {error && <p role="alert" className="units-error">{error}</p>}
     {late.map(said => <p key={said} role="alert" className="units-error">{said} <Button variant="ghost" size="xs" onClick={() => setLate(all => all.filter(one => one !== said))}>Dismiss</Button></p>)}
     {recovery && <div>
-      <p>Project opt-in revoked. Restore the verified backup to keep all runs and review counts. You must opt in and approve again.</p>
+      <p>{binding.local
+        ? 'This repository\'s Units history is blocked. Restore the verified backup to keep all runs and review counts.'
+        : 'Project opt-in revoked. Restore the verified backup to keep all runs and review counts. You must opt in and approve again.'}</p>
       <p>If the local backup is unavailable, place an exact copy of the last saved history in the Agent MCR config folder as <code className="units-wrap">{recovery.backup}</code>. Keep the original file.</p>
       <Button size="sm" disabled={pending} onClick={() => void perform('recover')}>Restore verified history…</Button>
     </div>}
     {status && <>
-      <p className="units-launch-state">{status.optedIn ? 'Project opted in' : 'Opt-in required'} · {status.approved ? 'Charter approved' : 'Approval required'} · charter <code>{status.digest.slice(0, 12)}</code></p>
+      <p className="units-launch-state">{binding.local ? 'Local review only' : `${status.optedIn ? 'Project opted in' : 'Opt-in required'} · ${status.approved ? 'Charter approved' : 'Approval required'}`} · charter <code>{status.digest.slice(0, 12)}</code></p>
       {status.blockers.map(line => <p key={line} className="units-gap">{line}</p>)}
-      {!status.optedIn && <p className="units-hint">A project's runs are listed while it is opted in. Opting in asks you first and starts nothing.</p>}
+      {!binding.local && !status.optedIn && <p className="units-hint">A project's runs are listed while it is opted in. Opting in asks you first and starts nothing.</p>}
       {status.optedIn && !groups.length && <p className="units-hint">No run is recorded for this project.</p>}
       {shown.map(({ runId, runs, delivery: d }) => {
         const lead = runs.find(r => r.member === 'supervisor');
@@ -208,7 +213,7 @@ export default function UnitRuns({ binding: given, run: asked, home = '', unavai
           ];
         }).flat();
         return <section key={runId} className="units-run" aria-label={`Run ${runId.slice(0, 8)}`}>
-          <h4>Run {runId.slice(0, 8)}{lead ? ` · ${lead.issue}` : ''}</h4>
+          <h4>Run {runId.slice(0, 8)}{lead ? ` · ${lead.issue || 'No task recorded yet'}` : ''}</h4>
           {d && <div className="units-delivery">
             <p>Run {d.runId.slice(0, 8)} · {binding.local ? 'Local review' : d.pullRequest === null ? 'No pull request recorded' : `Pull request #${d.pullRequest}`}
               {d.merged ? ` · Merged as ${d.merged.slice(0, 12)}` : d.checked ? ` · Merge allowed for ${d.checked.slice(0, 12)}` : ''} · as the members recorded it</p>
@@ -233,7 +238,8 @@ export default function UnitRuns({ binding: given, run: asked, home = '', unavai
           </ul>
           {leadless && <p className="units-gap" role="status">This run has no lead: its launch was closed as missing. {ready
             ? 'To continue its task, use Replace ended lead… under Recovery.'
-            : 'Replace ended lead… under Recovery continues its task once the project is opted in, its charter approved and nothing blocks.'}</p>}
+            : binding.local ? 'Replace ended lead… under Recovery continues its task once nothing blocks.'
+              : 'Replace ended lead… under Recovery continues its task once the project is opted in, its charter approved and nothing blocks.'}</p>}
           {tools.length > 0 && <details className="units-recovery" open={uncertain.has(runId) || leadless}>
             <summary>Recovery</summary>
             <div className="units-recovery-tools">{tools}</div>

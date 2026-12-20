@@ -26,9 +26,8 @@ import { cacheClass, indexedSession, useSessionMetrics } from './SessionMetrics'
 import { EarlierRow, HostedRow, hostedDetail, needsYou, ProgramLine } from './SessionRow';
 import { RowReferences } from './RowReferences';
 import UpdateBar from './UpdateBar';
-import UnitLaunch from './units/UnitLaunch';
 import UnitRuns from './units/UnitRuns';
-import { loadSavedUnit, localBinding, repositoryContexts, sessionContext, whoRuns, type Binding, type SavedUnit } from './units/runtime';
+import { loadSavedUnit, localBinding, repositoryContexts, roleGaps, sessionContext, unitRuntime, whoRuns, type Binding, type SavedUnit } from './units/runtime';
 import { UpdateRun } from './UpdateRun';
 import { isUpdateInstall, sessionResolver, branchRequest, keptWorktreeNote, heldCheckoutNote, agentProfileLabel, agentProfileTitle, canRestart, clearableHold, directorySections, ENDED_ROW_GRACE_MS, endedExecutor, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, AGENTS_CHECKED, harnessApi, LEGACY_SERVICE_HINT, SESSIONS_MOVED, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type AgentCheck, type HarnessStatus, type OnBranch, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
 import { useStore } from '../store';
@@ -197,8 +196,10 @@ interface LiveSessionRowProps {
 
 /** How long a confirmed lead may take to reach the list and still be shown in the pane that asked */
 const LEAD_WAIT_MS = 10_000;
-/** The unit dialog: the form, a project's runs, or the wait for the binding the service holds for them */
-type UnitDialog = { view: 'launch'; folder: string; pane: string } | { view: 'runs'; binding: Binding; run?: string } | { view: 'wait' };
+/** The unit dialog: a project's runs, or the wait for the binding the service holds for them */
+type UnitDialog = { view: 'runs'; binding: Binding; run?: string } | { view: 'wait' };
+/** What a unit's lead does first, for the menus: a start asks nothing more (MCR-676) */
+const UNIT_START = 'Starts the lead in this folder at once. It says how the unit works and asks you for the task. Local branch only: nothing is pushed or merged.';
 /** A unit member's seat as a row says it: the member that leads is the lead */
 const unitSeat = (member: string | undefined) => !member ? 'member' : member === 'supervisor' ? 'lead' : member;
 
@@ -456,7 +457,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
   const [copied, setCopied] = useState(false);
   const [referenced, setReferenced] = useState('');
   const [newAgentOpen, setNewAgentOpen] = useState(false);
-  // Units (MCR-670): Live starts a saved unit and shows its runs. Off, no choice is drawn and no Units command is sent
+  // Units (MCR-670, MCR-676): Live starts a saved unit's lead as it starts a session, and shows its runs. Off, no choice is drawn and no Units command is sent
   const unitsOn = useFeature(FEATURE.workUnits);
   /** A unit asked from a folder's + or a member's row, in a dialog of its own: whatever a plugin draws for New agent */
   const [unit, setUnit] = useState<UnitDialog | null>(null);
@@ -468,7 +469,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
   /** The pane the New agent dialog was asked from */
   const unitPane = useRef('');
   useEffect(() => { if (newAgentOpen) { setAsUnit(false); unitPane.current = focusedPane; } }, [newAgentOpen]); // eslint-disable-line react-hooks/exhaustive-deps
-  /** The saved unit as the menus name it; the form reads it again at each opening */
+  /** The saved unit as the menus name it; a start reads it again */
   const [savedUnit, setSavedUnit] = useState<SavedUnit>();
   useEffect(() => {
     if (!unitsOn || !active) return;
@@ -478,8 +479,13 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
   }, [unitsOn, active]);
   /** A lead whose start was confirmed, to show in the pane that asked once the list holds it */
   const [lead, setLead] = useState<{ session: string; pane: string } | null>(null);
-  /** What a unit's start said when it failed with its form closed. Kept apart from `error`, which the next list read clears */
+  /** Why a unit's start or a member's launch failed. Kept apart from `error`, which the next list read clears */
   const [unitFailures, setUnitFailures] = useState<string[]>([]);
+  /** The folders a unit's start is on its way for: a second click there sends nothing. Read at the click, not at the render */
+  const unitStarts = useRef(new Set<string>());
+  const [unitsStarting, setUnitsStarting] = useState<string[]>([]);
+  const unitsLive = useRef(unitsOn);
+  unitsLive.current = unitsOn;
   // Turned off, nothing of a unit stays behind to come back when it is turned on again
   useEffect(() => { if (!unitsOn) { showUnit(null); setLead(null); setAsUnit(false); } }, [unitsOn]); // eslint-disable-line react-hooks/exhaustive-deps
   // Each New agent dialog starts with it on: turning it off is for the one session
@@ -770,24 +776,62 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
         : status.legacyService ? `The running harness service is from an earlier build and starts no unit with this one. ${LEGACY_SERVICE_HINT}`
           : agent && !lookingForAgents && !startable.some(p => p.id === agent) ? `${agentLabel(agent)} is not installed: the ${agentProgram(agent)} command was not found. Install it, then check the project again. No other agent is started in its place.`
             : '';
-  /** A unit's start, confirmed by the service with the lead's session. The task stays in the form: no plugin is told of it */
+  /** A unit's start, confirmed by the service with the lead's session: no plugin is told of it. `current` is false once Units was turned off meanwhile */
   const unitStarted = (session: string, current: boolean, pane: string) => {
     void refresh();
     loadResumable();
     if (!current) return;
-    showUnit(null); closeNewAgent();
+    showUnit(null);
     setLead({ session, pane });
   };
-  /** A start that failed after its form was closed: said until it is dismissed, and the list is read for what it left */
+  /** A start or a launch that failed with nothing left open to say so: said until it is dismissed, and the list is read for what it left */
   const unitUnconfirmed = (message: string) => { setUnitFailures(all => all.includes(message) ? all : [...all, message]); void refresh(); loadResumable(); };
+  /**
+   * One click starts the saved unit's lead in a folder, as a session starts (owner, 20 Dec 2026, MCR-676): no form,
+   * no task, no opt-in and nothing asked. The lead says how the unit works and asks for the task in its own terminal.
+   * What stops a start is said in Live with the folder: nothing else shows that the click was taken.
+   */
+  const startUnit = async (folder: string, pane: string) => {
+    if (!folder || unitStarts.current.has(folder)) return;
+    unitStarts.current.add(folder);
+    setUnitsStarting([...unitStarts.current]);
+    const where = tildePath(folder, home);
+    const stopped = (why: string) => unitUnconfirmed(incident('units.project.failed', `No unit started in ${where}. ${why}`));
+    try {
+      // The revision saved now: never what the menu read earlier, or what an editor holds unsaved
+      const saved = await loadSavedUnit();
+      if (unitsLive.current) setSavedUnit(saved);
+      const why = unitUnavailable(saved.agent);
+      if (why) { stopped(why); return; }
+      const gaps = roleGaps(saved);
+      if (gaps.length) { stopped(`This installation lacks roles the unit needs: ${gaps.join('; ')}`); return; }
+      // From the branch the folder is on, as a session starts where the folder is; on a detached head, from the base its last local run used
+      const known = await repositoryContexts(folder).catch(() => undefined);
+      const binding = localBinding(folder, known?.branch ?? known?.contexts[0]?.base);
+      const checked = await unitRuntime({ action: 'status', binding, revision: saved.revision });
+      if (!('digest' in checked)) { stopped('Its Units history waits for a verified restore: open Unit runs from this folder\'s + to restore it.'); return; }
+      if (checked.blockers.length) { stopped(checked.blockers.join(' ')); return; }
+      let started;
+      try { started = await unitRuntime({ action: 'start', binding, revision: saved.revision, digest: checked.digest }); }
+      // A start that failed may have left a launch to check: nothing here sends it again
+      catch (reason) { unitUnconfirmed(incident('units.project.failed', `Starting the unit in ${where} failed. ${err(reason)} Nothing is started twice: open Unit runs from this folder's + to check for a launch.`)); return; }
+      const lead = 'started' in started ? started.started : undefined;
+      if (lead) unitStarted(lead.session, unitsLive.current, pane);
+      else unitUnconfirmed(`The unit started in ${where}, and this service did not name the lead's session: open Unit runs from this folder's + to find it.`);
+    } catch (reason) { stopped(err(reason)); }
+    finally {
+      unitStarts.current.delete(folder);
+      setUnitsStarting([...unitStarts.current]);
+    }
+  };
   const listsSession = (session: string) => hosted.some(h => h.id === session);
   const openUnitSession = (session: string) => { showUnit(null); closeNewAgent(); select(session); };
-  /** A folder's runs. The base is the one its last local run used, where the service has one: the dialog checks either */
+  /** A folder's runs. The base is the one its last local run used, where the service has one, else the branch the folder is on: the dialog checks either */
   const openUnitRuns = async (folder: string) => {
     showUnit({ view: 'wait' });
     const at = unitAsk.current;
-    const known = await repositoryContexts(folder).then(all => all[0], () => undefined);
-    if (at === unitAsk.current) showUnit({ view: 'runs', binding: localBinding(folder, known?.base) });
+    const known = await repositoryContexts(folder).catch(() => undefined);
+    if (at === unitAsk.current) showUnit({ view: 'runs', binding: localBinding(folder, known?.contexts[0]?.base ?? known?.branch) });
   };
   /** A member's run, asked with the binding the service recorded for it: the row's own mark and folder decide nothing */
   const viewUnitRun = async (h: Hosted) => {
@@ -1473,12 +1517,14 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
   /** A branch of its own is offered for a new session of an agent (the service gives a terminal no worktree), with the managed worktrees of roles and supervision (MCR-233) */
   const branchOffered = supervisionOn && !selectedResume && !!knownAgents().find(a => a.id === profile)?.isAgent;
   const branchAsked = branchOffered && onBranch;
-  /** The New agent dialog shows the unit's form in place of the session's controls */
+  /** The New agent dialog starts the unit in place of a session: the session's controls are not shown */
   const unitChosen = unitsOn && asUnit && !selectedResume;
   const defaultNewAgent = () => (
     <Dialog open={newAgentOpen} onClose={closeNewAgent} title="New agent" size="lg" footerLayout="spread" footer={<>
       <Button variant="ghost" size="sm" onClick={closeNewAgent}>Cancel</Button>
-      {/* A unit has one action at a time, in its own form: this button starts sessions only */}
+      {/* The pane is the one the dialog was asked from: the dialog is closed at the click, as the start needs nothing more */}
+      {unitChosen && <Button variant="primary" size="sm" icon={<Play size={12}/>} disabled={!cwd || !!unitUnavailable(savedUnit?.agent) || unitsStarting.includes(cwd)} title={UNIT_START}
+        onClick={() => { const pane = unitPane.current; closeNewAgent(); void startUnit(cwd, pane); }}>Start {savedUnit?.label ?? 'Feature delivery'}</Button>}
       {!unitChosen && <Button variant="primary" size="sm" icon={<Play size={12}/>} disabled={!status || (!selectedResume && !startable.some(p => p.id === profile)) || (!cwd && !selectedResume) || starting || (branchAsked && !branch.trim())} onClick={() => void start(profile, cwd, selectedResume?.id ?? '', 'app', true, plansFirst ? planFirst : undefined, undefined, undefined, branchAsked ? branchRequest(branch, branchBase) : undefined)}>
         {starting ? 'Starting…' : selectedResume ? `Resume ${agentShort(selectedResume.agent)}` : `Start ${(status?.profiles ?? []).find(p => p.id === profile)?.label ?? profile}`}
       </Button>}
@@ -1555,8 +1601,8 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
           </div>
         </div>
         {unitChosen && <div className="hs-modal-sec">
-          <UnitLaunch folder={cwd} home={home} unavailable={unitUnavailable} isLive={listsSession} onOpenSession={openUnitSession} onLaunched={() => void refresh()}
-            onStarted={(session, current) => unitStarted(session, current, unitPane.current)} onUnconfirmed={unitUnconfirmed}/>
+          <p className="hs-modal-hint">{savedUnit ? whoRuns(savedUnit) : 'Claude lead, engineers and independent review'}. {UNIT_START}</p>
+          {unitUnavailable(savedUnit?.agent) && <p className="hs-modal-hint" role="status">{unitUnavailable(savedUnit?.agent)}</p>}
         </div>}
         {!selectedResume && !unitChosen && <div className="hs-modal-sec">
           <div className="hs-modal-label">Harness</div>
@@ -1666,10 +1712,10 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
                   // Only while their agent is installed (MCR-406)
                   ...(status?.agentProfiles ?? []).filter(p => startable.some(s => s.id === p.adapter)).map(p => ({ label: agentProfileLabel(p), title: agentProfileTitle(p), icon: <AgentMark profile={p.adapter} size={13}/>, run: () => void start(p.id, d.path) })),
                   ...(lookingForAgents ? [{ label: 'Looking for agents…', icon: <Search size={13}/>, run: () => {}, disabled: true }] : []),
-                  // A saved unit (MCR-670): choosing it opens the form for this folder and starts nothing. Its runs need no agent installed
+                  // A saved unit (MCR-676): choosing it starts its lead in this folder, as an agent above starts a session. Its runs need no agent installed
                   ...(unitsOn ? [
-                    { group: 'Units', label: `${savedUnit?.label ?? 'Feature delivery'}…`, detail: savedUnit ? whoRuns(savedUnit) : 'Claude lead, engineers and independent review', icon: <Users size={13}/>, run: () => showUnit({ view: 'launch', folder: d.path, pane: focusedPane }) },
-                    { label: 'Unit runs…', title: 'Runs, recovery and this project\'s opt-in', icon: <ListChecks size={13}/>, run: () => void openUnitRuns(d.path) },
+                    { group: 'Units', label: savedUnit?.label ?? 'Feature delivery', detail: savedUnit ? whoRuns(savedUnit) : 'Claude lead, engineers and independent review', title: UNIT_START, icon: <Users size={13}/>, disabled: unitsStarting.includes(d.path), run: () => void startUnit(d.path, focusedPane) },
+                    { label: 'Unit runs…', title: 'This folder\'s runs and their recovery', icon: <ListChecks size={13}/>, run: () => void openUnitRuns(d.path) },
                   ] : []),
                 ]}/>
               {onSearch && <button type="button" className="hs-dir-start" title={`Search the history of ${name}`} aria-label={`Search the history of ${d.path}`} onClick={() => onSearch(d.path)}><Search size={12}/></button>}
@@ -1769,13 +1815,10 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
 
   return <div className="hs-live">
     {newAgentOverride ? newAgentOverride({ open: newAgentOpen, onClose: closeNewAgent, controller, defaultRender: defaultNewAgent }) : defaultNewAgent()}
-    {/* A unit from a folder's + or a member's row: this dialog is the app's own, whatever draws New agent */}
-    {unitsOn && unit && <Dialog open onClose={() => showUnit(null)} title={unit.view === 'launch' ? 'Start a unit' : 'Unit runs'} size="lg"
+    {/* A unit's runs from a folder's + or a member's row: this dialog is the app's own, whatever draws New agent */}
+    {unitsOn && unit && <Dialog open onClose={() => showUnit(null)} title="Unit runs" size="lg"
       footer={<Button variant="ghost" size="sm" onClick={() => showUnit(null)}>Close</Button>}>
       {unit.view === 'wait' ? <p role="status">Asking the service for these runs…</p>
-        : unit.view === 'launch'
-        ? <UnitLaunch folder={unit.folder} home={home} unavailable={unitUnavailable} isLive={listsSession} onOpenSession={openUnitSession} onLaunched={() => void refresh()}
-          onStarted={(session, current) => unitStarted(session, current, unit.pane)} onUnconfirmed={unitUnconfirmed}/>
         : <UnitRuns key={`${unit.binding.project}\n${unit.binding.repository}\n${unit.run ?? ''}`} binding={unit.binding} run={unit.run} home={home} unavailable={unitUnavailable} isLive={listsSession} onOpenSession={openUnitSession} onLaunched={() => void refresh()} onUnconfirmed={unitUnconfirmed}/>}
     </Dialog>}
     {tools}

@@ -383,14 +383,27 @@ fn service(req: Value) -> Result<Value, String> {
     harness::call(&config_dir()?, with_window_generation(req))
 }
 
-/// A unit's repository is a canonical folder the person opened: a path the page suggests or
-/// a person types grants nothing, and a subfolder's grant does not reach its parent.
-fn unit_repository(access: &AccessState, repository: &str) -> Result<(), String> {
+/// Where New agent starts a session: a folder the person opened, the home folder, or one an agent worked in
+fn starts_sessions(access: &AccessState, sessions: &SessionState, dir: &std::path::Path) -> bool {
+    let home = dirs::home_dir().and_then(|h| dunce::canonicalize(h).ok());
+    access.may_list(dir) || home.as_deref() == Some(dir) || sessions.index.lock().map(|i| i.knows_directory(dir)).unwrap_or(false)
+}
+
+const UNIT_FOLDER: &str = "Start a unit in a folder you opened, your home folder, or a folder an agent worked in";
+
+/// A unit's repository, by its canonical name only. A Local unit starts where a session does
+/// (`local` is that rule; owner, 20 Dec 2026, MCR-676). A Work project's is a folder the person
+/// opened: a path the page suggests or a person types grants nothing, and a subfolder's grant
+/// does not reach its parent.
+fn unit_repository(access: &AccessState, repository: &str, local: Option<&dyn Fn(&std::path::Path) -> bool>) -> Result<(), String> {
     let dir = dunce::canonicalize(repository).map_err(|e| e.to_string())?;
-    if dir.to_str() != Some(repository) || !dir.is_dir() || !access.may_list(&dir) {
-        return Err("Choose the repository with the folder picker".into());
+    let named = dir.to_str() == Some(repository) && dir.is_dir();
+    match local {
+        Some(starts) if named && starts(&dir) => Ok(()),
+        Some(_) => Err(UNIT_FOLDER.into()),
+        None if named && access.may_list(&dir) => Ok(()),
+        None => Err("Choose the repository with the folder picker".into()),
     }
-    Ok(())
 }
 
 /// Why `repository` cannot hold a unit's checkouts, asked of Git before the opt-in and not
@@ -404,18 +417,34 @@ fn unit_root(repository: &str) -> Option<String> {
     }
 }
 
+/// The branch `repository`'s checkout is on: the base a one-click Local start takes (MCR-676).
+/// None on a detached head, outside Git, or for a name the service takes for no base.
+fn unit_branch(git: &dyn crate::changes::Git, repository: &str) -> Option<String> {
+    let args = ["symbolic-ref", "--quiet", "--short", "HEAD"].map(String::from);
+    let out = git.run(std::path::Path::new(repository), &args, 512).ok()??;
+    let name = String::from_utf8(out.stdout).ok()?;
+    let name = name.trim();
+    let plain = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b));
+    (plain && !out.truncated).then(|| name.to_string())
+}
+
 /// No general create fields cross this boundary. The service builds the
 /// launch from its own role selection, run record and checked definition.
 #[tauri::command]
-pub async fn unit_runtime(app: tauri::AppHandle, request: Value, access: State<'_, AccessState>) -> Result<Value, String> {
+pub async fn unit_runtime(app: tauri::AppHandle, request: Value, access: State<'_, AccessState>, sessions: State<'_, SessionState>) -> Result<Value, String> {
     let checked = harness::unit_runtime::Request::parse(request.clone())?;
-    unit_repository(&access, &checked.repository)?;
+    let as_session = |dir: &std::path::Path| starts_sessions(&access, &sessions, dir);
+    unit_repository(&access, &checked.repository, checked.local.then_some(&as_session))?;
     blocking(move || {
         let config = config_dir()?;
         if !crate::features::on(&config, None, crate::features::WORK_UNITS) || runner::consent(&config) != Some(true) {
             return Err("Enable Agent Units and background processes first".into());
         }
         let root = if checked.prepares() { unit_root(&checked.repository) } else { None };
+        // A Local start is asked nothing (MCR-676): what would refuse its question refuses the start
+        if let (true, Some(why)) = (checked.unasked_start(), &root) {
+            return Err(why.clone());
+        }
         if let Some(mut message) = checked.question() {
             // Refused before the question: a confirmation is never asked for a step that cannot follow
             if let Some(why) = &root {
@@ -445,19 +474,25 @@ pub async fn unit_runtime(app: tauri::AppHandle, request: Value, access: State<'
 /// local ones. The service answers from its own records. A repository named here is checked
 /// as `unit_runtime` checks it; a session's answer grants no folder, the status request does that check.
 #[tauri::command]
-pub async fn unit_context(session: Option<String>, repository: Option<String>, access: State<'_, AccessState>) -> Result<Value, String> {
+pub async fn unit_context(session: Option<String>, repository: Option<String>, access: State<'_, AccessState>, sessions: State<'_, SessionState>) -> Result<Value, String> {
     if let Some(repository) = &repository {
-        unit_repository(&access, repository)?;
+        // Only local bindings are asked for by repository
+        unit_repository(&access, repository, Some(&|dir| starts_sessions(&access, &sessions, dir)))?;
     }
     blocking(move || {
         let config = config_dir()?;
         if !crate::features::on(&config, None, crate::features::WORK_UNITS) || runner::consent(&config) != Some(true) {
             return Err("Enable Agent Units and background processes first".into());
         }
-        service(match session {
-            Some(session) => json!({"op":"unit_context","session":session}),
-            None => json!({"op":"unit_context","repository":repository}),
-        })
+        let Some(repository) = repository else {
+            return service(json!({"op":"unit_context","session":session}));
+        };
+        let mut out = service(json!({"op":"unit_context","repository":repository}))?;
+        // Read here, from the folder checked above: the page names no base of its own for a first run
+        if let Some(branch) = unit_branch(&crate::changes::SharedGit::started(), &repository) {
+            out["branch"] = json!(branch);
+        }
+        Ok(out)
     })
     .await
 }
@@ -1401,11 +1436,7 @@ pub async fn harness_ask_in_session(
             if !dir.is_dir() {
                 return Err(format!("Not a folder: {cwd}"));
             }
-            let home = dirs::home_dir().and_then(|h| dunce::canonicalize(h).ok());
-            let known = access.may_list(&dir)
-                || home.as_deref() == Some(dir.as_path())
-                || sessions.index.lock().map(|i| i.knows_directory(&dir)).unwrap_or(false);
-            if !known {
+            if !starts_sessions(&access, &sessions, &dir) {
                 return Err("Start sessions in a folder you opened, your home folder, or a folder an agent worked in".into());
             }
             Some(dir)
@@ -1604,11 +1635,7 @@ pub async fn harness_spawn(
     if !dir.is_dir() {
         return Err(format!("Not a folder: {cwd}"));
     }
-    let home = dirs::home_dir().and_then(|h| dunce::canonicalize(h).ok());
-    let known = access.may_list(&dir)
-        || home.as_deref() == Some(dir.as_path())
-        || sessions.index.lock().map(|i| i.knows_directory(&dir)).unwrap_or(false);
-    if !known {
+    if !starts_sessions(&access, &sessions, &dir) {
         return Err("Start sessions in a folder you opened, your home folder, or a folder an agent worked in".into());
     }
     let mut create = json!({"op": "create", "profile": profile, "cwd": dir.display().to_string(), "cols": cols, "rows": rows, "supervisor": supervisor, "role": if supervisor.is_some() { "executor" } else { "" }, "install": install});
@@ -2483,8 +2510,9 @@ mod tests {
         }
     }
 
-    /// MCR-670: a unit's repository is one the person opened. A typed or suggested path grants
+    /// MCR-670: a Work project's repository is one the person opened. A typed or suggested path grants
     /// nothing, a subfolder's grant does not reach its parent, and only the canonical path is taken.
+    /// MCR-676: a Local unit's is a folder a session may start in, by its canonical name.
     #[test]
     fn a_units_repository_needs_the_folders_own_grant() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2494,7 +2522,14 @@ mod tests {
         std::fs::create_dir_all(&inside).unwrap();
         std::fs::create_dir_all(&other).unwrap();
         let access = crate::AccessState { access: Default::default(), file: None };
-        let asked = |folder: &std::path::Path| unit_repository(&access, folder.to_str().unwrap());
+        let asked = |folder: &std::path::Path| unit_repository(&access, folder.to_str().unwrap(), None);
+        // Local: the rule of New agent decides, for the folder as it is named and no other
+        let worked = |folder: &std::path::Path| folder == other;
+        let local = |folder: &std::path::Path| unit_repository(&access, folder.to_str().unwrap(), Some(&worked));
+        assert!(local(&other).is_ok());
+        assert_eq!(local(&repo).unwrap_err(), UNIT_FOLDER);
+        assert_eq!(local(&other.join("..").join("other")).unwrap_err(), UNIT_FOLDER);
+        assert!(local(&dir.join("gone")).is_err());
         const PICK: &str = "Choose the repository with the folder picker";
         assert_eq!(asked(&repo).unwrap_err(), PICK);
         access.grant([&inside]);
@@ -2506,6 +2541,38 @@ mod tests {
         // Not as named: the same folder through `..`, or one that is gone
         assert_eq!(asked(&inside.join("..")).unwrap_err(), PICK);
         assert!(asked(&dir.join("gone")).is_err());
+    }
+
+    /// MCR-676: a first one-click run takes the branch the checkout is on, read by the app and
+    /// never named by the page; a name the service takes for no base, or none, gives none
+    #[test]
+    fn a_units_first_base_is_the_branch_the_checkout_is_on() {
+        struct Says(Result<Option<(&'static str, bool)>, String>);
+        impl crate::changes::Git for Says {
+            fn run(&self, _: &std::path::Path, args: &[String], _: usize) -> Result<Option<crate::changes::Out>, String> {
+                assert_eq!(args, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
+                self.0.clone().map(|said| said.map(|(text, truncated)| crate::changes::Out { stdout: text.as_bytes().to_vec(), truncated }))
+            }
+        }
+        let branch = |said| unit_branch(&Says(said), "/repo");
+        assert_eq!(branch(Ok(Some(("release/1.2_x-y\n", false)))).as_deref(), Some("release/1.2_x-y"));
+        // A detached head, a folder outside Git, Git that did not answer
+        assert_eq!(branch(Ok(None)), None);
+        assert_eq!(branch(Err("timed out".into())), None);
+        for odd in ["", "\n", "two words\n", "-f\nmain\n", "main;rm\n", "caf\u{e9}\n"] {
+            assert_eq!(branch(Ok(Some((odd, false)))), None, "{odd:?}");
+        }
+        assert_eq!(branch(Ok(Some(("main", true)))), None);
+        // As Git says it of a real checkout
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = dunce::canonicalize(tmp.path()).unwrap().join("repo");
+        crate::worktrees::tests::init(&repo);
+        let real = || unit_branch(&crate::changes::SharedGit::started(), repo.to_str().unwrap());
+        assert_eq!(real().as_deref(), Some("main"));
+        crate::worktrees::tests::git(&repo, &["checkout", "-q", "-b", "develop"]);
+        assert_eq!(real().as_deref(), Some("develop"));
+        crate::worktrees::tests::git(&repo, &["checkout", "-q", "--detach"]);
+        assert_eq!(real(), None);
     }
 
     /// MCR-246: the Connect dialog names exactly the address the service is

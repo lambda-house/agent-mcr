@@ -13351,8 +13351,8 @@ fn agent_tools() -> Value {
             "ref": {"type": "string", "description": "A pull request, run id, ticket or session id, if there is one"},
             "expect_hours": {"type": "number", "description": "When you expect it to be over, in hours from now (0.25 is a quarter of an hour)"},
         }), &["kind", "on", "expect_hours"], false),
-        tool("unit", "For a member of a Feature Delivery run only: the run's records. Each member's record is its own word, kept with its session; the harness checks none of it against git or GitHub. status: the pull request, heads, verdicts, findings and what is still open. Lead: engineer (start an engineer on its own unit branch), review (head only for a local run, head and pr for a published one: start an independent validator), followup (finding, issue: the issue filed for a P3 finding), check (head, pr: whether the records allow the merge, once you saw the pull request's CI green on the merge result of that head), merged (commit: the merge commit, after the merge). Engineer: ready (head: the build and the tests passed on this commit). Validator: verdict (verdict, findings, resolved), once.", json!({
-            "action": {"type": "string", "enum": ["status", "engineer", "ready", "review", "verdict", "followup", "check", "merged"]},
+        tool("unit", "For a member of a Feature Delivery run only: the run's records. Each member's record is its own word, kept with its session; the harness checks none of it against git or GitHub. status: the pull request, heads, verdicts, findings and what is still open. Lead: task (task: the operator's task in one line, once, for a local run that started without one), engineer (start an engineer on its own unit branch), review (head only for a local run, head and pr for a published one: start an independent validator), followup (finding, issue: the issue filed for a P3 finding), check (head, pr: whether the records allow the merge, once you saw the pull request's CI green on the merge result of that head), merged (commit: the merge commit, after the merge). Engineer: ready (head: the build and the tests passed on this commit). Validator: verdict (verdict, findings, resolved), once.", json!({
+            "action": {"type": "string", "enum": ["status", "task", "engineer", "ready", "review", "verdict", "followup", "check", "merged"]},
             "head": {"type": "string", "description": "ready, review, check: the full lowercase commit id"},
             "pr": {"type": "integer", "description": "review, check: the pull request's number"},
             "verdict": {"type": "string", "enum": ["approve", "request-changes", "reject"]},
@@ -13361,6 +13361,7 @@ fn agent_tools() -> Value {
             "finding": {"type": "string", "description": "followup: the finding's id"},
             "issue": {"type": "string", "description": "followup: the Jira key or Work item you filed"},
             "commit": {"type": "string", "description": "merged: the merge commit's full id"},
+            "task": {"type": "string", "description": "task: what the operator asked for, in one line, without secrets"},
         }), &["action"], false),
         tool("wait_clear", "Clear a wait of yours that is over.", json!({"wait": {"type": "string"}, "outcome": {"type": "string", "description": "How it ended, in a few words"}}), &["wait"], false),
         tool("wait_list", "Your open waits, and those of your executors.", json!({}), &[], true),

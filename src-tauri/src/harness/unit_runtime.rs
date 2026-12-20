@@ -16,7 +16,17 @@ use serde_json::{json, Value};
 use std::{collections::BTreeMap, path::Path, sync::Mutex};
 
 const LOCAL_LIMIT: &str = "Local task only. Read the operator's task with the unit tool, action status, field issue. Work in the assigned checkout. No Work memory, publishing, pull request, merge, release or deployment. Use only local tests. Report done after your final handoff. The lead reports the tested branch, commit and verdict and finishes last.";
+/// For a Local lead started without a task (MCR-676): it says how the unit works, asks the operator and records the answer
+const LOCAL_ASK: &str = " No task is recorded yet. First tell the operator in a few lines how this unit works: its members, what each does, how a review runs and what the unit never does. Then ask the operator for the task and record it in one line with the unit tool, action task, before you start an engineer.";
 const LOCAL_SCOPE: &str = "local-repository-v1";
+
+/// A Local task as the operator or the lead gives it: one short line of data, never a link or terminal input
+fn local_task(task: &str) -> Result<(), String> {
+    if task.trim().is_empty() || task.len() > 1024 || task.chars().any(char::is_control) || crate::secret_shape::looks_secret(task) {
+        return Err("Enter a short, single-line local task without secrets".into());
+    }
+    Ok(())
+}
 
 fn local_project(repo: &str) -> String {
     // The colon is not legal in a Work project name.
@@ -77,7 +87,7 @@ pub(crate) struct Request {
     action: Action,
     revision: String,
     #[serde(default)]
-    local: bool,
+    pub(crate) local: bool,
     project: String,
     pub(crate) repository: String,
     base: String,
@@ -132,6 +142,7 @@ impl Request {
             return Err(STALE.into());
         }
         if r.action == Action::Start {
+            // A Local unit may start with no task: its lead asks the operator for it (MCR-676)
             r.reference(r.issue.as_deref().unwrap_or_default())?;
         }
         if matches!(
@@ -163,11 +174,10 @@ impl Request {
 
     fn reference(&self, issue: &str) -> Result<String, String> {
         if self.local {
-            if issue.trim().is_empty() || issue.len() > 1024 || issue.chars().any(char::is_control)
-                || crate::secret_shape::looks_secret(issue) {
-                return Err("Enter a short, single-line local task without secrets".into());
-            }
             // The description is available as data in status, never a link or terminal input.
+            if !issue.is_empty() {
+                local_task(issue)?;
+            }
             return Ok("the local task".into());
         }
         let reference = if refs::jira_key_ok(issue) {
@@ -200,6 +210,11 @@ impl Request {
         matches!(self.action, Action::Status | Action::OptIn | Action::Approve | Action::Start)
     }
 
+    /// A launch `question` asks nothing for: what would refuse the question refuses this request
+    pub(crate) fn unasked_start(&self) -> bool {
+        self.local && self.action == Action::Start
+    }
+
     pub(crate) fn approving(&self) -> bool {
         self.action == Action::Approve
     }
@@ -207,12 +222,15 @@ impl Request {
     pub(crate) fn question(&self) -> Option<String> {
         let action = match self.action {
             Action::Status => return None,
+            // A Local unit starts as a session does, unasked: it holds no delivery rights (owner, 20 Dec 2026, MCR-676)
+            Action::Start if self.local => return None,
+            Action::Revoke if self.local => "Block this repository's Units history until it is restored from a verified backup. This does nothing while the history can be read".into(),
+            Action::Recover if self.local => "Restore the exact saved history for this repository from its local backup, keeping all runs and limits".into(),
             Action::OptIn => "Opt this project into Feature Delivery".to_string(),
             Action::Revoke => "Revoke approval for future launches and opt out. Members already running lose the unit tool and keep the rights they started with until you end them. If history cannot be read, block this project until verified recovery".into(),
             Action::Recover => "Restore the exact saved history for this project from its local backup, keeping all runs and limits. Leave the project opted out and require new approval".into(),
             Action::Approve if self.local => "Approve local tasks with a lead, engineers and independent review, without publishing or merging".into(),
             Action::Approve => "Approve the saved charter: Claude members that start each other, and a lead that pushes, opens the pull request and merges".into(),
-            Action::Start if self.local => format!("Start the Claude lead for this local task?\n\n{}", self.issue.as_deref()?),
             Action::Start => format!("Start the Claude lead for {}", self.issue.as_deref()?),
             Action::Engineer => format!("Start a Claude engineer for run {}", self.run_id.as_deref()?),
             Action::ReplaceLead => format!(
@@ -335,6 +353,7 @@ struct Plan {
     digest: String,
     blockers: Vec<String>,
     limitations: Vec<String>,
+    local: bool,
     roles: Roles,
     skills: Snapshot,
     unit: Definition,
@@ -442,6 +461,7 @@ fn plan(dir: &Path, r: &Request, unit: Definition, sign_in: &str) -> Result<Plan
         digest,
         blockers,
         limitations,
+        local: r.local,
         roles,
         skills,
         unit,
@@ -607,7 +627,7 @@ impl Journal<'_> {
                 return Ok(Opened::Ready(book));
             }
             if action != Action::Revoke {
-                return Err("Units history is missing or damaged. Revoke opt-in to block the project and recover from a verified backup.".into());
+                return Err("Units history is missing or damaged. Block the project and recover from a verified backup.".into());
             }
             self.vault
                 .set(&self.account, &format!("revoked:{hash}"))
@@ -655,8 +675,9 @@ impl Journal<'_> {
 }
 
 impl Book {
+    /// A Local unit needs no opt-in and no approval (owner, 20 Dec 2026, MCR-676): only what blocks a launch stops it
     fn approved(&self, p: &Plan) -> bool {
-        self.binding.is_some() && self.approved.as_ref() == Some(&p.digest) && p.blockers.is_empty()
+        (p.local || (self.binding.is_some() && self.approved.as_ref() == Some(&p.digest))) && p.blockers.is_empty()
     }
 
     fn in_scope(&self, e: &Record, r: &Request) -> bool {
@@ -1041,8 +1062,8 @@ impl Book {
         let mut previous = Vec::new();
         let (run_id, issue, member) = match r.action {
             Action::Start => {
-                let issue = r.issue.clone().ok_or("Missing issue")?;
-                if self.records.iter().any(|e| e.issue == issue) {
+                let issue = if r.local { r.issue.clone().unwrap_or_default() } else { r.issue.clone().ok_or("Missing issue")? };
+                if !issue.is_empty() && self.records.iter().any(|e| e.issue == issue) {
                     if r.local {
                         return Err("This repository already has a run for that task. Use its history or describe a new task.".into());
                     }
@@ -1060,6 +1081,9 @@ impl Book {
                     .rfind(|e| e.member == "supervisor")
                     .filter(|e| self.in_scope(e, r))
                     .ok_or("No lead for this project and run")?;
+                if lead.issue.is_empty() && matches!(r.action, Action::Engineer | Action::Validate) {
+                    return Err("No task is recorded for this run. The lead asks the operator and records it with the unit tool, action task.".into());
+                }
                 let active = |e: &Record| {
                     live.iter()
                         .any(|s| s["id"] == e.session && runner::Exit::deserialize(&s["exit"]).is_err())
@@ -1150,6 +1174,9 @@ impl Book {
             "Feature Delivery run {run_id}, {member}, only {reference}. Read the pinned role guide. {limit}{}",
             tool_guide(member, r.local)
         );
+        if member == "supervisor" && issue.is_empty() {
+            task.push_str(LOCAL_ASK);
+        }
         if r.action == Action::ReplaceLead {
             task.push_str(&format!(" Replacing lead {}. Review the earlier handoff and inspect existing engineer checkouts before assigning work.", r.target.as_deref().ok_or(STALE)?));
             for e in self.records.iter().filter(|e| {
@@ -1392,7 +1419,7 @@ impl Harness {
             .iter()
             .rfind(|e| e.session == me && e.run_id == run && e.member == member && e.confirmed && !e.closed)
             .ok_or(GONE)?;
-        let (charter, issue, seat_head) = (seat.digest.clone(), seat.issue.clone(), seat.head.clone());
+        let (charter, mut issue, seat_head) = (seat.digest.clone(), seat.issue.clone(), seat.head.clone());
         // A full record still takes the check and the merge, so that a run can end
         if !matches!(act, "status" | "check" | "merged") && book.full(&run) {
             return Err("This run's record is full. Escalate to the operator.".into());
@@ -1417,7 +1444,10 @@ impl Harness {
         let binding = digest(&serde_json::to_vec(&(&sign_in, r.binding())).map_err(|e| e.to_string())?);
         let (yaml, revision) = units::load_revision(&self.dir)?;
         let p = plan(&self.dir, &r, units::parse_pilot(&yaml)?, &sign_in)?;
-        if revision != r.revision || book.binding.as_ref() != Some(&binding) || !book.approved(&p) || charter != p.charter
+        if revision != r.revision
+            || (!local && book.binding.as_ref() != Some(&binding))
+            || !book.approved(&p)
+            || charter != p.charter
         {
             return Err(GONE.into());
         }
@@ -1455,6 +1485,23 @@ impl Harness {
         }
         let mut out = match (member.as_str(), act) {
             (_, "status") => json!({}),
+            // The task the operator gave a lead that started without one (MCR-676): recorded once, for every member of the run
+            ("supervisor", "task") => {
+                if !local || !issue.is_empty() {
+                    return Err("This run's task is recorded. Read it with action status.".into());
+                }
+                let task = args["task"].as_str().map(str::trim).ok_or("task: the operator's task, in one line")?;
+                local_task(task)?;
+                if book.records.iter().any(|e| e.issue == task) {
+                    return Err("This repository already has a run for that task. Ask the operator for a new task.".into());
+                }
+                for e in book.records.iter_mut().filter(|e| e.run_id == run) {
+                    e.issue = task.to_owned();
+                }
+                journal.save(&book)?;
+                issue = task.to_owned();
+                json!({"recorded":true})
+            }
             ("supervisor", "engineer") => {
                 let session = launch(&mut r, &mut book, Action::Engineer)?;
                 json!({"started":session,"branch":format!("unit-{session}")})
@@ -1578,10 +1625,14 @@ impl Harness {
             Opened::Recovery(response) => return Ok(response),
         };
         let binding = digest(&serde_json::to_vec(&(&sign_in, r.binding())).map_err(|e| e.to_string())?);
-        let opted = book.binding.as_ref() == Some(&binding);
+        // A Local project has no opt-in: its runs are its history, whatever was opted before (MCR-676)
+        let opted = local || book.binding.as_ref() == Some(&binding);
         self.check_unit_identity(&sign_in)?;
         // Withdrawal needs no valid preset, roles, approval or fresh preview.
         if r.action == Action::Revoke {
+            if local {
+                return Err("This repository's Units history can be read: there is nothing to block. End a unit's sessions in Live to stop it.".into());
+            }
             if !opted {
                 return Err("No matching opt-in under this sign-in".into());
             }
@@ -1640,6 +1691,9 @@ impl Harness {
                 journal.save(&book)?;
             }
             _ => {
+                if local && !p.blockers.is_empty() {
+                    return Err(format!("No unit member starts here yet. {}", p.blockers.join(". ")));
+                }
                 if !opted || !book.approved(&p) {
                     return Err("Approve this project and charter first".into());
                 }
@@ -1653,7 +1707,7 @@ impl Harness {
             }
         }
         self.check_unit_identity(&sign_in)?;
-        let opted = book.binding.as_ref() == Some(&binding);
+        let opted = local || book.binding.as_ref() == Some(&binding);
         let runs: Vec<_> = book.records.iter().filter(|e| opted && book.in_scope(e, &r)).collect();
         let mut blockers = p.blockers.clone();
         if opted && book.uncertain(&p) {
@@ -2379,9 +2433,80 @@ mod tests {
             assert!(argv.contains("'Bash(git push:*)' 'Bash(gh pr merge:*)'"));
             assert!(!argv.contains("mcp__mcr-memory"));
         }
+        // A Local project has no opt-in to withdraw (MCR-676): with a history that reads, nothing is blocked
         req["action"] = json!("revoke");
-        call(&req).unwrap();
-        assert!(unit(lead,json!({"action":"status"})).is_err());
+        assert!(call(&req).unwrap_err().contains("nothing to block"));
+        unit(lead, json!({"action":"status"})).unwrap();
+        super::super::tests::stop_test_runner(&dir, server);
+    }
+
+    // MCR-676: a Local unit starts as a session does, and its lead records the task the operator gives it
+    #[cfg(unix)]
+    #[test]
+    fn a_local_unit_starts_unasked_and_its_lead_records_the_task_once() {
+        use crate::runner::lock;
+        use std::sync::Arc;
+        let base = crate::ipc::test_socket_dir("localask");
+        std::fs::create_dir_all(&base).unwrap();
+        let temp = tempfile::tempdir_in(base).unwrap();
+        let dir = dunce::canonicalize(temp.path()).unwrap();
+        let repo = dir.join("track/repo");
+        crate::worktrees::tests::init(&repo);
+        runner::set_consent(&dir, true).unwrap();
+        std::fs::write(dir.join("features.json"), r#"{"preset":"alpha"}"#).unwrap();
+        let (spawned, server) = super::super::tests::recording_runner(
+            &dir,
+            Arc::new(Mutex::new(Vec::new())),
+            std::time::Duration::ZERO,
+            false,
+        );
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+
+        let mut req = request(&repo);
+        (req["local"], req["project"]) = (json!(true), json!(""));
+        req.as_object_mut().unwrap().remove("issue");
+        let call = |req: &Value| h.control(&json!({"op":"unit_runtime","request":req}));
+        // Nobody opted this repository in or approved a charter: the check says a unit may start
+        let status = call(&req).unwrap();
+        assert_eq!((&status["optedIn"], &status["approved"], &status["blockers"]), (&json!(true), &json!(true), &json!([])));
+        req["digest"] = status["digest"].clone();
+        req["action"] = json!("start");
+        // The app asks nothing for it, and a Work start is still asked
+        assert_eq!(Request::parse(req.clone()).unwrap().question(), None);
+        let mut work = request(&repo);
+        (work["action"], work["digest"], work["issue"]) = (json!("start"), status["digest"].clone(), json!("MCR-676"));
+        assert!(Request::parse(work).unwrap().question().unwrap().starts_with("Start the Claude lead for MCR-676"));
+        let started = call(&req).unwrap();
+        let lead = started["started"]["session"].as_str().unwrap().to_owned();
+        assert_eq!(started["runs"][0]["issue"], "");
+        assert!(lock(&spawned)[0]["argv"].to_string().contains("No task is recorded yet. First tell the operator"));
+        let unit = |who: &str, args: Value| h.agent_tool(who, "unit", &args);
+        assert_eq!(unit(&lead, json!({"action":"status"})).unwrap()["issue"], "");
+        // No engineer works on a task nobody recorded
+        assert!(unit(&lead, json!({"action":"engineer"})).unwrap_err().contains("No task is recorded"));
+        for bad in [json!({}), json!({"task":" "}), json!({"task":"two\nlines"}), json!({"task":"x".repeat(1025)})] {
+            let mut args = bad;
+            args["action"] = json!("task");
+            assert!(unit(&lead, args).is_err());
+        }
+        let task = "Correct addition and run the fixture tests";
+        assert_eq!(unit(&lead, json!({"action":"task","task":format!(" {task} ")})).unwrap()["issue"], task);
+        assert!(unit(&lead, json!({"action":"task","task":"Another task"})).unwrap_err().contains("is recorded"));
+        let made = unit(&lead, json!({"action":"engineer"})).unwrap();
+        let engineer = made["started"].as_str().unwrap().to_owned();
+        assert!(!lock(&spawned)[1]["argv"].to_string().contains("No task is recorded yet"));
+        assert_eq!(unit(&engineer, json!({"action":"status"})).unwrap()["issue"], task);
+        assert!(unit(&engineer, json!({"action":"task","task":"Mine"})).is_err());
+        // A second unit starts beside the first in the same repository, and its lead takes no task a run already has
+        let second = call(&req).unwrap();
+        let other = second["started"]["session"].as_str().unwrap().to_owned();
+        assert_ne!(other, lead);
+        assert!(unit(&other, json!({"action":"task","task":task})).unwrap_err().contains("already has a run"));
+        unit(&other, json!({"action":"task","task":"Rename the fixture"})).unwrap();
+        req["action"] = json!("status");
+        let issues: Vec<_> = call(&req).unwrap()["runs"].as_array().unwrap().iter().map(|e| e["issue"].clone()).collect();
+        assert_eq!(issues, [json!(task), json!(task), json!("Rename the fixture")]);
         super::super::tests::stop_test_runner(&dir, server);
     }
 
@@ -2474,18 +2599,19 @@ mod tests {
         assert_eq!(lock(&spawned).len(), 1);
         req["revision"] = json!(edited);
         req["action"] = json!("status");
+        // A local project has no approval to give again (MCR-676): the saved revision is the one that starts
         let later = call(&req).unwrap();
-        assert_eq!(later["approved"], false);
+        assert_eq!(later["approved"], true);
         assert_eq!(later["runs"][0]["session"], lead);
 
-        // Opted out: the binding is still found, and the status asked with it lists no run
+        // Nor an opt-in to take back: its readable history is not blocked, and its runs stay listed
         req["action"] = json!("revoke");
-        call(&req).unwrap();
+        assert!(call(&req).unwrap_err().contains("nothing to block"));
         assert_eq!(context(json!({"session":lead})).unwrap(), json!([seat]));
         req["action"] = json!("status");
-        let revoked = call(&req).unwrap();
-        assert_eq!(revoked["optedIn"], false);
-        assert_eq!(revoked["runs"], json!([]));
+        let kept = call(&req).unwrap();
+        assert_eq!(kept["optedIn"], true);
+        assert_eq!(kept["runs"][0]["session"], lead);
         // Without the experiment or the background consent nothing is answered
         std::fs::remove_file(dir.join("features.json")).unwrap();
         assert!(context(json!({"session":lead})).is_err());
