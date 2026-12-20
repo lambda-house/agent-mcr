@@ -1,5 +1,5 @@
 {
-  "about": "Reference links (MCR-455): one table for the Rust resolver (reference_links.rs) and the page's matcher (utils/terminalLinks.ts). `tokens`: a whole token and the address it opens, or null. `lines`: a line of terminal text and the stretches that are links there, in order (the page only). `folders`: whether a repository set for `folder` holds for a session in `cwd`, by path parts as Rust's `Path::starts_with` compares them; the page runs every row, Rust the rows of its own system (`os`).",
+  "about": "Reference links (MCR-455): one table for the Rust resolver (reference_links.rs) and the page's matcher (utils/terminalLinks.ts). `tokens`: a whole token and the address it opens, or null. `lines`: a line of terminal text and the stretches that are links there, in order (the page only). `folders`: whether a repository set for `folder` holds for a session in `cwd`, by path parts as Rust's `Path::starts_with` compares them; the page runs every row, Rust the rows of its own system (`os`). `conflicts` (MCR-675): settings whose every entry is right alone, and whether the service refuses them for naming one key or one folder twice; Settings → Links (utils/linkTable.ts) marks an error exactly there. A row with `os` has folders of that system.",
   "rules": {
     "github": {
       "jira": [{ "site": "https://teob.atlassian.net", "projects": ["MCR", "MEM"] }],
@@ -117,5 +117,26 @@
     { "os": "windows", "folder": "C:\\work\\app", "cwd": "C:\\Work\\App", "holds": false },
     { "os": "windows", "folder": "C:\\work\\app", "cwd": "\\\\?\\C:\\work\\app\\src", "holds": false },
     { "os": "windows", "folder": "C:\\work\\app", "cwd": "C:\\work\\app-old", "holds": false }
+  ],
+  "conflicts": [
+    { "settings": { "jira": [{ "site": "https://teob.atlassian.net", "projects": ["MCR", "MEM"] }, { "site": "https://jira.example.com/jira", "projects": ["OPS"] }], "repos": [] }, "refused": false },
+    { "settings": { "jira": [{ "site": "https://teob.atlassian.net", "projects": ["MCR"] }, { "site": "https://jira.example.com", "projects": ["OPS", "MCR"] }], "repos": [] }, "refused": true },
+    { "settings": { "jira": [{ "site": "https://teob.atlassian.net", "projects": ["MCR", "MEM", "MCR"] }], "repos": [] }, "refused": true },
+    { "settings": { "jira": [{ "site": "https://teob.atlassian.net", "projects": ["MCR"] }, { "site": "https://teob.atlassian.net/", "projects": ["MEM"] }], "repos": [] }, "refused": false },
+    { "settings": { "jira": [{ "site": "https://teob.atlassian.net", "projects": ["MCR"] }, { "site": "https://teob.atlassian.net/", "projects": ["MCR"] }], "repos": [] }, "refused": true },
+    { "os": "unix", "settings": { "jira": [], "repos": [{ "folder": "/work/a", "kind": "github", "url": "https://github.com/o/r" }, { "folder": "/work/a/", "kind": "github", "url": "https://github.com/o/other" }] }, "refused": true },
+    { "os": "unix", "settings": { "jira": [], "repos": [{ "folder": "/work/a", "kind": "github", "url": "https://github.com/o/r" }, { "folder": "/work/./a", "kind": "github", "url": "https://github.com/o/r" }] }, "refused": true },
+    { "os": "unix", "settings": { "jira": [], "repos": [{ "folder": "/work/a", "kind": "github", "url": "https://github.com/o/r" }, { "folder": "/work/a/b", "kind": "github", "url": "https://github.com/o/other" }] }, "refused": false },
+    { "os": "unix", "settings": { "jira": [], "repos": [{ "folder": "/work/a", "kind": "github", "url": "https://github.com/o/r" }, { "folder": "/work/a/b", "kind": "github", "url": "https://github.com/o/r" }] }, "refused": false },
+    { "os": "unix", "settings": { "jira": [], "repos": [{ "folder": "/work/a", "kind": "github", "url": "https://github.com/o/r" }, { "folder": "/work/A", "kind": "github", "url": "https://github.com/o/r" }] }, "refused": false },
+    { "os": "unix", "settings": { "jira": [], "repos": [{ "folder": "/work/a", "kind": "github", "url": "https://git.example.com/o/r" }, { "folder": "/work/b", "kind": "gitlab", "url": "https://git.example.com/o/r" }] }, "refused": false },
+    { "os": "unix", "settings": { "jira": [], "repos": [{ "folder": "/work/a", "kind": "github", "url": "https://github.com/o/r" }, { "folder": "/work/a-old", "kind": "github", "url": "https://github.com/o/r" }] }, "refused": false },
+    { "os": "windows", "settings": { "jira": [], "repos": [{ "folder": "C:\\work\\app", "kind": "github", "url": "https://github.com/o/r" }, { "folder": "C:\\work\\app\\", "kind": "github", "url": "https://github.com/o/r" }] }, "refused": true },
+    { "os": "windows", "settings": { "jira": [], "repos": [{ "folder": "C:\\work\\app", "kind": "github", "url": "https://github.com/o/r" }, { "folder": "C:/work/app", "kind": "github", "url": "https://github.com/o/r" }] }, "refused": true },
+    { "os": "windows", "settings": { "jira": [], "repos": [{ "folder": "C:\\work\\app", "kind": "github", "url": "https://github.com/o/r" }, { "folder": "C:\\work\\App", "kind": "github", "url": "https://github.com/o/r" }] }, "refused": false },
+    { "os": "windows", "settings": { "jira": [], "repos": [{ "folder": "C:\\work\\app", "kind": "github", "url": "https://github.com/o/r" }, { "folder": "C:\\work\\app\\src", "kind": "github", "url": "https://github.com/o/r" }] }, "refused": false },
+    { "os": "windows", "settings": { "jira": [], "repos": [{ "folder": "C:\\work\\app", "kind": "github", "url": "https://github.com/o/r" }, { "folder": "c:\\work\\app", "kind": "github", "url": "https://github.com/o/r" }] }, "refused": true },
+    { "os": "windows", "settings": { "jira": [], "repos": [{ "folder": "\\\\server\\share\\app", "kind": "github", "url": "https://github.com/o/r" }, { "folder": "\\\\server\\share\\app\\", "kind": "github", "url": "https://github.com/o/r" }] }, "refused": true },
+    { "os": "windows", "settings": { "jira": [], "repos": [{ "folder": "\\\\server\\share\\app", "kind": "github", "url": "https://github.com/o/r" }, { "folder": "\\\\server\\other\\app", "kind": "github", "url": "https://github.com/o/r" }] }, "refused": false }
   ]
 }

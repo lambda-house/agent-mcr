@@ -148,6 +148,20 @@ impl Settings {
             .map_err(|e| Unreadable::Invalid(format!("The links setting {FILE} is not valid ({e}): fix it, or save Settings → Links to replace it")))
     }
 
+    /// What a file that is not valid holds, when it reads as a setting of
+    /// no more than a setting's size: for Settings → Links to show and mend
+    /// entry by entry (MCR-675). Nothing links by it: `read` alone says what
+    /// is set
+    pub fn found(dir: &Path) -> Option<Self> {
+        let bytes = crate::features::read_capped(&dir.join(FILE), MAX_FILE).ok()??;
+        serde_json::from_slice::<Self>(&bytes).ok().filter(|s| {
+            s.jira.len() <= MAX_SITES
+                && s.repos.len() <= MAX_REPOS
+                && s.jira.iter().all(|j| j.site.len() <= MAX_URL && j.projects.len() <= MAX_PROJECTS && j.projects.iter().all(|key| key.len() <= MAX_URL))
+                && s.repos.iter().all(|r| r.folder.len() <= MAX_FOLDER && r.url.len() <= MAX_URL)
+        })
+    }
+
     /// As `inference::Settings::save`: whole, through a private temporary
     /// file of its own made new, renamed over the file; a file that cannot be
     /// read right before the rename is never replaced. No wall between
@@ -595,6 +609,33 @@ odd name\thttps://github.com/a/b (fetch)\n";
         }
     }
 
+    /// The shared conflicts (reference_cases.json): every entry is right alone, and
+    /// the setting is refused exactly where a key or a folder is named twice, which
+    /// is where Settings → Links marks an error; Rust runs the rows of its own system
+    #[test]
+    fn refuses_one_key_or_folder_named_twice_as_the_shared_table_says() {
+        let table: Value = serde_json::from_str(include_str!("reference_cases.json")).unwrap();
+        let os = if cfg!(windows) { "windows" } else { "unix" };
+        let rows: Vec<&Value> = table["conflicts"].as_array().unwrap().iter().filter(|r| r["os"].is_null() || r["os"] == os).collect();
+        assert!(rows.len() >= 9);
+        for row in rows {
+            let s: Settings = serde_json::from_value(row["settings"].clone()).unwrap();
+            for j in &s.jira {
+                let mut alone = j.clone();
+                alone.projects.dedup();
+                alone.projects.truncate(1);
+                assert_eq!(Settings { jira: vec![alone], repos: vec![] }.validate(), Ok(()), "{row}");
+            }
+            for r in &s.repos {
+                assert_eq!(Settings { jira: vec![], repos: vec![r.clone()] }.validate(), Ok(()), "{row}");
+            }
+            match s.validate() {
+                Ok(()) => assert_eq!(row["refused"], false, "{row}"),
+                Err(why) => assert!(row["refused"] == true && why.contains("named twice"), "{row}: {why}"),
+            }
+        }
+    }
+
     #[test]
     fn describes_the_forms_of_a_folder_with_what_each_opens() {
         let s = settings();
@@ -638,6 +679,16 @@ odd name\thttps://github.com/a/b (fetch)\n";
         std::fs::write(dir.path().join(FILE), b"broken").unwrap();
         assert!(matches!(Settings::read(dir.path()), Err(Unreadable::Invalid(e)) if e.contains("not valid")));
         assert!(Settings::present(dir.path()));
+        assert_eq!(Settings::found(dir.path()), None);
+        // A setting that reads and is refused is found as it is; one past a setting's size is not
+        let mut twice = s.clone();
+        twice.repos.push(twice.repos[0].clone());
+        std::fs::write(dir.path().join(FILE), serde_json::to_vec(&twice).unwrap()).unwrap();
+        assert!(matches!(Settings::read(dir.path()), Err(Unreadable::Invalid(e)) if e.contains("named twice")));
+        assert_eq!(Settings::found(dir.path()), Some(twice.clone()));
+        twice.repos = vec![twice.repos[0].clone(); MAX_REPOS + 1];
+        std::fs::write(dir.path().join(FILE), serde_json::to_vec(&twice).unwrap()).unwrap();
+        assert_eq!(Settings::found(dir.path()), None);
         // Saving replaces it; an empty setting is kept and is not "in use"
         Settings::default().save(dir.path()).unwrap();
         assert_eq!(Settings::load(dir.path()), Ok(Settings::default()));

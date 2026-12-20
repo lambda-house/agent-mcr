@@ -174,7 +174,7 @@ export function referenceMatcher(rules: ReferenceRules): ReferenceMatcher | null
  * on a Windows path (`C:` or `\\`) `\` as a separator and the drive's letter
  * in upper case
  */
-function components(path: string): string[] {
+export function components(path: string): string[] {
   let rest = /^(?:[A-Za-z]:|\\\\)/.test(path) ? path.replace(/\\/g, '/') : path;
   const parts: string[] = [];
   const drive = /^([A-Za-z]):/.exec(rest);

@@ -7,8 +7,13 @@ import { create } from 'zustand';
 import { HARNESS_PREFERENCES_CHANGED } from './harness';
 import { referenceFor, referenceMatcher, rulesFor, type ReferenceMatcher, type ReferenceRules, type ReferenceSettings, type RepoKind } from './terminalLinks';
 
-/** `error`: reference-links.json is there but not valid; `settings` is then empty, and a save replaces the file */
-export interface ReferenceRead { settings: ReferenceSettings; error?: string }
+/**
+ * `error`: reference-links.json is there but not valid; `settings` is then
+ * empty (nothing is a link), and a save replaces the file. `found`: what such
+ * a file holds when it reads as a setting, for Settings → Links to show and
+ * mend; never what a terminal links by
+ */
+export interface ReferenceRead { settings: ReferenceSettings; error?: string; found?: ReferenceSettings }
 /** A running session's folder and the project pages its git remotes name */
 export interface RemoteSuggestion { folder: string; remotes: { name: string; kind: RepoKind; url: string }[] }
 

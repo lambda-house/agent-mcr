@@ -82,6 +82,7 @@ Use a narrow split layout and both themes. Seed conversations with tool calls, l
 | A17 | Switch Conversation and Terminal using title controls (MCR-530). | Controls precede Changes, Memory and Profile. Terminal content and immediate keyboard input survive. |
 | A18 | Narrow both columns, hover the truncated name, open the menu and tab through the title. | Icons fit, tooltip shows the full name, menu stays anchored and focus is visible in both themes. |
 | A19 | In a disposable selected Claude or Codex transcript, append a complete message record under 256 bytes. Once indexed, replace its text in place with equal-length text and restore the modification time before polling (MCR-500). | Live resets the cursor and shows the new message once. Another poll without changes keeps the revision. |
+| A20 | In Settings → Links add a Jira site, a GitHub and a GitLab folder with Add a link, one from a running session (MCR-675). Type a key another site has and a folder already set. Edit a row, remove one and undo. With the app closed, write a file that names one key and one folder twice, then mend both from the page; once, mend the file in an editor before the last change. | The table shows by kind what an agent writes and what it opens, and a terminal links exactly those. The dialog names the conflict and offers the other entry. Escape closes the dialog only. The file's rows are shown marked, and links work once the last one is mended; a file changed in an editor is shown, not written over. Both themes, a narrow window. |
 
 ## B · Launch, review and cleanup
 
@@ -101,6 +102,7 @@ Use disposable executors. Record the effective review policy before each test. F
 | B10 | Repeat with bare Codex outside the automatic root. | The operator receives the prompt. |
 | B11 | Create Claude and Codex executors with distinct initial tasks (MCR-465). | Each task arrives exactly once after startup in its intended session. |
 | B12 | Repeat in a fresh folder that requires trust. | No input reaches the question. After the operator responds, delivery occurs once or the lead receives a refusal. |
+| B13 | In a disposable B8 store, compare a normal restart, runner replacement and resume from Past. Repeat with review fields omitted from the saved session, retaining the original mode text. | With checks passing, intact grants survive. Missing grants keep operator review on all three paths. Restart explains the missing grant without claiming who reviewed earlier turns. A fresh eligible conversation still gets automatic review. |
 
 ## C · Live prompts and unsent input
 
@@ -145,7 +147,7 @@ Run after other nondisruptive cases. Record active, cold and ended session IDs, 
 | E4 | Open compact Profile at minimum width in both themes. Toggle tool, server and session disclosure rows (MCR-557). | Whole rows respond, Usage stays inline, labels and values remain readable. |
 | E5 | Trigger a prompt, draft hold and report. Navigate Needs you by keyboard, VoiceOver and mouse, including an ended session (MCR-568). | Count matches rows. A choice is placed unsent. Escape restores focus. Ended reports remain until acknowledged. |
 | E6 | With operator-prepared Claude server fixtures compare configured and unlisted servers on fresh launch (MCR-25). | Only intended servers receive the configured access. Missing or unlisted servers gain no implicit grant. |
-| E7 | Observe Needs you during startup and after updates settle. Resize and click rows (MCR-568). | No false settled count. A first click on a stable row opens the intended session. |
+| E7 | Observe Needs you during startup and after updates settle. Resize and click rows (MCR-568). Check a prompt and a held line with multi-word session names and several status chips at narrow and full list widths. | Titles wrap at word boundaries without competing with chips. No false settled count. A first click on a stable row opens the intended session. |
 | E8 | Check Jira destinations from both cockpit and Needs you (MCR-25). | Configured issue URLs get normal confirmation with Cancel focused. Removing the site or using an unrelated repository restores the stronger warning. |
 | E9 | In a disposable Claude session create eight numbered text fixtures. Ask a background subagent to request `touch asked.txt` while the foreground reads all eight and ends its turn (MCR-539). | Waiting persists through parallel reads and Stop. No task, notice or Enter reaches the dialog. After operator refusal the marker is absent. Once the empty composer returns, accepted queued work resumes exactly once. |
 | E10 | Compare upgrade with previously saved portable roles against a fresh profile without a roles file. Compare role order and contents before and after a Settings save. Extend E8 to comment queries and other projects on the same site (MCR-25). | Saved roles survive. Record any reordering. Fresh defaults work. Issue links get normal confirmation. Boards, filters and project pages retain the stronger warning. |
