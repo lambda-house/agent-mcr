@@ -1,0 +1,164 @@
+import { describe, expect, it } from 'vitest';
+import type { Hosted } from '@agent-mcr/host';
+import {
+  GRID,
+  clampPan,
+  findFreeCell,
+  gridToPx,
+  hasCollision,
+  packRects,
+  pxToGrid,
+  routeEdges,
+  samplePolyline,
+  simplifyOrthogonal,
+  type Obstacle,
+  type PxRect,
+} from './gridGeometry';
+import { framesClash, placeNewCards, reportTraffic, sessionLinks, sessionTraffic, trafficSnapshot, visibleObstacles } from './gridModel';
+
+const card = (id: string, col: number, row: number, colSpan = 3, rowSpan = 2): Obstacle => ({ id, col, row, colSpan, rowSpan });
+const inside = (p: { x: number; y: number }, r: PxRect) =>
+  p.x > r.left + 0.5 && p.x < r.left + r.width - 0.5 && p.y > r.top + 0.5 && p.y < r.top + r.height - 0.5;
+
+describe('grid geometry', () => {
+  it('maps cells to pixels and back', () => {
+    const px = gridToPx(card('a', 2, 3));
+    expect(px).toEqual({ left: GRID.PAD + 2 * GRID.PITCH_X, top: GRID.TOP + 3 * GRID.PITCH_Y, width: 3 * GRID.CELL_W + 2 * GRID.GAP, height: 2 * GRID.CELL_H + GRID.GAP });
+    expect(pxToGrid(px.left, px.top)).toEqual({ col: 2, row: 3 });
+  });
+
+  it('finds the nearest free cell and packs rows around obstacles', () => {
+    const obstacles = [card('a', 0, 0)];
+    expect(hasCollision(card('b', 2, 1), obstacles)).toBe(true);
+    expect(hasCollision(card('b', 3, 0), obstacles)).toBe(false);
+    const free = findFreeCell(3, 2, obstacles, { col: 1, row: 0 });
+    expect(hasCollision({ ...free, colSpan: 3, rowSpan: 2 }, obstacles)).toBe(false);
+    expect(free).toEqual({ col: 3, row: 0 });
+    const packed = packRects([{ id: 'x', colSpan: 3, rowSpan: 1 }, { id: 'y', colSpan: 3, rowSpan: 1 }], obstacles, { col: 0, row: 0 }, 6);
+    expect(packed).toEqual({ x: { col: 3, row: 0 }, y: { col: 3, row: 1 } });
+  });
+
+  it('pins the pan to the content when it fits and limits it when it does not', () => {
+    const bounds = { minCol: 0, maxCol: 3, minRow: 0, maxRow: 2 };
+    expect(clampPan({ x: -500, y: 300 }, bounds, 1200, 800)).toEqual({ x: -0, y: -0 });
+    const wide = { minCol: 0, maxCol: 30, minRow: 0, maxRow: 2 };
+    expect(clampPan({ x: 100, y: 0 }, wide, 800, 800).x).toBe(-0);
+    expect(clampPan({ x: -99_999, y: 0 }, wide, 800, 800).x).toBe(800 - GRID.PAD * 2 - (30 * GRID.PITCH_X - GRID.GAP));
+  });
+
+  it('simplifies straight runs and samples along the length', () => {
+    const pts = simplifyOrthogonal([{ x: 0, y: 0 }, { x: 5, y: 0 }, { x: 10, y: 0 }, { x: 10, y: 10 }]);
+    expect(pts).toEqual([{ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 10, y: 10 }]);
+    expect(samplePolyline(pts, 0.5)).toEqual({ x: 10, y: 0 });
+    expect(samplePolyline(pts, 1)).toEqual({ x: 10, y: 10 });
+  });
+
+  it('routes an orthogonal link around a card that stands between its ends', () => {
+    const obstacles = [card('a', 0, 0), card('wall', 3, 0, 1, 2), card('b', 4, 0)];
+    const rects = Object.fromEntries(obstacles.map((o) => [o.id, gridToPx(o)]));
+    const routes = routeEdges([{ id: 'a>b', from: 'a', to: 'b' }], rects, obstacles);
+    const r = routes['a>b'];
+    expect(r).toBeDefined();
+    expect(r.start.x).toBe(rects.a.left + rects.a.width);
+    expect(r.end.x).toBe(rects.b.left);
+    for (let i = 0; i < r.points.length - 1; i += 1) {
+      const [p, q] = [r.points[i], r.points[i + 1]];
+      expect(p.x === q.x || p.y === q.y).toBe(true);
+      for (let k = 0.05; k < 1; k += 0.05) {
+        expect(inside({ x: p.x + (q.x - p.x) * k, y: p.y + (q.y - p.y) * k }, rects.wall)).toBe(false);
+      }
+    }
+    expect(r.d.startsWith(`M ${r.start.x} ${r.start.y}`)).toBe(true);
+  });
+
+  it('spreads two links leaving the same side over separate ports', () => {
+    const obstacles = [card('s', 0, 0), card('x', 4, 0), card('y', 4, 3)];
+    const rects = Object.fromEntries(obstacles.map((o) => [o.id, gridToPx(o)]));
+    const routes = routeEdges(
+      [
+        { id: 's>x', from: 's', to: 'x' },
+        { id: 's>y', from: 's', to: 'y' },
+      ],
+      rects,
+      obstacles,
+    );
+    expect(routes['s>x'].start).not.toEqual(routes['s>y'].start);
+  });
+});
+
+const hosted = (id: string, extra: Partial<Hosted> & { supervisor?: string } = {}): Hosted =>
+  ({ id, cwd: '/p', argv: [], started: 0, meta: {}, ...extra, harness: { supervisor: extra.supervisor ?? null } }) as unknown as Hosted;
+
+describe('grid model', () => {
+  it('places a project together and a new project in a band below, a cell apart', () => {
+    const nodes = [
+      { id: 'a1', project: '/a' },
+      { id: 'a2', project: '/a' },
+      { id: 'b1', project: '/b' },
+      { id: 'a3', project: '/a' },
+    ];
+    const layout = placeNewCards({ cards: {}, projects: {} }, nodes);
+    const obs = visibleObstacles(nodes, layout);
+    for (const o of obs) expect(hasCollision(o, obs.filter((x) => x.id !== o.id))).toBe(false);
+    const { a1, a2, a3, b1 } = layout.cards;
+    expect(a2.row).toBe(a1.row);
+    expect(b1.row).toBeGreaterThan(a1.row + a1.rowSpan);
+    // a3 joins its project and keeps a cell away from b's cards
+    expect(a3.row + a3.rowSpan).toBeLessThan(b1.row);
+    expect(placeNewCards(layout, nodes)).toBe(layout);
+  });
+
+  it('hides a collapsed project behind one tile', () => {
+    const nodes = [
+      { id: 'a1', project: '/a' },
+      { id: 'a2', project: '/a' },
+    ];
+    const layout = placeNewCards({ cards: {}, projects: { '/a': { collapsed: true, col: 0, row: 5 } } }, nodes);
+    expect(visibleObstacles(nodes, layout)).toEqual([{ id: 'proj:/a', col: 0, row: 5, colSpan: 4, rowSpan: 1 }]);
+  });
+
+  it('refuses a move that makes project frames cross', () => {
+    const nodes = [
+      { id: 'a1', project: '/a' },
+      { id: 'b1', project: '/b' },
+    ];
+    const ok = [card('a1', 0, 0), card('b1', 0, 3)];
+    expect(framesClash(nodes, ok, new Set(['/a']))).toBe(false);
+    // Right above b's frame its label row is taken
+    expect(framesClash(nodes, [card('a1', 0, 1), card('b1', 0, 3)], new Set(['/a']))).toBe(true);
+    // A tile counts as a frame too
+    expect(framesClash(nodes, [card('a1', 0, 0), { id: 'proj:/c', col: 2, row: 1, colSpan: 4, rowSpan: 1 }], new Set(['/a']))).toBe(true);
+  });
+
+  it('links supervisors to executors and peers once', () => {
+    const sessions = [
+      hosted('sup', { peers: ['ex'] }),
+      hosted('ex', { supervisor: 'sup', peers: ['sup', 'other'] }),
+      hosted('other', { peers: ['ex', 'gone'] }),
+    ];
+    expect(sessionLinks(sessions).map((l) => l.id)).toEqual(['exec:sup>ex', 'peer:ex|other']);
+  });
+
+  it('turns rising task and unread counts and new reports into traffic', () => {
+    const before = trafficSnapshot([hosted('sup'), hosted('ex', { supervisor: 'sup' }), hosted('p', { peers: ['q'] }), hosted('q')]);
+    const after = [
+      hosted('sup', { unread: 1, peers: ['ex', 'q'] }),
+      hosted('ex', { supervisor: 'sup', openTasks: 1, unread: 1 }),
+      hosted('p', { unread: 2, peers: ['q'] }),
+      hosted('q'),
+    ];
+    expect(sessionTraffic(before, after)).toEqual([
+      { from: null, to: 'sup', kind: 'message', text: 'message' },
+      { from: 'sup', to: 'ex', kind: 'task', text: 'task' },
+      { from: 'q', to: 'p', kind: 'message', text: 'message' },
+    ]);
+    const live = new Set(['sup', 'ex']);
+    const reports = [
+      { id: 'r1', session: 'ex', supervisor: 'sup', kind: 'done', text: 'Shipped the fix\nmore' },
+      { id: 'r2', session: 'ex', supervisor: 'sup', kind: 'plan', text: 'plan' },
+      { id: 'r3', session: 'ex', kind: 'needs_human', text: 'no supervisor' },
+      { id: 'r0', session: 'ex', supervisor: 'sup', kind: 'done', text: 'old' },
+    ];
+    expect(reportTraffic(reports, new Set(['r0']), live)).toEqual([{ from: 'ex', to: 'sup', kind: 'done', text: 'Shipped the fix' }]);
+  });
+});

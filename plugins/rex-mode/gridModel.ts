@@ -1,0 +1,209 @@
+import type { Hosted } from '@agent-mcr/host';
+import { TILE_SPAN, boundsOf, packRects, rectsOverlap, type Cell, type GridRect, type Obstacle } from './gridGeometry';
+
+/** Where a card sits; `full` is its size before it was made compact. */
+export interface CardPlace extends GridRect {
+  full?: { colSpan: number; rowSpan: number };
+}
+
+export interface ProjectPlace extends Cell {
+  collapsed: boolean;
+}
+
+/** What the person arranged on the grid, kept across hot swaps by session id and project root. */
+export interface GridLayout {
+  cards: Record<string, CardPlace>;
+  projects: Record<string, ProjectPlace>;
+}
+
+export interface GridNode {
+  id: string;
+  /** The project root the session works in */
+  project: string;
+}
+
+export type LinkKind = 'executor' | 'peer';
+
+export interface GridLink {
+  id: string;
+  from: string;
+  to: string;
+  kind: LinkKind;
+}
+
+export type MessageKind = 'task' | 'message' | 'done' | 'needs' | 'status';
+
+/** Something that went between sessions, as the host shows it; `from` is null when the sender is not known. */
+export interface TrafficEvent {
+  from: string | null;
+  to: string;
+  kind: MessageKind;
+  text: string;
+}
+
+/** The fields of a board report the grid reads. */
+export interface ReportLike {
+  id: string;
+  session: string;
+  kind: string;
+  text: string;
+  supervisor?: string;
+}
+
+export type TrafficSnapshot = Record<string, { unread: number; openTasks: number }>;
+
+export const CARD_SIZE = { colSpan: 3, rowSpan: 2 } as const;
+
+export const emptyLayout = (): GridLayout => ({ cards: {}, projects: {} });
+
+export const tileId = (project: string) => `proj:${project}`;
+
+/** Cards of open projects and the tiles of collapsed ones: what the grid draws and routes around. */
+export function visibleObstacles(nodes: GridNode[], layout: GridLayout): Obstacle[] {
+  const out: Obstacle[] = [];
+  const tiles = new Set<string>();
+  for (const n of nodes) {
+    const place = layout.projects[n.project];
+    if (place?.collapsed) {
+      if (!tiles.has(n.project)) {
+        tiles.add(n.project);
+        out.push({ id: tileId(n.project), col: place.col, row: place.row, colSpan: TILE_SPAN, rowSpan: 1 });
+      }
+      continue;
+    }
+    const card = layout.cards[n.id];
+    if (card) out.push({ id: n.id, col: card.col, row: card.row, colSpan: card.colSpan, rowSpan: card.rowSpan });
+  }
+  return out;
+}
+
+/**
+ * Gives every session without a place one: beside the other cards of its project, kept a cell
+ * away from other projects' frames, or in a new band below everything for a new project.
+ */
+export function placeNewCards(layout: GridLayout, nodes: GridNode[]): GridLayout {
+  if (nodes.every((n) => layout.cards[n.id])) return layout;
+  const cards = { ...layout.cards };
+  for (const n of nodes) {
+    if (cards[n.id]) continue;
+    const placed = nodes.filter((m) => cards[m.id]);
+    const obstacles: Obstacle[] = placed.map((m) => ({ id: m.id, ...cards[m.id] }));
+    for (const [project, place] of Object.entries(layout.projects)) {
+      if (place.collapsed) obstacles.push({ id: tileId(project), col: place.col, row: place.row, colSpan: TILE_SPAN, rowSpan: 1 });
+    }
+    const own = boundsOf(placed.filter((m) => m.project === n.project).map((m) => cards[m.id]));
+    let at: Cell;
+    if (own) {
+      const fences: Obstacle[] = [];
+      for (const project of new Set(placed.map((m) => m.project))) {
+        if (project === n.project) continue;
+        const b = boundsOf(placed.filter((m) => m.project === project).map((m) => cards[m.id]));
+        if (b) {
+          fences.push({
+            id: `fence:${project}`,
+            col: b.minCol - 1,
+            row: b.minRow - 1,
+            colSpan: b.maxCol - b.minCol + 2,
+            rowSpan: b.maxRow - b.minRow + 2,
+          });
+        }
+      }
+      const width = Math.max(9, own.maxCol - own.minCol);
+      at = packRects([{ id: n.id, ...CARD_SIZE }], [...obstacles, ...fences], { col: own.minCol, row: own.minRow }, width)[n.id];
+    } else {
+      const all = boundsOf(obstacles);
+      at = all ? { col: all.minCol, row: all.maxRow + 1 } : { col: 0, row: 0 };
+    }
+    cards[n.id] = { ...at, ...CARD_SIZE };
+  }
+  return { ...layout, cards };
+}
+
+/**
+ * Whether the frame of one of `projects` (its cards' bounds with the label row above them) would
+ * overlap another project's frame or tile: cards may not move where frames would cross.
+ */
+export function framesClash(nodes: GridNode[], rects: Obstacle[], projects: ReadonlySet<string>): boolean {
+  const byId = new Map(rects.map((r) => [r.id, r]));
+  const members = new Map<string, GridRect[]>();
+  for (const n of nodes) {
+    const r = byId.get(n.id);
+    if (r) members.set(n.project, [...(members.get(n.project) ?? []), r]);
+  }
+  const boxes: Array<{ project: string; box: GridRect }> = [];
+  for (const [project, rs] of members) {
+    const b = boundsOf(rs);
+    if (b) boxes.push({ project, box: { col: b.minCol, row: b.minRow - 1, colSpan: b.maxCol - b.minCol, rowSpan: b.maxRow - b.minRow + 1 } });
+  }
+  for (const r of rects) if (r.id.startsWith('proj:')) boxes.push({ project: r.id.slice(5), box: r });
+  return boxes.some(
+    (a) => projects.has(a.project) && boxes.some((b) => b.project !== a.project && rectsOverlap(a.box, b.box)),
+  );
+}
+
+const pairKey = (a: string, b: string) => (a < b ? `${a}|${b}` : `${b}|${a}`);
+
+/** Supervisor-to-executor lines, then a line between sessions that exchanged messages today. */
+export function sessionLinks(sessions: Hosted[]): GridLink[] {
+  const ids = new Set(sessions.map((s) => s.id));
+  const seen = new Set<string>();
+  const links: GridLink[] = [];
+  for (const h of sessions) {
+    const sup = h.harness?.supervisor;
+    if (!sup || sup === h.id || !ids.has(sup)) continue;
+    seen.add(pairKey(sup, h.id));
+    links.push({ id: `exec:${sup}>${h.id}`, from: sup, to: h.id, kind: 'executor' });
+  }
+  for (const h of sessions) {
+    for (const p of h.peers ?? []) {
+      if (p === h.id || !ids.has(p)) continue;
+      const key = pairKey(h.id, p);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const [from, to] = h.id < p ? [h.id, p] : [p, h.id];
+      links.push({ id: `peer:${key}`, from, to, kind: 'peer' });
+    }
+  }
+  return links;
+}
+
+export function trafficSnapshot(sessions: Hosted[]): TrafficSnapshot {
+  return Object.fromEntries(sessions.map((h) => [h.id, { unread: h.unread ?? 0, openTasks: h.openTasks ?? 0 }]));
+}
+
+/**
+ * What arrived since the last snapshot: a task from its supervisor when a session's open tasks
+ * rise, a message when its unread count rises (its sender only when it has exactly one live peer).
+ */
+export function sessionTraffic(prev: TrafficSnapshot, sessions: Hosted[]): TrafficEvent[] {
+  const ids = new Set(sessions.map((s) => s.id));
+  const events: TrafficEvent[] = [];
+  for (const h of sessions) {
+    const before = prev[h.id];
+    if (!before) continue;
+    const sup = h.harness?.supervisor;
+    if ((h.openTasks ?? 0) > before.openTasks && sup && ids.has(sup)) {
+      events.push({ from: sup, to: h.id, kind: 'task', text: 'task' });
+      continue;
+    }
+    if ((h.unread ?? 0) > before.unread) {
+      const peers = (h.peers ?? []).filter((p) => p !== h.id && ids.has(p));
+      events.push({ from: peers.length === 1 ? peers[0] : null, to: h.id, kind: 'message', text: 'message' });
+    }
+  }
+  return events;
+}
+
+const REPORT_KIND: Record<string, MessageKind | undefined> = { done: 'done', needs_human: 'needs', status: 'status' };
+
+/** New reports of an executor go to its supervisor; a plan, or one without a live supervisor, draws nothing. */
+export function reportTraffic(reports: ReportLike[], seen: ReadonlySet<string>, live: ReadonlySet<string>): TrafficEvent[] {
+  const events: TrafficEvent[] = [];
+  for (const r of reports) {
+    const kind = REPORT_KIND[r.kind];
+    if (seen.has(r.id) || !kind || !r.supervisor || !live.has(r.supervisor) || !live.has(r.session)) continue;
+    const line = r.text.split('\n')[0].trim();
+    events.push({ from: r.session, to: r.supervisor, kind, text: line.length > 48 ? `${line.slice(0, 47)}…` : line || r.kind });
+  }
+  return events;
+}
