@@ -830,6 +830,11 @@
   color: var(--text-muted);
 }
 
+/* The status region stays in the DOM while commands match; it takes no room then */
+.rex-palette-empty:empty {
+  display: none;
+}
+
 /* Closed agent windows: compact cards on the canvas, drawn like the Live list's agent rows */
 .rex-canvas-world .rex-agent-card {
   position: absolute;
