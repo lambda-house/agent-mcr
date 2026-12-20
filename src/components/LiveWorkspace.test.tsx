@@ -3480,11 +3480,12 @@ describe('a unit from + (MCR-670, MCR-676)', () => {
 
   it('on no branch opens the runs of the base the last local run used; a start that is answered leaves them open', async () => {
     const at = (base: string) => ({ local: true, project: '', repository: '/work/repo', base, localBuild: 'local', ciEnvironment: 'none' });
-    context = () => ({ contexts: [at('develop'), at('main'), at('develop')] });
+    context = () => ({ contexts: [at('develop'), at('main'), at('main'), at('develop')] });
     await show();
     await plus();
     await act(async () => item('Unit runs…')!.click()); await flush();
     expect(requests()).toEqual([expect.objectContaining({ action: 'status', base: 'develop' })]);
+    // Each base once, however many runs started from it
     expect([...document.querySelectorAll('.units-runs-bases button')].map(b => b.textContent)).toEqual(['main']);
     await act(async () => [...document.querySelectorAll('button')].find(b => b.textContent === 'Close')!.click());
     // A start is on its way when the runs are opened: its answer shows the lead and closes nothing
@@ -3497,9 +3498,19 @@ describe('a unit from + (MCR-670, MCR-676)', () => {
     await plus();
     await act(async () => item('Unit runs…')!.click()); await flush();
     expect(document.querySelector('.units-runs')).not.toBeNull();
+    const checks = () => requests().filter(r => r.action === 'status').length;
+    const before = checks();
+    const dialog = [...document.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === 'Check project')!;
+    dialog.focus();
     await act(async () => start.give(started)); await flush(); await flush();
+    await act(async () => { await new Promise(resolve => requestAnimationFrame(() => resolve(null))); }); await flush();
     expect(shown()).toEqual(['lead-1']);
     expect(document.querySelector('.units-runs')).not.toBeNull();
+    // The runs read before the start lack this lead: they are read again
+    expect(checks()).toBe(before + 1);
+    // The lead waits for the task it records once: what is typed into the dialog does not reach its terminal
+    expect(document.activeElement).not.toBe(host.querySelector('textarea[aria-label="keyboard of lead-1"]'));
+    expect(document.activeElement).toBe(dialog);
   });
 
   it('a plugin that draws New agent does not take the folder\'s unit away', async () => {

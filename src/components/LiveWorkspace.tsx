@@ -197,7 +197,7 @@ interface LiveSessionRowProps {
 /** How long a confirmed lead may take to reach the list and still be shown in the pane that asked */
 const LEAD_WAIT_MS = 10_000;
 /** The unit dialog: a project's runs, or the wait for the binding the service holds for them */
-type UnitDialog = { view: 'runs'; binding: Binding; run?: string; bases?: string[] } | { view: 'wait' };
+type UnitDialog = { view: 'runs'; binding: Binding; run?: string; bases?: string[]; fresh?: number } | { view: 'wait' };
 /** What a unit's lead does first, for the menus: a start asks nothing more (MCR-676) */
 const UNIT_START = 'Starts the lead in this folder at once. It says how the unit works and asks you for the task. Local branch only: nothing is pushed or merged.';
 /** No start from a base nobody named: the last run's or `main` would leave the folder's own commits out, unsaid */
@@ -783,7 +783,8 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
     void refresh();
     loadResumable();
     if (!current) return;
-    // Unit runs, opened meanwhile, stays open: it was asked for after the click
+    // Unit runs, opened meanwhile, stays open: it was asked for after the click. It reads the runs again, for this one
+    setUnit(open => open?.view === 'runs' ? { ...open, fresh: (open.fresh ?? 0) + 1 } : open);
     setLead({ session, pane });
   };
   /** A start or a launch that failed with nothing left open to say so: said until it is dismissed, and the list is read for what it left */
@@ -1827,7 +1828,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
     {unitsOn && unit && <Dialog open onClose={() => showUnit(null)} title="Unit runs" size="lg"
       footer={<Button variant="ghost" size="sm" onClick={() => showUnit(null)}>Close</Button>}>
       {unit.view === 'wait' ? <p role="status">Asking the service for these runs…</p>
-        : <UnitRuns key={`${unit.binding.project}\n${unit.binding.repository}\n${unit.run ?? ''}`} binding={unit.binding} run={unit.run} bases={unit.bases} home={home} unavailable={unitUnavailable} isLive={listsSession} onOpenSession={openUnitSession} onLaunched={() => void refresh()} onUnconfirmed={unitUnconfirmed}/>}
+        : <UnitRuns key={`${unit.binding.project}\n${unit.binding.repository}\n${unit.run ?? ''}`} binding={unit.binding} run={unit.run} bases={unit.bases} fresh={unit.fresh} home={home} unavailable={unitUnavailable} isLive={listsSession} onOpenSession={openUnitSession} onLaunched={() => void refresh()} onUnconfirmed={unitUnconfirmed}/>}
     </Dialog>}
     {tools}
     <main className="hs-live-layout">
@@ -2036,7 +2037,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
                           catch (e) { setError(err(e)); return false; }
                         } : undefined} places={readingPlaces.current} drafts={conversationDrafts.current} references={referencesOf(h.cwd)}
                         linked={selectedPane && linked?.id === h.id} focusTerminal={() => setLinked({ id: h.id, at: Date.now() })}>
-                        {reading => <TerminalPane id={h.id} name={sessionLabel(h)} active={active} newLineOnShiftEnter={newLineOnShiftEnter(h)} focusOnMount={!passive && !reading && selectedPane && !needsOpen} onQuit={() => quit(h)} isSession={isSession} onSession={follow} onEnded={followEnded} needs={needsOf(h.id)} onNeed={followNeed} references={referencesOf(h.cwd)} focusAt={selectedPane && linked?.id === h.id ? linked.at : undefined} onFocused={() => setLinked(l => l?.id === h.id ? null : l)} ask={askSetup(h)}/>}
+                        {reading => <TerminalPane id={h.id} name={sessionLabel(h)} active={active} newLineOnShiftEnter={newLineOnShiftEnter(h)} focusOnMount={!passive && !reading && selectedPane && !needsOpen && !unit && !newAgentOpen} onQuit={() => quit(h)} isSession={isSession} onSession={follow} onEnded={followEnded} needs={needsOf(h.id)} onNeed={followNeed} references={referencesOf(h.cwd)} focusAt={selectedPane && linked?.id === h.id ? linked.at : undefined} onFocused={() => setLinked(l => l?.id === h.id ? null : l)} ask={askSetup(h)}/>}
                       </LiveSession>;
                     }}>
                       {() => <>

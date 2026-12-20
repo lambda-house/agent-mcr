@@ -497,21 +497,81 @@ it('shows a Local project without an opt-in or an approval, and a run whose lead
   expect(asked().map(r => r.action)).toEqual(['status', 'status']);
 });
 
+const offered = () => [...host.querySelectorAll<HTMLButtonElement>('.units-runs-bases button')];
+const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+
 it('offers the other bases a folder has runs from, and asks for the one chosen (MCR-676)', async () => {
-  result = { ...status, optedIn: true, approved: true, runs: [] };
+  result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, issue: 'Only on feature/x', digest: status.charter }] };
   await show({ binding: localBinding('/repo', 'feature/x'), bases: ['feature/x', 'develop', 'main'] });
-  const bases = () => [...host.querySelectorAll<HTMLButtonElement>('.units-runs-bases button')];
   expect(host.querySelector('.units-runs-bases')!.textContent).toBe('Runs from another base: developmain');
-  await act(async () => bases()[1].click());
-  await act(async () => { await Promise.resolve(); });
+  expect(host.textContent).toContain('Only on feature/x');
+  // The other base's runs are not this list: it goes at the click, before the answer
+  let give!: (value: unknown) => void;
+  result = new Promise(yes => { give = yes; });
+  await act(async () => offered()[1].click());
   expect(asked().map(r => [r.action, r.base])).toEqual([['status', 'feature/x'], ['status', 'main']]);
+  expect(host.textContent).not.toContain('Only on feature/x');
+  await act(async () => give({ ...status, optedIn: true, approved: true, runs: [] })); await settle();
+  expect(host.textContent).toContain('No run is recorded for this project.');
   expect(host.querySelector<HTMLInputElement>('.units-launch-grid input')!.value).toBe('main');
-  expect(bases().map(b => b.textContent)).toEqual(['feature/x', 'develop']);
+  expect(offered().map(b => b.textContent)).toEqual(['feature/x', 'develop']);
 });
 
-it('offers no other base for a run a member row asked for, or for a Work project', async () => {
-  await show({ run: 'old', bases: ['main', 'develop'] });
+it('offers no other base for a run a member row asked for', async () => {
+  result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, digest: status.charter }] };
+  await show({ binding: localBinding('/repo', 'main'), run: 'old', bases: ['main', 'develop'] });
   expect(host.querySelector('.units-runs-bases')).toBeNull();
+});
+
+it('offers no other base for a Work project', async () => {
+  await show({ bases: ['main', 'develop'] });
+  expect(host.querySelector('.units-runs-bases')).toBeNull();
+});
+
+it('offers the bases only for the folder they were read for', async () => {
+  result = { ...status, optedIn: true, approved: true, runs: [] };
+  await show({ binding: localBinding('/repo', 'main'), bases: ['main', 'develop'] });
+  expect(offered().map(b => b.textContent)).toEqual(['develop']);
+  vi.mocked(pickDirectory).mockResolvedValueOnce('/other');
+  await click('Change…'); await settle();
+  expect(host.querySelector('.units-runs-bases')).toBeNull();
+  vi.mocked(pickDirectory).mockResolvedValueOnce('/repo');
+  await click('Change…'); await settle();
+  expect(offered().map(b => b.textContent)).toEqual(['develop']);
+});
+
+it('reads the saved unit for a chosen base where none is held, and says why where it cannot', async () => {
+  let readable = false;
+  vi.mocked(invoke).mockImplementation(async command => {
+    switch (command) {
+      case 'units_load': if (!readable) throw new Error('The saved unit is not readable'); return { shipped, yaml: shipped, revision, runtime: true };
+      case 'units_preview': return { definition, gaps: [] };
+      case 'unit_runtime': return { ...status, optedIn: true, approved: true, runs: [] };
+      default: throw new Error(command);
+    }
+  });
+  await show({ binding: localBinding('/repo', 'main'), bases: ['main', 'develop'] });
+  expect(host.textContent).toContain('The saved unit is not readable');
+  await act(async () => offered()[0].click()); await settle();
+  // Still unreadable: the reason stays said, and nothing is asked of the service
+  expect(host.textContent).toContain('The saved unit is not readable');
+  expect(asked()).toEqual([]);
+  readable = true;
+  await act(async () => offered()[0].click()); await settle();
+  expect(asked().map(r => [r.action, r.base])).toEqual([['status', 'main']]);
+  expect(host.textContent).not.toContain('The saved unit is not readable');
+});
+
+it('reads the runs again for each start confirmed elsewhere while it is open', async () => {
+  result = { ...status, optedIn: true, approved: true, runs: [] };
+  await show({ binding: localBinding('/repo', 'main') });
+  expect(host.textContent).toContain('No run is recorded for this project.');
+  result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, issue: '', digest: status.charter }] };
+  await show({ binding: localBinding('/repo', 'main'), fresh: 1 }); await settle();
+  expect(asked().map(r => r.action)).toEqual(['status', 'status']);
+  expect(host.textContent).not.toContain('No run is recorded for this project.');
+  await show({ binding: localBinding('/repo', 'main'), fresh: 1 }); await settle();
+  expect(asked()).toHaveLength(2);
 });
 
 it('blocks a Local project\'s history only as the way to its restore, and names no opt-in (MCR-676)', async () => {
