@@ -236,13 +236,20 @@ export function ActionRow({ action: a, cockpit, hosted, label, onSession, onPlac
   const ended = a.derived ? inList?.ended : undefined;
   const left = a.derived ? undefined : inList?.ended;
   const name = ended ? label(ended) : (at ?? publisher)?.name;
-  const heading = <>{name && <span className="nl-session">{name}</span>} <strong>{a.title}</strong></>;
+  // The harness already names the session in prompt and hold titles. Keep the
+  // original sentence intact, and fall back to both labels after a rename.
+  const prefix = a.derived === 'prompt' ? '' : a.derived === 'held' ? a.title.match(/^.*? for /)?.[0] : undefined;
+  const heading = name && prefix !== undefined && a.title.startsWith(prefix + name + ' ')
+    ? <strong>{prefix}<span className="nl-session">{name}</span>{a.title.slice(prefix.length + name.length)}</strong>
+    : <>{name && <span className="nl-session">{name}</span>} <strong>{a.title}</strong></>;
+  const kind = <span className="ck-kind">{ACTION_KIND[a.kind]}</span>;
   return (
     <li className={`ck-action${a.derived ? ' derived' : ''}${!a.derived && harnessSaw(a) ? ' merged' : ''}${awaits ? '' : ' behind'}${needKey && needKey === target ? ' ck-target' : ''}`} data-action={a.id}
       data-need={needKey} tabIndex={needKey ? -1 : undefined}>
       <div className="ck-action-head">
         {inList && <span className={`nl-word ${inList.word.toLowerCase()}`}>{inList.word}</span>}
         {urgency && <span className={`ck-urgency ${urgency}`}>{urgency}</span>}
+        {inList && kind}
         {a.ownerTyped && !a.sessionEnded && <span className="ck-live answered" title="From the harness: you pressed Enter in that session's terminal after this was published. Its publisher was told to update it">you typed there {formatAge(a.ownerTyped)}</span>}
         {a.sessionEnded && <span className="ck-live answered" title="From the harness: the session this points you at has ended or is gone. Its publisher was told">its session ended</span>}
         {!inList ? <strong>{a.title}</strong>
@@ -250,7 +257,7 @@ export function ActionRow({ action: a, cockpit, hosted, label, onSession, onPlac
           : opens ? <button type="button" className="nl-open" title={`Open ${name}`} onClick={() => onSession(opens.id)}>{heading}</button>
           : <span className="nl-open">{heading}</span>}
         {ended && <span className="ck-live answered" title="From the harness: the session ended with this report open. It stays here until you mark it as seen">ended</span>}
-        <span className="ck-kind">{ACTION_KIND[a.kind]}</span>
+        {!inList && kind}
         {!inList && at && <SessionLink who={at} onSession={onSession}/>}
         {at?.hosted && <Live h={at.hosted}/>}
         {chips.map(c => <span key={c} className="ck-live harness" title="From the harness, now">{c}</span>)}
