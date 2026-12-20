@@ -818,13 +818,20 @@ textarea.hs-local-ids { resize: vertical; line-height: 1.4; }
 .nl-list ul { list-style: none; margin: 0; padding: 0; }
 .nl-list ul.ck-options { margin: 3px 0 0; padding-left: 18px; list-style: disc; }
 .nl-word { flex-shrink: 0; padding: 0 6px; border-radius: 8px; font-size: 10.5px; font-weight: 600; background: var(--danger-bg); color: var(--danger); }
-.session-cockpit .nl-open, .nl-open { flex: 1 1 12em; min-width: min(10em, 100%); height: auto; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+.nl-list .ck-action { padding: 8px 10px; margin-bottom: 6px; line-height: 1.45; }
+.nl-list .ck-action-head { gap: 5px 6px; }
+.nl-list .ck-kind { margin-left: auto; }
+.nl-list .ck-live { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.nl-list .ck-action p { margin-top: 5px; }
+/* Give the title a line of its own. The default inline-flex button would
+   squeeze the session name and the question into two narrow columns. */
+.session-cockpit .nl-open { display: block; flex: 0 0 100%; min-width: 0; height: auto; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; white-space: normal; overflow-wrap: anywhere; }
 .session-cockpit button.nl-open { cursor: pointer; }
-.nl-open .nl-session { margin-right: 4px; color: var(--accent); }
+.nl-open .nl-session { display: inline-block; max-width: 100%; vertical-align: top; color: var(--accent); }
 button.nl-open:hover .nl-session { text-decoration: underline; text-underline-offset: 2px; }
 /* A long report's first line; a click on its row shows the whole */
 .ck-action p.nl-cut { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.nl-list .ck-fact { white-space: pre-line; }
+.nl-list .ck-fact { white-space: pre-line; font-style: normal; }
 .nl-placed { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; margin: 0; padding: 4px 12px; border-bottom: 1px solid var(--line); background: var(--accent-bg); color: var(--text); font-size: 12px; }
 .modal.tc-dialog { width: min(640px, calc(100vw - 32px)); min-width: 0; max-width: none; max-height: calc(100vh - 32px); display: flex; flex-direction: column; overflow: auto; }
 .modal.tc-dialog p { margin-bottom: 10px; }

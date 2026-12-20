@@ -122,6 +122,18 @@ describe('a row', () => {
     expect(harnessApi.cockpitAct).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['prompt', 'answer_prompt', 'Delivery lead', 'Delivery lead asks for your answer in its terminal'],
+    ['held', 'held_line', 'Mail agent', 'Messages and tasks for Mail agent wait for a line you have not sent there'],
+  ] as const)('keeps the %s title as one clickable sentence with the session named once', async (derived, kind, name, title) => {
+    await show(cockpit(need(derived + ':b1', 'b1', { derived, kind, title, options: undefined })), [session('b1', name)]);
+    const button = box().querySelector('button.nl-open')!;
+    expect(button.textContent).toBe(title);
+    expect(button.querySelector('.nl-session')!.textContent).toBe(name);
+    await settled(button);
+    expect(calls.open).toEqual(['b1']);
+  });
+
   it('of an ended session says so, shows its report on a click and has nothing to answer: "Mark as seen", and the way to its terminal', async () => {
     await show(cockpit(), [gone]);
     const row = box().querySelector('[data-action="report:g1:7"]')!;
