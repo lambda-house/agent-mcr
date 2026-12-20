@@ -131,7 +131,15 @@ it('removes an entry from its dialog and puts it back on Undo', async () => {
   expect(dialog()).toBeNull();
   expect(rows()).toHaveLength(2);
   expect(host.textContent).toContain('Removed /Users/me/work/agent-mcr.');
+  // The row that had the focus is gone: Undo has it
+  expect(document.activeElement).toBe(button('Undo'));
   vi.mocked(referenceLinksApi.read).mockResolvedValue(read({ jira: SET.jira, repos: [] }));
+  // An Undo the service refuses once is still on offer
+  vi.mocked(referenceLinksApi.save).mockRejectedValueOnce('The harness service did not answer');
+  await click(button('Undo'));
+  expect(alerts()).toEqual(['The harness service did not answer']);
+  expect(rows()).toHaveLength(2);
+  expect(document.activeElement).toBe(button('Undo'));
   await click(button('Undo'));
   expect(referenceLinksApi.save).toHaveBeenLastCalledWith(SET);
   expect(rows()).toHaveLength(5);
@@ -258,7 +266,7 @@ it('shows what a file that is not valid holds, marks what stands in what\'s way,
   };
   vi.mocked(referenceLinksApi.read).mockResolvedValue(read(NOTHING, 'The links setting reference-links.json is not valid (Project key "MCR" is named twice: a key opens one site).', found));
   await open();
-  expect(alerts()[0]).toContain('a key opens one site). Nothing is a link until then. What the file holds is below: mend the rows marked in it');
+  expect(alerts()[0]).toContain('a key opens one site). Nothing is a link until then. What the file holds is below. Rows that stand in each other\'s way are marked; a row refused for its own value is named here only.');
   expect(rows()).toEqual([
     'Jira 2 sites',
     'MCR-<n> | teob.atlassian.net/browse/MCR-<n> | every session | ',
@@ -286,15 +294,119 @@ it('shows what a file that is not valid holds, marks what stands in what\'s way,
   expect(host.querySelectorAll('.hs-links-entry--error')).toHaveLength(2);
   expect(host.textContent).not.toContain('Terminals link it from now on');
 
-  // The second completes it: saved, from what the table holds, without reading the file's old content over it
+  // The service did not answer: the rows as they stand can be sent once more, and the refusal stays said
+  vi.mocked(referenceLinksApi.save).mockRejectedValueOnce('The harness service did not answer');
+  await click(button('Try again'));
+  expect(alerts()[0]).toContain('Not saved yet: The harness service did not answer');
+  expect(host.querySelectorAll('.hs-links-entry--error')).toHaveLength(2);
+
+  // The second completes it: saved from what the table holds, the file being the one the page was shown
   const reads = vi.mocked(referenceLinksApi.read).mock.calls.length;
   await click(field('Edit o/b'));
   await click(button('Remove', dialog()!));
+  expect(vi.mocked(referenceLinksApi.read).mock.calls.length).toBe(reads + 1);
   expect(referenceLinksApi.save).toHaveBeenLastCalledWith({ jira: [found.jira[0], { site: 'https://other.example', projects: ['OPS'] }], repos: [found.repos[0]] });
-  expect(vi.mocked(referenceLinksApi.read).mock.calls.length).toBe(reads);
   expect(alerts()).toEqual([]);
   expect(host.querySelectorAll('.hs-links-entry--error')).toHaveLength(0);
   expect(host.textContent).toContain('Removed /work/a/.');
+});
+
+it('does not put a mended table over a file that was changed by hand meanwhile', async () => {
+  const error = 'The links setting reference-links.json is not valid (Project key "MCR" is named twice: a key opens one site)';
+  const found: ReferenceSettings = { jira: [{ site: 'https://teob.atlassian.net', projects: ['MCR', 'MCR'] }], repos: [] };
+  vi.mocked(referenceLinksApi.read).mockResolvedValue(read(NOTHING, error, found));
+  await open();
+  expect(rows()).toHaveLength(3);
+  // The same key twice in one row: drawn without two rows of one React key
+  expect(host.querySelectorAll('tbody.hs-links-entry code.hs-links-token')).toHaveLength(2);
+
+  // The person mended the file in an editor, and added a repository there
+  vi.mocked(referenceLinksApi.read).mockResolvedValue(read(SET));
+  await click(button('Add a link'));
+  await type(field('Jira site address'), 'https://jira.example.com');
+  await type(field('Jira project keys'), 'OPS');
+  await click(button('Add', dialog()!));
+  expect(referenceLinksApi.save).not.toHaveBeenCalled();
+  expect(alerts()).toEqual(['The links file changed meanwhile: the table shows it as it is now, and nothing was saved.']);
+  expect(rows()).toContain('GitHub 1 repository');
+  // Asked again, it is added to what the file holds now
+  await click(button('Add', dialog()!));
+  expect(referenceLinksApi.save).toHaveBeenCalledTimes(1);
+  expect(referenceLinksApi.save).toHaveBeenLastCalledWith({ jira: [...SET.jira, { site: 'https://jira.example.com', projects: ['OPS'] }], repos: SET.repos });
+  expect(dialog()).toBeNull();
+
+  // A file that is still not valid, but another one, is shown and not written over either
+  await act(async () => root.unmount());
+  root = createRoot(host);
+  vi.mocked(referenceLinksApi.save).mockClear();
+  vi.mocked(referenceLinksApi.read).mockResolvedValue(read(NOTHING, error, found));
+  await open();
+  const other: ReferenceSettings = { jira: found.jira, repos: SET.repos };
+  vi.mocked(referenceLinksApi.read).mockResolvedValue(read(NOTHING, error, other));
+  await click(field('Edit teob.atlassian.net'));
+  await click(button('Remove', dialog()!));
+  expect(referenceLinksApi.save).not.toHaveBeenCalled();
+  expect(alerts().slice(-1)[0]).toBe('The links file changed meanwhile: the table shows it as it is now, and nothing was saved.');
+  expect(rows()).toContain('GitHub 1 repository');
+});
+
+it('saves nothing over an entry another window changed while its dialog was open', async () => {
+  vi.mocked(referenceLinksApi.read).mockResolvedValue(read(SET));
+  await open();
+  await click(field('Edit teob.atlassian.net'));
+  await type(field('Jira project keys'), 'MCR');
+  // Meanwhile the site got a key elsewhere: what this dialog shows is not that row any more
+  const now: ReferenceSettings = { jira: [{ site: 'https://teob.atlassian.net', projects: ['MCR', 'MEM', 'OPS'] }], repos: SET.repos };
+  vi.mocked(referenceLinksApi.read).mockResolvedValue(read(now));
+  await click(button('Save', dialog()!));
+  expect(referenceLinksApi.save).not.toHaveBeenCalled();
+  expect(dialog()).toBeNull();
+  expect(alerts()).toEqual(['That entry was changed or removed meanwhile: the table shows it as it is now, and nothing was saved.']);
+  expect(rows()[1]).toBe('MCR-<n>MEM-<n>OPS-<n> | teob.atlassian.net/browse/<key>-<n> | every session | ');
+  expect(host.textContent).not.toContain('Saved.');
+
+  // A repository removed elsewhere is not added again by its open dialog
+  await click(field('Edit lambda-house/agent-mcr'));
+  await type(field('Repository address'), 'https://github.com/lambda-house/other');
+  vi.mocked(referenceLinksApi.read).mockResolvedValue(read({ jira: now.jira, repos: [] }));
+  await click(button('Save', dialog()!));
+  expect(referenceLinksApi.save).not.toHaveBeenCalled();
+  expect(dialog()).toBeNull();
+  expect(rows()).toHaveLength(2);
+});
+
+it('takes no address without its scheme, and says so before the service would refuse it', async () => {
+  await open();
+  await click(button('Add a link'));
+  await type(field('Jira site address'), 'teob.atlassian.net');
+  await type(field('Jira project keys'), 'MCR');
+  expect(field('What it will open')).toBeNull();
+  expect(dialog()!.textContent).toContain('An address starts with https:// or http://.');
+  expect(button('Add', dialog()!)!.disabled).toBe(true);
+  await type(field('Jira site address'), 'https://teob.atlassian.net');
+  expect(dialog()!.textContent).not.toContain('An address starts with');
+  expect(button('Add', dialog()!)!.disabled).toBe(false);
+  // The page's own check is the only one: the browser's would stop the form without a word
+  expect(dialog()!.querySelector('form')!.noValidate).toBe(true);
+});
+
+it('stays open while a save is on its way, so its answer is said', async () => {
+  await open();
+  await click(button('Add a link'));
+  await type(field('Jira site address'), 'https://teob.atlassian.net');
+  await type(field('Jira project keys'), 'MCR');
+  let refuse = (_why: string) => {};
+  vi.mocked(referenceLinksApi.save).mockReturnValueOnce(new Promise((_, reject) => { refuse = reject; }));
+  await click(button('Add', dialog()!));
+  await act(async () => { field<HTMLElement>('Jira site address').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); });
+  expect(dialog()).not.toBeNull();
+  expect(button('Cancel', dialog()!)!.disabled).toBe(true);
+  await act(async () => refuse('Jira site "https://teob.atlassian.net": names no host'));
+  await flush();
+  expect(alerts()).toEqual(['Jira site "https://teob.atlassian.net": names no host']);
+  // Answered: Escape closes it again
+  await act(async () => { field<HTMLElement>('Jira site address').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); });
+  expect(dialog()).toBeNull();
 });
 
 it('counts the rows that are saved but may not be what was meant', async () => {

@@ -118,6 +118,12 @@ describe('the table of Settings → Links (MCR-675)', () => {
     expect(edited.settings.repos.map(r => r.kind)).toEqual(['gitlab', 'gitlab']);
     const keys = applied(SET, { kind: 'jira', site: 'https://teob.atlassian.net', keys: 'MCR' }, refOf(SET, 'jira', 0));
     expect(keys.settings.jira).toEqual([{ site: 'https://teob.atlassian.net', projects: ['MCR'] }]);
+    // One site is one host in any case; below it a path is another site when a letter's case differs
+    const paths: ReferenceSettings = { jira: [{ site: 'https://jira.example.com/Team', projects: ['MCR'] }], repos: [] };
+    expect(applied(paths, { kind: 'jira', site: 'https://JIRA.example.com/Team/', keys: 'OPS' }).merged).toBe(true);
+    const apart = applied(paths, { kind: 'jira', site: 'https://jira.example.com/team', keys: 'OPS' });
+    expect([apart.merged, apart.settings.jira.length]).toEqual([false, 2]);
+    expect(conflicts(apart.settings)).toEqual([]);
     // An entry that went away meanwhile is added, not put over another
     const gone = applied(SET, { kind: 'github', folder: '/work/x', url: 'https://github.com/o/x' }, { list: 'repos', index: 0, entry: { folder: '/work/gone', kind: 'github', url: 'https://github.com/o/gone' } });
     expect(gone.settings.repos.map(r => r.folder)).toEqual(['/work/agent-mcr', '/work/ops', '/work/x']);

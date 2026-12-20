@@ -36,6 +36,11 @@ export const bare = (url: string) => trimmed(url).replace(/^https?:\/\//i, '');
 /** A project page's last two parts: `owner/repo` */
 const repoName = (url: string) => bare(url).split('/').slice(-2).join('/') || url;
 const same = (a: string, b: string) => trimmed(a).toLowerCase() === trimmed(b).toLowerCase();
+/** One Jira site: its scheme and host in any case, a path below it letter for letter */
+const sameAddress = (a: string, b: string) => {
+  const told = (url: string) => trimmed(url).replace(/^[a-z][a-z0-9+.-]*:\/\/[^/]*/i, host => host.toLowerCase());
+  return told(a) === told(b);
+};
 /** What the terminal opens for a token that stands alone in a line, or null when it makes no link of it */
 function opened(token: string, rules: ReferenceRules): string | null {
   const found = referenceMatcher(rules)?.(token) ?? [];
@@ -96,7 +101,7 @@ export function conflicts(settings: ReferenceSettings): LinkMark[] {
       for (const key of new Set(site.projects.filter(k => o.projects.includes(k)))) {
         marks.push({ list: 'jira', index, level: 'error', other, text: `${key} also opens ${bare(o.site)}: a key opens one site.` });
       }
-      if (other < index && same(site.site, o.site)) {
+      if (other < index && sameAddress(site.site, o.site)) {
         marks.push({ list: 'jira', index, level: 'note', other, text: `${bare(o.site)} has a row above: one row can hold all its keys.` });
       }
     });
@@ -175,7 +180,7 @@ export function applied(settings: ReferenceSettings, draft: LinkDraft, editing?:
   if (draft.kind === 'jira') {
     const entry: JiraSite = { site: draft.site.trim(), projects: parseKeys(draft.keys) };
     const jira = settings.jira.filter((_, i) => !(editing?.list === 'jira' && i === at));
-    const twin = jira.findIndex(j => same(j.site, entry.site));
+    const twin = jira.findIndex(j => sameAddress(j.site, entry.site));
     if (twin >= 0) {
       jira[twin] = { site: jira[twin].site, projects: [...new Set([...jira[twin].projects, ...entry.projects])] };
       return { settings: { ...settings, jira }, list: 'jira', index: twin, merged: true };

@@ -1,12 +1,12 @@
 import { useIncidentState } from '../utils/incidents';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Pencil, Plus } from 'lucide-react';
 import { Button } from '@lambda-house/ui';
 import { SettingsSection } from '@lambda-house/workbench';
 import { harnessApi, type Hosted } from '../utils/harness';
 import { homePath } from '../utils/paths';
 import { referenceLinksApi, type ReferenceRead } from '../utils/referenceLinks';
-import { applied, conflicts, entries, GROUPS, refOf, removed, restored, type LinkDraft, type LinkEntry, type LinkForm, type LinkMark, type LinkRef } from '../utils/linkTable';
+import { applied, conflicts, entries, GROUPS, placeOf, refOf, removed, restored, type LinkDraft, type LinkEntry, type LinkForm, type LinkMark, type LinkRef } from '../utils/linkTable';
 import type { ReferenceSettings } from '../utils/terminalLinks';
 import ReferenceLinkDialog from './ReferenceLinkDialog';
 
@@ -26,10 +26,14 @@ const NO_FORM: LinkForm = { writes: [], opens: null };
  * setting is read again first, so a change made elsewhere is not written
  * over. A setting that could not be read is never written over. One that was
  * read and is not valid is shown as the file holds it, with what stands in
- * what's way marked; changes are then kept here until the service takes them.
+ * what's way marked; changes are then kept here until the service takes them,
+ * and only while the file still is the one the page shows.
  */
 /** The service's reason as a sentence: it comes without the full stop */
 const sentence = (text: string) => /[.!?]$/.test(text) ? text : `${text}.`;
+/** The service's answer as one text: two that are equal show the same file */
+const answer = (r: ReferenceRead) => JSON.stringify([r.error ?? '', r.found ?? null, r.settings]);
+const GONE = 'That entry was changed or removed meanwhile: the table shows it as it is now, and nothing was saved.';
 
 export default function ReferenceLinksSettings() {
   // What the table shows: the setting, or what a file that is not valid holds
@@ -40,7 +44,7 @@ export default function ReferenceLinksSettings() {
   // reference-links.json is there but not valid: shown until a save replaces it
   const [broken, setBroken] = useIncidentState('settings.links.invalid', '');
   // Why the service refused the last change to a file that is not valid: the change is kept in the table
-  const [pending, setPending] = useState('');
+  const [pending, setPending] = useIncidentState('settings.links.failed', '');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useIncidentState('settings.links.failed', '');
   const [note, setNote] = useState<{ text: string; undo?: LinkRef } | null>(null);
@@ -50,7 +54,11 @@ export default function ReferenceLinksSettings() {
   // The running sessions whose folder may be added: asked once, when the page opens
   const [sessions, setSessions] = useState<Hosted[]>([]);
 
+  // The service's last answer, as the page shows it: a file that is not valid is mended only while it still gives this one
+  const seen = useRef('');
+  const said = useRef<HTMLParagraphElement>(null);
   const show = (r: ReferenceRead) => {
+    seen.current = answer(r);
     setBroken(r.error ?? '');
     setPending('');
     setHeld(r.error ? r.found ?? NOTHING : r.settings);
@@ -71,15 +79,19 @@ export default function ReferenceLinksSettings() {
   const change = async (make: (now: ReferenceSettings) => ReferenceSettings | null): Promise<{ saved: boolean; kept: boolean; why: string }> => {
     setBusy(true); setError(''); setNote(null);
     try {
+      // As it is now, not as this page read it: another window, or a hand in the file, may have changed it
+      const now = await referenceLinksApi.read();
       let base = held;
-      if (!broken) {
-        // As it is now, not as this page read it: another window may have changed it
-        const now = await referenceLinksApi.read();
-        if (now.error) { show(now); return { saved: false, kept: false, why: 'The saved links changed meanwhile and are not valid now: look at the table again.' }; }
-        setHeld(base = now.settings);
+      if (broken) {
+        // Mended from the rows shown here, which may hold changes the service has not taken yet: not over another file
+        if (answer(now) !== seen.current) { show(now); return { saved: false, kept: false, why: 'The links file changed meanwhile: the table shows it as it is now, and nothing was saved.' }; }
+      } else {
+        show(now);
+        if (now.error) return { saved: false, kept: false, why: 'The saved links changed meanwhile and are not valid now: look at the table again.' };
+        base = now.settings;
       }
       const next = make(base);
-      if (!next) return { saved: false, kept: false, why: 'That entry is no longer there.' };
+      if (!next) return { saved: false, kept: false, why: GONE };
       try {
         show(await referenceLinksApi.save(next));
         return { saved: true, kept: false, why: '' };
@@ -93,7 +105,10 @@ export default function ReferenceLinksSettings() {
   };
 
   const submit = async (draft: LinkDraft, editing: LinkRef | null) => {
-    const done = await change(now => applied(now, draft, editing).settings);
+    // An entry another window changed is not the one this dialog shows: nothing is merged into what it became
+    let gone = false;
+    const done = await change(now => { gone = !!editing && placeOf(now, editing) < 0; return gone ? null : applied(now, draft, editing).settings; });
+    if (gone) { setDialog(null); setError(done.why); return null; }
     if (!done.saved && !done.kept) return done.why;
     setDialog(null);
     if (done.saved) setNote({ text: `${editing ? 'Saved' : 'Added'}. Terminals link it from now on.` });
@@ -108,10 +123,21 @@ export default function ReferenceLinksSettings() {
     setNote({ text: `Removed ${name}.`, undo: got.taken });
   };
   const undo = async (taken: LinkRef) => {
+    const was = note;
     const done = await change(now => restored(now, taken));
-    if (!done.saved && !done.kept) setError(done.why);
+    // Not put back: the entry is still on offer
+    if (!done.saved && !done.kept) { setError(done.why); setNote(was); }
     else setNote({ text: 'Put back.' });
   };
+  /** The rows as they stand, sent once more: the service may not have answered */
+  const again = async () => {
+    const done = await change(now => now);
+    if (done.saved) setNote({ text: 'Saved. Terminals link it from now on.' });
+    else if (!done.kept) setError(done.why);
+  };
+  // The row that had the focus is gone after Remove: Undo takes it
+  const offered = note?.undo;
+  useEffect(() => { if (offered) said.current?.querySelector('button')?.focus(); }, [offered]);
 
   if (!loaded) return null;
   const list = entries(held);
@@ -127,8 +153,8 @@ export default function ReferenceLinksSettings() {
     {unread && <p role="alert" className="hs-links-say hs-links-say--error">{`The saved links could not be read, so nothing can be saved over them: ${error}`}</p>}
     {broken && <p role="alert" className="hs-links-say hs-links-say--error">
       {`${sentence(broken)} Nothing is a link until then. `}
-      {list.length ? 'What the file holds is below: mend the rows marked in it, and the file is replaced as soon as all of it is right.' : 'Add a link to replace the file.'}
-      {pending && ` Not saved yet: ${pending}`}
+      {list.length ? 'What the file holds is below. Rows that stand in each other\'s way are marked; a row refused for its own value is named here only. The file is replaced as soon as all of it is right.' : 'Add a link to replace the file.'}
+      {pending && <>{` Not saved yet: ${pending} `}<Button size="xs" disabled={busy} onClick={() => void again()}>Try again</Button></>}
     </p>}
     {doubtful > 0 && <p role="status" className="hs-links-say hs-links-say--warn">{`${count(doubtful, 'row', 'rows')} may not be what you meant: see the note under ${doubtful === 1 ? 'it' : 'each'}.`}</p>}
     {list.length === 0 && !unread && !broken && <p className="hs-links-say">Nothing is set: no ticket, request or commit is a link.</p>}
@@ -145,8 +171,8 @@ export default function ReferenceLinksSettings() {
           ...mine.map(e => {
             const of = marksOf(e), forms = e.forms.length ? e.forms : [NO_FORM];
             return <tbody key={`${e.list} ${e.index}`} className={`hs-links-entry${level(of) ? ` hs-links-entry--${level(of)}` : ''}`} aria-label={e.name} onClick={() => open(e)}>
-              {forms.map((f, i) => <tr key={f.writes.join(' ')}>
-                <td>{f.writes.length ? f.writes.map(w => <code key={w} className="hs-links-token">{w}</code>) : '—'}</td>
+              {forms.map((f, i) => <tr key={i}>
+                <td>{f.writes.length ? f.writes.map((w, n) => <code key={n} className="hs-links-token">{w}</code>) : '—'}</td>
                 <td>{f.opens ? <code className="hs-links-address" title={f.opens}>{f.opens.replace(/^https?:\/\//i, '')}</code> : <span className="hs-local-error">{f.writes.length ? 'Not a link: the terminal does not take this key or address' : 'Nothing: the site has no project key'}</span>}</td>
                 {i === 0 && <td rowSpan={forms.length} className="hs-links-in" title={e.folder}>{e.folder === undefined ? 'every session' : homePath(e.folder)}</td>}
                 {i === 0 && <td rowSpan={forms.length}><Button variant="ghost" size="xs" icon={<Pencil size={13}/>} aria-label={`Edit ${e.name}`} disabled={busy || unread} onClick={ev => { ev.stopPropagation(); open(e); }}/></td>}
@@ -160,7 +186,7 @@ export default function ReferenceLinksSettings() {
       })}
     </table>}
     {!unread && error && <p role="alert" className="hs-links-say hs-links-say--error">{error}</p>}
-    {note && <p role="status" className="hs-links-say">{note.text}{note.undo && <> <Button size="xs" disabled={busy} onClick={() => void undo(note.undo!)}>Undo</Button></>}</p>}
+    {note && <p ref={said} role="status" className="hs-links-say">{note.text}{note.undo && <> <Button size="xs" disabled={busy} onClick={() => void undo(note.undo!)}>Undo</Button></>}</p>}
     {dialog && <ReferenceLinkDialog key={dialog.n} settings={held} editing={dialog.editing} sessions={sessions}
       onSubmit={submit} onRemove={ref => void remove(ref)} onEdit={ref => setDialog(d => ({ editing: ref, n: (d?.n ?? 0) + 1 }))} onClose={() => setDialog(null)}/>}
   </SettingsSection>;

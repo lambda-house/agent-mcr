@@ -134,6 +134,9 @@
     { "os": "windows", "settings": { "jira": [], "repos": [{ "folder": "C:\\work\\app", "kind": "github", "url": "https://github.com/o/r" }, { "folder": "C:\\work\\app\\", "kind": "github", "url": "https://github.com/o/r" }] }, "refused": true },
     { "os": "windows", "settings": { "jira": [], "repos": [{ "folder": "C:\\work\\app", "kind": "github", "url": "https://github.com/o/r" }, { "folder": "C:/work/app", "kind": "github", "url": "https://github.com/o/r" }] }, "refused": true },
     { "os": "windows", "settings": { "jira": [], "repos": [{ "folder": "C:\\work\\app", "kind": "github", "url": "https://github.com/o/r" }, { "folder": "C:\\work\\App", "kind": "github", "url": "https://github.com/o/r" }] }, "refused": false },
-    { "os": "windows", "settings": { "jira": [], "repos": [{ "folder": "C:\\work\\app", "kind": "github", "url": "https://github.com/o/r" }, { "folder": "C:\\work\\app\\src", "kind": "github", "url": "https://github.com/o/r" }] }, "refused": false }
+    { "os": "windows", "settings": { "jira": [], "repos": [{ "folder": "C:\\work\\app", "kind": "github", "url": "https://github.com/o/r" }, { "folder": "C:\\work\\app\\src", "kind": "github", "url": "https://github.com/o/r" }] }, "refused": false },
+    { "os": "windows", "settings": { "jira": [], "repos": [{ "folder": "C:\\work\\app", "kind": "github", "url": "https://github.com/o/r" }, { "folder": "c:\\work\\app", "kind": "github", "url": "https://github.com/o/r" }] }, "refused": true },
+    { "os": "windows", "settings": { "jira": [], "repos": [{ "folder": "\\\\server\\share\\app", "kind": "github", "url": "https://github.com/o/r" }, { "folder": "\\\\server\\share\\app\\", "kind": "github", "url": "https://github.com/o/r" }] }, "refused": true },
+    { "os": "windows", "settings": { "jira": [], "repos": [{ "folder": "\\\\server\\share\\app", "kind": "github", "url": "https://github.com/o/r" }, { "folder": "\\\\server\\other\\app", "kind": "github", "url": "https://github.com/o/r" }] }, "refused": false }
   ]
 }

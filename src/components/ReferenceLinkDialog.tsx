@@ -10,7 +10,7 @@ import type { ReferenceSettings } from '../utils/terminalLinks';
 /** A form as the dialog says it: what is written, then what it opens */
 function FormLine({ form }: { form: LinkForm }) {
   return <>
-    {form.writes.map(w => <code key={w} className="hs-links-token">{w}</code>)}
+    {form.writes.map((w, n) => <code key={n} className="hs-links-token">{w}</code>)}
     {form.opens ? <> opens <code className="hs-links-address">{form.opens}</code></> : <span className="hs-local-error"> is not a link: the terminal does not take this key or address</span>}
   </>;
 }
@@ -54,8 +54,10 @@ export default function ReferenceLinkDialog({ settings, editing, sessions, onSub
   // The first field, not the dialog's close button, takes the focus (this effect runs after Dialog's own)
   useEffect(() => { form.current?.querySelector<HTMLElement>('input')?.focus(); }, []);
   // Escape closes this dialog only: Settings listens for it on the window and would close as well
-  const close = useRef(onClose);
-  close.current = onClose;
+  // Not while a save is on its way: its answer, a refusal too, is said here
+  const shut = () => { if (!busy) onClose(); };
+  const close = useRef(shut);
+  close.current = shut;
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.stopPropagation(); e.preventDefault(); close.current(); } };
     document.addEventListener('keydown', onKeyDown, true);
@@ -63,7 +65,10 @@ export default function ReferenceLinkDialog({ settings, editing, sessions, onSub
   }, []);
 
   const draft: LinkDraft = group === 'jira' ? { kind: 'jira', site: address, keys } : { kind: group, folder, url };
-  const ready = group === 'jira' ? !!address.trim() && parseKeys(keys).length > 0 : !!folder.trim() && !!url.trim();
+  // The service takes an address with its scheme only: said here, so no preview promises a link that cannot be saved
+  const web = (text: string) => /^https?:\/\/[^\s/]/i.test(text.trim());
+  const typed = group === 'jira' ? address : url;
+  const ready = group === 'jira' ? web(address) && parseKeys(keys).length > 0 : !!folder.trim() && web(url);
   const started = group === 'jira' ? !!address.trim() || parseKeys(keys).length > 0 : !!folder.trim();
   // The setting as it would be saved: what stands in the draft's way is asked of the same function as the table's marks
   const next = applied(settings, draft, editing);
@@ -96,16 +101,16 @@ export default function ReferenceLinkDialog({ settings, editing, sessions, onSub
   const folders = editing ? [] : sessions.filter((h, i) => sessions.findIndex(o => o.cwd === h.cwd) === i && !settings.repos.some(r => r.folder.trim() === h.cwd));
   const kinds = GROUPS.filter(g => !repo || g.group !== 'jira').map(g => ({ value: g.group, label: g.label }));
   const actions = [
-    <Button key="cancel" onClick={onClose}>Cancel</Button>,
+    <Button key="cancel" disabled={busy} onClick={shut}>Cancel</Button>,
     <Button key="go" variant="primary" type="submit" form={formId} disabled={!ready || blocked || busy}>{editing ? 'Save' : 'Add'}</Button>,
   ];
-  return <Dialog open onClose={onClose} size="lg" footerLayout="spread"
+  return <Dialog open onClose={shut} size="lg" footerLayout="spread"
     title={site ? 'Edit the Jira site' : repo ? `Edit the ${groupLabel(repo.kind)} repository` : 'Add a link'}
     footer={<>
       {editing ? <Button variant="destructive" disabled={busy} onClick={() => onRemove(editing)}>Remove</Button> : <span/>}
       <span className="hs-local-actions">{ACTION_BUTTON_FIRST ? [...actions].reverse() : actions}</span>
     </>}>
-    <form id={formId} ref={form} className="hs-links-form" onSubmit={ev => { ev.preventDefault(); void submit(); }}>
+    <form id={formId} ref={form} className="hs-links-form" noValidate onSubmit={ev => { ev.preventDefault(); void submit(); }}>
       {/* A Jira site stays one: its keys are no repository */}
       {!site && <Segmented kind="choice" fill label="Kind of link" options={kinds} value={group} onChange={g => { setGroup(g); touched(); }}/>}
       {group === 'jira' ? <>
@@ -146,8 +151,9 @@ export default function ReferenceLinkDialog({ settings, editing, sessions, onSub
         </label>}
       </>}
       {forms.length > 0 && <ul className="hs-links-preview" aria-label="What it will open">
-        {forms.map(f => <li key={f.writes.join(' ')}><FormLine form={f}/></li>)}
+        {forms.map((f, i) => <li key={i}><FormLine form={f}/></li>)}
       </ul>}
+      {!!typed.trim() && !web(typed) && <p role="status" className="hs-links-say hs-links-say--warn">An address starts with https:// or http://.</p>}
       {next.merged && ready && !blocked && <p role="status" className="hs-links-say">This site is already here: the keys are added to its row.</p>}
       {marks.map(m => <p key={m.text} role={m.level === 'error' ? 'alert' : 'status'} className={`hs-links-say hs-links-say--${m.level}`}>
         {m.text}
