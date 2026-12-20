@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { aheadBehind, counts, diffLines, fileKey, findFile, HIDDEN, pickFile, sideTotals, stagedLabel, type ChangedFile, type Repo } from './changes';
 
 const file = (path: string, over: Partial<ChangedFile> = {}): ChangedFile => ({
-  path, status: 'M', staged: false, unstaged: true, added: 1, removed: 0, binary: false, diff: `diff --git a/${path} b/${path}\n@@ -1 +1 @@\n+x\n`, diffNote: null, hidden: 0, undone: false, ...over,
+  path, status: 'M', staged: false, unstaged: true, added: 1, removed: 0, binary: false, diff: `diff --git a/${path} b/${path}\n@@ -1 +1 @@\n+x\n`, diffNote: null, hidden: 0, undone: false, untracked: false, ...over,
 });
 const repo = (over: Partial<Repo> = {}): Repo => ({
   root: '/w', branch: 'main', head: 'a'.repeat(40), base: null, baseNote: null, upstream: null, commits: [], commitsMore: false,
@@ -23,7 +23,7 @@ describe('Changes helpers', () => {
     expect(counts(file('a', { added: 12, removed: 3 }))).toBe('+12 −3');
     expect(counts(file('b', { binary: true, added: null, removed: null }))).toBe('binary');
     expect(sideTotals({ files: [file('a', { added: 2, removed: 1 }), file('b', { added: null, removed: null, binary: true })], more: false, note: null })).toEqual({ files: 2, added: 2, removed: 1 });
-    expect([stagedLabel(file('a', { staged: true, unstaged: false })), stagedLabel(file('a')), stagedLabel(file('a', { staged: true }))]).toEqual(['staged', 'not staged', 'staged, changed since']);
+    expect([stagedLabel(file('a', { staged: true, unstaged: false })), stagedLabel(file('a')), stagedLabel(file('a', { staged: true })), stagedLabel(file('a', { untracked: true }))]).toEqual(['staged', 'not staged', 'staged, changed since', 'untracked']);
     expect([aheadBehind({ name: 'o', ahead: 0, behind: 0, mergeBase: null }), aheadBehind({ name: 'o', ahead: 2, behind: 1, mergeBase: null }), aheadBehind({ name: 'o', ahead: 0, behind: 4, mergeBase: null })]).toEqual(['even', '2 ahead, 1 behind', '4 behind']);
   });
 

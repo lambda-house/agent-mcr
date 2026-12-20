@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Changes** shows new text files that Git does not track yet, also inside new folders, with their content as added lines. Binary files, large files and symbolic links are listed without content, and lines shaped like credentials stay hidden.
 - External UI plugins are Experimental and off by default. In Settings → Plugins, approve only plugins you trust. They have full access to the app. A changed plugin needs approval again. Simple Mode (`rex-mode`) is now an external plugin (MCR-596).
 - Settings → Plugins lets you link a source folder and run its build command on changes. Source watchers start in the background so an unavailable folder no longer delays the service. You can inspect the last build, rebuild or unlink the folder (MCR-610).
 - Antigravity keeps its configuration folder guard and refuses to start with role restrictions it cannot enforce reliably (MCR-460).

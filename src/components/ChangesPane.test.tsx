@@ -17,10 +17,10 @@ const changes = (): Changes => ({
     upstream: { name: 'origin/mcr-1-thing', ahead: 1, behind: 0, mergeBase: null },
     commits: [{ sha: 'b'.repeat(40), short: 'bbbbbbb', subject: 'Second', author: 'T', time: 1 }, { sha: 'c'.repeat(40), short: 'ccccccc', subject: 'First', author: 'T', time: 1 }],
     commitsMore: false,
-    committed: { files: [{ path: 'src/lib.rs', status: 'M', staged: false, unstaged: false, added: 3, removed: 1, binary: false, diff: 'diff --git a/src/lib.rs b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n', diffNote: null, hidden: 0, undone: false }], more: false, note: null },
+    committed: { files: [{ path: 'src/lib.rs', status: 'M', staged: false, unstaged: false, added: 3, removed: 1, binary: false, diff: 'diff --git a/src/lib.rs b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n', diffNote: null, hidden: 0, undone: false, untracked: false }], more: false, note: null },
     uncommitted: { files: [
-      { path: 'big.json', status: 'M', staged: false, unstaged: true, added: 9000, removed: 0, binary: false, diff: null, diffNote: 'too large to show here: run git diff in a terminal', hidden: 0, undone: false },
-      { path: '.env', status: 'A', staged: true, unstaged: false, added: 2, removed: 0, binary: false, diff: `diff --git a/.env b/.env\n@@ -0,0 +1,2 @@\n+NAME=demo\n+${HIDDEN}\n`, diffNote: null, hidden: 1, undone: false },
+      { path: 'big.json', status: 'M', staged: false, unstaged: true, added: 9000, removed: 0, binary: false, diff: null, diffNote: 'too large to show here: read it in a terminal', hidden: 0, undone: false, untracked: false },
+      { path: '.env', status: 'A', staged: true, unstaged: false, added: 2, removed: 0, binary: false, diff: `diff --git a/.env b/.env\n@@ -0,0 +1,2 @@\n+NAME=demo\n+${HIDDEN}\n`, diffNote: null, hidden: 1, undone: false, untracked: false },
     ], more: false, note: null },
     untracked: ['notes/'], untrackedMore: false, hidden: 1,
   },
@@ -62,6 +62,19 @@ describe('Changes pane', () => {
     expect(host.querySelector('.hs-changes-diff')?.textContent).toContain('too large to show here');
     await act(async () => (host.querySelectorAll('.hs-changes-files button')[2] as HTMLButtonElement).click());
     expect(host.querySelector('.hs-diff')?.textContent).toBe('diff --git a/src/lib.rs b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n');
+  });
+
+  it('shows an untracked file like any other, marked as untracked', async () => {
+    const c = changes();
+    const file = { path: 'notes/new.md', status: '?', staged: false, unstaged: true, added: 1, removed: 0, binary: false, diff: 'diff --git a/notes/new.md b/notes/new.md\nnew file mode 100644\n--- /dev/null\n+++ b/notes/new.md\n@@ -0,0 +1 @@\n+hello\n', diffNote: null, hidden: 0, undone: false, untracked: true };
+    vi.mocked(changesApi.read).mockResolvedValue({ ...c, repo: { ...c.repo!, uncommitted: { files: [file], more: false, note: null }, untracked: [], hidden: 0 } });
+    await act(async () => root.render(<ChangesPane session={hosted()} active/>)); await flush();
+    expect(host.textContent).toContain('Uncommitted · 1 · +1 −0');
+    expect(host.textContent).not.toContain('Untracked:');
+    expect(host.querySelector('.hs-changes-files .hs-changes-status')?.className).toBe('hs-changes-status s-A');
+    expect(host.querySelector('.hs-changes-files .hs-changes-status')?.textContent).toBe('?');
+    expect(host.querySelector('.hs-changes-diff h4')?.textContent).toBe('notes/new.md · +1 −0 · untracked');
+    expect([...host.querySelectorAll('.hs-diff span')].map(s => s.className)).toEqual(['hs-diff-meta', 'hs-diff-meta', 'hs-diff-meta', 'hs-diff-meta', 'hs-diff-hunk', 'hs-diff-add']);
   });
 
   it('reads when shown, on focus and on Refresh, and never on a timer', async () => {

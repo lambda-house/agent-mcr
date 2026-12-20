@@ -123,11 +123,11 @@
 ### The Changes pane (MCR-176)
 
 **Rules**
-- The page names a session, never a path. The folder it sends is a hint that only selects: `changes::place` takes it only when git names a tree registered by the session's own repository, or a registered one below the session folder, because a `.git` file anywhere can name any common directory.
-- Git runs as the operator in a folder an agent can write. Call only subcommands that `git::run` guards, and no `%G` in a format: a repository's config can run programs (module docs of `changes.rs` and `git.rs`).
-- Work trees are read from files (`changes::trees`), not with `git worktree list`: `git::run` confines that on Unix only.
+- The page names a session, never a path. Its folder hint only selects: `changes::place` takes only a tree git calls registered, of the session's repository or below its folder (any `.git` file can name any common directory).
+- Git runs as the operator in a folder an agent can write: only subcommands `git::run` guards, no `%G` (a repository's config can run programs).
+- Git only names untracked files; the pane reads them through `open_confined`, as an agent can swap in a link. They come last, with their own limits: a flood never costs tracked ones.
 
-**Known limits** (accepted): a submodule is never followed; a hint on a share that went away holds one worker thread of the app, never the service.
+**Known limits** (accepted): submodules are never followed; untracked files ignore `.gitattributes`; on Windows a link swapped in can show another file of the tree; a hint on a lost share holds one app thread, never the service.
 
 ### Supervision overview (MCR-72)
 
