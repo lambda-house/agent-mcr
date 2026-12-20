@@ -170,7 +170,7 @@ const FileList = memo(function FileList({ title, which, side, shown, choose, unt
         const key = fileKey(which, f.path);
         return <li key={key}>
           <button type="button" aria-pressed={key === shown} onClick={() => choose(key)} title={which === 'uncommitted' ? `${f.path}\n${stagedLabel(f)}` : f.path}>
-            <span className={`hs-changes-status s-${f.status}`}>{f.status}</span>
+            <span className={`hs-changes-status s-${f.untracked ? 'A' : f.status}`}>{f.status}</span>
             <span className="hs-stats-name">{f.path}</span>
             <span className="hs-changes-counts">{counts(f)}</span>
           </button>
@@ -178,7 +178,7 @@ const FileList = memo(function FileList({ title, which, side, shown, choose, unt
       })}
       {side.more && <li className="hs-stats-more">More files not shown.</li>}
     </ul>}
-    {(untracked.length > 0 || untrackedMore) && <p className="hs-stats-note hs-changes-untracked" title="New files git does not track yet: their content is not shown">
+    {(untracked.length > 0 || untrackedMore) && <p className="hs-stats-note hs-changes-untracked" title="Not tracked by git and shown by name only: a repository of its own, or more than can be listed above">
       {untracked.length > 0 ? <>Untracked: {untracked.join(', ')}{untrackedMore ? ', and more' : ''}</> : 'Untracked: more names than can be listed here.'}
     </p>}
   </section>;

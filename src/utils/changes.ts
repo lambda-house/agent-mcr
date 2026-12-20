@@ -9,7 +9,7 @@ import { invoke } from '@tauri-apps/api/core';
  */
 export interface ChangedFile {
   path: string;
-  /** Git's letter: M, A, D, T (type), U (unmerged) */
+  /** Git's letter: M, A, D, T (type), U (unmerged), ? (untracked) */
   status: string;
   /** Uncommitted only: in the index / in the work tree */
   staged: boolean;
@@ -25,6 +25,8 @@ export interface ChangedFile {
   hidden: number;
   /** Uncommitted only: listed by git status, not by the net diff from the head, with staged and work tree diffs */
   undone: boolean;
+  /** Uncommitted only: git does not track it; its diff is its content */
+  untracked: boolean;
 }
 export interface ChangeSide { files: ChangedFile[]; more: boolean; note: string | null }
 export interface Track { name: string; ahead: number; behind: number; mergeBase: string | null }
@@ -43,8 +45,9 @@ export interface Repo {
   commitsMore: boolean;
   /** From the merge base with the base to the head */
   committed: ChangeSide;
-  /** From the head to the work tree, staged or not */
+  /** From the head to the work tree, staged or not, then the untracked files */
   uncommitted: ChangeSide;
+  /** Untracked, by name only: not among the files of `uncommitted` */
   untracked: string[];
   untrackedMore: boolean;
   hidden: number;
@@ -112,7 +115,7 @@ export function aheadBehind(t: Track): string {
 
 /** Where an uncommitted change sits */
 export function stagedLabel(f: ChangedFile): string {
-  return f.staged && f.unstaged ? 'staged, changed since' : f.staged ? 'staged' : 'not staged';
+  return f.untracked ? 'untracked' : f.staged && f.unstaged ? 'staged, changed since' : f.staged ? 'staged' : 'not staged';
 }
 
 /** The file to show first: the one still selected, else the first with a diff, else the first */
