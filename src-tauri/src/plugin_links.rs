@@ -2128,6 +2128,29 @@ mod tests {
     use std::sync::mpsc;
     use tempfile::TempDir;
 
+    // A new FSEvents stream can replay setup writes, and the system may
+    // batch a rename with the recreation of the same path. Wait for a
+    // subsequent, unique event in the fixture before starting the next
+    // phase. This observer never notifies the manager or triggers a build.
+    fn finish_fs_batch(dir: &Path) {
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        let dir = fs::canonicalize(dir).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut watcher = notify::recommended_watcher(tx).unwrap();
+        watcher.watch(&dir, RecursiveMode::NonRecursive).unwrap();
+        let marker = tempfile::Builder::new().suffix(".tmp").tempfile_in(&dir).unwrap();
+        let deadline = Instant::now() + native_event_timeout(5);
+        loop {
+            let event = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("FSEvents did not deliver the fixture marker").unwrap();
+            if event.paths.iter().any(|path| path == marker.path()) {
+                return;
+            }
+        }
+    }
+
     fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
         let start = Instant::now();
         while start.elapsed() < timeout {
@@ -2762,6 +2785,7 @@ mod tests {
         .save(&cfg)
         .unwrap();
 
+        finish_fs_batch(tmp.path());
         let mgr = PluginLinkManager::open_with_runner(&cfg, Duration::from_millis(40), runner.clone());
         let initial = mgr.snapshot().unwrap();
         assert_eq!(initial.links[0].status.state, BuildState::Error);
@@ -2778,6 +2802,7 @@ mod tests {
             assert!(after_move.links[1].status.error.as_deref().unwrap().contains("Source folder not found"));
 
             // Recreate source folder -> watching resumes and new edit triggers build
+            finish_fs_batch(tmp.path());
             fs::create_dir_all(&src).unwrap();
             let after_recreate = mgr.snapshot().unwrap();
             assert_eq!(after_recreate.links[1].status.state, BuildState::Idle);
@@ -2825,6 +2850,7 @@ mod tests {
         fs::create_dir_all(&src).unwrap();
         fs::write(src.join("index.ts"), "v1").unwrap();
 
+        finish_fs_batch(tmp.path());
         struct OutputWritingRunner {
             count: AtomicUsize,
         }
@@ -2865,6 +2891,7 @@ mod tests {
         assert!(wait_until(native_event_timeout(5), || {
             mgr.snapshot().unwrap().links[0].status.state == BuildState::Ok
         }));
+        finish_fs_batch(tmp.path());
         thread::sleep(Duration::from_millis(250));
         assert_eq!(runner.count.load(Ordering::SeqCst), 1, "output write must not trigger loop");
     }
@@ -2968,6 +2995,7 @@ mod tests {
             fail_after: None,
         });
 
+        finish_fs_batch(tmp.path());
         let mgr = PluginLinkManager::open_with_runner(
             &cfg,
             Duration::from_millis(50),
@@ -2981,6 +3009,7 @@ mod tests {
         // Ignored file must not trigger a build
         fs::create_dir_all(src.join("node_modules")).unwrap();
         fs::write(src.join("node_modules").join("x.js"), "ignored").unwrap();
+        finish_fs_batch(tmp.path());
         thread::sleep(Duration::from_millis(180));
         assert_eq!(runner.count.load(Ordering::SeqCst), 0);
 
