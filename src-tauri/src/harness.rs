@@ -8151,7 +8151,14 @@ impl Harness {
             None => None,
         };
         *branch_made = pending.as_ref().and_then(|pending| pending.created_branch()).map(str::to_owned);
-        if matches!(origin, Origin::Unit(_)) {
+        // A Local unit asked for with no base has no checkout to make: each member starts in the
+        // unit's own folder, as a session does (owner, 20 Dec 2026, MCR-676)
+        if matches!(origin, Origin::Unit(_)) && local_unit && req["worktree"].is_null() && req["unitRequest"]["base"] == "" {
+            let folder = req["unitRequest"]["repository"].as_str().ok_or("Missing Unit repository")?;
+            if original_dir.as_deref() != Some(Path::new(folder)) {
+                return Err("The folder does not match the Unit's".into());
+            }
+        } else if matches!(origin, Origin::Unit(_)) {
             let repo = req["worktree"]["repo"].as_str().ok_or("Missing Unit repository")?;
             if !pending.as_ref().is_some_and(|tree| tree.matches_unit(Path::new(repo), req["worktree"]["commit"].as_str())) {
                 return Err("The checkout does not match the Unit repository, new branch or exact head".into());

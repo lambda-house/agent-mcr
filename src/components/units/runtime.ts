@@ -10,7 +10,7 @@ export interface Run { confirmed: boolean; closed?: boolean; replaces?: string; 
 export interface Finding { id: string; severity: string; title: string; where: string }
 export interface Round { round: number; validator: string; head: string; verdict: string; findings: Finding[]; resolved: string[] }
 /** What a run's members recorded with the `unit` tool: their word, not checked against git or GitHub. */
-export interface Delivery { ready?: { branch: string; head: string }[]; runId: string; pullRequest: number | null; head: string | null; rounds: Round[]; open: Record<string, string>; followUps: Record<string, string>; checked: string | null; merged: string | null }
+export interface Delivery { ready?: { branch?: string; head: string }[]; runId: string; pullRequest: number | null; head: string | null; rounds: Round[]; open: Record<string, string>; followUps: Record<string, string>; checked: string | null; merged: string | null }
 /** The session a start confirmed, in the launch's own words: the page selects this one and guesses none. */
 export interface Started { runId: string; member: string; session: string }
 export interface Status {
@@ -35,9 +35,16 @@ export interface Binding { local: boolean; project: string; repository: string; 
 export interface Context extends Binding { runId?: string; member?: string }
 
 export const WORK_FIELDS = { project: 'Work project', base: 'Base branch', localBuild: 'Local build', ciEnvironment: 'CI environment' } as const;
-export const localBinding = (repository: string, base = 'main'): Binding => ({ local: true, project: '', repository, base, localBuild: '', ciEnvironment: '' });
+/** A Local unit's binding. `base` is the branch its members' checkouts start from, or '' for none: they work in the folder itself */
+export const localBinding = (repository: string, base: string): Binding => ({ local: true, project: '', repository, base, localBuild: '', ciEnvironment: '' });
+/**
+ * A unit whose members all work in the repository folder itself (owner, 20 Dec 2026, MCR-676): a Local one with no
+ * base, as a folder outside Git, below a checkout's top or on a detached head has none. It has no commits to name:
+ * the service names each review, and a head it shows there is that name.
+ */
+export const shared = (b: Binding) => b.local && !b.base;
 /** Whether a binding names all the runtime needs to check it */
-export const bound = (b: Binding) => !!b.repository && !!b.base.trim() && (b.local || [b.project, b.localBuild, b.ciEnvironment].every(v => v.trim()));
+export const bound = (b: Binding) => !!b.repository && (b.local || [b.project, b.base, b.localBuild, b.ciEnvironment].every(v => v.trim()));
 
 export interface SavedMember { id: string; role: string; activation: UnitActivation; sessions: number }
 /** The one saved unit, as `units_load` and `units_preview` give it. An editor's unsaved text is never here. */
@@ -81,7 +88,8 @@ export function unitRuntime({ action, binding, revision, digest, run, issue, hea
     // A check and a revocation depend on no charter: they are asked whatever was last read
     digest: action === 'status' || action === 'revoke' ? undefined : digest,
     issue: action === 'start' ? issue?.trim() : undefined,
-    head: action === 'validate' ? head : action === 'replaceValidator' ? run?.head ?? undefined : undefined,
+    // Where the members share the folder nobody names a commit: the service names the review
+    head: shared(binding) ? undefined : action === 'validate' ? head : action === 'replaceValidator' ? run?.head ?? undefined : undefined,
   };
   return invoke<Answer>('unit_runtime', { request });
 }
@@ -91,10 +99,11 @@ export const sessionContext = async (session: string): Promise<Context | undefin
   (await invoke<{ contexts: Context[] }>('unit_context', { session })).contexts[0];
 
 /**
- * The local bindings this repository has history under, latest first, and the branch its checkout is on now
- * (none on a detached head). The app reads the branch from the folder: the page names no base of its own.
+ * The local bindings this folder has history under, latest first, and the branch a unit started here takes as its
+ * base: the folder's, when it is a checkout's top folder on a branch. None means a unit works in the folder itself.
+ * `unread` says Git gave no answer, which is not "no branch". The app reads all of it: the page names no base of its own.
  */
-export const repositoryContexts = (repository: string) => invoke<{ contexts: Context[]; branch?: string }>('unit_context', { repository });
+export const repositoryContexts = (repository: string) => invoke<{ contexts: Context[]; branch?: string; unread?: string }>('unit_context', { repository });
 
 /** The person said no in the app's own dialog: nothing changed and nothing failed. */
 export const cancelled = (reason: unknown) => String(reason) === 'Cancelled';

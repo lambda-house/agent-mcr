@@ -407,7 +407,8 @@ fn unit_repository(access: &AccessState, repository: &str, local: Option<&dyn Fn
 }
 
 /// Why `repository` cannot hold a unit's checkouts, asked of Git before the opt-in and not
-/// at the first launch: a member starts in a worktree of the checkout's top folder.
+/// at the first launch: a member of a unit with a base starts in a worktree of the checkout's
+/// top folder. A Local unit with no base makes no checkout and is not asked (MCR-676).
 fn unit_root(repository: &str) -> Option<String> {
     let dir = std::path::Path::new(repository);
     match crate::changes::top(&crate::changes::SharedGit::started(), dir) {
@@ -418,7 +419,8 @@ fn unit_root(repository: &str) -> Option<String> {
 }
 
 /// The branch `repository`'s checkout is on: the base a one-click Local start takes (MCR-676).
-/// None on a detached head, outside Git, or for a name the service takes for no base.
+/// None on a detached head, outside Git, or for a name the service takes for no base: there
+/// the start names no base and the unit's members work in the folder itself.
 fn unit_branch(git: &dyn crate::changes::Git, repository: &str) -> Option<String> {
     let args = ["symbolic-ref", "--quiet", "--short", "HEAD"].map(String::from);
     let out = git.run(std::path::Path::new(repository), &args, 512).ok()??;
@@ -426,6 +428,20 @@ fn unit_branch(git: &dyn crate::changes::Git, repository: &str) -> Option<String
     let name = name.trim();
     let plain = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b));
     (plain && !out.truncated).then(|| name.to_string())
+}
+
+/// The base a one-click Local start takes in `repository` (owner, 20 Dec 2026, MCR-676): its
+/// branch, when the folder is a checkout's top folder on one. None inside a checkout, outside
+/// Git or on a detached head: a unit starts there too, with no base, and works in the folder
+/// itself. Git that gave no answer is an error and not "no branch": the page starts nothing
+/// then, so a checkout nobody could read is not worked in without its worktrees.
+fn unit_base(git: &dyn crate::changes::Git, repository: &str) -> Result<Option<String>, String> {
+    let dir = std::path::Path::new(repository);
+    match crate::changes::top(git, dir) {
+        Ok(Some(top)) if top == dir => Ok(unit_branch(git, repository)),
+        Ok(_) => Ok(None),
+        Err(e) => Err(format!("Git did not answer for {repository}: {e}")),
+    }
 }
 
 /// No general create fields cross this boundary. The service builds the
@@ -440,7 +456,8 @@ pub async fn unit_runtime(app: tauri::AppHandle, request: Value, access: State<'
         if !crate::features::on(&config, None, crate::features::WORK_UNITS) || runner::consent(&config) != Some(true) {
             return Err("Enable Agent Units and background processes first".into());
         }
-        let root = if checked.prepares() { unit_root(&checked.repository) } else { None };
+        // Asked only where members get checkouts: with no base they work in the folder itself, whatever it is
+        let root = if checked.prepares() && !checked.shared() { unit_root(&checked.repository) } else { None };
         // A Local start is asked nothing (MCR-676): what would refuse its question refuses the start
         if let (true, Some(why)) = (checked.unasked_start(), &root) {
             return Err(why.clone());
@@ -489,8 +506,10 @@ pub async fn unit_context(session: Option<String>, repository: Option<String>, a
         };
         let mut out = service(json!({"op":"unit_context","repository":repository}))?;
         // Read here, from the folder checked above: the page names no base of its own for a first run
-        if let Some(branch) = unit_branch(&crate::changes::SharedGit::started(), &repository) {
-            out["branch"] = json!(branch);
+        match unit_base(&crate::changes::SharedGit::started(), &repository) {
+            Ok(Some(branch)) => out["branch"] = json!(branch),
+            Ok(None) => {}
+            Err(unread) => out["unread"] = json!(unread),
         }
         Ok(out)
     })
@@ -2504,10 +2523,25 @@ mod tests {
         std::fs::create_dir_all(repo.join("inside")).unwrap();
         std::fs::create_dir_all(dir.join("plain")).unwrap();
         assert_eq!(unit_root(repo.to_str().unwrap()), None);
+        let base = |folder: &std::path::Path| unit_base(&crate::changes::SharedGit::started(), folder.to_str().unwrap());
+        assert_eq!(base(&repo).unwrap().as_deref(), Some("main"));
         for folder in [repo.join("inside"), dir.join("plain")] {
             let why = unit_root(folder.to_str().unwrap()).unwrap();
             assert_eq!(why, format!("{} is not the top folder of a Git checkout. Choose the checkout's top folder", folder.display()));
+            // MCR-676: no base to take there, and a unit starts all the same, in the folder itself.
+            // The branch of the checkout around a subfolder is not the subfolder's
+            assert_eq!(base(&folder), Ok(None));
         }
+        crate::worktrees::tests::git(&repo, &["checkout", "-q", "--detach"]);
+        assert_eq!(base(&repo), Ok(None));
+        // Git that gave no answer is not "no branch"
+        struct Silent;
+        impl crate::changes::Git for Silent {
+            fn run(&self, _: &std::path::Path, _: &[String], _: usize) -> Result<Option<crate::changes::Out>, String> {
+                Err("timed out".into())
+            }
+        }
+        assert_eq!(unit_base(&Silent, "/repo").unwrap_err(), "Git did not answer for /repo: timed out");
     }
 
     /// MCR-670: a Work project's repository is one the person opened. A typed or suggested path grants

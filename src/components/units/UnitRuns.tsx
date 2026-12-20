@@ -3,7 +3,7 @@ import { Button } from '@lambda-house/ui';
 import { incident, useIncidentState } from '../../utils/incidents';
 import { pickDirectory } from '../../utils/tauri';
 import { tildePath } from '../../utils/paths';
-import { FULL_COMMIT, WORK_FIELDS, bound, cancelled, loadSavedUnit, unitRuntime, type Action, type Binding, type Delivery, type Recovery, type Run, type SavedUnit, type Status, type Unavailable } from './runtime';
+import { FULL_COMMIT, WORK_FIELDS, bound, cancelled, loadSavedUnit, shared, unitRuntime, type Action, type Binding, type Delivery, type Recovery, type Run, type SavedUnit, type Status, type Unavailable } from './runtime';
 import './units.css';
 
 export interface UnitRunsProps {
@@ -11,7 +11,7 @@ export interface UnitRunsProps {
   binding: Binding;
   /** The run a member row asked for. Its binding is the service's own and is not edited here. */
   run?: string;
-  /** The branch this folder is on and the bases it has local runs from, latest first: each has its own runs, and one is shown at a time */
+  /** The base a start in this folder takes now and the bases it has local runs from, latest first ('' is none: the folder itself). Each has its own runs, and one is shown at a time */
   bases?: string[];
   /** Counts the starts confirmed elsewhere while this is open: each one has the runs read again */
   fresh?: number;
@@ -30,6 +30,8 @@ export interface UnitRunsProps {
 interface Group { runId: string; runs: Run[]; delivery?: Delivery }
 const seat = (member: string) => member === 'supervisor' ? 'lead' : member;
 const LAUNCHES: Action[] = ['engineer', 'validate', 'replaceLead', 'replaceValidator'];
+/** A Local unit with no base, as a folder with no branch to start from gives it (MCR-676) */
+const NO_BASE = 'None: the members work in this folder itself';
 
 /**
  * A project's unit runs (MCR-670): what its members recorded, links to their sessions, and
@@ -128,14 +130,16 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
     else rebind({ repository });
   };
 
-  // A run belongs to the base it started from (MCR-676: the branch its folder was on). Another base's runs, and a
-  // launch left to check there, are one click away and never mixed into this list
+  // A run belongs to the base it started from (MCR-676: the branch its folder was on, or none). Another base's runs,
+  // and a launch left to check there, are one click away and never mixed into this list
   // The bases were read for the folder this opened with: another repository chosen here has its own, not asked for
   const elsewhere = fixed || !binding.local || binding.repository !== given.repository ? [] : bases.filter(base => base !== binding.base);
   // Through the check: it reads the saved unit where none is held, and says why where it cannot
   const rebase = (base: string) => { const on = { ...binding, base }; forget(); setBinding(on); void check(on); };
 
   const ready = !!status?.optedIn && status.approved && !status.blockers.length;
+  // No commit is named where the members share the folder: a head the service gives there is its name for a review
+  const inFolder = shared(binding);
   const latest = new Map<string, Run>();
   const uncertain = new Set<string>();
   const groups: Group[] = [];
@@ -166,12 +170,12 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
       </>}
       {(Object.keys(WORK_FIELDS) as (keyof typeof WORK_FIELDS)[]).filter(field => !binding.local || field === 'base').map(field => [
         <label key={`${field}-label`} htmlFor={`${id}-${field}`}>{field === 'base' && binding.local ? 'Base' : WORK_FIELDS[field]}</label>,
-        fixed ? <code key={field} id={`${id}-${field}`}>{binding[field]}</code>
-          : <input key={field} id={`${id}-${field}`} value={binding[field]} spellCheck={false} onChange={e => rebind({ [field]: e.target.value })}/>,
+        fixed ? <code key={field} id={`${id}-${field}`}>{field === 'base' && inFolder ? NO_BASE : binding[field]}</code>
+          : <input key={field} id={`${id}-${field}`} value={binding[field]} spellCheck={false} placeholder={field === 'base' && binding.local ? NO_BASE : undefined} onChange={e => rebind({ [field]: e.target.value })}/>,
       ])}
     </fieldset>
     {elsewhere.length > 0 && <p className="units-hint units-runs-bases">Runs from another base: {elsewhere.map(base =>
-      <Button key={base} size="xs" disabled={pending} title={`Show the runs started from ${base}`} onClick={() => rebase(base)}>{base}</Button>)}</p>}
+      <Button key={base} size="xs" disabled={pending} title={base ? `Show the runs started from ${base}` : 'Show the runs started with no base, in the folder itself'} onClick={() => rebase(base)}>{base || 'none (the folder itself)'}</Button>)}</p>}
     <div className="units-launch-actions units-runs-actions">
       <Button size="sm" disabled={pending || !bound(binding)} onClick={() => void check()}>Check project</Button>
       {!binding.local && status && !status.optedIn && <Button size="sm" disabled={pending} onClick={() => void perform('optIn')}>Opt in…</Button>}
@@ -193,7 +197,7 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
       <Button size="sm" disabled={pending} onClick={() => void perform('recover')}>Restore verified history…</Button>
     </div>}
     {status && <>
-      <p className="units-launch-state">{binding.local ? 'Local review only' : `${status.optedIn ? 'Project opted in' : 'Opt-in required'} · ${status.approved ? 'Charter approved' : 'Approval required'}`} · charter <code>{status.digest.slice(0, 12)}</code></p>
+      <p className="units-launch-state">{inFolder ? 'Local review only · no branch: the members work in the folder itself, one engineer at a time' : binding.local ? 'Local review only' : `${status.optedIn ? 'Project opted in' : 'Opt-in required'} · ${status.approved ? 'Charter approved' : 'Approval required'}`} · charter <code>{status.digest.slice(0, 12)}</code></p>
       {status.blockers.map(line => <p key={line} className="units-gap">{line}</p>)}
       {!binding.local && !status.optedIn && <p className="units-hint">A project's runs are listed while it is opted in. Opting in asks you first and starts nothing.</p>}
       {status.optedIn && !groups.length && <p className="units-hint">No run is recorded for this project.</p>}
@@ -219,12 +223,12 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
               <Button key={`lead-${run.session}`} size="xs" disabled={launch} onClick={() => void perform('replaceLead', run)}>Replace ended lead…</Button>,
               ...(current ? [
                 <Button key={`engineer-${run.session}`} size="xs" disabled={launch || !!untold} title={untold} onClick={() => void perform('engineer', run)}>Start engineer…</Button>,
-                <label key={`head-${run.session}`} className="units-recovery-commit">Manual validation is recovery for a commit you choose. The lead asks for each review itself.
+                ...(inFolder ? [<span key={`head-${run.session}`} className="units-recovery-commit">Manual validation is recovery: the validator reviews the folder as it is now. The lead asks for each review itself.</span>] : [<label key={`head-${run.session}`} className="units-recovery-commit">Manual validation is recovery for a commit you choose. The lead asks for each review itself.
                   <input aria-label={`Commit to validate in run ${runId.slice(0, 8)}`} placeholder="Full commit id" spellCheck={false} value={head} onChange={e => setHeads({ ...heads, [runId]: e.target.value.trim() })}/>
                   {tested && FULL_COMMIT.test(head) && (tested.some(t => t.head === head)
                     ? <span role="status">An engineer recorded this commit as built and tested on {tested.filter(t => t.head === head).map(t => t.branch).join(', ')}.</span>
-                    : <span role="status" className="units-gap">No engineer recorded this commit as built and tested. A validator started here reviews it without that record.</span>)}</label>,
-                <Button key={`validate-${run.session}`} size="xs" disabled={launch || !!untold || !FULL_COMMIT.test(head)} title={untold} onClick={() => void perform('validate', run)}>Start validator…</Button>] : [])] : []),
+                    : <span role="status" className="units-gap">No engineer recorded this commit as built and tested. A validator started here reviews it without that record.</span>)}</label>]),
+                <Button key={`validate-${run.session}`} size="xs" disabled={launch || !!untold || (!inFolder && !FULL_COMMIT.test(head))} title={untold} onClick={() => void perform('validate', run)}>Start validator…</Button>] : [])] : []),
             ...(available && run.member === 'validator' ? [
               <Button key={`validator-${run.session}`} size="xs" disabled={launch} onClick={() => void perform('replaceValidator', run)}>Replace ended validator without verdict…</Button>] : []),
           ];
@@ -234,9 +238,10 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
           {d && <div className="units-delivery">
             <p>Run {d.runId.slice(0, 8)} · {binding.local ? 'Local review' : d.pullRequest === null ? 'No pull request recorded' : `Pull request #${d.pullRequest}`}
               {d.merged ? ` · Merged as ${d.merged.slice(0, 12)}` : d.checked ? ` · Merge allowed for ${d.checked.slice(0, 12)}` : ''} · as the members recorded it</p>
-            {binding.local && d.ready?.map(({ branch, head }) => <p key={branch + head}>Tested <code>{branch}</code> · <code>{head}</code></p>)}
+            {inFolder ? !!d.ready?.length && <p>Recorded as built and tested in the folder: {d.ready.length === 1 ? 'once' : `${d.ready.length} times`}</p>
+              : binding.local && d.ready?.map(({ branch, head }) => <p key={branch + head}>Tested <code>{branch}</code> · <code>{head}</code></p>)}
             {d.rounds.map(round => <div key={round.round}>
-              <p>Round {round.round} · {round.verdict} · {round.head.slice(0, 12)} · validator {round.validator}</p>
+              <p>Round {round.round} · {round.verdict} · {inFolder ? 'the folder as it was' : round.head.slice(0, 12)} · validator {round.validator}</p>
               {round.findings.map(f => <p key={f.id}>{f.id} · {f.severity} · {f.title} · {f.where}</p>)}
               {round.resolved.length > 0 && <p>Resolved: {round.resolved.join(', ')}</p>}
             </div>)}
@@ -246,7 +251,7 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
             {runs.map(run => <li key={run.session}>
               <Button size="xs" disabled={!run.confirmed || !isLive(run.session)} title={!run.confirmed ? 'This launch was not confirmed' : isLive(run.session) ? 'Show this session in Live' : 'This session has ended and left the list'}
                 onClick={() => onOpenSession(run.session)}>{seat(run.member)} · {run.session}</Button>
-              {run.head && <code title={run.head}>{run.head.slice(0, 12)}</code>}
+              {run.head && !inFolder && <code title={run.head}>{run.head.slice(0, 12)}</code>}
               {run.replaces && <span> · Replaces {run.replaces}</span>}
               {run.digest !== status.charter && <span> · Earlier charter</span>}
               {run.closed && <span> · Missing launch closed</span>}

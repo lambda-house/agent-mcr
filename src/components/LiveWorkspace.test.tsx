@@ -3239,7 +3239,7 @@ describe('a unit from + (MCR-670, MCR-676)', () => {
     expect(texts).toContain('Claude Code');
     expect(item('Units')!.disabled).toBe(true);
     expect(host.querySelectorAll('[role="separator"]').length).toBeGreaterThan(0);
-    expect(item('Feature delivery')!.title).toContain('Starts the lead in this folder at once. It says how the unit works and asks you for the task.');
+    expect(item('Feature delivery')!.title).toContain('Starts the lead for this folder at once. It says how the unit works and asks you for the task.');
     expect(requests()).toEqual([]);
     vi.mocked(harnessApi.list).mockResolvedValue([ended, running, lead]);
     await act(async () => item('Feature delivery')!.click()); await flush(); await flush();
@@ -3264,25 +3264,35 @@ describe('a unit from + (MCR-670, MCR-676)', () => {
     await startUnit();
     expect(sent.find(([command]) => command === 'unit_context')![1]).toEqual({ repository: '/work/repo' });
     expect(requests().map(r => [r.action, r.base])).toEqual([['status', 'feature/x'], ['start', 'feature/x']]);
-    // A detached head, or a branch name no base can have: the app names no branch. Neither the base of an earlier
-    // run nor `main` is taken in its place, which would leave the folder's own commits out without a word
-    for (const unread of [() => ({ contexts: [earlier] }), () => ({ contexts: [] }), () => { throw 'The service did not answer'; }]) {
+  });
+
+  it('starts in any folder, as a session does (owner, 20 Dec 2026): with no branch to start from, with no base, and the members work in the folder itself', async () => {
+    const earlier = { local: true, project: '', repository: '/work/repo', base: 'develop', localBuild: 'local', ciEnvironment: 'none' };
+    vi.mocked(harnessApi.list).mockResolvedValue([ended, running, lead]);
+    // Outside Git, below a checkout's top folder, on a detached head: the app names no branch. Neither the base of
+    // an earlier run nor `main` is taken in its place, and nothing is asked or refused
+    for (const none of [{ contexts: [earlier] }, { contexts: [] }]) {
       sent = [];
-      context = unread;
+      context = () => none;
+      await show();
       await startUnit();
-      expect(starts()).toEqual([]);
-      const alert = said('No unit started in /work/repo. The app read no branch here that a unit can start from')!;
-      expect(alert.textContent).toContain('detached head');
-      expect(alert.textContent).toContain('Check out a branch with such a name, then start the unit again.');
-      await act(async () => [...alert.querySelectorAll('button')].find(b => b.textContent === 'Dismiss')!.click());
+      expect(requests().map(r => [r.action, r.base, r.local])).toEqual([['status', '', true], ['start', '', true]]);
+      expect(host.querySelector('[role="alert"]')).toBeNull();
+      expect(document.querySelector('[role="dialog"]')).toBeNull();
+      expect(shown()).toEqual(['lead-1']);
     }
-    // What the check says of the folder comes first: outside Git there is no branch to speak of
+    // Git that gave no answer is not "no branch": a checkout nobody could read is not worked in without its worktrees
     sent = [];
-    answer = () => ({ ...ready, blockers: ['This folder is not a Git checkout.'] });
+    context = () => ({ contexts: [earlier], unread: 'Git did not answer for /work/repo: timed out' });
     await startUnit();
-    expect(starts()).toEqual([]);
-    expect(said('No unit started in /work/repo. This folder is not a Git checkout.')).toBeDefined();
-    expect(said('The app read no branch')).toBeUndefined();
+    expect(requests()).toEqual([]);
+    const alert = said('No unit started in /work/repo. Git did not answer for /work/repo: timed out. Whether this folder is a Git checkout on a branch decides how the unit works, so nothing was started: start the unit again.')!;
+    await act(async () => [...alert.querySelectorAll('button')].find(b => b.textContent === 'Dismiss')!.click());
+    // A folder no session may start in, or a service that did not answer: said as it was, and nothing is asked with a guess
+    context = () => { throw 'The service did not answer'; };
+    await startUnit();
+    expect(requests()).toEqual([]);
+    expect(said('No unit started in /work/repo. The service did not answer')).toBeDefined();
   });
 
   it('never shows a session the service did not name: not the newest row, and no later poll moves the focus', async () => {
@@ -3379,7 +3389,7 @@ describe('a unit from + (MCR-670, MCR-676)', () => {
       // What the click will do, for the dialog's folder; the profile, plan-first and branch controls are gone, and there is no task to type
       expect(pick('Feature delivery')!.className).toContain('active');
       const dialog = document.querySelector('[role="dialog"]')!;
-      expect(dialog.textContent).toContain('Starts the lead in this folder at once. It says how the unit works and asks you for the task.');
+      expect(dialog.textContent).toContain('Starts the lead for this folder at once. It says how the unit works and asks you for the task.');
       expect(document.querySelector('[aria-label="Launch profile"]')).toBeNull();
       expect(dialog.querySelector('form')).toBeNull();
       expect(start()!.textContent?.trim()).toBe('Start Feature delivery');
@@ -3478,14 +3488,24 @@ describe('a unit from + (MCR-670, MCR-676)', () => {
     expect(other().map(b => b.textContent)).toEqual(['main']);
   });
 
-  it('on no branch opens the runs of the base the last local run used; a start that is answered leaves them open', async () => {
+  it('on no branch opens the runs started with no base, and offers the bases it has runs from; a start that is answered leaves them open', async () => {
     const at = (base: string) => ({ local: true, project: '', repository: '/work/repo', base, localBuild: 'local', ciEnvironment: 'none' });
     context = () => ({ contexts: [at('develop'), at('main'), at('main'), at('develop')] });
     await show();
     await plus();
     await act(async () => item('Unit runs…')!.click()); await flush();
-    expect(requests()).toEqual([expect.objectContaining({ action: 'status', base: 'develop' })]);
+    // What a start here would take now comes first: no base, the folder itself
+    expect(requests()).toEqual([expect.objectContaining({ action: 'status', base: '' })]);
+    expect(document.querySelector('.units-launch-state')!.textContent).toContain('no branch: the members work in the folder itself');
     // Each base once, however many runs started from it
+    expect([...document.querySelectorAll('.units-runs-bases button')].map(b => b.textContent)).toEqual(['develop', 'main']);
+    // Git that gave no answer says nothing of the base: the latest run's is shown
+    await act(async () => [...document.querySelectorAll('button')].find(b => b.textContent === 'Close')!.click());
+    sent = [];
+    context = () => ({ contexts: [at('develop'), at('main')], unread: 'Git did not answer for /work/repo: timed out' });
+    await plus();
+    await act(async () => item('Unit runs…')!.click()); await flush();
+    expect(requests()).toEqual([expect.objectContaining({ action: 'status', base: 'develop' })]);
     expect([...document.querySelectorAll('.units-runs-bases button')].map(b => b.textContent)).toEqual(['main']);
     await act(async () => [...document.querySelectorAll('button')].find(b => b.textContent === 'Close')!.click());
     // A start is on its way when the runs are opened: its answer shows the lead and closes nothing
@@ -3597,7 +3617,7 @@ describe('a unit from + (MCR-670, MCR-676)', () => {
     context = () => again.promise;
     await plus();
     await act(async () => item('Unit runs…')!.click()); await flush();
-    await act(async () => again.give({ contexts: [{ ...here, base: 'develop' }] })); await flush();
+    await act(async () => again.give({ contexts: [{ ...here, base: 'develop' }], branch: 'develop' })); await flush();
     expect(document.querySelector('.units-runs')).not.toBeNull();
     expect(requests()).toEqual([expect.objectContaining({ action: 'status', repository: '/work/repo', base: 'develop' })]);
   });

@@ -31,6 +31,8 @@ const type = (input: HTMLInputElement, value: string) => act(async () => {
 });
 const asked = () => vi.mocked(invoke).mock.calls.filter(([command]) => command === 'unit_runtime').map(([, args]) => (args as { request: Record<string, unknown> }).request);
 const last = () => asked()[asked().length - 1];
+const offered = () => [...host.querySelectorAll<HTMLButtonElement>('.units-runs-bases button')];
+const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
 const show = (props: Partial<Parameters<typeof UnitRuns>[0]> = {}) => act(async () => root.render(
   <UnitRuns binding={work} home="/home/me" isLive={id => live.includes(id)} onOpenSession={onOpenSession} onLaunched={onLaunched} onUnconfirmed={onUnconfirmed} {...props}/>));
 
@@ -178,7 +180,7 @@ it('shows a local run\'s tested branch and commit after its sessions are gone', 
     ready: [{ branch: 'unit-engineer', head: 'a'.repeat(40) }],
     rounds: [{ round: 1, validator: 'v1', head: 'a'.repeat(40), verdict: 'approve', resolved: [], findings: [] }],
   }] };
-  await show({ binding: localBinding('/repo') });
+  await show({ binding: localBinding('/repo', 'main') });
   expect(asked()[0]).toEqual(expect.objectContaining({ action: 'status', local: true, project: '', repository: '/repo', base: 'main' }));
   const text = host.querySelector('.units-run')!.textContent!;
   expect(text).toContain('Run local-ru · Fix addition');
@@ -278,7 +280,7 @@ it('shows a member\'s run with the binding the service recorded, and takes the p
 });
 
 it('asks for a Work project explicitly when a folder alone is known', async () => {
-  await show({ binding: localBinding('/repo') });
+  await show({ binding: localBinding('/repo', 'main') });
   expect(host.querySelector('[aria-pressed=true]')!.textContent).toBe('Local');
   await click('Work project');
   // Nothing is asked with half a binding
@@ -472,7 +474,7 @@ it('says whether an engineer recorded the commit chosen for manual validation as
 });
 
 it('shows a Local project without an opt-in or an approval, and a run whose lead has not recorded the task yet (MCR-676)', async () => {
-  const here = localBinding('/repo');
+  const here = localBinding('/repo', 'main');
   result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, issue: '', digest: status.charter }] };
   live = ['previous'];
   await show({ binding: here });
@@ -497,8 +499,46 @@ it('shows a Local project without an opt-in or an approval, and a run whose lead
   expect(asked().map(r => r.action)).toEqual(['status', 'status']);
 });
 
-const offered = () => [...host.querySelectorAll<HTMLButtonElement>('.units-runs-bases button')];
-const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+it('shows a unit in a folder with no branch as it works: no base, no commit to name, and a review of the folder as it is (MCR-676)', async () => {
+  const name = 'f'.repeat(64);
+  const mine = { ...lead, issue: 'Tidy the notes', digest: status.charter };
+  const lost: Run = { ...mine, member: 'validator', session: 'lost', head: name };
+  const delivery = { runId: 'old', pullRequest: null, head: null, ready: [{ head: 'e'.repeat(64) }, { head: name }], open: { '1.1': 'P2' }, followUps: {}, checked: null, merged: null,
+    rounds: [{ round: 1, validator: 'first', head: 'e'.repeat(64), verdict: 'request-changes', findings: [{ id: '1.1', severity: 'P2', title: 'A note is missing', where: 'notes.md' }], resolved: [] }] };
+  result = { ...status, optedIn: true, approved: true, runs: [mine], delivery: [delivery] };
+  await show({ binding: localBinding('/notes', ''), bases: ['', 'main'] });
+  expect(asked()).toEqual([expect.objectContaining({ action: 'status', local: true, repository: '/notes', base: '' })]);
+  expect(host.querySelector('.units-launch-state')!.textContent).toBe('Local review only · no branch: the members work in the folder itself, one engineer at a time · charter abc');
+  const base = host.querySelector<HTMLInputElement>('.units-launch-grid input')!;
+  expect([base.value, base.placeholder]).toEqual(['', 'None: the members work in this folder itself']);
+  expect(button('Check project')!.disabled).toBe(false);
+  // The service's name for a review is no commit, and is shown as none
+  expect(host.querySelector('.units-delivery')!.textContent).toContain('Recorded as built and tested in the folder: 2 times');
+  expect(host.querySelector('.units-delivery')!.textContent).toContain('Round 1 · request-changes · the folder as it was · validator first');
+  expect(host.textContent).not.toContain('eeeeeeeeeeee');
+  // Recovery asks for no commit there: a validator reviews the folder as it is now
+  expect(host.querySelector('.units-recovery-commit input')).toBeNull();
+  expect(host.querySelector('.units-recovery-commit')!.textContent).toBe('Manual validation is recovery: the validator reviews the folder as it is now. The lead asks for each review itself.');
+  result = { ...status, optedIn: true, approved: true, runs: [mine, lost], delivery: [delivery] };
+  await click('Start validator…');
+  expect(last()).toEqual(expect.objectContaining({ action: 'validate', runId: 'old', base: '', head: undefined }));
+  // A lost validator's name is not sent back as a head: the service refuses any there
+  expect(host.textContent).not.toContain('ffffffffffff');
+  await click('Replace ended validator without verdict…');
+  expect(last()).toEqual(expect.objectContaining({ action: 'replaceValidator', target: 'lost', head: undefined }));
+  // The runs this folder has from a branch are another list
+  expect(offered().map(b => [b.textContent, b.title])).toEqual([['main', 'Show the runs started from main']]);
+  await act(async () => offered()[0].click()); await settle();
+  expect(offered().map(b => [b.textContent, b.title])).toEqual([['none (the folder itself)', 'Show the runs started with no base, in the folder itself']]);
+  expect(host.querySelector('.units-recovery-commit input')).not.toBeNull();
+});
+
+it('shows a member row\'s run in a folder with no branch with its base said, not left empty', async () => {
+  result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, digest: status.charter }] };
+  await show({ binding: localBinding('/notes', ''), run: 'old' });
+  expect(host.querySelector('.units-launch-grid code:not([title])')!.textContent).toBe('None: the members work in this folder itself');
+});
+
 
 it('offers the other bases a folder has runs from, and asks for the one chosen (MCR-676)', async () => {
   result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, issue: 'Only on feature/x', digest: status.charter }] };
@@ -575,7 +615,7 @@ it('reads the runs again for each start confirmed elsewhere while it is open', a
 });
 
 it('blocks a Local project\'s history only as the way to its restore, and names no opt-in (MCR-676)', async () => {
-  const here = localBinding('/repo');
+  const here = localBinding('/repo', 'main');
   vi.mocked(invoke).mockImplementation(async command => {
     switch (command) {
       case 'units_load': return { shipped, yaml: shipped, revision, runtime: true };

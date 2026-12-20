@@ -199,9 +199,7 @@ const LEAD_WAIT_MS = 10_000;
 /** The unit dialog: a project's runs, or the wait for the binding the service holds for them */
 type UnitDialog = { view: 'runs'; binding: Binding; run?: string; bases?: string[]; fresh?: number } | { view: 'wait' };
 /** What a unit's lead does first, for the menus: a start asks nothing more (MCR-676) */
-const UNIT_START = 'Starts the lead in this folder at once. It says how the unit works and asks you for the task. Local branch only: nothing is pushed or merged.';
-/** No start from a base nobody named: the last run's or `main` would leave the folder's own commits out, unsaid */
-const NO_UNIT_BRANCH = 'The app read no branch here that a unit can start from: the checkout has a detached head, its branch name has characters other than letters, digits and . _ - /, or Git did not answer. Check out a branch with such a name, then start the unit again.';
+const UNIT_START = 'Starts the lead for this folder at once. It says how the unit works and asks you for the task. Local only: nothing is pushed or merged.';
 /** A unit member's seat as a row says it: the member that leads is the lead */
 const unitSeat = (member: string | undefined) => !member ? 'member' : member === 'supervisor' ? 'lead' : member;
 
@@ -791,8 +789,9 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
   const unitUnconfirmed = (message: string) => { setUnitFailures(all => all.includes(message) ? all : [...all, message]); void refresh(); loadResumable(); };
   /**
    * One click starts the saved unit's lead in a folder, as a session starts (owner, 20 Dec 2026, MCR-676): no form,
-   * no task, no opt-in and nothing asked. The lead says how the unit works and asks for the task in its own terminal.
-   * What stops a start is said in Live with the folder: nothing else shows that the click was taken.
+   * no task, no opt-in and nothing asked, in any folder a session starts in. The lead says how the unit works and asks
+   * for the task in its own terminal. What stops a start is said in Live with the folder: nothing else shows that the
+   * click was taken.
    */
   const startUnit = async (folder: string, pane: string) => {
     if (!folder || unitStarts.current.has(folder)) return;
@@ -808,14 +807,15 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
       if (why) { stopped(why); return; }
       const gaps = roleGaps(saved);
       if (gaps.length) { stopped(`This installation lacks roles the unit needs: ${gaps.join('; ')}`); return; }
-      // From the branch the folder is on, as a session starts where the folder is. The app reads it: none is guessed
-      // from an earlier run. Without one the check is still asked, for what it says of the folder
-      const branch = (await repositoryContexts(folder).catch(() => undefined))?.branch;
-      const binding = localBinding(folder, branch);
+      // From the branch the folder is on, where it is a checkout's top folder on one: each member gets a checkout of
+      // its own. Anywhere else there is no base, and the members work in the folder itself. The app reads which: none
+      // is guessed from an earlier run, and Git that gave no answer starts nothing, in either way of working
+      const known = await repositoryContexts(folder);
+      if (known.unread) { stopped(`${known.unread}. Whether this folder is a Git checkout on a branch decides how the unit works, so nothing was started: start the unit again.`); return; }
+      const binding = localBinding(folder, known.branch ?? '');
       const checked = await unitRuntime({ action: 'status', binding, revision: saved.revision });
       if (!('digest' in checked)) { stopped('Its Units history waits for a verified restore: open Unit runs from this folder\'s + to restore it.'); return; }
       if (checked.blockers.length) { stopped(checked.blockers.join(' ')); return; }
-      if (!branch) { stopped(NO_UNIT_BRANCH); return; }
       let started;
       try { started = await unitRuntime({ action: 'start', binding, revision: saved.revision, digest: checked.digest }); }
       // A start that failed may have left a launch to check: nothing here sends it again
@@ -832,15 +832,17 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
   const listsSession = (session: string) => hosted.some(h => h.id === session);
   const openUnitSession = (session: string) => { showUnit(null); closeNewAgent(); select(session); };
   /**
-   * A folder's runs, for the branch it is on: the base a start here takes, so a launch to check is where the start said.
-   * On no branch, for the base of its last local run. The bases it has runs from are offered in the dialog.
+   * A folder's runs, for the base a start here takes now (its branch, or none: the folder itself), so a launch to
+   * check is where the start said. The other bases it has runs from are offered in the dialog.
    */
   const openUnitRuns = async (folder: string) => {
     showUnit({ view: 'wait' });
     const at = unitAsk.current;
     const known = await repositoryContexts(folder).catch(() => undefined);
-    const bases = [...new Set([...(known?.branch ? [known.branch] : []), ...(known?.contexts ?? []).map(c => c.base)])];
-    if (at === unitAsk.current) showUnit({ view: 'runs', binding: localBinding(folder, bases[0]), bases });
+    // What Git did not say is not taken for "no base": the folder's recorded runs are shown, the latest first
+    const now = known && !known.unread ? [known.branch ?? ''] : [];
+    const bases = [...new Set([...now, ...(known?.contexts ?? []).map(c => c.base)])];
+    if (at === unitAsk.current) showUnit({ view: 'runs', binding: localBinding(folder, bases[0] ?? ''), bases });
   };
   /** A member's run, asked with the binding the service recorded for it: the row's own mark and folder decide nothing */
   const viewUnitRun = async (h: Hosted) => {
