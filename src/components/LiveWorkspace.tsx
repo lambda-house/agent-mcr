@@ -842,7 +842,10 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
     // What Git did not say is not taken for "no base": the folder's recorded runs are shown, the latest first
     const now = known && !known.unread ? [known.branch ?? ''] : [];
     const bases = [...new Set([...now, ...(known?.contexts ?? []).map(c => c.base)])];
-    if (at === unitAsk.current) showUnit({ view: 'runs', binding: localBinding(folder, bases[0] ?? ''), bases });
+    if (at !== unitAsk.current) return;
+    // Nothing says which runs to show: neither Git nor a recorded run. "No base" is not stated for a folder nobody read
+    if (!bases.length) { showUnit(null); setError(`${known?.unread ?? `The service did not say which branch ${tildePath(folder, home)} is on`}. Open Unit runs again.`); return; }
+    showUnit({ view: 'runs', binding: localBinding(folder, bases[0]), bases });
   };
   /** A member's run, asked with the binding the service recorded for it: the row's own mark and folder decide nothing */
   const viewUnitRun = async (h: Hosted) => {

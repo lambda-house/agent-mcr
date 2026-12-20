@@ -197,7 +197,7 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
       <Button size="sm" disabled={pending} onClick={() => void perform('recover')}>Restore verified history…</Button>
     </div>}
     {status && <>
-      <p className="units-launch-state">{inFolder ? 'Local review only · no branch: the members work in the folder itself, one engineer at a time' : binding.local ? 'Local review only' : `${status.optedIn ? 'Project opted in' : 'Opt-in required'} · ${status.approved ? 'Charter approved' : 'Approval required'}`} · charter <code>{status.digest.slice(0, 12)}</code></p>
+      <p className="units-launch-state">{inFolder ? 'Local review only · no branch to start from: the members work in the folder itself, one engineer at a time' : binding.local ? 'Local review only' : `${status.optedIn ? 'Project opted in' : 'Opt-in required'} · ${status.approved ? 'Charter approved' : 'Approval required'}`} · charter <code>{status.digest.slice(0, 12)}</code></p>
       {status.blockers.map(line => <p key={line} className="units-gap">{line}</p>)}
       {!binding.local && !status.optedIn && <p className="units-hint">A project's runs are listed while it is opted in. Opting in asks you first and starts nothing.</p>}
       {status.optedIn && !groups.length && <p className="units-hint">No run is recorded for this project.</p>}
@@ -223,7 +223,8 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
               <Button key={`lead-${run.session}`} size="xs" disabled={launch} onClick={() => void perform('replaceLead', run)}>Replace ended lead…</Button>,
               ...(current ? [
                 <Button key={`engineer-${run.session}`} size="xs" disabled={launch || !!untold} title={untold} onClick={() => void perform('engineer', run)}>Start engineer…</Button>,
-                ...(inFolder ? [<span key={`head-${run.session}`} className="units-recovery-commit">Manual validation is recovery: the validator reviews the folder as it is now. The lead asks for each review itself.</span>] : [<label key={`head-${run.session}`} className="units-recovery-commit">Manual validation is recovery for a commit you choose. The lead asks for each review itself.
+                ...(inFolder ? [<span key={`head-${run.session}`} className="units-recovery-commit">Manual validation is recovery: the validator reviews the folder as it is now. The lead asks for each review itself.
+                  {tested && !tested.some(t => !d?.rounds.some(r => r.head === t.head)) && <span role="status" className="units-gap">No engineer recorded the work as built and tested{d?.rounds.length ? ' since the last verdict' : ''}. A validator started here reviews the folder without that record.</span>}</span>] : [<label key={`head-${run.session}`} className="units-recovery-commit">Manual validation is recovery for a commit you choose. The lead asks for each review itself.
                   <input aria-label={`Commit to validate in run ${runId.slice(0, 8)}`} placeholder="Full commit id" spellCheck={false} value={head} onChange={e => setHeads({ ...heads, [runId]: e.target.value.trim() })}/>
                   {tested && FULL_COMMIT.test(head) && (tested.some(t => t.head === head)
                     ? <span role="status">An engineer recorded this commit as built and tested on {tested.filter(t => t.head === head).map(t => t.branch).join(', ')}.</span>

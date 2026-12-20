@@ -420,28 +420,34 @@ fn unit_root(repository: &str) -> Option<String> {
 
 /// The branch `repository`'s checkout is on: the base a one-click Local start takes (MCR-676).
 /// None on a detached head, outside Git, or for a name the service takes for no base: there
-/// the start names no base and the unit's members work in the folder itself.
-fn unit_branch(git: &dyn crate::changes::Git, repository: &str) -> Option<String> {
+/// the start names no base and the unit's members work in the folder itself. Git that could not
+/// run or ran out of time is an error: nobody read whether there is a branch.
+fn unit_branch(git: &dyn crate::changes::Git, repository: &str) -> Result<Option<String>, String> {
     let args = ["symbolic-ref", "--quiet", "--short", "HEAD"].map(String::from);
-    let out = git.run(std::path::Path::new(repository), &args, 512).ok()??;
-    let name = String::from_utf8(out.stdout).ok()?;
+    let Some(out) = git.run(std::path::Path::new(repository), &args, 512)? else { return Ok(None) };
+    let Ok(name) = String::from_utf8(out.stdout) else { return Ok(None) };
     let name = name.trim();
     let plain = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b));
-    (plain && !out.truncated).then(|| name.to_string())
+    Ok((plain && !out.truncated).then(|| name.to_string()))
 }
 
 /// The base a one-click Local start takes in `repository` (owner, 20 Dec 2026, MCR-676): its
-/// branch, when the folder is a checkout's top folder on one. None inside a checkout, outside
-/// Git or on a detached head: a unit starts there too, with no base, and works in the folder
-/// itself. Git that gave no answer is an error and not "no branch": the page starts nothing
-/// then, so a checkout nobody could read is not worked in without its worktrees.
+/// branch, when the folder is a checkout's top folder on one that has a commit. None inside a
+/// checkout, outside Git, on a detached head or in a repository with no commit yet (no worktree
+/// can be made from its branch): a unit starts there too, with no base, and works in the folder
+/// itself. So does one in a folder Git refuses to read (an owner it does not trust, say): Git's
+/// refusal looks like "not a work tree" here, and Git refuses the members there as well. Git
+/// that could not run or ran out of time is an error and not "no branch": the page starts
+/// nothing then, so a checkout nobody had time to read is not worked in without its worktrees.
 fn unit_base(git: &dyn crate::changes::Git, repository: &str) -> Result<Option<String>, String> {
     let dir = std::path::Path::new(repository);
-    match crate::changes::top(git, dir) {
-        Ok(Some(top)) if top == dir => Ok(unit_branch(git, repository)),
-        Ok(_) => Ok(None),
-        Err(e) => Err(format!("Git did not answer for {repository}: {e}")),
+    let unread = |e: String| format!("Git did not answer for {repository}: {e}");
+    if crate::changes::top(git, dir).map_err(unread)?.as_deref() != Some(dir) {
+        return Ok(None);
     }
+    let Some(branch) = unit_branch(git, repository).map_err(unread)? else { return Ok(None) };
+    let born = ["rev-parse", "--verify", "--quiet", "HEAD"].map(String::from);
+    Ok(git.run(dir, &born, 512).map_err(unread)?.map(|_| branch))
 }
 
 /// No general create fields cross this boundary. The service builds the
@@ -2534,6 +2540,12 @@ mod tests {
         }
         crate::worktrees::tests::git(&repo, &["checkout", "-q", "--detach"]);
         assert_eq!(base(&repo), Ok(None));
+        // A new repository is on a branch that has no commit: no worktree can start from it
+        let new = dir.join("new");
+        std::fs::create_dir_all(&new).unwrap();
+        crate::worktrees::tests::git(&new, &["init", "--initial-branch=main", "-q"]);
+        assert_eq!(unit_branch(&crate::changes::SharedGit::started(), new.to_str().unwrap()).unwrap().as_deref(), Some("main"));
+        assert_eq!(base(&new), Ok(None));
         // Git that gave no answer is not "no branch"
         struct Silent;
         impl crate::changes::Git for Silent {
@@ -2542,6 +2554,23 @@ mod tests {
             }
         }
         assert_eq!(unit_base(&Silent, "/repo").unwrap_err(), "Git did not answer for /repo: timed out");
+        // Nor is a top folder Git said only part about: the checkout is not worked in without its worktrees
+        struct TopOnly(&'static str);
+        impl crate::changes::Git for TopOnly {
+            fn run(&self, dir: &std::path::Path, args: &[String], limit: usize) -> Result<Option<crate::changes::Out>, String> {
+                if args.iter().any(|a| a == self.0) {
+                    return Err("timed out".into());
+                }
+                crate::changes::SharedGit::started().run(dir, args, limit)
+            }
+        }
+        crate::worktrees::tests::git(&repo, &["checkout", "-q", "main"]);
+        let top = repo.to_str().unwrap();
+        assert_eq!(unit_base(&TopOnly(""), top).unwrap().as_deref(), Some("main"));
+        // Neither the branch nor whether it has a commit
+        for call in ["symbolic-ref", "--verify"] {
+            assert_eq!(unit_base(&TopOnly(call), top).unwrap_err(), format!("Git did not answer for {top}: timed out"), "{call}");
+        }
     }
 
     /// MCR-670: a Work project's repository is one the person opened. A typed or suggested path grants
@@ -2589,24 +2618,24 @@ mod tests {
             }
         }
         let branch = |said| unit_branch(&Says(said), "/repo");
-        assert_eq!(branch(Ok(Some(("release/1.2_x-y\n", false)))).as_deref(), Some("release/1.2_x-y"));
-        // A detached head, a folder outside Git, Git that did not answer
-        assert_eq!(branch(Ok(None)), None);
-        assert_eq!(branch(Err("timed out".into())), None);
+        assert_eq!(branch(Ok(Some(("release/1.2_x-y\n", false)))).unwrap().as_deref(), Some("release/1.2_x-y"));
+        // A detached head or a folder outside Git has none; Git that did not answer said neither
+        assert_eq!(branch(Ok(None)), Ok(None));
+        assert_eq!(branch(Err("timed out".into())), Err("timed out".into()));
         for odd in ["", "\n", "two words\n", "-f\nmain\n", "main;rm\n", "caf\u{e9}\n"] {
-            assert_eq!(branch(Ok(Some((odd, false)))), None, "{odd:?}");
+            assert_eq!(branch(Ok(Some((odd, false)))), Ok(None), "{odd:?}");
         }
-        assert_eq!(branch(Ok(Some(("main", true)))), None);
+        assert_eq!(branch(Ok(Some(("main", true)))), Ok(None));
         // As Git says it of a real checkout
         let tmp = tempfile::tempdir().unwrap();
         let repo = dunce::canonicalize(tmp.path()).unwrap().join("repo");
         crate::worktrees::tests::init(&repo);
         let real = || unit_branch(&crate::changes::SharedGit::started(), repo.to_str().unwrap());
-        assert_eq!(real().as_deref(), Some("main"));
+        assert_eq!(real().unwrap().as_deref(), Some("main"));
         crate::worktrees::tests::git(&repo, &["checkout", "-q", "-b", "develop"]);
-        assert_eq!(real().as_deref(), Some("develop"));
+        assert_eq!(real().unwrap().as_deref(), Some("develop"));
         crate::worktrees::tests::git(&repo, &["checkout", "-q", "--detach"]);
-        assert_eq!(real(), None);
+        assert_eq!(real(), Ok(None));
     }
 
     /// MCR-246: the Connect dialog names exactly the address the service is

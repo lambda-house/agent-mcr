@@ -3496,7 +3496,7 @@ describe('a unit from + (MCR-670, MCR-676)', () => {
     await act(async () => item('Unit runs…')!.click()); await flush();
     // What a start here would take now comes first: no base, the folder itself
     expect(requests()).toEqual([expect.objectContaining({ action: 'status', base: '' })]);
-    expect(document.querySelector('.units-launch-state')!.textContent).toContain('no branch: the members work in the folder itself');
+    expect(document.querySelector('.units-launch-state')!.textContent).toContain('no branch to start from: the members work in the folder itself');
     // Each base once, however many runs started from it
     expect([...document.querySelectorAll('.units-runs-bases button')].map(b => b.textContent)).toEqual(['develop', 'main']);
     // Git that gave no answer says nothing of the base: the latest run's is shown
@@ -3508,6 +3508,18 @@ describe('a unit from + (MCR-670, MCR-676)', () => {
     expect(requests()).toEqual([expect.objectContaining({ action: 'status', base: 'develop' })]);
     expect([...document.querySelectorAll('.units-runs-bases button')].map(b => b.textContent)).toEqual(['main']);
     await act(async () => [...document.querySelectorAll('button')].find(b => b.textContent === 'Close')!.click());
+    // With no run recorded either, nothing says which runs to show: "no base" is not stated for a folder nobody read
+    sent = [];
+    context = () => ({ contexts: [], unread: 'Git did not answer for /work/repo: timed out' });
+    await plus();
+    await act(async () => item('Unit runs…')!.click()); await flush();
+    expect([requests(), document.querySelector('.units-runs')]).toEqual([[], null]);
+    expect(host.textContent).toContain('Git did not answer for /work/repo: timed out. Open Unit runs again.');
+    context = () => { throw new Error('down'); };
+    await plus();
+    await act(async () => item('Unit runs…')!.click()); await flush();
+    expect([requests(), document.querySelector('.units-runs')]).toEqual([[], null]);
+    expect(host.textContent).toContain('The service did not say which branch /work/repo is on. Open Unit runs again.');
     // A start is on its way when the runs are opened: its answer shows the lead and closes nothing
     context = () => ({ contexts: [], branch: 'main' });
     const start = held<unknown>();

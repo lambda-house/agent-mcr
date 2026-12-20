@@ -508,7 +508,7 @@ it('shows a unit in a folder with no branch as it works: no base, no commit to n
   result = { ...status, optedIn: true, approved: true, runs: [mine], delivery: [delivery] };
   await show({ binding: localBinding('/notes', ''), bases: ['', 'main'] });
   expect(asked()).toEqual([expect.objectContaining({ action: 'status', local: true, repository: '/notes', base: '' })]);
-  expect(host.querySelector('.units-launch-state')!.textContent).toBe('Local review only · no branch: the members work in the folder itself, one engineer at a time · charter abc');
+  expect(host.querySelector('.units-launch-state')!.textContent).toBe('Local review only · no branch to start from: the members work in the folder itself, one engineer at a time · charter abc');
   const base = host.querySelector<HTMLInputElement>('.units-launch-grid input')!;
   expect([base.value, base.placeholder]).toEqual(['', 'None: the members work in this folder itself']);
   expect(button('Check project')!.disabled).toBe(false);
@@ -526,6 +526,13 @@ it('shows a unit in a folder with no branch as it works: no base, no commit to n
   expect(host.textContent).not.toContain('ffffffffffff');
   await click('Replace ended validator without verdict…');
   expect(last()).toEqual(expect.objectContaining({ action: 'replaceValidator', target: 'lost', head: undefined }));
+  // Nothing recorded as tested since the last verdict is said, as it is for a commit nobody recorded
+  result = { ...status, optedIn: true, approved: true, runs: [mine, lost], delivery: [{ ...delivery, ready: [{ head: 'e'.repeat(64) }] }] };
+  await click('Check project');
+  expect(host.querySelector('.units-recovery-commit .units-gap')!.textContent).toBe('No engineer recorded the work as built and tested since the last verdict. A validator started here reviews the folder without that record.');
+  result = { ...status, optedIn: true, approved: true, runs: [mine, lost], delivery: [delivery] };
+  await click('Check project');
+  expect(host.querySelector('.units-recovery-commit .units-gap')).toBeNull();
   // The runs this folder has from a branch are another list
   expect(offered().map(b => [b.textContent, b.title])).toEqual([['main', 'Show the runs started from main']]);
   await act(async () => offered()[0].click()); await settle();

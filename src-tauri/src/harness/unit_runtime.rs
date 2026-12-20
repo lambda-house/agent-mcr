@@ -20,7 +20,7 @@ const LOCAL_LIMIT: &str = "Local task only. Read the operator's task with the un
 const LOCAL_ASK: &str = " No task is recorded yet. First tell the operator in a few lines how this unit works: its members, what each does, how a review runs and what the unit never does. Then ask the operator for the task and record it in one line with the unit tool, action task, before you start an engineer.";
 /// A Local unit in a folder that has no branch to start from (owner, 20 Dec 2026, MCR-676): outside Git, below a
 /// checkout's top folder, or on a detached head. No member gets a checkout, a branch or a commit of its own
-const FOLDER_LIMIT: &str = "Local task only. Read the operator's task with the unit tool, action status, field issue. Every member of this unit works in the same folder, the one the lead started in: there is no branch, checkout or commit per member, so one engineer works at a time and the validator changes nothing. No Work memory, publishing, pull request, merge, release or deployment. Use only local tests. Report done after your final handoff. The lead reports what was done, what was tested and the verdict, and finishes last.";
+const FOLDER_LIMIT: &str = "Local task only. Read the operator's task with the unit tool, action status, field issue. Every member of this unit works in the same folder, the one the lead started in: there is no branch, checkout or commit per member, so one engineer works at a time, nobody commits, switches a branch, stashes, resets or cleans there, and the validator must change nothing. No Work memory, publishing, pull request, merge, release or deployment. Use only local tests. Report done after your final handoff. The lead reports what was done, what was tested and the verdict, and finishes last.";
 const LOCAL_SCOPE: &str = "local-repository-v1";
 
 /// A Local task as the operator or the lead gives it: one short line of data, never a link or terminal input
@@ -41,7 +41,7 @@ const LIMIT: &str = "Delivery for this run's issue only. The lead alone pushes u
 fn tool_guide(member: &str, local: bool, shared: bool) -> &'static str {
     if shared {
         return match member {
-            "supervisor" => " Use the unit tool. Start an engineer with engineer: it works in this folder, one at a time. Once it has recorded ready, request review with no head and no pr: the validator reads the folder as it is. Read status for the verdict, address findings and request a new review after the next ready as needed. Leave the work in the folder for the operator.",
+            "supervisor" => " Use the unit tool. Start an engineer with engineer: it works in this folder, one at a time. Once it has recorded ready, request review with no head and no pr: the validator reads the folder as it is. Keep the folder still while it does: first tell the engineer to stop changing it, and start no engineer and change nothing until the verdict. Read status for the verdict, address findings and request a new review after the next ready as needed. Leave the work in the folder for the operator.",
             "engineer" => " When the build and the tests pass, call the unit tool with action ready and no head, then tell the lead.",
             _ => " Record your verdict with the unit tool, action verdict: approve, request-changes or reject, each finding with a severity P1, P2 or P3, a title and where. List in resolved the earlier finding ids the folder no longer shows.",
         };
@@ -273,8 +273,8 @@ impl Request {
                 self.head.as_deref()?
             ),
             Action::CloseMissing => format!(
-                "Close missing launch {} in run {} only if the runner has no such session. A validator counts as lost. Check the checkout before retrying",
-                self.target.as_deref()?, self.run_id.as_deref()?
+                "Close missing launch {} in run {} only if the runner has no such session. A validator counts as lost. Check the {} before retrying",
+                self.target.as_deref()?, self.run_id.as_deref()?, if self.shared() { "folder" } else { "checkout" }
             ),
             Action::Reconcile => format!(
                 "Confirm the recorded launch of {} in run {} only if the runner matches it",
@@ -299,7 +299,7 @@ impl Request {
             format!("\n\nCharter {}", self.digest.as_deref()?)
         };
         if self.shared() {
-            return Some(format!("{action}\n\nLocal folder {}\nNo branch: every member works in this folder\n\n{FOLDER_LIMIT}{charter}", self.repository));
+            return Some(format!("{action}\n\nLocal folder {}\nNo branch to start from: every member works in this folder\n\n{FOLDER_LIMIT}{charter}", self.repository));
         }
         if self.local {
             return Some(format!("{action}\n\nLocal repository {}\nBase {}\n\n{LOCAL_LIMIT}{charter}", self.repository, self.base));
@@ -870,7 +870,7 @@ impl Book {
 
     fn verdict(&mut self, run: &str, validator: &str, head: &str, args: &Value) -> Result<Value, String> {
         if self.judged(run, validator) {
-            return Err("Your verdict is recorded. A new head gets a new validator.".into());
+            return Err(if self.shared(run) { "Your verdict is recorded. The next review gets a new validator." } else { "Your verdict is recorded. A new head gets a new validator." }.into());
         }
         let verdict: Verdict = serde_json::from_value(args["verdict"].clone())
             .map_err(|_| "verdict: approve, request-changes or reject")?;
@@ -1217,7 +1217,7 @@ impl Book {
                         if r.action == Action::ReplaceValidator
                             && !latest.is_some_and(|v| Some(&v.session) == r.target.as_ref() && v.head == asked)
                         {
-                            return Err("Only the latest ended validator on the same head can be replaced".into());
+                            return Err(if r.shared() { "Only the latest ended validator of this review can be replaced" } else { "Only the latest ended validator on the same head can be replaced" }.into());
                         }
                         let max = p.unit.spec.delivery.max_rounds.min(4) as usize;
                         if previous.len() >= max {
@@ -2679,6 +2679,13 @@ mod tests {
         req["digest"] = status["digest"].clone();
         req["action"] = json!("start");
         assert_eq!(Request::parse(req.clone()).unwrap().question(), None);
+        // The role guide wins over a member's task, so it says the same of such a folder: an
+        // engineer told to branch and commit, or a validator told to keep its checkout free of
+        // local changes, would do that to the operator's own folder
+        for (role, never) in [("implementer", "make no branch and no commit"), ("validator", "no edit, commit, stash, reset, checkout or clean")] {
+            let guide = profiles::role_guide(role);
+            assert!(guide.contains("one folder with no branch") && guide.contains(never), "{role}");
+        }
         // Nobody has a commit to name there
         let mut named = req.clone();
         named["head"] = json!("a".repeat(40));
@@ -2695,6 +2702,8 @@ mod tests {
         let typed = |n: usize| lock(&spawned)[n]["argv"].to_string();
         assert!(typed(0).contains("Every member of this unit works in the same folder") && typed(0).contains("No task is recorded yet"));
         assert!(!typed(0).contains("Work in the assigned checkout"));
+        // Told, not held: nothing stops a member that writes during a review
+        assert!(typed(0).contains("Keep the folder still while it does") && typed(0).contains("the validator must change nothing"));
         let unit = |who: &str, args: Value| h.agent_tool(who, "unit", &args);
         unit(&lead, json!({"action":"task","task":"Tidy the notes"})).unwrap();
         let made = unit(&lead, json!({"action":"engineer"})).unwrap();
@@ -2738,7 +2747,11 @@ mod tests {
         let fourth = call(&req).unwrap()["started"]["session"].as_str().unwrap().to_owned();
         let closed = unit(&fourth, json!({"action":"verdict","verdict":"approve","resolved":["1.1"]})).unwrap();
         assert_eq!((closed["rounds"].as_array().unwrap().len(), &closed["open"]), (2, &json!({})));
-        assert_eq!(lock(&spawned).len(), 6);
+        // An engineer that ended frees the folder for the next one
+        h.runner(json!({"op":"signal","id":engineer,"signal":"HUP"})).unwrap();
+        let next = unit(&lead, json!({"action":"engineer"})).unwrap()["started"].as_str().unwrap().to_owned();
+        assert!(next != engineer && here(&next));
+        assert_eq!(lock(&spawned).len(), 7);
         // The same folder's runs from a branch, if it ever has one, are another base's
         assert_eq!(h.control(&json!({"op":"unit_context","repository":folder})).unwrap()["contexts"][0]["base"], "");
         super::super::tests::stop_test_runner(&dir, server);
