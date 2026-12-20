@@ -102,6 +102,7 @@ Use disposable executors. Record the effective review policy before each test. F
 | B10 | Repeat with bare Codex outside the automatic root. | The operator receives the prompt. |
 | B11 | Create Claude and Codex executors with distinct initial tasks (MCR-465). | Each task arrives exactly once after startup in its intended session. |
 | B12 | Repeat in a fresh folder that requires trust. | No input reaches the question. After the operator responds, delivery occurs once or the lead receives a refusal. |
+| B13 | In a disposable B8 store, compare a normal restart, runner replacement and resume from Past. Repeat with review fields omitted from the saved session, retaining the original mode text. | With checks passing, intact grants survive. Missing grants keep operator review on all three paths. Restart explains the missing grant without claiming who reviewed earlier turns. A fresh eligible conversation still gets automatic review. |
 
 ## C · Live prompts and unsent input
 
