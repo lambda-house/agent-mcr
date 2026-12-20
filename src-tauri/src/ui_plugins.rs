@@ -822,10 +822,17 @@ fn announce(app: &tauri::AppHandle, id: String) {
     let _ = app.emit(PLUGIN_CHANGED_EVENT, UiPluginChangedPayload { id });
 }
 
+// FSEvents can batch even a single edit for over ten seconds on a busy
+// Mac. Allow for delivery only in tests awaiting a real filesystem event.
+// Keep the shorter limits on registration, build time and responsiveness.
+#[cfg(test)]
+pub(crate) fn native_event_timeout(seconds: u64) -> Duration {
+    Duration::from_secs(if cfg!(target_os = "macos") { 60 } else { seconds })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::TempDir;
 
     fn write_plugin(
@@ -1273,31 +1280,24 @@ mod tests {
 
     #[test]
     fn debouncer_coalesces_rapid_changes() {
-        let count = Arc::new(AtomicUsize::new(0));
-        let last = Arc::new(Mutex::new(String::new()));
-        let count_cb = Arc::clone(&count);
-        let last_cb = Arc::clone(&last);
-
+        let (tx, rx) = std::sync::mpsc::channel();
         let (debouncer, handle) = Debouncer::new(
             Duration::from_millis(60),
-            move |id| {
-                count_cb.fetch_add(1, Ordering::SeqCst);
-                *last_cb.lock().unwrap() = id;
+            move |id| tx.send(id).unwrap(),
+            // Queue the burst on the worker itself. It cannot drain the
+            // pending ids between pushes if the scheduler pauses the test.
+            |deb| {
+                for _ in 0..5 {
+                    deb.push("rex-mode".to_string());
+                }
             },
-            |_| {},
         );
-
-        for _ in 0..5 {
-            debouncer.push("rex-mode".to_string());
-            thread::sleep(Duration::from_millis(10));
-        }
-        thread::sleep(Duration::from_millis(150));
-
-        assert_eq!(count.load(Ordering::SeqCst), 1);
-        assert_eq!(last.lock().unwrap().as_str(), "rex-mode");
-
+        debouncer.request_reattach();
+        let first = rx.recv_timeout(Duration::from_secs(5));
         debouncer.stop();
         handle.join().unwrap();
+        assert_eq!(first.unwrap(), "rex-mode");
+        assert!(rx.try_recv().is_err(), "one burst must emit only once");
     }
 
     #[test]
@@ -1328,17 +1328,17 @@ mod tests {
             Some("export const v = 1;"),
             None,
         );
-        let got = rx.recv_timeout(Duration::from_secs(5)).expect("create event");
+        let got = rx.recv_timeout(native_event_timeout(5)).expect("create event");
         assert_eq!(got, "alpha");
         while rx.try_recv().is_ok() {}
 
         fs::write(root.join("alpha").join("index.js"), "export const v = 2;").unwrap();
-        let got = rx.recv_timeout(Duration::from_secs(5)).expect("edit event");
+        let got = rx.recv_timeout(native_event_timeout(5)).expect("edit event");
         assert_eq!(got, "alpha");
         while rx.try_recv().is_ok() {}
 
         fs::remove_dir_all(root.join("alpha")).unwrap();
-        let got = rx.recv_timeout(Duration::from_secs(5)).expect("remove subfolder event");
+        let got = rx.recv_timeout(native_event_timeout(5)).expect("remove subfolder event");
         assert_eq!(got, "alpha");
         while rx.try_recv().is_ok() {}
 
@@ -1349,7 +1349,7 @@ mod tests {
             Some("export const v = 3;"),
             None,
         );
-        let got = rx.recv_timeout(Duration::from_secs(5)).expect("recreate subfolder event");
+        let got = rx.recv_timeout(native_event_timeout(5)).expect("recreate subfolder event");
         assert_eq!(got, "alpha");
     }
 
@@ -1386,7 +1386,7 @@ mod tests {
             None,
         );
         let got = rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(native_event_timeout(5))
             .expect("recreate root event for beta");
         assert_eq!(got, "beta");
 
@@ -1397,7 +1397,7 @@ mod tests {
         // A later edit inside the recreated root must also be observed (proves recursive watch re-attached)
         fs::write(root.join("beta").join("index.js"), "export const v = 2;").unwrap();
         let got = rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(native_event_timeout(5))
             .expect("edit after root recreate");
         assert_eq!(got, "beta");
     }

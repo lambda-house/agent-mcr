@@ -2123,9 +2123,33 @@ pub(crate) mod stall {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui_plugins::native_event_timeout;
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
     use tempfile::TempDir;
+
+    // A new FSEvents stream can replay setup writes, and the system may
+    // batch a rename with the recreation of the same path. Wait for a
+    // subsequent, unique event in the fixture before starting the next
+    // phase. This observer never notifies the manager or triggers a build.
+    fn finish_fs_batch(dir: &Path) {
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        let dir = fs::canonicalize(dir).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut watcher = notify::recommended_watcher(tx).unwrap();
+        watcher.watch(&dir, RecursiveMode::NonRecursive).unwrap();
+        let marker = tempfile::Builder::new().suffix(".tmp").tempfile_in(&dir).unwrap();
+        let deadline = Instant::now() + native_event_timeout(5);
+        loop {
+            let event = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("FSEvents did not deliver the fixture marker").unwrap();
+            if event.paths.iter().any(|path| path == marker.path()) {
+                return;
+            }
+        }
+    }
 
     fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
         let start = Instant::now();
@@ -2761,6 +2785,7 @@ mod tests {
         .save(&cfg)
         .unwrap();
 
+        finish_fs_batch(tmp.path());
         let mgr = PluginLinkManager::open_with_runner(&cfg, Duration::from_millis(40), runner.clone());
         let initial = mgr.snapshot().unwrap();
         assert_eq!(initial.links[0].status.state, BuildState::Error);
@@ -2777,6 +2802,7 @@ mod tests {
             assert!(after_move.links[1].status.error.as_deref().unwrap().contains("Source folder not found"));
 
             // Recreate source folder -> watching resumes and new edit triggers build
+            finish_fs_batch(tmp.path());
             fs::create_dir_all(&src).unwrap();
             let after_recreate = mgr.snapshot().unwrap();
             assert_eq!(after_recreate.links[1].status.state, BuildState::Idle);
@@ -2784,7 +2810,7 @@ mod tests {
             thread::sleep(Duration::from_millis(150));
 
             fs::write(src.join("index.ts"), "v2").unwrap();
-            assert_eq!(started_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+            assert_eq!(started_rx.recv_timeout(native_event_timeout(5)).unwrap(), 1);
             assert!(wait_until(Duration::from_secs(2), || {
                 mgr.snapshot().unwrap().links[1].status.state == BuildState::Ok
             }));
@@ -2801,7 +2827,7 @@ mod tests {
             thread::sleep(Duration::from_millis(150));
 
             fs::write(missing_src.join("index.ts"), "v2").unwrap();
-            assert_eq!(started_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+            assert_eq!(started_rx.recv_timeout(native_event_timeout(5)).unwrap(), 1);
             assert!(wait_until(Duration::from_secs(2), || {
                 mgr.snapshot().unwrap().links[0].status.state == BuildState::Ok
             }));
@@ -2824,6 +2850,7 @@ mod tests {
         fs::create_dir_all(&src).unwrap();
         fs::write(src.join("index.ts"), "v1").unwrap();
 
+        finish_fs_batch(tmp.path());
         struct OutputWritingRunner {
             count: AtomicUsize,
         }
@@ -2861,9 +2888,10 @@ mod tests {
         thread::sleep(Duration::from_millis(150));
 
         fs::write(src.join("index.ts"), "v2").unwrap();
-        assert!(wait_until(Duration::from_secs(5), || {
+        assert!(wait_until(native_event_timeout(5), || {
             mgr.snapshot().unwrap().links[0].status.state == BuildState::Ok
         }));
+        finish_fs_batch(tmp.path());
         thread::sleep(Duration::from_millis(250));
         assert_eq!(runner.count.load(Ordering::SeqCst), 1, "output write must not trigger loop");
     }
@@ -2967,6 +2995,7 @@ mod tests {
             fail_after: None,
         });
 
+        finish_fs_batch(tmp.path());
         let mgr = PluginLinkManager::open_with_runner(
             &cfg,
             Duration::from_millis(50),
@@ -2980,12 +3009,13 @@ mod tests {
         // Ignored file must not trigger a build
         fs::create_dir_all(src.join("node_modules")).unwrap();
         fs::write(src.join("node_modules").join("x.js"), "ignored").unwrap();
+        finish_fs_batch(tmp.path());
         thread::sleep(Duration::from_millis(180));
         assert_eq!(runner.count.load(Ordering::SeqCst), 0);
 
         // Real edit triggers watcher -> debouncer -> build
         fs::write(src.join("index.ts"), "export const v = 2;").unwrap();
-        assert_eq!(started_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+        assert_eq!(started_rx.recv_timeout(native_event_timeout(5)).unwrap(), 1);
         assert!(wait_until(Duration::from_secs(2), || {
             mgr.snapshot().unwrap().links[0].status.state == BuildState::Ok
         }));
@@ -3348,7 +3378,7 @@ mod tests {
             // The other link is watched and builds
             wait_source_watched(&mgr, &links[1].source_dir);
             fs::write(Path::new(&links[1].source_dir).join("index.ts"), "v2").unwrap();
-            assert!(wait_until(Duration::from_secs(10), || runner.runs("local") > 0), "{step:?}");
+            assert!(wait_until(native_event_timeout(10), || runner.runs("local") > 0), "{step:?}");
 
             // Periodic checks and polls start no second thread on the folder
             thread::sleep(RECONCILE_INTERVAL + Duration::from_millis(300));
@@ -3361,7 +3391,7 @@ mod tests {
             assert_ne!(status(&snapshot_of(&mgr), "share").state, BuildState::Error);
             let before = runner.runs("share");
             fs::write(share.join("index.ts"), "v2").unwrap();
-            assert!(wait_until(Duration::from_secs(10), || runner.runs("share") > before), "{step:?}");
+            assert!(wait_until(native_event_timeout(10), || runner.runs("share") > before), "{step:?}");
         }
     }
 
@@ -3464,7 +3494,7 @@ mod tests {
         drop(stall);
         wait_source_watched(&mgr, &links[0].source_dir);
         fs::write(share.join("index.ts"), "v2").unwrap();
-        assert!(wait_until(Duration::from_secs(10), || runner.runs("share") > 0));
+        assert!(wait_until(native_event_timeout(10), || runner.runs("share") > 0));
     }
 
     #[test]
