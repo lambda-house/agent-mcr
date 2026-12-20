@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## Agent MCR 202612.20.1 (2026-12-20)
+
+- From Live, use **+** to start a Local unit in any folder. The lead opens in a session and asks for the task. Use **Unit runs** to check the folder or recover damaged history.
+- Settings → Links shows references and their destinations together. Choosing a folder without a usable remote clears the previous GitHub or GitLab address.
+- Needs You gives each title its own line. Session names appear once in prompts and holds, with status badges below.
+- When Codex cannot resume with automatic review, the message explains which permission is missing.
+
 - External UI plugins are Experimental and off by default. In Settings → Plugins, approve only plugins you trust. They have full access to the app. A changed plugin needs approval again. Simple Mode (`rex-mode`) is now an external plugin (MCR-596).
 - Settings → Plugins lets you link a source folder and run its build command on changes. Source watchers start in the background so an unavailable folder no longer delays the service. You can inspect the last build, rebuild or unlink the folder (MCR-610).
 - Antigravity keeps its configuration folder guard and refuses to start with role restrictions it cannot enforce reliably (MCR-460).
