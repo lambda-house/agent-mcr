@@ -8377,7 +8377,7 @@ impl Harness {
             } else if !codex_review_ceiling_allows && replacing.is_some_and(|id| lock(&self.store).sessions.get(id).is_some_and(|t| t.codex_auto_review)) {
                 Err("its right to automatic review was withdrawn, or a later launch of its conversation had none: start a new session instead")
             } else if !codex_review_ceiling_allows && replacing.is_some() {
-                Err("a restart keeps the operator review it ran with: start a new session instead")
+                Err("no valid automatic review grant for this restart: start a new session instead")
             } else if !codex_review_ceiling_allows {
                 Err("no record that its conversation may have automatic review")
             } else if !launch.codex_review_cwd_supported(self.launch_os()) {
@@ -34606,6 +34606,47 @@ Esc to cancel";
         }
     }
 
+    /// A build predating MCR-518 can retain effectiveMode while dropping
+    /// the grant. That display string proves neither permission nor refusal.
+    #[test]
+    #[cfg(unix)]
+    fn codex_restart_reports_a_missing_grant_without_guessing_the_previous_reviewer() {
+        for intact in [true, false] {
+            let t = UnderRoot::new("review-history-");
+            let id = t.start("codex", json!({}));
+            assert!(t.auto(&id));
+            let conversation = "7b2f6a10-4c3d-4e5f-8a9b-0c1d2e3f4a5b";
+            t.converses(&id, conversation);
+            let mut state = serde_json::to_value(&*lock(&t.h.store)).unwrap();
+            if !intact {
+                state["schema"] = json!(4);
+                state["sessions"][&id].as_object_mut().unwrap().retain(|key, _| !key.to_ascii_lowercase().contains("review"));
+            }
+            let (store, lost) = read_store(&serde_json::to_vec(&state).unwrap()).unwrap();
+            assert!(lost.is_empty(), "{lost:?}");
+            t.h.update(|s| *s = store);
+            assert!(t.mode(&id).contains("automatic approval review"));
+
+            let id = t.restart(&id);
+            assert_eq!(t.auto(&id), intact);
+            if !intact {
+                assert!(t.asks(&id));
+                assert!(t.mode(&id).contains("no valid automatic review grant for this restart"), "{}", t.mode(&id));
+            }
+            // Runner replacement uses the same plan and handover after shutdown.
+            let plan = t.h.restart_plan(&id, true, false).unwrap();
+            t.h.update(|s| s.restarting.insert(id.clone()));
+            let id = t.h.restart_launch(plan).unwrap()["id"].as_str().unwrap().to_string();
+            assert_eq!(t.auto(&id), intact);
+            t.ends(&id);
+            t.past(&id);
+            let resumed = t.start("codex", json!({"resume": conversation}));
+            assert_eq!(t.auto(&resumed), intact);
+            assert!(t.auto(&t.start("codex", json!({}))));
+            t.stop();
+        }
+    }
+
     /// MCR-465 with MCR-518: the hooks a Codex session with automatic review
     /// reported before its record are applied with the review on the record,
     /// so a kept request marks nothing. Its terminal alone says that the
@@ -35276,7 +35317,7 @@ Esc to cancel";
         // The one that ran keeps what it was started with, also through a restart
         let before = t.restart(&before);
         assert!(t.asks(&before));
-        assert!(t.mode(&before).contains("a restart keeps the operator review it ran with: start a new session instead"), "{}", t.mode(&before));
+        assert!(t.mode(&before).contains("no valid automatic review grant for this restart: start a new session instead"), "{}", t.mode(&before));
 
         // A restart, a runner restart, a resume from Past and a fork keep it
         let lead = t.restart(&lead);
@@ -35554,7 +35595,7 @@ Esc to cancel";
         assert!(t.mode(&before).contains(lost), "{}", t.mode(&before));
         // From here on it did run with the operator's review
         let before = t.restart(&before);
-        assert!(t.mode(&before).contains("a restart keeps the operator review it ran with"), "{}", t.mode(&before));
+        assert!(t.mode(&before).contains("no valid automatic review grant for this restart"), "{}", t.mode(&before));
         t.stop();
     }
 

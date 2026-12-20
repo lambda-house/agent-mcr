@@ -87,11 +87,14 @@ The exception to D6 (owner, 15 Dec 2026): an eligible session's sandbox escalati
 **Who may pass it on**
 - Each launch records it (`delegates_auto_review`). New executors and restarts check the whole chain above.
 - The root Supervisor may, by the executor's own role. A lead that delivers may not.
-- Resume, fork and restart go by the conversation's last recorded launch; a refusal outlives its record. No record: no grant.
+- A normal restart and a runner restart both keep the session's recorded ceiling. Within it Codex can retry a failed capability check. A later refusal for the same conversation also blocks review. Resume from Past and fork require a grant from the newest recorded launch, with refusals winning ties.
+- An older build can keep the display text (`effectiveMode`) while dropping grant fields on save. A missing grant tells us nothing about who reviewed earlier turns. Never infer one from that text, a backup or socket access. A fresh conversation goes through all checks again.
 - Forgetting a session widens nothing (MCR-585): those below lose the right if it had none, else keep whom theirs came through (`review_via`). Not recorded: any withdrawal takes it.
 - A running reviewed session is not bound below a lower ceiling.
 - The operator can give it to a running Claude session in the app (MCR-548, `Store::review_step`). A withdrawal takes it from all that have it through that session, also in Past, but not a fork. No grant if a record shows an implementer ran it (`review_bar`). The dialog names an unknown past.
 - Known limit: that past is lost when nothing of it is listed, or it ran between two `/new`.
+
+**Diagnosing prompts** · Unix sockets and ports describe sandbox access. Codex still uses `on-request`. The reviewer setting selects who handles a request, subject to managed policy. An agent can explicitly request escalation even for a read. [Codex rules](https://developers.openai.com/codex/rules/) apply to command prefixes. A simple chain can be checked command by command, while redirection or substitution can leave a whole shell invocation that a saved `gh` prefix does not cover.
 
 ## A Codex session's own `TMPDIR` (`session_tmp.rs`, MCR-243)
 
