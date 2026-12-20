@@ -47,7 +47,7 @@ In this order (`on`, `resolve`):
 
 ### Agent Units
 
-`work-units` requires explicit backend support. Rust rechecks after native dialogs. Imports are drafts. No rights without project opt-in and explicit charter approval. Approval delegates delivery to the run's lead ([units.md](units.md)).
+`work-units` requires explicit backend support. Rust rechecks after native dialogs. Imports are drafts. No delivery rights without a Work project's opt-in and charter approval. Approval delegates delivery to the run's lead ([units.md](units.md)).
 
 ## Update history
 

@@ -31,6 +31,8 @@ const type = (input: HTMLInputElement, value: string) => act(async () => {
 });
 const asked = () => vi.mocked(invoke).mock.calls.filter(([command]) => command === 'unit_runtime').map(([, args]) => (args as { request: Record<string, unknown> }).request);
 const last = () => asked()[asked().length - 1];
+const offered = () => [...host.querySelectorAll<HTMLButtonElement>('.units-runs-bases button')];
+const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
 const show = (props: Partial<Parameters<typeof UnitRuns>[0]> = {}) => act(async () => root.render(
   <UnitRuns binding={work} home="/home/me" isLive={id => live.includes(id)} onOpenSession={onOpenSession} onLaunched={onLaunched} onUnconfirmed={onUnconfirmed} {...props}/>));
 
@@ -178,7 +180,7 @@ it('shows a local run\'s tested branch and commit after its sessions are gone', 
     ready: [{ branch: 'unit-engineer', head: 'a'.repeat(40) }],
     rounds: [{ round: 1, validator: 'v1', head: 'a'.repeat(40), verdict: 'approve', resolved: [], findings: [] }],
   }] };
-  await show({ binding: localBinding('/repo') });
+  await show({ binding: localBinding('/repo', 'main') });
   expect(asked()[0]).toEqual(expect.objectContaining({ action: 'status', local: true, project: '', repository: '/repo', base: 'main' }));
   const text = host.querySelector('.units-run')!.textContent!;
   expect(text).toContain('Run local-ru · Fix addition');
@@ -278,7 +280,7 @@ it('shows a member\'s run with the binding the service recorded, and takes the p
 });
 
 it('asks for a Work project explicitly when a folder alone is known', async () => {
-  await show({ binding: localBinding('/repo') });
+  await show({ binding: localBinding('/repo', 'main') });
   expect(host.querySelector('[aria-pressed=true]')!.textContent).toBe('Local');
   await click('Work project');
   // Nothing is asked with half a binding
@@ -469,4 +471,212 @@ it('says whether an engineer recorded the commit chosen for manual validation as
   await click('Check project');
   expect(commit().value).toBe('b'.repeat(40));
   expect(said()).toBeNull();
+});
+
+it('shows a Local project without an opt-in or an approval, and a run whose lead has not recorded the task yet (MCR-676)', async () => {
+  const here = localBinding('/repo', 'main');
+  result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, issue: '', digest: status.charter }] };
+  live = ['previous'];
+  await show({ binding: here });
+  expect(asked()).toEqual([expect.objectContaining({ action: 'status', local: true, repository: '/repo' })]);
+  for (const label of ['Opt in…', 'Review charter…', 'Revoke opt-in…', 'Block and restore history…']) expect(button(label)).toBeUndefined();
+  expect(host.querySelector('.units-launch-state')!.textContent).toBe('Local review only · charter abc');
+  expect(host.textContent).not.toContain('opted in');
+  expect(host.querySelector('.units-run h4')!.textContent).toBe('Run old · No task recorded yet');
+  // No member is asked for before the lead has the task: the service would refuse it after its question
+  const untold = 'The lead records the task first: it asks you for it in its session';
+  expect([button('Start engineer…')!.disabled, button('Start engineer…')!.title]).toEqual([true, untold]);
+  const commit = host.querySelector<HTMLInputElement>('.units-recovery-commit input')!;
+  await act(async () => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(commit, 'b'.repeat(40)); commit.dispatchEvent(new Event('input', { bubbles: true })); });
+  expect([button('Start validator…')!.disabled, button('Start validator…')!.title]).toEqual([true, untold]);
+  // A lead that ended is still replaced: the new one asks for the task
+  expect(button('Replace ended lead…')!.disabled).toBe(false);
+  // With the task recorded, recovery is asked of the service as for any project
+  result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, issue: 'Add the export button', digest: status.charter }] };
+  await click('Check project');
+  expect([button('Start engineer…')!.disabled, button('Start engineer…')!.title]).toEqual([false, '']);
+  expect(button('Start validator…')!.disabled).toBe(false);
+  expect(asked().map(r => r.action)).toEqual(['status', 'status']);
+});
+
+it('shows a unit in a folder with no branch as it works: no base, no commit to name, and a review of the folder as it is (MCR-676)', async () => {
+  const name = 'f'.repeat(64);
+  const mine = { ...lead, issue: 'Tidy the notes', digest: status.charter };
+  const lost: Run = { ...mine, member: 'validator', session: 'lost', head: name };
+  const delivery = { runId: 'old', pullRequest: null, head: null, ready: [{ head: 'e'.repeat(64) }, { head: name }], open: { '1.1': 'P2' }, followUps: {}, checked: null, merged: null,
+    rounds: [{ round: 1, validator: 'first', head: 'e'.repeat(64), verdict: 'request-changes', findings: [{ id: '1.1', severity: 'P2', title: 'A note is missing', where: 'notes.md' }], resolved: [] }] };
+  result = { ...status, optedIn: true, approved: true, runs: [mine], delivery: [delivery] };
+  await show({ binding: localBinding('/notes', ''), bases: ['', 'main'] });
+  expect(asked()).toEqual([expect.objectContaining({ action: 'status', local: true, repository: '/notes', base: '' })]);
+  expect(host.querySelector('.units-launch-state')!.textContent).toBe('Local review only · no branch to start from: the members work in the folder itself, one engineer at a time · charter abc');
+  const base = host.querySelector<HTMLInputElement>('.units-launch-grid input')!;
+  expect([base.value, base.placeholder]).toEqual(['', 'None: the members work in this folder itself']);
+  expect(button('Check project')!.disabled).toBe(false);
+  // The service's name for a review is no commit, and is shown as none
+  expect(host.querySelector('.units-delivery')!.textContent).toContain('Recorded as built and tested in the folder: 2 times');
+  expect(host.querySelector('.units-delivery')!.textContent).toContain('Round 1 · request-changes · the folder as it was · validator first');
+  expect(host.textContent).not.toContain('eeeeeeeeeeee');
+  // Recovery asks for no commit there: a validator reviews the folder as it is now
+  expect(host.querySelector('.units-recovery-commit input')).toBeNull();
+  expect(host.querySelector('.units-recovery-commit')!.textContent).toBe('Manual validation is recovery: the validator reviews the folder as it is now. The lead asks for each review itself.');
+  result = { ...status, optedIn: true, approved: true, runs: [mine, lost], delivery: [delivery] };
+  await click('Start validator…');
+  expect(last()).toEqual(expect.objectContaining({ action: 'validate', runId: 'old', base: '', head: undefined }));
+  // A lost validator's name is not sent back as a head: the service refuses any there
+  expect(host.textContent).not.toContain('ffffffffffff');
+  await click('Replace ended validator without verdict…');
+  expect(last()).toEqual(expect.objectContaining({ action: 'replaceValidator', target: 'lost', head: undefined }));
+  // Nothing recorded as tested since the last verdict is said, as it is for a commit nobody recorded
+  result = { ...status, optedIn: true, approved: true, runs: [mine, lost], delivery: [{ ...delivery, ready: [{ head: 'e'.repeat(64) }] }] };
+  await click('Check project');
+  expect(host.querySelector('.units-recovery-commit .units-gap')!.textContent).toBe('No engineer recorded the work as built and tested since the last verdict. A validator started here reviews the folder without that record.');
+  result = { ...status, optedIn: true, approved: true, runs: [mine, lost], delivery: [delivery] };
+  await click('Check project');
+  expect(host.querySelector('.units-recovery-commit .units-gap')).toBeNull();
+  // The runs this folder has from a branch are another list
+  expect(offered().map(b => [b.textContent, b.title])).toEqual([['main', 'Show the runs started from main']]);
+  await act(async () => offered()[0].click()); await settle();
+  expect(offered().map(b => [b.textContent, b.title])).toEqual([['none (the folder itself)', 'Show the runs started with no base, in the folder itself']]);
+  expect(host.querySelector('.units-recovery-commit input')).not.toBeNull();
+});
+
+it('shows a member row\'s run in a folder with no branch with its base said, not left empty', async () => {
+  result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, digest: status.charter }] };
+  await show({ binding: localBinding('/notes', ''), run: 'old' });
+  expect(host.querySelector('.units-launch-grid code:not([title])')!.textContent).toBe('None: the members work in this folder itself');
+});
+
+
+it('offers the other bases a folder has runs from, and asks for the one chosen (MCR-676)', async () => {
+  result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, issue: 'Only on feature/x', digest: status.charter }] };
+  await show({ binding: localBinding('/repo', 'feature/x'), bases: ['feature/x', 'develop', 'main'] });
+  expect(host.querySelector('.units-runs-bases')!.textContent).toBe('Runs from another base: developmain');
+  expect(host.textContent).toContain('Only on feature/x');
+  // The other base's runs are not this list: it goes at the click, before the answer
+  let give!: (value: unknown) => void;
+  result = new Promise(yes => { give = yes; });
+  await act(async () => offered()[1].click());
+  expect(asked().map(r => [r.action, r.base])).toEqual([['status', 'feature/x'], ['status', 'main']]);
+  expect(host.textContent).not.toContain('Only on feature/x');
+  await act(async () => give({ ...status, optedIn: true, approved: true, runs: [] })); await settle();
+  expect(host.textContent).toContain('No run is recorded for this project.');
+  expect(host.querySelector<HTMLInputElement>('.units-launch-grid input')!.value).toBe('main');
+  expect(offered().map(b => b.textContent)).toEqual(['feature/x', 'develop']);
+});
+
+it('offers no other base for a run a member row asked for', async () => {
+  result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, digest: status.charter }] };
+  await show({ binding: localBinding('/repo', 'main'), run: 'old', bases: ['main', 'develop'] });
+  expect(host.querySelector('.units-runs-bases')).toBeNull();
+});
+
+it('offers no other base for a Work project', async () => {
+  await show({ bases: ['main', 'develop'] });
+  expect(host.querySelector('.units-runs-bases')).toBeNull();
+});
+
+it('offers the bases only for the folder they were read for', async () => {
+  result = { ...status, optedIn: true, approved: true, runs: [] };
+  await show({ binding: localBinding('/repo', 'main'), bases: ['main', 'develop'] });
+  expect(offered().map(b => b.textContent)).toEqual(['develop']);
+  vi.mocked(pickDirectory).mockResolvedValueOnce('/other');
+  await click('Change…'); await settle();
+  expect(host.querySelector('.units-runs-bases')).toBeNull();
+  vi.mocked(pickDirectory).mockResolvedValueOnce('/repo');
+  await click('Change…'); await settle();
+  expect(offered().map(b => b.textContent)).toEqual(['develop']);
+});
+
+it('reads the saved unit for a chosen base where none is held, and says why where it cannot', async () => {
+  let readable = false;
+  vi.mocked(invoke).mockImplementation(async command => {
+    switch (command) {
+      case 'units_load': if (!readable) throw new Error('The saved unit is not readable'); return { shipped, yaml: shipped, revision, runtime: true };
+      case 'units_preview': return { definition, gaps: [] };
+      case 'unit_runtime': return { ...status, optedIn: true, approved: true, runs: [] };
+      default: throw new Error(command);
+    }
+  });
+  await show({ binding: localBinding('/repo', 'main'), bases: ['main', 'develop'] });
+  expect(host.textContent).toContain('The saved unit is not readable');
+  await act(async () => offered()[0].click()); await settle();
+  // Still unreadable: the reason stays said, and nothing is asked of the service
+  expect(host.textContent).toContain('The saved unit is not readable');
+  expect(asked()).toEqual([]);
+  readable = true;
+  await act(async () => offered()[0].click()); await settle();
+  expect(asked().map(r => [r.action, r.base])).toEqual([['status', 'main']]);
+  expect(host.textContent).not.toContain('The saved unit is not readable');
+});
+
+it('reads the runs again for each start confirmed elsewhere while it is open', async () => {
+  result = { ...status, optedIn: true, approved: true, runs: [] };
+  await show({ binding: localBinding('/repo', 'main') });
+  expect(host.textContent).toContain('No run is recorded for this project.');
+  result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, issue: '', digest: status.charter }] };
+  await show({ binding: localBinding('/repo', 'main'), fresh: 1 }); await settle();
+  expect(asked().map(r => r.action)).toEqual(['status', 'status']);
+  expect(host.textContent).not.toContain('No run is recorded for this project.');
+  await show({ binding: localBinding('/repo', 'main'), fresh: 1 }); await settle();
+  expect(asked()).toHaveLength(2);
+});
+
+it('blocks a Local project\'s history only as the way to its restore, and names no opt-in (MCR-676)', async () => {
+  const here = localBinding('/repo', 'main');
+  vi.mocked(invoke).mockImplementation(async command => {
+    switch (command) {
+      case 'units_load': return { shipped, yaml: shipped, revision, runtime: true };
+      case 'units_preview': return { definition, gaps: [] };
+      default: throw 'Units history is missing or damaged. Block the project and recover from a verified backup.';
+    }
+  });
+  await show({ binding: here });
+  expect(button('Revoke opt-in…')).toBeUndefined();
+  vi.mocked(invoke).mockResolvedValueOnce({ revision: 'r', recovery: { digest: 'receipt', backup: 'unit-test.backup' } });
+  await click('Block and restore history…');
+  expect(last()).toEqual(expect.objectContaining({ action: 'revoke', local: true, digest: undefined }));
+  expect(host.textContent).toContain('This repository\'s Units history is blocked. Restore the verified backup to keep all runs and review counts.');
+  expect(host.textContent).not.toContain('opt in');
+  vi.mocked(invoke).mockResolvedValueOnce({ revision: 'r', restored: true });
+  await click('Restore verified history…');
+  expect(last()).toEqual(expect.objectContaining({ action: 'recover', digest: 'receipt', local: true }));
+  expect(host.textContent).toContain('History restored. Check the project again.');
+  expect(host.textContent).not.toContain('opt in');
+});
+
+// PR 197 review: Live opens this for a folder the service refused, with what it said and no base read
+it('for a folder nobody read a base for shows what the service said, asks nothing with a base, and blocks and restores the folder\'s history', async () => {
+  const damaged = 'Units history is missing or damaged. Block the project and recover from a verified backup.';
+  const onReread = vi.fn();
+  const here = localBinding('/repo', '');
+  // Mounted twice, as React's strict mode does: the reason is said once and nothing is asked either time
+  await act(async () => root.render(<StrictMode>
+    <UnitRuns binding={here} unread={damaged} onReread={onReread} fresh={1} home="/home/me" isLive={() => false} onOpenSession={onOpenSession} onLaunched={onLaunched}/>
+  </StrictMode>));
+  await settle();
+  expect([...host.querySelectorAll('[role="alert"]')].map(a => a.textContent)).toEqual([damaged]);
+  expect(asked()).toEqual([]);
+  expect(onReread).not.toHaveBeenCalled();
+  // "None" is what a folder with no branch has. Here nobody knows
+  const base = host.querySelector<HTMLInputElement>('input')!;
+  expect([base.value, base.placeholder]).toEqual(['', 'Not read: check the project']);
+  expect(host.textContent).not.toMatch(/no branch|folder itself/i);
+  // The check is the folder asked for again by whoever opened this, never a status with a base made up
+  await click('Check project');
+  expect([onReread.mock.calls.length, asked()]).toEqual([1, []]);
+  result = { revision: 'r', recovery: { digest: 'receipt', backup: 'unit-test.backup' } };
+  await click('Block and restore history…');
+  expect(asked()).toEqual([expect.objectContaining({ action: 'revoke', local: true, repository: '/repo', base: '', revision: 'r', digest: undefined })]);
+  result = { revision: 'r', restored: true };
+  await click('Restore verified history…');
+  expect(last()).toEqual(expect.objectContaining({ action: 'recover', local: true, repository: '/repo', base: '', digest: 'receipt' }));
+  expect(host.textContent).toContain('History restored. Check the project again.');
+  await click('Check project');
+  expect([onReread.mock.calls.length, asked().length]).toEqual([2, 2]);
+  // A base the person types is their own word: the check asks with it, here
+  result = status;
+  await type(host.querySelector<HTMLInputElement>('input')!, 'main');
+  await click('Check project');
+  expect(last()).toEqual(expect.objectContaining({ action: 'status', base: 'main' }));
+  expect(onReread).toHaveBeenCalledTimes(2);
 });

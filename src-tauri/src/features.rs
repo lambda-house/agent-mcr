@@ -146,7 +146,7 @@ pub const FEATURES: &[Feature] = &[
         id: WORK_UNITS,
         channel: Channel::Alpha,
         label: "Agent Units",
-        summary: "Edit and preview the Claude Feature Delivery preset in Units. A project must opt in and its charter needs your approval.",
+        summary: "Edit the Claude Feature Delivery preset in Units and start its lead from a folder's + in Live: it asks you for the task.",
     },
     Feature {
         id: CONVERSATION_VIEW,

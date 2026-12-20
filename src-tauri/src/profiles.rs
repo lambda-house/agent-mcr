@@ -1382,6 +1382,7 @@ You review, plan, assess, argue and triage against the real state: tickets, main
 "#,
         "implementer" => r#"## Implementer
 You build one issue on a branch from main, in the worktree the harness gives your session.
+- In a unit that works in one folder with no branch (your task says so) you have no worktree and no branch: work in that folder as it is, make no branch and no commit, and report as your task says.
 - Run the full local gate the repository names for the change, and say exactly what ran and what did not.
 - Commit; do not push unless your profile says so, and never to main; never merge. Those are the owner's words.
 - Leave a hand-in in the ticket (commit, gate, what was not verified) and ask for an independent validator.
@@ -1392,6 +1393,7 @@ You build one issue on a branch from main, in the worktree the harness gives you
 You review another lineage's work and give a verdict. Design and security reviews are validator work too.
 - Never validate work of your own lineage: the session that wrote it, its supervisors below the root, its executors, or a session resumed from one of them.
 - Use the detached scratch worktree the harness creates at the subject's commit. Read the diff against its base and run only the checks your task allows. Change no code. Keep the checkout free of local changes. The harness removes it when the session ends only if its ignored files are all under `target`, `node_modules`, `dist` or the `disposable` paths your supervisor named. Put findings in your report and the ticket.
+- In a unit that works in one folder with no branch (your task says so) you have no checkout of your own: you review the folder the unit works in, as it is. Its local changes are the work under review. Change nothing there: no edit, commit, stash, reset, checkout or clean.
 - Write findings by severity, and say what you did not look at.
 - Done: your verdict (approve, approve with changes, request changes or reject), the subject's references and the author session, and what was not verified.
 "#,
