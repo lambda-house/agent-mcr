@@ -228,7 +228,7 @@ it('reports a start that was confirmed after the form closed without moving the 
   root = createRoot(host);
 });
 
-// Defensive only: the service refuses a revision saved over with STALE (the test below) and never answers under another one
+// Defensive only: the service refuses a revision saved over with STALE ('reads the saved unit again when the service refuses…') and never answers under another one
 it('acts on nothing of a success under another saved revision, which the service does not send', async () => {
   await show();
   await type('Task', 'Fix addition');
@@ -442,7 +442,7 @@ it('says in the open form that a start was confirmed after its folder changed, a
   await show({ folder: '/other' });
   await act(async () => answer.give({ ...ready, started: { runId: 'run-1', member: 'supervisor', session: 'lead-1' } }));
   expect(onStarted).toHaveBeenCalledWith('lead-1', false);
-  expect([...host.querySelectorAll('[role=status]')].map(p => p.textContent)).toContain('The unit started in /repo. Its lead is in Live\'s list; this form was changed meanwhile and starts nothing more by itself.');
+  expect([...host.querySelectorAll('[role=status]')].map(p => p.textContent)).toContain('The unit started in /repo: its lead is in Live\'s list. Check the project again before another start.');
   expect(field('Task').value).toBe('');
   expect(host.querySelector('.units-launch-value code')!.getAttribute('title')).toBe('/other');
   expect(primary().textContent).toBe('Check project');
@@ -463,7 +463,7 @@ it('keeps a task typed while the start of another one was confirmed for the earl
   await show({ folder: '/other' });
   await type('Task', 'Fix subtraction');
   await act(async () => answer.give({ ...ready, started: { runId: 'run-1', member: 'supervisor', session: 'lead-1' } }));
-  expect(host.textContent).toContain('The unit started in /repo.');
+  expect(host.textContent).toContain('The unit started in /repo: its lead is in Live\'s list.');
   expect(field('Task').value).toBe('Fix subtraction');
 });
 
@@ -475,10 +475,19 @@ it('says in the form that a member\'s launch failed after its runs were left, an
   vi.mocked(invoke).mockImplementationOnce(() => answer.promise);
   await act(async () => { button('Start engineer…')!.click(); });
   await click('Back to the task');
+  // The runs are opened again before the answer: it is said above them, and stays on the way back and under a new binding
+  await click('Unit runs…');
   await act(async () => answer.refuse('The runner did not answer. Unit launch unconfirmed. Check Live for eng-1 before proceeding.'));
-  expect(host.querySelector('[role=alert]')!.textContent).toBe('The runner did not answer. Unit launch unconfirmed. Check Live for eng-1 before proceeding. Nothing is started twice: open Unit runs to check the launch.');
+  const said = () => [...host.querySelectorAll('[role=alert]')].find(a => a.textContent?.startsWith('The runner did not answer. Unit launch unconfirmed. Check Live for eng-1 before proceeding. Nothing is started twice: open Unit runs to check the launch.'));
+  expect(said()).toBeDefined();
+  expect(said()!.closest('form')).toBeNull();
   expect(onLaunched).toHaveBeenCalledTimes(1);
   expect(onUnconfirmed).not.toHaveBeenCalled();
+  await click('Back to the task');
+  await type('Base', 'release');
+  expect(said()).toBeDefined();
+  await act(async () => [...said()!.querySelectorAll('button')].find(b => b.textContent === 'Dismiss')!.click());
+  expect(said()).toBeUndefined();
   // The same after the whole form is gone: only the host can say it
   await click('Unit runs…');
   const second = held<Status>();

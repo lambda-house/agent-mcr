@@ -47,6 +47,8 @@ export default function UnitLaunch({ folder, home = '', unavailable: why, onStar
   const [error, setError] = useIncidentState('units.project.failed', '');
   // Why the saved unit could not be read. A new binding forgets what was checked, never this: Retry stays until a read succeeds (MCR-671)
   const [unread, setUnread] = useIncidentState('units.read.failed', '');
+  // A member's launch that failed after its runs were left. Neither a new binding nor the way back to the task forgets it
+  const [lost, setLost] = useIncidentState('units.project.failed', '');
   // A start confirmed for what this form no longer shows: said until the next request, whatever is bound meanwhile
   const [left, setLeft] = useState('');
   // An answer counts only for the question it was given: a change of the binding, of the saved
@@ -123,10 +125,10 @@ export default function UnitLaunch({ folder, home = '', unavailable: why, onStar
         const started = 'started' in next ? next.started : undefined;
         if (started) callbacks.current.onStarted(started.session, here());
         else if (!here()) callbacks.current.onLaunched();
-        // The form changed under the request and is still open (MCR-671): it says what started, and does not offer the sent task again
+        // The form forgot what it had checked under the request and is still open (MCR-671): it says what started, and does not offer the sent task again
         if (!here() && open.current) {
           setTask(typed => typed === task ? '' : typed);
-          setLeft(`The unit started in ${tildePath(binding.repository, home)}. Its lead is in Live's list; this form was changed meanwhile and starts nothing more by itself.`);
+          setLeft(`The unit started in ${tildePath(binding.repository, home)}: its lead is in Live's list. Check the project again before another start.`);
         }
       }
       if (!here()) return;
@@ -172,16 +174,18 @@ export default function UnitLaunch({ folder, home = '', unavailable: why, onStar
     finally { sending.current = false; setPending(null); }
   };
 
-  // A member's launch from the runs that failed after that view was left: said here while the form is open, else by the host
+  // A member's launch from the runs that failed after that view was left: said above the form and the runs
+  // while either is shown, until the person dismisses it; else by the host
   const runsUnconfirmed = (said: string) => {
     if (!open.current) { callbacks.current.onUnconfirmed?.(said); return; }
-    setError(said);
+    setLost(said);
     callbacks.current.onLaunched();
   };
   const busy = pending !== null;
   const gaps = saved ? roleGaps(saved) : [];
   const able = !unavailable && !!saved && bound(binding) && !busy && (step !== 'start' || (!!task.trim() && !held));
   return <>
+    {lost && <p role="alert" className="units-error">{lost} <Button variant="ghost" size="xs" onClick={() => setLost('')}>Dismiss</Button></p>}
     {runs && <div className="units-launch-runs">
       {/* What was done there may have changed the project: the form checks it again */}
       <Button size="xs" onClick={() => { setRuns(null); forget(); }}>Back to the task</Button>

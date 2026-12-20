@@ -239,7 +239,7 @@ it('revokes a project\'s opt-in with no live member and no task', async () => {
   expect(host.textContent).toContain('Project opted in');
 });
 
-// Defensive only: the service refuses a revision saved over with STALE (the last test here) and never answers under another one
+// Defensive only: the service refuses a revision saved over with STALE ('reads the saved unit again after a refusal…') and never answers under another one
 it('acts on nothing of a success under another saved revision, which the service does not send', async () => {
   result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, digest: status.charter }] };
   await show();
@@ -334,4 +334,21 @@ it('tells the host of a member\'s launch that failed after the view was left, an
   await click('Start engineer…');
   expect(host.querySelector('[role=alert]')!.textContent).toContain('The runner did not answer.');
   expect(onUnconfirmed).toHaveBeenCalledTimes(1);
+});
+
+it('says in the view that a member\'s launch failed when another folder was picked under it (MCR-671)', async () => {
+  result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, digest: status.charter }] };
+  await show();
+  // The picker is open while the launch is asked for, and gives another folder before the answer
+  let pick!: (folder: string) => void;
+  vi.mocked(pickDirectory).mockImplementationOnce(() => new Promise(yes => { pick = yes; }));
+  await act(async () => { button('Change…')!.click(); });
+  let refuse!: (reason: unknown) => void;
+  vi.mocked(invoke).mockImplementationOnce(() => new Promise((_, no) => { refuse = no; }));
+  await act(async () => { button('Start engineer…')!.click(); });
+  await act(async () => pick('/other'));
+  await act(async () => refuse('The runner did not answer. Unit launch unconfirmed. Check Live for eng-1 before proceeding.'));
+  expect(host.querySelector('[role=alert]')!.textContent).toBe('The runner did not answer. Unit launch unconfirmed. Check Live for eng-1 before proceeding. Nothing is started twice: check the project the launch was asked for.');
+  expect(onUnconfirmed).not.toHaveBeenCalled();
+  expect(asked().filter(r => r.action === 'engineer')).toHaveLength(1);
 });

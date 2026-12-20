@@ -47,6 +47,7 @@ export default function UnitRuns({ binding: given, run: asked, home = '', unavai
   const [error, setError] = useIncidentState('units.project.failed', '');
   const epoch = useRef(0);
   const sending = useRef(false);
+  const mounted = useRef(true);
   const fixed = !!asked;
 
   const forget = () => { epoch.current++; setStatus(undefined); setRecovery(undefined); setNotice(''); setError(''); };
@@ -76,8 +77,11 @@ export default function UnitRuns({ binding: given, run: asked, home = '', unavai
       }
     } catch (reason) {
       if (!here()) {
-        // The view is gone (MCR-671): the service keeps what the launch reserved, and the host says where to check it
-        if (LAUNCHES.includes(action) && !cancelled(reason)) onUnconfirmed?.(`${String(reason)} Nothing is started twice: open Unit runs to check the launch.`);
+        // A launch that failed may have left one to check (MCR-671): that is said whatever changed meanwhile.
+        // Here while the view is shown, for another binding by now; by the host once it is gone
+        if (!LAUNCHES.includes(action) || cancelled(reason)) return;
+        if (mounted.current) setError(`${String(reason)} Nothing is started twice: check the project the launch was asked for.`);
+        else onUnconfirmed?.(`${String(reason)} Nothing is started twice: open Unit runs to check the launch.`);
         return;
       }
       if (cancelled(reason)) { setNotice('Cancelled. Nothing was changed.'); return; }
@@ -98,7 +102,7 @@ export default function UnitRuns({ binding: given, run: asked, home = '', unavai
     }
     if (bound(binding)) await perform('status', undefined, unit);
   };
-  useEffect(() => { void check(); return () => { epoch.current++; }; }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { mounted.current = true; void check(); return () => { mounted.current = false; epoch.current++; }; }, []); // eslint-disable-line react-hooks/exhaustive-deps
   const choose = async () => {
     if (sending.current) return;
     const repository = await pickDirectory().catch(() => null);
