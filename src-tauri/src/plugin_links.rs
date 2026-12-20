@@ -2123,6 +2123,7 @@ pub(crate) mod stall {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui_plugins::native_event_timeout;
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
     use tempfile::TempDir;
@@ -2784,7 +2785,7 @@ mod tests {
             thread::sleep(Duration::from_millis(150));
 
             fs::write(src.join("index.ts"), "v2").unwrap();
-            assert_eq!(started_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+            assert_eq!(started_rx.recv_timeout(native_event_timeout(5)).unwrap(), 1);
             assert!(wait_until(Duration::from_secs(2), || {
                 mgr.snapshot().unwrap().links[1].status.state == BuildState::Ok
             }));
@@ -2801,7 +2802,7 @@ mod tests {
             thread::sleep(Duration::from_millis(150));
 
             fs::write(missing_src.join("index.ts"), "v2").unwrap();
-            assert_eq!(started_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+            assert_eq!(started_rx.recv_timeout(native_event_timeout(5)).unwrap(), 1);
             assert!(wait_until(Duration::from_secs(2), || {
                 mgr.snapshot().unwrap().links[0].status.state == BuildState::Ok
             }));
@@ -2861,7 +2862,7 @@ mod tests {
         thread::sleep(Duration::from_millis(150));
 
         fs::write(src.join("index.ts"), "v2").unwrap();
-        assert!(wait_until(Duration::from_secs(5), || {
+        assert!(wait_until(native_event_timeout(5), || {
             mgr.snapshot().unwrap().links[0].status.state == BuildState::Ok
         }));
         thread::sleep(Duration::from_millis(250));
@@ -2985,7 +2986,7 @@ mod tests {
 
         // Real edit triggers watcher -> debouncer -> build
         fs::write(src.join("index.ts"), "export const v = 2;").unwrap();
-        assert_eq!(started_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+        assert_eq!(started_rx.recv_timeout(native_event_timeout(5)).unwrap(), 1);
         assert!(wait_until(Duration::from_secs(2), || {
             mgr.snapshot().unwrap().links[0].status.state == BuildState::Ok
         }));
@@ -3348,7 +3349,7 @@ mod tests {
             // The other link is watched and builds
             wait_source_watched(&mgr, &links[1].source_dir);
             fs::write(Path::new(&links[1].source_dir).join("index.ts"), "v2").unwrap();
-            assert!(wait_until(Duration::from_secs(10), || runner.runs("local") > 0), "{step:?}");
+            assert!(wait_until(native_event_timeout(10), || runner.runs("local") > 0), "{step:?}");
 
             // Periodic checks and polls start no second thread on the folder
             thread::sleep(RECONCILE_INTERVAL + Duration::from_millis(300));
@@ -3361,7 +3362,7 @@ mod tests {
             assert_ne!(status(&snapshot_of(&mgr), "share").state, BuildState::Error);
             let before = runner.runs("share");
             fs::write(share.join("index.ts"), "v2").unwrap();
-            assert!(wait_until(Duration::from_secs(10), || runner.runs("share") > before), "{step:?}");
+            assert!(wait_until(native_event_timeout(10), || runner.runs("share") > before), "{step:?}");
         }
     }
 
@@ -3464,7 +3465,7 @@ mod tests {
         drop(stall);
         wait_source_watched(&mgr, &links[0].source_dir);
         fs::write(share.join("index.ts"), "v2").unwrap();
-        assert!(wait_until(Duration::from_secs(10), || runner.runs("share") > 0));
+        assert!(wait_until(native_event_timeout(10), || runner.runs("share") > 0));
     }
 
     #[test]

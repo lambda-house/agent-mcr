@@ -2380,14 +2380,20 @@ mod tests {
             scope.spawn(move || {
                 let _ = done.send(slack.listen(host, "xapp-1", epoch));
             });
-            std::thread::sleep(Duration::from_millis(150));
+            // Timer coalescing can stretch the fake socket's 2 ms sleeps.
+            // Establish a busy stream before locking, even in a background VM.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while web.frames.load(Ordering::SeqCst) <= 20 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let frames = web.frames.load(Ordering::SeqCst);
             vault.refuse(Some(locked));
             let ended = ended.recv_timeout(Duration::from_secs(2));
             // A listener that did not see it is stopped here, so the test ends either way
             slack.epoch.fetch_add(1, Ordering::SeqCst);
+            assert!(frames > 20, "only {frames} frames before the vault locked");
             assert_eq!(ended, Ok(Err(Stop::Unreadable(unreadable(locked)))));
         });
-        assert!(web.frames.load(Ordering::SeqCst) > 20, "the stream was not busy");
         assert!(web.closed.load(Ordering::SeqCst));
     }
 
