@@ -631,6 +631,34 @@ describe('rex-mode plugin', () => {
     expect(harnessApi.forget).toHaveBeenCalledWith('sess-1', true);
   });
 
+  it('asks where a new agent starts: the folder after the profile, or the profile from a group', async () => {
+    const created = makeSession({ id: 'sess-new', cwd: '/Users/dev/project-b' });
+    vi.mocked(harnessApi.spawn).mockResolvedValue(created);
+    pluginRegistry.setEnabled(plugin.id, true);
+    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await flush();
+
+    // New Claude Code no longer starts at once in a guessed folder: it asks for the folder
+    await openPalette();
+    await chooseFromPalette('New Claude Code');
+    expect(harnessApi.spawn).not.toHaveBeenCalled();
+    expect(paletteText()).toContain('Start Claude Code in');
+    expect(paletteText()).toContain('project-a');
+    expect(paletteText()).toContain('project-b');
+    expect(paletteText()).toContain('Choose another folder');
+    await chooseFromPalette('project-b');
+    expect(harnessApi.spawn).toHaveBeenCalledWith('claude', '/Users/dev/project-b', 120, 32, undefined);
+
+    // + Agent on a group: the profile is chosen, the folder is the group's
+    vi.mocked(harnessApi.spawn).mockClear();
+    const add = host.querySelector<HTMLButtonElement>('.rex-canvas-base .rex-grid-frame button[aria-label^="New agent in"][aria-label$="project-a"]')!;
+    await act(async () => add.click());
+    await flush();
+    expect(paletteText()).toContain('New agent in');
+    await chooseFromPalette('New Codex');
+    expect(harnessApi.spawn).toHaveBeenCalledWith('codex', '/Users/dev/project-a', 120, 32, undefined);
+  });
+
   it('mirrors the Live row launch-permissions badge for a sandboxed agent', () => {
     const html = renderToStaticMarkup(
       <LaunchPermissionsBadge mode="workspace-write (automatic approval review)" />,

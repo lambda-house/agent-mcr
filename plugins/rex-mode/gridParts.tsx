@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, type default as React } from 'react';
-import { BookOpen, Check, Copy, CornerDownRight, ExternalLink, Folder, GitBranch, Maximize2, Minimize2, Network, SquareArrowOutUpRight, X } from 'lucide-react';
+import { BookOpen, Check, Copy, CornerDownRight, Plus, ExternalLink, Folder, GitBranch, Maximize2, Minimize2, Network, SquareArrowOutUpRight, X } from 'lucide-react';
 import { Markdown } from './markdown';
 import { AgentMark, STATE_LABEL, hostedState, runningFor, sessionSummary, subagentActive, type Hosted } from '@agent-mcr/host';
 import type { Session } from '@lambda-house/journal';
@@ -49,6 +49,7 @@ export function ProjectFrame({
   dragging,
   onLabelPointerDown,
   onCollapse,
+  onAdd,
 }: {
   name: string;
   rect: PxRect;
@@ -57,6 +58,8 @@ export function ProjectFrame({
   dragging: boolean;
   onLabelPointerDown: (e: React.PointerEvent) => void;
   onCollapse: () => void;
+  /** Starts a new agent in this project (its profile chosen in the Control Panel) */
+  onAdd?: () => void;
 }) {
   return (
     <div
@@ -69,6 +72,7 @@ export function ProjectFrame({
       <div className="rex-grid-frame-label" title={name}>
         <Folder size={12} aria-hidden="true" />
         <span className="rex-grid-frame-name">{name}</span>
+        {onAdd && <AddAgentButton name={name} onAdd={onAdd} />}
         <button
           type="button"
           className="rex-window-btn"
@@ -84,6 +88,27 @@ export function ProjectFrame({
   );
 }
 
+/** + Agent on a group: a new agent in that project */
+function AddAgentButton({ name, onAdd }: { name: string; onAdd: () => void }) {
+  return (
+    <button
+      type="button"
+      className="rex-grid-add"
+      aria-label={`New agent in ${name}`}
+      title="New agent in this project"
+      onPointerDown={stop}
+      onDoubleClick={stop}
+      onClick={(e) => {
+        e.stopPropagation();
+        onAdd();
+      }}
+    >
+      <Plus size={10} aria-hidden="true" />
+      Agent
+    </button>
+  );
+}
+
 export function ProjectTile({
   name,
   rect,
@@ -93,10 +118,12 @@ export function ProjectTile({
   dragging,
   onPointerDown,
   onExpand,
+  onAdd,
 }: {
   name: string;
   rect: PxRect;
   members: GridSession[];
+  onAdd?: () => void;
   selected: boolean;
   dimmed: boolean;
   dragging: boolean;
@@ -119,6 +146,7 @@ export function ProjectTile({
       <span className="rex-grid-tile-head">
         <Folder size={12} aria-hidden="true" />
         <span className="rex-grid-tile-name">{name}</span>
+        {onAdd && <AddAgentButton name={name} onAdd={onAdd} />}
         <button
           type="button"
           className="rex-window-btn"

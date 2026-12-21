@@ -191,13 +191,15 @@ export interface SpatialGridProps {
   sessions: GridSession[];
   /** Opens the session's window on the canvas (where the person answers it) */
   onOpen: (id: string) => void;
+  /** + Agent on a group: start a new agent in that project */
+  onNewAgent?: (project: string) => void;
 }
 
 /**
  * Agents as cards on a grid, grouped in project frames, with links between supervisors and their
  * executors and between sessions that talk, and what passes between them drawn along those links.
  */
-export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
+export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGridProps) {
   const reducedMotion = useReducedMotion();
   const rootRef = useRef<HTMLDivElement>(null);
   const patternId = `rex-grid-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
@@ -1001,6 +1003,7 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
               });
             }}
             onCollapse={() => toggleProject(f.id)}
+            onAdd={onNewAgent ? () => onNewAgent(f.id) : undefined}
           />
         ))}
 
@@ -1042,6 +1045,7 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
               name={p.name}
               rect={tile}
               members={p.members}
+              onAdd={onNewAgent ? () => onNewAgent(id) : undefined}
               selected={selectedProject === id}
               dimmed={!!hovered && !!related && !related.has(tileId(id))}
               dragging={!!moving?.has(tileId(id))}

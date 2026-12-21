@@ -5,6 +5,7 @@ import {
   Check,
   ClipboardList,
   CornerDownRight,
+  Folder,
   FolderPlus,
   GitBranch,
   GitCompare,
@@ -222,6 +223,9 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
 
   // Control Panel (Cmd+K / Cmd+Shift+P)
   const [paletteOpen, setPaletteOpen] = useState(false);
+  // A new agent's second step in the Control Panel: the folder for a chosen profile, or the profile
+  // for a chosen folder (a group's + Agent). Nothing starts in a folder the person did not see.
+  const [newStep, setNewStep] = useState<{ profile: string; label: string } | { folder: string } | null>(null);
 
   const [fitRequest, setFitRequest] = useState(0);
   const requestFit = useCallback(() => setFitRequest((n) => n + 1), []);
@@ -761,9 +765,12 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         id: `new:${p.id}`,
         group: 'New Session',
         label: `New ${p.id === 'shell' ? 'Terminal' : p.label}`,
-        meta: defaultCwd ? shortPath(tildePath(defaultCwd, home)) : 'Choose folder',
+        meta: 'Choose folder…',
         icon: <AgentMark profile={p.id} size={13} />,
-        run: () => void startSession(p.id, defaultCwd),
+        run: () => {
+          setNewStep({ profile: p.id, label: p.id === 'shell' ? 'Terminal' : p.label });
+          setPaletteOpen(true);
+        },
       });
     }
     for (const ap of (status?.agentProfiles ?? []).filter((p) => startable.some((s) => s.id === p.adapter))) {
@@ -771,9 +778,12 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         id: `new-profile:${ap.id}`,
         group: 'New Session',
         label: `New ${agentProfileLabel(ap)}`,
-        meta: defaultCwd ? shortPath(tildePath(defaultCwd, home)) : 'Choose folder',
+        meta: 'Choose folder…',
         icon: <AgentMark profile={ap.adapter} size={13} />,
-        run: () => void startSession(ap.id, defaultCwd),
+        run: () => {
+          setNewStep({ profile: ap.id, label: agentProfileLabel(ap) });
+          setPaletteOpen(true);
+        },
       });
     }
     items.push({
@@ -956,15 +966,92 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     setTheme,
   ]);
 
+  // The folders a new agent may start in: the likely one first (the open or focused agent's, else a
+  // pinned folder), then pinned folders, the running agents' projects and recent ones
+  const folderChoices = useMemo(() => {
+    const all = [
+      defaultCwd,
+      ...pinned,
+      ...activeSessions.map((a) => a.projectRoot),
+      ...resumable.filter((r) => !r.gone).map((r) => r.cwd),
+    ].filter(Boolean);
+    return [...new Set(all)].slice(0, 12);
+  }, [defaultCwd, pinned, activeSessions, resumable]);
+
+  const stepItems = useMemo<ControlItem[] | null>(() => {
+    if (!newStep) return null;
+    const home = status?.home ?? '';
+    const back: ControlItem = {
+      id: 'step:back',
+      group: 'Back',
+      label: 'Back to Control Panel',
+      icon: <CornerDownRight size={13} style={{ transform: 'scaleX(-1)' }} />,
+      run: () => {
+        setNewStep(null);
+        setPaletteOpen(true);
+      },
+    };
+    if ('profile' in newStep) {
+      const group = `Start ${newStep.label} in`;
+      return [
+        ...folderChoices.map((folder) => ({
+          id: `step:folder:${folder}`,
+          group,
+          label: shortPath(tildePath(folder, home)),
+          meta: tildePath(folder, home),
+          icon: <Folder size={13} />,
+          run: () => void startSession(newStep.profile, folder),
+        })),
+        {
+          id: 'step:pick',
+          group,
+          label: 'Choose another folder…',
+          icon: <FolderPlus size={13} />,
+          run: () =>
+            void pickDirectory()
+              .then((dir) => {
+                if (!dir) return;
+                addFolder(dir);
+                return startSession(newStep.profile, dir);
+              })
+              .catch((e) => setError(errText(e))),
+        },
+        back,
+      ];
+    }
+    const folder = newStep.folder;
+    const group = `New agent in ${shortPath(tildePath(folder, home))}`;
+    return [
+      ...startable.map((p) => ({
+        id: `step:new:${p.id}`,
+        group,
+        label: `New ${p.id === 'shell' ? 'Terminal' : p.label}`,
+        icon: <AgentMark profile={p.id} size={13} />,
+        run: () => void startSession(p.id, folder),
+      })),
+      ...(status?.agentProfiles ?? [])
+        .filter((ap) => startable.some((x) => x.id === ap.adapter))
+        .map((ap) => ({
+          id: `step:new-profile:${ap.id}`,
+          group,
+          label: `New ${agentProfileLabel(ap)}`,
+          icon: <AgentMark profile={ap.adapter} size={13} />,
+          run: () => void startSession(ap.id, folder),
+        })),
+      back,
+    ];
+  }, [newStep, folderChoices, status, startable, startSession, addFolder]);
+  const paletteItems = stepItems ?? allControlItems;
+
   const controlGroups = useMemo(() => {
     const groups: { name: string; items: ControlItem[] }[] = [];
-    for (const item of allControlItems) {
+    for (const item of paletteItems) {
       const last = groups[groups.length - 1];
       if (last && last.name === item.group) last.items.push(item);
       else groups.push({ name: item.group, items: [item] });
     }
     return groups;
-  }, [allControlItems]);
+  }, [paletteItems]);
 
   // Rex keyboard shortcuts (capture phase + stopPropagation prevents Workbench useCommandKeys from firing underneath)
   useEffect(() => {
@@ -1003,8 +1090,10 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         setSettingsOpen(true);
       } else if (!e.shiftKey && key === 't') {
         claim();
-        const firstProfile = startable[0]?.id ?? 'shell';
-        void startSession(firstProfile, defaultCwd);
+        // New session: the first profile, its folder chosen in the Control Panel
+        const first = startable[0];
+        setNewStep({ profile: first?.id ?? 'shell', label: !first || first.id === 'shell' ? 'Terminal' : first.label });
+        setPaletteOpen(true);
       } else if (!e.shiftKey && key === '0') {
         claim();
         setFitRequest((n) => n + 1);
@@ -1315,7 +1404,16 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         fitRequest={fitRequest}
         onSize={handleCanvasSize}
         onClose={closeWin}
-        base={<SpatialGrid sessions={gridSessions} onOpen={expandSession} />}
+        base={
+          <SpatialGrid
+            sessions={gridSessions}
+            onOpen={expandSession}
+            onNewAgent={(folder) => {
+              setNewStep({ folder });
+              setPaletteOpen(true);
+            }}
+          />
+        }
       />
 
       {expandedId && hostedById.has(expandedId) && (() => {
@@ -1446,14 +1544,22 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
       )}
 
       {/* Control Panel (Cmd+K / Cmd+Shift+P) */}
-      <Dialog open={paletteOpen} onOpenChange={setPaletteOpen}>
+      <Dialog
+        open={paletteOpen}
+        onOpenChange={(open) => {
+          setPaletteOpen(open);
+          if (!open) setNewStep(null);
+        }}
+      >
         <DialogBackdrop className="rex-palette-backdrop" />
         <DialogContent className="rex-palette">
           <DialogTitle className="rex-sr-only">Control panel</DialogTitle>
           <Command
+            key={newStep ? JSON.stringify(newStep) : 'root'}
             onAction={(value) => {
-              const chosen = allControlItems.find((item) => item.id === value);
+              const chosen = paletteItems.find((item) => item.id === value);
               setPaletteOpen(false);
+              setNewStep(null);
               chosen?.run();
             }}
           >
@@ -1462,7 +1568,13 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
               <CommandInput
                 className="rex-palette-input"
                 aria-label="Search control panel"
-                placeholder="Search sessions, views, panels, or commands…"
+                placeholder={
+                  !newStep
+                    ? 'Search sessions, views, panels, or commands…'
+                    : 'profile' in newStep
+                      ? `Choose the folder for ${newStep.label}…`
+                      : 'Choose the agent to start…'
+                }
               />
             </div>
             <CommandEmpty className="rex-palette-empty">

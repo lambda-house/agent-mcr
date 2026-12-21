@@ -2629,3 +2629,43 @@
     scale: none !important;
   }
 }
+
+/* + Agent on a group's name and on a folded group: a new agent in that project */
+.rex-grid-add {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 18px;
+  padding: 0 6px;
+  border: 1px solid var(--rex-line-soft);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 10.5px;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard),
+    scale 160ms var(--rex-ease-out);
+}
+
+.rex-grid-add:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.rex-grid-add:active {
+  scale: 0.97;
+}
+
+.rex-grid-add:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.rex-grid-tile-head .rex-grid-add {
+  margin-left: auto;
+}
+
+.rex-grid-tile-head .rex-grid-add + .rex-window-btn {
+  margin-left: 0;
+}
