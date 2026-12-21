@@ -72,7 +72,8 @@ describe('SpatialGrid', () => {
     expect(host.querySelectorAll('.rex-grid-card')).toHaveLength(3);
     expect([...host.querySelectorAll('.rex-grid-frame-name')].map((e) => e.textContent)).toEqual(['agent-mcr', 'other']);
     expect(host.querySelectorAll('.rex-grid-link.executor path')).toHaveLength(1);
-    expect(host.querySelector('.rex-grid-toolbar')?.textContent).toContain('1 need you');
+    // The grid keeps no summary or search of its own: the title bar has both
+    expect(host.querySelector('.rex-grid-toolbar')).toBeNull();
 
     const waiting = host.querySelector<HTMLElement>('[data-session-id="wait"]')!;
     expect(waiting.classList.contains('needs-you')).toBe(true);

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { Folder, RotateCcw, Search } from 'lucide-react';
+import { Folder, Search } from 'lucide-react';
 import {
   Command,
   CommandEmpty,
@@ -616,12 +616,6 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
   };
 
   const waiting = sessions.filter((s) => needsYou(s.hosted));
-  const focusNextWaiting = () => {
-    if (!waiting.length) return;
-    const current = [...live.current.selected][0];
-    const at = waiting.findIndex((s) => s.hosted.id === current);
-    focusSession(waiting[(at + 1) % waiting.length].hosted.id);
-  };
 
   const markSeen = (h: Hosted) => {
     void harnessApi.ack(h.id, h.harness?.attention?.since).catch(() => {
@@ -633,7 +627,7 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
 
   const onRootPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     const target = e.target as Element;
-    if (target.closest('.rex-grid-card, .rex-grid-tile, .rex-grid-frame-label, .rex-grid-selbar, .rex-grid-selection, .rex-grid-toolbar, .rex-grid-command')) return;
+    if (target.closest('.rex-grid-card, .rex-grid-tile, .rex-grid-frame-label, .rex-grid-selbar, .rex-grid-selection, .rex-grid-command')) return;
     rootRef.current?.focus({ preventScroll: true });
     if (commandOpen) setCommandOpen(false);
     const scale = scaleOf(rootRef.current);
@@ -741,8 +735,6 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
       ? unionPx([...selected].flatMap((id) => (rects[id] ? [rects[id]] : [])))
       : null;
   const moving = interaction?.type === 'move' ? interaction.ids : null;
-  const home = clampPan(homePan, bounds, view.w, view.h);
-  const panned = Math.abs(pan.x - home.x) > 2 || Math.abs(pan.y - home.y) > 2;
 
   return (
     <div
@@ -891,33 +883,6 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
           }}
         />
       )}
-
-      <div className="rex-grid-toolbar" onPointerDown={stop}>
-        <span className="rex-grid-toolbar-count">
-          {sessions.length} {sessions.length === 1 ? 'agent' : 'agents'} · {projects.size}{' '}
-          {projects.size === 1 ? 'project' : 'projects'}
-        </span>
-        {waiting.length > 0 && (
-          <button type="button" className="rex-grid-toolbar-needs" title="Focus the next session that needs you" onClick={focusNextWaiting}>
-            <span className="rex-dot waiting" />
-            {waiting.length} need you
-          </button>
-        )}
-        {panned && (
-          <button type="button" className="rex-window-btn" aria-label="Reset view" title="Reset view" onClick={() => animatePanTo(homePan)}>
-            <RotateCcw size={12} />
-          </button>
-        )}
-        <button
-          type="button"
-          className="rex-window-btn"
-          aria-label="Find on the grid"
-          title="Find a session or project (/)"
-          onClick={() => setCommandOpen((v) => !v)}
-        >
-          <Search size={12} />
-        </button>
-      </div>
 
       {commandOpen && (
         <div

@@ -354,17 +354,6 @@ export function GridCard({
           </button>
         </span>
       )}
-      <span className="hs-actions rex-agent-card-actions" onPointerDown={stop}>
-        <button
-          type="button"
-          className="rex-window-btn"
-          aria-label={`Open ${s.label}`}
-          title="Open its window"
-          onClick={() => onOpen(h.id)}
-        >
-          <ExternalLink size={11} />
-        </button>
-      </span>
       <span
         className="rex-grid-resize"
         aria-hidden="true"

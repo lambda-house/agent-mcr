@@ -121,7 +121,10 @@ const chooseFromPalette = async (label: string) => {
 };
 const gridCards = () => [...host.querySelectorAll<HTMLElement>('.rex-canvas-base .rex-grid-card')];
 const openFromGrid = async (label: string) => {
-  await clickButton(`.rex-canvas-base button[aria-label="Open ${label}"]`);
+  const card = gridCards().find((c) => c.getAttribute('aria-label')?.startsWith(`${label},`));
+  if (!card) throw new Error(`Grid card not found: ${label}`);
+  await act(async () => card.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })));
+  await flush();
 };
 const expanded = () => host.querySelector<HTMLElement>('.rex-expand');
 const openWindow = async (label: string) => {
@@ -244,10 +247,15 @@ describe('rex-mode plugin', () => {
     expect(expanded()).toBeNull();
     expect(terminalIds()).toEqual([]);
 
-    // The panel can become a movable window, and a session with a window is focused there instead
+    // The card is the only way in from the grid: no open-in-window button, on the card or the panel
+    expect(host.querySelector('.rex-canvas-base .rex-grid-card button[aria-label^="Open "]')).toBeNull();
     await openFromGrid('Fix auth');
-    await clickButton('button[aria-label="Open Fix auth as a window"]');
-    expect(expanded()).toBeNull();
+    expect(expanded()!.querySelector('button[aria-label$="as a window"]')).toBeNull();
+    await clickButton('.rex-expand button[aria-label="Close Fix auth"]');
+    await settle(320);
+
+    // A session opened as a window from the Control Panel is focused there instead of a second view
+    await openWindow('Fix auth');
     expect(terminalIds()).toEqual(['sess-1']);
     const win = windowOf(host.querySelector('[data-testid="terminal-pane"][data-session-id="sess-1"]'))!;
     expect(win.getAttribute('data-window-kind')).toBe('session');

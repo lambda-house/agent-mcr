@@ -13,7 +13,6 @@ import {
   ListTodo,
   Moon,
   Network,
-  PictureInPicture2,
   Plug,
   PowerOff,
   Radar,
@@ -1324,18 +1323,6 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
                   <span className="rex-window-actions" onClickCapture={() => collapseSession(false)}>
                     {chrome.actions}
                   </span>
-                  <button
-                    type="button"
-                    className="rex-window-btn"
-                    aria-label={`Open ${label} as a window`}
-                    title="Open as a movable window"
-                    onClick={() => {
-                      collapseSession(false);
-                      openSession(expandedId);
-                    }}
-                  >
-                    <PictureInPicture2 size={12} />
-                  </button>
                   <button
                     type="button"
                     className="rex-expand-close"

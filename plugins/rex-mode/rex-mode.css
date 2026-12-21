@@ -910,29 +910,6 @@
   overflow-wrap: anywhere;
 }
 
-/* Its Stop button stands over the end of the name, out of sight until the card is pointed at or focused */
-.rex-agent-card > .rex-agent-card-actions {
-  position: absolute;
-  top: 4px;
-  right: 4px;
-  padding: 0;
-  border-radius: 6px;
-  background: var(--surface-2);
-  opacity: 0;
-  transition: opacity 0.12s ease;
-}
-
-.rex-agent-card:hover > .rex-agent-card-actions,
-.rex-agent-card:focus-within > .rex-agent-card-actions,
-.rex-agent-card:focus-visible > .rex-agent-card-actions {
-  opacity: 1;
-}
-
-.rex-agent-card > .rex-agent-card-actions .rex-window-btn {
-  width: 20px;
-  height: 20px;
-}
-
 /* Branch / worktree tag: its own line under the row, the whole width for a long branch name */
 .rex-branch-row {
   flex: 0 0 100%;
@@ -1195,7 +1172,7 @@
   flex: 0 0 100%;
   min-width: 0;
   box-sizing: border-box;
-  padding: 2px 30px 0 10px;
+  padding: 2px 10px 0;
   display: flex;
   flex-direction: column;
   gap: 3px;
@@ -1303,15 +1280,9 @@
 }
 
 .rex-grid-hitl-btn:focus-visible,
-.rex-grid-selbar button:focus-visible,
-.rex-grid-toolbar button:focus-visible {
+.rex-grid-selbar button:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 1px;
-}
-
-.rex-grid-card > .rex-agent-card-actions {
-  display: inline-flex;
-  gap: 1px;
 }
 
 .rex-grid-resize {
@@ -1545,43 +1516,6 @@
   border-radius: var(--r-sm);
   background: color-mix(in srgb, var(--accent) 8%, transparent);
   pointer-events: none;
-}
-
-.rex-grid-toolbar {
-  position: absolute;
-  top: 8px;
-  right: 10px;
-  z-index: 20;
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 2px 3px 2px 10px;
-  border: 1px solid var(--line);
-  border-radius: var(--r-full);
-  background: var(--surface-1);
-  box-shadow: var(--shadow-sm);
-}
-
-.rex-grid-toolbar-count {
-  padding-right: 4px;
-  color: var(--text-muted);
-  font-size: var(--fs-11);
-  white-space: nowrap;
-}
-
-.rex-grid-toolbar-needs {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 22px;
-  padding: 0 8px;
-  border: 0;
-  border-radius: var(--r-full);
-  background: var(--warn-bg);
-  color: var(--text);
-  font-size: var(--fs-11);
-  font-family: var(--font-sans);
-  cursor: pointer;
 }
 
 .rex-grid-command {
