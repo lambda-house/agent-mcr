@@ -16,8 +16,12 @@ export const MAX_CARD_ROWS = 4;
 
 /** Rows a full card needs for content `height` px tall plus `chrome` px of border and padding. */
 export function fitRows(height: number, chrome: number, pitch: number, gap: number): number {
-  return Math.max(1, Math.min(MAX_CARD_ROWS, Math.ceil((height + chrome + gap) / pitch)));
+  // One row is the short card's: a full card with little to show keeps two, or it reads as broken
+  return Math.max(MIN_FULL_ROWS, Math.min(MAX_CARD_ROWS, Math.ceil((height + chrome + gap) / pitch)));
 }
+
+/** The fewest rows a full card has; a short card has one. */
+export const MIN_FULL_ROWS = 2;
 
 export interface ProjectPlace extends Cell {
   collapsed: boolean;

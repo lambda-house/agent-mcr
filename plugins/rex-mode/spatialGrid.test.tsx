@@ -189,4 +189,22 @@ describe('SpatialGrid', () => {
     expect(tile.querySelector('.rex-grid-tile-working')?.textContent).toBe('2 working');
     expect(tile.querySelector('.rex-grid-tile-needs')?.textContent).toBe('1 need you');
   });
+
+  it('drags one card short by its grip and back to full, the others untouched', async () => {
+    localStorage.clear();
+    clearPluginState('rex-mode');
+    const sessions = [session('r1', '/w/r', 'One'), session('r2', '/w/r', 'Two')];
+    await act(async () => root.render(<SpatialGrid sessions={sessions} onOpen={() => {}} />));
+    const drag = async (id: string, dy: number) => {
+      const grip = host.querySelector<HTMLElement>(`[data-session-id="${id}"] .rex-grid-resize`)!;
+      await act(async () => grip.dispatchEvent(new PointerEvent('pointerdown', { button: 0, clientX: 100, clientY: 100, bubbles: true })));
+      await act(async () => window.dispatchEvent(new PointerEvent('pointermove', { clientX: 100, clientY: 100 + dy })));
+      await act(async () => window.dispatchEvent(new PointerEvent('pointerup', {})));
+    };
+    await drag('r1', -90);
+    expect(host.querySelector('[data-session-id="r1"]')!.classList.contains('compact')).toBe(true);
+    expect(host.querySelector('[data-session-id="r2"]')!.classList.contains('compact')).toBe(false);
+    await drag('r1', 90);
+    expect(host.querySelector('[data-session-id="r1"]')!.classList.contains('compact')).toBe(false);
+  });
 });

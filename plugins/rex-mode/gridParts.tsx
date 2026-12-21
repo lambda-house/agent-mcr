@@ -440,7 +440,7 @@ export function GridCard({
       <span
         className="rex-grid-resize"
         aria-hidden="true"
-        title="Resize card"
+        title="Drag to resize: up to one row for a short card, down for a full one"
         onPointerDown={(e) => onResizePointerDown(e, h.id)}
       />
     </div>

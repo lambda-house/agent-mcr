@@ -603,19 +603,24 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
     const card = live.current.layout.cards[id];
     if (!card) return;
     const ignore = new Set([id]);
+    const wasShort = isCompact(card);
     let last = null as ResizeState | null;
+    let short = wasShort;
     follow(
       e,
       scaleOf(rootRef.current),
       (dw, dh) => {
+        // Width is free. Height chooses the kind: drag up to one row for a short card, down from one
+        // row for a full one; a full card's height then follows its content
+        const rows = card.rowSpan + Math.round(dh / GRID.PITCH_Y);
+        short = rows <= 1;
         const preview: Obstacle[] = [
           {
             id,
             col: card.col,
             row: card.row,
             colSpan: Math.max(2, card.colSpan + Math.round(dw / GRID.PITCH_X)),
-            // Height follows the content: a resize sets the width
-            rowSpan: card.rowSpan,
+            rowSpan: short ? 1 : wasShort ? CARD_SIZE.rowSpan : card.rowSpan,
           },
         ];
         last = { type: 'resize', id, dw, dh, preview, valid: fits(preview, ignore) };
@@ -624,7 +629,8 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
       () => {
         setInteraction(null);
         if (!last?.valid) return;
-        setCard(id, { colSpan: last.preview[0].colSpan });
+        const { colSpan, rowSpan } = last.preview[0];
+        setCard(id, { colSpan, rowSpan, compact: short });
       },
       0,
     );

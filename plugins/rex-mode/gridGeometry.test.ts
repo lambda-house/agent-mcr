@@ -121,8 +121,10 @@ describe('grid model', () => {
 
   it('sizes a full card to whole rows of its content, up to a maximum', () => {
     // One row holds 68px: 57px of content plus 11px of border and padding
-    expect(fitRows(57, 11, GRID.PITCH_Y, GRID.GAP)).toBe(1);
-    expect(fitRows(58, 11, GRID.PITCH_Y, GRID.GAP)).toBe(2);
+    // A full card never drops to one row, the short card's height
+    expect(fitRows(10, 11, GRID.PITCH_Y, GRID.GAP)).toBe(2);
+    expect(fitRows(57, 11, GRID.PITCH_Y, GRID.GAP)).toBe(2);
+    expect(fitRows(58 + GRID.PITCH_Y, 11, GRID.PITCH_Y, GRID.GAP)).toBe(3);
     expect(fitRows(2000, 11, GRID.PITCH_Y, GRID.GAP)).toBe(MAX_CARD_ROWS);
     // A layout from before the compact flag: one row meant compact
     expect(isCompact({ col: 0, row: 0, colSpan: 3, rowSpan: 1 })).toBe(true);

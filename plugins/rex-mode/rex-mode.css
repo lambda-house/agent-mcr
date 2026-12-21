@@ -1523,8 +1523,8 @@
   bottom: 0;
   width: 14px;
   height: 14px;
-  /* The height follows the content: the grip sets the width */
-  cursor: ew-resize;
+  /* Width, and short or full: drag up to one row for a short card, down for a full one */
+  cursor: nwse-resize;
   opacity: 0;
   background: linear-gradient(135deg, transparent 0 55%, var(--line-strong) 55% 62%, transparent 62% 100%);
 }
