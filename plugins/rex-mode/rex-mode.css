@@ -867,88 +867,12 @@
   outline-offset: 1px;
 }
 
-.rex-grid .rex-agent-card.needs-you {
-  border-color: var(--warn-line, var(--line));
-  box-shadow: inset 2px 0 0 var(--warn), 0 1px 2px rgba(0, 0, 0, 0.18), 0 6px 18px rgba(0, 0, 0, 0.12);
-}
-
-.rex-grid .rex-agent-card.is-waiting {
-  border-color: var(--warn-line, var(--line));
-}
-
 .rex-grid .rex-agent-card.idle:not(:hover):not(:focus-visible) > .rex-agent-card-item {
   opacity: 0.62;
 }
 
 .rex-grid .rex-agent-card.idle:hover > .rex-agent-card-item {
   opacity: 0.92;
-}
-
-/* Prompt cache on a card (a div, not the list's li): warm glows like an ember, cold dims to ashes */
-.rex-grid .rex-agent-card.cache-warm {
-  --ember: var(--cat-orange);
-  background-image: radial-gradient(
-    130% 160% at 0% 50%,
-    color-mix(in srgb, var(--ember) 20%, transparent),
-    transparent 72%
-  );
-  box-shadow: inset 0 0 14px -6px var(--ember), 0 1px 2px rgba(0, 0, 0, 0.18), 0 6px 18px rgba(0, 0, 0, 0.12);
-}
-
-.rex-grid .rex-agent-card.cache-warm::after {
-  content: '';
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  box-shadow: inset 0 0 20px -6px var(--ember);
-  opacity: 0;
-  pointer-events: none;
-  animation: hs-ember 4.5s ease-in-out 3;
-}
-
-.rex-grid .rex-agent-card.cache-warm.cache-cooling {
-  background-image: radial-gradient(
-    90% 130% at 0% 50%,
-    color-mix(in srgb, var(--ember) 10%, transparent),
-    transparent 60%
-  );
-  box-shadow: inset 0 0 10px -7px var(--ember), 0 1px 2px rgba(0, 0, 0, 0.18), 0 6px 18px rgba(0, 0, 0, 0.12);
-}
-
-.rex-grid .rex-agent-card.cache-warm.needs-you {
-  box-shadow: inset 2px 0 0 var(--warn), inset 0 0 14px -6px var(--ember),
-    0 1px 2px rgba(0, 0, 0, 0.18), 0 6px 18px rgba(0, 0, 0, 0.12);
-}
-
-.rex-grid .rex-agent-card.cache-warm:is(.cache-cooling, .needs-you)::after {
-  animation: none;
-}
-
-.rex-grid .rex-agent-card.cache-warm.idle > .rex-agent-card-item {
-  opacity: 0.9;
-}
-
-.rex-grid .rex-agent-card.cache-cold {
-  background-image: repeating-linear-gradient(
-    135deg,
-    color-mix(in srgb, var(--text-muted) 7%, transparent) 0 2px,
-    transparent 2px 6px
-  );
-}
-
-.rex-grid .rex-agent-card.cache-cold > .rex-agent-card-item {
-  filter: grayscale(1);
-  opacity: 0.5;
-}
-
-.rex-grid .rex-agent-card.cache-cold:hover > .rex-agent-card-item {
-  opacity: 0.8;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .rex-grid .rex-agent-card.cache-warm::after {
-    animation: none;
-  }
 }
 
 /* The row inside the card: the words on the left, the meters in one fixed column on the right */
@@ -1194,11 +1118,6 @@
   border-color: var(--line-strong);
 }
 
-.rex-grid-tile.needs-you {
-  border-color: var(--warn-line);
-  box-shadow: inset 2px 0 0 var(--warn), var(--shadow-sm);
-}
-
 .rex-grid-tile.dimmed {
   opacity: 0.45;
 }
@@ -1326,10 +1245,6 @@
   white-space: nowrap;
 }
 
-.rex-grid-card.needs-you .rex-grid-compact-status {
-  color: var(--warn);
-}
-
 .rex-grid-subs {
   flex: 0 0 100%;
   display: flex;
@@ -1384,12 +1299,6 @@
 
 .rex-grid-hitl-btn:hover {
   background: var(--hover);
-  color: var(--text);
-}
-
-.rex-grid-hitl-btn.primary {
-  border-color: var(--warn-line);
-  background: var(--warn-bg);
   color: var(--text);
 }
 
@@ -1738,4 +1647,74 @@
 
 .rex-grid-pill {
   z-index: 4;
+}
+
+/* State badges on cards and window headers: the coloured dot and the words carry the state, with no
+   filled or coloured badge behind them (owner, 21 Dec) */
+.rex-shell .hs-state:is(.working, .waiting, .done, .failed) {
+  border-color: var(--line);
+  background: transparent;
+  color: var(--text-muted);
+}
+
+.rex-shell .hs-item-text small.hs-needs {
+  color: var(--text);
+}
+
+.rex-shell .hs-state.working .hs-dot,
+.rex-shell .hs-state.working .hs-dot::after {
+  background: var(--accent);
+}
+
+/* A session window's figures in its title strip: context, cost, cache and running time in one line */
+.rex-window-figures {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  color: var(--text-muted);
+  font-size: var(--fs-11);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.rex-window-figures .hs-metrics {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  font-size: inherit;
+}
+
+.rex-window-figures .hs-ctx {
+  height: auto;
+  background: none;
+  color: inherit;
+  font-weight: 400;
+}
+
+.rex-window-figures .hs-ctx::after {
+  content: 'ctx';
+  margin-left: 3px;
+}
+
+.rex-window-figures .hs-metric-cache {
+  color: inherit;
+}
+
+.rex-window-state {
+  flex-shrink: 0;
+}
+
+.rex-window-figures .hs-figures {
+  gap: 8px;
+}
+
+/* Project and branch tags give way first when the strip is narrow */
+.rex-window-title > .rex-window-tag {
+  flex: 0 1 auto;
+  min-width: 24px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

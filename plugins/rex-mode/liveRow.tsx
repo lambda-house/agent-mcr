@@ -61,14 +61,6 @@ export function shellHealth(sh: HostedShell, now: number): 'active' | 'quiet' | 
   return sh.quietSince !== undefined && now - sh.quietSince >= SHELL_QUIET_MS ? 'quiet' : 'active';
 }
 
-/** The row class of a live session by its prompt cache: glowing while warm, ashes once cold. */
-export function cacheClass(hosted: Hosted, session: Session | undefined, now: number): string {
-  const cache = !hosted.exit && session && cacheState(session, now);
-  if (!cache) return '';
-  if (cache.warm || hosted.harness?.state === 'working') return cache.cooling ? 'cache-warm cache-cooling' : 'cache-warm';
-  return cache.assumed ? '' : 'cache-cold';
-}
-
 function formatUntil(ms: number, now: number): string {
   const minutes = Math.round((ms - now) / 60_000);
   if (minutes < 1) return 'now';

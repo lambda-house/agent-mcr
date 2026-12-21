@@ -2,7 +2,7 @@ import type React from 'react';
 import { Check, CornerDownRight, ExternalLink, Folder, GitBranch, Maximize2, Minimize2, Network, X } from 'lucide-react';
 import { AgentMark, STATE_LABEL, hostedState, needsYou, runningFor, sessionSummary, subagentActive, type Hosted } from '@agent-mcr/host';
 import type { Session } from '@lambda-house/journal';
-import { RexHostedRow, cacheClass, rowIdle, stateMark } from './liveRow';
+import { RexHostedRow, rowIdle, stateMark } from './liveRow';
 import { samplePolyline, type Point, type PxRect, type RoutedEdge } from './gridGeometry';
 import type { LinkKind, MessageKind } from './gridModel';
 
@@ -250,7 +250,6 @@ export function GridCard({
     asks ? 'needs-you' : '',
     state === 'waiting' ? 'is-waiting' : '',
     rowIdle(h) ? 'idle' : '',
-    cacheClass(h, s.indexed, now),
     className,
   ]
     .filter(Boolean)

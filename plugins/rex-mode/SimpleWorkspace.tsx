@@ -72,6 +72,7 @@ import {
   notAllowed,
   pickDirectory,
   pluginRegistry,
+  runningFor,
   shortPath,
   tildePath,
   topRowProps,
@@ -992,11 +993,10 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
               )}
               <span className="hs-state-text">{mark.label}</span>
             </span>
-            {indexed && (
-              <span className="rex-window-figures">
-                <SessionFigures session={indexed} cache={!h.exit} />
-              </span>
-            )}
+            <span className="rex-window-figures">
+              {indexed && <SessionFigures session={indexed} cache={!h.exit} />}
+              <span title={`Running for ${runningFor(h.started, now)}`}>{runningFor(h.started, now)}</span>
+            </span>
           </>
         ),
         actions: (
