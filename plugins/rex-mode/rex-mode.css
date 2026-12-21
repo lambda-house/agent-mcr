@@ -1797,13 +1797,6 @@
   flex: 0 0 auto;
 }
 
-.rex-grid-lead-more {
-  flex: 0 0 auto;
-  color: var(--text-muted);
-  font-size: var(--fs-11);
-  white-space: pre-line;
-}
-
 /* The question is the lead line already */
 .rex-grid-card .hs-item-text small.hs-needs {
   display: none;

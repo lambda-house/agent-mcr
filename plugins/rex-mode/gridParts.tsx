@@ -248,8 +248,8 @@ export function GridCard({
     if (!el || typeof ResizeObserver === 'undefined') return;
     const id = s.hosted.id;
     // The card fills its rows, the lead area taking the room left: its natural height is the content's
-    // with the lead area at the height of the current-work text alone (what more it shows only fills
-    // room, it never makes the card taller). offsetHeight is in the grid's own pixels, at any zoom.
+    // with the lead area at the height of the current-work text. offsetHeight is in the grid's own
+    // pixels, at any zoom.
     const report = () => {
       const grow = growRef.current;
       const lead = leadRef.current;
@@ -270,10 +270,6 @@ export function GridCard({
   // What it is doing now leads the card: its question when it needs you, else its status or last words
   const lead = asks ? h.harness?.attention?.text ?? '' : summary?.text ?? '';
   const leadFull = asks ? lead : summary?.full || lead;
-  // What else it said, shown only in room the card has left: its last words, or its status
-  const last = h.harness?.lastMessage?.trim() ?? '';
-  const status = h.harness?.status?.trim() ?? '';
-  const more = asks ? '' : [last, status].find((t) => t && t !== lead && !t.startsWith(lead.replace(/…$/, ''))) ?? '';
   const subs = (h.subagents ?? []).filter((a) => !a.finished);
   const classes = [
     'rex-agent-card',
@@ -362,7 +358,6 @@ export function GridCard({
                   <span ref={leadRef} className="rex-grid-lead-text">
                     {lead}
                   </span>
-                  {more && <span className="rex-grid-lead-more">{more}</span>}
                 </span>
               }
             />
