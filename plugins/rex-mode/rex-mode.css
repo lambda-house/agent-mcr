@@ -1173,9 +1173,9 @@
 
 .rex-grid-bg pattern rect {
   fill: none;
-  stroke: var(--line-subtle);
+  /* The cells are a faint guide, almost invisible: the cards and groups carry the structure */
+  stroke: color-mix(in srgb, var(--text) 2.5%, transparent);
   stroke-width: 1;
-  opacity: 0.5;
 }
 
 .rex-grid-world {
