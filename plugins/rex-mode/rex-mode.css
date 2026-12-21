@@ -1748,34 +1748,60 @@
   }
 }
 
-/* A full card's content at its natural height: the card is sized to it in whole rows, up to a
-   maximum, past which the content fades out at the bottom instead of being cut */
+/* A full card fills its rows: the current work takes the room the other lines leave, the
+   secondary facts (tasks, waits, refs, branch, subagents) sit at the bottom, and text past the
+   card's real bottom fades out. All layout, no script per frame. */
 .rex-grid-card-inner {
   flex: 0 0 100%;
+  align-self: stretch;
+  height: 100%;
+  min-height: 0;
   display: flex;
-  flex-wrap: wrap;
-  align-content: flex-start;
-  align-self: flex-start;
+  flex-direction: column;
   min-width: 0;
 }
 
-.rex-grid-card-inner.overflowing {
-  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 28px), transparent);
-  mask-image: linear-gradient(to bottom, #000 calc(100% - 28px), transparent);
+.rex-grid-card-inner > .rex-agent-card-item {
+  flex: 1 1 auto;
+  min-height: 0;
+  align-items: stretch;
 }
 
-/* What the agent is doing now: right under its name, wrapped, at most three lines */
+.rex-grid-card-inner > .rex-agent-card-item > .hs-item-text {
+  min-height: 0;
+}
+
+.rex-grid-card-inner > :not(.rex-agent-card-item) {
+  flex: 0 0 auto;
+}
+
+/* What the agent is doing now: right under its name, as many lines as the card has room for */
 .rex-grid-card .rex-grid-lead {
-  display: -webkit-box;
+  flex: 1 1 auto;
+  min-height: 1.4em;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
   margin-top: 2px;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
   overflow: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 14px), transparent);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 14px), transparent);
   color: var(--text);
   font-size: var(--fs-12);
   line-height: 1.4;
   white-space: normal;
   overflow-wrap: anywhere;
+}
+
+.rex-grid-lead-text {
+  flex: 0 0 auto;
+}
+
+.rex-grid-lead-more {
+  flex: 0 0 auto;
+  color: var(--text-muted);
+  font-size: var(--fs-11);
+  white-space: pre-line;
 }
 
 /* The question is the lead line already */

@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type default as React } from 'react';
+import { useLayoutEffect, useRef, type default as React } from 'react';
 import { Check, CornerDownRight, ExternalLink, Folder, GitBranch, Maximize2, Minimize2, Network, X } from 'lucide-react';
 import { AgentMark, STATE_LABEL, hostedState, runningFor, sessionSummary, subagentActive, type Hosted } from '@agent-mcr/host';
 import type { Session } from '@lambda-house/journal';
@@ -223,6 +223,8 @@ export interface GridCardProps {
 
 /** A card's border and padding around its content (rex-mode.css) */
 export const CARD_CHROME_PX = 11;
+/** How tall the fade at the bottom of the current-work area is (rex-mode.css) */
+const LEAD_FADE_PX = 14;
 
 export function GridCard({
   s,
@@ -239,18 +241,24 @@ export function GridCard({
   onMeasure,
 }: GridCardProps) {
   const innerRef = useRef<HTMLDivElement>(null);
-  const [natural, setNatural] = useState(0);
+  const growRef = useRef<HTMLSpanElement>(null);
+  const leadRef = useRef<HTMLSpanElement>(null);
   useLayoutEffect(() => {
     const el = innerRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
     const id = s.hosted.id;
-    // offsetHeight is in the grid's own pixels, whatever the canvas zoom
+    // The card fills its rows, the lead area taking the room left: its natural height is the content's
+    // with the lead area at the height of the current-work text alone (what more it shows only fills
+    // room, it never makes the card taller). offsetHeight is in the grid's own pixels, at any zoom.
     const report = () => {
-      setNatural(el.offsetHeight);
-      onMeasure(id, el.offsetHeight);
+      const grow = growRef.current;
+      const lead = leadRef.current;
+      // Plus the fade's height, so text that fits is never under the fade
+      onMeasure(id, grow && lead ? el.offsetHeight - grow.offsetHeight + lead.offsetHeight + LEAD_FADE_PX : el.offsetHeight);
     };
     const observer = new ResizeObserver(report);
     observer.observe(el);
+    if (leadRef.current) observer.observe(leadRef.current);
     return () => observer.disconnect();
   }, [compact, s.hosted.id, onMeasure]);
   const h = s.hosted;
@@ -262,6 +270,10 @@ export function GridCard({
   // What it is doing now leads the card: its question when it needs you, else its status or last words
   const lead = asks ? h.harness?.attention?.text ?? '' : summary?.text ?? '';
   const leadFull = asks ? lead : summary?.full || lead;
+  // What else it said, shown only in room the card has left: its last words, or its status
+  const last = h.harness?.lastMessage?.trim() ?? '';
+  const status = h.harness?.status?.trim() ?? '';
+  const more = asks ? '' : [last, status].find((t) => t && t !== lead && !t.startsWith(lead.replace(/…$/, ''))) ?? '';
   const subs = (h.subagents ?? []).filter((a) => !a.finished);
   const classes = [
     'rex-agent-card',
@@ -336,7 +348,7 @@ export function GridCard({
           </small>
         </div>
       ) : (
-        <div ref={innerRef} className={`rex-grid-card-inner${natural + CARD_CHROME_PX > rect.height + 1 ? ' overflowing' : ''}`}>
+        <div ref={innerRef} className="rex-grid-card-inner">
           <div className="rex-agent-card-item">
             <RexHostedRow
               hosted={h}
@@ -346,11 +358,12 @@ export function GridCard({
               before={before}
               after={after}
               under={
-                lead ? (
-                  <span className="rex-grid-lead" title={leadFull}>
+                <span ref={growRef} className="rex-grid-lead" title={leadFull}>
+                  <span ref={leadRef} className="rex-grid-lead-text">
                     {lead}
                   </span>
-                ) : undefined
+                  {more && <span className="rex-grid-lead-more">{more}</span>}
+                </span>
               }
             />
           </div>
