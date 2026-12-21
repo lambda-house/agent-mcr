@@ -1922,3 +1922,37 @@
 .rex-grid-card .hs-item-text > :not(.rex-grid-lead) {
   flex-shrink: 0;
 }
+
+/* The agent panel shows its Changes, Memory & Documents or Profile beside the terminal, not in a
+   window away from it. The panel widens for it; the terminal refits once per toggle. */
+.rex-expand.with-side {
+  --expand-w: min(1520px, calc(100% - 48px));
+}
+
+.rex-expand-body {
+  flex-direction: row;
+}
+
+.rex-expand-main {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.rex-expand-side {
+  flex: 0 0 44%;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+  border-left: 1px solid var(--line);
+  background: var(--surface-1);
+}
+
+.rex-expand-strip .rex-window-btn[aria-pressed='true'] {
+  background: var(--selected);
+  color: var(--text);
+}

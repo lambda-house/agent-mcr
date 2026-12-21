@@ -402,6 +402,42 @@ describe('rex-mode plugin', () => {
     expect(windowOf(host.querySelector('[data-testid="terminal-pane"]'))?.classList.contains('focused')).toBe(true);
   });
 
+  it('shows Changes, Memory & Documents and Profile beside the terminal inside the agent panel', async () => {
+    pluginRegistry.setEnabled(plugin.id, true);
+    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await flush();
+    await openFromGrid('Fix auth');
+
+    for (const [button, pane] of [
+      ['Changes for Fix auth', 'changes-pane'],
+      ['Documents for Fix auth', 'documents-pane'],
+      ['Profile for Fix auth', 'profile-pane'],
+    ] as const) {
+      await clickButton(`.rex-expand button[aria-label="${button}"]`);
+      const panel = expanded()!;
+      expect(panel).not.toBeNull();
+      expect(panel.classList.contains('with-side')).toBe(true);
+      // Beside the agent's own terminal, in the panel: no canvas window, the terminal stays
+      expect(panel.querySelector(`.rex-expand-side [data-testid="${pane}"]`)).not.toBeNull();
+      expect(panel.querySelectorAll('.rex-expand-side > *')).toHaveLength(1);
+      expect(panel.querySelector('.rex-expand-main [data-testid="terminal-pane"]')?.getAttribute('data-session-id')).toBe('sess-1');
+      expect(panel.querySelector(`button[aria-label="${button}"]`)?.getAttribute('aria-pressed')).toBe('true');
+      expect(host.querySelectorAll('.rex-window')).toHaveLength(0);
+    }
+
+    // The same button again hides it
+    await clickButton('.rex-expand button[aria-label="Profile for Fix auth"]');
+    expect(expanded()!.querySelector('.rex-expand-side')).toBeNull();
+    expect(expanded()!.classList.contains('with-side')).toBe(false);
+
+    // Another agent's panel starts without the view
+    await clickButton('.rex-expand button[aria-label="Changes for Fix auth"]');
+    await clickButton('.rex-expand button[aria-label="Close (Esc)"]');
+    await settle(320);
+    await openFromGrid('Add tests');
+    expect(expanded()!.querySelector('.rex-expand-side')).toBeNull();
+  });
+
   it('opens session panels from the window toolbar and closes windows back to the grid', async () => {
     pluginRegistry.setEnabled(plugin.id, true);
     await act(async () => root.render(<SimpleWorkspace titleBar="native" />));

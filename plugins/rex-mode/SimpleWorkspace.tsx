@@ -84,7 +84,7 @@ import {
   type Resumable,
   type TitleBar,
 } from '@agent-mcr/host';
-import RexCanvas, { type CanvasWindowChrome } from './RexCanvas';
+import RexCanvas, { WindowBoundary, type CanvasWindowChrome } from './RexCanvas';
 import SpatialGrid, { type GridSession } from './SpatialGrid';
 import {
   SCOPED_VIEWS,
@@ -383,6 +383,8 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
   const panelRef = useRef<HTMLDivElement>(null);
   const [expandFrom, setExpandFrom] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
   const [expandPhase, setExpandPhase] = useState<'enter' | 'open' | 'leave'>('open');
+  // A view shown beside the terminal in the panel, for the agent it was opened on
+  const [expandSide, setExpandSide] = useState<{ id: string; view: CanvasView } | null>(null);
   const cardRect = (id: string) => {
     const shell = shellRef.current;
     const card = shell?.querySelector(`.rex-grid-card[data-session-id="${CSS.escape(id)}"]`);
@@ -1105,7 +1107,11 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     return renderViewBody(win.content.view, win.content.sessionId);
   };
 
-  const windowChrome = (win: CanvasWindow): CanvasWindowChrome => {
+  /**
+   * `side`: the agent panel's own Changes, Memory & Documents and Profile buttons show the view beside
+   * the terminal, inside the panel, instead of opening a canvas window away from it.
+   */
+  const windowChrome = (win: CanvasWindow, side?: { view: CanvasView | null; toggle: (view: CanvasView) => void }): CanvasWindowChrome => {
     if (win.content.kind === 'session') {
       const h = hostedById.get(win.content.sessionId);
       if (!h) {
@@ -1179,10 +1185,13 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
               type="button"
               className="rex-window-btn"
               aria-label={`Changes for ${label}`}
-              title="Open Changes"
+              title={side ? (side.view === 'changes' ? 'Hide Changes' : 'Show Changes beside the terminal') : 'Open Changes'}
+              aria-pressed={side ? side.view === 'changes' : undefined}
+              data-side={side ? '' : undefined}
               onClick={(e) => {
                 e.stopPropagation();
-                openView('changes', h.id);
+                if (side) side.toggle('changes');
+                else openView('changes', h.id);
               }}
             >
               <GitCompare size={12} />
@@ -1191,10 +1200,13 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
               type="button"
               className="rex-window-btn"
               aria-label={`Documents for ${label}`}
-              title="Open Memory & Documents"
+              title={side ? (side.view === 'documents' ? 'Hide Memory & Documents' : 'Show Memory & Documents beside the terminal') : 'Open Memory & Documents'}
+              aria-pressed={side ? side.view === 'documents' : undefined}
+              data-side={side ? '' : undefined}
               onClick={(e) => {
                 e.stopPropagation();
-                openView('documents', h.id);
+                if (side) side.toggle('documents');
+                else openView('documents', h.id);
               }}
             >
               <Brain size={12} />
@@ -1203,10 +1215,13 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
               type="button"
               className="rex-window-btn"
               aria-label={`Profile for ${label}`}
-              title="Open Profile & Usage"
+              title={side ? (side.view === 'profile' ? 'Hide Profile & Usage' : 'Show Profile & Usage beside the terminal') : 'Open Profile & Usage'}
+              aria-pressed={side ? side.view === 'profile' : undefined}
+              data-side={side ? '' : undefined}
               onClick={(e) => {
                 e.stopPropagation();
-                openView('profile', h.id);
+                if (side) side.toggle('profile');
+                else openView('profile', h.id);
               }}
             >
               <IdCard size={12} />
@@ -1327,7 +1342,11 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
 
       {expandedId && hostedById.has(expandedId) && (() => {
         const win: CanvasWindow = { id: 'expanded', content: { kind: 'session', sessionId: expandedId }, x: 0, y: 0, w: 0, h: 0, z: 0 };
-        const chrome = windowChrome(win);
+        const side = expandSide?.id === expandedId ? expandSide.view : null;
+        const chrome = windowChrome(win, {
+          view: side,
+          toggle: (view) => setExpandSide((cur) => (cur?.id === expandedId && cur.view === view ? null : { id: expandedId, view })),
+        });
         const label = chrome.title;
         const expandedHosted = hostedById.get(expandedId)!;
         return (
@@ -1337,12 +1356,17 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
               aria-hidden="true"
               onPointerDown={() => collapseSession()}
             />
-            <div key={expandedId} ref={panelRef} className={`rex-expand ${expandPhase}`} role="dialog" aria-label={label}>
+            <div key={expandedId} ref={panelRef} className={`rex-expand ${expandPhase}${side ? ' with-side' : ''}`} role="dialog" aria-label={label}>
               <div className="rex-window-strip rex-expand-strip">
                 <span className="rex-window-title">{chrome.heading}</span>
                 <span className="rex-window-actions">
-                  {/* Panels and Stop act on the canvas: the panel steps aside for them */}
-                  <span className="rex-window-actions" onClickCapture={() => collapseSession(false)}>
+                  {/* Its views show inside the panel; Stop acts on the canvas, and the panel steps aside for it */}
+                  <span
+                    className="rex-window-actions"
+                    onClickCapture={(e) => {
+                      if (!(e.target as Element).closest('[data-side]')) collapseSession(false);
+                    }}
+                  >
                     {chrome.actions}
                   </span>
                   {canMarkSeen(expandedHosted) && (
@@ -1371,7 +1395,14 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
                   </button>
                 </span>
               </div>
-              <div className="rex-window-body">{renderWindowBody(win, true)}</div>
+              <div className="rex-window-body rex-expand-body">
+                <div className="rex-expand-main">{renderWindowBody(win, true)}</div>
+                {side && (
+                  <section className="rex-expand-side" aria-label={`${viewTitle(side)} for ${label}`}>
+                    <WindowBoundary key={side}>{renderViewBody(side, expandedId)}</WindowBoundary>
+                  </section>
+                )}
+              </div>
             </div>
           </>
         );

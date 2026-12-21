@@ -45,7 +45,7 @@ export interface RexCanvasProps {
 }
 
 /** A view that throws stays inside its window: the shell, the grid and other windows keep working. */
-class WindowBoundary extends React.Component<{ children: React.ReactNode }, { error: Error | null }> {
+export class WindowBoundary extends React.Component<{ children: React.ReactNode }, { error: Error | null }> {
   state: { error: Error | null } = { error: null };
   static getDerivedStateFromError(error: Error) {
     return { error };
