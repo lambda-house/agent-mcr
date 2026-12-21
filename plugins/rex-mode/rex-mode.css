@@ -1651,7 +1651,13 @@
   inset: var(--titlebar-height) 0 0 0;
   z-index: 30;
   background: var(--overlay);
-  transition: opacity 260ms ease;
+  transition: opacity 200ms ease;
+}
+
+@starting-style {
+  .rex-expand-backdrop {
+    opacity: 0;
+  }
 }
 
 .rex-expand-backdrop.away {
@@ -1675,8 +1681,24 @@
   border-radius: var(--r-lg);
   box-shadow: var(--shadow-lg);
   overflow: hidden;
-  transition: left 280ms cubic-bezier(0.22, 1, 0.36, 1), top 280ms cubic-bezier(0.22, 1, 0.36, 1),
-    width 280ms cubic-bezier(0.22, 1, 0.36, 1), height 280ms cubic-bezier(0.22, 1, 0.36, 1);
+  /* Only a transform moves it: its size, and the terminal's, stay final throughout */
+  transform-origin: 0 0;
+  transition: transform 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.rex-expand.leave {
+  transition: transform 160ms cubic-bezier(0.4, 0, 1, 1);
+}
+
+/* While it grows or shrinks, the panel is an empty frame: its strip and terminal would only stretch.
+   They fade in once it stands still, and out at once when it starts to leave. */
+.rex-expand > * {
+  transition: opacity 120ms ease-out;
+}
+
+.rex-expand:is(.enter, .leave) > * {
+  opacity: 0;
+  transition-duration: 60ms;
 }
 
 .rex-expand-strip {
@@ -1685,40 +1707,9 @@
   cursor: default;
 }
 
-.rex-expand-close {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 22px;
-  margin-left: 4px;
-  padding: 0 6px;
-  border: 0;
-  border-radius: var(--r-sm);
-  background: transparent;
-  color: var(--text-muted);
-  font-family: var(--font-sans);
-  font-size: var(--fs-11);
-  cursor: pointer;
-}
-
-.rex-expand-close:hover {
-  background: var(--hover);
-  color: var(--text);
-}
-
-.rex-expand-close:focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: 1px;
-}
-
-.rex-expand-close kbd {
-  font-family: var(--font-mono);
-  font-size: 10px;
-  color: var(--text-faint);
-}
-
 @media (prefers-reduced-motion: reduce) {
   .rex-expand,
+  .rex-expand > *,
   .rex-expand-backdrop {
     transition: none;
   }

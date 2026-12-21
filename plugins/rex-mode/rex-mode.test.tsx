@@ -235,7 +235,7 @@ describe('rex-mode plugin', () => {
     expect(gridCards()).toHaveLength(2);
     expect(panel.textContent).toContain('Fix auth');
     expect(panel.querySelector('button[aria-label="Changes for Fix auth"]')).not.toBeNull();
-    expect(panel.querySelector('button[aria-label="Close Fix auth"]')).not.toBeNull();
+    expect(panel.querySelector('button[aria-label="Close (Esc)"]')).not.toBeNull();
 
     // Esc in the terminal stays the agent's; elsewhere it shrinks the panel back to its card
     await act(async () =>
@@ -251,7 +251,7 @@ describe('rex-mode plugin', () => {
     expect(host.querySelector('.rex-canvas-base .rex-grid-card button[aria-label^="Open "]')).toBeNull();
     await openFromGrid('Fix auth');
     expect(expanded()!.querySelector('button[aria-label$="as a window"]')).toBeNull();
-    await clickButton('.rex-expand button[aria-label="Close Fix auth"]');
+    await clickButton('.rex-expand button[aria-label="Close (Esc)"]');
     await settle(320);
 
     // A session opened as a window from the Control Panel is focused there instead of a second view
@@ -602,6 +602,37 @@ describe('rex-mode plugin', () => {
     expect(terminalIds()).toEqual(['sess-1']);
   });
 
+  it('grows the agent panel from its card by a transform only, and shrinks it back the same way', async () => {
+    setReducedMotion(false);
+    pluginRegistry.setEnabled(plugin.id, true);
+    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await flush();
+
+    await openFromGrid('Fix auth');
+    const panel = expanded()!;
+    expect(panel.classList.contains('enter')).toBe(true);
+    // Its size never animates, so the terminal inside fits once: only a transform moves it
+    expect(panel.style.width).toBe('');
+    expect(panel.style.height).toBe('');
+    await settle(240);
+    expect(panel.classList.contains('open')).toBe(true);
+    expect(panel.style.transform).toBe('');
+    expect(terminalIds()).toEqual(['sess-1']);
+
+    await clickButton('.rex-expand button[aria-label="Close (Esc)"]');
+    expect(expanded()!.classList.contains('leave')).toBe(true);
+    // Opened again while it shrinks: it turns back, the same panel and terminal
+    await openFromGrid('Fix auth');
+    expect(expanded()).toBe(panel);
+    expect(panel.classList.contains('open')).toBe(true);
+    await settle(200);
+    expect(expanded()).toBe(panel);
+
+    await clickButton('.rex-expand button[aria-label="Close (Esc)"]');
+    await settle(200);
+    expect(expanded()).toBeNull();
+  });
+
   it('plays a short close transition, and a window opened again while closing stays', async () => {
     setReducedMotion(false);
     pluginRegistry.setEnabled(plugin.id, true);
@@ -699,7 +730,7 @@ describe('rex-mode plugin', () => {
     expect(terminalIds()).toEqual(['sess-1']);
     expect(expanded()).not.toBeNull();
 
-    await clickButton('.rex-expand button[aria-label="Close Fix auth"]');
+    await clickButton('.rex-expand button[aria-label="Close (Esc)"]');
     await settle(320);
     expect(expanded()).toBeNull();
     expect(windowIds()).toHaveLength(0);

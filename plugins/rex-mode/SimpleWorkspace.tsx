@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   BarChart3,
   Brain,
@@ -113,6 +113,9 @@ const PINNED_KEY = 'agent-mcr-simple-folders';
 const PLUGIN_ID = 'rex-mode';
 /** How long a window's closing transition runs before it is removed (matches rex-mode.css) */
 const WINDOW_CLOSE_MS = 120;
+/** The agent panel's grow from its card and shrink back to it (matches rex-mode.css) */
+const EXPAND_ENTER_MS = 200;
+const EXPAND_LEAVE_MS = 160;
 
 function readPinned(): string[] {
   try {
@@ -386,9 +389,12 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
   // in the Spatial Grid design; Esc (outside the terminal), the backdrop or Close shrink it back.
   const shellRef = useRef<HTMLDivElement>(null);
   const [expandedId, setExpandedId] = usePluginState<string | null>(PLUGIN_ID, 'expandedSession', null);
-  const [expandRect, setExpandRect] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
-  const expandTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
-  useEffect(() => () => clearTimeout(expandTimer.current), []);
+  // The panel keeps its final size from the first frame (the terminal inside fits once, never per
+  // frame); only a transform takes it from the card's rect and back (FLIP), and its content shows once
+  // it stands still. `enter` and `leave` are the moving phases.
+  const panelRef = useRef<HTMLDivElement>(null);
+  const [expandFrom, setExpandFrom] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
+  const [expandPhase, setExpandPhase] = useState<'enter' | 'open' | 'leave'>('open');
   const cardRect = (id: string) => {
     const shell = shellRef.current;
     const card = shell?.querySelector(`.rex-grid-card[data-session-id="${CSS.escape(id)}"]`);
@@ -421,39 +427,69 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
       const win = canvas.windows.find((w) => w.content.kind === 'session' && w.content.sessionId === id);
       if (win) {
         setCanvas((prev) => focusWindow(prev, win.id));
+      } else if (expandedId === id) {
+        // Opened again while it shrinks: it turns back from where it is
+        setExpandPhase('open');
       } else {
-        clearTimeout(expandTimer.current);
         const from = reducedMotion() ? null : cardRect(id);
-        setExpandRect(from);
+        setExpandFrom(from);
+        setExpandPhase(from ? 'enter' : 'open');
         setExpandedId(id);
-        // Two frames: the panel is drawn at the card first, then moves to the centre
-        if (from) requestAnimationFrame(() => requestAnimationFrame(() => setExpandRect(null)));
       }
       const h = hostedById.get(id);
       if (h && needsYou(h)) {
         void harnessApi.ack(h.id, h.harness?.attention?.since).catch(() => {});
       }
     },
-    [canvas.windows, hostedById, setCanvas, setExpandedId],
+    [canvas.windows, expandedId, hostedById, setCanvas, setExpandedId],
   );
 
   const collapseSession = useCallback(
     (animate = true) => {
       if (!expandedId) return;
-      const to = animate && !reducedMotion() ? cardRect(expandedId) : null;
-      if (!to) {
+      if (!animate || reducedMotion()) {
         setExpandedId(null);
+        setExpandPhase('open');
         return;
       }
-      setExpandRect(to);
-      clearTimeout(expandTimer.current);
-      expandTimer.current = setTimeout(() => {
-        setExpandedId(null);
-        setExpandRect(null);
-      }, 280);
+      // Back to where its card is now (the grid may have been panned meanwhile)
+      setExpandFrom(cardRect(expandedId));
+      setExpandPhase('leave');
     },
     [expandedId, setExpandedId],
   );
+
+  // Drives the panel's transform for the moving phases; the layout size never changes
+  useLayoutEffect(() => {
+    const el = panelRef.current;
+    if (!el) return;
+    const toCard = (r: { x: number; y: number; w: number; h: number }) =>
+      el.offsetWidth && el.offsetHeight && r.w && r.h
+        ? `translate(${r.x - el.offsetLeft}px, ${r.y - el.offsetTop}px) scale(${r.w / el.offsetWidth}, ${r.h / el.offsetHeight})`
+        : 'scale(0.96)';
+    if (expandPhase === 'enter') {
+      if (!expandFrom) {
+        setExpandPhase('open');
+        return;
+      }
+      el.style.transition = 'none';
+      el.style.transform = toCard(expandFrom);
+      void el.offsetWidth; // the start frame is laid out before the transition begins
+      el.style.transition = '';
+      el.style.transform = '';
+      const timer = setTimeout(() => setExpandPhase('open'), EXPAND_ENTER_MS);
+      return () => clearTimeout(timer);
+    }
+    if (expandPhase === 'leave') {
+      el.style.transform = expandFrom ? toCard(expandFrom) : 'scale(0.96)';
+      const timer = setTimeout(() => {
+        setExpandedId(null);
+        setExpandPhase('open');
+      }, EXPAND_LEAVE_MS);
+      return () => clearTimeout(timer);
+    }
+    el.style.transform = '';
+  }, [expandPhase, expandFrom, expandedId, setExpandedId]);
   const collapseRef = useRef(collapseSession);
   collapseRef.current = collapseSession;
 
@@ -1302,20 +1338,11 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         return (
           <>
             <div
-              className={`rex-expand-backdrop${expandRect ? ' away' : ''}`}
+              className={`rex-expand-backdrop${expandPhase === 'leave' ? ' away' : ''}`}
               aria-hidden="true"
               onPointerDown={() => collapseSession()}
             />
-            <div
-              className="rex-expand"
-              role="dialog"
-              aria-label={label}
-              style={
-                expandRect
-                  ? { left: expandRect.x, top: expandRect.y, width: expandRect.w, height: expandRect.h }
-                  : undefined
-              }
-            >
+            <div ref={panelRef} className={`rex-expand ${expandPhase}`} role="dialog" aria-label={label}>
               <div className="rex-window-strip rex-expand-strip">
                 <span className="rex-window-title">{chrome.heading}</span>
                 <span className="rex-window-actions">
@@ -1325,12 +1352,12 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
                   </span>
                   <button
                     type="button"
-                    className="rex-expand-close"
-                    aria-label={`Close ${label}`}
-                    title="Back to the grid (Esc)"
+                    className="rex-window-btn"
+                    aria-label="Close (Esc)"
+                    title="Close (Esc)"
                     onClick={() => collapseSession()}
                   >
-                    Close <kbd>Esc</kbd>
+                    <X size={12} />
                   </button>
                 </span>
               </div>
