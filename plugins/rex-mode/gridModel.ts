@@ -1,9 +1,22 @@
 import type { Hosted } from '@agent-mcr/host';
 import { TILE_SPAN, boundsOf, hasCollision, packRects, rectsOverlap, type Cell, type GridRect, type Obstacle } from './gridGeometry';
 
-/** Where a card sits; `full` is its size before it was made compact. */
+/**
+ * Where a card sits. A compact card is one row; a full card's height follows its content (see
+ * `fitRows`), so only its width is the person's. Older layouts have no `compact`: one row meant compact.
+ */
 export interface CardPlace extends GridRect {
-  full?: { colSpan: number; rowSpan: number };
+  compact?: boolean;
+}
+
+export const isCompact = (c: CardPlace) => c.compact ?? c.rowSpan === 1;
+
+/** A full card grows to at most this many rows; past it its content fades out */
+export const MAX_CARD_ROWS = 4;
+
+/** Rows a full card needs for content `height` px tall plus `chrome` px of border and padding. */
+export function fitRows(height: number, chrome: number, pitch: number, gap: number): number {
+  return Math.max(1, Math.min(MAX_CARD_ROWS, Math.ceil((height + chrome + gap) / pitch)));
 }
 
 export interface ProjectPlace extends Cell {

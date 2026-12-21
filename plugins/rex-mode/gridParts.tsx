@@ -1,4 +1,4 @@
-import type React from 'react';
+import { useLayoutEffect, useRef, useState, type default as React } from 'react';
 import { Check, CornerDownRight, ExternalLink, Folder, GitBranch, Maximize2, Minimize2, Network, X } from 'lucide-react';
 import { AgentMark, STATE_LABEL, hostedState, needsYou, runningFor, sessionSummary, subagentActive, type Hosted } from '@agent-mcr/host';
 import type { Session } from '@lambda-house/journal';
@@ -217,7 +217,12 @@ export interface GridCardProps {
   onHover: (id: string | null) => void;
   onOpen: (id: string) => void;
   onSeen: (h: Hosted) => void;
+  /** The natural height of a full card's content, so the grid can size the card to it */
+  onMeasure: (id: string, height: number) => void;
 }
+
+/** A card's border and padding around its content (rex-mode.css) */
+export const CARD_CHROME_PX = 11;
 
 export function GridCard({
   s,
@@ -231,13 +236,32 @@ export function GridCard({
   onHover,
   onOpen,
   onSeen,
+  onMeasure,
 }: GridCardProps) {
+  const innerRef = useRef<HTMLDivElement>(null);
+  const [natural, setNatural] = useState(0);
+  useLayoutEffect(() => {
+    const el = innerRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const id = s.hosted.id;
+    // offsetHeight is in the grid's own pixels, whatever the canvas zoom
+    const report = () => {
+      setNatural(el.offsetHeight);
+      onMeasure(id, el.offsetHeight);
+    };
+    const observer = new ResizeObserver(report);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [compact, s.hosted.id, onMeasure]);
   const h = s.hosted;
   const now = Date.now();
   const state = hostedState(h);
   const mark = stateMark(h, now);
   const asks = needsYou(h);
   const summary = sessionSummary(h, now);
+  // What it is doing now leads the card: its question when it needs you, else its status or last words
+  const lead = asks ? h.harness?.attention?.text ?? '' : summary?.text ?? '';
+  const leadFull = asks ? lead : summary?.full || lead;
   const subs = (h.subagents ?? []).filter((a) => !a.finished);
   const classes = [
     'rex-agent-card',
@@ -277,7 +301,7 @@ export function GridCard({
       role="button"
       tabIndex={0}
       aria-label={`${s.label}, ${mark.label}`}
-      title={`${s.label} · ${STATE_LABEL[state]}\n${h.cwd}\nDouble-click to open its window`}
+      title={`${s.label} · ${STATE_LABEL[state]}\n${h.cwd}\nDouble-click to open it`}
       onPointerDown={(e) => onPointerDown(e, h.id)}
       onDoubleClick={() => onOpen(h.id)}
       onKeyDown={(e) => {
@@ -312,9 +336,23 @@ export function GridCard({
           </small>
         </div>
       ) : (
-        <>
+        <div ref={innerRef} className={`rex-grid-card-inner${natural + CARD_CHROME_PX > rect.height + 1 ? ' overflowing' : ''}`}>
           <div className="rex-agent-card-item">
-            <RexHostedRow hosted={h} label={s.label} session={s.indexed} summary={summary} before={before} after={after} />
+            <RexHostedRow
+              hosted={h}
+              label={s.label}
+              session={s.indexed}
+              summary={null}
+              before={before}
+              after={after}
+              under={
+                lead ? (
+                  <span className="rex-grid-lead" title={leadFull}>
+                    {lead}
+                  </span>
+                ) : undefined
+              }
+            />
           </div>
           {s.branch && (
             <span className="rex-branch-row" title={`Worktree / branch: ${s.branch}`}>
@@ -340,19 +378,19 @@ export function GridCard({
               })}
             </span>
           )}
-        </>
-      )}
-      {asks && !compact && (
-        <span className="rex-grid-hitl" onPointerDown={stop}>
-          <button type="button" className="rex-grid-hitl-btn primary" onClick={() => onOpen(h.id)}>
-            <ExternalLink size={11} aria-hidden="true" />
-            Open to answer
-          </button>
-          <button type="button" className="rex-grid-hitl-btn" onClick={() => onSeen(h)}>
-            <Check size={11} aria-hidden="true" />
-            Mark seen
-          </button>
-        </span>
+          {asks && (
+            <span className="rex-grid-hitl" onPointerDown={stop}>
+              <button type="button" className="rex-grid-hitl-btn primary" onClick={() => onOpen(h.id)}>
+                <ExternalLink size={11} aria-hidden="true" />
+                Open to answer
+              </button>
+              <button type="button" className="rex-grid-hitl-btn" onClick={() => onSeen(h)}>
+                <Check size={11} aria-hidden="true" />
+                Mark seen
+              </button>
+            </span>
+          )}
+        </div>
       )}
       <span
         className="rex-grid-resize"

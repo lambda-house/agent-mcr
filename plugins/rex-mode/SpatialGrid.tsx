@@ -33,7 +33,9 @@ import {
 import {
   CARD_SIZE,
   emptyLayout,
+  fitRows,
   framesClash,
+  isCompact,
   placeNewCards,
   reportTraffic,
   sessionLinks,
@@ -49,6 +51,7 @@ import {
   type TrafficSnapshot,
 } from './gridModel';
 import {
+  CARD_CHROME_PX,
   GridCard,
   LinksLayer,
   MessagesLayer,
@@ -521,7 +524,8 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
             col: card.col,
             row: card.row,
             colSpan: Math.max(2, card.colSpan + Math.round(dw / GRID.PITCH_X)),
-            rowSpan: Math.max(1, card.rowSpan + Math.round(dh / GRID.PITCH_Y)),
+            // Height follows the content: a resize sets the width
+            rowSpan: card.rowSpan,
           },
         ];
         last = { type: 'resize', id, dw, dh, preview, valid: fits(preview, ignore) };
@@ -530,22 +534,51 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
       () => {
         setInteraction(null);
         if (!last?.valid) return;
-        const { colSpan, rowSpan } = last.preview[0];
-        const full = rowSpan > 1 ? undefined : card.rowSpan > 1 ? { colSpan: card.colSpan, rowSpan: card.rowSpan } : card.full;
-        setCard(id, { colSpan, rowSpan, full });
+        setCard(id, { colSpan: last.preview[0].colSpan });
       },
       0,
     );
   };
+
+  // A full card's height follows what it shows, snapped to whole rows: it shrinks freely, and grows
+  // only where the rows below are free and its frame does not cross another project's
+  const [heights, setHeights] = useState<Record<string, number>>({});
+  const onMeasure = useCallback(
+    (id: string, height: number) => setHeights((prev) => (prev[id] === height ? prev : { ...prev, [id]: height })),
+    [],
+  );
+  useEffect(() => {
+    update((l) => {
+      let obs = visibleObstacles(nodes, l);
+      let cards = l.cards;
+      for (const n of nodes) {
+        const c = cards[n.id];
+        const height = heights[n.id];
+        if (!c || !height || isCompact(c) || !obs.some((o) => o.id === n.id)) continue;
+        const rows = fitRows(height, CARD_CHROME_PX, GRID.PITCH_Y, GRID.GAP);
+        if (rows === c.rowSpan) continue;
+        const next = { id: n.id, col: c.col, row: c.row, colSpan: c.colSpan, rowSpan: rows };
+        const moved = obs.map((o) => (o.id === n.id ? next : o));
+        if (rows > c.rowSpan && (hasCollision(next, obs, new Set([n.id])) || framesClash(nodes, moved, new Set([n.project])))) {
+          continue;
+        }
+        cards = { ...cards, [n.id]: { ...c, rowSpan: rows, compact: false } };
+        obs = moved;
+      }
+      return cards === l.cards ? l : { ...l, cards };
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [heights, nodes]);
 
   const pack = (mode: 'compact' | 'expand' | 'arrange') => {
     const { layout: l, obstacles: obs, selected: sel } = live.current;
     const chosen = obs.filter((o) => sel.has(o.id) && l.cards[o.id]).sort((a, b) => a.row - b.row || a.col - b.col);
     if (!chosen.length) return;
     const sizeOf = (o: Obstacle) => {
-      if (mode === 'compact') return { colSpan: o.colSpan, rowSpan: 1 };
-      if (mode === 'expand' && o.rowSpan === 1) return l.cards[o.id].full ?? CARD_SIZE;
-      return { colSpan: o.colSpan, rowSpan: o.rowSpan };
+      if (mode === 'compact') return { colSpan: o.colSpan, rowSpan: 1, compact: true };
+      // Expanded cards start at the default height and then grow to their content
+      if (mode === 'expand' && isCompact(l.cards[o.id])) return { colSpan: o.colSpan, rowSpan: CARD_SIZE.rowSpan, compact: false };
+      return { colSpan: o.colSpan, rowSpan: o.rowSpan, compact: isCompact(l.cards[o.id]) };
     };
     const items = chosen.map((o) => ({ id: o.id, ...sizeOf(o) }));
     const origin = { col: Math.min(...chosen.map((o) => o.col)), row: Math.min(...chosen.map((o) => o.row)) };
@@ -554,9 +587,7 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
     update((cur) => {
       const cards = { ...cur.cards };
       for (const it of items) {
-        const c = cards[it.id];
-        const full = it.rowSpan > 1 ? undefined : c.rowSpan > 1 ? { colSpan: c.colSpan, rowSpan: c.rowSpan } : c.full;
-        cards[it.id] = { ...at[it.id], colSpan: it.colSpan, rowSpan: it.rowSpan, full };
+        cards[it.id] = { ...at[it.id], colSpan: it.colSpan, rowSpan: it.rowSpan, compact: it.compact };
       }
       return { ...cur, cards };
     });
@@ -856,7 +887,7 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
               key={o.id}
               s={s}
               rect={rect}
-              compact={o.rowSpan === 1}
+              compact={isCompact(layout.cards[o.id] ?? o)}
               executors={executors.get(o.id) ?? 0}
               supervisorName={sup ? byId.get(sup)?.label ?? 'a session' : null}
               className={classes.filter(Boolean).join(' ')}
@@ -865,6 +896,7 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
               onHover={(id) => setHovered((cur) => (id ?? (cur === o.id ? null : cur)))}
               onOpen={onOpen}
               onSeen={markSeen}
+              onMeasure={onMeasure}
             />
           );
         })}

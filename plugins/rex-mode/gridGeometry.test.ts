@@ -14,7 +14,7 @@ import {
   type Obstacle,
   type PxRect,
 } from './gridGeometry';
-import { framesClash, placeNewCards, reportTraffic, sessionLinks, sessionTraffic, trafficSnapshot, visibleObstacles } from './gridModel';
+import { MAX_CARD_ROWS, fitRows, framesClash, isCompact, placeNewCards, reportTraffic, sessionLinks, sessionTraffic, trafficSnapshot, visibleObstacles } from './gridModel';
 
 const card = (id: string, col: number, row: number, colSpan = 3, rowSpan = 2): Obstacle => ({ id, col, row, colSpan, rowSpan });
 const inside = (p: { x: number; y: number }, r: PxRect) =>
@@ -117,6 +117,16 @@ describe('grid model', () => {
     const more = [...nodes, { id: 'a9', project: '/a' }];
     const grown = placeNewCards(layout, more);
     expect(framesClash(more, visibleObstacles(more, grown), new Set(['/a']))).toBe(false);
+  });
+
+  it('sizes a full card to whole rows of its content, up to a maximum', () => {
+    // One row holds 68px: 57px of content plus 11px of border and padding
+    expect(fitRows(57, 11, GRID.PITCH_Y, GRID.GAP)).toBe(1);
+    expect(fitRows(58, 11, GRID.PITCH_Y, GRID.GAP)).toBe(2);
+    expect(fitRows(2000, 11, GRID.PITCH_Y, GRID.GAP)).toBe(MAX_CARD_ROWS);
+    // A layout from before the compact flag: one row meant compact
+    expect(isCompact({ col: 0, row: 0, colSpan: 3, rowSpan: 1 })).toBe(true);
+    expect(isCompact({ col: 0, row: 0, colSpan: 3, rowSpan: 1, compact: false })).toBe(false);
   });
 
   it('hides a collapsed project behind one tile', () => {

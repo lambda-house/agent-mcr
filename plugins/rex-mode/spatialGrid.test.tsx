@@ -77,7 +77,8 @@ describe('SpatialGrid', () => {
 
     const waiting = host.querySelector<HTMLElement>('[data-session-id="wait"]')!;
     expect(waiting.classList.contains('needs-you')).toBe(true);
-    expect(waiting.textContent).toContain('Allow Bash(npm test)?');
+    // What it is doing now leads the card, right under its name: here, its question
+    expect(waiting.querySelector('.rex-grid-lead')?.textContent).toBe('Allow Bash(npm test)?');
     await act(async () => [...waiting.querySelectorAll('button')].find((b) => b.textContent?.includes('Mark seen'))!.click());
     expect(harnessApi.ack).toHaveBeenCalledWith('wait', 1);
     await act(async () => [...waiting.querySelectorAll('button')].find((b) => b.textContent?.includes('Open to answer'))!.click());
