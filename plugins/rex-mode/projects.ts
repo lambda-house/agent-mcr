@@ -1,4 +1,5 @@
 import { pathBelow, sectionFolders, subfolderTag, type Hosted } from '@agent-mcr/host';
+import { asksOperator } from './liveRow';
 
 const WORKTREE_RE = /^(.+?)\/(?:\.worktrees|\.claude\/worktrees|\.codex\/worktrees|worktrees|wt)\/([^/]+)(?:\/.*)?$/;
 
@@ -40,7 +41,7 @@ export function resolveProjectRoot(cwd: string, knownRoots: string[]): { root: s
 
 function statePriority(h: Hosted): number {
   const isShell = (h.harness?.profile || h.meta.profile || 'shell') === 'shell';
-  if (h.harness?.attention || h.harness?.state === 'waiting') return 0;
+  if (asksOperator(h)) return 0;
   if (h.harness?.state === 'working' || h.harness?.state === 'starting') return 1;
   if (!isShell) return 2;
   return 3;

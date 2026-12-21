@@ -1,8 +1,8 @@
 import { useLayoutEffect, useRef, useState, type default as React } from 'react';
 import { Check, CornerDownRight, ExternalLink, Folder, GitBranch, Maximize2, Minimize2, Network, X } from 'lucide-react';
-import { AgentMark, STATE_LABEL, hostedState, needsYou, runningFor, sessionSummary, subagentActive, type Hosted } from '@agent-mcr/host';
+import { AgentMark, STATE_LABEL, hostedState, runningFor, sessionSummary, subagentActive, type Hosted } from '@agent-mcr/host';
 import type { Session } from '@lambda-house/journal';
-import { RexHostedRow, rowIdle, stateMark } from './liveRow';
+import { RexHostedRow, asksOperator, rowIdle, stateMark } from './liveRow';
 import { samplePolyline, type Point, type PxRect, type RoutedEdge } from './gridGeometry';
 import type { LinkKind, MessageKind } from './gridModel';
 
@@ -99,7 +99,7 @@ export function ProjectTile({
   onPointerDown: (e: React.PointerEvent) => void;
   onExpand: () => void;
 }) {
-  const waiting = members.filter(needsYou).length;
+  const waiting = members.filter(asksOperator).length;
   return (
     <div
       className={`rex-grid-tile${selected ? ' selected' : ''}${dimmed ? ' dimmed' : ''}${dragging ? ' dragging' : ''}${waiting ? ' needs-you' : ''}`}
@@ -257,7 +257,7 @@ export function GridCard({
   const now = Date.now();
   const state = hostedState(h);
   const mark = stateMark(h, now);
-  const asks = needsYou(h);
+  const asks = asksOperator(h);
   const summary = sessionSummary(h, now);
   // What it is doing now leads the card: its question when it needs you, else its status or last words
   const lead = asks ? h.harness?.attention?.text ?? '' : summary?.text ?? '';

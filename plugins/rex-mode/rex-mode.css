@@ -1791,3 +1791,8 @@
 .rex-grid-card .hs-item-text small.hs-needs {
   display: none;
 }
+
+/* A mark that is not a need (a notice, a done report): plain information, no attention colour */
+.rex-shell .hs-item-text small.hs-notice {
+  color: var(--text-muted);
+}

@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import { formatAge } from '@lambda-house/ui';
 import { cacheState, compact, contextWindow, type Session } from '@lambda-house/journal';
-import { AgentMark, STATE_LABEL, hostedState, needsYou, runningFor, type Hosted } from '@agent-mcr/host';
+import { AgentMark, STATE_LABEL, hostedState, runningFor, type Hosted } from '@agent-mcr/host';
 
 type HostedShell = NonNullable<Hosted['shells']>[number];
 type ProgramRecord = NonNullable<NonNullable<Hosted['program']>['records']>[number];
@@ -51,9 +51,28 @@ function estimatedCost(s: Session): number | null {
   return total;
 }
 
+/**
+ * Whether the operator must act on this session: it stands at a prompt (its own, or one of its
+ * subagents' in this same terminal, which the harness marks `child`), or it asked them with a
+ * needs_human report. A plain notice, a done report, messages and tasks between agents are traffic,
+ * not a need: the host's `needsYou` is true for any mark, so rex-mode decides "need you" here.
+ */
+export function asksOperator(h: Hosted): boolean {
+  const mark = h.harness?.attention;
+  if (h.exit) return mark?.report === 'needs_human';
+  if (h.harness?.state === 'waiting' || mark?.kind === 'permission') return true;
+  return mark?.report === 'needs_human';
+}
+
+/** A mark that is not a need: shown as information, in no attention colour */
+export function noticeText(h: Hosted): string {
+  const mark = h.harness?.attention;
+  return mark && !asksOperator(h) && !h.exit ? mark.text : '';
+}
+
 /** Rows that are dimmed: idle or ended, unless something asks for the person. */
 export const rowIdle = (h: Hosted): boolean =>
-  !needsYou(h) && (hostedState(h) === 'idle' || !!h.exit) && !(!h.exit && h.shells?.length);
+  !asksOperator(h) && (hostedState(h) === 'idle' || !!h.exit) && !(!h.exit && h.shells?.length);
 
 /** Alive, quiet or suspended shell command state. */
 export function shellHealth(sh: HostedShell, now: number): 'active' | 'quiet' | 'stopped' {
@@ -93,7 +112,7 @@ function hostedDetail(h: Hosted): string {
   }
   return [
     h.openTasks ? `${h.openTasks} task${h.openTasks > 1 ? 's' : ''}` : '',
-    h.unread ? `${h.unread} unread` : '',
+    h.unread ? `${h.unread} message${h.unread > 1 ? 's' : ''}` : '',
     heldNote(h),
   ]
     .filter(Boolean)
@@ -350,7 +369,8 @@ export function RexHostedRow({
           </small>
         )}
         {detail && <small>{detail}</small>}
-        {needsYou(h) && <small className="hs-needs">{h.harness?.attention?.text}</small>}
+        {asksOperator(h) && h.harness?.attention && <small className="hs-needs">{h.harness.attention.text}</small>}
+        {noticeText(h) && <small className="hs-notice">{noticeText(h)}</small>}
         {!h.exit &&
           (h.waits ?? []).map((w) => (
             <small

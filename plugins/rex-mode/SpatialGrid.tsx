@@ -11,7 +11,8 @@ import {
   CommandItemText,
   CommandList,
 } from '@ui-sdk/react/command';
-import { AgentMark, harnessApi, needsYou, usePluginState, type Hosted } from '@agent-mcr/host';
+import { AgentMark, harnessApi, usePluginState, type Hosted } from '@agent-mcr/host';
+import { asksOperator } from './liveRow';
 import {
   GRID,
   TILE_SPAN,
@@ -646,7 +647,7 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
     flashWith(`project:${project}`);
   };
 
-  const waiting = sessions.filter((s) => needsYou(s.hosted));
+  const waiting = sessions.filter((s) => asksOperator(s.hosted));
 
   const markSeen = (h: Hosted) => {
     void harnessApi.ack(h.id, h.harness?.attention?.since).catch(() => {

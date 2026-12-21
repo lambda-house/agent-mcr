@@ -417,7 +417,7 @@ describe('rex-mode plugin', () => {
     const wt2 = makeSession({ id: 's-wt2', cwd: '/Users/dev/my-app/.claude/worktrees/ui-polish', name: 'UI polish', state: 'idle' });
     const ended = makeSession({ id: 's-old', cwd: '/Users/dev/my-app', name: 'Old done task', state: 'idle' });
     ended.exit = { code: 0, signal: null, at: 1_700_000_001_000 };
-    (wt1.harness as { attention?: unknown }).attention = { text: 'Allow npm test?', since: 1_700_000_000_000 };
+    (wt1.harness as { attention?: unknown }).attention = { kind: 'permission', text: 'Allow npm test?', since: 1_700_000_000_000 };
 
     const flat = flattenActiveSessions([main, wt1, wt2, ended], []);
     expect(flat.map((s) => s.session.id)).toEqual(['s-wt1', 's-main', 's-wt2']);

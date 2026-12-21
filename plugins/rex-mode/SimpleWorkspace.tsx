@@ -107,7 +107,7 @@ import {
 } from './canvasModel';
 import './rex-mode.css';
 import { flattenActiveSessions } from './projects';
-import { SessionFigures, stateMark } from './liveRow';
+import { SessionFigures, asksOperator, stateMark } from './liveRow';
 
 const PINNED_KEY = 'agent-mcr-simple-folders';
 const PLUGIN_ID = 'rex-mode';
@@ -658,12 +658,12 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     [setCanvas],
   );
   const waitingCount = useMemo(
-    () => hosted.filter((h) => !h.meta.install && needsYou(h)).length,
+    () => hosted.filter((h) => !h.meta.install && asksOperator(h)).length,
     [hosted],
   );
 
   const focusNextWaiting = useCallback(() => {
-    const waiting = hosted.filter((h) => !h.meta.install && needsYou(h));
+    const waiting = hosted.filter((h) => !h.meta.install && asksOperator(h));
     if (waiting.length === 0) return;
     const next = waiting.find((h) => h.id !== contextSessionId) ?? waiting[0];
     openSession(next.id);
