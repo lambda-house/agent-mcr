@@ -244,4 +244,37 @@ describe('SpatialGrid', () => {
     expect(place().m1).toMatchObject({ col: 6, row: 4 });
     expect(place().m2).toMatchObject({ col: 2, row: 4 });
   });
+
+  it('shows a result as markdown on hover after a rest, keeps it while hovered and opens the agent from it', async () => {
+    localStorage.clear();
+    clearPluginState('rex-mode');
+    const done = session('p1', '/w/p', 'Client', { state: 'idle' });
+    (done.hosted.harness as { lastMessage?: string }).lastMessage = '## Done\n- Added **client**';
+    const onOpen = vi.fn();
+    await act(async () => root.render(<SpatialGrid sessions={[done]} onOpen={onOpen} />));
+    const lead = host.querySelector<HTMLElement>('[data-session-id="p1"] .rex-grid-lead')!;
+    // No raw tooltip with the markdown symbols any more
+    expect(lead.getAttribute('title')).toBeNull();
+
+    await act(async () => lead.dispatchEvent(new PointerEvent('pointerover', { bubbles: true })));
+    expect(host.querySelector('.rex-peek')).toBeNull();
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 450));
+    });
+    const peek = host.querySelector<HTMLElement>('.rex-peek')!;
+    expect(peek.querySelector('.rex-md h4')?.textContent).toBe('Done');
+    expect(peek.querySelector('.rex-md li strong')?.textContent).toBe('client');
+
+    // From the result to the card: it stays
+    await act(async () => lead.dispatchEvent(new PointerEvent('pointerout', { bubbles: true, relatedTarget: peek })));
+    await act(async () => peek.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, relatedTarget: lead })));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 200));
+    });
+    expect(host.querySelector('.rex-peek')).not.toBeNull();
+
+    await act(async () => [...peek.querySelectorAll('button')].find((b) => b.textContent?.includes('Open agent'))!.click());
+    expect(onOpen).toHaveBeenCalledWith('p1');
+    expect(host.querySelector('.rex-peek')).toBeNull();
+  });
 });

@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, type default as React } from 'react';
-import { Check, CornerDownRight, ExternalLink, Folder, GitBranch, Maximize2, Minimize2, Network, X } from 'lucide-react';
+import { Check, Copy, CornerDownRight, ExternalLink, Folder, GitBranch, Maximize2, Minimize2, Network, SquareArrowOutUpRight, X } from 'lucide-react';
+import { Markdown } from './markdown';
 import { AgentMark, STATE_LABEL, hostedState, runningFor, sessionSummary, subagentActive, type Hosted } from '@agent-mcr/host';
 import type { Session } from '@lambda-house/journal';
 import { CardMetrics, RexHostedRow, ShortFigures, asksOperator, rowIdle, sessionMetrics, stateMark } from './liveRow';
@@ -248,6 +249,17 @@ export interface GridCardProps {
   onMeasure: (id: string, height: number) => void;
   /** Its latest tool calls from its transcript, newest first, while it works */
   actions?: string[];
+  /** The pointer rests on, or leaves, a result worth reading in full (see `peekText`) */
+  onPeek?: (id: string, on: boolean) => void;
+}
+
+/** What the result card on hover shows: the last turn's words, or a long status; nothing while it asks or works. */
+export function peekText(h: Hosted, now: number): string {
+  if (asksOperator(h) || hostedState(h) === 'working') return '';
+  const result = h.harness?.lastMessage?.trim();
+  if (result) return result;
+  const full = sessionSummary(h, now)?.full ?? '';
+  return full.length > 140 ? full : '';
 }
 
 /** A card's border and padding around its content (rex-mode.css) */
@@ -268,6 +280,7 @@ export function GridCard({
   onOpen,
   onMeasure,
   actions,
+  onPeek,
 }: GridCardProps) {
   const innerRef = useRef<HTMLDivElement>(null);
   const growRef = useRef<HTMLSpanElement>(null);
@@ -305,6 +318,7 @@ export function GridCard({
   const lead = asks ? h.harness?.attention?.text ?? '' : summary?.text ?? '';
   const leadFull = asks ? lead : summary?.full || lead;
   const subs = (h.subagents ?? []).filter((a) => !a.finished);
+  const peekable = !!onPeek && !doing && !!peekText(h, now);
   const classes = [
     'rex-agent-card',
     'rex-grid-card',
@@ -384,7 +398,13 @@ export function GridCard({
               before={before}
               after={after}
               under={
-                <span ref={growRef} className="rex-grid-lead" title={leadFull}>
+                <span
+                  ref={growRef}
+                  className="rex-grid-lead"
+                  title={peekable ? undefined : leadFull}
+                  onPointerEnter={peekable ? () => onPeek?.(h.id, true) : undefined}
+                  onPointerLeave={peekable ? () => onPeek?.(h.id, false) : undefined}
+                >
                   <span ref={leadRef} className="rex-grid-lead-text">
                     {doing ? (
                       <ul className="rex-grid-actions" aria-label="Latest actions">
@@ -492,3 +512,61 @@ export function SelectionBar({
     </>
   );
 }
+
+/** An agent's result on hover: rendered as markdown beside its card, with Copy and Open agent. */
+export function ResultPeek({
+  s,
+  rect,
+  side,
+  warm,
+  onPointerEnter,
+  onPointerLeave,
+  onOpen,
+}: {
+  s: GridSession;
+  rect: PxRect;
+  side: 'right' | 'left';
+  warm: boolean;
+  onPointerEnter: () => void;
+  onPointerLeave: () => void;
+  onOpen: (id: string) => void;
+}) {
+  const h = s.hosted;
+  const now = Date.now();
+  const text = peekText(h, now);
+  const result = !!h.harness?.lastMessage?.trim();
+  const x = side === 'right' ? rect.left + rect.width + 12 : rect.left - 12 - PEEK_WIDTH;
+  return (
+    <div
+      className={`rex-peek ${side}${warm ? ' warm' : ''}`}
+      role="dialog"
+      aria-label={`${s.label}: ${result ? 'result' : 'status'}`}
+      style={{ width: PEEK_WIDTH, transform: `translate(${x}px, ${rect.top}px)` }}
+      onPointerEnter={onPointerEnter}
+      onPointerLeave={onPointerLeave}
+      onPointerDown={stop}
+      onWheel={stop}
+    >
+      <div className="rex-peek-head">
+        <AgentMark profile={h.harness?.profile || h.meta.profile || ''} size={13} />
+        <strong>{s.label}</strong>
+        <span className="rex-peek-tag">{result ? 'Result' : 'Status'}</span>
+        <span className="rex-peek-when">{stateMark(h, now).label}</span>
+        <span className="rex-peek-spacer" />
+        <button type="button" onClick={() => void navigator.clipboard?.writeText(text).catch(() => {})}>
+          <Copy size={11} aria-hidden="true" />
+          Copy
+        </button>
+        <button type="button" onClick={() => onOpen(h.id)}>
+          <SquareArrowOutUpRight size={11} aria-hidden="true" />
+          Open agent
+        </button>
+      </div>
+      <div className="rex-peek-body">
+        <Markdown text={text} />
+      </div>
+    </div>
+  );
+}
+
+export const PEEK_WIDTH = 440;

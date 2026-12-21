@@ -65,7 +65,10 @@ import {
   LinksLayer,
   MessagesLayer,
   ProjectFrame,
+  PEEK_WIDTH,
   ProjectTile,
+  ResultPeek,
+  peekText,
   SHOWN_MS,
   SelectionBar,
   TRAVEL_MS,
@@ -76,6 +79,9 @@ import {
 export type { GridSession } from './gridParts';
 
 const PLUGIN_ID = 'rex-mode';
+const PEEK_DELAY_MS = 400;
+const PEEK_GRACE_MS = 150;
+const PEEK_WARM_MS = 600;
 const LAYOUT_KEY = 'rex-mode.grid-layout';
 const PAN_KEY = 'rex-mode.grid-pan';
 
@@ -861,9 +867,43 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
     );
   };
 
+  // The result card on hover: it opens after a short rest on a result, at once when another one was
+  // just open (warm), and stays while the pointer is on the result or on it
+  const [peek, setPeek] = useState<{ id: string; warm: boolean } | null>(null);
+  const peekTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const peekClosedAt = useRef(0);
+  const peekNow = useRef<string | null>(null);
+  peekNow.current = peek?.id ?? null;
+  const clearPeekTimer = () => {
+    if (peekTimer.current) clearTimeout(peekTimer.current);
+    peekTimer.current = null;
+  };
+  const onPeek = useCallback((id: string, on: boolean) => {
+    clearPeekTimer();
+    if (on) {
+      const warm = !!peekNow.current || Date.now() - peekClosedAt.current < PEEK_WARM_MS;
+      if (warm) setPeek({ id, warm: true });
+      else peekTimer.current = setTimeout(() => setPeek({ id, warm: false }), PEEK_DELAY_MS);
+    } else {
+      peekTimer.current = setTimeout(() => {
+        peekClosedAt.current = Date.now();
+        setPeek(null);
+      }, PEEK_GRACE_MS);
+    }
+  }, []);
+  useEffect(() => clearPeekTimer, []);
+  // Nothing to show any more (it started working or asking, or went away): the card goes
+  useEffect(() => {
+    if (peek && (!byId.get(peek.id) || !peekText(byId.get(peek.id)!.hosted, Date.now()))) setPeek(null);
+  }, [peek, byId]);
+
   const onKeyDown = (e: React.KeyboardEvent) => {
     if ((e.target as Element).closest('input, textarea, button')) return;
-    if (e.key === 'Escape') {
+    if (e.key === 'Escape' && peek) {
+      e.stopPropagation();
+      clearPeekTimer();
+      setPeek(null);
+    } else if (e.key === 'Escape') {
       if (selected.size || selectedProject) {
         e.stopPropagation();
         setSelected(new Set());
@@ -1038,9 +1078,31 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
               onOpen={onOpen}
               onMeasure={onMeasure}
               actions={actions[o.id]}
+              onPeek={interaction ? undefined : onPeek}
             />
           );
         })}
+
+        {peek && !interaction && rects[peek.id] && byId.get(peek.id) && (() => {
+          const r = rects[peek.id];
+          // Beside the card on the side with room in the view
+          const side = r.left + r.width + 12 + PEEK_WIDTH + pan.x <= view.w || r.left - 12 - PEEK_WIDTH + pan.x < 0 ? 'right' : 'left';
+          return (
+            <ResultPeek
+              key={peek.id}
+              s={byId.get(peek.id)!}
+              rect={r}
+              side={side}
+              warm={peek.warm}
+              onPointerEnter={() => onPeek(peek.id, true)}
+              onPointerLeave={() => onPeek(peek.id, false)}
+              onOpen={(id) => {
+                setPeek(null);
+                onOpen(id);
+              }}
+            />
+          );
+        })()}
 
         <MessagesLayer messages={flying} clock={clock} reducedMotion={reducedMotion} />
       </div>

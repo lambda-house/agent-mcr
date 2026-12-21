@@ -2358,3 +2358,185 @@
     transition-delay: 0ms !important;
   }
 }
+
+/* ------------------------------------------------------------
+   An agent's result on hover
+   ------------------------------------------------------------ */
+
+.rex-peek {
+  z-index: 8;
+  display: flex;
+  flex-direction: column;
+  max-height: 420px;
+  box-sizing: border-box;
+  border: 1px solid var(--line-strong);
+  border-radius: calc(var(--r-lg) * 1.5);
+  background: var(--surface-1);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.4);
+  color: var(--text);
+  font-size: var(--fs-12);
+  cursor: default;
+  user-select: text;
+  transform-origin: 0 0;
+  transition: opacity 150ms var(--rex-ease-out), scale 150ms var(--rex-ease-out);
+}
+
+.rex-peek.left {
+  transform-origin: 100% 0;
+}
+
+/* It grows out of the result it belongs to; a warm one (another was just open) just appears */
+@starting-style {
+  .rex-peek:not(.warm) {
+    opacity: 0;
+    scale: 0.97;
+  }
+}
+
+.rex-peek-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: none;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.rex-peek-head strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.rex-peek-tag {
+  flex: none;
+  color: var(--text-faint);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.rex-peek-when {
+  flex: none;
+  color: var(--text-faint);
+  font-size: var(--fs-11);
+  white-space: nowrap;
+}
+
+.rex-peek-spacer {
+  flex: 1;
+}
+
+.rex-peek-head button {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font-size: var(--fs-11);
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-standard), scale 160ms var(--rex-ease-out);
+}
+
+.rex-peek-head button:hover {
+  background: var(--hover);
+}
+
+.rex-peek-head button:active {
+  scale: 0.97;
+}
+
+.rex-peek-body {
+  min-height: 0;
+  overflow: auto;
+  padding: 10px 14px 14px;
+}
+
+/* Markdown in the result card */
+.rex-md {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  color: var(--text-muted);
+  line-height: 1.55;
+}
+
+.rex-md > * {
+  margin: 0;
+}
+
+.rex-md :is(h3, h4, h5, h6) {
+  color: var(--text);
+  font-size: var(--fs-13);
+  font-weight: 600;
+}
+
+.rex-md h3 {
+  font-size: var(--fs-14);
+}
+
+.rex-md :is(ul, ol) {
+  padding-left: 18px;
+}
+
+.rex-md li + li {
+  margin-top: 2px;
+}
+
+.rex-md strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.rex-md code {
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.rex-md pre {
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  overflow-x: auto;
+}
+
+.rex-md pre code {
+  padding: 0;
+  background: none;
+  white-space: pre;
+}
+
+.rex-md blockquote {
+  padding-left: 10px;
+  border-left: 2px solid var(--line-strong);
+}
+
+.rex-md-link {
+  color: var(--text);
+  text-decoration: underline;
+  text-decoration-color: var(--line-strong);
+}
+
+/* The result area says it opens on rest */
+.rex-grid .rex-grid-card .rex-grid-lead {
+  cursor: default;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rex-peek {
+    scale: none !important;
+  }
+}
