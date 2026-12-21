@@ -35,4 +35,27 @@ describe('asksOperator: what rex-mode counts as "need you"', () => {
     expect(asksOperator(session({ state: 'exited', attention: { kind: 'assessment', report: 'done', text: 'Done', since: 1 } }, { exit } as Partial<Hosted>))).toBe(false);
     expect(asksOperator(session({ state: 'exited', attention: { kind: 'permission', text: 'Allow?', since: 1 } }, { exit } as Partial<Hosted>))).toBe(false);
   });
+
+  it('counts an open plan approval and drops each need once it is answered or the agent moves on', () => {
+    const plan = session({ state: 'waiting', attention: { kind: 'permission', text: 'It asks you to approve its plan', since: 1, plan: true, ahead: true } });
+    expect(asksOperator(plan)).toBe(true);
+    // Answered: the harness takes the mark away and the agent works again
+    expect(asksOperator(session({ state: 'working', attention: null }))).toBe(false);
+    // A needs_human ask stands while the agent stays stopped for it
+    const asked = { kind: 'assessment', report: 'needs_human', text: 'Pick one', since: 1 };
+    expect(asksOperator(session({ state: 'idle', attention: asked }))).toBe(true);
+    expect(asksOperator(session({ state: 'waiting', attention: asked }))).toBe(true);
+    // A message or task notice the harness typed set it working again: the mark outlives that prompt, the need does not
+    expect(asksOperator(session({ state: 'working', attention: asked }, { unread: 1 }))).toBe(false);
+    // Closed by the agent, or answered by the operator typing: no mark, no need
+    expect(asksOperator(session({ state: 'idle', attention: null }))).toBe(false);
+  });
+
+  it('never counts a session for unread agent messages or a done report alone', () => {
+    expect(asksOperator(session({ state: 'idle', attention: null }, { unread: 4 }))).toBe(false);
+    expect(asksOperator(session({ state: 'waiting', attention: null }, { unread: 1, openTasks: 1 }))).toBe(false);
+    expect(asksOperator(session({ state: 'idle', attention: { kind: 'notification', report: 'done', text: 'Merged', since: 1 } }, { unread: 2 }))).toBe(false);
+    expect(asksOperator(session({ state: 'idle', attention: { kind: 'assessment', report: 'status', text: 'Halfway', since: 1 } }))).toBe(false);
+    expect(asksOperator(session({ state: 'idle', attention: { kind: 'assessment', untaken: 'notice', text: 'A notice was not taken', since: 1 } }))).toBe(false);
+  });
 });

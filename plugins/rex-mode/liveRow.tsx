@@ -55,17 +55,23 @@ function estimatedCost(s: Session): number | null {
 }
 
 /**
- * Whether the operator must act on this session: a prompt in its terminal asks them (its own, or one
- * of its subagents' in this same terminal, which the harness marks `child`), or it asked them with a
- * needs_human report. Not a need: the harness's own mark (`own`: a task or message notice waits at
- * its input box, which is traffic between agents), a plain notice, a done report, a bare `waiting`
- * state with no prompt on record. The host's `needsYou` is true for any mark, so rex-mode decides here.
+ * The one "need you" predicate (the top-bar button, its count, the grid's find list and tile counts):
+ * the operator must act on this session now. That is a prompt in its terminal (a permission or a
+ * question, its own or a subagent's in the same terminal, marked `child`; the plan approval dialog,
+ * marked `plan`), or an open needs_human report while the agent stays stopped for it.
+ * Never a need: the harness's own mark (`own`: a task or message notice waits at its input box),
+ * notices, done and status reports, unread messages or open tasks, a bare `waiting` state with no
+ * prompt on record. A needs_human mark outlives prompts the harness types (a message or task notice
+ * is not the operator's answer), so a session that is working again has moved on and is left out;
+ * it comes back if it stops with the report still open. An ended session counts only with an open
+ * needs_human report. The host's `needsYou` is true for any mark, so rex-mode decides here.
  */
 export function asksOperator(h: Hosted): boolean {
   const mark = h.harness?.attention as (NonNullable<Hosted['harness']>['attention'] & { own?: boolean }) | undefined;
-  if (h.exit) return mark?.report === 'needs_human';
-  if (mark?.kind === 'permission') return !mark.own;
-  return mark?.report === 'needs_human';
+  if (!mark) return false;
+  if (h.exit) return mark.report === 'needs_human';
+  if (mark.kind === 'permission') return !mark.own;
+  return mark.report === 'needs_human' && h.harness?.state !== 'working';
 }
 
 /** A mark that is not a need: shown as information, in no attention colour */

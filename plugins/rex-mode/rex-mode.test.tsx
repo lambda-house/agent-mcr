@@ -434,6 +434,21 @@ describe('rex-mode plugin', () => {
     expect(host.querySelectorAll('.rex-window')).toHaveLength(0);
   });
 
+  it('shows no "need you" for agent messages, done reports or a need the agent moved on from', async () => {
+    const messaged = makeSession({ id: 'sess-1', profile: 'claude', label: 'Claude Code', name: 'Fix auth', state: 'idle' });
+    Object.assign(messaged, { unread: 3, openTasks: 1 });
+    const done = makeSession({ id: 'sess-2', cwd: '/Users/dev/project-b', profile: 'codex', label: 'Codex', name: 'Add tests', state: 'idle' });
+    (done.harness as { attention?: unknown }).attention = { kind: 'notification', report: 'done', text: 'Merged', since: 1 };
+    const movedOn = makeSession({ id: 'sess-3', name: 'Docs', state: 'working' });
+    (movedOn.harness as { attention?: unknown }).attention = { kind: 'assessment', report: 'needs_human', text: 'Pick one', since: 1 };
+    vi.mocked(harnessApi.listSince).mockResolvedValue({ stamp: '1', sessions: [messaged, done, movedOn] });
+    pluginRegistry.setEnabled(plugin.id, true);
+    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await flush();
+    expect(gridCards()).toHaveLength(3);
+    expect(host.querySelector('.rex-attention-btn')).toBeNull();
+  });
+
   it('mirrors the Live row launch-permissions badge for a sandboxed agent', () => {
     const html = renderToStaticMarkup(
       <LaunchPermissionsBadge mode="workspace-write (automatic approval review)" />,
