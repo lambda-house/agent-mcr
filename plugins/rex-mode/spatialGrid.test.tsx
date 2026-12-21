@@ -4,6 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { harnessApi, type Hosted } from '@agent-mcr/host';
 import SpatialGrid, { type GridSession } from './SpatialGrid';
+import { clearPluginState } from '../../src/plugins/pluginState';
 
 vi.mock('@agent-mcr/host', async (importOriginal) => ({
   ...(await importOriginal<object>()),
@@ -103,5 +104,53 @@ describe('SpatialGrid', () => {
     const busy = { ...ex, hosted: { ...ex.hosted, openTasks: 1 } as Hosted };
     await act(async () => root.render(<SpatialGrid sessions={[sup, busy]} onOpen={() => {}} />));
     expect(host.querySelector('.rex-grid-pill.task')?.textContent).toContain('task');
+  });
+
+  it('keeps card places, sizes and the pan across a restart of the app, and a restarted session keeps its card', async () => {
+    localStorage.clear();
+    clearPluginState('rex-mode');
+    localStorage.setItem(
+      'rex-mode.grid-layout',
+      JSON.stringify({
+        cards: {
+          a: { col: 0, row: 0, colSpan: 3, rowSpan: 2 },
+          b: { col: 4, row: 0, colSpan: 5, rowSpan: 2 },
+          gone: { col: 20, row: 20, colSpan: 3, rowSpan: 2 },
+        },
+        projects: {},
+      }),
+    );
+    const restarted = session('b2', '/w/keep', 'Restarted');
+    (restarted.hosted.harness as { formerIds?: string[] }).formerIds = ['b'];
+    const sessions = [session('a', '/w/keep', 'Kept'), restarted];
+    const boxes = () =>
+      ['a', 'b2'].map((id) => {
+        const el = host.querySelector<HTMLElement>(`[data-session-id="${id}"]`)!;
+        return [el.style.width, el.style.transform];
+      });
+
+    await act(async () => root.render(<SpatialGrid sessions={sessions} onOpen={() => {}} />));
+    const first = boxes();
+    // The restarted session took the wide card of its former id
+    expect(parseFloat(first[1][0])).toBeGreaterThan(parseFloat(first[0][0]));
+    const saved = JSON.parse(localStorage.getItem('rex-mode.grid-layout')!);
+    expect(Object.keys(saved.cards).sort()).toEqual(['a', 'b2']);
+    expect(saved.cards.b2).toMatchObject({ col: 4, row: 0, colSpan: 5 });
+
+    // A restart: the host state is gone, the storage is not
+    act(() => root.unmount());
+    clearPluginState('rex-mode');
+    root = createRoot(host);
+    await act(async () => root.render(<SpatialGrid sessions={sessions} onOpen={() => {}} />));
+    expect(boxes()).toEqual(first);
+
+    // A stored value that is not a layout is ignored
+    localStorage.setItem('rex-mode.grid-layout', '{not json');
+    localStorage.setItem('rex-mode.grid-pan', 'nope');
+    act(() => root.unmount());
+    clearPluginState('rex-mode');
+    root = createRoot(host);
+    await act(async () => root.render(<SpatialGrid sessions={sessions} onOpen={() => {}} />));
+    expect(host.querySelectorAll('.rex-grid-card')).toHaveLength(2);
   });
 });

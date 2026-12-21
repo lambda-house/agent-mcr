@@ -968,7 +968,7 @@
 .rex-grid-frame {
   box-sizing: border-box;
   border: 1px dashed var(--line);
-  border-radius: var(--r-lg);
+  border-radius: calc(var(--r-lg) * 1.5);
   background: color-mix(in srgb, var(--surface-1) 45%, transparent);
   transition: transform var(--dur-fast) var(--ease-standard), width var(--dur-fast) var(--ease-standard),
     height var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard);

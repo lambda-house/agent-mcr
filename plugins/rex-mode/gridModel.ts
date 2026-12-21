@@ -91,6 +91,39 @@ export function visibleObstacles(nodes: GridNode[], layout: GridLayout): Obstacl
 }
 
 /**
+ * The layout as kept across restarts of the app: only the cards of the sessions on the grid now
+ * (others are gone for good), and every project place. A session the harness restarted under a new
+ * id keeps the card of an id it had before (`formerIds`).
+ */
+export function carryLayout(layout: GridLayout, live: { id: string; former?: string[] }[]): GridLayout {
+  let cards: Record<string, CardPlace> | null = null;
+  for (const n of live) {
+    if (layout.cards[n.id]) continue;
+    const old = n.former?.find((id) => layout.cards[id]);
+    if (old) (cards ??= { ...layout.cards })[n.id] = layout.cards[old];
+  }
+  return cards ? { ...layout, cards } : layout;
+}
+
+/** What is written to storage: the live sessions' cards and all project places. */
+export function savedLayout(layout: GridLayout, liveIds: string[]): GridLayout {
+  const cards: Record<string, CardPlace> = {};
+  for (const id of liveIds) if (layout.cards[id]) cards[id] = layout.cards[id];
+  return { cards, projects: layout.projects };
+}
+
+/** A stored layout read back, or null when it is not one. */
+export function parseLayout(raw: string | null): GridLayout | null {
+  if (!raw) return null;
+  try {
+    const v = JSON.parse(raw) as GridLayout;
+    return v && typeof v.cards === 'object' && v.cards && typeof v.projects === 'object' && v.projects ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Gives every session without a place one: beside the other cards of its project, where its frame
  * does not cross another project's, or in a new band below everything for a new project.
  */

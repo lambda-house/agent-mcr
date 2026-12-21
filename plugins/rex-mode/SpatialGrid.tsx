@@ -34,7 +34,10 @@ import {
 } from './gridGeometry';
 import {
   CARD_SIZE,
+  carryLayout,
   emptyLayout,
+  parseLayout,
+  savedLayout,
   fitRows,
   framesClash,
   isCompact,
@@ -69,6 +72,32 @@ import {
 export type { GridSession } from './gridParts';
 
 const PLUGIN_ID = 'rex-mode';
+const LAYOUT_KEY = 'rex-mode.grid-layout';
+const PAN_KEY = 'rex-mode.grid-pan';
+
+function readStored(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function parseLayoutPan(raw: string | null): Point | null {
+  try {
+    return raw ? (JSON.parse(raw) as Point) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStored(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    /* storage full or blocked: the layout still lives for this run */
+  }
+}
 const BOARD_POLL_MS = 10_000;
 /** How often a working agent's latest actions are read from its transcript */
 const ACTIONS_POLL_MS = 4_000;
@@ -152,16 +181,35 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
   const rootRef = useRef<HTMLDivElement>(null);
   const patternId = `rex-grid-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
 
-  const [stored, setStored] = usePluginState<GridLayout>(PLUGIN_ID, 'gridLayout', emptyLayout);
+  // Places, sizes, collapsed projects and the pan outlive a hot swap (host state) and a restart of
+  // the app (local storage)
+  const [stored, setStored] = usePluginState<GridLayout>(PLUGIN_ID, 'gridLayout', () => parseLayout(readStored(LAYOUT_KEY)) ?? emptyLayout());
   const nodes = useMemo<GridNode[]>(() => sessions.map((s) => ({ id: s.hosted.id, project: s.project })), [sessions]);
-  const layout = useMemo(() => placeNewCards(stored, nodes), [stored, nodes]);
+  const layout = useMemo(
+    () =>
+      placeNewCards(
+        carryLayout(stored, sessions.map((s) => ({ id: s.hosted.id, former: s.hosted.harness?.formerIds }))),
+        nodes,
+      ),
+    [stored, sessions, nodes],
+  );
   useEffect(() => {
     if (layout !== stored) setStored(layout);
   }, [layout, stored, setStored]);
+  useEffect(() => {
+    // Nothing is written before the first list of sessions: an empty grid would drop every card
+    if (nodes.length) writeStored(LAYOUT_KEY, JSON.stringify(savedLayout(layout, nodes.map((n) => n.id))));
+  }, [layout, nodes]);
 
   const [view, setView] = useState({ w: 800, h: 500 });
   // Pan, like the layout, lives in the host so a hot swap keeps it
-  const [wantedPan, setPan] = usePluginState<Point | null>(PLUGIN_ID, 'gridPan', null);
+  const [wantedPan, setPan] = usePluginState<Point | null>(PLUGIN_ID, 'gridPan', () => {
+    const p = parseLayoutPan(readStored(PAN_KEY));
+    return p && Number.isFinite(p.x) && Number.isFinite(p.y) ? p : null;
+  });
+  useEffect(() => {
+    if (wantedPan) writeStored(PAN_KEY, JSON.stringify(wantedPan));
+  }, [wantedPan]);
   const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set());
   const [selectedProject, setSelectedProject] = useState<string | null>(null);
   const [hovered, setHovered] = useState<string | null>(null);
