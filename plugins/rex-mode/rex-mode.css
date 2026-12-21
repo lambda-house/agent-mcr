@@ -1718,3 +1718,82 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* A session opened from the grid: grows from its card into a large panel over the grid */
+.rex-expand-backdrop {
+  position: absolute;
+  inset: var(--titlebar-height) 0 0 0;
+  z-index: 30;
+  background: var(--overlay);
+  transition: opacity 260ms ease;
+}
+
+.rex-expand-backdrop.away {
+  opacity: 0;
+}
+
+.rex-expand {
+  --expand-w: min(1080px, calc(100% - 48px));
+  --expand-h: min(740px, calc(100% - var(--titlebar-height) - 48px));
+  position: absolute;
+  z-index: 31;
+  left: calc((100% - var(--expand-w)) / 2);
+  top: calc(var(--titlebar-height) + (100% - var(--titlebar-height) - var(--expand-h)) / 2);
+  width: var(--expand-w);
+  height: var(--expand-h);
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface-1);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-lg);
+  box-shadow: var(--shadow-lg);
+  overflow: hidden;
+  transition: left 280ms cubic-bezier(0.22, 1, 0.36, 1), top 280ms cubic-bezier(0.22, 1, 0.36, 1),
+    width 280ms cubic-bezier(0.22, 1, 0.36, 1), height 280ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.rex-expand-strip {
+  background: var(--surface-1);
+  color: var(--text);
+  cursor: default;
+}
+
+.rex-expand-close {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  margin-left: 4px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+  font-size: var(--fs-11);
+  cursor: pointer;
+}
+
+.rex-expand-close:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.rex-expand-close:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.rex-expand-close kbd {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-faint);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rex-expand,
+  .rex-expand-backdrop {
+    transition: none;
+  }
+}

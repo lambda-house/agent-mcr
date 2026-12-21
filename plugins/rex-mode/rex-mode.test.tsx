@@ -112,6 +112,16 @@ const gridCards = () => [...host.querySelectorAll<HTMLElement>('.rex-canvas-base
 const openFromGrid = async (label: string) => {
   await clickButton(`.rex-canvas-base button[aria-label="Open ${label}"]`);
 };
+const expanded = () => host.querySelector<HTMLElement>('.rex-expand');
+const openWindow = async (label: string) => {
+  await openPalette();
+  await chooseFromPalette(label);
+};
+const settle = async (ms: number) => {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, ms));
+  });
+};
 const clickButton = async (selector: string) => {
   const button = host.querySelector<HTMLButtonElement>(selector);
   if (!button) throw new Error(`Button not found: ${selector}`);
@@ -170,7 +180,7 @@ describe('rex-mode plugin', () => {
     expect(pluginRegistry.getAppWrappers().some((w) => w.id === 'rex-mode')).toBe(false);
   });
 
-  it('shows the Spatial Grid as the base surface and opens a session window over it from a card', async () => {
+  it('shows the Spatial Grid as the base surface and opens a session from a card as a panel over it', async () => {
     pluginRegistry.setEnabled(plugin.id, true);
     await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
     await flush();
@@ -188,25 +198,45 @@ describe('rex-mode plugin', () => {
     expect(host.querySelectorAll('.rex-window')).toHaveLength(0);
     expect(host.querySelector('.rex-canvas-empty')).toBeNull();
 
+    // A card opens its session as the Spatial Grid did: one large panel over the grid, not a canvas window
     await openFromGrid('Fix auth');
-    expect(host.querySelectorAll('.rex-window')).toHaveLength(1);
+    const panel = expanded()!;
+    expect(panel).not.toBeNull();
+    expect(panel.getAttribute('role')).toBe('dialog');
+    expect(host.querySelectorAll('.rex-window')).toHaveLength(0);
     expect(terminalIds()).toEqual(['sess-1']);
     expect(gridCards()).toHaveLength(2);
-    const wins = [windowOf(host.querySelector('[data-testid="terminal-pane"][data-session-id="sess-1"]'))!];
-    expect(wins[0].getAttribute('data-window-kind')).toBe('session');
-    expect(focusedWindow()).not.toBeNull();
-    expect(wins[0].textContent).toContain('Fix auth');
-    expect(wins[0].querySelector('button[aria-label="Changes for Fix auth"]')).not.toBeNull();
-    expect(wins[0].querySelector('button[aria-label="Documents for Fix auth"]')).not.toBeNull();
-    expect(wins[0].querySelector('button[aria-label="Profile for Fix auth"]')).not.toBeNull();
-    expect(wins[0].querySelector('button[aria-label="Close Fix auth"]')).not.toBeNull();
+    expect(panel.textContent).toContain('Fix auth');
+    expect(panel.querySelector('button[aria-label="Changes for Fix auth"]')).not.toBeNull();
+    expect(panel.querySelector('button[aria-label="Close Fix auth"]')).not.toBeNull();
+
+    // Esc in the terminal stays the agent's; elsewhere it shrinks the panel back to its card
+    await act(async () =>
+      panel.querySelector('[data-testid="terminal-pane"]')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })),
+    );
+    expect(expanded()).not.toBeNull();
+    await act(async () => document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+    await settle(320);
+    expect(expanded()).toBeNull();
+    expect(terminalIds()).toEqual([]);
+
+    // The panel can become a movable window, and a session with a window is focused there instead
+    await openFromGrid('Fix auth');
+    await clickButton('button[aria-label="Open Fix auth as a window"]');
+    expect(expanded()).toBeNull();
+    expect(terminalIds()).toEqual(['sess-1']);
+    const win = windowOf(host.querySelector('[data-testid="terminal-pane"][data-session-id="sess-1"]'))!;
+    expect(win.getAttribute('data-window-kind')).toBe('session');
+    await openFromGrid('Fix auth');
+    expect(expanded()).toBeNull();
+    expect(win.classList.contains('focused')).toBe(true);
   });
 
   it('Control Panel lists sessions, panels and workspace views and opens them as canvas windows', async () => {
     pluginRegistry.setEnabled(plugin.id, true);
     await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
     await flush();
-    await openFromGrid('Fix auth');
+    await openWindow('Fix auth');
 
     await openPalette();
     const dialog = palette();
@@ -305,7 +335,7 @@ describe('rex-mode plugin', () => {
     pluginRegistry.setEnabled(plugin.id, true);
     await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
     await flush();
-    await openFromGrid('Fix auth');
+    await openWindow('Fix auth');
 
     await clickButton('button[aria-label="Documents for Fix auth"]');
     expect(host.querySelector('[data-testid="documents-pane"]')?.textContent).toBe('/Users/dev/project-a');
@@ -453,8 +483,8 @@ describe('rex-mode plugin', () => {
         view.x + view.w + 16 === agent.x ||
         view.y + view.h + 16 === agent.y);
 
-    await openFromGrid('Fix auth');
-    await openFromGrid('Add tests');
+    await openWindow('Fix auth');
+    await openWindow('Add tests');
     await openPalette();
     await chooseFromPalette('Arrange Windows on Canvas');
     const agent1 = windowOf(host.querySelector('[data-testid="terminal-pane"][data-session-id="sess-1"]'))!;
@@ -537,7 +567,7 @@ describe('rex-mode plugin', () => {
     expect(terminalIds()).toEqual(['sess-1', 'sess-2']);
   });
 
-  it('draws grid cards as Live rows and opens a card window from the keyboard, back to the grid on close', async () => {
+  it('draws grid cards as Live rows and opens a card from the keyboard, back to the grid on close', async () => {
     vi.mocked(harnessApi.listSince).mockResolvedValue({
       stamp: '1',
       sessions: [
@@ -558,10 +588,11 @@ describe('rex-mode plugin', () => {
     await act(async () => card.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
     await flush();
     expect(terminalIds()).toEqual(['sess-1']);
+    expect(expanded()).not.toBeNull();
 
-    const win = windowOf(host.querySelector('[data-testid="terminal-pane"]'))!;
-    await act(async () => win.querySelector<HTMLButtonElement>('button[aria-label^="Close "]')!.click());
-    await flush();
+    await clickButton('.rex-expand button[aria-label="Close Fix auth"]');
+    await settle(320);
+    expect(expanded()).toBeNull();
     expect(windowIds()).toHaveLength(0);
     expect(gridCards()).toHaveLength(2);
   });

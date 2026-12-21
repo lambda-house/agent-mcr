@@ -13,6 +13,7 @@ import {
   ListTodo,
   Moon,
   Network,
+  PictureInPicture2,
   Plug,
   PowerOff,
   Radar,
@@ -376,6 +377,70 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     },
     [hostedById, setCanvas],
   );
+
+  // A session opened from the grid grows out of its card into a large panel centred over the grid, as
+  // in the Spatial Grid design; Esc (outside the terminal), the backdrop or Close shrink it back.
+  const shellRef = useRef<HTMLDivElement>(null);
+  const [expandedId, setExpandedId] = usePluginState<string | null>(PLUGIN_ID, 'expandedSession', null);
+  const [expandRect, setExpandRect] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
+  const expandTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  useEffect(() => () => clearTimeout(expandTimer.current), []);
+  const cardRect = (id: string) => {
+    const shell = shellRef.current;
+    const card = shell?.querySelector(`.rex-grid-card[data-session-id="${CSS.escape(id)}"]`);
+    if (!shell || !card) return null;
+    const s = shell.getBoundingClientRect();
+    const c = card.getBoundingClientRect();
+    return { x: c.left - s.left, y: c.top - s.top, w: c.width, h: c.height };
+  };
+  const reducedMotion = () => typeof window !== 'undefined' && !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
+  const expandSession = useCallback(
+    (id: string) => {
+      // A session that already has a window is brought forward there: one terminal view per session
+      const win = canvas.windows.find((w) => w.content.kind === 'session' && w.content.sessionId === id);
+      if (win) {
+        setCanvas((prev) => focusWindow(prev, win.id));
+      } else {
+        clearTimeout(expandTimer.current);
+        const from = reducedMotion() ? null : cardRect(id);
+        setExpandRect(from);
+        setExpandedId(id);
+        // Two frames: the panel is drawn at the card first, then moves to the centre
+        if (from) requestAnimationFrame(() => requestAnimationFrame(() => setExpandRect(null)));
+      }
+      const h = hostedById.get(id);
+      if (h && needsYou(h)) {
+        void harnessApi.ack(h.id, h.harness?.attention?.since).catch(() => {});
+      }
+    },
+    [canvas.windows, hostedById, setCanvas, setExpandedId],
+  );
+
+  const collapseSession = useCallback(
+    (animate = true) => {
+      if (!expandedId) return;
+      const to = animate && !reducedMotion() ? cardRect(expandedId) : null;
+      if (!to) {
+        setExpandedId(null);
+        return;
+      }
+      setExpandRect(to);
+      clearTimeout(expandTimer.current);
+      expandTimer.current = setTimeout(() => {
+        setExpandedId(null);
+        setExpandRect(null);
+      }, 280);
+    },
+    [expandedId, setExpandedId],
+  );
+  const collapseRef = useRef(collapseSession);
+  collapseRef.current = collapseSession;
+
+  // Drop the panel when its session is gone
+  useEffect(() => {
+    if (expandedId && live && !hostedById.has(expandedId)) setExpandedId(null);
+  }, [expandedId, live, hostedById, setExpandedId]);
 
   const addFolder = useCallback((dir: string) => {
     setPinned((prev) => {
@@ -797,6 +862,14 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
           e.preventDefault();
           e.stopPropagation();
           setPaletteOpen(false);
+        } else if (
+          document.querySelector('.rex-expand') &&
+          !(e.target as Element | null)?.closest?.('.rex-expand .rex-window-body')
+        ) {
+          // Esc inside the terminal stays the agent's (it interrupts a turn); elsewhere it closes the panel
+          e.preventDefault();
+          e.stopPropagation();
+          collapseRef.current();
         }
         return;
       }
@@ -1138,7 +1211,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
   );
 
   return (
-    <div className="rex-shell" data-ui-mode="simple">
+    <div className="rex-shell" data-ui-mode="simple" ref={shellRef}>
       <RexCanvas
         state={canvas}
         onState={setCanvas}
@@ -1147,8 +1220,65 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         empty={gridSessions.length > 0 ? undefined : emptyState}
         fitRequest={fitRequest}
         onSize={handleCanvasSize}
-        base={<SpatialGrid sessions={gridSessions} onOpen={openSession} />}
+        base={<SpatialGrid sessions={gridSessions} onOpen={expandSession} />}
       />
+
+      {expandedId && hostedById.has(expandedId) && (() => {
+        const win: CanvasWindow = { id: 'expanded', content: { kind: 'session', sessionId: expandedId }, x: 0, y: 0, w: 0, h: 0, z: 0 };
+        const chrome = windowChrome(win);
+        const label = chrome.title;
+        return (
+          <>
+            <div
+              className={`rex-expand-backdrop${expandRect ? ' away' : ''}`}
+              aria-hidden="true"
+              onPointerDown={() => collapseSession()}
+            />
+            <div
+              className="rex-expand"
+              role="dialog"
+              aria-label={label}
+              style={
+                expandRect
+                  ? { left: expandRect.x, top: expandRect.y, width: expandRect.w, height: expandRect.h }
+                  : undefined
+              }
+            >
+              <div className="rex-window-strip rex-expand-strip">
+                <span className="rex-window-title">{chrome.heading}</span>
+                <span className="rex-window-actions">
+                  {/* Panels and Stop act on the canvas: the panel steps aside for them */}
+                  <span className="rex-window-actions" onClickCapture={() => collapseSession(false)}>
+                    {chrome.actions}
+                  </span>
+                  <button
+                    type="button"
+                    className="rex-window-btn"
+                    aria-label={`Open ${label} as a window`}
+                    title="Open as a movable window"
+                    onClick={() => {
+                      collapseSession(false);
+                      openSession(expandedId);
+                    }}
+                  >
+                    <PictureInPicture2 size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    className="rex-expand-close"
+                    aria-label={`Close ${label}`}
+                    title="Back to the grid (Esc)"
+                    onClick={() => collapseSession()}
+                  >
+                    Close <kbd>Esc</kbd>
+                  </button>
+                </span>
+              </div>
+              <div className="rex-window-body">{renderWindowBody(win, true)}</div>
+            </div>
+          </>
+        );
+      })()}
 
       {/* Top bar: floating over the full-window canvas */}
       <header className="rex-topbar" {...topRowProps(titleBar)}>
