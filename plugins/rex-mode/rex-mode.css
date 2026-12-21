@@ -152,7 +152,6 @@
 }
 
 .rex-window-btn:focus-visible,
-.rex-hud-btn:focus-visible,
 .rex-icon-btn:focus-visible,
 .rex-attention-btn:focus-visible,
 .rex-launch-btn:focus-visible,
@@ -410,54 +409,6 @@
   border: 1px solid var(--line);
   color: var(--text);
   margin-right: 4px;
-}
-
-/* ------------------------------------------------------------
-   Floating canvas HUD (zoom controls)
-   ------------------------------------------------------------ */
-
-.rex-canvas-hud {
-  position: absolute;
-  right: 14px;
-  bottom: 14px;
-  z-index: 5;
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 3px;
-  background: color-mix(in srgb, var(--surface-1) 88%, transparent);
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  box-shadow: var(--shadow-sm);
-  backdrop-filter: blur(10px);
-}
-
-.rex-hud-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  height: 26px;
-  min-width: 26px;
-  padding: 0 6px;
-  border: 0;
-  border-radius: var(--r-sm);
-  background: transparent;
-  color: var(--text-muted);
-  font-size: var(--fs-11);
-  font-variant-numeric: tabular-nums;
-  cursor: pointer;
-  transition: background var(--dur-fast) var(--ease-standard),
-    color var(--dur-fast) var(--ease-standard);
-}
-
-.rex-hud-btn:hover {
-  background: var(--hover);
-  color: var(--text);
-}
-
-.rex-hud-zoom {
-  min-width: 46px;
-  color: var(--text);
 }
 
 /* ------------------------------------------------------------

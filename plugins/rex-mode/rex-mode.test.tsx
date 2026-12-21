@@ -457,7 +457,7 @@ describe('rex-mode plugin', () => {
     expect(byId.get('s-wt-fallback')?.branchTag).toBe('custom/worktree-branch');
   });
 
-  it('opens, focuses and zooms canvas windows through the Control Panel and HUD', async () => {
+  it('opens, focuses, arranges and fits canvas windows through the Control Panel', async () => {
     pluginRegistry.setEnabled(plugin.id, true);
     await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
     await flush();
@@ -479,20 +479,20 @@ describe('rex-mode plugin', () => {
     expect(session1.classList.contains('focused')).toBe(true);
     expect(session2.classList.contains('focused')).toBe(false);
 
+    // No zoom buttons in the corner any more: zoom and fit go by gesture, the keyboard and the Control Panel
     const world = host.querySelector<HTMLElement>('.rex-canvas-world')!;
-    const beforeZoom = world.style.transform;
-    await clickButton('button[aria-label="Zoom in"]');
-    expect(world.style.transform).not.toBe(beforeZoom);
-    expect(host.querySelector<HTMLButtonElement>('button[aria-label="Reset zoom"]')?.textContent).toBe('120%');
-    await clickButton('button[aria-label="Reset zoom"]');
-    expect(host.querySelector<HTMLButtonElement>('button[aria-label="Reset zoom"]')?.textContent).toBe('100%');
+    expect(host.querySelector('.rex-canvas-hud')).toBeNull();
+    for (const label of ['Zoom in', 'Zoom out', 'Reset zoom', 'Fit windows']) {
+      expect(host.querySelector(`button[aria-label="${label}"]`)).toBeNull();
+    }
 
     await openPalette();
     await chooseFromPalette('Arrange Windows on Canvas');
     const [first, second] = [...host.querySelectorAll<HTMLElement>('.rex-window')];
     expect(first.style.left).not.toBe(second.style.left);
     expect(second.style.left).not.toBe('28px');
-    await clickButton('button[aria-label="Fit windows"]');
+    await openPalette();
+    await chooseFromPalette('Fit Canvas to Windows');
     expect(world.style.transform).toContain('scale(');
   });
 
@@ -673,7 +673,8 @@ describe('rex-mode plugin', () => {
     await chooseFromPalette('Changes (Git diff)');
     await openPalette();
     await chooseFromPalette('Arrange Windows on Canvas');
-    await clickButton('button[aria-label="Zoom in"]');
+    await openPalette();
+    await chooseFromPalette('Fit Canvas to Windows');
 
     const snapshot = () => ({
       ids: windowIds(),

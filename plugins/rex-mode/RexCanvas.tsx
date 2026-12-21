@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Maximize2, Minus, Plus, X } from 'lucide-react';
+import { X } from 'lucide-react';
 import {
   closeWindow,
   fitViewport,
@@ -313,7 +313,7 @@ export default function RexCanvas({
     if (!el) return;
     const onWheel = (event: WheelEvent) => {
       const target = event.target as Element | null;
-      if (target?.closest?.('.rex-window, .rex-agent-card, .rex-canvas-empty, .rex-canvas-hud, .rex-canvas-base')) return;
+      if (target?.closest?.('.rex-window, .rex-agent-card, .rex-canvas-empty, .rex-canvas-base')) return;
       event.preventDefault();
       const unit =
         event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? el.clientHeight || 800 : 1;
@@ -342,7 +342,7 @@ export default function RexCanvas({
   const onSurfacePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 && e.button !== 1) return;
     const target = e.target as Element;
-    if (target.closest('.rex-window, .rex-canvas-empty, .rex-canvas-hud, .rex-canvas-base')) return;
+    if (target.closest('.rex-window, .rex-canvas-empty, .rex-canvas-base')) return;
     e.preventDefault();
     pan.current = {
       pointerId: e.pointerId,
@@ -370,21 +370,6 @@ export default function RexCanvas({
     pan.current = null;
     setPanning(false);
     releasePointer(e.currentTarget, e.pointerId);
-  };
-
-  const zoomAtCenter = (factor: number) => {
-    const surface = measure();
-    onState((prev) =>
-      setViewport(prev, zoomViewportAt(prev.viewport, factor, surface.w / 2, surface.h / 2)),
-    );
-  };
-
-  const resetZoom = () => {
-    const surface = measure();
-    onState((prev) => {
-      const factor = 1 / prev.viewport.zoom;
-      return setViewport(prev, zoomViewportAt(prev.viewport, factor, surface.w / 2, surface.h / 2));
-    });
   };
 
   const { x, y, zoom } = state.viewport;
@@ -434,48 +419,6 @@ export default function RexCanvas({
         {extras}
       </div>
       {state.windows.length === 0 && empty ? <div className="rex-canvas-empty">{empty}</div> : null}
-      <div
-        className="rex-canvas-hud"
-        aria-label="Canvas zoom"
-        onPointerDown={(e) => e.stopPropagation()}
-      >
-        <button
-          type="button"
-          className="rex-hud-btn"
-          aria-label="Zoom out"
-          title="Zoom out"
-          onClick={() => zoomAtCenter(1 / 1.2)}
-        >
-          <Minus size={13} />
-        </button>
-        <button
-          type="button"
-          className="rex-hud-btn rex-hud-zoom"
-          aria-label="Reset zoom"
-          title="Reset zoom to 100%"
-          onClick={resetZoom}
-        >
-          {Math.round(zoom * 100)}%
-        </button>
-        <button
-          type="button"
-          className="rex-hud-btn"
-          aria-label="Zoom in"
-          title="Zoom in"
-          onClick={() => zoomAtCenter(1.2)}
-        >
-          <Plus size={13} />
-        </button>
-        <button
-          type="button"
-          className="rex-hud-btn"
-          aria-label="Fit windows"
-          title="Fit windows on canvas"
-          onClick={fitAll}
-        >
-          <Maximize2 size={13} />
-        </button>
-      </div>
     </div>
   );
 }
