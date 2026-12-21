@@ -538,18 +538,6 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
     );
   };
 
-  const toggleCompact = (id: string) => {
-    const card = live.current.layout.cards[id];
-    if (!card) return;
-    if (card.rowSpan > 1) {
-      setCard(id, { rowSpan: 1, full: { colSpan: card.colSpan, rowSpan: card.rowSpan } });
-      return;
-    }
-    const size = card.full ?? CARD_SIZE;
-    const at = findFreeCell(size.colSpan, size.rowSpan, live.current.obstacles, card, id);
-    setCard(id, { ...at, ...size, full: undefined });
-  };
-
   const pack = (mode: 'compact' | 'expand' | 'arrange') => {
     const { layout: l, obstacles: obs, selected: sel } = live.current;
     const chosen = obs.filter((o) => sel.has(o.id) && l.cards[o.id]).sort((a, b) => a.row - b.row || a.col - b.col);
@@ -883,7 +871,6 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
               onPointerDown={onCardPointerDown}
               onResizePointerDown={onResizePointerDown}
               onHover={(id) => setHovered((cur) => (id ?? (cur === o.id ? null : cur)))}
-              onToggleCompact={toggleCompact}
               onOpen={onOpen}
               onSeen={markSeen}
             />

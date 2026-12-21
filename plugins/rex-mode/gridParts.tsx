@@ -215,7 +215,6 @@ export interface GridCardProps {
   onPointerDown: (e: React.PointerEvent, id: string) => void;
   onResizePointerDown: (e: React.PointerEvent, id: string) => void;
   onHover: (id: string | null) => void;
-  onToggleCompact: (id: string) => void;
   onOpen: (id: string) => void;
   onSeen: (h: Hosted) => void;
 }
@@ -230,7 +229,6 @@ export function GridCard({
   onPointerDown,
   onResizePointerDown,
   onHover,
-  onToggleCompact,
   onOpen,
   onSeen,
 }: GridCardProps) {
@@ -357,15 +355,6 @@ export function GridCard({
         </span>
       )}
       <span className="hs-actions rex-agent-card-actions" onPointerDown={stop}>
-        <button
-          type="button"
-          className="rex-window-btn"
-          aria-label={compact ? `Expand ${s.label}` : `Compact ${s.label}`}
-          title={compact ? 'Expand card' : 'Compact card'}
-          onClick={() => onToggleCompact(h.id)}
-        >
-          {compact ? <Maximize2 size={11} /> : <Minimize2 size={11} />}
-        </button>
         <button
           type="button"
           className="rex-window-btn"
