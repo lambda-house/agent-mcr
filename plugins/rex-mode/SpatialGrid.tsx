@@ -39,6 +39,7 @@ import {
   parseLayout,
   savedLayout,
   fitRows,
+  settleRows,
   framesClash,
   isCompact,
   placeNewCards,
@@ -636,7 +637,7 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
     );
   };
 
-  // A full card's height follows what it shows, snapped to whole rows. It shrinks freely. It grows into
+  // A full card's height follows what it shows, snapped to whole rows; a working card does not shrink. It grows into
   // free rows; where the rows below are taken, everything below its bottom moves down to make room, so
   // nothing overlaps and the layout keeps its shape.
   const [heights, setHeights] = useState<Record<string, number>>({});
@@ -653,7 +654,8 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
         const c = cards[n.id];
         const height = heights[n.id];
         if (!c || !height || isCompact(c) || !obs.some((o) => o.id === n.id)) continue;
-        const rows = fitRows(height, CARD_CHROME_PX, GRID.PITCH_Y, GRID.GAP);
+        const working = byId.get(n.id)?.hosted.harness?.state === 'working';
+        const rows = settleRows(fitRows(height, CARD_CHROME_PX, GRID.PITCH_Y, GRID.GAP), c.rowSpan, working);
         if (rows === c.rowSpan) continue;
         const next = { id: n.id, col: c.col, row: c.row, colSpan: c.colSpan, rowSpan: rows };
         const moved = obs.map((o) => (o.id === n.id ? next : o));
@@ -673,7 +675,7 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
       return cards === l.cards ? l : { cards, projects: places };
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [heights, nodes]);
+  }, [heights, nodes, byId]);
 
   const pack = (mode: 'compact' | 'expand' | 'arrange') => {
     const { layout: l, obstacles: obs, selected: sel } = live.current;

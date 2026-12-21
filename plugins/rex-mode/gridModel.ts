@@ -20,6 +20,13 @@ export function fitRows(height: number, chrome: number, pitch: number, gap: numb
   return Math.max(MIN_FULL_ROWS, Math.min(MAX_CARD_ROWS, Math.ceil((height + chrome + gap) / pitch)));
 }
 
+/**
+ * The rows a full card takes now. While its agent works, its latest actions come and go: it only grows
+ * then, so it does not jump at every tool call; once the turn ends it fits its content again.
+ */
+export const settleRows = (fitted: number, current: number, working: boolean): number =>
+  working ? Math.max(fitted, current) : fitted;
+
 /** The fewest rows a full card has; a short card has one. */
 export const MIN_FULL_ROWS = 2;
 
