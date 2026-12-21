@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, type default as React } from 'react';
-import { Check, Copy, CornerDownRight, ExternalLink, Folder, GitBranch, Maximize2, Minimize2, Network, SquareArrowOutUpRight, X } from 'lucide-react';
+import { BookOpen, Check, Copy, CornerDownRight, ExternalLink, Folder, GitBranch, Maximize2, Minimize2, Network, SquareArrowOutUpRight, X } from 'lucide-react';
 import { Markdown } from './markdown';
 import { AgentMark, STATE_LABEL, hostedState, runningFor, sessionSummary, subagentActive, type Hosted } from '@agent-mcr/host';
 import type { Session } from '@lambda-house/journal';
@@ -249,8 +249,10 @@ export interface GridCardProps {
   onMeasure: (id: string, height: number) => void;
   /** Its latest tool calls from its transcript, newest first, while it works */
   actions?: string[];
-  /** The pointer rests on, or leaves, a result worth reading in full (see `peekText`) */
-  onPeek?: (id: string, on: boolean) => void;
+  /** Opens (or closes) the card with its result in full (see `peekText`) */
+  onPeek?: (id: string) => void;
+  /** Its result card is open */
+  peeking?: boolean;
 }
 
 /** What the result card on hover shows: the last turn's words, or a long status; nothing while it asks or works. */
@@ -281,6 +283,7 @@ export function GridCard({
   onMeasure,
   actions,
   onPeek,
+  peeking,
 }: GridCardProps) {
   const innerRef = useRef<HTMLDivElement>(null);
   const growRef = useRef<HTMLSpanElement>(null);
@@ -316,7 +319,6 @@ export function GridCard({
   const doing = !asks && working && actions?.length ? actions : null;
   const result = !asks && !working && !!h.harness?.lastMessage?.trim();
   const lead = asks ? h.harness?.attention?.text ?? '' : summary?.text ?? '';
-  const leadFull = asks ? lead : summary?.full || lead;
   const subs = (h.subagents ?? []).filter((a) => !a.finished);
   const peekable = !!onPeek && !doing && !!peekText(h, now);
   const classes = [
@@ -382,8 +384,9 @@ export function GridCard({
               <span className="hs-state-text">{mark.label}</span>
             </span>
           </span>
-          <span className={`rex-grid-compact-line${doing ? ' mono' : ''}${asks ? ' asks' : ''}`} title={doing ? doing.join('\n') : leadFull || undefined}>
-            {doing ? doing[0] : lead}
+          <span className="rex-grid-compact-row">
+            <span className={`rex-grid-compact-line${doing ? ' mono' : ''}${asks ? ' asks' : ''}`}>{doing ? doing[0] : lead}</span>
+            {peekable && <PeekButton label={s.label} open={!!peeking} onClick={() => onPeek?.(h.id)} />}
           </span>
           <ShortFigures m={sessionMetrics(h, s.indexed, now)} branch={s.branch} />
         </div>
@@ -398,13 +401,8 @@ export function GridCard({
               before={before}
               after={after}
               under={
-                <span
-                  ref={growRef}
-                  className="rex-grid-lead"
-                  title={peekable ? undefined : leadFull}
-                  onPointerEnter={peekable ? () => onPeek?.(h.id, true) : undefined}
-                  onPointerLeave={peekable ? () => onPeek?.(h.id, false) : undefined}
-                >
+                <>
+                <span ref={growRef} className="rex-grid-lead">
                   <span ref={leadRef} className="rex-grid-lead-text">
                     {doing ? (
                       <ul className="rex-grid-actions" aria-label="Latest actions">
@@ -422,6 +420,9 @@ export function GridCard({
                     )}
                   </span>
                 </span>
+                {/* At the end of the result, outside its fade */}
+                {peekable && <PeekButton label={s.label} open={!!peeking} onClick={() => onPeek?.(h.id)} />}
+                </>
               }
             />
           </div>
@@ -513,22 +514,39 @@ export function SelectionBar({
   );
 }
 
-/** An agent's result on hover: rendered as markdown beside its card, with Copy and Open agent. */
+/** The button at the end of a card's result that opens it in full beside the card. */
+function PeekButton({ label, open, onClick }: { label: string; open: boolean; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      className={`rex-peek-btn${open ? ' open' : ''}`}
+      aria-label={`${open ? 'Close' : 'Read'} the full result of ${label}`}
+      aria-expanded={open}
+      onPointerDown={stop}
+      onDoubleClick={stop}
+      onClick={(e) => {
+        e.stopPropagation();
+        onClick();
+      }}
+    >
+      <BookOpen size={11} aria-hidden="true" />
+      Full result
+    </button>
+  );
+}
+
+/** An agent's result in full: rendered as markdown beside its card, with Copy, Open agent and Close. */
 export function ResultPeek({
   s,
   rect,
   side,
-  warm,
-  onPointerEnter,
-  onPointerLeave,
+  onClose,
   onOpen,
 }: {
   s: GridSession;
   rect: PxRect;
   side: 'right' | 'left';
-  warm: boolean;
-  onPointerEnter: () => void;
-  onPointerLeave: () => void;
+  onClose: () => void;
   onOpen: (id: string) => void;
 }) {
   const h = s.hosted;
@@ -538,13 +556,11 @@ export function ResultPeek({
   const x = side === 'right' ? rect.left + rect.width + 12 : rect.left - 12 - PEEK_WIDTH;
   return (
     <div
-      className={`rex-peek ${side}${warm ? ' warm' : ''}`}
+      className={`rex-peek ${side}`}
       role="dialog"
       aria-label={`${s.label}: ${result ? 'result' : 'status'}`}
       // Placed by left/top, not a transform: its grow-in scale then works round its own corner
       style={{ width: PEEK_WIDTH, left: x, top: rect.top }}
-      onPointerEnter={onPointerEnter}
-      onPointerLeave={onPointerLeave}
       onPointerDown={stop}
       onWheel={stop}
     >
@@ -561,6 +577,9 @@ export function ResultPeek({
         <button type="button" onClick={() => onOpen(h.id)}>
           <SquareArrowOutUpRight size={11} aria-hidden="true" />
           Open agent
+        </button>
+        <button type="button" className="rex-peek-close" aria-label="Close (Esc)" title="Close (Esc)" onClick={onClose}>
+          <X size={12} aria-hidden="true" />
         </button>
       </div>
       <div className="rex-peek-body">

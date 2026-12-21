@@ -2416,9 +2416,9 @@
   transform-origin: 100% 0;
 }
 
-/* It grows out of the result it belongs to; a warm one (another was just open) just appears */
+/* It grows out of the card it belongs to */
 @starting-style {
-  .rex-peek:not(.warm) {
+  .rex-peek {
     opacity: 0;
     scale: 0.97;
   }
@@ -2452,7 +2452,10 @@
 }
 
 .rex-peek-when {
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: var(--text-faint);
   font-size: var(--fs-11);
   white-space: nowrap;
@@ -2561,9 +2564,65 @@
   text-decoration-color: var(--line-strong);
 }
 
-/* The result area says it opens on rest */
-.rex-grid .rex-grid-card .rex-grid-lead {
-  cursor: default;
+/* The button at the end of a card's result that opens it in full */
+.rex-peek-btn {
+  align-self: flex-end;
+  flex: none;
+  width: fit-content;
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid var(--rex-line-soft);
+  border-radius: 6px;
+  background: var(--surface-1);
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard),
+    scale 160ms var(--rex-ease-out);
+}
+
+.rex-peek-btn:hover,
+.rex-peek-btn.open {
+  background: var(--hover);
+  color: var(--text);
+  border-color: var(--line);
+}
+
+.rex-peek-btn:active {
+  scale: 0.97;
+}
+
+.rex-peek-btn:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+/* A short card: its one line, the button at its end */
+.rex-grid-compact-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.rex-grid-compact-row .rex-grid-compact-line {
+  flex: 1 1 auto;
+}
+
+.rex-grid-compact-row .rex-peek-btn {
+  height: 16px;
+  padding: 0 5px;
+  font-size: 10px;
+}
+
+.rex-peek-head .rex-peek-close {
+  padding: 0 4px;
+  border-color: transparent;
 }
 
 @media (prefers-reduced-motion: reduce) {

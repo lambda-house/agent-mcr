@@ -80,9 +80,6 @@ import {
 export type { GridSession } from './gridParts';
 
 const PLUGIN_ID = 'rex-mode';
-const PEEK_DELAY_MS = 1000;
-const PEEK_GRACE_MS = 150;
-const PEEK_WARM_MS = 600;
 const LAYOUT_KEY = 'rex-mode.grid-layout';
 const PAN_KEY = 'rex-mode.grid-pan';
 
@@ -833,6 +830,7 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
     if (target.closest('.rex-grid-card, .rex-grid-tile, .rex-grid-frame, .rex-grid-selbar, .rex-grid-selection, .rex-grid-command')) return;
     rootRef.current?.focus({ preventScroll: true });
     if (commandOpen) setCommandOpen(false);
+    setPeek(null);
     const scale = scaleOf(rootRef.current);
     if (e.button === 1 || (e.button === 0 && space)) {
       e.preventDefault();
@@ -897,31 +895,10 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
     );
   };
 
-  // The result card on hover: it opens after a short rest on a result, at once when another one was
-  // just open (warm), and stays while the pointer is on the result or on it
-  const [peek, setPeek] = useState<{ id: string; warm: boolean } | null>(null);
-  const peekTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const peekClosedAt = useRef(0);
-  const peekNow = useRef<string | null>(null);
-  peekNow.current = peek?.id ?? null;
-  const clearPeekTimer = () => {
-    if (peekTimer.current) clearTimeout(peekTimer.current);
-    peekTimer.current = null;
-  };
-  const onPeek = useCallback((id: string, on: boolean) => {
-    clearPeekTimer();
-    if (on) {
-      const warm = !!peekNow.current || Date.now() - peekClosedAt.current < PEEK_WARM_MS;
-      if (warm) setPeek({ id, warm: true });
-      else peekTimer.current = setTimeout(() => setPeek({ id, warm: false }), PEEK_DELAY_MS);
-    } else {
-      peekTimer.current = setTimeout(() => {
-        peekClosedAt.current = Date.now();
-        setPeek(null);
-      }, PEEK_GRACE_MS);
-    }
-  }, []);
-  useEffect(() => clearPeekTimer, []);
+  // An agent's result in full, opened by the button at the end of its card's result; it stays until
+  // closed (its X, Esc, the button again, or a press on the grid)
+  const [peek, setPeek] = useState<{ id: string } | null>(null);
+  const onPeek = useCallback((id: string) => setPeek((cur) => (cur?.id === id ? null : { id })), []);
   // Nothing to show any more (it started working or asking, or went away): the card goes
   useEffect(() => {
     if (peek && (!byId.get(peek.id) || !peekText(byId.get(peek.id)!.hosted, Date.now()))) setPeek(null);
@@ -931,7 +908,6 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
     if ((e.target as Element).closest('input, textarea, button')) return;
     if (e.key === 'Escape' && peek) {
       e.stopPropagation();
-      clearPeekTimer();
       setPeek(null);
     } else if (e.key === 'Escape') {
       if (selected.size || selectedProject) {
@@ -1108,7 +1084,8 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
               onOpen={onOpen}
               onMeasure={onMeasure}
               actions={actions[o.id]}
-              onPeek={interaction ? undefined : onPeek}
+              onPeek={onPeek}
+              peeking={peek?.id === o.id}
             />
           );
         })}
@@ -1123,9 +1100,7 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
               s={byId.get(peek.id)!}
               rect={r}
               side={side}
-              warm={peek.warm}
-              onPointerEnter={() => onPeek(peek.id, true)}
-              onPointerLeave={() => onPeek(peek.id, false)}
+              onClose={() => setPeek(null)}
               onOpen={(id) => {
                 setPeek(null);
                 onOpen(id);
