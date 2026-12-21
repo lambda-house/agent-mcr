@@ -5,7 +5,8 @@ import { createRoot, type Root } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { LaunchPermissionsBadge } from './liveRow';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { pluginRegistry, harnessApi, type HarnessStatus, type Hosted } from '@agent-mcr/host';
+import { pluginRegistry, harnessApi, usePluginState, type HarnessStatus, type Hosted } from '@agent-mcr/host';
+import { addWindow, initialCanvas, type CanvasState } from './canvasModel';
 import SimpleWorkspace from './SimpleWorkspace';
 import { plugin } from './index';
 import { flattenActiveSessions } from './projects';
@@ -109,7 +110,7 @@ const openPalette = async () => {
   await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Control panel"]')!.click());
   await flush();
 };
-const palette = () => document.querySelector<HTMLElement>('[role="dialog"]');
+const palette = () => document.querySelector<HTMLElement>('[role="dialog"]:not(.rex-expand)');
 const paletteText = () => palette()?.textContent ?? '';
 const chooseFromPalette = async (label: string) => {
   const item = [...(palette()?.querySelectorAll<HTMLElement>('[data-slot="command-item"]') ?? [])].find((el) =>
@@ -130,6 +131,22 @@ const expanded = () => host.querySelector<HTMLElement>('.rex-expand');
 const openWindow = async (label: string) => {
   await openPalette();
   await chooseFromPalette(label);
+};
+/**
+ * A session window as a new session, a resume or the Supervisor opens one. Opening an existing agent
+ * (card, "need you", Control Panel) never makes a window, so tests that need one put it on the canvas.
+ */
+const openSessionWindow = async (sessionId: string) => {
+  let set: ((next: (prev: CanvasState) => CanvasState) => void) | undefined;
+  function Probe() {
+    set = usePluginState<CanvasState>(plugin.id, 'canvas', initialCanvas)[1];
+    return null;
+  }
+  const probeRoot = createRoot(document.createElement('div'));
+  await act(async () => probeRoot.render(<Probe />));
+  await act(async () => set!((prev) => addWindow(prev, { kind: 'session', sessionId }, { w: 1200, h: 800 })));
+  await act(async () => probeRoot.unmount());
+  await flush();
 };
 const settle = async (ms: number) => {
   await act(async () => {
@@ -254,8 +271,8 @@ describe('rex-mode plugin', () => {
     await clickButton('.rex-expand button[aria-label="Close (Esc)"]');
     await settle(320);
 
-    // A session opened as a window from the Control Panel is focused there instead of a second view
-    await openWindow('Fix auth');
+    // A session that has a window (one a start, resume or the Supervisor opened) is focused there instead of a second view
+    await openSessionWindow('sess-1');
     expect(terminalIds()).toEqual(['sess-1']);
     const win = windowOf(host.querySelector('[data-testid="terminal-pane"][data-session-id="sess-1"]'))!;
     expect(win.getAttribute('data-window-kind')).toBe('session');
@@ -264,11 +281,33 @@ describe('rex-mode plugin', () => {
     expect(win.classList.contains('focused')).toBe(true);
   });
 
-  it('Control Panel lists sessions, panels and workspace views and opens them as canvas windows', async () => {
+  it('opens an agent from the Control Panel Sessions list as its card panel, never as a window', async () => {
     pluginRegistry.setEnabled(plugin.id, true);
     await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
     await flush();
-    await openWindow('Fix auth');
+
+    await openPalette();
+    await chooseFromPalette('Add tests');
+    expect(palette()).toBeNull();
+    const panel = expanded()!;
+    expect(panel).not.toBeNull();
+    expect(panel.textContent).toContain('Add tests');
+    expect(terminalIds()).toEqual(['sess-2']);
+    expect(host.querySelectorAll('.rex-window')).toHaveLength(0);
+
+    // Another agent from the list takes the panel over; still no window
+    await openPalette();
+    await chooseFromPalette('Fix auth');
+    expect(expanded()!.textContent).toContain('Fix auth');
+    expect(terminalIds()).toEqual(['sess-1']);
+    expect(host.querySelectorAll('.rex-window')).toHaveLength(0);
+  });
+
+  it('Control Panel lists sessions, panels and workspace views and opens views as canvas windows', async () => {
+    pluginRegistry.setEnabled(plugin.id, true);
+    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await flush();
+    await openSessionWindow('sess-1');
 
     await openPalette();
     const dialog = palette();
@@ -367,7 +406,7 @@ describe('rex-mode plugin', () => {
     pluginRegistry.setEnabled(plugin.id, true);
     await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
     await flush();
-    await openWindow('Fix auth');
+    await openSessionWindow('sess-1');
 
     await clickButton('button[aria-label="Documents for Fix auth"]');
     expect(host.querySelector('[data-testid="documents-pane"]')?.textContent).toBe('/Users/dev/project-a');
@@ -509,10 +548,8 @@ describe('rex-mode plugin', () => {
     await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
     await flush();
 
-    await openPalette();
-    await chooseFromPalette('Fix auth');
-    await openPalette();
-    await chooseFromPalette('Add tests');
+    await openSessionWindow('sess-1');
+    await openSessionWindow('sess-2');
     expect(terminalIds()).toEqual(['sess-1', 'sess-2']);
     const session2 = windowOf(host.querySelector('[data-testid="terminal-pane"][data-session-id="sess-2"]'))!;
     expect(session2.classList.contains('focused')).toBe(true);
@@ -562,8 +599,8 @@ describe('rex-mode plugin', () => {
         view.x + view.w + 16 === agent.x ||
         view.y + view.h + 16 === agent.y);
 
-    await openWindow('Fix auth');
-    await openWindow('Add tests');
+    await openSessionWindow('sess-1');
+    await openSessionWindow('sess-2');
     await openPalette();
     await chooseFromPalette('Arrange Windows on Canvas');
     const agent1 = windowOf(host.querySelector('[data-testid="terminal-pane"][data-session-id="sess-1"]'))!;
@@ -600,7 +637,7 @@ describe('rex-mode plugin', () => {
     pluginRegistry.setEnabled(plugin.id, true);
     await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
     await flush();
-    await openWindow('Fix auth');
+    await openSessionWindow('sess-1');
     const grid = host.querySelector<HTMLElement>('.rex-canvas-base .rex-grid')!;
 
     const views: Array<[string, string]> = [
@@ -712,10 +749,8 @@ describe('rex-mode plugin', () => {
 
     // Collapse a project on the grid: that, its cards' places and its pan must survive the swap
     await clickButton('.rex-canvas-base button[aria-label^="Collapse "]');
-    await openPalette();
-    await chooseFromPalette('Fix auth');
-    await openPalette();
-    await chooseFromPalette('Add tests');
+    await openSessionWindow('sess-1');
+    await openSessionWindow('sess-2');
     await openPalette();
     await chooseFromPalette('Changes (Git diff)');
     await openPalette();

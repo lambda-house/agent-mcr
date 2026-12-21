@@ -373,17 +373,6 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     return status?.home ?? '';
   }, [focusedSession, pinned, hosted, status]);
 
-  const openSession = useCallback(
-    (id: string) => {
-      setCanvas((prev) => addWindow(prev, { kind: 'session', sessionId: id }, canvasSizeRef.current));
-      const h = hostedById.get(id);
-      if (h && needsYou(h)) {
-        void harnessApi.ack(h.id, h.harness?.attention?.since).catch(() => {});
-      }
-    },
-    [hostedById, setCanvas],
-  );
-
   // A session opened from the grid grows out of its card into a large panel centred over the grid, as
   // in the Spatial Grid design; Esc (outside the terminal), the backdrop or Close shrink it back.
   const shellRef = useRef<HTMLDivElement>(null);
@@ -731,7 +720,8 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         label: liveSessionLabel(h, sessionTitles),
         meta,
         icon: <AgentMark profile={h.harness?.profile || h.meta.profile || ''} size={13} />,
-        run: () => openSession(h.id),
+        // The same open as its grid card and "need you": the panel over the grid, never a window
+        run: () => expandSession(h.id),
       });
     }
 
@@ -924,7 +914,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     resumable,
     focusedSession,
     theme,
-    openSession,
+    expandSession,
     openView,
     startSession,
     pickAndAddFolder,
