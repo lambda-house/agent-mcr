@@ -378,28 +378,66 @@ describe('rex-mode plugin', () => {
     expect(declarations.inset).toBeUndefined();
   });
 
-  it('starts a new session from the empty state and renders it as a canvas window', async () => {
+  it('with no agent shows the empty grid: a folder group with a card slot, other folders and past sessions', async () => {
+    localStorage.setItem('agent-mcr-simple-folders', JSON.stringify(['/Users/dev/app', '/Users/dev/site']));
     vi.mocked(harnessApi.listSince).mockResolvedValue({ stamp: '1', sessions: [] });
-    const created = makeSession({ id: 'sess-new', cwd: '/Users/dev' });
+    vi.mocked(harnessApi.resumable).mockResolvedValue([
+      { agent: 'claude', id: 'conv-1', cwd: '/Users/dev/app', modified: Date.now() - 3_600_000, title: 'Old task' },
+    ]);
+    const created = makeSession({ id: 'sess-new', cwd: '/Users/dev/app' });
     vi.mocked(harnessApi.spawn).mockResolvedValue(created);
     pluginRegistry.setEnabled(plugin.id, true);
-
     await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
     await flush();
 
-    expect(host.querySelectorAll('.rex-window')).toHaveLength(0);
-    expect(host.querySelector('.rex-canvas-empty')).not.toBeNull();
+    const empty = host.querySelector<HTMLElement>('.rex-canvas-empty .rex-empty-grid')!;
+    expect(empty).not.toBeNull();
+    // No canvas words or view chips from before
+    expect(empty.textContent).not.toContain('Canvas');
+    expect(empty.querySelector('.rex-view-chip')).toBeNull();
+    expect(empty.querySelector('.rex-empty-slot')?.textContent).toContain('Start an agent here');
+    expect([...empty.querySelectorAll('.rex-empty-group.small')].map((g) => g.textContent)).toEqual([expect.stringContaining('site')]);
+    expect(empty.querySelector('.rex-empty-past-card')?.textContent).toContain('Old task');
 
-    const claudeBtn = [...host.querySelectorAll<HTMLButtonElement>('.rex-launch-btn')].find((b) =>
+    // "+ Agent" on another folder makes it the slot's folder
+    await clickButton('.rex-empty-group.small .rex-empty-add');
+    expect(empty.querySelector<HTMLSelectElement>('.rex-empty-folder select')!.value).toBe('/Users/dev/site');
+
+    // Resume picks a past session up (its spawn fails here, so the empty grid stays)
+    vi.mocked(harnessApi.spawn).mockRejectedValueOnce(new Error('no'));
+    await clickButton('.rex-empty-past-card button');
+    expect(harnessApi.spawn).toHaveBeenCalledWith('', '/Users/dev/app', 120, 32, 'conv-1');
+
+    // Starting opens the new agent as its card does: the panel over the grid, no window
+    const claudeBtn = [...host.querySelectorAll<HTMLButtonElement>('.rex-empty-slot .rex-launch-btn')].find((b) =>
       b.textContent?.includes('Claude Code'),
     )!;
     await act(async () => claudeBtn.click());
     await flush();
+    expect(harnessApi.spawn).toHaveBeenCalledWith('claude', '/Users/dev/site', 120, 32, undefined);
+    expect(host.querySelectorAll('.rex-window')).toHaveLength(0);
+    expect(expanded()?.querySelector('[data-testid="terminal-pane"]')?.getAttribute('data-session-id')).toBe('sess-new');
+  });
 
-    expect(harnessApi.spawn).toHaveBeenCalledWith('claude', '/Users/dev', 120, 32, undefined);
-    expect(host.querySelectorAll('.rex-window')).toHaveLength(1);
-    expect(host.querySelector('[data-testid="terminal-pane"]')?.getAttribute('data-session-id')).toBe('sess-new');
-    expect(windowOf(host.querySelector('[data-testid="terminal-pane"]'))?.classList.contains('focused')).toBe(true);
+  it('asks only for a folder on the first run, and only for the background service before it is allowed', async () => {
+    vi.mocked(harnessApi.listSince).mockResolvedValue({ stamp: '1', sessions: [] });
+    pluginRegistry.setEnabled(plugin.id, true);
+    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await flush();
+    const first = host.querySelector<HTMLElement>('.rex-empty-grid.centered')!;
+    expect(first.textContent).toContain('Choose a project folder');
+    expect(first.querySelector('.rex-launch-btn')).toBeNull();
+
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    vi.mocked(harnessApi.status).mockRejectedValue(new Error('Background processes are not allowed'));
+    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await flush();
+    const consent = host.querySelector<HTMLElement>('.rex-empty-grid.centered')!;
+    expect(consent.textContent).toContain('Allow the background service');
+    expect(consent.querySelector('.rex-launch-btn')).toBeNull();
+    // Said once: not also in the notice strip
+    expect(host.querySelector('.rex-consent')).toBeNull();
   });
 
   it('shows Changes, Memory & Documents and Profile beside the terminal inside the agent panel', async () => {

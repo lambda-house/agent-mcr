@@ -85,6 +85,7 @@ import {
   type TitleBar,
 } from '@agent-mcr/host';
 import RexCanvas, { WindowBoundary, type CanvasWindowChrome } from './RexCanvas';
+import EmptyGrid from './EmptyGrid';
 import SpatialGrid, { type GridSession } from './SpatialGrid';
 import {
   SCOPED_VIEWS,
@@ -146,15 +147,6 @@ const WORKSPACE_VIEWS: { view: CanvasView; label: string; meta: string }[] = [
   { view: 'board-notes', label: 'Bulletin Board (Notes)', meta: 'Shared live notes' },
   { view: 'board-work', label: 'Work', meta: 'Work-graph projects' },
   { view: 'stats', label: 'All Session Stats', meta: 'App-wide counters' },
-];
-
-const QUICK_VIEWS: CanvasView[] = [
-  'board-reports',
-  'board-work',
-  'board-notes',
-  'history',
-  'stats',
-  'slack',
 ];
 
 function ViewIcon({ view, size = 13 }: { view: CanvasView; size?: number }) {
@@ -525,16 +517,15 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         const created = await harnessApi.spawn(profile, folder, 120, 32, options?.resume);
         if (!mounted.current) return;
         setHosted((prev) => (prev.some((x) => x.id === created.id) ? prev : [created, ...prev]));
-        setCanvas((prev) =>
-          addWindow(prev, { kind: 'session', sessionId: created.id }, canvasSizeRef.current),
-        );
+        // It opens as its card does: the panel over the grid, where its card appears
+        expandSession(created.id);
       } catch (e) {
         if (mounted.current) setError(errText(e));
       } finally {
         if (mounted.current) setStarting(false);
       }
     },
-    [defaultCwd, pickAndAddFolder, setCanvas],
+    [defaultCwd, pickAndAddFolder, expandSession],
   );
 
   const openSupervisor = useCallback(async () => {
@@ -544,15 +535,14 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
       const sup = await harnessApi.supervisor(120, 32);
       if (!mounted.current) return;
       setHosted((prev) => (prev.some((x) => x.id === sup.id) ? prev : [sup, ...prev]));
-      setCanvas((prev) =>
-        addWindow(prev, { kind: 'session', sessionId: sup.id }, canvasSizeRef.current),
-      );
+      // It opens as its card does: the panel over the grid, where its card appears
+      expandSession(sup.id);
     } catch (e) {
       if (mounted.current) setError(errText(e));
     } finally {
       if (mounted.current) setStarting(false);
     }
-  }, [setCanvas]);
+  }, [expandSession]);
 
   const stopOrForgetSession = useCallback(
     async (h: Hosted) => {
@@ -632,13 +622,12 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
           const resumed = await harnessApi.spawn('', s.cwd, 120, 32, s.id);
           if (!mounted.current) return;
           setHosted((prev) => (prev.some((x) => x.id === resumed.id) ? prev : [resumed, ...prev]));
-          setCanvas((prev) =>
-            addWindow(prev, { kind: 'session', sessionId: resumed.id }, canvasSizeRef.current),
-          );
+          // It opens as its card does: the panel over the grid, where its card appears
+          expandSession(resumed.id);
         },
       },
     }),
-    [setCanvas],
+    [expandSession],
   );
 
   const activeSessions = useMemo(() => flattenActiveSessions(hosted, pinned), [hosted, pinned]);
@@ -1260,70 +1249,22 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
   const home = status?.home ?? '';
 
   const emptyState = (
-    <div className="rex-empty-card">
-      <div className="rex-empty-head">
-        <h2>Simple Mode Canvas</h2>
-        <p>
-          {defaultCwd
-            ? `Start an agent or terminal in ${shortPath(tildePath(defaultCwd, home))}, or open a workspace view on the canvas.`
-            : 'Choose a project folder to start an agent or terminal, or open a workspace view on the canvas.'}
-        </p>
-      </div>
-
-      <div className="rex-empty-actions">
-        {startable.map((p) => (
-          <button
-            key={p.id}
-            type="button"
-            className="rex-launch-btn"
-            disabled={starting || consentNeeded}
-            onClick={() => void startSession(p.id, defaultCwd)}
-          >
-            <AgentMark profile={p.id} size={14} />
-            <span>{p.id === 'shell' ? 'Terminal' : p.label}</span>
-          </button>
-        ))}
-        <button type="button" className="rex-launch-btn" onClick={() => void pickAndAddFolder()}>
-          <FolderPlus size={14} />
-          <span>Add folder…</span>
-        </button>
-      </div>
-
-      <div className="rex-empty-views">
-        <span className="rex-empty-views-label">Workspace views</span>
-        <div className="rex-empty-view-row">
-          {QUICK_VIEWS.map((view) => (
-            <button
-              key={view}
-              type="button"
-              className="rex-view-chip"
-              onClick={() => openView(view)}
-            >
-              <ViewIcon view={view} size={13} />
-              <span>{viewTitle(view)}</span>
-            </button>
-          ))}
-        </div>
-      </div>
-
-      <div className="rex-shortcuts">
-        <span>
-          <kbd>{modSymbol}K</kbd>Control panel
-        </span>
-        <span>
-          <kbd>{modSymbol}T</kbd>New session
-        </span>
-        <span>
-          <kbd>{modSymbol}0</kbd>Fit canvas
-        </span>
-        <span>
-          <kbd>{modSymbol}W</kbd>Close window
-        </span>
-        <span>
-          <kbd>{modSymbol},</kbd>Settings
-        </span>
-      </div>
-    </div>
+    <EmptyGrid
+      folder={defaultCwd}
+      folders={pinned}
+      profiles={startable}
+      past={resumable}
+      firstRun={pinned.length === 0 && resumable.length === 0 && !hosted.some((h) => !h.meta.install)}
+      consentNeeded={consentNeeded}
+      busy={starting}
+      mod={modSymbol}
+      folderLabel={(path) => shortPath(tildePath(path, home))}
+      onStart={(profile, cwd) => void startSession(profile, cwd)}
+      onPickFolder={() => void pickAndAddFolder()}
+      onAllow={() => void allowBackground()}
+      onResume={(r) => void startSession('', r.cwd, { resume: r.id })}
+      onAllPast={() => openView('history')}
+    />
   );
 
   return (
@@ -1448,14 +1389,14 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         </div>
       </header>
 
-      {(error || consentNeeded) && (
+      {(error || (consentNeeded && gridSessions.length > 0)) && (
         <div className="rex-notices">
           {error && (
             <div className="rex-error" role="alert">
               {error}
             </div>
           )}
-          {consentNeeded && (
+          {consentNeeded && gridSessions.length > 0 && (
             <div className="rex-consent">
               <strong>Background service required</strong>
               <span>Allow Agent MCR's background runner to host persistent terminal and agent sessions.</span>
