@@ -400,6 +400,10 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     if (!shell || !card) return null;
     const s = shell.getBoundingClientRect();
     const c = card.getBoundingClientRect();
+    // A card scrolled out of view (or inside a collapsed project, so not drawn) gives no rect: the
+    // panel then opens and closes in place instead of flying in from outside the window
+    const outside = c.right <= s.left || c.left >= s.right || c.bottom <= s.top || c.top >= s.bottom;
+    if (s.width && s.height && outside) return null;
     return { x: c.left - s.left, y: c.top - s.top, w: c.width, h: c.height };
   };
   const reducedMotion = () => typeof window !== 'undefined' && !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
@@ -697,12 +701,14 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     [hosted],
   );
 
+  // "need you" opens the next asking agent the way its grid card does: the panel over the grid
   const focusNextWaiting = useCallback(() => {
     const waiting = hosted.filter((h) => !h.meta.install && asksOperator(h));
     if (waiting.length === 0) return;
-    const next = waiting.find((h) => h.id !== contextSessionId) ?? waiting[0];
-    openSession(next.id);
-  }, [hosted, contextSessionId, openSession]);
+    const current = expandedId ?? contextSessionId;
+    const next = waiting.find((h) => h.id !== current) ?? waiting[0];
+    expandSession(next.id);
+  }, [hosted, expandedId, contextSessionId, expandSession]);
 
   const allControlItems = useMemo<ControlItem[]>(() => {
     const items: ControlItem[] = [];

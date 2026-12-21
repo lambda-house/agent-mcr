@@ -402,6 +402,38 @@ describe('rex-mode plugin', () => {
     expect(wrapper?.order).toBeGreaterThan(20); // reader: 10, journal: 20 (Workbench: first order is outermost)
   });
 
+  it('"need you" opens the asking agent as the card panel over the grid, never as a window', async () => {
+    const asking = makeSession({ id: 'sess-1', profile: 'claude', label: 'Claude Code', name: 'Fix auth', state: 'idle' });
+    (asking.harness as { attention?: unknown }).attention = { kind: 'permission', text: 'Allow npm test?', since: 1_700_000_000_000 };
+    vi.mocked(harnessApi.listSince).mockResolvedValue({
+      stamp: '1',
+      sessions: [
+        asking,
+        makeSession({ id: 'sess-2', cwd: '/Users/dev/project-b', profile: 'codex', label: 'Codex', name: 'Add tests', state: 'idle' }),
+      ],
+    });
+    pluginRegistry.setEnabled(plugin.id, true);
+    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await flush();
+
+    const button = host.querySelector<HTMLButtonElement>('.rex-attention-btn')!;
+    expect(button.textContent).toContain('1 need you');
+    await clickButton('.rex-attention-btn');
+
+    const panel = expanded()!;
+    expect(panel).not.toBeNull();
+    expect(panel.textContent).toContain('Fix auth');
+    expect(terminalIds()).toEqual(['sess-1']);
+    expect(host.querySelectorAll('.rex-window')).toHaveLength(0);
+    expect(harnessApi.ack).toHaveBeenCalledWith('sess-1', 1_700_000_000_000);
+
+    // A second press while it is open stays on the one asking agent, still as the panel
+    await clickButton('.rex-attention-btn');
+    expect(expanded()).not.toBeNull();
+    expect(terminalIds()).toEqual(['sess-1']);
+    expect(host.querySelectorAll('.rex-window')).toHaveLength(0);
+  });
+
   it('mirrors the Live row launch-permissions badge for a sandboxed agent', () => {
     const html = renderToStaticMarkup(
       <LaunchPermissionsBadge mode="workspace-write (automatic approval review)" />,
