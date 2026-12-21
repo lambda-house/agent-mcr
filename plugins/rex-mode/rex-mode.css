@@ -1139,6 +1139,7 @@
   inset: var(--titlebar-height) 0 0 0;
   /* Its own stacking context: the grid's toolbar and pills stay under every window */
   z-index: 0;
+  isolation: isolate;
   display: flex;
 }
 
@@ -1870,6 +1871,7 @@
 
 /* A session opened from the grid: grows from its card into a large panel over the grid */
 .rex-expand-backdrop {
+  will-change: opacity;
   position: absolute;
   inset: var(--titlebar-height) 0 0 0;
   z-index: 30;
@@ -1906,6 +1908,10 @@
   overflow: hidden;
   /* Only a transform moves it: its size, and the terminal's, stay final throughout */
   transform-origin: 0 0;
+  /* Always on its own compositing layer. In WebKit (the app's web view) a card's masked text (the
+     fade at the bottom of its current work) is a composited layer of its own; once the panel had
+     stopped moving it lost its layer, and WebKit then sometimes drew that card text over it */
+  will-change: transform;
   transition: transform 200ms var(--rex-ease-out), opacity 200ms var(--rex-ease-out);
 }
 
