@@ -370,8 +370,8 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
   const shellRef = useRef<HTMLDivElement>(null);
   const [expandedId, setExpandedId] = usePluginState<string | null>(PLUGIN_ID, 'expandedSession', null);
   // The panel keeps its final size from the first frame (the terminal inside fits once, never per
-  // frame); only a transform takes it from the card's rect and back (FLIP), and its content shows once
-  // it stands still. `enter` and `leave` are the moving phases.
+  // frame); only a transform takes it from the card's rect and back (FLIP), its content moving with it.
+  // `enter` and `leave` are the moving phases.
   const panelRef = useRef<HTMLDivElement>(null);
   const [expandFrom, setExpandFrom] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
   const [expandPhase, setExpandPhase] = useState<'enter' | 'open' | 'leave'>('open');
@@ -462,18 +462,20 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
       }
       el.style.transition = 'none';
       el.style.transform = toCard(expandFrom);
+      el.style.opacity = '0.6';
       void el.offsetWidth; // the start frame is laid out before the transition begins
       el.style.transition = '';
       el.style.transform = '';
+      el.style.opacity = '';
       const timer = setTimeout(() => setExpandPhase('open'), EXPAND_ENTER_MS);
       return () => clearTimeout(timer);
     }
     if (expandPhase === 'leave') {
       el.style.transform = expandFrom ? toCard(expandFrom) : 'scale(0.96)';
-      const timer = setTimeout(() => {
-        setExpandedId(null);
-        setExpandPhase('open');
-      }, EXPAND_LEAVE_MS);
+      // Only the panel goes: its phase stays `leave` until the next open sets it. Setting it back to
+      // `open` here could render one frame of the full panel before it unmounts (the id lives in the
+      // host's store, the phase in React state), which showed as a blink on close
+      const timer = setTimeout(() => setExpandedId(null), EXPAND_LEAVE_MS);
       return () => clearTimeout(timer);
     }
     el.style.transform = '';

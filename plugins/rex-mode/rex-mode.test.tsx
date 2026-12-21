@@ -819,9 +819,20 @@ describe('rex-mode plugin', () => {
     await settle(200);
     expect(expanded()).toBe(panel);
 
+    // Once it starts to leave it never shows open again before it is gone (that frame was a blink)
+    const seen: string[] = [];
+    const watch = new MutationObserver(() => {
+      const p = expanded();
+      seen.push(p ? p.className : 'gone');
+    });
+    watch.observe(host, { subtree: true, childList: true, attributes: true, attributeFilter: ['class'] });
     await clickButton('.rex-expand button[aria-label="Close (Esc)"]');
     await settle(200);
+    watch.disconnect();
     expect(expanded()).toBeNull();
+    const left = seen.findIndex((c) => c.includes('leave'));
+    expect(left).toBeGreaterThanOrEqual(0);
+    expect(seen.slice(left).some((c) => c.includes(' open'))).toBe(false);
   });
 
   it('plays a short close transition, and a window opened again while closing stays', async () => {
