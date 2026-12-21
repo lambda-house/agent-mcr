@@ -21,6 +21,7 @@ import {
   Search,
   Settings,
   StickyNote,
+  X,
   Sun,
 } from 'lucide-react';
 import { Button } from '@lambda-house/ui';
@@ -91,8 +92,10 @@ import {
   SCOPED_VIEWS,
   addWindow,
   arrangeWindows,
+  beginClose,
   closeWindow,
   closeWindowsForSession,
+  finishClose,
   focusWindow,
   initialCanvas,
   pruneWindows,
@@ -109,6 +112,8 @@ import { SessionFigures, stateMark } from './liveRow';
 
 const PINNED_KEY = 'agent-mcr-simple-folders';
 const PLUGIN_ID = 'rex-mode';
+/** How long a window's closing transition runs before it is removed (matches rex-mode.css) */
+const WINDOW_CLOSE_MS = 120;
 
 function readPinned(): string[] {
   try {
@@ -324,9 +329,9 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
   }, [live, hostedById, setCanvas]);
 
   const focusedWin = useMemo(() => {
-    const exact = canvas.windows.find((w) => w.id === canvas.focusedId);
+    const exact = canvas.windows.find((w) => w.id === canvas.focusedId && !w.closing);
     if (exact) return exact;
-    return [...canvas.windows].sort((a, b) => b.z - a.z)[0] ?? null;
+    return [...canvas.windows].filter((w) => !w.closing).sort((a, b) => b.z - a.z)[0] ?? null;
   }, [canvas.windows, canvas.focusedId]);
 
   const topSessionWindow = useMemo(() => {
@@ -394,6 +399,22 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     return { x: c.left - s.left, y: c.top - s.top, w: c.width, h: c.height };
   };
   const reducedMotion = () => typeof window !== 'undefined' && !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
+  /** Closing a window, from any path: a short transition out, then the grid has the focus again. */
+  const closeWin = useCallback(
+    (id: string) => {
+      if (reducedMotion()) {
+        setCanvas((prev) => closeWindow(prev, id));
+      } else {
+        setCanvas((prev) => beginClose(prev, id));
+        setTimeout(() => setCanvas((prev) => finishClose(prev, id)), WINDOW_CLOSE_MS);
+      }
+      requestAnimationFrame(() =>
+        shellRef.current?.querySelector<HTMLElement>('.rex-canvas-base .rex-grid')?.focus({ preventScroll: true }),
+      );
+    },
+    [setCanvas],
+  );
 
   const expandSession = useCallback(
     (id: string) => {
@@ -765,7 +786,38 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
       run: () => void openSupervisor(),
     });
 
-    // 6. Application
+    // 6. Open windows, to close from here
+    const label = (id: string) => {
+      const h = hostedById.get(id);
+      return h ? liveSessionLabel(h, sessionTitles) : 'Session';
+    };
+    const titleOf = (w: CanvasWindow) =>
+      w.content.kind === 'session'
+        ? label(w.content.sessionId)
+        : w.content.sessionId
+          ? `${viewTitle(w.content.view)} · ${label(w.content.sessionId)}`
+          : viewTitle(w.content.view);
+    const open = canvas.windows.filter((w) => !w.closing);
+    for (const w of open) {
+      items.push({
+        id: `close:${w.id}`,
+        group: 'Windows',
+        label: `Close ${titleOf(w)}`,
+        icon: <X size={13} />,
+        run: () => closeWin(w.id),
+      });
+    }
+    if (open.length > 1) {
+      items.push({
+        id: 'close:all',
+        group: 'Windows',
+        label: 'Close All Windows',
+        icon: <X size={13} />,
+        run: () => open.forEach((w) => closeWin(w.id)),
+      });
+    }
+
+    // 7. Application
     items.push(
       {
         id: 'app:settings',
@@ -820,6 +872,9 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
 
     return items;
   }, [
+    canvas.windows,
+    closeWin,
+    hostedById,
     hosted,
     activeSessions,
     sessionTitles,
@@ -898,8 +953,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         openView('changes', focusedSession.id);
       } else if (!e.shiftKey && key === 'w' && focusedWin) {
         claim();
-        const id = focusedWin.id;
-        setCanvas((prev) => closeWindow(prev, id));
+        closeWin(focusedWin.id);
       } else if (!e.shiftKey && key >= '1' && key <= '9') {
         const win = canvas.windows[Number(key) - 1];
         if (win) {
@@ -921,7 +975,25 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     focusedWin,
     canvas.windows,
     setCanvas,
+    closeWin,
   ]);
+
+  // Esc closes the window that has the focus, unless something inside it uses Esc: the terminal (an
+  // agent's interrupt), a field, or a dialog or menu that handled it first
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented || paletteOpen || expandedId) return;
+      const target = e.target as Element | null;
+      const win = target?.closest?.('.rex-window');
+      if (!win || target!.closest('.rex-window-terminal, input, textarea, select, [contenteditable="true"], [role="dialog"], [role="menu"]')) return;
+      const id = win.getAttribute('data-window-id');
+      if (!id) return;
+      e.preventDefault();
+      closeWin(id);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [paletteOpen, expandedId, closeWin]);
 
   const renderOverlayBody = (view: Exclude<CanvasView, 'changes' | 'documents' | 'profile'>) => {
     if (view === 'history') {
@@ -1220,6 +1292,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         empty={gridSessions.length > 0 ? undefined : emptyState}
         fitRequest={fitRequest}
         onSize={handleCanvasSize}
+        onClose={closeWin}
         base={<SpatialGrid sessions={gridSessions} onOpen={expandSession} />}
       />
 

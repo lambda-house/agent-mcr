@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { readFileSync } from 'node:fs';
-import { act, useEffect, useState } from 'react';
+import React, { act, useEffect, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { LaunchPermissionsBadge } from './liveRow';
@@ -9,6 +9,11 @@ import { pluginRegistry, harnessApi, type HarnessStatus, type Hosted } from '@ag
 import SimpleWorkspace from './SimpleWorkspace';
 import { plugin } from './index';
 import { flattenActiveSessions } from './projects';
+
+vi.mock('@lambda-house/journal', async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  JournalView: () => <div data-testid="journal-view">Past sessions</div>,
+}));
 
 vi.mock('@agent-mcr/host', async (importOriginal) => ({
   ...(await importOriginal<object>()),
@@ -25,6 +30,12 @@ vi.mock('@agent-mcr/host', async (importOriginal) => ({
   DocumentsPane: ({ folder }: { folder: string }) => <div data-testid="documents-pane">{folder}</div>,
   SessionProfile: ({ session }: { session: Hosted }) => <div data-testid="profile-pane">{session.id}</div>,
   AppCountersList: () => <div data-testid="all-stats-view">Stats</div>,
+  PanesView: ({ view }: { view: string }) => <div data-testid={`panes-${view}`}>{view}</div>,
+  FeatureGate: ({ children }: { children: React.ReactNode }) => <>{children}</>,
+  boardPanes: ['board-reports', 'board-notes', 'board-work'].map((type) => ({
+    type,
+    render: () => <div data-testid={`view-${type}`}>{type}</div>,
+  })),
   // The real hook polls the host's own harnessApi, which this mock replaces: read the mock instead
   useHostedSessions: () => {
     const [list, setList] = useState<Hosted[] | null>(null);
@@ -129,8 +140,21 @@ const clickButton = async (selector: string) => {
   await flush();
 };
 
+const setReducedMotion = (reduce: boolean) =>
+  Object.defineProperty(window, 'matchMedia', {
+    configurable: true,
+    value: (query: string) => ({
+      matches: reduce && query.includes('reduce'),
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }),
+  });
+
 beforeEach(() => {
   vi.resetAllMocks();
+  // Most tests check what windows do, not how they move: transitions are off unless a test turns them on
+  setReducedMotion(true);
   localStorage.clear();
   pluginRegistry.register(plugin);
   vi.mocked(harnessApi.status).mockResolvedValue(makeStatus());
@@ -515,6 +539,83 @@ describe('rex-mode plugin', () => {
     await flush();
     expect(windowIds()).toHaveLength(5);
     expect(focusedWindow()?.querySelector('[data-testid="changes-pane"]')).not.toBeNull();
+  });
+
+  it('opens every app view in its own window and closes each by its button, Esc or the Control Panel', async () => {
+    pluginRegistry.setEnabled(plugin.id, true);
+    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await flush();
+    await openWindow('Fix auth');
+    const grid = host.querySelector<HTMLElement>('.rex-canvas-base .rex-grid')!;
+
+    const views: Array<[string, string]> = [
+      ['Changes (Git diff)', 'changes-pane'],
+      ['Memory & Agent Documents', 'documents-pane'],
+      ['Profile & Usage', 'profile-pane'],
+      ['Past Sessions (Session Inspector)', 'journal-view'],
+      ['Integrations (Slack)', 'panes-slack'],
+      ['Reports', 'view-board-reports'],
+      ['Bulletin Board (Notes)', 'view-board-notes'],
+      ['Work', 'view-board-work'],
+      ['All Session Stats', 'all-stats-view'],
+    ];
+    const closers = ['button', 'escape', 'palette'] as const;
+    for (const [i, [label, pane]] of views.entries()) {
+      for (const round of [0, 1]) {
+        // Opened twice: the second time shows that the first close left nothing behind
+        await openWindow(label);
+        const win = windowOf(host.querySelector(`[data-testid="${pane}"]`));
+        expect(win, `${label} opens in a window`).not.toBeNull();
+        expect(win!.getAttribute('data-window-kind')).toBe('view');
+        expect(win!.querySelector('.rex-window-body')!.firstElementChild).not.toBeNull();
+        const how = closers[(i + round) % closers.length];
+        if (how === 'button') {
+          await act(async () => win!.querySelector<HTMLButtonElement>('button[aria-label^="Close "]')!.click());
+        } else if (how === 'escape') {
+          await act(async () =>
+            win!.querySelector('.rex-window-body')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })),
+          );
+        } else {
+          const title = win!.getAttribute('aria-label')!;
+          await openPalette();
+          await chooseFromPalette(`Close ${title}`);
+        }
+        await flush();
+        await settle(20);
+        expect(host.querySelector(`[data-testid="${pane}"]`), `${label} closed by ${how}`).toBeNull();
+        expect(windowIds()).toHaveLength(1);
+        expect(document.activeElement).toBe(grid);
+      }
+    }
+
+    // Esc in a terminal is the agent's: its window stays
+    const terminal = host.querySelector('[data-testid="terminal-pane"]')!;
+    await act(async () => terminal.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+    expect(terminalIds()).toEqual(['sess-1']);
+  });
+
+  it('plays a short close transition, and a window opened again while closing stays', async () => {
+    setReducedMotion(false);
+    pluginRegistry.setEnabled(plugin.id, true);
+    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await flush();
+    await openWindow('All Session Stats');
+    const win = windowOf(host.querySelector('[data-testid="all-stats-view"]'))!;
+    expect(win.classList.contains('rex-window-new')).toBe(true);
+
+    await act(async () => win.querySelector<HTMLButtonElement>('button[aria-label^="Close "]')!.click());
+    expect(win.classList.contains('closing')).toBe(true);
+    await settle(160);
+    expect(host.querySelector('[data-testid="all-stats-view"]')).toBeNull();
+
+    await openWindow('All Session Stats');
+    const again = windowOf(host.querySelector('[data-testid="all-stats-view"]'))!;
+    await act(async () => again.querySelector<HTMLButtonElement>('button[aria-label^="Close "]')!.click());
+    await openWindow('All Session Stats');
+    await settle(160);
+    const kept = windowOf(host.querySelector('[data-testid="all-stats-view"]'));
+    expect(kept).toBe(again);
+    expect(kept!.classList.contains('closing')).toBe(false);
   });
 
   it('keeps canvas windows, focus, window bounds, viewport and the grid across a hot swap', async () => {

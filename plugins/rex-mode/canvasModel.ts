@@ -35,6 +35,8 @@ export interface CanvasWindow {
   w: number;
   h: number;
   z: number;
+  /** Playing its closing transition: drawn, not interactive, removed by `finishClose` */
+  closing?: boolean;
 }
 
 export interface CanvasViewport {
@@ -193,6 +195,11 @@ export function addWindow(
 ): CanvasState {
   const key = contentKey(content);
   const existing = state.windows.find((w) => contentKey(w.content) === key);
+  if (existing?.closing) {
+    // Opened again while it was closing: it stays, and is the window in front
+    const reopened = { ...state, windows: state.windows.map((w) => (w.id === existing.id ? { ...w, closing: false } : w)) };
+    return focusWindow({ ...reopened, focusedId: null }, existing.id);
+  }
   if (existing) return focusWindow(state, existing.id);
   const size = defaultWindowSize(content);
   const { x, y } = anchor
@@ -246,8 +253,8 @@ function refocusAfterRemoval(
   windows: CanvasWindow[],
 ): CanvasState {
   let focusedId = previous.focusedId;
-  if (!windows.some((w) => w.id === focusedId)) {
-    const top = windows.reduce<CanvasWindow | undefined>(
+  if (!windows.some((w) => w.id === focusedId && !w.closing)) {
+    const top = windows.filter((w) => !w.closing).reduce<CanvasWindow | undefined>(
       (best, w) => (!best || w.z > best.z ? w : best),
       undefined,
     );
@@ -262,6 +269,21 @@ export function closeWindow(state: CanvasState, id: string): CanvasState {
     state,
     state.windows.filter((w) => w.id !== id),
   );
+}
+
+/** Starts a window's closing transition; focus moves to the window behind it. */
+export function beginClose(state: CanvasState, id: string): CanvasState {
+  const win = state.windows.find((w) => w.id === id);
+  if (!win || win.closing) return state;
+  return refocusAfterRemoval(
+    state,
+    state.windows.map((w) => (w.id === id ? { ...w, closing: true } : w)),
+  );
+}
+
+/** Removes a window whose closing transition ended, unless it was opened again meanwhile. */
+export function finishClose(state: CanvasState, id: string): CanvasState {
+  return state.windows.some((w) => w.id === id && w.closing) ? closeWindow(state, id) : state;
 }
 
 export function closeWindowsForSession(state: CanvasState, sessionId: string): CanvasState {

@@ -40,6 +40,30 @@ export interface RexCanvasProps {
    * empty canvas: the canvas no longer pans then, and windows keep their own drag and resize.
    */
   base?: React.ReactNode;
+  /** Closes a window (with its transition); without it the close button removes the window at once */
+  onClose?: (id: string) => void;
+}
+
+/** A view that throws stays inside its window: the shell, the grid and other windows keep working. */
+class WindowBoundary extends React.Component<{ children: React.ReactNode }, { error: Error | null }> {
+  state: { error: Error | null } = { error: null };
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+  componentDidCatch(error: Error) {
+    console.error('[rex-mode] a window failed to render', error);
+  }
+  render() {
+    if (!this.state.error) return this.props.children;
+    return (
+      <div className="rex-window-missing" role="alert">
+        <p>This view failed to show: {this.state.error.message || String(this.state.error)}</p>
+        <button type="button" className="rex-launch-btn" onClick={() => this.setState({ error: null })}>
+          Try again
+        </button>
+      </div>
+    );
+  }
 }
 
 function capturePointer(el: Element, pointerId: number) {
@@ -60,6 +84,9 @@ function releasePointer(el: Element, pointerId: number) {
 
 interface WindowFrameProps {
   win: CanvasWindow;
+  /** Opened after the canvas mounted: plays the opening transition (a hot swap does not replay it) */
+  fresh: boolean;
+  onClose: (id: string) => void;
   focused: boolean;
   zoom: number;
   chrome: CanvasWindowChrome;
@@ -67,7 +94,7 @@ interface WindowFrameProps {
   onState: (update: (prev: CanvasState) => CanvasState) => void;
 }
 
-function CanvasWindowFrame({ win, focused, zoom, chrome, renderBody, onState }: WindowFrameProps) {
+function CanvasWindowFrame({ win, fresh, onClose, focused, zoom, chrome, renderBody, onState }: WindowFrameProps) {
   const drag = useRef<{
     pointerId: number;
     startX: number;
@@ -95,6 +122,8 @@ function CanvasWindowFrame({ win, focused, zoom, chrome, renderBody, onState }: 
     if (target.closest('button, input, textarea, select, a, [data-no-window-drag]')) return;
     e.preventDefault();
     e.stopPropagation();
+    // The frame takes focus, so Esc and Cmd+W act on this window
+    (e.currentTarget.closest('.rex-window') as HTMLElement | null)?.focus({ preventScroll: true });
     drag.current = {
       pointerId: e.pointerId,
       startX: e.clientX,
@@ -158,7 +187,8 @@ function CanvasWindowFrame({ win, focused, zoom, chrome, renderBody, onState }: 
 
   return (
     <div
-      className={`rex-window${focused ? ' focused' : ''}${win.content.kind === 'session' ? ' rex-window-session' : ' rex-window-view'}`}
+      className={`rex-window${focused ? ' focused' : ''}${win.content.kind === 'session' ? ' rex-window-session' : ' rex-window-view'}${fresh ? ' rex-window-new' : ''}${win.closing ? ' closing' : ''}`}
+      tabIndex={-1}
       role="group"
       aria-label={chrome.title}
       data-window-id={win.id}
@@ -183,14 +213,16 @@ function CanvasWindowFrame({ win, focused, zoom, chrome, renderBody, onState }: 
             title="Close window"
             onClick={(e) => {
               e.stopPropagation();
-              onState((prev) => closeWindow(prev, win.id));
+              onClose(win.id);
             }}
           >
             <X size={12} />
           </button>
         </span>
       </div>
-      <div className="rex-window-body">{renderBody(win, focused)}</div>
+      <div className="rex-window-body">
+        <WindowBoundary>{renderBody(win, focused)}</WindowBoundary>
+      </div>
       <div
         className="rex-window-resize"
         title="Resize window"
@@ -215,7 +247,18 @@ export default function RexCanvas({
   extrasBounds,
   onSize,
   base,
+  onClose,
 }: RexCanvasProps) {
+  // Windows already there at mount (a hot swap) do not play the opening transition again
+  const initialIds = useRef(new Set(state.windows.map((w) => w.id)));
+  const close = useCallback(
+    (id: string) => (onClose ? onClose(id) : onState((prev) => closeWindow(prev, id))),
+    [onClose, onState],
+  );
+  // A window left mid-close by a hot swap has lost its timer: finish it now
+  useEffect(() => {
+    onState((prev) => prev.windows.filter((w) => w.closing).reduce((next, w) => closeWindow(next, w.id), prev));
+  }, [onState]);
   const surfaceRef = useRef<HTMLDivElement>(null);
   const [panning, setPanning] = useState(false);
   const pan = useRef<{
@@ -378,6 +421,8 @@ export default function RexCanvas({
             <CanvasWindowFrame
               key={win.id}
               win={win}
+              fresh={!initialIds.current.has(win.id)}
+              onClose={close}
               focused={state.focusedId === win.id}
               zoom={zoom}
               chrome={winChrome}
