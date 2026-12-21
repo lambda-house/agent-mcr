@@ -56,7 +56,7 @@ function RexModeShell({ children }: { children: ReactNode }) {
 export const plugin = createPlugin({
   id: 'rex-mode',
   name: 'Simple Mode (Rex)',
-  version: '1.0.0',
+  version: '1.1.0',
   description:
     'Full-window canvas workspace where sessions, terminals, and app views open as movable windows (with a Control Panel). Enable this plugin to use Simple Mode; disable it to return to the full Workbench UI.',
   defaultDisabled: true,
