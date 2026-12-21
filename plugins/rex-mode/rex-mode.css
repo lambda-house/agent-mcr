@@ -2566,10 +2566,9 @@
 
 /* The button at the end of a card's result that opens it in full */
 .rex-peek-btn {
-  align-self: flex-end;
+  align-self: flex-start;
   flex: none;
   width: fit-content;
-  margin-left: auto;
   display: flex;
   align-items: center;
   gap: 4px;
