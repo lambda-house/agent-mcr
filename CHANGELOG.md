@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## Agent MCR 202612.21.1 (2026-12-21)
+
+- Claude Code sessions again use Claude’s standard built-in tools unless a role specifies a tool list.
+
 ## Agent MCR 202612.20.1 (2026-12-20)
 
 - With Experimental Agent Units enabled and Git installed, use **+** in Live to start a Local unit in any session folder. The lead asks for the task. Use **Unit runs** to check the folder or recover damaged history.
