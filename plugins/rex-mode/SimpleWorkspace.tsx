@@ -368,13 +368,26 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
   // A session opened from the grid grows out of its card into a large panel centred over the grid, as
   // in the Spatial Grid design; Esc (outside the terminal), the backdrop or Close shrink it back.
   const shellRef = useRef<HTMLDivElement>(null);
-  const [expandedId, setExpandedId] = usePluginState<string | null>(PLUGIN_ID, 'expandedSession', null);
+  // Which agent is open, how it moves and from where are one state, set in one update: as separate
+  // stores (the id in the host's, the phase in React's) a click could paint one frame of the full
+  // panel before it jumped to its card and grew, a blink. The host keeps the id for a hot swap.
+  const [storedExpanded, setStoredExpanded] = usePluginState<string | null>(PLUGIN_ID, 'expandedSession', null);
+  type ExpandFrom = { x: number; y: number; w: number; h: number } | null;
+  const [expand, setExpand] = useState<{ id: string | null; phase: 'enter' | 'open' | 'leave'; from: ExpandFrom }>(() => ({
+    id: storedExpanded,
+    phase: 'open',
+    from: null,
+  }));
+  const expandedId = expand.id;
+  const expandPhase = expand.phase;
+  const expandFrom = expand.from;
+  const setExpandedId = useCallback((id: string | null) => setExpand((e) => (e.id === id ? e : { ...e, id })), []);
+  const setExpandPhase = useCallback((phase: 'enter' | 'open' | 'leave') => setExpand((e) => (e.phase === phase ? e : { ...e, phase })), []);
+  useEffect(() => setStoredExpanded(expand.id), [expand.id, setStoredExpanded]);
   // The panel keeps its final size from the first frame (the terminal inside fits once, never per
   // frame); only a transform takes it from the card's rect and back (FLIP), its content moving with it.
   // `enter` and `leave` are the moving phases.
   const panelRef = useRef<HTMLDivElement>(null);
-  const [expandFrom, setExpandFrom] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
-  const [expandPhase, setExpandPhase] = useState<'enter' | 'open' | 'leave'>('open');
   // A view shown beside the terminal in the panel, for the agent it was opened on
   const [expandSide, setExpandSide] = useState<{ id: string; view: CanvasView } | null>(null);
   const cardRect = (id: string) => {
@@ -418,9 +431,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         setExpandPhase('open');
       } else {
         const from = reducedMotion() ? null : cardRect(id);
-        setExpandFrom(from);
-        setExpandPhase(from ? 'enter' : 'open');
-        setExpandedId(id);
+        setExpand({ id, phase: from ? 'enter' : 'open', from });
       }
       // Opening is not answering: only a mark that asks nothing (a notification) is taken as seen
       // here. A prompt or a needs_human ask stays until it is answered or the agent moves on.
@@ -436,13 +447,11 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     (animate = true) => {
       if (!expandedId) return;
       if (!animate || reducedMotion()) {
-        setExpandedId(null);
-        setExpandPhase('open');
+        setExpand({ id: null, phase: 'open', from: null });
         return;
       }
       // Back to where its card is now (the grid may have been panned meanwhile)
-      setExpandFrom(cardRect(expandedId));
-      setExpandPhase('leave');
+      setExpand({ id: expandedId, phase: 'leave', from: cardRect(expandedId) });
     },
     [expandedId, setExpandedId],
   );

@@ -82,6 +82,8 @@
 }
 
 .rex-window-strip {
+  /* The header chip drops its least needed parts when the strip is narrow (see .rex-chip) */
+  container-type: inline-size;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -2220,8 +2222,32 @@
 
 .rex-chip-bar {
   flex: 0 0 40px;
+  width: 40px;
+  min-width: 40px;
   height: 4px;
   background: var(--line);
+}
+
+/* Less room in the strip: the chip gives up parts, least needed first, rather than crowding its
+   figures and icons onto each other */
+@container (max-width: 860px) {
+  .rex-chip-part:is(.cache, .compactions) {
+    display: none;
+  }
+}
+
+@container (max-width: 720px) {
+  .rex-chip-part.cost,
+  .rex-chip-part.ctx .rex-chip-faint,
+  .rex-chip-part.ctx .rex-chip-label {
+    display: none;
+  }
+}
+
+@container (max-width: 560px) {
+  .rex-chip {
+    display: none;
+  }
 }
 
 .rex-chip-faint {

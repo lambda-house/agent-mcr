@@ -415,7 +415,7 @@ export function HeaderFigures({ m }: { m: SessionMetrics }) {
   const parts: ReactNode[] = [];
   if (m.used !== null) {
     parts.push(
-      <span key="ctx" className="rex-chip-part">
+      <span key="ctx" className="rex-chip-part ctx">
         <span className="rex-chip-label">ctx</span>
         <span className={`rex-chip-bar${m.pct !== null && m.pct >= 80 ? ' high' : ''}`}>
           <span style={{ width: `${m.pct ?? 0}%` }} />
@@ -426,14 +426,14 @@ export function HeaderFigures({ m }: { m: SessionMetrics }) {
     );
   }
   parts.push(
-    <span key="time" className="rex-chip-part" title="Running for">
+    <span key="time" className="rex-chip-part time" title="Running for">
       <Timer size={11} />
       <strong>{m.time}</strong>
     </span>,
   );
   if (m.cost !== null) {
     parts.push(
-      <span key="cost" className="rex-chip-part" title="Estimated cost">
+      <span key="cost" className="rex-chip-part cost" title="Estimated cost">
         <Coins size={11} />
         <strong>${m.cost.toFixed(2)}</strong>
       </span>,
@@ -441,7 +441,7 @@ export function HeaderFigures({ m }: { m: SessionMetrics }) {
   }
   if (m.cache) {
     parts.push(
-      <span key="cache" className={`rex-chip-part${m.cache.warm ? ' ember' : ''}`} title="Prompt cache">
+      <span key="cache" className={`rex-chip-part cache${m.cache.warm ? ' ember' : ''}`} title="Prompt cache">
         <Flame size={11} />
         <strong>{m.cache.text}</strong>
         {m.cache.warm && <span className="rex-chip-faint">cache</span>}
@@ -450,7 +450,7 @@ export function HeaderFigures({ m }: { m: SessionMetrics }) {
   }
   if (m.compactions > 0) {
     parts.push(
-      <span key="compact" className="rex-chip-part" title="Compactions">
+      <span key="compact" className="rex-chip-part compactions" title="Compactions">
         <RefreshCw size={11} />
         <strong>{m.compactions}</strong>
       </span>,
