@@ -796,7 +796,7 @@
   gap: 0 2px;
   box-sizing: border-box;
   padding: 5px 0 4px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--rex-line-soft);
   border-radius: 10px;
   background: var(--surface-1);
   color: var(--text);
@@ -915,6 +915,8 @@
 }
 
 .rex-grid {
+  /* Default cards, frames and tiles get a quieter border than the app's lines */
+  --rex-line-soft: color-mix(in srgb, var(--text) 7%, transparent);
   position: relative;
   flex: 1;
   min-width: 0;
@@ -967,7 +969,7 @@
 /* Project frames: a dashed outline round a project's cards, its name on a handle above */
 .rex-grid-frame {
   box-sizing: border-box;
-  border: 1px dashed var(--line);
+  border: 1px dashed var(--rex-line-soft);
   border-radius: calc(var(--r-lg) * 1.5);
   background: color-mix(in srgb, var(--surface-1) 45%, transparent);
   transition: transform var(--dur-fast) var(--ease-standard), width var(--dur-fast) var(--ease-standard),
@@ -1020,21 +1022,27 @@
   height: 18px;
 }
 
-/* A collapsed project: one tile with its sessions as dots */
+/* A collapsed project, its short version: name on top; its agents' marks, counts and either who needs
+   you or what it cost below */
 .rex-grid-tile {
   display: flex;
-  align-items: center;
-  gap: 7px;
+  flex-direction: column;
+  justify-content: center;
+  gap: 5px;
   box-sizing: border-box;
-  padding: 0 6px 0 12px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
+  padding: 0 8px 0 12px;
+  border: 1px solid var(--rex-line-soft);
+  border-radius: calc(var(--r-lg) * 1.5);
   background: var(--surface-1);
   color: var(--text-muted);
-  font-size: var(--fs-12);
+  font-size: var(--fs-11);
   cursor: grab;
   box-shadow: var(--shadow-sm);
   transition: transform var(--dur-fast) var(--ease-standard), opacity var(--dur-fast) var(--ease-standard);
+}
+
+.rex-grid-tile.needs-you {
+  border-color: color-mix(in srgb, var(--warn) 70%, transparent);
 }
 
 .rex-grid-tile:hover,
@@ -1055,6 +1063,20 @@
   transition: none;
 }
 
+.rex-grid-tile-head,
+.rex-grid-tile-facts {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.rex-grid-tile-head .rex-window-btn {
+  margin-left: auto;
+  width: 18px;
+  height: 18px;
+}
+
 .rex-grid-tile-name {
   flex: 0 1 auto;
   min-width: 0;
@@ -1062,20 +1084,41 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--text);
-  font-weight: 500;
+  font-size: var(--fs-12);
+  font-weight: 600;
+}
+
+.rex-grid-tile-marks {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.rex-grid-tile-working,
+.rex-grid-tile-needs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.rex-grid-tile-spacer {
+  flex: 1;
 }
 
 .rex-grid-tile-needs {
-  flex-shrink: 0;
+  padding: 1px 7px;
+  border: 1px solid color-mix(in srgb, var(--warn) 70%, transparent);
+  border-radius: 9px;
   color: var(--warn);
-  font-size: var(--fs-11);
+  font-weight: 600;
 }
 
-.rex-grid-tile-dots {
-  display: inline-flex;
-  gap: 4px;
-  margin-left: auto;
+.rex-grid-tile-cost {
   flex-shrink: 0;
+  color: var(--text-faint);
 }
 
 /* Cards: the Live row inside a fixed cell span */
@@ -1115,10 +1158,15 @@
   flex: 0 0 100%;
   min-width: 0;
   box-sizing: border-box;
-  padding: 2px 10px 0;
+  padding: 0 10px;
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 2px;
+}
+
+/* A short card that needs you keeps an amber outline, as a short group does */
+.rex-grid .rex-grid-card.compact.needs-you {
+  border-color: color-mix(in srgb, var(--warn) 70%, transparent);
 }
 
 .rex-grid-compact-top {
@@ -1142,27 +1190,56 @@
   flex-shrink: 0;
 }
 
-.rex-grid-compact-sub {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  color: var(--text-muted);
-  font-size: var(--fs-11);
-}
-
-.rex-grid-compact-sub .rex-branch-tag {
-  flex: 0 1 auto;
-  max-width: 55%;
-  font-size: 10px;
-}
-
-.rex-grid-compact-status {
-  flex: 1 1 0;
+/* One line of what it does now: its question, its latest action, its result or its status */
+.rex-grid-compact-line {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  color: var(--text-muted);
+  font-size: var(--fs-11);
+}
+
+.rex-grid-compact-line.mono {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+.rex-grid-compact-line.asks {
+  color: var(--text);
+}
+
+.rex-short-figures {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  color: var(--text-muted);
+  font-size: 10.5px;
+}
+
+.rex-short-context {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.rex-short-context .rex-metrics-bar {
+  flex: 0 0 40px;
+  width: 40px;
+}
+
+.rex-short-branch {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+  margin-left: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-faint);
 }
 
 .rex-grid-subs {

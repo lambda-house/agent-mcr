@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, type default as React } from 'react';
 import { Check, CornerDownRight, ExternalLink, Folder, GitBranch, Maximize2, Minimize2, Network, X } from 'lucide-react';
 import { AgentMark, STATE_LABEL, hostedState, runningFor, sessionSummary, subagentActive, type Hosted } from '@agent-mcr/host';
 import type { Session } from '@lambda-house/journal';
-import { CardMetrics, RexHostedRow, asksOperator, rowIdle, sessionMetrics, stateMark } from './liveRow';
+import { CardMetrics, RexHostedRow, ShortFigures, asksOperator, rowIdle, sessionMetrics, stateMark } from './liveRow';
 import { samplePolyline, type Point, type PxRect, type RoutedEdge } from './gridGeometry';
 import type { LinkKind, MessageKind } from './gridModel';
 
@@ -92,14 +92,18 @@ export function ProjectTile({
 }: {
   name: string;
   rect: PxRect;
-  members: Hosted[];
+  members: GridSession[];
   selected: boolean;
   dimmed: boolean;
   dragging: boolean;
   onPointerDown: (e: React.PointerEvent) => void;
   onExpand: () => void;
 }) {
-  const waiting = members.filter(asksOperator).length;
+  const waiting = members.filter((m) => asksOperator(m.hosted)).length;
+  const working = members.filter((m) => hostedState(m.hosted) === 'working').length;
+  const now = Date.now();
+  const costs = members.map((m) => sessionMetrics(m.hosted, m.indexed, now).cost);
+  const cost = costs.some((c) => c !== null) ? costs.reduce<number>((sum, c) => sum + (c ?? 0), 0) : null;
   return (
     <div
       className={`rex-grid-tile${selected ? ' selected' : ''}${dimmed ? ' dimmed' : ''}${dragging ? ' dragging' : ''}${waiting ? ' needs-you' : ''}`}
@@ -108,24 +112,45 @@ export function ProjectTile({
       onPointerDown={onPointerDown}
       onDoubleClick={onExpand}
     >
-      <Folder size={13} aria-hidden="true" />
-      <span className="rex-grid-tile-name">{name}</span>
-      {waiting > 0 && <span className="rex-grid-tile-needs">{waiting} need you</span>}
-      <span className="rex-grid-tile-dots" aria-label={`${members.length} sessions`}>
-        {members.map((h) => (
-          <span key={h.id} className={`hs-dot ${hostedState(h)}`} title={STATE_LABEL[hostedState(h)]} />
-        ))}
+      <span className="rex-grid-tile-head">
+        <Folder size={12} aria-hidden="true" />
+        <span className="rex-grid-tile-name">{name}</span>
+        <button
+          type="button"
+          className="rex-window-btn"
+          aria-label={`Expand ${name}`}
+          title="Expand project"
+          onPointerDown={stop}
+          onClick={onExpand}
+        >
+          <Maximize2 size={11} />
+        </button>
       </span>
-      <button
-        type="button"
-        className="rex-window-btn"
-        aria-label={`Expand ${name}`}
-        title="Expand project"
-        onPointerDown={stop}
-        onClick={onExpand}
-      >
-        <Maximize2 size={11} />
-      </button>
+      <span className="rex-grid-tile-facts">
+        <span className="rex-grid-tile-marks" aria-hidden="true">
+          {members.slice(0, 6).map((m) => (
+            <AgentMark key={m.hosted.id} profile={m.hosted.harness?.profile || m.hosted.meta.profile || ''} size={11} />
+          ))}
+        </span>
+        <span>
+          {members.length} agent{members.length === 1 ? '' : 's'}
+        </span>
+        {working > 0 && (
+          <span className="rex-grid-tile-working">
+            <span className="hs-dot working" aria-hidden="true" />
+            {working} working
+          </span>
+        )}
+        <span className="rex-grid-tile-spacer" />
+        {waiting > 0 ? (
+          <span className="rex-grid-tile-needs">
+            <span className="hs-dot waiting" aria-hidden="true" />
+            {waiting} need you
+          </span>
+        ) : (
+          cost !== null && <span className="rex-grid-tile-cost">${cost.toFixed(2)}</span>
+        )}
+      </span>
     </div>
   );
 }
@@ -315,7 +340,7 @@ export function GridCard({
       role="button"
       tabIndex={0}
       aria-label={`${s.label}, ${mark.label}`}
-      title={`${s.label} · ${STATE_LABEL[state]}\n${h.cwd}\nDouble-click to open it`}
+      title={`${s.label} · ${STATE_LABEL[state]}\n${h.cwd}\nDouble-click to open it · S for a short or full card`}
       onPointerDown={(e) => onPointerDown(e, h.id)}
       onDoubleClick={() => onOpen(h.id)}
       onKeyDown={(e) => {
@@ -340,14 +365,10 @@ export function GridCard({
               <span className="hs-state-text">{mark.label}</span>
             </span>
           </span>
-          <small className="rex-grid-compact-sub">
-            {s.branch && (
-              <span className="rex-branch-tag" title={`Worktree / branch: ${s.branch}`}>
-                {s.branch}
-              </span>
-            )}
-            <span className="rex-grid-compact-status">{asks ? h.harness?.attention?.text : summary?.text}</span>
-          </small>
+          <span className={`rex-grid-compact-line${doing ? ' mono' : ''}${asks ? ' asks' : ''}`} title={doing ? doing.join('\n') : leadFull || undefined}>
+            {doing ? doing[0] : lead}
+          </span>
+          <ShortFigures m={sessionMetrics(h, s.indexed, now)} branch={s.branch} />
         </div>
       ) : (
         <div ref={innerRef} className="rex-grid-card-inner">
@@ -452,11 +473,11 @@ export function SelectionBar({
         onPointerDown={stop}
       >
         <span className="rex-grid-selbar-count">{count} selected</span>
-        <button type="button" onClick={() => onPack('compact')}>
-          Compact
+        <button type="button" title="Short cards (S)" onClick={() => onPack('compact')}>
+          Short
         </button>
-        <button type="button" onClick={() => onPack('expand')}>
-          Expand
+        <button type="button" title="Full cards (S)" onClick={() => onPack('expand')}>
+          Full
         </button>
         <button type="button" onClick={() => onPack('arrange')}>
           Arrange

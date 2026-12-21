@@ -153,4 +153,40 @@ describe('SpatialGrid', () => {
     await act(async () => root.render(<SpatialGrid sessions={sessions} onOpen={() => {}} />));
     expect(host.querySelectorAll('.rex-grid-card')).toHaveLength(2);
   });
+
+  it('turns cards short and back with S, and folds a project into a short group with its counts', async () => {
+    localStorage.clear();
+    clearPluginState('rex-mode');
+    const sessions = [
+      session('w1', '/w/a', 'Builder', { branch: 'feat/x' }),
+      session('w2', '/w/a', 'Asker', { state: 'waiting', attention: 'Allow Bash(ls)?' }),
+      session('w3', '/w/a', 'Writer'),
+    ];
+    await act(async () => root.render(<SpatialGrid sessions={sessions} onOpen={() => {}} />));
+    const grid = host.querySelector<HTMLElement>('.rex-grid')!;
+    const key = (k: string, meta = false) =>
+      act(async () => grid.dispatchEvent(new KeyboardEvent('keydown', { key: k, metaKey: meta, bubbles: true })));
+
+    await key('a', true);
+    await key('s');
+    const cards = [...host.querySelectorAll<HTMLElement>('.rex-grid-card')];
+    expect(cards.every((c) => c.classList.contains('compact'))).toBe(true);
+    // A short card: its name and state, one line of what it does now, short figures
+    const asker = host.querySelector<HTMLElement>('[data-session-id="w2"]')!;
+    expect(asker.querySelector('.rex-grid-compact-line')?.textContent).toBe('Allow Bash(ls)?');
+    expect(asker.classList.contains('needs-you')).toBe(true);
+    expect(host.querySelector('[data-session-id="w1"] .rex-short-figures')?.textContent).toContain('feat/x');
+
+    await key('s');
+    expect(host.querySelectorAll('.rex-grid-card.compact')).toHaveLength(0);
+
+    // Folded, the project is one short group: its agents, how many work, who needs you
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Collapse a"]')!.click());
+    const tile = host.querySelector<HTMLElement>('.rex-grid-tile')!;
+    expect(tile.classList.contains('needs-you')).toBe(true);
+    expect(tile.querySelector('.rex-grid-tile-name')?.textContent).toBe('a');
+    expect(tile.textContent).toContain('3 agents');
+    expect(tile.querySelector('.rex-grid-tile-working')?.textContent).toBe('2 working');
+    expect(tile.querySelector('.rex-grid-tile-needs')?.textContent).toBe('1 need you');
+  });
 });

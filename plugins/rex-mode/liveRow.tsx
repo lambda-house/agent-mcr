@@ -6,6 +6,7 @@ import {
   Flame,
   FolderLock,
   FolderPen,
+  GitBranch,
   Hourglass,
   Network,
   RefreshCw,
@@ -371,6 +372,31 @@ export function CardMetrics({ m }: { m: SessionMetrics }) {
           </span>
         )}
       </span>
+    </span>
+  );
+}
+
+/** A short card's figures: a small context bar with its percent, cost and time. */
+export function ShortFigures({ m, branch }: { m: SessionMetrics; branch?: string }) {
+  const high = m.pct !== null && m.pct >= 80;
+  return (
+    <span className="rex-short-figures" title={m.tooltip || undefined}>
+      {m.pct !== null && (
+        <span className="rex-short-context" title="Context">
+          <span className={`rex-metrics-bar${high ? ' high' : ''}`}>
+            <span style={{ width: `${m.pct}%` }} />
+          </span>
+          <span className={`rex-metrics-value${high ? ' high' : ''}`}>{m.pct}%</span>
+        </span>
+      )}
+      {m.cost !== null && <Figure icon={<Coins size={10} />} value={`$${m.cost.toFixed(2)}`} title="Estimated cost" />}
+      <Figure icon={<Timer size={10} />} value={m.time} title="Running for" />
+      {branch && (
+        <span className="rex-short-branch" title={`Worktree / branch: ${branch}`}>
+          <GitBranch size={10} aria-hidden="true" />
+          {branch}
+        </span>
+      )}
     </span>
   );
 }

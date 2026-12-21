@@ -829,6 +829,11 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
     } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'a') {
       e.preventDefault();
       setSelected(new Set(obstacles.filter((o) => !o.id.startsWith('proj:')).map((o) => o.id)));
+    } else if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === 's' && selected.size) {
+      // S: the selected cards become short cards, or full ones when all of them are short already
+      e.preventDefault();
+      const allShort = [...selected].every((id) => layout.cards[id] && isCompact(layout.cards[id]));
+      pack(allShort ? 'expand' : 'compact');
     } else if (e.key === '/') {
       e.preventDefault();
       setCommandOpen(true);
@@ -947,7 +952,7 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
               key={`tile-${id}`}
               name={p.name}
               rect={tile}
-              members={p.members.map((m) => m.hosted)}
+              members={p.members}
               selected={selectedProject === id}
               dimmed={!!hovered && !!related && !related.has(tileId(id))}
               dragging={!!moving?.has(tileId(id))}
