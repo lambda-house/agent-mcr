@@ -205,6 +205,57 @@ export function framesClash(nodes: GridNode[], rects: Obstacle[], projects: Read
   );
 }
 
+/** Each project's room on the grid: its open cards with the row above for its name, or its tile. */
+function projectBoxes(nodes: GridNode[], layout: GridLayout): Map<string, GridRect> {
+  const boxes = new Map<string, GridRect>();
+  for (const r of visibleObstacles(nodes, layout)) {
+    if (r.id.startsWith('proj:')) {
+      boxes.set(r.id.slice(5), r);
+      continue;
+    }
+    const project = nodes.find((n) => n.id === r.id)?.project;
+    if (!project) continue;
+    const b = boxes.get(project);
+    const minCol = Math.min(b?.col ?? r.col, r.col);
+    const minRow = Math.min(b ? b.row + 1 : r.row, r.row);
+    const maxCol = Math.max(b ? b.col + b.colSpan : r.col + r.colSpan, r.col + r.colSpan);
+    const maxRow = Math.max(b ? b.row + b.rowSpan : r.row + r.rowSpan, r.row + r.rowSpan);
+    boxes.set(project, { col: minCol, row: minRow - 1, colSpan: maxCol - minCol, rowSpan: maxRow - minRow + 1 });
+  }
+  return boxes;
+}
+
+/**
+ * After a group is dropped where others are: every group it lands on moves down until it is clear,
+ * and so on for the groups those land on. Only downwards, so it always ends.
+ */
+export function makeRoom(layout: GridLayout, nodes: GridNode[], project: string): GridLayout {
+  let cards = layout.cards;
+  let projects = layout.projects;
+  const settled = new Set([project]);
+  const queue = [project];
+  while (queue.length) {
+    const fixed = queue.shift()!;
+    const boxes = projectBoxes(nodes, { cards, projects });
+    const a = boxes.get(fixed);
+    if (!a) continue;
+    for (const [other, b] of boxes) {
+      if (settled.has(other) || !rectsOverlap(a, b)) continue;
+      const delta = a.row + a.rowSpan - b.row;
+      const place = projects[other];
+      if (place?.collapsed) {
+        projects = { ...projects, [other]: { ...place, row: place.row + delta } };
+      } else {
+        cards = { ...cards };
+        for (const n of nodes) if (n.project === other && cards[n.id]) cards[n.id] = { ...cards[n.id], row: cards[n.id].row + delta };
+      }
+      settled.add(other);
+      queue.push(other);
+    }
+  }
+  return cards === layout.cards && projects === layout.projects ? layout : { cards, projects };
+}
+
 const pairKey = (a: string, b: string) => (a < b ? `${a}|${b}` : `${b}|${a}`);
 
 /** Supervisor-to-executor lines, then a line between sessions that exchanged messages today. */

@@ -259,7 +259,12 @@ describe('SpatialGrid', () => {
     await act(async () => lead.dispatchEvent(new PointerEvent('pointerover', { bubbles: true })));
     expect(host.querySelector('.rex-peek')).toBeNull();
     await act(async () => {
-      await new Promise((r) => setTimeout(r, 450));
+      await new Promise((r) => setTimeout(r, 500));
+    });
+    // Not yet: it waits a second of rest
+    expect(host.querySelector('.rex-peek')).toBeNull();
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 600));
     });
     const peek = host.querySelector<HTMLElement>('.rex-peek')!;
     expect(peek.querySelector('.rex-md h4')?.textContent).toBe('Done');

@@ -541,7 +541,8 @@ export function ResultPeek({
       className={`rex-peek ${side}${warm ? ' warm' : ''}`}
       role="dialog"
       aria-label={`${s.label}: ${result ? 'result' : 'status'}`}
-      style={{ width: PEEK_WIDTH, transform: `translate(${x}px, ${rect.top}px)` }}
+      // Placed by left/top, not a transform: its grow-in scale then works round its own corner
+      style={{ width: PEEK_WIDTH, left: x, top: rect.top }}
       onPointerEnter={onPointerEnter}
       onPointerLeave={onPointerLeave}
       onPointerDown={stop}

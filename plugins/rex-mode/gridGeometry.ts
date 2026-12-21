@@ -191,7 +191,14 @@ export function packRects(
   return out;
 }
 
-/** Keeps the content in view: no panning past its edges, none at all when it fits. */
+/** How much of the content always stays in view, in px, however far it is panned */
+export const PAN_KEEP = 160;
+
+/**
+ * Keeps some of the content in view: it can be panned until only PAN_KEEP px of it show at an edge.
+ * It used to pin the content to its top left edge, so moving the top or left group (which moves that
+ * edge) shifted everything else on screen; a pan that already shows the content is now left alone.
+ */
 export function clampPan(pan: Point, bounds: Bounds, viewW: number, viewH: number): Point {
   const innerW = Math.max(160, viewW - GRID.PAD * 2);
   const innerH = Math.max(120, viewH - GRID.TOP - GRID.PAD);
@@ -199,9 +206,11 @@ export function clampPan(pan: Point, bounds: Bounds, viewW: number, viewH: numbe
   const right = bounds.maxCol * GRID.PITCH_X - GRID.GAP;
   const top = bounds.minRow * GRID.PITCH_Y;
   const bottom = bounds.maxRow * GRID.PITCH_Y - GRID.GAP;
+  const keepX = Math.min(PAN_KEEP, right - left);
+  const keepY = Math.min(PAN_KEEP, bottom - top);
   return {
-    x: right - left <= innerW + 0.5 ? -left : clamp(pan.x, innerW - right, -left),
-    y: bottom - top <= innerH + 0.5 ? -top : clamp(pan.y, innerH - bottom, -top),
+    x: clamp(pan.x, keepX - right, innerW - keepX - left),
+    y: clamp(pan.y, keepY - bottom, innerH - keepY - top),
   };
 }
 

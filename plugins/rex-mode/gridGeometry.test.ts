@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { Hosted } from '@agent-mcr/host';
 import {
   GRID,
+  PAN_KEEP,
   clampPan,
   findFreeCell,
   gridToPx,
@@ -14,7 +15,7 @@ import {
   type Obstacle,
   type PxRect,
 } from './gridGeometry';
-import { MAX_CARD_ROWS, fitRows, settleRows, framesClash, isCompact, placeNewCards, reportTraffic, sessionLinks, sessionTraffic, trafficSnapshot, visibleObstacles } from './gridModel';
+import { MAX_CARD_ROWS, fitRows, makeRoom, settleRows, framesClash, isCompact, placeNewCards, reportTraffic, sessionLinks, sessionTraffic, trafficSnapshot, visibleObstacles } from './gridModel';
 
 const card = (id: string, col: number, row: number, colSpan = 3, rowSpan = 2): Obstacle => ({ id, col, row, colSpan, rowSpan });
 const inside = (p: { x: number; y: number }, r: PxRect) =>
@@ -38,12 +39,15 @@ describe('grid geometry', () => {
     expect(packed).toEqual({ x: { col: 3, row: 0 }, y: { col: 3, row: 1 } });
   });
 
-  it('pins the pan to the content when it fits and limits it when it does not', () => {
+  it('leaves a pan that shows the content alone, and keeps some of the content in view', () => {
     const bounds = { minCol: 0, maxCol: 3, minRow: 0, maxRow: 2 };
-    expect(clampPan({ x: -500, y: 300 }, bounds, 1200, 800)).toEqual({ x: -0, y: -0 });
+    // Content that fits is not pinned to its top left any more: moving a group does not shift the rest
+    expect(clampPan({ x: 120, y: 60 }, bounds, 1200, 800)).toEqual({ x: 120, y: 60 });
     const wide = { minCol: 0, maxCol: 30, minRow: 0, maxRow: 2 };
-    expect(clampPan({ x: 100, y: 0 }, wide, 800, 800).x).toBe(-0);
-    expect(clampPan({ x: -99_999, y: 0 }, wide, 800, 800).x).toBe(800 - GRID.PAD * 2 - (30 * GRID.PITCH_X - GRID.GAP));
+    const right = 30 * GRID.PITCH_X - GRID.GAP;
+    // Panned far left: its right PAN_KEEP px stay in view; far right: its left PAN_KEEP px
+    expect(clampPan({ x: -99_999, y: 0 }, wide, 800, 800).x).toBe(PAN_KEEP - right);
+    expect(clampPan({ x: 99_999, y: 0 }, wide, 800, 800).x).toBe(800 - GRID.PAD * 2 - PAN_KEEP);
   });
 
   it('simplifies straight runs and samples along the length', () => {
@@ -190,5 +194,25 @@ describe('grid model', () => {
       { id: 'r0', session: 'ex', supervisor: 'sup', kind: 'done', text: 'old' },
     ];
     expect(reportTraffic(reports, new Set(['r0']), live)).toEqual([{ from: 'ex', to: 'sup', kind: 'done', text: 'Shipped the fix' }]);
+  });
+
+  it('makeRoom moves the groups a dropped group lands on down, and the ones they land on in turn', () => {
+    const nodes = [
+      { id: 'a', project: '/a' },
+      { id: 'b', project: '/b' },
+      { id: 'c', project: '/c' },
+    ];
+    const layout = {
+      // /a was dropped onto /b; /c sits right under /b
+      cards: { a: { col: 0, row: 1, colSpan: 3, rowSpan: 2 }, b: { col: 1, row: 2, colSpan: 3, rowSpan: 2 }, c: { col: 1, row: 5, colSpan: 3, rowSpan: 2 } },
+      projects: {},
+    };
+    const next = makeRoom(layout, nodes, '/a');
+    expect(next.cards.a).toEqual(layout.cards.a);
+    // /b's name row starts right under /a; /c then moves under /b
+    expect(next.cards.b.row).toBe(4);
+    expect(next.cards.c.row).toBe(7);
+    // Nothing to move: the same layout back
+    expect(makeRoom(next, nodes, '/a')).toBe(next);
   });
 });

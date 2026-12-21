@@ -1197,7 +1197,8 @@
   border-radius: calc(var(--r-lg) * 1.5);
   background: color-mix(in srgb, var(--surface-1) 45%, transparent);
   cursor: grab;
-  transition: transform var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard);
+  /* Groups that make room glide to their new place with their cards */
+  transition: transform 200ms var(--rex-ease-out), border-color var(--dur-fast) var(--ease-standard);
 }
 
 .rex-grid-frame.dragging {
@@ -1263,8 +1264,8 @@
   font-size: var(--fs-11);
   cursor: grab;
   box-shadow: var(--shadow-sm);
-  transition: transform var(--dur-fast) var(--ease-standard), opacity 180ms var(--rex-ease-out),
-    scale 180ms var(--rex-ease-out);
+  transition: transform 200ms var(--rex-ease-out), opacity 180ms var(--rex-ease-out),
+    translate 180ms var(--rex-ease-out);
 }
 
 .rex-grid-tile.needs-you {
@@ -1352,17 +1353,18 @@
   align-content: flex-start;
   left: 0;
   top: 0;
-  transition: transform var(--dur-fast) var(--ease-standard), opacity 180ms var(--rex-ease-out),
-    scale 180ms var(--rex-ease-out), background 0.12s ease, border-color 0.12s ease;
+  transition: transform 200ms var(--rex-ease-out), opacity 180ms var(--rex-ease-out),
+    translate 180ms var(--rex-ease-out), background 0.12s ease, border-color 0.12s ease;
 }
 
 /* A card or a short group that arrives (a new agent, a project unfolded or folded) fades and settles
-   in place instead of popping in; the individual scale property leaves the positioning transform alone */
+   in place instead of popping in. Not by scale: it composes with the positioning transform round the
+   grid's origin, so a card far from it flew in from the top left; a small translate does not */
 @starting-style {
   .rex-grid .rex-grid-card,
   .rex-grid-tile {
     opacity: 0;
-    scale: 0.97;
+    translate: 0 4px;
   }
 }
 
@@ -2339,7 +2341,10 @@
   }
 
   .rex-grid .rex-grid-card,
-  .rex-grid-tile,
+  .rex-grid-tile {
+    translate: none !important;
+  }
+
   .rex-attention-btn,
   .rex-launch-btn,
   .rex-primary-btn,

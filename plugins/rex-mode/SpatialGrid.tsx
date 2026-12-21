@@ -45,6 +45,7 @@ import {
   settleRows,
   framesClash,
   isCompact,
+  makeRoom,
   placeNewCards,
   reportTraffic,
   sessionLinks,
@@ -79,7 +80,7 @@ import {
 export type { GridSession } from './gridParts';
 
 const PLUGIN_ID = 'rex-mode';
-const PEEK_DELAY_MS = 400;
+const PEEK_DELAY_MS = 1000;
 const PEEK_GRACE_MS = 150;
 const PEEK_WARM_MS = 600;
 const LAYOUT_KEY = 'rex-mode.grid-layout';
@@ -124,6 +125,8 @@ type MoveState = {
   valid: boolean;
   /** A card of the same project dropped on: it takes the moved card's place */
   swap?: Obstacle;
+  /** A whole group dropped where other groups are: they move down to make room */
+  room?: string;
 };
 type ResizeState = { type: 'resize'; id: string; dw: number; dh: number; preview: Obstacle[]; valid: boolean };
 type Interaction = { type: 'pan' } | { type: 'marquee'; rect: PxRect } | MoveState | ResizeState;
@@ -260,6 +263,12 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
   const bounds = useMemo(() => contentBounds(obstacles), [obstacles]);
   const homePan = { x: -bounds.minCol * GRID.PITCH_X, y: -bounds.minRow * GRID.PITCH_Y };
   const pan = clampPan(wantedPan ?? homePan, bounds, view.w, view.h);
+  // The first pan is the content's top left; from then on the grid stays where it is when groups
+  // move (the home pan follows the content's edge, so keeping it would shift everything)
+  useEffect(() => {
+    if (!wantedPan && nodes.length) setPan(pan);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [wantedPan, nodes.length]);
 
   const live = useRef({ layout, nodes, obstacles, bounds, pan, view, selected, byId, reducedMotion });
   live.current = { layout, nodes, obstacles, bounds, pan, view, selected, byId, reducedMotion };
@@ -566,6 +575,16 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
     return !framesClash(ns, obs.map((o) => moved.get(o.id) ?? o), projectsOf);
   };
 
+  /** The project whose whole group `ids` is (all its cards, or its tile), if it is one */
+  const groupOf = (ids: ReadonlySet<string>): string | null => {
+    const [first] = ids;
+    if (ids.size === 1 && first?.startsWith('proj:')) return first.slice(5);
+    const project = first ? live.current.byId.get(first)?.project : undefined;
+    if (!project) return null;
+    const members = live.current.nodes.filter((n) => n.project === project).map((n) => n.id);
+    return members.length === ids.size && members.every((id) => ids.has(id)) ? project : null;
+  };
+
   /** Drags cards or tiles by whole cells; a press without a drag is a click. */
   const startMove = (e: React.PointerEvent, ids: ReadonlySet<string>, onClick?: () => void) => {
     e.preventDefault();
@@ -601,7 +620,16 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
             }
           }
         }
-        last = { type: 'move', ids, dx: wx, dy: wy, dCol, dRow, preview, valid, swap };
+        // A whole group (its cards, or its tile) may land on others: they make room on the drop
+        let room: string | undefined;
+        if (!valid && !swap) {
+          const group = groupOf(ids);
+          if (group) {
+            valid = true;
+            room = group;
+          }
+        }
+        last = { type: 'move', ids, dx: wx, dy: wy, dCol, dRow, preview, valid, swap, room };
         setInteraction(last);
       },
       (moved) => {
@@ -611,6 +639,8 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
           commitMove(ids, last.dCol, last.dRow);
           const swap = last.swap;
           if (swap) setCard(swap.id, { col: swap.col, row: swap.row });
+          const room = last.room;
+          if (room) update((l) => makeRoom(l, live.current.nodes, room));
         }
       },
     );
