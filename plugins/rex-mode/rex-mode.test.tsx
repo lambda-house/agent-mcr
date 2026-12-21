@@ -42,9 +42,21 @@ vi.mock('@agent-mcr/host', async (importOriginal) => ({
     const [list, setList] = useState<Hosted[] | null>(null);
     useEffect(() => {
       let on = true;
-      void harnessApi.listSince('').then((a) => on && a.sessions && setList(a.sessions));
+      let last = '';
+      // Read again now and then, as the real poll does, but only change when the list does
+      const read = () =>
+        void harnessApi.listSince('')?.then((a) => {
+          const key = JSON.stringify(a?.sessions ?? null);
+          if (on && a?.sessions && key !== last) {
+            last = key;
+            setList(a.sessions);
+          }
+        });
+      read();
+      const timer = setInterval(read, 200);
       return () => {
         on = false;
+        clearInterval(timer);
       };
     }, []);
     return list;
@@ -493,7 +505,7 @@ describe('rex-mode plugin', () => {
     expect(host.querySelector('[data-testid="changes-pane"]')).not.toBeNull();
 
     const profileWindow = windowOf(host.querySelector('[data-testid="profile-pane"]'))!;
-    const closeProfile = profileWindow.querySelector<HTMLButtonElement>('button[aria-label^="Close "]')!;
+    const closeProfile = profileWindow.querySelector<HTMLButtonElement>('button[aria-label^="Close "]:not([aria-label^="Close session"])')!;
     await act(async () => closeProfile.click());
     await flush();
     expect(host.querySelector('[data-testid="profile-pane"]')).toBeNull();
@@ -501,7 +513,7 @@ describe('rex-mode plugin', () => {
 
     // Closing every window leaves the grid, with every running agent still on it
     for (const win of [...host.querySelectorAll<HTMLElement>('.rex-window')]) {
-      await act(async () => win.querySelector<HTMLButtonElement>('button[aria-label^="Close "]')!.click());
+      await act(async () => win.querySelector<HTMLButtonElement>('button[aria-label^="Close "]:not([aria-label^="Close session"])')!.click());
       await flush();
     }
     expect(windowIds()).toHaveLength(0);
@@ -593,6 +605,30 @@ describe('rex-mode plugin', () => {
     await flush();
     expect(gridCards()).toHaveLength(3);
     expect(host.querySelector('.rex-attention-btn')).toBeNull();
+  });
+
+  it('Close session ends the agent and then removes it, from its window or its panel', async () => {
+    vi.mocked(harnessApi.signal).mockResolvedValue(undefined);
+    vi.mocked(harnessApi.forget).mockResolvedValue(null);
+    pluginRegistry.setEnabled(plugin.id, true);
+    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await flush();
+
+    await openFromGrid('Fix auth');
+    await clickButton('.rex-expand button[aria-label="Close session Fix auth"]');
+    expect(harnessApi.signal).toHaveBeenCalledWith('sess-1', 'HUP');
+    expect(harnessApi.forget).not.toHaveBeenCalled();
+    expect(expanded()).toBeNull();
+
+    // It ended: it is removed (with the worktree check of a close), not left listed
+    const ended = makeSession({ id: 'sess-1', profile: 'claude', label: 'Claude Code', name: 'Fix auth', state: 'idle' });
+    Object.assign(ended, { exit: { code: 0, signal: 'SIGHUP', at: 5 } });
+    vi.mocked(harnessApi.listSince).mockResolvedValue({
+      stamp: '2',
+      sessions: [ended, makeSession({ id: 'sess-2', cwd: '/Users/dev/project-b', profile: 'codex', label: 'Codex', name: 'Add tests', state: 'idle' })],
+    });
+    await settle(400);
+    expect(harnessApi.forget).toHaveBeenCalledWith('sess-1', true);
   });
 
   it('mirrors the Live row launch-permissions badge for a sandboxed agent', () => {

@@ -555,22 +555,48 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     }
   }, [expandSession]);
 
-  const stopOrForgetSession = useCallback(
-    async (h: Hosted) => {
+  // Close session, as Live's: hang the session up, and once it has ended remove it (`forget` with
+  // close, which also checks a managed worktree). It used to only hang up, so the agent stayed listed.
+  const closingIds = useRef(new Set<string>());
+  const removeSession = useCallback(
+    async (id: string) => {
+      closingIds.current.delete(id);
+      setCanvas((prev) => closeWindowsForSession(prev, id));
       try {
-        if (!h.exit) {
-          await harnessApi.signal(h.id, 'HUP');
-        } else {
-          await harnessApi.forget(h.id, true);
-          setCanvas((prev) => closeWindowsForSession(prev, h.id));
-        }
-        void refresh();
+        await harnessApi.forget(id, true);
       } catch (e) {
         setError(errText(e));
       }
+      void refresh();
     },
     [refresh, setCanvas],
   );
+  const closeSession = useCallback(
+    async (h: Hosted) => {
+      if (expandedId === h.id) collapseSession(false);
+      if (h.exit) {
+        await removeSession(h.id);
+        return;
+      }
+      closingIds.current.add(h.id);
+      try {
+        await harnessApi.signal(h.id, 'HUP');
+      } catch (e) {
+        closingIds.current.delete(h.id);
+        setError(errText(e));
+      }
+      void refresh();
+    },
+    [expandedId, collapseSession, removeSession, refresh],
+  );
+  // A session closed here that has now ended is removed
+  useEffect(() => {
+    for (const id of closingIds.current) {
+      const h = hostedById.get(id);
+      if (!h) closingIds.current.delete(id);
+      else if (h.exit) void removeSession(id);
+    }
+  }, [hostedById, removeSession]);
 
   const allowBackground = useCallback(async () => {
     try {
@@ -1229,11 +1255,11 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
             <button
               type="button"
               className="rex-window-btn"
-              aria-label={`${h.exit ? 'Forget' : 'Stop'} ${label}`}
-              title={h.exit ? 'Forget session' : 'Stop session'}
+              aria-label={`Close session ${label}`}
+              title="Close session: ends it and removes the agent"
               onClick={(e) => {
                 e.stopPropagation();
-                void stopOrForgetSession(h);
+                void closeSession(h);
               }}
             >
               <PowerOff size={12} />
