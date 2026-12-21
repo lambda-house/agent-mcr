@@ -919,7 +919,7 @@
   min-width: 0;
   box-sizing: border-box;
   margin: 3px 0 1px;
-  padding: 0 10px 0 24px;
+  padding: 0 10px 0 9px;
   color: var(--text-muted);
   font-size: 10px;
   line-height: 1.5;
@@ -1220,7 +1220,7 @@
   flex-wrap: wrap;
   gap: 4px;
   box-sizing: border-box;
-  padding: 3px 10px 0 24px;
+  padding: 3px 10px 0 9px;
 }
 
 .rex-grid-sub {
@@ -1805,4 +1805,35 @@
 /* A mark that is not a need (a notice, a done report): plain information, no attention colour */
 .rex-shell .hs-item-text small.hs-notice {
   color: var(--text-muted);
+}
+
+/* While it works: its latest actions, the current one first */
+.rex-grid-actions {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+.rex-grid-actions li {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rex-grid-actions li.now {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.rex-grid-result-tag {
+  margin-right: 6px;
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
 }

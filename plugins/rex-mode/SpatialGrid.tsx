@@ -11,7 +11,8 @@ import {
   CommandItemText,
   CommandList,
 } from '@ui-sdk/react/command';
-import { AgentMark, harnessApi, usePluginState, type Hosted } from '@agent-mcr/host';
+import { AgentMark, harnessApi, journal, usePluginState, type Hosted } from '@agent-mcr/host';
+import { recentActions } from './activity';
 import { asksOperator } from './liveRow';
 import {
   GRID,
@@ -69,6 +70,8 @@ export type { GridSession } from './gridParts';
 
 const PLUGIN_ID = 'rex-mode';
 const BOARD_POLL_MS = 10_000;
+/** How often a working agent's latest actions are read from its transcript */
+const ACTIONS_POLL_MS = 4_000;
 const FLASH_MS = 1500;
 
 type MoveState = { type: 'move'; ids: ReadonlySet<string>; dx: number; dy: number; dCol: number; dRow: number; preview: Obstacle[]; valid: boolean };
@@ -319,6 +322,44 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
   }, [messages, reducedMotion]);
+
+  /* ---- what working agents are doing: their latest tool calls, from the session index ---- */
+
+  const [actions, setActions] = useState<Record<string, string[]>>({});
+  // Working agents whose transcript the index knows: id, provider and conversation id
+  const watched = sessions
+    .flatMap((s) => {
+      const t = s.hosted.harness;
+      const provider = t?.profile || s.hosted.meta.profile || '';
+      return t?.state === 'working' && t.agentSession && (provider === 'claude' || provider === 'codex')
+        ? [`${s.hosted.id}|${provider}|${t.agentSession}`]
+        : [];
+    })
+    .join('\n');
+  useEffect(() => {
+    if (!watched) return;
+    const targets = watched.split('\n').map((line) => line.split('|') as [string, string, string]);
+    let alive = true;
+    const poll = async () => {
+      // Only with session access on, as the rest of the app reads transcripts
+      if (document.hidden || !journal.store.getState().enabled) return;
+      for (const [id, provider, conversation] of targets) {
+        try {
+          const lines = recentActions((await journal.host.detail(provider, conversation)).events ?? []);
+          if (!alive) return;
+          setActions((prev) => (prev[id]?.join('\n') === lines.join('\n') ? prev : { ...prev, [id]: lines }));
+        } catch {
+          /* no record of that conversation yet: the card shows what the agent says it is doing */
+        }
+      }
+    };
+    void poll();
+    const timer = setInterval(() => void poll(), ACTIONS_POLL_MS);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [watched]);
 
   /* ---- geometry of what is drawn ---- */
 
@@ -898,6 +939,7 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
               onOpen={onOpen}
               onSeen={markSeen}
               onMeasure={onMeasure}
+              actions={actions[o.id]}
             />
           );
         })}

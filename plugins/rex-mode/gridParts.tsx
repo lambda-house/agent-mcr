@@ -219,6 +219,8 @@ export interface GridCardProps {
   onSeen: (h: Hosted) => void;
   /** The natural height of a full card's content, so the grid can size the card to it */
   onMeasure: (id: string, height: number) => void;
+  /** Its latest tool calls from its transcript, newest first, while it works */
+  actions?: string[];
 }
 
 /** A card's border and padding around its content (rex-mode.css) */
@@ -239,6 +241,7 @@ export function GridCard({
   onOpen,
   onSeen,
   onMeasure,
+  actions,
 }: GridCardProps) {
   const innerRef = useRef<HTMLDivElement>(null);
   const growRef = useRef<HTMLSpanElement>(null);
@@ -268,6 +271,11 @@ export function GridCard({
   const asks = asksOperator(h);
   const summary = sessionSummary(h, now);
   // What it is doing now leads the card: its question when it needs you, else its status or last words
+  // What it is doing now leads the card: its question when it needs you; while it works, its latest
+  // actions; once a turn ended with words, that result; else what it says it is doing
+  const working = state === 'working';
+  const doing = !asks && working && actions?.length ? actions : null;
+  const result = !asks && !working && !!h.harness?.lastMessage?.trim();
   const lead = asks ? h.harness?.attention?.text ?? '' : summary?.text ?? '';
   const leadFull = asks ? lead : summary?.full || lead;
   const subs = (h.subagents ?? []).filter((a) => !a.finished);
@@ -356,7 +364,20 @@ export function GridCard({
               under={
                 <span ref={growRef} className="rex-grid-lead" title={leadFull}>
                   <span ref={leadRef} className="rex-grid-lead-text">
-                    {lead}
+                    {doing ? (
+                      <ul className="rex-grid-actions" aria-label="Latest actions">
+                        {doing.map((a, i) => (
+                          <li key={`${i}:${a}`} className={i === 0 ? 'now' : undefined}>
+                            {a}
+                          </li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <>
+                        {result && <span className="rex-grid-result-tag">Result</span>}
+                        {lead}
+                      </>
+                    )}
                   </span>
                 </span>
               }
