@@ -1386,6 +1386,20 @@
   opacity: 0.45;
 }
 
+/* The hover focus eases: the others dim and come back, and the card lights, over about a quarter
+   second, instead of switching at once */
+.rex-grid .rex-grid-card,
+.rex-grid-tile {
+  transition-property: transform, opacity, translate, background, border-color, box-shadow;
+  transition-duration: 200ms, 260ms, 180ms, 220ms, 220ms, 220ms;
+  transition-timing-function: var(--rex-ease-out);
+}
+
+.rex-grid .rex-grid-card.dragging,
+.rex-grid-tile.dragging {
+  transition: none;
+}
+
 .rex-grid .rex-grid-card:is(.flash, .msg-in) {
   border-color: var(--text-muted);
 }
@@ -1628,7 +1642,7 @@
   fill: none;
   stroke: var(--line-strong);
   stroke-width: 1.25;
-  transition: stroke var(--dur-fast) var(--ease-standard);
+  transition: stroke 220ms var(--rex-ease-out), opacity 260ms var(--rex-ease-out);
 }
 
 .rex-grid-link.peer path {

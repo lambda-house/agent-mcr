@@ -80,6 +80,7 @@ import {
 export type { GridSession } from './gridParts';
 
 const PLUGIN_ID = 'rex-mode';
+const HOVER_REST_MS = 120;
 const LAYOUT_KEY = 'rex-mode.grid-layout';
 const PAN_KEY = 'rex-mode.grid-pan';
 
@@ -235,7 +236,17 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
   }, [wantedPan]);
   const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set());
   const [selectedProject, setSelectedProject] = useState<string | null>(null);
-  const [hovered, setHovered] = useState<string | null>(null);
+  const [hovered, setHoveredNow] = useState<string | null>(null);
+  // The hover focus (the card, its links, the others dimmed) follows the pointer after a short rest,
+  // so passing over cards does not flicker the whole grid; it eases in and out in CSS
+  const hoverTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const setHovered = useCallback((next: (cur: string | null) => string | null) => {
+    if (hoverTimer.current) clearTimeout(hoverTimer.current);
+    hoverTimer.current = setTimeout(() => setHoveredNow(next), HOVER_REST_MS);
+  }, []);
+  useEffect(() => () => {
+    if (hoverTimer.current) clearTimeout(hoverTimer.current);
+  }, []);
   const [flash, setFlash] = useState<string | null>(null);
   const [interaction, setInteraction] = useState<Interaction | null>(null);
   const [space, setSpace] = useState(false);
