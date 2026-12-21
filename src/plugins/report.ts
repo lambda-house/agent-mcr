@@ -68,6 +68,7 @@ export function reportPluginStatus(deps: Partial<ReportDeps> = {}): () => void {
 
   const flush = () => {
     timer = undefined;
+    if (stopped) return;
     const rows = snapshot();
     const text = JSON.stringify(rows);
     if (text === last) return;
@@ -75,6 +76,7 @@ export function reportPluginStatus(deps: Partial<ReportDeps> = {}): () => void {
     send(rows).catch((error) => {
       last = '';
       console.error('[runtime-plugin] could not report plugin status', error);
+      clearTimeout(retry);
       if (!stopped) retry = setTimeout(schedule, RETRY_MS);
     });
   };
