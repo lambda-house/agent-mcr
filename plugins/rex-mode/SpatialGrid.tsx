@@ -25,6 +25,7 @@ import {
   gridToPx,
   hasCollision,
   packRects,
+  rectsOverlap,
   routeEdges,
   type GridEdge,
   type GridRect,
@@ -38,6 +39,8 @@ import {
   emptyLayout,
   parseLayout,
   savedLayout,
+  MAX_CARD_ROWS,
+  MIN_FULL_ROWS,
   fitRows,
   settleRows,
   framesClash,
@@ -104,7 +107,18 @@ const BOARD_POLL_MS = 10_000;
 const ACTIONS_POLL_MS = 4_000;
 const FLASH_MS = 1500;
 
-type MoveState = { type: 'move'; ids: ReadonlySet<string>; dx: number; dy: number; dCol: number; dRow: number; preview: Obstacle[]; valid: boolean };
+type MoveState = {
+  type: 'move';
+  ids: ReadonlySet<string>;
+  dx: number;
+  dy: number;
+  dCol: number;
+  dRow: number;
+  preview: Obstacle[];
+  valid: boolean;
+  /** A card of the same project dropped on: it takes the moved card's place */
+  swap?: Obstacle;
+};
 type ResizeState = { type: 'resize'; id: string; dw: number; dh: number; preview: Obstacle[]; valid: boolean };
 type Interaction = { type: 'pan' } | { type: 'marquee'; rect: PxRect } | MoveState | ResizeState;
 
@@ -564,13 +578,34 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
         const dCol = Math.round(wx / GRID.PITCH_X);
         const dRow = Math.round(wy / GRID.PITCH_Y);
         const preview = moving.map((o) => ({ ...o, col: o.col + dCol, row: o.row + dRow }));
-        last = { type: 'move', ids, dx: wx, dy: wy, dCol, dRow, preview, valid: fits(preview, ids) };
+        let valid = fits(preview, ids);
+        let swap: Obstacle | undefined;
+        // One card dropped on another card of its project: the two change places
+        if (!valid && moving.length === 1 && !moving[0].id.startsWith('proj:')) {
+          const [from] = moving;
+          const [to] = preview;
+          const project = live.current.byId.get(from.id)?.project;
+          const hit = live.current.obstacles.filter((o) => o.id !== from.id && rectsOverlap(to, o));
+          const other = hit.length === 1 ? hit[0] : undefined;
+          if (other && !other.id.startsWith('proj:') && live.current.byId.get(other.id)?.project === project) {
+            const back = { ...other, col: from.col, row: from.row };
+            if (!rectsOverlap(to, back) && fits([to, back], new Set([from.id, other.id]))) {
+              valid = true;
+              swap = back;
+            }
+          }
+        }
+        last = { type: 'move', ids, dx: wx, dy: wy, dCol, dRow, preview, valid, swap };
         setInteraction(last);
       },
       (moved) => {
         setInteraction(null);
         if (!moved) onClick?.();
-        else if (last?.valid && (last.dCol || last.dRow)) commitMove(ids, last.dCol, last.dRow);
+        else if (last?.valid && (last.dCol || last.dRow)) {
+          commitMove(ids, last.dCol, last.dRow);
+          const swap = last.swap;
+          if (swap) setCard(swap.id, { col: swap.col, row: swap.row });
+        }
       },
     );
   };
@@ -611,17 +646,17 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
       e,
       scaleOf(rootRef.current),
       (dw, dh) => {
-        // Width is free. Height chooses the kind: drag up to one row for a short card, down from one
-        // row for a full one; a full card's height then follows its content
+        // Width is free. A full card's height goes from two rows to four: never one, the short card's
+        // (S or Short makes a card short). A short card dragged down becomes a full one
         const rows = card.rowSpan + Math.round(dh / GRID.PITCH_Y);
-        short = rows <= 1;
+        short = wasShort && rows <= 1;
         const preview: Obstacle[] = [
           {
             id,
             col: card.col,
             row: card.row,
             colSpan: Math.max(2, card.colSpan + Math.round(dw / GRID.PITCH_X)),
-            rowSpan: short ? 1 : wasShort ? CARD_SIZE.rowSpan : card.rowSpan,
+            rowSpan: short ? 1 : Math.min(MAX_CARD_ROWS, Math.max(MIN_FULL_ROWS, rows)),
           },
         ];
         last = { type: 'resize', id, dw, dh, preview, valid: fits(preview, ignore) };
@@ -631,7 +666,7 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
         setInteraction(null);
         if (!last?.valid) return;
         const { colSpan, rowSpan } = last.preview[0];
-        setCard(id, { colSpan, rowSpan, compact: short });
+        setCard(id, short ? { colSpan } : { colSpan, rowSpan, compact: false, maxRows: rowSpan });
       },
       0,
     );
@@ -655,7 +690,7 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
         const height = heights[n.id];
         if (!c || !height || isCompact(c) || !obs.some((o) => o.id === n.id)) continue;
         const working = byId.get(n.id)?.hosted.harness?.state === 'working';
-        const rows = settleRows(fitRows(height, CARD_CHROME_PX, GRID.PITCH_Y, GRID.GAP), c.rowSpan, working);
+        const rows = settleRows(fitRows(height, CARD_CHROME_PX, GRID.PITCH_Y, GRID.GAP), c.rowSpan, working, c.maxRows);
         if (rows === c.rowSpan) continue;
         const next = { id: n.id, col: c.col, row: c.row, colSpan: c.colSpan, rowSpan: rows };
         const moved = obs.map((o) => (o.id === n.id ? next : o));
@@ -759,7 +794,7 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
 
   const onRootPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     const target = e.target as Element;
-    if (target.closest('.rex-grid-card, .rex-grid-tile, .rex-grid-frame-label, .rex-grid-selbar, .rex-grid-selection, .rex-grid-command')) return;
+    if (target.closest('.rex-grid-card, .rex-grid-tile, .rex-grid-frame, .rex-grid-selbar, .rex-grid-selection, .rex-grid-command')) return;
     rootRef.current?.focus({ preventScroll: true });
     if (commandOpen) setCommandOpen(false);
     const scale = scaleOf(rootRef.current);

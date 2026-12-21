@@ -130,6 +130,9 @@ describe('grid model', () => {
     expect(settleRows(2, 3, true)).toBe(3);
     expect(settleRows(4, 3, true)).toBe(4);
     expect(settleRows(2, 3, false)).toBe(2);
+    // The grip caps a full card's height, never under two rows
+    expect(settleRows(4, 2, false, 3)).toBe(3);
+    expect(settleRows(4, 2, true, 1)).toBe(2);
     // A layout from before the compact flag: one row meant compact
     expect(isCompact({ col: 0, row: 0, colSpan: 3, rowSpan: 1 })).toBe(true);
     expect(isCompact({ col: 0, row: 0, colSpan: 3, rowSpan: 1, compact: false })).toBe(false);

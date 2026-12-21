@@ -4,6 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { harnessApi, type Hosted } from '@agent-mcr/host';
 import SpatialGrid, { type GridSession } from './SpatialGrid';
+import { GRID } from './gridGeometry';
 import { clearPluginState } from '../../src/plugins/pluginState';
 
 vi.mock('@agent-mcr/host', async (importOriginal) => ({
@@ -190,7 +191,7 @@ describe('SpatialGrid', () => {
     expect(tile.querySelector('.rex-grid-tile-needs')?.textContent).toBe('1 need you');
   });
 
-  it('drags one card short by its grip and back to full, the others untouched', async () => {
+  it('never drags a full card down to one row; a short card dragged down becomes full', async () => {
     localStorage.clear();
     clearPluginState('rex-mode');
     const sessions = [session('r1', '/w/r', 'One'), session('r2', '/w/r', 'Two')];
@@ -201,10 +202,46 @@ describe('SpatialGrid', () => {
       await act(async () => window.dispatchEvent(new PointerEvent('pointermove', { clientX: 100, clientY: 100 + dy })));
       await act(async () => window.dispatchEvent(new PointerEvent('pointerup', {})));
     };
-    await drag('r1', -90);
+    const rows = (id: string) => JSON.parse(localStorage.getItem('rex-mode.grid-layout')!).cards[id];
+    await drag('r1', -3 * GRID.PITCH_Y);
+    expect(host.querySelector('[data-session-id="r1"]')!.classList.contains('compact')).toBe(false);
+    expect(rows('r1').rowSpan).toBe(2);
+
+    // Made short with S, then dragged down: full again, and only that card
+    const grid = host.querySelector<HTMLElement>('.rex-grid')!;
+    await act(async () => host.querySelector<HTMLElement>('[data-session-id="r1"]')!.dispatchEvent(new PointerEvent('pointerdown', { button: 0, clientX: 5, clientY: 5, bubbles: true })));
+    await act(async () => window.dispatchEvent(new PointerEvent('pointerup', {})));
+    await act(async () => grid.dispatchEvent(new KeyboardEvent('keydown', { key: 's', bubbles: true })));
     expect(host.querySelector('[data-session-id="r1"]')!.classList.contains('compact')).toBe(true);
     expect(host.querySelector('[data-session-id="r2"]')!.classList.contains('compact')).toBe(false);
-    await drag('r1', 90);
+    await drag('r1', GRID.PITCH_Y);
     expect(host.querySelector('[data-session-id="r1"]')!.classList.contains('compact')).toBe(false);
+  });
+
+  it('moves a whole group by its frame, and swaps two cards of a project when one is dropped on the other', async () => {
+    localStorage.clear();
+    clearPluginState('rex-mode');
+    localStorage.setItem(
+      'rex-mode.grid-layout',
+      JSON.stringify({ cards: { m1: { col: 0, row: 1, colSpan: 3, rowSpan: 2 }, m2: { col: 4, row: 1, colSpan: 3, rowSpan: 2 } }, projects: {} }),
+    );
+    const sessions = [session('m1', '/w/m', 'Left'), session('m2', '/w/m', 'Right')];
+    await act(async () => root.render(<SpatialGrid sessions={sessions} onOpen={() => {}} />));
+    const place = () => JSON.parse(localStorage.getItem('rex-mode.grid-layout')!).cards;
+    const drag = async (el: Element, dx: number, dy: number) => {
+      await act(async () => el.dispatchEvent(new PointerEvent('pointerdown', { button: 0, clientX: 300, clientY: 300, bubbles: true })));
+      await act(async () => window.dispatchEvent(new PointerEvent('pointermove', { clientX: 300 + dx, clientY: 300 + dy })));
+      await act(async () => window.dispatchEvent(new PointerEvent('pointerup', {})));
+    };
+
+    // The left card dropped on the right one: they change places
+    await drag(host.querySelector('[data-session-id="m1"]')!, 4 * GRID.PITCH_X, 0);
+    expect(place().m1).toMatchObject({ col: 4, row: 1 });
+    expect(place().m2).toMatchObject({ col: 0, row: 1 });
+
+    // The group moves by its frame, both cards with it
+    await drag(host.querySelector('.rex-grid-frame')!, 2 * GRID.PITCH_X, 3 * GRID.PITCH_Y);
+    expect(place().m1).toMatchObject({ col: 6, row: 4 });
+    expect(place().m2).toMatchObject({ col: 2, row: 4 });
   });
 });

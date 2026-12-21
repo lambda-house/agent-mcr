@@ -7,6 +7,8 @@ import { TILE_SPAN, boundsOf, hasCollision, packRects, rectsOverlap, type Cell, 
  */
 export interface CardPlace extends GridRect {
   compact?: boolean;
+  /** The tallest the person let a full card be (its grip); it still fits its content below that */
+  maxRows?: number;
 }
 
 export const isCompact = (c: CardPlace) => c.compact ?? c.rowSpan === 1;
@@ -24,8 +26,8 @@ export function fitRows(height: number, chrome: number, pitch: number, gap: numb
  * The rows a full card takes now. While its agent works, its latest actions come and go: it only grows
  * then, so it does not jump at every tool call; once the turn ends it fits its content again.
  */
-export const settleRows = (fitted: number, current: number, working: boolean): number =>
-  working ? Math.max(fitted, current) : fitted;
+export const settleRows = (fitted: number, current: number, working: boolean, maxRows = MAX_CARD_ROWS): number =>
+  Math.min(Math.max(MIN_FULL_ROWS, maxRows), working ? Math.max(fitted, current) : fitted);
 
 /** The fewest rows a full card has; a short card has one. */
 export const MIN_FULL_ROWS = 2;

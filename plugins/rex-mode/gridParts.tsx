@@ -61,8 +61,11 @@ export function ProjectFrame({
     <div
       className={`rex-grid-frame${selected ? ' selected' : ''}${flash ? ' flash' : ''}${dragging ? ' dragging' : ''}`}
       style={{ width: rect.width + 16, height: rect.height + 16, transform: `translate(${rect.left - 8}px, ${rect.top - 8}px)` }}
+      // The whole group moves by its frame (the space round its cards) as well as by its name
+      onPointerDown={onLabelPointerDown}
+      title={`${name}: drag to move the group`}
     >
-      <div className="rex-grid-frame-label" title={name} onPointerDown={onLabelPointerDown}>
+      <div className="rex-grid-frame-label" title={name}>
         <Folder size={12} aria-hidden="true" />
         <span className="rex-grid-frame-name">{name}</span>
         <button
@@ -440,7 +443,7 @@ export function GridCard({
       <span
         className="rex-grid-resize"
         aria-hidden="true"
-        title="Drag to resize: up to one row for a short card, down for a full one"
+        title="Drag to resize: width, and a full card's height from two rows to four"
         onPointerDown={(e) => onResizePointerDown(e, h.id)}
       />
     </div>
