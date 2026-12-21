@@ -21,6 +21,12 @@ describe('asksOperator: what rex-mode counts as "need you"', () => {
     expect(asksOperator(session({ state: 'idle', attention: { kind: 'assessment', report: 'done', text: 'Shipped', since: 1 } }))).toBe(false);
     expect(asksOperator(session({ state: 'idle', attention: { kind: 'notification', text: 'Turn ended', since: 1 } }))).toBe(false);
     expect(asksOperator(session({ state: 'working' }, { unread: 3, openTasks: 2 }))).toBe(false);
+    // The harness's own mark: a task or message notice waits at the input box, nobody asked a question
+    const queued = session({ state: 'idle', attention: { kind: 'permission', text: 'A task or a message notice waits for it', since: 1, own: true } });
+    expect(asksOperator(queued)).toBe(false);
+    expect(noticeText(queued)).toBe('A task or a message notice waits for it');
+    // A waiting state with no prompt on record asks nothing
+    expect(asksOperator(session({ state: 'waiting' }))).toBe(false);
   });
 
   it('counts an ended session only while it holds an open needs_human report', () => {

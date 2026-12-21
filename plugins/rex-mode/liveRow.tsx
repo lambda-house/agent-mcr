@@ -52,15 +52,16 @@ function estimatedCost(s: Session): number | null {
 }
 
 /**
- * Whether the operator must act on this session: it stands at a prompt (its own, or one of its
- * subagents' in this same terminal, which the harness marks `child`), or it asked them with a
- * needs_human report. A plain notice, a done report, messages and tasks between agents are traffic,
- * not a need: the host's `needsYou` is true for any mark, so rex-mode decides "need you" here.
+ * Whether the operator must act on this session: a prompt in its terminal asks them (its own, or one
+ * of its subagents' in this same terminal, which the harness marks `child`), or it asked them with a
+ * needs_human report. Not a need: the harness's own mark (`own`: a task or message notice waits at
+ * its input box, which is traffic between agents), a plain notice, a done report, a bare `waiting`
+ * state with no prompt on record. The host's `needsYou` is true for any mark, so rex-mode decides here.
  */
 export function asksOperator(h: Hosted): boolean {
-  const mark = h.harness?.attention;
+  const mark = h.harness?.attention as (NonNullable<Hosted['harness']>['attention'] & { own?: boolean }) | undefined;
   if (h.exit) return mark?.report === 'needs_human';
-  if (h.harness?.state === 'waiting' || mark?.kind === 'permission') return true;
+  if (mark?.kind === 'permission') return !mark.own;
   return mark?.report === 'needs_human';
 }
 
@@ -128,7 +129,7 @@ export function stateMark(h: Hosted, now: number): { kind: StateMarkKind; label:
       ? { kind: 'done', label: `Stopped ${runningFor(t.lastMessageAt || t.since, now)} ago` }
       : { kind: 'idle', label: `Idle ${runningFor(t.since, now)}` };
   }
-  if (state === 'waiting') return { kind: 'waiting', label: 'Waiting for you' };
+  if (state === 'waiting') return { kind: 'waiting', label: asksOperator(h) ? 'Waiting for you' : 'Waiting' };
   return { kind: state, label: state[0].toUpperCase() + state.slice(1) };
 }
 
