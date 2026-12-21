@@ -1,5 +1,5 @@
 import type { Hosted } from '@agent-mcr/host';
-import { TILE_SPAN, boundsOf, packRects, rectsOverlap, type Cell, type GridRect, type Obstacle } from './gridGeometry';
+import { TILE_SPAN, boundsOf, hasCollision, packRects, rectsOverlap, type Cell, type GridRect, type Obstacle } from './gridGeometry';
 
 /** Where a card sits; `full` is its size before it was made compact. */
 export interface CardPlace extends GridRect {
@@ -78,13 +78,17 @@ export function visibleObstacles(nodes: GridNode[], layout: GridLayout): Obstacl
 }
 
 /**
- * Gives every session without a place one: beside the other cards of its project, kept a cell
- * away from other projects' frames, or in a new band below everything for a new project.
+ * Gives every session without a place one: beside the other cards of its project, where its frame
+ * does not cross another project's, or in a new band below everything for a new project.
  */
 export function placeNewCards(layout: GridLayout, nodes: GridNode[]): GridLayout {
   if (nodes.every((n) => layout.cards[n.id])) return layout;
   const cards = { ...layout.cards };
-  for (const n of nodes) {
+  // A project's cards are placed together, so a project that arrives later does not split another's band
+  const order = new Map<string, number>();
+  for (const n of nodes) if (!order.has(n.project)) order.set(n.project, order.size);
+  const queue = [...nodes].sort((a, b) => order.get(a.project)! - order.get(b.project)!);
+  for (const n of queue) {
     if (cards[n.id]) continue;
     const placed = nodes.filter((m) => cards[m.id]);
     const obstacles: Obstacle[] = placed.map((m) => ({ id: m.id, ...cards[m.id] }));
@@ -92,24 +96,25 @@ export function placeNewCards(layout: GridLayout, nodes: GridNode[]): GridLayout
       if (place.collapsed) obstacles.push({ id: tileId(project), col: place.col, row: place.row, colSpan: TILE_SPAN, rowSpan: 1 });
     }
     const own = boundsOf(placed.filter((m) => m.project === n.project).map((m) => cards[m.id]));
-    let at: Cell;
+    let at: Cell | null = null;
     if (own) {
-      const fences: Obstacle[] = [];
-      for (const project of new Set(placed.map((m) => m.project))) {
-        if (project === n.project) continue;
-        const b = boundsOf(placed.filter((m) => m.project === project).map((m) => cards[m.id]));
-        if (b) {
-          fences.push({
-            id: `fence:${project}`,
-            col: b.minCol - 1,
-            row: b.minRow - 1,
-            colSpan: b.maxCol - b.minCol + 2,
-            rowSpan: b.maxRow - b.minRow + 2,
-          });
-        }
-      }
+      // Beside its project's cards, where the frame grows without crossing another project's frame;
+      // first within a nine-cell band, then further right
+      const fits = (c: Cell) => {
+        const candidate = { id: n.id, ...c, ...CARD_SIZE };
+        return !hasCollision(candidate, obstacles) && !framesClash(nodes, [...obstacles, candidate], new Set([n.project]));
+      };
       const width = Math.max(9, own.maxCol - own.minCol);
-      at = packRects([{ id: n.id, ...CARD_SIZE }], [...obstacles, ...fences], { col: own.minCol, row: own.minRow }, width)[n.id];
+      for (const span of [width, width + 30]) {
+        for (let row = own.minRow; row <= own.minRow + 24 && !at; row += 1) {
+          for (let col = own.minCol; col <= own.minCol + span - CARD_SIZE.colSpan && !at; col += 1) {
+            if (fits({ col, row })) at = { col, row };
+          }
+        }
+        if (at) break;
+      }
+      // ponytail: a project boxed in on every side takes the nearest free cell, even if its frame then crosses another
+      at ??= packRects([{ id: n.id, ...CARD_SIZE }], obstacles, { col: own.minCol, row: own.minRow }, width)[n.id];
     } else {
       const all = boundsOf(obstacles);
       at = all ? { col: all.minCol, row: all.maxRow + 1 } : { col: 0, row: 0 };

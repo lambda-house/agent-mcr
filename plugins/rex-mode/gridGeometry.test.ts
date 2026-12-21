@@ -108,6 +108,17 @@ describe('grid model', () => {
     expect(placeNewCards(layout, nodes)).toBe(layout);
   });
 
+  it('keeps project frames apart when sessions of different projects arrive interleaved', () => {
+    const nodes = ['a', 'a', 'b', 'c', 'a', 'b', 'a'].map((project, i) => ({ id: `${project}${i}`, project: `/${project}` }));
+    const layout = placeNewCards({ cards: {}, projects: {} }, nodes);
+    const obs = visibleObstacles(nodes, layout);
+    for (const p of ['/a', '/b', '/c']) expect(framesClash(nodes, obs, new Set([p]))).toBe(false);
+    // A newcomer to the first project later still does not stretch its frame over the others
+    const more = [...nodes, { id: 'a9', project: '/a' }];
+    const grown = placeNewCards(layout, more);
+    expect(framesClash(more, visibleObstacles(more, grown), new Set(['/a']))).toBe(false);
+  });
+
   it('hides a collapsed project behind one tile', () => {
     const nodes = [
       { id: 'a1', project: '/a' },
