@@ -470,12 +470,12 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         return;
       }
       el.style.transition = 'none';
+      // Opaque from its first frame: it starts as the card, covering it. Starting half transparent
+      // let the card show through the growing panel, which read as the card flashing on top of it
       el.style.transform = toCard(expandFrom);
-      el.style.opacity = '0.6';
       void el.offsetWidth; // the start frame is laid out before the transition begins
       el.style.transition = '';
       el.style.transform = '';
-      el.style.opacity = '';
       const timer = setTimeout(() => setExpandPhase('open'), EXPAND_ENTER_MS);
       return () => clearTimeout(timer);
     }
