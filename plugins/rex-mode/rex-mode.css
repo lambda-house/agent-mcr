@@ -2128,6 +2128,7 @@
 
 .rex-figure {
   display: inline-flex;
+  flex: none;
   align-items: center;
   gap: 3px;
 }
@@ -2177,9 +2178,18 @@
 
 .rex-chip-part {
   display: inline-flex;
+  flex: none;
   align-items: center;
   gap: 5px;
   padding: 0 7px;
+}
+
+/* No part or icon gives up width: WebKit (the app's web view) shrank the icons of a constrained chip
+   to nothing, and the time icon then sat on the context figures */
+.rex-chip-part > *,
+.rex-figure > svg,
+.rex-short-figures svg {
+  flex: none;
 }
 
 .rex-chip-part + .rex-chip-part {
