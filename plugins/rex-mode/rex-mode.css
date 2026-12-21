@@ -4,6 +4,8 @@
    ============================================================ */
 
 .rex-shell {
+  /* Motion: a strong ease-out for things that arrive or answer a press (review-animations STANDARDS) */
+  --rex-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   /* Default cards, frames and tiles get a quieter border than the app's lines */
   --rex-line-soft: color-mix(in srgb, var(--text) 7%, transparent);
   position: relative;
@@ -707,6 +709,15 @@
     border-color var(--dur-fast) var(--ease-standard);
 }
 
+/* "need you" appears when someone starts asking: it settles in rather than popping up (its
+   transition is with the press feedback under Motion) */
+@starting-style {
+  .rex-attention-btn {
+    opacity: 0;
+    scale: 0.95;
+  }
+}
+
 .rex-attention-btn:hover {
   background: color-mix(in srgb, var(--warn) 22%, transparent);
   border-color: color-mix(in srgb, var(--warn) 65%, transparent);
@@ -1185,8 +1196,7 @@
   border: 1px dashed var(--rex-line-soft);
   border-radius: calc(var(--r-lg) * 1.5);
   background: color-mix(in srgb, var(--surface-1) 45%, transparent);
-  transition: transform var(--dur-fast) var(--ease-standard), width var(--dur-fast) var(--ease-standard),
-    height var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard);
+  transition: transform var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard);
 }
 
 .rex-grid-frame.dragging {
@@ -1251,7 +1261,8 @@
   font-size: var(--fs-11);
   cursor: grab;
   box-shadow: var(--shadow-sm);
-  transition: transform var(--dur-fast) var(--ease-standard), opacity var(--dur-fast) var(--ease-standard);
+  transition: transform var(--dur-fast) var(--ease-standard), opacity 180ms var(--rex-ease-out),
+    scale 180ms var(--rex-ease-out);
 }
 
 .rex-grid-tile.needs-you {
@@ -1339,9 +1350,18 @@
   align-content: flex-start;
   left: 0;
   top: 0;
-  transition: transform var(--dur-fast) var(--ease-standard), width var(--dur-fast) var(--ease-standard),
-    height var(--dur-fast) var(--ease-standard), opacity var(--dur-fast) var(--ease-standard),
-    background 0.12s ease, border-color 0.12s ease;
+  transition: transform var(--dur-fast) var(--ease-standard), opacity 180ms var(--rex-ease-out),
+    scale 180ms var(--rex-ease-out), background 0.12s ease, border-color 0.12s ease;
+}
+
+/* A card or a short group that arrives (a new agent, a project unfolded or folded) fades and settles
+   in place instead of popping in; the individual scale property leaves the positioning transform alone */
+@starting-style {
+  .rex-grid .rex-grid-card,
+  .rex-grid-tile {
+    opacity: 0;
+    scale: 0.97;
+  }
 }
 
 .rex-grid .rex-grid-card.dragging {
@@ -1539,7 +1559,7 @@
   border-radius: 10px;
   background: color-mix(in srgb, var(--text) 5%, transparent);
   pointer-events: none;
-  transition: transform 90ms ease-out, width 90ms ease-out, height 90ms ease-out;
+  transition: transform 90ms var(--rex-ease-out);
 }
 
 .rex-grid-ghost.invalid {
@@ -1848,7 +1868,7 @@
   inset: var(--titlebar-height) 0 0 0;
   z-index: 30;
   background: var(--overlay);
-  transition: opacity 200ms ease;
+  transition: opacity 200ms var(--rex-ease-out);
 }
 
 @starting-style {
@@ -1884,7 +1904,7 @@
 }
 
 .rex-expand.leave {
-  transition: transform 160ms cubic-bezier(0.4, 0, 1, 1);
+  transition: transform 160ms var(--rex-ease-out);
 }
 
 /* While it grows or shrinks, the panel is an empty frame: its strip and terminal would only stretch.
@@ -1931,7 +1951,7 @@
   opacity: 0;
   transform: scale(0.97);
   pointer-events: none;
-  transition: opacity 120ms ease-in, transform 120ms ease-in;
+  transition: opacity 120ms var(--rex-ease-out), transform 120ms var(--rex-ease-out);
 }
 
 .rex-window:focus {
@@ -2253,4 +2273,84 @@
 .rex-expand-strip .rex-window-btn[aria-pressed='true'] {
   background: var(--selected);
   color: var(--text);
+}
+
+/* ------------------------------------------------------------
+   Motion
+   ------------------------------------------------------------ */
+
+/* Press feedback on the buttons that start or answer something: a small, fast give */
+.rex-launch-btn,
+.rex-primary-btn,
+.rex-grid-hitl-btn,
+.rex-attention-btn,
+.rex-empty-add,
+.rex-empty-past-foot button {
+  transition-property: background, border-color, color, opacity, scale;
+  transition-duration: var(--dur-fast), var(--dur-fast), var(--dur-fast), 200ms, 160ms;
+  transition-timing-function: var(--ease-standard), var(--ease-standard), var(--ease-standard), var(--rex-ease-out),
+    var(--rex-ease-out);
+}
+
+.rex-launch-btn:active:not(:disabled),
+.rex-primary-btn:active,
+.rex-grid-hitl-btn:active,
+.rex-attention-btn:active,
+.rex-empty-add:active,
+.rex-empty-past-foot button:active:not(:disabled) {
+  scale: 0.97;
+}
+
+/* The empty grid is seen rarely: its groups and past sessions come in one after another */
+.rex-empty-group,
+.rex-empty-past,
+.rex-empty-past-card,
+.rex-empty-note,
+.rex-empty-frame.first {
+  transition: opacity 260ms var(--rex-ease-out), translate 260ms var(--rex-ease-out);
+}
+
+@starting-style {
+  .rex-empty-group,
+  .rex-empty-past,
+  .rex-empty-past-card,
+  .rex-empty-note,
+  .rex-empty-frame.first {
+    opacity: 0;
+    translate: 0 6px;
+  }
+}
+
+.rex-empty-group:nth-child(2) { transition-delay: 50ms; }
+.rex-empty-group:nth-child(3) { transition-delay: 100ms; }
+.rex-empty-group:nth-child(4) { transition-delay: 150ms; }
+.rex-empty-past { transition-delay: 120ms; }
+.rex-empty-past-card:nth-child(2) { transition-delay: 170ms; }
+.rex-empty-past-card:nth-child(3) { transition-delay: 220ms; }
+
+/* Reduced motion: no movement, no pulse; colour and opacity changes stay */
+@media (prefers-reduced-motion: reduce) {
+  .rex-dot.working {
+    animation: none;
+  }
+
+  .rex-grid .rex-grid-card,
+  .rex-grid-tile,
+  .rex-attention-btn,
+  .rex-launch-btn,
+  .rex-primary-btn,
+  .rex-grid-hitl-btn,
+  .rex-empty-add,
+  .rex-empty-past-foot button {
+    scale: none !important;
+  }
+
+  .rex-empty-group,
+  .rex-empty-past,
+  .rex-empty-past-card,
+  .rex-empty-note,
+  .rex-empty-frame.first {
+    translate: none !important;
+    transition-delay: 0ms !important;
+  }
 }
