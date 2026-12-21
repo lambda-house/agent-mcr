@@ -106,7 +106,7 @@ import {
 } from './canvasModel';
 import './rex-mode.css';
 import { flattenActiveSessions } from './projects';
-import { HeaderFigures, asksOperator, sessionMetrics, stateMark } from './liveRow';
+import { HeaderFigures, asksOperator, canMarkSeen, sessionMetrics, stateMark } from './liveRow';
 
 const PINNED_KEY = 'agent-mcr-simple-folders';
 const PLUGIN_ID = 'rex-mode';
@@ -428,8 +428,10 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         setExpandPhase(from ? 'enter' : 'open');
         setExpandedId(id);
       }
+      // Opening is not answering: only a mark that asks nothing (a notification) is taken as seen
+      // here. A prompt or a needs_human ask stays until it is answered or the agent moves on.
       const h = hostedById.get(id);
-      if (h && needsYou(h)) {
+      if (h && needsYou(h) && !asksOperator(h)) {
         void harnessApi.ack(h.id, h.harness?.attention?.since).catch(() => {});
       }
     },
@@ -1327,6 +1329,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         const win: CanvasWindow = { id: 'expanded', content: { kind: 'session', sessionId: expandedId }, x: 0, y: 0, w: 0, h: 0, z: 0 };
         const chrome = windowChrome(win);
         const label = chrome.title;
+        const expandedHosted = hostedById.get(expandedId)!;
         return (
           <>
             <div
@@ -1334,7 +1337,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
               aria-hidden="true"
               onPointerDown={() => collapseSession()}
             />
-            <div ref={panelRef} className={`rex-expand ${expandPhase}`} role="dialog" aria-label={label}>
+            <div key={expandedId} ref={panelRef} className={`rex-expand ${expandPhase}`} role="dialog" aria-label={label}>
               <div className="rex-window-strip rex-expand-strip">
                 <span className="rex-window-title">{chrome.heading}</span>
                 <span className="rex-window-actions">
@@ -1342,6 +1345,21 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
                   <span className="rex-window-actions" onClickCapture={() => collapseSession(false)}>
                     {chrome.actions}
                   </span>
+                  {canMarkSeen(expandedHosted) && (
+                    <button
+                      type="button"
+                      className="rex-window-btn"
+                      aria-label="Mark seen"
+                      title="Mark seen: it ended with this ask open, nothing is left to answer in its terminal"
+                      onClick={() =>
+                        void harnessApi.ack(expandedHosted.id, expandedHosted.harness?.attention?.since).catch(() => {
+                          /* refused while a banner holds acknowledgements (MCR-180): the mark stays */
+                        })
+                      }
+                    >
+                      <Check size={12} />
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="rex-window-btn"

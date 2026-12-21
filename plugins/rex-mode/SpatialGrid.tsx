@@ -11,7 +11,7 @@ import {
   CommandItemText,
   CommandList,
 } from '@ui-sdk/react/command';
-import { AgentMark, harnessApi, journal, usePluginState, type Hosted } from '@agent-mcr/host';
+import { AgentMark, harnessApi, journal, usePluginState } from '@agent-mcr/host';
 import { recentActions } from './activity';
 import { asksOperator } from './liveRow';
 import {
@@ -699,12 +699,6 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
 
   const waiting = sessions.filter((s) => asksOperator(s.hosted));
 
-  const markSeen = (h: Hosted) => {
-    void harnessApi.ack(h.id, h.harness?.attention?.since).catch(() => {
-      /* refused while a banner holds acknowledgements (MCR-180): the mark stays */
-    });
-  };
-
   /* ---- background: marquee selection or panning ---- */
 
   const onRootPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -946,7 +940,6 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
               onResizePointerDown={onResizePointerDown}
               onHover={(id) => setHovered((cur) => (id ?? (cur === o.id ? null : cur)))}
               onOpen={onOpen}
-              onSeen={markSeen}
               onMeasure={onMeasure}
               actions={actions[o.id]}
             />

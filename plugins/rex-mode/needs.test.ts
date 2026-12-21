@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { describe, expect, it } from 'vitest';
 import type { Hosted } from '@agent-mcr/host';
-import { asksOperator, noticeText } from './liveRow';
+import { asksOperator, canMarkSeen, noticeText } from './liveRow';
 
 const session = (harness: Record<string, unknown>, extra: Partial<Hosted> = {}): Hosted =>
   ({ id: 's', cwd: '/p', argv: [], started: 0, meta: {}, exit: null, ...extra, harness: { state: 'working', ...harness } }) as unknown as Hosted;
@@ -57,5 +57,15 @@ describe('asksOperator: what rex-mode counts as "need you"', () => {
     expect(asksOperator(session({ state: 'idle', attention: { kind: 'notification', report: 'done', text: 'Merged', since: 1 } }, { unread: 2 }))).toBe(false);
     expect(asksOperator(session({ state: 'idle', attention: { kind: 'assessment', report: 'status', text: 'Halfway', since: 1 } }))).toBe(false);
     expect(asksOperator(session({ state: 'idle', attention: { kind: 'assessment', untaken: 'notice', text: 'A notice was not taken', since: 1 } }))).toBe(false);
+  });
+
+  it('offers "Mark seen" only for an ended session\'s open ask, never for a live prompt, ask or plan', () => {
+    const exit = { code: 0, signal: null, at: 1 };
+    const ask = { kind: 'assessment', report: 'needs_human', text: 'Pick one', since: 7 };
+    expect(canMarkSeen(session({ state: 'waiting', attention: { kind: 'permission', text: 'Allow?', since: 1 } }))).toBe(false);
+    expect(canMarkSeen(session({ state: 'waiting', attention: { kind: 'permission', text: 'Plan', since: 1, plan: true, ahead: true } }))).toBe(false);
+    expect(canMarkSeen(session({ state: 'idle', attention: ask }))).toBe(false);
+    expect(canMarkSeen(session({ state: 'exited', attention: ask }, { exit } as Partial<Hosted>))).toBe(true);
+    expect(canMarkSeen(session({ state: 'exited', attention: { kind: 'assessment', report: 'done', text: 'Done', since: 1 } }, { exit } as Partial<Hosted>))).toBe(false);
   });
 });

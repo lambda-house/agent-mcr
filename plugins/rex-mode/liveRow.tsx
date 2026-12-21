@@ -74,6 +74,14 @@ export function asksOperator(h: Hosted): boolean {
   return mark.report === 'needs_human' && h.harness?.state !== 'working';
 }
 
+/**
+ * Whether "Mark seen" can take this need's mark away. The service's `ack` clears a notification, or
+ * the report mark of a session that has ended (its prompt can no longer be answered); it never
+ * answers a prompt or a live session's needs_human or plan ask. So the button is offered only for an
+ * ended session's open ask, where it does what it says.
+ */
+export const canMarkSeen = (h: Hosted): boolean => !!h.exit && asksOperator(h) && !!h.harness?.attention?.report;
+
 /** A mark that is not a need: shown as information, in no attention colour */
 export function noticeText(h: Hosted): string {
   const mark = h.harness?.attention;

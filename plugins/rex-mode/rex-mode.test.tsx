@@ -464,13 +464,46 @@ describe('rex-mode plugin', () => {
     expect(panel.textContent).toContain('Fix auth');
     expect(terminalIds()).toEqual(['sess-1']);
     expect(host.querySelectorAll('.rex-window')).toHaveLength(0);
-    expect(harnessApi.ack).toHaveBeenCalledWith('sess-1', 1_700_000_000_000);
+    // Opened is not answered: the live prompt keeps it in "need you", and nothing was acknowledged
+    expect(harnessApi.ack).not.toHaveBeenCalled();
+    expect(host.querySelector('.rex-attention-btn')?.textContent).toContain('1 need you');
+    expect(panel.querySelector('button[aria-label="Mark seen"]')).toBeNull();
 
     // A second press while it is open stays on the one asking agent, still as the panel
     await clickButton('.rex-attention-btn');
     expect(expanded()).not.toBeNull();
     expect(terminalIds()).toEqual(['sess-1']);
     expect(host.querySelectorAll('.rex-window')).toHaveLength(0);
+  });
+
+  it('opening an agent takes only a notification as seen', async () => {
+    const told = makeSession({ id: 'sess-1', profile: 'claude', label: 'Claude Code', name: 'Fix auth', state: 'idle' });
+    (told.harness as { attention?: unknown }).attention = { kind: 'notification', text: 'Turn ended', since: 5 };
+    vi.mocked(harnessApi.listSince).mockResolvedValue({ stamp: '1', sessions: [told] });
+    pluginRegistry.setEnabled(plugin.id, true);
+    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await flush();
+    expect(host.querySelector('.rex-attention-btn')).toBeNull();
+    await openFromGrid('Fix auth');
+    expect(harnessApi.ack).toHaveBeenCalledWith('sess-1', 5);
+  });
+
+  it('an ended session with an open ask stays in "need you" until Mark seen in its panel', async () => {
+    const ended = makeSession({ id: 'sess-9', profile: 'claude', label: 'Claude Code', name: 'Gone', state: 'idle' });
+    Object.assign(ended, { exit: { code: 0, signal: null, at: 2 } });
+    (ended.harness as { attention?: unknown }).attention = { kind: 'assessment', report: 'needs_human', text: 'Pick one', since: 42 };
+    vi.mocked(harnessApi.listSince).mockResolvedValue({ stamp: '1', sessions: [ended] });
+    pluginRegistry.setEnabled(plugin.id, true);
+    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await flush();
+
+    await clickButton('.rex-attention-btn');
+    expect(expanded()).not.toBeNull();
+    expect(host.querySelectorAll('.rex-window')).toHaveLength(0);
+    expect(harnessApi.ack).not.toHaveBeenCalled();
+    await clickButton('.rex-expand button[aria-label="Mark seen"]');
+    expect(harnessApi.ack).toHaveBeenCalledTimes(1);
+    expect(harnessApi.ack).toHaveBeenCalledWith('sess-9', 42);
   });
 
   it('shows no "need you" for agent messages, done reports or a need the agent moved on from', async () => {

@@ -216,7 +216,6 @@ export interface GridCardProps {
   onResizePointerDown: (e: React.PointerEvent, id: string) => void;
   onHover: (id: string | null) => void;
   onOpen: (id: string) => void;
-  onSeen: (h: Hosted) => void;
   /** The natural height of a full card's content, so the grid can size the card to it */
   onMeasure: (id: string, height: number) => void;
   /** Its latest tool calls from its transcript, newest first, while it works */
@@ -239,7 +238,6 @@ export function GridCard({
   onResizePointerDown,
   onHover,
   onOpen,
-  onSeen,
   onMeasure,
   actions,
 }: GridCardProps) {
@@ -412,10 +410,6 @@ export function GridCard({
               <button type="button" className="rex-grid-hitl-btn primary" onClick={() => onOpen(h.id)}>
                 <ExternalLink size={11} aria-hidden="true" />
                 Open to answer
-              </button>
-              <button type="button" className="rex-grid-hitl-btn" onClick={() => onSeen(h)}>
-                <Check size={11} aria-hidden="true" />
-                Mark seen
               </button>
             </span>
           )}

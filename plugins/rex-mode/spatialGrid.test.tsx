@@ -79,10 +79,12 @@ describe('SpatialGrid', () => {
     expect(waiting.classList.contains('needs-you')).toBe(true);
     // What it is doing now leads the card, right under its name: here, its question
     expect(waiting.querySelector('.rex-grid-lead')?.textContent).toBe('Allow Bash(npm test)?');
-    await act(async () => [...waiting.querySelectorAll('button')].find((b) => b.textContent?.includes('Mark seen'))!.click());
-    expect(harnessApi.ack).toHaveBeenCalledWith('wait', 1);
+    // A live prompt is answered in its terminal: no "Mark seen" (the service would not clear it), and
+    // "Open to answer" opens it the card's way without taking the mark as seen
+    expect([...waiting.querySelectorAll('button')].some((b) => b.textContent?.includes('Mark seen'))).toBe(false);
     await act(async () => [...waiting.querySelectorAll('button')].find((b) => b.textContent?.includes('Open to answer'))!.click());
     expect(onOpen).toHaveBeenCalledWith('wait');
+    expect(harnessApi.ack).not.toHaveBeenCalled();
 
     // Collapsing a project leaves one tile in place of its cards, and the link ends at the tile
     await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Collapse agent-mcr"]')!.click());
