@@ -2,14 +2,17 @@ import type { ReactNode } from 'react';
 import {
   Cable,
   Check,
+  Coins,
   Flame,
   FolderLock,
   FolderPen,
   Hourglass,
   Network,
+  RefreshCw,
   ShieldAlert,
   ShieldCheck,
   ShieldQuestion,
+  Timer,
   UserRound,
   type LucideIcon,
 } from 'lucide-react';
@@ -281,6 +284,144 @@ export function SessionFigures({ session: s, cache: withCache = true }: { sessio
           {cost !== null && <span>${cost.toFixed(2)}</span>}
         </span>
       )}
+    </span>
+  );
+}
+
+/** What a live session has used, for the grid card's strip and the window header's chip. */
+export interface SessionMetrics {
+  used: number | null;
+  limit: number | null;
+  pct: number | null;
+  cost: number | null;
+  cache: { warm: boolean; text: string } | null;
+  compactions: number;
+  model: string;
+  tokensIn: number | null;
+  tokensOut: number | null;
+  time: string;
+  tooltip: string;
+}
+
+export function sessionMetrics(h: Hosted, s: Session | undefined, now: number): SessionMetrics {
+  const c = s?.context;
+  const used = c && c.now > 0 ? c.now : null;
+  const limit = s && used ? contextWindow(s)?.size ?? null : null;
+  const cache = s && !h.exit ? cacheState(s, now) : null;
+  const cost = s ? estimatedCost(s) : null;
+  return {
+    used,
+    limit,
+    pct: used && limit ? Math.min(100, Math.round((100 * used) / limit)) : null,
+    cost,
+    cache: cache && (cache.warm || !cache.assumed)
+      ? { warm: cache.warm, text: cache.warm ? `${cache.assumed ? '~' : ''}${runningFor(now, cache.until)}` : 'cold' }
+      : null,
+    compactions: c?.compactions ?? 0,
+    model: s?.model ? s.model.replace(/^claude-/, '').replace(/-\d{8}$/, '') : '',
+    tokensIn: s?.usageKnown ? s.usage.input : null,
+    tokensOut: s?.usageKnown ? s.usage.output : null,
+    time: runningFor(h.started, now),
+    tooltip: s ? metricsTooltip(s, cost, now) : '',
+  };
+}
+
+/** The grid card's strip: context on one line, time, cost, cache and compactions on the next, model and tokens at its end. */
+export function CardMetrics({ m }: { m: SessionMetrics }) {
+  return (
+    <span className="rex-metrics" title={m.tooltip || undefined}>
+      {m.used !== null && (
+        <span className="rex-metrics-context">
+          <span className="rex-metrics-label">Context</span>
+          <span className={`rex-metrics-bar${m.pct !== null && m.pct >= 80 ? ' high' : ''}`}>
+            <span style={{ width: `${m.pct ?? 0}%` }} />
+          </span>
+          <span className={`rex-metrics-value${m.pct !== null && m.pct >= 80 ? ' high' : ''}`}>
+            {compact(m.used)}
+            {m.limit ? ` / ${compact(m.limit)}` : ''}
+            {m.pct !== null ? ` · ${m.pct}%` : ''}
+          </span>
+        </span>
+      )}
+      <span className="rex-metrics-figures">
+        <Figure icon={<Timer size={10} />} value={m.time} title="Running for" />
+        {m.cost !== null && <Figure icon={<Coins size={10} />} value={`$${m.cost.toFixed(2)}`} title="Estimated cost" />}
+        {m.cache && <Figure icon={<Flame size={10} />} value={m.cache.text} tone={m.cache.warm ? 'ember' : 'faint'} title="Prompt cache" />}
+        {m.compactions > 0 && <Figure icon={<RefreshCw size={10} />} value={String(m.compactions)} title="Compactions" />}
+        <span className="rex-metrics-spacer" />
+        {(m.model || m.tokensIn !== null) && (
+          <span className="rex-metrics-model">
+            {[m.model, m.tokensIn !== null ? `${compact(m.tokensIn)} in` : '', m.tokensOut !== null ? `${compact(m.tokensOut)} out` : '']
+              .filter(Boolean)
+              .join(' · ')}
+          </span>
+        )}
+      </span>
+    </span>
+  );
+}
+
+function Figure({ icon, value, title, tone }: { icon: ReactNode; value: string; title: string; tone?: 'ember' | 'faint' }) {
+  return (
+    <span className={`rex-figure${tone ? ` ${tone}` : ''}`} title={title}>
+      {icon}
+      {value}
+    </span>
+  );
+}
+
+/** The window header's chip: context with a small bar, then time, cost, cache and compactions, set apart by thin rules. */
+export function HeaderFigures({ m }: { m: SessionMetrics }) {
+  const parts: ReactNode[] = [];
+  if (m.used !== null) {
+    parts.push(
+      <span key="ctx" className="rex-chip-part">
+        <span className="rex-chip-label">ctx</span>
+        <span className={`rex-chip-bar${m.pct !== null && m.pct >= 80 ? ' high' : ''}`}>
+          <span style={{ width: `${m.pct ?? 0}%` }} />
+        </span>
+        <strong>{compact(m.used)}</strong>
+        {m.limit ? <span className="rex-chip-faint">/ {compact(m.limit)}</span> : null}
+      </span>,
+    );
+  }
+  parts.push(
+    <span key="time" className="rex-chip-part" title="Running for">
+      <Timer size={11} />
+      <strong>{m.time}</strong>
+    </span>,
+  );
+  if (m.cost !== null) {
+    parts.push(
+      <span key="cost" className="rex-chip-part" title="Estimated cost">
+        <Coins size={11} />
+        <strong>${m.cost.toFixed(2)}</strong>
+      </span>,
+    );
+  }
+  if (m.cache) {
+    parts.push(
+      <span key="cache" className={`rex-chip-part${m.cache.warm ? ' ember' : ''}`} title="Prompt cache">
+        <Flame size={11} />
+        <strong>{m.cache.text}</strong>
+        {m.cache.warm && <span className="rex-chip-faint">cache</span>}
+      </span>,
+    );
+  }
+  if (m.compactions > 0) {
+    parts.push(
+      <span key="compact" className="rex-chip-part" title="Compactions">
+        <RefreshCw size={11} />
+        <strong>{m.compactions}</strong>
+      </span>,
+    );
+  }
+  const tip = [m.tooltip, [m.model, m.tokensIn !== null ? `${compact(m.tokensIn)} in · ${compact(m.tokensOut ?? 0)} out` : ''].filter(Boolean).join(' · ')]
+    .filter(Boolean)
+    .join('\n');
+  return (
+    <span className="rex-chip" title={tip || undefined}>
+      {parts}
     </span>
   );
 }

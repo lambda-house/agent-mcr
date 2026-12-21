@@ -1245,9 +1245,9 @@
 .rex-grid-hitl {
   flex: 0 0 100%;
   display: flex;
-  gap: 6px;
+  gap: 8px;
   box-sizing: border-box;
-  padding: 6px 8px 2px 9px;
+  padding: 8px 8px 4px 9px;
 }
 
 .rex-grid-hitl-btn {
@@ -1592,50 +1592,6 @@
   background: var(--accent);
 }
 
-/* A session window's figures in its title strip: context, cost, cache and running time in one line */
-.rex-window-figures {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
-  color: var(--text-muted);
-  font-size: var(--fs-11);
-  font-weight: 400;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
-.rex-window-figures .hs-metrics {
-  flex-direction: row;
-  align-items: center;
-  gap: 8px;
-  font-size: inherit;
-}
-
-.rex-window-figures .hs-ctx {
-  height: auto;
-  background: none;
-  color: inherit;
-  font-weight: 400;
-}
-
-.rex-window-figures .hs-ctx::after {
-  content: 'ctx';
-  margin-left: 3px;
-}
-
-.rex-window-figures .hs-metric-cache {
-  color: inherit;
-}
-
-.rex-window-state {
-  flex-shrink: 0;
-}
-
-.rex-window-figures .hs-figures {
-  gap: 8px;
-}
-
 /* Project and branch tags give way first when the strip is narrow */
 .rex-window-title > .rex-window-tag {
   flex: 0 1 auto;
@@ -1836,4 +1792,182 @@
   font-weight: 600;
   letter-spacing: 0.04em;
   text-transform: uppercase;
+}
+
+/* The secondary facts under the current work breathe: a few pixels between each line */
+.rex-grid-card .hs-item-text > small {
+  margin-top: 4px;
+}
+
+.rex-grid-card .rex-branch-row {
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.rex-grid-card .rex-grid-subs {
+  gap: 6px;
+  padding-top: 6px;
+}
+
+/* A grid card's session strip: context, then time, cost, cache, compactions, model and tokens */
+.rex-metrics {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 6px 9px 0;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.rex-metrics-context,
+.rex-metrics-figures {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.rex-metrics-figures {
+  gap: 10px;
+}
+
+.rex-metrics-label {
+  color: var(--text-faint);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+.rex-metrics-bar,
+.rex-chip-bar {
+  position: relative;
+  flex: 1 1 auto;
+  height: 5px;
+  min-width: 24px;
+  border-radius: 3px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+.rex-metrics-bar > span,
+.rex-chip-bar > span {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: inherit;
+  background: var(--accent-fill);
+}
+
+.rex-metrics-bar.high > span,
+.rex-chip-bar.high > span {
+  background: var(--warn);
+}
+
+.rex-metrics-value.high {
+  color: var(--warn);
+}
+
+.rex-figure {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.rex-figure > svg {
+  color: var(--text-faint);
+}
+
+.rex-figure.ember,
+.rex-figure.ember > svg {
+  color: var(--cat-orange);
+}
+
+.rex-figure.faint {
+  color: var(--text-faint);
+}
+
+.rex-metrics-spacer {
+  flex: 1 1 auto;
+}
+
+.rex-metrics-model {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-faint);
+  font-size: 10px;
+}
+
+/* A session window's chip in its title strip: context with a small bar, then time, cost, cache and
+   compactions, each a part set apart by a thin rule */
+.rex-chip {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  height: 20px;
+  padding: 0 1px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-2);
+  color: var(--text-muted);
+  font-size: var(--fs-11);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.rex-chip-part {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 7px;
+}
+
+.rex-chip-part + .rex-chip-part {
+  border-left: 1px solid var(--line);
+}
+
+.rex-chip-part > svg {
+  color: var(--text-muted);
+}
+
+.rex-chip-part strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.rex-chip-part.ember > svg,
+.rex-chip-part.ember strong {
+  color: var(--cat-orange);
+}
+
+.rex-chip-label {
+  color: var(--text-faint);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.rex-chip-bar {
+  flex: 0 0 40px;
+  height: 4px;
+  background: var(--line);
+}
+
+.rex-chip-faint {
+  color: var(--text-faint);
+  font-size: 10.5px;
+}
+
+/* The state stays whole in a window's title strip; the tags give way */
+.rex-window-state {
+  flex-shrink: 0;
+}
+
+/* Only the current-work area gives up height when the card is short: the name and the fact lines keep theirs */
+.rex-grid-card .hs-item-text > :not(.rex-grid-lead) {
+  flex-shrink: 0;
 }

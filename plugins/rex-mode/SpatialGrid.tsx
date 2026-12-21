@@ -582,8 +582,9 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
     );
   };
 
-  // A full card's height follows what it shows, snapped to whole rows: it shrinks freely, and grows
-  // only where the rows below are free and its frame does not cross another project's
+  // A full card's height follows what it shows, snapped to whole rows. It shrinks freely. It grows into
+  // free rows; where the rows below are taken, everything below its bottom moves down to make room, so
+  // nothing overlaps and the layout keeps its shape.
   const [heights, setHeights] = useState<Record<string, number>>({});
   const onMeasure = useCallback(
     (id: string, height: number) => setHeights((prev) => (prev[id] === height ? prev : { ...prev, [id]: height })),
@@ -593,6 +594,7 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
     update((l) => {
       let obs = visibleObstacles(nodes, l);
       let cards = l.cards;
+      let places = l.projects;
       for (const n of nodes) {
         const c = cards[n.id];
         const height = heights[n.id];
@@ -602,12 +604,19 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
         const next = { id: n.id, col: c.col, row: c.row, colSpan: c.colSpan, rowSpan: rows };
         const moved = obs.map((o) => (o.id === n.id ? next : o));
         if (rows > c.rowSpan && (hasCollision(next, obs, new Set([n.id])) || framesClash(nodes, moved, new Set([n.project])))) {
-          continue;
+          const bottom = c.row + c.rowSpan;
+          const delta = rows - c.rowSpan;
+          cards = Object.fromEntries(
+            Object.entries(cards).map(([id, k]) => [id, id !== n.id && k.row >= bottom ? { ...k, row: k.row + delta } : k]),
+          );
+          places = Object.fromEntries(
+            Object.entries(places).map(([id, p]) => [id, p.collapsed && p.row >= bottom ? { ...p, row: p.row + delta } : p]),
+          );
         }
         cards = { ...cards, [n.id]: { ...c, rowSpan: rows, compact: false } };
-        obs = moved;
+        obs = visibleObstacles(nodes, { cards, projects: places });
       }
-      return cards === l.cards ? l : { ...l, cards };
+      return cards === l.cards ? l : { cards, projects: places };
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [heights, nodes]);

@@ -73,7 +73,6 @@ import {
   notAllowed,
   pickDirectory,
   pluginRegistry,
-  runningFor,
   shortPath,
   tildePath,
   topRowProps,
@@ -107,7 +106,7 @@ import {
 } from './canvasModel';
 import './rex-mode.css';
 import { flattenActiveSessions } from './projects';
-import { SessionFigures, asksOperator, stateMark } from './liveRow';
+import { HeaderFigures, asksOperator, sessionMetrics, stateMark } from './liveRow';
 
 const PINNED_KEY = 'agent-mcr-simple-folders';
 const PLUGIN_ID = 'rex-mode';
@@ -1173,10 +1172,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
               )}
               <span className="hs-state-text">{mark.label}</span>
             </span>
-            <span className="rex-window-figures">
-              {indexed && <SessionFigures session={indexed} cache={!h.exit} />}
-              <span title={`Running for ${runningFor(h.started, now)}`}>{runningFor(h.started, now)}</span>
-            </span>
+            <HeaderFigures m={sessionMetrics(h, indexed, now)} />
           </>
         ),
         actions: (

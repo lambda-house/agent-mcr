@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, type default as React } from 'react';
 import { Check, CornerDownRight, ExternalLink, Folder, GitBranch, Maximize2, Minimize2, Network, X } from 'lucide-react';
 import { AgentMark, STATE_LABEL, hostedState, runningFor, sessionSummary, subagentActive, type Hosted } from '@agent-mcr/host';
 import type { Session } from '@lambda-house/journal';
-import { RexHostedRow, asksOperator, rowIdle, stateMark } from './liveRow';
+import { CardMetrics, RexHostedRow, asksOperator, rowIdle, sessionMetrics, stateMark } from './liveRow';
 import { samplePolyline, type Point, type PxRect, type RoutedEdge } from './gridGeometry';
 import type { LinkKind, MessageKind } from './gridModel';
 
@@ -357,7 +357,7 @@ export function GridCard({
             <RexHostedRow
               hosted={h}
               label={s.label}
-              session={s.indexed}
+              session={undefined}
               summary={null}
               before={before}
               after={after}
@@ -419,6 +419,7 @@ export function GridCard({
               </button>
             </span>
           )}
+          <CardMetrics m={sessionMetrics(h, s.indexed, now)} />
         </div>
       )}
       <span
