@@ -23,9 +23,13 @@ import { watchWindowActivity } from './utils/motion';
 import { loadAgents } from './utils/agents';
 import { initPluginHost } from './plugins/host';
 import { startRuntimePlugins } from './plugins/runtime';
+import { reportPluginStatus } from './plugins/report';
 
 initPluginHost();
-if ('__TAURI_INTERNALS__' in window) void startRuntimePlugins();
+if ('__TAURI_INTERNALS__' in window) {
+  void startRuntimePlugins();
+  reportPluginStatus();
+}
 
 if ('__TAURI_INTERNALS__' in window) startIncidentLog();
 

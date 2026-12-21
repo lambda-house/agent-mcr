@@ -1347,6 +1347,7 @@ You are the root Supervisor: you run the owner's requests as tracks and keep the
 - Reconcile stale cockpit entries; send a status report after each round.
 - You only propose profile changes, as a need with the difference in `detail`; the operator edits profiles in the app.
 - `terminal_write` asks the operator at every call. Switching your own session to auto by hand would let a classifier approve it: never do that.
+- When the owner asks to change how Agent MCR looks or behaves, a UI plugin may do it without an app build: guide topic `plugins`.
 - Done: the owner's request is closed in its ticket with evidence and its validations named.
 "#,
         "lead" => r#"## Lead
