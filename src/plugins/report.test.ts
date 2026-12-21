@@ -48,4 +48,33 @@ describe('reportPluginStatus', () => {
     expect(sent[1].some((r) => r.error)).toBe(false);
     stop();
   });
+
+  it('keeps a built-in apart from a folder plugin of its id, and tries again after a failed send', async () => {
+    vi.useFakeTimers();
+    const state: RuntimePluginState = {
+      dir: '/p',
+      known: new Map([['layouts', { manifest: manifest('layouts', '9'), digest: 'x' }]]),
+      loaded: new Map(),
+      errors: new Map([['layouts', 'id is taken by a built-in plugin']]),
+    };
+    const sent: ReportedPlugin[][] = [];
+    let fail = true;
+    const stop = reportPluginStatus({
+      send: async (rows) => { if (fail) { fail = false; throw new Error('service away'); } sent.push(rows); },
+      registry: { subscribe: () => () => {}, listPlugins: () => [{ id: 'layouts', name: 'Layouts', enabled: true }] },
+      runtime: { subscribe: () => () => {}, getSnapshot: () => state },
+      now: () => 7,
+      delayMs: 10,
+    });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await vi.advanceTimersByTimeAsync(10);
+    expect(sent).toEqual([]);
+    await vi.advanceTimersByTimeAsync(5000 + 10);
+    expect(sent).toEqual([[
+      { id: 'layouts', version: undefined, source: 'built-in', enabled: true, loaded: true },
+      { id: 'layouts', version: '9', source: 'external', enabled: false, loaded: false, error: 'id is taken by a built-in plugin', errorAt: 7 },
+    ]]);
+    stop();
+  });
 });

@@ -500,6 +500,7 @@ const APP_STATE: &[&str] = &[
     // Settings and state
     FILE,
     crate::ui_plugins::APPROVALS_FILE,
+    crate::ui_plugins::STATUS_FILE,
     "access.json",
     "feature-delivery.json",
     "features.json",
@@ -2751,7 +2752,7 @@ mod tests {
             canon, raw, Some(&canon.join("cfg/plugins")), &raw.join("cfg/plugins"), path,
         );
         for root in [raw, canon] {
-            for file in [FILE, crate::ui_plugins::APPROVALS_FILE] {
+            for file in [FILE, crate::ui_plugins::APPROVALS_FILE, crate::ui_plugins::STATUS_FILE] {
                 assert!(ignore(&root.join("cfg").join(file)));
                 assert!(!ignore(&root.join("src").join(file)));
             }

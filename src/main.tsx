@@ -24,11 +24,13 @@ import { loadAgents } from './utils/agents';
 import { initPluginHost } from './plugins/host';
 import { startRuntimePlugins } from './plugins/runtime';
 import { reportPluginStatus } from './plugins/report';
+import { documentWindowPath } from './utils/documentWindow';
 
 initPluginHost();
 if ('__TAURI_INTERNALS__' in window) {
   void startRuntimePlugins();
-  reportPluginStatus();
+  // Document windows run their own loader; the main window speaks for the app
+  if (!documentWindowPath) reportPluginStatus();
 }
 
 if ('__TAURI_INTERNALS__' in window) startIncidentLog();

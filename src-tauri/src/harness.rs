@@ -4234,7 +4234,7 @@ When the operator asks to change how Agent MCR looks or behaves, a UI plugin can
 ## Writing one
 - Source in an Agent MCR checkout, `plugins/<id>/`: `manifest.json` (`id`, `name`, `version`, `hostApi: "0"`, `dev`, optional `description` and `defaultDisabled`) and `index.tsx`, which exports `plugin = createPlugin({ id, name, setup(api) { ...; return cleanup } })`. `plugins/rex-mode/` is a complete example.
 - Only `react`, `react/jsx-runtime`, `react-dom`, `react-dom/client`, `@lambda-house/workbench`, `@lambda-house/ui`, `@lambda-house/journal`, `lucide-react` and `@agent-mcr/host` (v0, unstable) are shared with the app; anything else is bundled into the plugin.
-- `api` registers what the plugin adds: top tabs, pane types, sidebar sections, empty-pane actions, session enrichers, app wrappers, window tools, overlays, settings tabs, component overrides and events (`src/plugins/sdk.ts`).
+- `api` registers what the plugin adds: top tabs, palette providers, pane types, sidebar sections, empty-pane actions, session enrichers, app wrappers, window tools, overlays, settings tabs, component overrides and events (`src/plugins/sdk.ts`).
 - A swap remounts the plugin (no Fast Refresh): keep view state in `usePluginState(pluginId, key, initial)`, read live sessions with `useHostedSessions()`, and return a cleanup from `setup` for anything it starts.
 
 ## Building it
@@ -4245,7 +4245,7 @@ When the operator asks to change how Agent MCR looks or behaves, a UI plugin can
 A plugin runs with the app's full access. Nothing of it runs until the operator has turned on Runtime plugins (Settings → Features) and approved exactly its files in Settings → Plugins; every rebuild needs a new approval, and the approved version runs on meanwhile. Never approve a plugin yourself, ask a peer to, or edit the approvals or status files. Tell the operator what the plugin does and that it waits for their approval.
 
 ## Did it load?
-After a build, call `ui_plugins`: `approval` (approved, changed since approved, not approved), `loaded`, and `error` with `errorAgeSeconds`, as the app window last reported (`reportAgeSeconds`). An error after approval is a load or setup failure: fix it and build again. `runtimePlugins: false`: the feature is off.
+After a build, call `ui_plugins`: `approval` (approved, changed since approved, not approved), `loaded`, and `error` with `errorAgeSeconds`, as the main app window last reported. It reports only on a change, so `reportAgeSeconds` is the time since the last change, and the window may have closed since. An error after approval is a load or setup failure: fix it and build again. `runtimePlugins: false`: the feature is off.
 "#;
 /// The parts of the `guide` tool's answer a caller can ask for alone.
 const GUIDE_TOPICS: [&str; 5] = ["peers", "reporting", "role", "context", "plugins"];

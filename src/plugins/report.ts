@@ -21,6 +21,9 @@ interface ReportDeps {
   delayMs: number;
 }
 
+/** After a failed send, the next try (ponytail: fixed, a backoff if the service stays away long) */
+const RETRY_MS = 5000;
+
 const defaults: ReportDeps = {
   send: (plugins) => invoke('ui_plugins_report', { plugins }),
   registry: pluginRegistry,
@@ -38,20 +41,23 @@ export function reportPluginStatus(deps: Partial<ReportDeps> = {}): () => void {
   const since = new Map<string, { message: string; at: number }>();
   let last = '';
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let retry: ReturnType<typeof setTimeout> | undefined;
+  let stopped = false;
 
   const snapshot = (): ReportedPlugin[] => {
     const state = runtime.getSnapshot();
-    const rows: ReportedPlugin[] = registry.listPlugins().map((p) => {
-      const external = state.known.has(p.id);
-      return { id: p.id, version: p.version, source: external ? 'external' : 'built-in', enabled: p.enabled, loaded: external ? state.loaded.has(p.id) : p.enabled };
-    });
+    // A registered runtime plugin is a loaded one; an id the folder shares with a built-in stays the built-in's
+    const rows: ReportedPlugin[] = registry.listPlugins().map((p) => ({
+      id: p.id, version: p.version, source: state.loaded.has(p.id) ? 'external' : 'built-in', enabled: p.enabled, loaded: p.enabled,
+    }));
     // A runtime plugin that failed before it registered is still named
     for (const id of state.errors.keys()) {
-      if (!rows.some((r) => r.id === id)) rows.push({ id, version: state.known.get(id)?.manifest.version, source: 'external', enabled: false, loaded: false });
+      if (!rows.some((r) => r.id === id && r.source === 'external')) rows.push({ id, version: state.known.get(id)?.manifest.version, source: 'external', enabled: false, loaded: false });
     }
     for (const id of [...since.keys()]) if (!state.errors.has(id)) since.delete(id);
     return rows.map((row) => {
-      const message = state.errors.get(row.id);
+      // Errors are the runtime loader's: never a built-in's
+      const message = row.source === 'external' ? state.errors.get(row.id) : undefined;
       if (message === undefined) return row;
       const seen = since.get(row.id);
       const at = seen?.message === message ? seen.at : now();
@@ -69,6 +75,7 @@ export function reportPluginStatus(deps: Partial<ReportDeps> = {}): () => void {
     send(rows).catch((error) => {
       last = '';
       console.error('[runtime-plugin] could not report plugin status', error);
+      if (!stopped) retry = setTimeout(schedule, RETRY_MS);
     });
   };
   const schedule = () => {
@@ -78,7 +85,9 @@ export function reportPluginStatus(deps: Partial<ReportDeps> = {}): () => void {
   const stops = [registry.subscribe(schedule), runtime.subscribe(schedule)];
   schedule();
   return () => {
+    stopped = true;
     if (timer !== undefined) clearTimeout(timer);
+    if (retry !== undefined) clearTimeout(retry);
     stops.forEach((stop) => stop());
   };
 }
