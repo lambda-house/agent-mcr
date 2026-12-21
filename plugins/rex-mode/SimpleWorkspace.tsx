@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   BarChart3,
   Brain,
@@ -10,7 +10,6 @@ import {
   GitCompare,
   History,
   IdCard,
-  LayoutGrid,
   ListTodo,
   Moon,
   Network,
@@ -22,8 +21,6 @@ import {
   Settings,
   StickyNote,
   Sun,
-  Terminal,
-  X,
 } from 'lucide-react';
 import { Button } from '@lambda-house/ui';
 import {
@@ -75,10 +72,7 @@ import {
   notAllowed,
   pickDirectory,
   pluginRegistry,
-  runningFor,
-  sessionSummary,
   shortPath,
-  subagentActive,
   tildePath,
   topRowProps,
   useHostedSessions,
@@ -109,7 +103,7 @@ import {
 } from './canvasModel';
 import './rex-mode.css';
 import { flattenActiveSessions } from './projects';
-import { RexHostedRow, SessionFigures, cacheClass, rowIdle, shellHealth, stateMark } from './liveRow';
+import { SessionFigures, stateMark } from './liveRow';
 
 const PINNED_KEY = 'agent-mcr-simple-folders';
 const PLUGIN_ID = 'rex-mode';
@@ -133,49 +127,11 @@ function savePinned(folders: string[]) {
 }
 
 
-const CARD_W = 360;
-const CARD_H = 92;
-const CARD_GAP = 14;
-const CARD_COLS = 3;
-
-/** Where each closed-agent card sits: where the person dropped it, else a tidy grid below the windows. */
-function cardRects(
-  windows: CanvasState['windows'],
-  ids: string[],
-  dropped: Record<string, { x: number; y: number }>,
-  heights: Record<string, number> = {},
-): Array<{ id: string; x: number; y: number; w: number; h: number }> {
-  const minX = windows.length ? Math.min(...windows.map((w) => w.x)) : 24;
-  const startY = windows.length ? Math.max(...windows.map((w) => w.y + w.h)) + 24 : 56;
-  const rects: Array<{ id: string; x: number; y: number; w: number; h: number }> = [];
-  let col = 0;
-  let rowY = startY;
-  let rowH = 0;
-  for (const id of ids) {
-    const at = dropped[id];
-    if (at) {
-      rects.push({ id, x: at.x, y: at.y, w: CARD_W, h: heights[id] ?? CARD_H });
-      continue;
-    }
-    if (col >= CARD_COLS) {
-      col = 0;
-      rowY += rowH + CARD_GAP;
-      rowH = 0;
-    }
-    const h = heights[id] ?? CARD_H;
-    rects.push({ id, x: minX + col * (CARD_W + CARD_GAP), y: rowY, w: CARD_W, h });
-    rowH = Math.max(rowH, h);
-    col += 1;
-  }
-  return rects;
-}
-
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const isAgentProfile = (h: Hosted) => (h.harness?.profile || h.meta.profile || 'shell') !== 'shell';
 const modSymbol = PLATFORM === 'macos' ? '⌘' : 'Ctrl+';
 
 const WORKSPACE_VIEWS: { view: CanvasView; label: string; meta: string }[] = [
-  { view: 'grid', label: 'Spatial Grid', meta: 'Agents by project, with their links' },
   { view: 'history', label: 'Past Sessions (Session Inspector)', meta: 'Search transcripts & resume' },
   { view: 'slack', label: 'Integrations (Slack)', meta: 'Approvals & channels' },
   { view: 'board-reports', label: 'Reports', meta: 'Board reports' },
@@ -185,7 +141,6 @@ const WORKSPACE_VIEWS: { view: CanvasView; label: string; meta: string }[] = [
 ];
 
 const QUICK_VIEWS: CanvasView[] = [
-  'grid',
   'board-reports',
   'board-work',
   'board-notes',
@@ -214,8 +169,6 @@ function ViewIcon({ view, size = 13 }: { view: CanvasView; size?: number }) {
       return <ListTodo size={size} />;
     case 'stats':
       return <BarChart3 size={size} />;
-    case 'grid':
-      return <LayoutGrid size={size} />;
   }
 }
 
@@ -368,30 +321,6 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     setCanvas((prev) => pruneWindows(prev, (id) => hostedById.has(id)));
   }, [live, hostedById, setCanvas]);
 
-  // Every running session gets its own window: all of them on first mount, new ones as they appear.
-  // Sessions already seen are remembered, so a window closed by hand is not reopened.
-  const [seenSessions, setSeenSessions] = usePluginState<string[] | null>(PLUGIN_ID, 'canvasSeenSessions', null);
-  useEffect(() => {
-    if (!live) return;
-    const running = hosted.filter((h) => !h.exit && !h.meta.install && isAgentProfile(h));
-    const seen = new Set(seenSessions ?? []);
-    const fresh = running.filter((h) => !seen.has(h.id));
-    if (fresh.length === 0) return;
-    const first = seenSessions === null;
-    setSeenSessions([...seen, ...fresh.map((h) => h.id)]);
-    setCanvas((prev) => {
-      let next = prev;
-      for (const h of fresh) {
-        next = addWindow(next, { kind: 'session', sessionId: h.id }, canvasSizeRef.current);
-      }
-      if (!first) return next;
-      next = arrangeWindows(next, canvasSizeRef.current);
-      const top = next.windows.find((w) => w.content.kind === 'session' && w.content.sessionId === fresh[0].id);
-      return top ? focusWindow(next, top.id) : next;
-    });
-    if (first) setFitRequest((n) => n + 1);
-  }, [hosted, live, seenSessions, setSeenSessions, setCanvas]);
-
   const focusedWin = useMemo(() => {
     const exact = canvas.windows.find((w) => w.id === canvas.focusedId);
     if (exact) return exact;
@@ -535,7 +464,8 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
 
   // Tidy layout: windows are tiled into an even grid whenever one opens or closes, until the person
   // moves or resizes a window by hand; "Arrange Windows" turns it back on.
-  const [tidy, setTidy] = usePluginState<boolean>(PLUGIN_ID, 'canvasTidy', true);
+  // Off at first: the grid is the base, so one opened window should not be tiled over all of it
+  const [tidy, setTidy] = usePluginState<boolean>(PLUGIN_ID, 'canvasTidyOverGrid', false);
   const geometry = (wins: CanvasState['windows']) => wins.map((w) => `${w.x},${w.y},${w.w},${w.h}`).join('|');
   const tidyRef = useRef({ ids: canvas.windows.map((w) => w.id).join(), geo: geometry(canvas.windows) });
   useEffect(() => {
@@ -627,67 +557,20 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     [activeSessions, status?.home, sessionTitles, indexedByKey],
   );
 
-  // Running agents whose window is closed stay on the canvas as compact cards
-  const openSessionIds = useMemo(
-    () => new Set(canvas.windows.flatMap((w) => (w.content.kind === 'session' ? [w.content.sessionId] : []))),
-    [canvas.windows],
-  );
-  const closedAgents = useMemo(
-    () => activeSessions.filter((f) => isAgentProfile(f.session) && !openSessionIds.has(f.session.id)),
-    [activeSessions, openSessionIds],
-  );
-
-  // Cards live in the canvas world: where the person dropped them, else a tidy grid below the windows
-  const [cardDrops, setCardDrops] = usePluginState<Record<string, { x: number; y: number }>>(PLUGIN_ID, 'canvasCardDrops', () => ({}));
-  const closedIds = useMemo(() => closedAgents.map((f) => f.session.id), [closedAgents]);
-  // Measured card heights keep a row's taller cards from covering the next row
-  const cardEls = useRef(new Map<string, HTMLDivElement>());
-  const [cardHeights, setCardHeights] = useState<Record<string, number>>({});
-  useLayoutEffect(() => {
-    let changed = false;
-    const next: Record<string, number> = {};
-    for (const id of closedIds) {
-      const el = cardEls.current.get(id);
-      const h = el ? Math.round(el.getBoundingClientRect().height) : 0;
-      if (h > 0) {
-        next[id] = h;
-        if (cardHeights[id] !== h) changed = true;
-      }
-    }
-    if (changed || Object.keys(next).length !== Object.keys(cardHeights).length) setCardHeights(next);
-  });
-  const cardBounds = useCallback(
-    (windows: CanvasState['windows']) => cardRects(windows, closedIds, cardDrops, cardHeights),
-    [closedIds, cardDrops, cardHeights],
-  );
-  // Changes, Profile & Usage and Memory & Documents open beside the agent they belong to: next to
-  // its window, or next to its card when the window is closed.
+  // Changes, Profile & Usage and Memory & Documents open beside the agent's window when it is open
   const openView = useCallback(
     (view: CanvasView, sessionId?: string) => {
       const scoped = SCOPED_VIEWS.includes(view) ? sessionId : undefined;
       const content: CanvasContent = { kind: 'view', view, sessionId: scoped };
       setCanvas((prev) => {
-        let anchor: { x: number; y: number; w: number; h: number } | undefined;
-        if (scoped) {
-          anchor =
-            prev.windows.find((w) => w.content.kind === 'session' && w.content.sessionId === scoped) ??
-            cardBounds(prev.windows).find((r) => r.id === scoped);
-        }
+        const anchor = scoped
+          ? prev.windows.find((w) => w.content.kind === 'session' && w.content.sessionId === scoped)
+          : undefined;
         return addWindow(prev, content, canvasSizeRef.current, anchor);
       });
     },
-    [cardBounds, setCanvas],
+    [setCanvas],
   );
-  const cardDrag = useRef<{ id: string; sx: number; sy: number; x: number; y: number; moved: boolean } | null>(null);
-  const zoom = canvas.viewport.zoom || 1;
-  const closedKey = closedIds.join();
-  const lastClosedKey = useRef(closedKey);
-  useEffect(() => {
-    if (lastClosedKey.current === closedKey) return;
-    lastClosedKey.current = closedKey;
-    setFitRequest((n) => n + 1);
-  }, [closedKey]);
-
   const waitingCount = useMemo(
     () => hosted.filter((h) => !h.meta.install && needsYou(h)).length,
     [hosted],
@@ -985,9 +868,6 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         </div>
       );
     }
-    if (view === 'grid') {
-      return <SpatialGrid sessions={gridSessions} onOpen={openSession} />;
-    }
     if (view === 'stats') {
       return (
         <div className="hs-stats rex-sheet-stats">
@@ -1257,204 +1137,6 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     </div>
   );
 
-  const cardNodes = closedAgents.length > 0 && (
-    <>
-      {cardBounds(canvas.windows).map((rect) => {
-        const f = closedAgents.find((x) => x.session.id === rect.id);
-        if (!f) return null;
-        const { session: h, projectRoot, branchTag } = f;
-        const now = Date.now();
-        const state = hostedState(h);
-        const label = liveSessionLabel(h, sessionTitles);
-        const waiting = needsYou(h) || state === 'waiting';
-        const projectName = shortPath(tildePath(projectRoot, status?.home ?? ''));
-        const subs = (h.subagents ?? []).filter((a) => !a.finished);
-        const shells = h.exit ? [] : h.shells ?? [];
-        const profile = h.harness?.profile || h.meta.profile || '';
-        const indexed = h.harness?.agentSession ? indexedByKey.get(`${profile}:${h.harness.agentSession}`) : undefined;
-        const executors = executorCounts.get(h.id) ?? 0;
-        const supervisorId = h.harness?.supervisor || '';
-        const supervisorSession = supervisorId ? hostedById.get(supervisorId) : undefined;
-        const supervisorName = supervisorSession ? liveSessionLabel(supervisorSession, sessionTitles) : 'a session';
-        const cardClass = [
-          'rex-agent-card',
-          'hs-list',
-          'hs-row',
-          waiting ? 'is-waiting' : '',
-          needsYou(h) ? 'needs-you' : '',
-          rowIdle(h) ? 'idle' : '',
-          cacheClass(h, indexed, now),
-          executors > 0 ? 'is-supervisor' : '',
-          supervisorId ? 'is-executor' : '',
-        ]
-          .filter(Boolean)
-          .join(' ');
-
-        return (
-          <div
-            key={h.id}
-            ref={(el) => {
-              if (el) cardEls.current.set(h.id, el);
-              else cardEls.current.delete(h.id);
-            }}
-            className={cardClass}
-            style={{ left: rect.x, top: rect.y, width: rect.w }}
-            onPointerDown={(e) => {
-              if (e.button !== 0) return;
-              const target = e.target as Element;
-              if (target.closest('button')) return;
-              e.stopPropagation();
-              cardDrag.current = { id: h.id, sx: e.clientX, sy: e.clientY, x: rect.x, y: rect.y, moved: false };
-              e.currentTarget.setPointerCapture?.(e.pointerId);
-            }}
-            onPointerMove={(e) => {
-              const d = cardDrag.current;
-              if (!d || d.id !== h.id) return;
-              const dx = (e.clientX - d.sx) / zoom;
-              const dy = (e.clientY - d.sy) / zoom;
-              if (!d.moved && Math.hypot(dx, dy) * zoom < 4) return;
-              d.moved = true;
-              setCardDrops((prev) => ({ ...prev, [h.id]: { x: Math.round(d.x + dx), y: Math.round(d.y + dy) } }));
-            }}
-            onPointerUp={(e) => {
-              const d = cardDrag.current;
-              cardDrag.current = null;
-              e.currentTarget.releasePointerCapture?.(e.pointerId);
-              if (d && d.id === h.id && !d.moved) openSession(h.id);
-            }}
-            onPointerCancel={() => {
-              cardDrag.current = null;
-            }}
-            role="button"
-            tabIndex={0}
-            aria-label={`Open ${label}`}
-            title={`${STATE_LABEL[state]} · pid ${h.pid ?? '?'}\n${h.argv.join(' ')}\n${h.cwd}`}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                openSession(h.id);
-              }
-            }}
-          >
-            <div className="rex-agent-card-item">
-              <RexHostedRow
-                hosted={h}
-                label={label}
-                session={indexed}
-                summary={sessionSummary(h, now)}
-                before={
-                  supervisorId ? (
-                    <span
-                      className="hs-rel executor"
-                      title={`Executor of ${supervisorName}`}
-                      aria-label="Executor"
-                    >
-                      <CornerDownRight size={11} />
-                    </span>
-                  ) : undefined
-                }
-                after={
-                  executors > 0 ? (
-                    <span
-                      className="hs-rel supervisor"
-                      title={`Supervises ${executors} executor${executors > 1 ? 's' : ''}`}
-                      aria-label={`Supervisor of ${executors}`}
-                    >
-                      <Network size={11} />
-                      {executors}
-                    </span>
-                  ) : undefined
-                }
-                under={
-                  <small className="hs-under" title={projectRoot}>
-                    <span className="hs-rel subdir" title={projectRoot}>
-                      {projectName}
-                    </span>
-                  </small>
-                }
-              />
-            </div>
-            <span className="hs-actions rex-agent-card-actions">
-              <button
-                type="button"
-                className="rex-window-btn"
-                aria-label={`${h.exit ? 'Forget' : 'Stop'} ${label}`}
-                title={h.exit ? 'Forget session' : 'Stop session'}
-                onPointerDown={(e) => e.stopPropagation()}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  void stopOrForgetSession(h);
-                }}
-              >
-                <X size={12} />
-              </button>
-            </span>
-            {branchTag && (
-              <span className="rex-branch-row" title={`Worktree / branch: ${branchTag}`}>
-                <GitBranch size={10} aria-hidden="true" />
-                <span className="rex-branch-tag">{branchTag}</span>
-              </span>
-            )}
-            {shells.length > 0 && (
-              <ul className="hs-subs hs-shells" aria-label={`Running shells of ${label}`}>
-                {shells.map((sh) => {
-                  const health = shellHealth(sh, now);
-                  const quiet = health === 'quiet' ? runningFor(sh.quietSince ?? now, now) : '';
-                  const why =
-                    health === 'stopped'
-                      ? 'Suspended: it is not running until it is continued.'
-                      : health === 'quiet'
-                        ? `No processor use for ${quiet}: it may be waiting (the network, a lock, a sleep) or stuck.`
-                        : 'Using the processor: alive.';
-                  return (
-                    <li
-                      key={sh.pid}
-                      className={health}
-                      title={`${sh.command}\npid ${sh.pid} · running for ${runningFor(sh.started, now)}${sh.cpu !== undefined ? ` · ${sh.cpu < 10 ? sh.cpu.toFixed(1) : Math.round(sh.cpu)}s of processor time` : ''}\n${why}`}
-                    >
-                      <Terminal size={11} aria-label={`${health} shell`} />
-                      <span className="hs-item-text">
-                        <strong>{sh.command}</strong>
-                      </span>
-                      <small>
-                        {health === 'stopped' ? 'stopped · ' : quiet ? `quiet ${quiet} · ` : ''}
-                        {runningFor(sh.started, now)}
-                      </small>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-            {subs.length > 0 && (
-              <ul className="hs-subs" aria-label={`Subagents of ${label}`}>
-                {subs.map((a) => {
-                  const liveSub = subagentActive(a, now);
-                  return (
-                    <li
-                      key={a.id}
-                      className={liveSub ? 'active' : ''}
-                      title={[a.agentType, a.model, liveSub ? 'active' : 'quiet', `started ${runningFor(a.started, now)} ago`]
-                        .filter(Boolean)
-                        .join(' · ')}
-                    >
-                      <span
-                        className={`hs-dot ${liveSub ? 'working' : ''}`}
-                        aria-label={liveSub ? 'active' : 'quiet'}
-                      />
-                      <span className="hs-item-text">
-                        <strong>{a.description || `Subagent ${a.id.slice(0, 8)}`}</strong>
-                      </span>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-          </div>
-        );
-      })}
-    </>
-  );
-
   return (
     <div className="rex-shell" data-ui-mode="simple">
       <RexCanvas
@@ -1462,11 +1144,10 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         onState={setCanvas}
         chrome={windowChrome}
         renderBody={renderWindowBody}
-        empty={closedAgents.length > 0 ? undefined : emptyState}
+        empty={gridSessions.length > 0 ? undefined : emptyState}
         fitRequest={fitRequest}
-        extras={cardNodes || undefined}
-        extrasBounds={cardBounds}
         onSize={handleCanvasSize}
+        base={<SpatialGrid sessions={gridSessions} onOpen={openSession} />}
       />
 
       {/* Top bar: floating over the full-window canvas */}

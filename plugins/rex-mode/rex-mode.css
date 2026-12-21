@@ -835,8 +835,8 @@
   display: none;
 }
 
-/* Closed agent windows: compact cards on the canvas, drawn like the Live list's agent rows */
-.rex-canvas-world .rex-agent-card {
+/* Agent cards on the Spatial Grid, drawn like the Live list's agent rows */
+.rex-grid .rex-agent-card {
   position: absolute;
   z-index: 1;
   display: flex;
@@ -858,34 +858,34 @@
   transition: background 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease;
 }
 
-.rex-canvas-world .rex-agent-card:hover {
+.rex-grid .rex-agent-card:hover {
   background: var(--surface-2);
 }
 
-.rex-canvas-world .rex-agent-card:focus-visible {
+.rex-grid .rex-agent-card:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
 
-.rex-canvas-world .rex-agent-card.needs-you {
+.rex-grid .rex-agent-card.needs-you {
   border-color: var(--warn-line, var(--line));
   box-shadow: inset 2px 0 0 var(--warn), 0 1px 2px rgba(0, 0, 0, 0.18), 0 6px 18px rgba(0, 0, 0, 0.12);
 }
 
-.rex-canvas-world .rex-agent-card.is-waiting {
+.rex-grid .rex-agent-card.is-waiting {
   border-color: var(--warn-line, var(--line));
 }
 
-.rex-canvas-world .rex-agent-card.idle:not(:hover):not(:focus-visible) > .rex-agent-card-item {
+.rex-grid .rex-agent-card.idle:not(:hover):not(:focus-visible) > .rex-agent-card-item {
   opacity: 0.62;
 }
 
-.rex-canvas-world .rex-agent-card.idle:hover > .rex-agent-card-item {
+.rex-grid .rex-agent-card.idle:hover > .rex-agent-card-item {
   opacity: 0.92;
 }
 
 /* Prompt cache on a card (a div, not the list's li): warm glows like an ember, cold dims to ashes */
-.rex-canvas-world .rex-agent-card.cache-warm {
+.rex-grid .rex-agent-card.cache-warm {
   --ember: var(--cat-orange);
   background-image: radial-gradient(
     130% 160% at 0% 50%,
@@ -895,7 +895,7 @@
   box-shadow: inset 0 0 14px -6px var(--ember), 0 1px 2px rgba(0, 0, 0, 0.18), 0 6px 18px rgba(0, 0, 0, 0.12);
 }
 
-.rex-canvas-world .rex-agent-card.cache-warm::after {
+.rex-grid .rex-agent-card.cache-warm::after {
   content: '';
   position: absolute;
   inset: 0;
@@ -906,7 +906,7 @@
   animation: hs-ember 4.5s ease-in-out 3;
 }
 
-.rex-canvas-world .rex-agent-card.cache-warm.cache-cooling {
+.rex-grid .rex-agent-card.cache-warm.cache-cooling {
   background-image: radial-gradient(
     90% 130% at 0% 50%,
     color-mix(in srgb, var(--ember) 10%, transparent),
@@ -915,20 +915,20 @@
   box-shadow: inset 0 0 10px -7px var(--ember), 0 1px 2px rgba(0, 0, 0, 0.18), 0 6px 18px rgba(0, 0, 0, 0.12);
 }
 
-.rex-canvas-world .rex-agent-card.cache-warm.needs-you {
+.rex-grid .rex-agent-card.cache-warm.needs-you {
   box-shadow: inset 2px 0 0 var(--warn), inset 0 0 14px -6px var(--ember),
     0 1px 2px rgba(0, 0, 0, 0.18), 0 6px 18px rgba(0, 0, 0, 0.12);
 }
 
-.rex-canvas-world .rex-agent-card.cache-warm:is(.cache-cooling, .needs-you)::after {
+.rex-grid .rex-agent-card.cache-warm:is(.cache-cooling, .needs-you)::after {
   animation: none;
 }
 
-.rex-canvas-world .rex-agent-card.cache-warm.idle > .rex-agent-card-item {
+.rex-grid .rex-agent-card.cache-warm.idle > .rex-agent-card-item {
   opacity: 0.9;
 }
 
-.rex-canvas-world .rex-agent-card.cache-cold {
+.rex-grid .rex-agent-card.cache-cold {
   background-image: repeating-linear-gradient(
     135deg,
     color-mix(in srgb, var(--text-muted) 7%, transparent) 0 2px,
@@ -936,17 +936,17 @@
   );
 }
 
-.rex-canvas-world .rex-agent-card.cache-cold > .rex-agent-card-item {
+.rex-grid .rex-agent-card.cache-cold > .rex-agent-card-item {
   filter: grayscale(1);
   opacity: 0.5;
 }
 
-.rex-canvas-world .rex-agent-card.cache-cold:hover > .rex-agent-card-item {
+.rex-grid .rex-agent-card.cache-cold:hover > .rex-agent-card-item {
   opacity: 0.8;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .rex-canvas-world .rex-agent-card.cache-warm::after {
+  .rex-grid .rex-agent-card.cache-warm::after {
     animation: none;
   }
 }
@@ -1051,8 +1051,16 @@
 }
 
 /* ------------------------------------------------------------
-   Spatial Grid view: agents as cards on a grid, in project frames
+   Spatial Grid: the base surface under the windows, agents as cards in project frames
    ------------------------------------------------------------ */
+
+.rex-canvas-base {
+  position: absolute;
+  inset: var(--titlebar-height) 0 0 0;
+  /* Its own stacking context: the grid's toolbar and pills stay under every window */
+  z-index: 0;
+  display: flex;
+}
 
 .rex-grid {
   position: relative;
@@ -1224,7 +1232,7 @@
 }
 
 /* Cards: the Live row inside a fixed cell span */
-.rex-canvas-world .rex-grid-card {
+.rex-grid .rex-grid-card {
   align-content: flex-start;
   left: 0;
   top: 0;
@@ -1233,26 +1241,26 @@
     background 0.12s ease, border-color 0.12s ease;
 }
 
-.rex-canvas-world .rex-grid-card.dragging {
+.rex-grid .rex-grid-card.dragging {
   z-index: 6;
   transition: none;
   box-shadow: var(--shadow-lg);
 }
 
-.rex-canvas-world .rex-grid-card.selected {
+.rex-grid .rex-grid-card.selected {
   border-color: var(--accent-line);
   box-shadow: 0 0 0 1px var(--accent-line), 0 6px 18px rgba(0, 0, 0, 0.12);
 }
 
-.rex-canvas-world .rex-grid-card.dimmed {
+.rex-grid .rex-grid-card.dimmed {
   opacity: 0.45;
 }
 
-.rex-canvas-world .rex-grid-card:is(.flash, .msg-in) {
+.rex-grid .rex-grid-card:is(.flash, .msg-in) {
   border-color: var(--text-muted);
 }
 
-.rex-canvas-world .rex-grid-card.msg-out {
+.rex-grid .rex-grid-card.msg-out {
   border-color: var(--line-strong);
 }
 
@@ -1342,6 +1350,11 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.rex-grid-sub.active {
+  border-color: var(--accent-line);
+  color: var(--text);
 }
 
 /* A session that needs you: its question is on the row; these open it or mark it seen */
@@ -1625,19 +1638,6 @@
   pointer-events: none;
 }
 
-.rex-grid-empty {
-  position: absolute;
-  inset: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: var(--sp-5);
-  color: var(--text-muted);
-  font-size: var(--fs-12);
-  text-align: center;
-  pointer-events: none;
-}
-
 .rex-grid-toolbar {
   position: absolute;
   top: 8px;
@@ -1718,7 +1718,7 @@
 @media (prefers-reduced-motion: reduce) {
   .rex-grid-frame,
   .rex-grid-tile,
-  .rex-canvas-world .rex-grid-card,
+  .rex-grid .rex-grid-card,
   .rex-grid-ghost,
   .rex-grid-link path {
     transition: none;
@@ -1731,7 +1731,7 @@
   }
 }
 
-/* Packets and pills fly above the cards (which sit at z-index 1 on the canvas) */
+/* Packets and pills fly above the cards (which sit at z-index 1) */
 .rex-grid-messages {
   z-index: 3;
 }

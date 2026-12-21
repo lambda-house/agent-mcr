@@ -153,7 +153,8 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
   }, [layout, stored, setStored]);
 
   const [view, setView] = useState({ w: 800, h: 500 });
-  const [wantedPan, setPan] = useState<Point | null>(null);
+  // Pan, like the layout, lives in the host so a hot swap keeps it
+  const [wantedPan, setPan] = usePluginState<Point | null>(PLUGIN_ID, 'gridPan', null);
   const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set());
   const [selectedProject, setSelectedProject] = useState<string | null>(null);
   const [hovered, setHovered] = useState<string | null>(null);
@@ -902,10 +903,6 @@ export default function SpatialGrid({ sessions, onOpen }: SpatialGridProps) {
             height: interaction.rect.height,
           }}
         />
-      )}
-
-      {sessions.length === 0 && (
-        <div className="rex-grid-empty">No agent sessions are running. Start one from the Control Panel.</div>
       )}
 
       <div className="rex-grid-toolbar" onPointerDown={stop}>

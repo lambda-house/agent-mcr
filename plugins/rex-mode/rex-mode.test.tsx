@@ -108,6 +108,10 @@ const chooseFromPalette = async (label: string) => {
   await act(async () => item.click());
   await flush();
 };
+const gridCards = () => [...host.querySelectorAll<HTMLElement>('.rex-canvas-base .rex-grid-card')];
+const openFromGrid = async (label: string) => {
+  await clickButton(`.rex-canvas-base button[aria-label="Open ${label}"]`);
+};
 const clickButton = async (selector: string) => {
   const button = host.querySelector<HTMLButtonElement>(selector);
   if (!button) throw new Error(`Button not found: ${selector}`);
@@ -166,7 +170,7 @@ describe('rex-mode plugin', () => {
     expect(pluginRegistry.getAppWrappers().some((w) => w.id === 'rex-mode')).toBe(false);
   });
 
-  it('opens every active session as its own terminal window on the full-window canvas', async () => {
+  it('shows the Spatial Grid as the base surface and opens a session window over it from a card', async () => {
     pluginRegistry.setEnabled(plugin.id, true);
     await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
     await flush();
@@ -176,8 +180,18 @@ describe('rex-mode plugin', () => {
     expect(host.querySelector('.rex-sidebar')).toBeNull();
     expect(host.querySelector('.rex-stage')).toBeNull();
 
-    expect(host.querySelectorAll('.rex-window')).toHaveLength(2);
-    expect(terminalIds().sort()).toEqual(['sess-1', 'sess-2']);
+    // The grid is there first, outside any window, with a card per running agent and no window open
+    const base = host.querySelector('.rex-canvas > .rex-canvas-base > .rex-grid');
+    expect(base).not.toBeNull();
+    expect(base!.closest('.rex-window')).toBeNull();
+    expect(gridCards().map((c) => c.getAttribute('data-session-id')).sort()).toEqual(['sess-1', 'sess-2']);
+    expect(host.querySelectorAll('.rex-window')).toHaveLength(0);
+    expect(host.querySelector('.rex-canvas-empty')).toBeNull();
+
+    await openFromGrid('Fix auth');
+    expect(host.querySelectorAll('.rex-window')).toHaveLength(1);
+    expect(terminalIds()).toEqual(['sess-1']);
+    expect(gridCards()).toHaveLength(2);
     const wins = [windowOf(host.querySelector('[data-testid="terminal-pane"][data-session-id="sess-1"]'))!];
     expect(wins[0].getAttribute('data-window-kind')).toBe('session');
     expect(focusedWindow()).not.toBeNull();
@@ -192,6 +206,7 @@ describe('rex-mode plugin', () => {
     pluginRegistry.setEnabled(plugin.id, true);
     await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
     await flush();
+    await openFromGrid('Fix auth');
 
     await openPalette();
     const dialog = palette();
@@ -213,6 +228,7 @@ describe('rex-mode plugin', () => {
     expect(text).toContain('Settings…');
     expect(text).not.toContain('Hide Sidebar');
     expect(text).not.toContain('Show Sidebar');
+    expect(text).not.toContain('Spatial Grid');
 
     await chooseFromPalette('Changes (Git diff)');
     expect(palette()).toBeNull();
@@ -221,13 +237,13 @@ describe('rex-mode plugin', () => {
     expect(changesWindow!.getAttribute('data-window-kind')).toBe('view');
     expect(changesWindow!.textContent).toContain('Changes');
     expect(changesWindow!.classList.contains('focused')).toBe(true);
-    expect(windowIds()).toHaveLength(3);
+    expect(windowIds()).toHaveLength(2);
     expect(changesWindow!.querySelector('[data-testid="changes-pane"]')?.getAttribute('data-session-id')).toBe('sess-1');
 
     // Opening the same view again focuses the existing window instead of duplicating it
     await openPalette();
     await chooseFromPalette('Changes (Git diff)');
-    expect(windowIds()).toHaveLength(3);
+    expect(windowIds()).toHaveLength(2);
 
     await openPalette();
     await chooseFromPalette('All Session Stats');
@@ -235,7 +251,7 @@ describe('rex-mode plugin', () => {
     expect(statsWindow).not.toBeNull();
     expect(statsWindow!.getAttribute('data-window-kind')).toBe('view');
     expect(statsWindow!.classList.contains('focused')).toBe(true);
-    expect(windowIds()).toHaveLength(4);
+    expect(windowIds()).toHaveLength(3);
   });
 
   it('keeps the Control Panel dialog top-anchored with auto height so WebKit does not collapse it', () => {
@@ -285,10 +301,11 @@ describe('rex-mode plugin', () => {
     expect(windowOf(host.querySelector('[data-testid="terminal-pane"]'))?.classList.contains('focused')).toBe(true);
   });
 
-  it('opens session panels from the window toolbar and closes windows from their frame', async () => {
+  it('opens session panels from the window toolbar and closes windows back to the grid', async () => {
     pluginRegistry.setEnabled(plugin.id, true);
     await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
     await flush();
+    await openFromGrid('Fix auth');
 
     await clickButton('button[aria-label="Documents for Fix auth"]');
     expect(host.querySelector('[data-testid="documents-pane"]')?.textContent).toBe('/Users/dev/project-a');
@@ -297,7 +314,7 @@ describe('rex-mode plugin', () => {
     expect(host.querySelector('[data-testid="profile-pane"]')?.textContent).toBe('sess-1');
 
     await clickButton('button[aria-label="Changes for Fix auth"]');
-    expect(windowIds()).toHaveLength(5);
+    expect(windowIds()).toHaveLength(4);
     expect(host.querySelector('[data-testid="changes-pane"]')).not.toBeNull();
 
     const profileWindow = windowOf(host.querySelector('[data-testid="profile-pane"]'))!;
@@ -305,15 +322,16 @@ describe('rex-mode plugin', () => {
     await act(async () => closeProfile.click());
     await flush();
     expect(host.querySelector('[data-testid="profile-pane"]')).toBeNull();
-    expect(windowIds()).toHaveLength(4);
+    expect(windowIds()).toHaveLength(3);
 
-    // Closing every window leaves each running agent as a card on the canvas
+    // Closing every window leaves the grid, with every running agent still on it
     for (const win of [...host.querySelectorAll<HTMLElement>('.rex-window')]) {
       await act(async () => win.querySelector<HTMLButtonElement>('button[aria-label^="Close "]')!.click());
       await flush();
     }
     expect(windowIds()).toHaveLength(0);
-    expect(host.querySelectorAll('.rex-canvas-world .rex-agent-card')).toHaveLength(2);
+    expect(gridCards()).toHaveLength(2);
+    expect(host.querySelector('.rex-canvas-world .rex-agent-card')).toBeNull();
   });
 
   it('mounts after the reader and journal providers so host panels like Memory & Documents have their context', () => {
@@ -383,6 +401,8 @@ describe('rex-mode plugin', () => {
     await flush();
 
     await openPalette();
+    await chooseFromPalette('Fix auth');
+    await openPalette();
     await chooseFromPalette('Add tests');
     expect(terminalIds()).toEqual(['sess-1', 'sess-2']);
     const session2 = windowOf(host.querySelector('[data-testid="terminal-pane"][data-session-id="sess-2"]'))!;
@@ -433,6 +453,10 @@ describe('rex-mode plugin', () => {
         view.x + view.w + 16 === agent.x ||
         view.y + view.h + 16 === agent.y);
 
+    await openFromGrid('Fix auth');
+    await openFromGrid('Add tests');
+    await openPalette();
+    await chooseFromPalette('Arrange Windows on Canvas');
     const agent1 = windowOf(host.querySelector('[data-testid="terminal-pane"][data-session-id="sess-1"]'))!;
     const agent2 = windowOf(host.querySelector('[data-testid="terminal-pane"][data-session-id="sess-2"]'))!;
     const b1 = box(agent1);
@@ -463,12 +487,16 @@ describe('rex-mode plugin', () => {
     expect(focusedWindow()?.querySelector('[data-testid="changes-pane"]')).not.toBeNull();
   });
 
-  it('keeps canvas windows, focus, window bounds and viewport across a hot swap and does not auto-open again', async () => {
+  it('keeps canvas windows, focus, window bounds, viewport and the grid across a hot swap', async () => {
     pluginRegistry.setEnabled(plugin.id, true);
     await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
     await flush();
-    expect(windowIds()).toHaveLength(2);
+    expect(windowIds()).toHaveLength(0);
 
+    // Collapse a project on the grid: that, its cards' places and its pan must survive the swap
+    await clickButton('.rex-canvas-base button[aria-label^="Collapse "]');
+    await openPalette();
+    await chooseFromPalette('Fix auth');
     await openPalette();
     await chooseFromPalette('Add tests');
     await openPalette();
@@ -488,9 +516,13 @@ describe('rex-mode plugin', () => {
       focused: focusedWindow()?.getAttribute('data-window-id') ?? null,
       terminals: terminalIds(),
       transform: host.querySelector<HTMLElement>('.rex-canvas-world')!.style.transform,
+      grid: [...host.querySelectorAll<HTMLElement>('.rex-grid-world, .rex-grid-card, .rex-grid-tile')].map(
+        (el) => `${el.className}|${el.style.transform}`,
+      ),
     });
     const before = snapshot();
     expect(before.ids).toHaveLength(3);
+    expect(host.querySelectorAll('.rex-grid-tile')).toHaveLength(1);
     expect(before.terminals.sort()).toEqual(['sess-1', 'sess-2']);
     expect(host.querySelector('[data-testid="changes-pane"]')).not.toBeNull();
 
@@ -505,7 +537,7 @@ describe('rex-mode plugin', () => {
     expect(terminalIds()).toEqual(['sess-1', 'sess-2']);
   });
 
-  it('keeps a compact card for an agent whose window was closed and reopens it on click', async () => {
+  it('draws grid cards as Live rows and opens a card window from the keyboard, back to the grid on close', async () => {
     vi.mocked(harnessApi.listSince).mockResolvedValue({
       stamp: '1',
       sessions: [
@@ -516,26 +548,21 @@ describe('rex-mode plugin', () => {
     pluginRegistry.setEnabled(plugin.id, true);
     await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
     await flush();
-    expect(host.querySelector('.rex-agent-card')).toBeNull();
 
-    const win = windowOf(host.querySelector('[data-testid="terminal-pane"][data-session-id="sess-1"]'))!;
+    const card = gridCards().find((c) => c.getAttribute('data-session-id') === 'sess-1')!;
+    expect(card.textContent).toContain('Fix auth');
+    expect(card.querySelector('.rex-agent-card-item .hs-item-text')).not.toBeNull();
+    expect(card.querySelector('.rex-agent-card-item .hs-meters .hs-state')).not.toBeNull();
+    expect(card.querySelector('.rex-branch-row .rex-branch-tag')?.textContent).toBe('feature-x');
+
+    await act(async () => card.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
+    await flush();
+    expect(terminalIds()).toEqual(['sess-1']);
+
+    const win = windowOf(host.querySelector('[data-testid="terminal-pane"]'))!;
     await act(async () => win.querySelector<HTMLButtonElement>('button[aria-label^="Close "]')!.click());
     await flush();
-    expect(terminalIds()).toEqual(['sess-2']);
-    const cards = host.querySelectorAll('.rex-agent-card');
-    expect(cards).toHaveLength(1);
-    expect(cards[0].textContent).toContain('Fix auth');
-    expect(cards[0].querySelector('.rex-agent-card-item')).not.toBeNull();
-    expect(cards[0].querySelector('.rex-agent-card-item .hs-item-text')).not.toBeNull();
-    expect(cards[0].querySelector('.rex-agent-card-item .hs-meters .hs-state')).not.toBeNull();
-    expect(cards[0].querySelector('.rex-branch-row .rex-branch-tag')).not.toBeNull();
-
-    expect(cards[0].closest('.rex-canvas-world')).not.toBeNull();
-    await act(async () =>
-      cards[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })),
-    );
-    await flush();
-    expect(terminalIds().sort()).toEqual(['sess-1', 'sess-2']);
-    expect(host.querySelector('.rex-agent-card')).toBeNull();
+    expect(windowIds()).toHaveLength(0);
+    expect(gridCards()).toHaveLength(2);
   });
 });

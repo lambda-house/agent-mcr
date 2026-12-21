@@ -35,6 +35,11 @@ export interface RexCanvasProps {
   /** Rects of the extras for a given set of windows, so fitting the view keeps them in sight. */
   extrasBounds?: (windows: CanvasWindow[]) => Array<Pick<CanvasWindow, 'x' | 'y' | 'w' | 'h'>>;
   onSize?: (size: CanvasSize) => void;
+  /**
+   * The surface under the windows (the Spatial Grid). It owns pointer and wheel gestures on the
+   * empty canvas: the canvas no longer pans then, and windows keep their own drag and resize.
+   */
+  base?: React.ReactNode;
 }
 
 function capturePointer(el: Element, pointerId: number) {
@@ -209,6 +214,7 @@ export default function RexCanvas({
   extras,
   extrasBounds,
   onSize,
+  base,
 }: RexCanvasProps) {
   const surfaceRef = useRef<HTMLDivElement>(null);
   const [panning, setPanning] = useState(false);
@@ -264,7 +270,7 @@ export default function RexCanvas({
     if (!el) return;
     const onWheel = (event: WheelEvent) => {
       const target = event.target as Element | null;
-      if (target?.closest?.('.rex-window, .rex-agent-card, .rex-canvas-empty, .rex-canvas-hud')) return;
+      if (target?.closest?.('.rex-window, .rex-agent-card, .rex-canvas-empty, .rex-canvas-hud, .rex-canvas-base')) return;
       event.preventDefault();
       const unit =
         event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? el.clientHeight || 800 : 1;
@@ -293,7 +299,7 @@ export default function RexCanvas({
   const onSurfacePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 && e.button !== 1) return;
     const target = e.target as Element;
-    if (target.closest('.rex-window, .rex-canvas-empty, .rex-canvas-hud')) return;
+    if (target.closest('.rex-window, .rex-canvas-empty, .rex-canvas-hud, .rex-canvas-base')) return;
     e.preventDefault();
     pan.current = {
       pointerId: e.pointerId,
@@ -350,14 +356,18 @@ export default function RexCanvas({
       onPointerUp={endSurfacePan}
       onPointerCancel={endSurfacePan}
     >
-      <div
-        className="rex-canvas-grid"
-        aria-hidden="true"
-        style={{
-          backgroundSize: `${28 * zoom}px ${28 * zoom}px`,
-          backgroundPosition: `${x}px ${y}px`,
-        }}
-      />
+      {base ? (
+        <div className="rex-canvas-base">{base}</div>
+      ) : (
+        <div
+          className="rex-canvas-grid"
+          aria-hidden="true"
+          style={{
+            backgroundSize: `${28 * zoom}px ${28 * zoom}px`,
+            backgroundPosition: `${x}px ${y}px`,
+          }}
+        />
+      )}
       <div
         className="rex-canvas-world"
         style={{ transform: `translate(${x}px, ${y}px) scale(${zoom})` }}

@@ -7,8 +7,7 @@ export type CanvasView =
   | 'board-reports'
   | 'board-notes'
   | 'board-work'
-  | 'stats'
-  | 'grid';
+  | 'stats';
 
 export const SCOPED_VIEWS: readonly CanvasView[] = ['changes', 'documents', 'profile'];
 
@@ -22,7 +21,6 @@ export const VIEW_TITLE: Record<CanvasView, string> = {
   'board-notes': 'Bulletin Board',
   'board-work': 'Work',
   stats: 'All Session Stats',
-  grid: 'Spatial Grid',
 };
 
 export type CanvasContent =
@@ -67,7 +65,6 @@ export interface CanvasState {
 
 export const DEFAULT_SESSION_SIZE = { w: 760, h: 470 };
 export const DEFAULT_VIEW_SIZE = { w: 580, h: 440 };
-export const GRID_VIEW_SIZE = { w: 1180, h: 720 };
 export const MIN_WINDOW_W = 320;
 export const MIN_WINDOW_H = 220;
 export const MAX_WINDOW_W = 2400;
@@ -99,7 +96,7 @@ export function viewTitle(view: CanvasView): string {
 
 export function defaultWindowSize(content: CanvasContent): { w: number; h: number } {
   if (content.kind === 'session') return { ...DEFAULT_SESSION_SIZE };
-  return { ...(content.view === 'grid' ? GRID_VIEW_SIZE : DEFAULT_VIEW_SIZE) };
+  return { ...DEFAULT_VIEW_SIZE };
 }
 
 export function placeWindow(

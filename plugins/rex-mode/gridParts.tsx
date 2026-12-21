@@ -1,6 +1,6 @@
 import type React from 'react';
 import { Check, CornerDownRight, ExternalLink, Folder, GitBranch, Maximize2, Minimize2, Network, X } from 'lucide-react';
-import { AgentMark, STATE_LABEL, hostedState, needsYou, sessionSummary, type Hosted } from '@agent-mcr/host';
+import { AgentMark, STATE_LABEL, hostedState, needsYou, runningFor, sessionSummary, subagentActive, type Hosted } from '@agent-mcr/host';
 import type { Session } from '@lambda-house/journal';
 import { RexHostedRow, cacheClass, rowIdle, stateMark } from './liveRow';
 import { samplePolyline, type Point, type PxRect, type RoutedEdge } from './gridGeometry';
@@ -327,11 +327,20 @@ export function GridCard({
           )}
           {subs.length > 0 && (
             <span className="rex-grid-subs" aria-label={`Subagents of ${s.label}`}>
-              {subs.map((a) => (
-                <span key={a.id} className="rex-grid-sub" title={[a.agentType, a.model].filter(Boolean).join(' · ')}>
-                  {a.description || `Subagent ${a.id.slice(0, 8)}`}
-                </span>
-              ))}
+              {subs.map((a) => {
+                const active = subagentActive(a, now);
+                return (
+                  <span
+                    key={a.id}
+                    className={`rex-grid-sub${active ? ' active' : ''}`}
+                    title={[a.agentType, a.model, active ? 'active' : 'quiet', `started ${runningFor(a.started, now)} ago`]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  >
+                    {a.description || `Subagent ${a.id.slice(0, 8)}`}
+                  </span>
+                );
+              })}
             </span>
           )}
         </>
