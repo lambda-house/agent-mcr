@@ -207,15 +207,15 @@ export function ProjectTile({
             .join(' · ')}
         </span>
         {working > 0 && (
-          <span className="hs-state working sg-tile-state sg-grid-tile-working">
+          <span className="hs-state working sg-grid-tile-working">
             <span className="hs-dot working" aria-hidden="true" />
             {working} working
           </span>
         )}
-        {unread > 0 && <span className="hs-state done sg-tile-state sg-grid-tile-new">{unread} new</span>}
+        {unread > 0 && <span className="hs-state done sg-grid-tile-new">{unread} new</span>}
         <span className="sg-grid-tile-spacer" />
         {waiting > 0 ? (
-          <span className="hs-state waiting sg-tile-state sg-grid-tile-needs">
+          <span className="hs-state waiting sg-grid-tile-needs">
             <span className="hs-dot waiting" aria-hidden="true" />
             {waiting} {waiting === 1 ? 'needs' : 'need'} you
           </span>
@@ -342,7 +342,7 @@ function BadgeSlot({
   );
   const size = compact ? 'Expand card' : 'Minimize card';
   return (
-    <span className={`sg-badge-slot${isTerminal(s.hosted) && !s.hosted.exit ? ' bare' : ''}`}>
+    <span className="sg-badge-slot">
       <StateBadge h={s.hosted} now={now} />
       <span className="sg-badge-actions">
         {onResize &&
@@ -822,7 +822,7 @@ export function ResultPeek({
         <AgentMark profile={h.harness?.profile || h.meta.profile || ''} size={13} />
         <strong>{s.label}</strong>
         <span className="sg-peek-tag">{result ? 'Result' : 'Status'}</span>
-        <span className="sg-peek-when">{outcomeMark(stateMark(h, now), finished).label}</span>
+        <StateBadge h={h} now={now} />
         <span className="sg-peek-spacer" />
         <button type="button" onClick={() => void navigator.clipboard?.writeText(text).catch(() => {})}>
           <Copy size={11} aria-hidden="true" />

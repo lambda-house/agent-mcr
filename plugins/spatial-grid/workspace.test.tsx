@@ -918,6 +918,19 @@ describe('Spatial Grid Mode plugin', () => {
     expect(cardOf('sess-2').textContent).toContain('Close this session?');
   });
 
+  it('says in a window what the card says, with the same badge', async () => {
+    const finished = idle2();
+    Object.assign(finished.harness!, { lastMessage: 'Ok.', lastMessageAt: 9, attention: { kind: 'notification', report: 'done', since: 8, text: 'Done: Tests pass.' } });
+    listed('1', [finished]);
+    await showGrid();
+    const onCard = cardOf('sess-2').querySelector('.hs-state')!;
+    await openFromGrid('Add tests');
+    const inPanel = expanded()!.querySelector('.hs-state')!;
+    expect(inPanel.textContent).toBe(onCard.textContent);
+    expect(inPanel.textContent).toContain('Done');
+    expect(inPanel.classList.contains('done')).toBe(true);
+  });
+
   it('has Minimize/Expand and Close session where the badge is, and neither opens the card', async () => {
     await showGrid();
     const slot = () => cardOf('sess-2').querySelector('.sg-badge-slot')!;
@@ -968,7 +981,7 @@ describe('Spatial Grid Mode plugin', () => {
     // The operator removed the "Terminal" badge (MCR-686): the word stays for a screen reader
     expect(shown.querySelector('.hs-state')).toBeNull();
     expect(shown.getAttribute('aria-label')).toBe('npm run dev, Terminal');
-    expect(shown.querySelectorAll('.sg-badge-slot.bare button')).toHaveLength(2);
+    expect(shown.querySelectorAll('.sg-badge-slot button')).toHaveLength(2);
     expect(shown.textContent).toContain('/Users/dev/project-a');
     await openFromGrid('npm run dev');
     expect(terminalIds()).toEqual(['term']);

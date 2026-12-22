@@ -981,8 +981,8 @@
 }
 
 .sg-agent-card .hs-meters {
-  --hs-meter-w: 128px;
-  flex: 0 0 128px;
+  flex: 0 0 auto;
+  align-items: flex-end;
 }
 
 .sg-agent-card .hs-under {
@@ -1716,17 +1716,19 @@
 }
 
 /* State badges on cards and window headers: each state has its own background, so a full grid is read
-   at a glance (the operator, MCR-686; this replaces the no-fill rule of 21 Dec). One width, so badges
-   line up and a card does not shift when its state changes. The words and the dot, tick or icon stay:
+   at a glance (the operator, MCR-686; this replaces the no-fill rule of 21 Dec). Each is as wide as its words
+   and keeps to the card's right edge. The words and the dot, tick or icon stay:
    colour never stands alone. Needs you is the only solid warm one. */
 .sg-shell .hs-state,
 .sg-shell .hs-state:is(.working, .waiting, .done, .failed) {
   --sg-hue: var(--text-muted);
   box-sizing: border-box;
   flex: none;
-  width: 128px;
+  /* As wide as its words and the same margins everywhere: card, window header, panel, folded group */
+  width: auto;
   height: 20px;
-  padding: 0 12px;
+  gap: 5px;
+  padding: 0 9px;
   border: 1px solid color-mix(in srgb, var(--sg-hue) 55%, transparent);
   border-radius: 10px;
   background: color-mix(in srgb, var(--sg-hue) 16%, var(--surface-1));
@@ -1918,7 +1920,7 @@
   flex: 1 1 auto;
   min-height: 0;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 128px;
+  grid-template-columns: minmax(0, 1fr) auto;
   grid-template-rows: auto minmax(1.4em, 1fr);
   grid-auto-rows: max-content;
   align-items: stretch;
@@ -2691,13 +2693,10 @@ ul.sg-grid-actions li {
   position: relative;
   display: flex;
   flex: none;
-  width: 128px;
+  justify-content: flex-end;
+  /* Never narrower than the two buttons; a terminal has no badge and keeps just that */
+  min-width: 46px;
   height: 20px;
-}
-
-/* A terminal has no badge: room for the two buttons only, so its name never moves */
-.sg-badge-slot.bare {
-  width: 46px;
 }
 
 .sg-badge-slot > .hs-state {
@@ -2841,14 +2840,6 @@ ul.sg-grid-actions li {
   .sg-grid-link {
     transition: none;
   }
-}
-
-/* A folded group says working and needs you as its cards do, sized to their counts */
-.sg-shell .hs-state.sg-tile-state {
-  width: auto;
-  height: 18px;
-  gap: 6px;
-  padding: 0 9px;
 }
 
 /* The app's list rows push every dot 5 px down; here it stands on the middle of its line */
