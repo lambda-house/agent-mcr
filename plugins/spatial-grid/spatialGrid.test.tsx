@@ -117,8 +117,7 @@ describe('SpatialGrid', () => {
       const s = session('ag', '/w/turn', 'Agent', { state });
       Object.assign(s.hosted.harness!, { agentSession: 'conv', since: T0 + since, ...(lastMessageAt && { lastMessage: 'Done', lastMessageAt: T0 + lastMessageAt }) });
       await act(async () => root.render(<SpatialGrid sessions={[s]} onOpen={() => {}} />));
-      const said = host.querySelector('.sg-grid-status')?.textContent;
-      return said && said !== 'Starting on it' ? [said] : [];
+      return [...host.querySelectorAll('.sg-grid-actions li')].map((li) => li.textContent);
     };
     beforeEach(() => {
       localStorage.clear();
@@ -133,16 +132,16 @@ describe('SpatialGrid', () => {
       ['ended with words', 2_000],
       ['was interrupted', undefined],
     ])('go when a turn starts after one that %s, though the index still ends in that one', async (_, lastMessageAt) => {
-      expect(await show('working', 0)).toEqual(['Running a command']);
+      expect(await show('working', 0)).toEqual(['Bash git push origin main']);
       expect(await show('idle', 2_000, lastMessageAt)).toEqual([]);
       expect(await show('working', 60_000, lastMessageAt)).toEqual([]);
-      expect(host.querySelector('.sg-grid-status')?.textContent).toBe('Starting on it');
+      expect(host.querySelector('.sg-grid-status')?.textContent).toBe('No status yet');
 
       // The index has read on
       events = [...events, event('user', 60_000), event('tool', 61_000, 'npm test')];
       await show('idle', 70_000, 70_000);
-      events = [...events, event('user', 80_000), { ...event('tool', 81_000, 'ls'), tool: 'Read', text: JSON.stringify({ file_path: '/a.ts' }) }];
-      expect(await show('working', 80_000, 70_000)).toEqual(['Reading a.ts']);
+      events = [...events, event('user', 80_000), event('tool', 81_000, 'ls')];
+      expect(await show('working', 80_000, 70_000)).toEqual(['Bash ls']);
     });
 
     it('go at once, before the transcript is read again', async () => {
@@ -156,7 +155,7 @@ describe('SpatialGrid', () => {
       expect(await show('working', 0)).toHaveLength(1);
       await show('waiting', 1_500);
       vi.mocked(journal.host.detail).mockReturnValue(new Promise(() => {}));
-      expect(await show('working', 5_000)).toEqual(['Running a command']);
+      expect(await show('working', 5_000)).toEqual(['Bash git push origin main']);
     });
   });
 

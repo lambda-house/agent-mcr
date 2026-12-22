@@ -6,7 +6,7 @@ import type { Hosted } from '@agent-mcr/host';
 import { GridCard, type GridCardProps } from './gridParts';
 
 const MIN = 60_000;
-const ACTIONS = ['Running tests', 'Editing a.tsx', 'Reading b.ts'];
+const ACTIONS = ['Bash npm test', 'Edit a.tsx', 'Read b.ts'];
 
 let root: Root;
 let host: HTMLDivElement;
@@ -67,36 +67,31 @@ const sub = (id: string, description: string, idleFor = 0) => ({
 });
 const lead = () => host.querySelector('.sg-grid-lead-text')!;
 const line = () => host.querySelector('.sg-grid-compact-line')!;
-const beside = () => host.querySelector<HTMLElement>('.sg-grid-beside');
-const tip = (el: HTMLElement) => {
-  act(() => el.focus());
-  return [...document.querySelectorAll('.sg-tip li')].map((li) => li.textContent);
-};
-const status = () => host.querySelector<HTMLElement>('.sg-grid-status')!;
+const rows = (label: string) => [...host.querySelectorAll(`ul[aria-label="${label} of Builder"] > li`)];
 
 describe('what a grid card says its agent does now', () => {
-  it('says one thing for a working agent: its own status, its latest steps in the tooltip', () => {
-    draw({ status: 'Writing the card validation' }, {}, { actions: ACTIONS });
-    expect(lead().textContent).toBe('Writing the card validation');
-    expect(tip(status())).toEqual(['Writing the card validation', ...ACTIONS]);
+  it('leads with the status of a working agent, its latest action quieter under it', () => {
+    draw({ status: 'Reading plugin_links.rs' }, {}, { actions: ACTIONS });
+    const status = lead().querySelector('.sg-grid-status')!;
+    expect(lead().firstElementChild).toBe(status);
+    expect(status.textContent).toBe('Reading plugin_links.rs');
+    expect([...lead().querySelectorAll('.sg-grid-actions li')].map((li) => [li.textContent, li.className])).toEqual([['Bash npm test', '']]);
   });
 
   it('keeps a long status whole in the tooltip, and draws it as text', () => {
-    const text = `<b>${'long '.repeat(100)}</b>`.trim();
-    draw({ status: text });
-    expect(tip(status())).toEqual([text]);
+    const status = `<b>${'long '.repeat(100)}</b>`.trim();
+    draw({ status });
+    expect(host.querySelector('.sg-grid-lead')!.getAttribute('title')).toBe(status);
     expect(lead().querySelector('b')).toBeNull();
   });
 
-  it('says the latest step without a status, or one from the turn before, and is never blank', () => {
+  it('leads with the latest action when there is no status, and is never blank while it works', () => {
     draw({}, {}, { actions: ACTIONS });
-    expect(lead().textContent).toBe('Running tests');
-    draw({ status: 'Old words', statusSince: 100 }, {}, { actions: ACTIONS, turnEnd: 200 });
-    expect(lead().textContent).toBe('Running tests');
-    draw({ status: 'New words', statusSince: 300 }, {}, { actions: ACTIONS, turnEnd: 200 });
-    expect(lead().textContent).toBe('New words');
+    expect(lead().querySelector('.sg-grid-status')).toBeNull();
+    expect([...lead().querySelectorAll('li')].map((li) => li.textContent)).toEqual(ACTIONS);
+    expect(lead().querySelector('li.now')?.textContent).toBe('Bash npm test');
     draw({});
-    expect(lead().textContent).toBe('Starting on it');
+    expect(lead().textContent).toBe('No status yet');
   });
 
   it('leads with the question when it needs you, and with the result once it stopped or ended', () => {
@@ -104,28 +99,37 @@ describe('what a grid card says its agent does now', () => {
     expect(lead().textContent).toBe('Allow Bash(ls)?');
     draw({ state: 'idle', status: 'Reading', lastMessage: 'All done.' }, {}, { actions: ACTIONS });
     expect(lead().textContent).toBe('All done.');
-    expect(beside()).toBeNull();
     draw({ state: 'idle', lastMessage: 'All done.' }, { exit: { code: 0, at: Date.now() }, shells: [shell(1, 'npm test')], subagents: [sub('a', 'Map')] });
     expect(lead().textContent).toBe('All done.');
     // Nothing runs in an ended session, whatever its last record says
-    expect(beside()).toBeNull();
+    expect(host.querySelector('.hs-subs')).toBeNull();
   });
 
-  it('counts what runs beside the turn in one line, with no command in the card', () => {
-    draw({ status: 'Testing' }, { shells: [shell(1, 'cargo test'), shell(2, 'npm run dev')], subagents: [sub('1', 'Map'), { ...sub('x', 'Over'), finished: true }] });
-    expect(beside()!.textContent).toBe('2 commands · 1 helper running');
-    expect(host.textContent).not.toContain('cargo');
-    const details = tip(beside()!);
-    expect(details).toHaveLength(3);
-    expect(details[0]).toBe('cargo test (active, running 10m)');
-    expect(details[2]).toContain('Map (active');
+  it('lists running shells in their three states, said in words, a suspended one first', () => {
+    draw({ status: 'Testing' }, { shells: [shell(1, 'npm run dev', quiet), shell(2, 'cargo test'), shell(3, 'python3 import.py', { stopped: true })] });
+    expect(rows('Running shells').map((li) => [li.className, li.querySelector('strong')?.textContent, li.querySelector('small')?.textContent])).toEqual([
+      ['stopped', 'python3 import.py', 'stopped · 10m'],
+      ['active', 'cargo test', '10m'],
+      ['quiet', 'npm run dev', 'quiet 3m · 10m'],
+    ]);
+    expect(rows('Running shells')[1].querySelector('svg')?.getAttribute('aria-label')).toBe('active shell');
+    expect(rows('Running shells')[2].getAttribute('title')).toContain('npm run dev\npid 1');
   });
 
-  it('says first, in words, what needs a look', () => {
-    draw({ status: 'Testing' }, { shells: [shell(1, 'a', quiet), shell(2, 'b'), shell(3, 'c', { stopped: true })] });
-    expect(beside()!.textContent).toBe('1 command stopped · 1 command may be stuck · 1 command running');
-    draw({ state: 'idle', lastMessage: 'Done.' }, { shells: [shell(1, 'a', quiet)] });
-    expect(beside()!.textContent).toBe('1 command may be stuck');
+  it('shows a few of many shells and subagents and counts the others by state', () => {
+    const shells = [shell(1, 'a', quiet), shell(2, 'b'), shell(3, 'c'), shell(4, 'd', { stopped: true }), shell(5, 'e', quiet), shell(6, 'f')];
+    const subagents = [sub('q', 'Quiet one', 4), ...['1', '2', '3', '4', '5', '6'].map((n) => sub(n, `Task ${n}`)), { ...sub('x', 'Over'), finished: true }];
+    draw({ status: 'Busy' }, { shells });
+    expect(rows('Running shells').map((li) => li.textContent)).toEqual(['dstopped · 10m', 'b10m', 'c10m', '+3 more: 1 active, 2 quiet']);
+    draw({ status: 'Busy' }, { subagents });
+    expect(rows('Subagents').map((li) => li.textContent)).toEqual(['Task 110m', 'Task 210m', 'Task 310m', '+4 more: 3 active, 1 quiet']);
+    // One more than fits is shown: its count would take the same line
+    draw({ status: 'Busy' }, { shells: shells.slice(0, 4) });
+    expect(rows('Running shells')).toHaveLength(4);
+    // With both kinds each gives up a line
+    draw({ status: 'Busy' }, { shells, subagents });
+    expect(rows('Running shells')[2].textContent).toBe('+4 more: 2 active, 2 quiet');
+    expect(rows('Subagents')).toHaveLength(3);
   });
 
   it('ends a short card with the full result button, after the figures', () => {
@@ -133,16 +137,24 @@ describe('what a grid card says its agent does now', () => {
     expect(host.querySelector('.sg-grid-compact-foot')!.lastElementChild!.className).toContain('sg-peek-btn');
   });
 
-  it('has one line on a short card: the same words, with small counts', () => {
+  it('counts them by the branch on a card held at its lowest', () => {
+    draw({ status: 'Busy' }, { shells: [shell(1, 'a'), shell(2, 'b', quiet)] }, { maxRows: 2 });
+    expect(host.querySelector('.hs-subs')).toBeNull();
+    expect(host.querySelector('.sg-branch-row [role="img"]')?.getAttribute('aria-label')).toBe('2 running shells: 1 active, 1 quiet');
+  });
+
+  it('has one line on a short card: the status, else the latest action, with small counts', () => {
     const running = { shells: [shell(1, 'a'), shell(2, 'b')], subagents: [sub('1', 'Map')] };
     draw({ status: 'Reading plugin_links.rs' }, running, { compact: true, actions: ACTIONS });
     expect(line().textContent).toBe('Reading plugin_links.rs');
+    expect(line().className).not.toContain('mono');
     expect([...host.querySelectorAll('.sg-grid-compact-row [role="img"]')].map((e) => [e.textContent, e.getAttribute('aria-label')])).toEqual([
       ['2', '2 running shells: 2 active'],
       ['1', '1 subagent: 1 active'],
     ]);
     draw({}, {}, { compact: true, actions: ACTIONS });
-    expect(line().textContent).toBe('Running tests');
+    expect(line().textContent).toBe('Bash npm test');
+    expect(line().className).toContain('mono');
     expect(host.querySelector('.sg-grid-compact-row [role="img"]')).toBeNull();
   });
 });
