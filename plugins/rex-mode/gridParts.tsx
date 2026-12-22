@@ -1,11 +1,11 @@
 import { useLayoutEffect, useRef, type default as React } from 'react';
 import { BookOpen, Check, Copy, CornerDownRight, Plus, ExternalLink, Folder, GitBranch, Maximize2, Minimize2, Network, SquareArrowOutUpRight, X } from 'lucide-react';
 import { Markdown } from './markdown';
-import { AgentMark, STATE_LABEL, hostedState, runningFor, sessionSummary, subagentActive, type Hosted } from '@agent-mcr/host';
+import { AgentMark, STATE_LABEL, hostedState, sessionSummary, type Hosted } from '@agent-mcr/host';
 import type { Session } from '@lambda-house/journal';
-import { CardMetrics, RexHostedRow, ShortFigures, asksOperator, rowIdle, sessionMetrics, stateMark } from './liveRow';
+import { CardMetrics, RexHostedRow, RunningCounts, RunningLists, ShortFigures, asksOperator, rowIdle, runningOf, sessionMetrics, stateMark } from './liveRow';
 import { samplePolyline, type Point, type PxRect, type RoutedEdge } from './gridGeometry';
-import type { LinkKind, MessageKind } from './gridModel';
+import { MIN_FULL_ROWS, type LinkKind, type MessageKind } from './gridModel';
 
 /** A session as the grid shows it: its live record and how the rest of rex-mode names it. */
 export interface GridSession {
@@ -277,6 +277,8 @@ export interface GridCardProps {
   onMeasure: (id: string, height: number) => void;
   /** Its latest tool calls from its transcript, newest first, while it works */
   actions?: string[];
+  /** The tallest the person let this card be, when they did */
+  maxRows?: number;
   /** Opens (or closes) the card with its result in full (see `peekText`) */
   onPeek?: (id: string) => void;
   /** Its result card is open */
@@ -295,7 +297,7 @@ export function peekText(h: Hosted, now: number): string {
 /** A card's border and padding around its content (rex-mode.css) */
 export const CARD_CHROME_PX = 11;
 /** How tall the fade at the bottom of the current-work area is (rex-mode.css) */
-const LEAD_FADE_PX = 14;
+const LEAD_FADE_PX = 10;
 
 export function GridCard({
   s,
@@ -310,6 +312,7 @@ export function GridCard({
   onOpen,
   onMeasure,
   actions,
+  maxRows,
   onPeek,
   peeking,
 }: GridCardProps) {
@@ -332,6 +335,8 @@ export function GridCard({
     const observer = new ResizeObserver(report);
     observer.observe(el);
     if (leadRef.current) observer.observe(leadRef.current);
+    // A shell or subagent line that comes or goes takes its room from the lead area, not from the card
+    if (growRef.current) observer.observe(growRef.current);
     return () => observer.disconnect();
   }, [compact, s.hosted.id, onMeasure]);
   const h = s.hosted;
@@ -339,22 +344,31 @@ export function GridCard({
   const state = hostedState(h);
   const mark = stateMark(h, now);
   const asks = asksOperator(h);
-  const summary = sessionSummary(h, now);
-  // What it is doing now leads the card: its question when it needs you, else its status or last words
-  // What it is doing now leads the card: its question when it needs you; while it works, its latest
-  // actions; once a turn ended with words, that result; else what it says it is doing
-  const working = state === 'working';
-  const doing = !asks && working && actions?.length ? actions : null;
-  const result = !asks && !working && !!h.harness?.lastMessage?.trim();
-  const lead = asks ? h.harness?.attention?.text ?? '' : summary?.text ?? '';
-  const subs = (h.subagents ?? []).filter((a) => !a.finished);
-  const peekable = !!onPeek && !doing && !!peekText(h, now);
+  const last = h.harness?.lastMessage?.trim();
+  // An ended session has no summary: its last words still lead its card, as while it was idle
+  const summary = sessionSummary(h.exit && last ? { ...h, exit: null, harness: { ...h.harness!, state: 'idle' } } : h, now);
+  // What it is doing now leads the card: its question when it needs you; while it works, its own status
+  // as in the Live list, or its latest action when it set none; once a turn ended with words, that result
+  const working = !asks && state === 'working';
+  const result = !asks && !working && !!last;
+  const said = asks ? h.harness?.attention?.text ?? '' : summary?.text ?? '';
+  const latest = working ? actions ?? [] : [];
+  // Under a status one action is enough: it shows the agent moves on, and the status may be old
+  const doing = said ? latest.slice(0, 1) : latest;
+  const lead = said || (working && !doing.length ? 'No status yet' : '');
+  const peekable = !!onPeek && !!peekText(h, now);
+  const running = runningOf(h, now);
+  const limit = running.shells.length && running.subs.length ? 2 : 3;
+  // A card the person holds at its lowest has no room for the lists: their counts stand by the branch
+  const low = !compact && maxRows === MIN_FULL_ROWS;
+  const counted = low && running.shells.length + running.subs.length > 0;
   const classes = [
     'rex-agent-card',
     'rex-grid-card',
     'hs-list',
     'hs-row',
     compact ? 'compact' : '',
+    low ? 'low' : '',
     asks ? 'needs-you' : '',
     state === 'waiting' ? 'is-waiting' : '',
     rowIdle(h) ? 'idle' : '',
@@ -413,7 +427,13 @@ export function GridCard({
             </span>
           </span>
           <span className="rex-grid-compact-row">
-            <span className={`rex-grid-compact-line${doing ? ' mono' : ''}${asks ? ' asks' : ''}`}>{doing ? doing[0] : lead}</span>
+            <span
+              className={`rex-grid-compact-line${lead ? '' : ' mono'}${asks ? ' asks' : working && said ? ' status' : ''}`}
+              title={result ? undefined : lead || doing[0]}
+            >
+              {lead || doing[0]}
+            </span>
+            <RunningCounts hosted={h} now={now} />
             {peekable && <PeekButton label={s.label} open={!!peeking} onClick={() => onPeek?.(h.id)} />}
           </span>
           <ShortFigures m={sessionMetrics(h, s.indexed, now)} branch={s.branch} />
@@ -430,21 +450,23 @@ export function GridCard({
               after={after}
               under={
                 <>
-                <span ref={growRef} className="rex-grid-lead">
+                {/* A result has its button for the whole; anything else cut here has it in the tooltip */}
+                <span ref={growRef} className="rex-grid-lead" title={(!result && said) || undefined}>
                   <span ref={leadRef} className="rex-grid-lead-text">
-                    {doing ? (
+                    {result && <span className="rex-grid-result-tag">Result</span>}
+                    {working && lead ? (
+                      <span className={`rex-grid-status${said ? '' : ' none'}`}>{lead}</span>
+                    ) : (
+                      lead
+                    )}
+                    {doing.length > 0 && (
                       <ul className="rex-grid-actions" aria-label="Latest actions">
                         {doing.map((a, i) => (
-                          <li key={`${i}:${a}`} className={i === 0 ? 'now' : undefined}>
+                          <li key={`${i}:${a}`} className={!said && i === 0 ? 'now' : undefined} title={a}>
                             {a}
                           </li>
                         ))}
                       </ul>
-                    ) : (
-                      <>
-                        {result && <span className="rex-grid-result-tag">Result</span>}
-                        {lead}
-                      </>
                     )}
                   </span>
                 </span>
@@ -454,28 +476,16 @@ export function GridCard({
               }
             />
           </div>
-          {s.branch && (
-            <span className="rex-branch-row" title={`Worktree / branch: ${s.branch}`}>
-              <GitBranch size={10} aria-hidden="true" />
-              <span className="rex-branch-tag">{s.branch}</span>
-            </span>
-          )}
-          {subs.length > 0 && (
-            <span className="rex-grid-subs" aria-label={`Subagents of ${s.label}`}>
-              {subs.map((a) => {
-                const active = subagentActive(a, now);
-                return (
-                  <span
-                    key={a.id}
-                    className={`rex-grid-sub${active ? ' active' : ''}`}
-                    title={[a.agentType, a.model, active ? 'active' : 'quiet', `started ${runningFor(a.started, now)} ago`]
-                      .filter(Boolean)
-                      .join(' · ')}
-                  >
-                    {a.description || `Subagent ${a.id.slice(0, 8)}`}
-                  </span>
-                );
-              })}
+          {!low && <RunningLists hosted={h} label={s.label} limit={limit} now={now} />}
+          {(s.branch || counted) && (
+            <span className="rex-branch-row" title={s.branch && `Worktree / branch: ${s.branch}`}>
+              {s.branch && (
+                <>
+                  <GitBranch size={10} aria-hidden="true" />
+                  <span className="rex-branch-tag">{s.branch}</span>
+                </>
+              )}
+              {counted && <RunningCounts hosted={h} now={now} />}
             </span>
           )}
           {asks && (

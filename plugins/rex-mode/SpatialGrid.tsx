@@ -1099,6 +1099,7 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
               onOpen={onOpen}
               onMeasure={onMeasure}
               actions={actions[o.id]}
+              maxRows={layout.cards[o.id]?.maxRows}
               onPeek={onPeek}
               peeking={peek?.id === o.id}
             />

@@ -13,15 +13,18 @@ import {
   ShieldAlert,
   ShieldCheck,
   ShieldQuestion,
+  Terminal,
   Timer,
   UserRound,
+  Users,
   type LucideIcon,
 } from 'lucide-react';
 import { formatAge } from '@lambda-house/ui';
 import { cacheState, compact, contextWindow, type Session } from '@lambda-house/journal';
-import { AgentMark, STATE_LABEL, hostedState, runningFor, type Hosted } from '@agent-mcr/host';
+import { AgentMark, STATE_LABEL, hostedState, runningFor, subagentActive, type Hosted } from '@agent-mcr/host';
 
 type HostedShell = NonNullable<Hosted['shells']>[number];
+type HostedSubagent = NonNullable<Hosted['subagents']>[number];
 type ProgramRecord = NonNullable<NonNullable<Hosted['program']>['records']>[number];
 type StateMarkKind = 'working' | 'done' | 'idle' | 'waiting' | 'starting' | 'running' | 'exited' | 'failed';
 
@@ -97,6 +100,147 @@ export const rowIdle = (h: Hosted): boolean =>
 export function shellHealth(sh: HostedShell, now: number): 'active' | 'quiet' | 'stopped' {
   if (sh.stopped) return 'stopped';
   return sh.quietSince !== undefined && now - sh.quietSince >= SHELL_QUIET_MS ? 'quiet' : 'active';
+}
+
+const SHELL_ORDER = { stopped: 0, active: 1, quiet: 2 } as const;
+
+/**
+ * What a session has running beside its own turn, the ones that matter first: a suspended shell goes
+ * nowhere until someone acts, an active one is the work, a quiet one may only be a server.
+ * An ended session runs nothing, whatever its last record says.
+ */
+export function runningOf(h: Hosted, now: number): { shells: HostedShell[]; subs: HostedSubagent[] } {
+  if (h.exit) return { shells: [], subs: [] };
+  return {
+    shells: [...(h.shells ?? [])].sort((a, b) => SHELL_ORDER[shellHealth(a, now)] - SHELL_ORDER[shellHealth(b, now)]),
+    subs: (h.subagents ?? [])
+      .filter((a) => !a.finished)
+      .sort((a, b) => Number(subagentActive(b, now)) - Number(subagentActive(a, now))),
+  };
+}
+
+/** "2 active, 1 quiet" */
+function countStates(states: string[]): string {
+  return ['stopped', 'active', 'quiet']
+    .map((state) => [state, states.filter((s) => s === state).length] as const)
+    .filter(([, n]) => n > 0)
+    .map(([state, n]) => `${n} ${state}`)
+    .join(', ');
+}
+
+const shellStates = (shells: HostedShell[], now: number) => countStates(shells.map((sh) => shellHealth(sh, now)));
+const subStates = (subs: HostedSubagent[], now: number) => countStates(subs.map((a) => (subagentActive(a, now) ? 'active' : 'quiet')));
+
+/** The first `limit` of a list and the rest; a rest of one is shown too, as its count would take the same line. */
+function firstFew<T>(all: T[], limit: number): [T[], T[]] {
+  return all.length <= limit + 1 ? [all, []] : [all.slice(0, limit), all.slice(limit)];
+}
+
+/**
+ * Running shells and subagents under a full card, as `LiveSessionRow` (`src/components/LiveWorkspace.tsx`)
+ * lists them under a Live row, with at most `limit` of each and a count of the others by state.
+ */
+export function RunningLists({ hosted, label, limit, now }: { hosted: Hosted; label: string; limit: number; now: number }) {
+  const { shells, subs } = runningOf(hosted, now);
+  const [someShells, moreShells] = firstFew(shells, limit);
+  const [someSubs, moreSubs] = firstFew(subs, limit);
+  return (
+    <>
+      {shells.length > 0 && (
+        <ul className="hs-subs hs-shells" aria-label={`Running shells of ${label}`}>
+          {someShells.map((sh) => {
+            const health = shellHealth(sh, now);
+            const quiet = health === 'quiet' ? runningFor(sh.quietSince ?? now, now) : '';
+            const why =
+              health === 'stopped'
+                ? 'Suspended: it is not running until it is continued.'
+                : health === 'quiet'
+                  ? `No processor use for ${quiet}: it may be waiting (the network, a lock, a sleep) or stuck.`
+                  : 'Using the processor: alive.';
+            const cpu = sh.cpu !== undefined ? ` · ${sh.cpu < 10 ? sh.cpu.toFixed(1) : Math.round(sh.cpu)}s of processor time` : '';
+            return (
+              <li
+                key={sh.pid}
+                className={health}
+                title={`${sh.command}\npid ${sh.pid} · running for ${runningFor(sh.started, now)}${cpu}\n${why}`}
+              >
+                <Terminal size={11} aria-label={`${health} shell`} />
+                <span className="hs-item-text">
+                  <strong>{sh.command}</strong>
+                </span>
+                <small>
+                  {health === 'stopped' ? 'stopped · ' : quiet ? `quiet ${quiet} · ` : ''}
+                  {runningFor(sh.started, now)}
+                </small>
+              </li>
+            );
+          })}
+          {moreShells.length > 0 && (
+            <li className="rex-more" title={moreShells.map((sh) => sh.command).join('\n')}>
+              +{moreShells.length} more: {shellStates(moreShells, now)}
+            </li>
+          )}
+        </ul>
+      )}
+      {subs.length > 0 && (
+        <ul className="hs-subs" aria-label={`Subagents of ${label}`}>
+          {someSubs.map((a) => {
+            const active = subagentActive(a, now);
+            const name = a.description || `Subagent ${a.id.slice(0, 8)}`;
+            return (
+              <li
+                key={a.id}
+                className={active ? 'active' : ''}
+                title={[
+                  name,
+                  [a.agentType, a.model, active ? 'active' : `quiet, last activity ${formatAge(a.lastActivity)}`, `started ${formatAge(a.started)}`]
+                    .filter(Boolean)
+                    .join(' · '),
+                ].join('\n')}
+              >
+                <span className={`hs-dot ${active ? 'working' : ''}`} aria-label={active ? 'active' : 'quiet'} />
+                <span className="hs-item-text">
+                  <strong>{name}</strong>
+                </span>
+                <small>
+                  {active ? '' : `quiet ${runningFor(a.lastActivity, now)} · `}
+                  {runningFor(a.started, now)}
+                </small>
+              </li>
+            );
+          })}
+          {moreSubs.length > 0 && (
+            <li className="rex-more" title={moreSubs.map((a) => a.description || a.id.slice(0, 8)).join('\n')}>
+              +{moreSubs.length} more: {subStates(moreSubs, now)}
+            </li>
+          )}
+        </ul>
+      )}
+    </>
+  );
+}
+
+/** The small count of running shells and subagents, where a card has no room for the lists; their states are in the tooltip. */
+export function RunningCounts({ hosted, now }: { hosted: Hosted; now: number }) {
+  const { shells, subs } = runningOf(hosted, now);
+  const shellWords = `${shells.length} running shell${shells.length === 1 ? '' : 's'}: ${shellStates(shells, now)}`;
+  const subWords = `${subs.length} subagent${subs.length === 1 ? '' : 's'}: ${subStates(subs, now)}`;
+  return (
+    <>
+      {shells.length > 0 && (
+        <span className="rex-figure" role="img" aria-label={shellWords} title={`${shellWords}\n${shells.map((sh) => sh.command).join('\n')}`}>
+          <Terminal size={10} aria-hidden="true" />
+          {shells.length}
+        </span>
+      )}
+      {subs.length > 0 && (
+        <span className="rex-figure" role="img" aria-label={subWords} title={`${subWords}\n${subs.map((a) => a.description || a.id.slice(0, 8)).join('\n')}`}>
+          <Users size={10} aria-hidden="true" />
+          {subs.length}
+        </span>
+      )}
+    </>
+  );
 }
 
 function formatUntil(ms: number, now: number): string {
