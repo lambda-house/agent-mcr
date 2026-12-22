@@ -330,7 +330,8 @@ impl BuildCancel {
 }
 
 pub trait BuildRunner: Send + Sync {
-    fn run(&self, link: &PluginLink, plugins_dir: &Path, cancel: &BuildCancel) -> BuildOutcome;
+    /// `tmp`: where the command's temporary files go, if not where the person's own do.
+    fn run(&self, link: &PluginLink, plugins_dir: &Path, tmp: Option<&Path>, cancel: &BuildCancel) -> BuildOutcome;
 }
 
 impl PluginLinksFile {
@@ -833,10 +834,44 @@ fn poll_and_drain<R1: std::io::Read + std::os::fd::AsRawFd, R2: std::io::Read + 
 #[cfg(unix)]
 const GATED: &str = "read -r _ || exit 1; exec </dev/null; eval \"shift; $1\"";
 
+/// The variables programs find the folder for temporary files by.
+fn tmp_env(tmp: Option<&Path>) -> impl Iterator<Item = (&'static str, &Path)> {
+    ["TMPDIR", "TMP", "TEMP"].into_iter().filter_map(move |name| Some((name, tmp?)))
+}
+
+/// Where a trusted build puts its output and its temporary files, which the
+/// build script stages in and npm reads compiled code from. Not in the shared
+/// temporary folder: a sandboxed agent that cannot write the plugin's source
+/// may write there (MCR-243), and what it put there would be approved.
+fn private_build_folder(plugins_dir: &Path) -> std::io::Result<tempfile::TempDir> {
+    fs::create_dir_all(plugins_dir)?;
+    let mut folder = tempfile::Builder::new();
+    folder.prefix(ui_plugins::BUILD_FOLDER);
+    #[cfg(unix)]
+    let private = <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700);
+    #[cfg(unix)]
+    folder.permissions(private);
+    let own = folder.tempdir_in(plugins_dir)?;
+    fs::create_dir(own.path().join("tmp"))?;
+    Ok(own)
+}
+
+/// Those of a service that was killed. Only one service has the config folder
+/// at a time, so none of them is in use at its start.
+fn remove_left_build_folders(plugins_dir: &Path) {
+    for entry in fs::read_dir(plugins_dir).into_iter().flatten().flatten() {
+        let ours = entry.file_name().to_string_lossy().starts_with(ui_plugins::BUILD_FOLDER);
+        if ours && entry.file_type().is_ok_and(|t| t.is_dir()) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 #[cfg(unix)]
 fn run_shell_command_once(
     link: &PluginLink,
     plugins_dir: &Path,
+    tmp: Option<&Path>,
     env: &[(String, String)],
     timeout: Duration,
     cancel: &BuildCancel,
@@ -851,6 +886,7 @@ fn run_shell_command_once(
         .current_dir(&link.build_cwd)
         .env_clear()
         .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .envs(tmp_env(tmp))
         .env("MCR_PLUGINS_DIR", plugins_dir)
         .env("NO_COLOR", "1")
         .stdin(Stdio::piped())
@@ -1043,6 +1079,7 @@ fn wait_for_child_with_tree_cleanup(
 fn run_shell_command_windows(
     link: &PluginLink,
     plugins_dir: &Path,
+    tmp: Option<&Path>,
     timeout: Duration,
     cancel: &BuildCancel,
 ) -> BuildOutcome {
@@ -1053,6 +1090,7 @@ fn run_shell_command_windows(
     let mut cmd = Command::new("cmd.exe");
     cmd.args(["/d", "/v:off", "/c", &link.build_command])
         .current_dir(&link.build_cwd)
+        .envs(tmp_env(tmp))
         .env("MCR_PLUGINS_DIR", plugins_dir)
         .env("NO_COLOR", "1")
         .stdin(Stdio::null())
@@ -1187,7 +1225,7 @@ fn run_shell_command_windows(
 }
 
 impl BuildRunner for ShellBuildRunner {
-    fn run(&self, link: &PluginLink, plugins_dir: &Path, cancel: &BuildCancel) -> BuildOutcome {
+    fn run(&self, link: &PluginLink, plugins_dir: &Path, tmp: Option<&Path>, cancel: &BuildCancel) -> BuildOutcome {
         if cancel.is_cancelled() {
             return BuildOutcome {
                 ok: false,
@@ -1228,19 +1266,19 @@ impl BuildRunner for ShellBuildRunner {
         {
             let (env, from_cache) = self.resolved_env(false);
             let (code, outcome) =
-                run_shell_command_once(link, plugins_dir, &env, self.timeout, cancel);
+                run_shell_command_once(link, plugins_dir, tmp, &env, self.timeout, cancel);
             if !cancel.is_cancelled() && !outcome.ok && code == Some(127) && from_cache {
                 self.invalidate_cache();
                 cancel.prepare();
                 let (fresh_env, _) = self.resolved_env(true);
-                return run_shell_command_once(link, plugins_dir, &fresh_env, self.timeout, cancel)
+                return run_shell_command_once(link, plugins_dir, tmp, &fresh_env, self.timeout, cancel)
                     .1;
             }
             outcome
         }
         #[cfg(not(unix))]
         {
-            run_shell_command_windows(link, plugins_dir, self.timeout, cancel)
+            run_shell_command_windows(link, plugins_dir, tmp, self.timeout, cancel)
         }
     }
 }
@@ -1566,6 +1604,7 @@ impl PluginLinkManager {
         debounce: Duration,
         runner: Arc<dyn BuildRunner>,
     ) -> Arc<Self> {
+        remove_left_build_folders(&plugins_dir(dir));
         let mut initial = ManagerState { watch_wait: WATCH_WAIT, ..Default::default() };
         match PluginLinksFile::read(dir) {
             Ok(file) => {
@@ -1817,18 +1856,19 @@ impl SourceChecker {
     /// that what is approved is what this build wrote and nothing else.
     fn build(&self, runner: &dyn BuildRunner, link: &PluginLink, cancel: &BuildCancel) -> BuildOutcome {
         if !ui_plugins::trusted_links(&self.dir).contains(link) {
-            return runner.run(link, &self.plugins_dir, cancel);
+            return runner.run(link, &self.plugins_dir, None, cancel);
         }
         let failed = |error: String| BuildOutcome { ok: false, error: Some(error), output: String::new(), duration_ms: 0 };
-        let own = match tempfile::Builder::new().prefix("mcr-plugin-build-").tempdir() {
+        let own = match private_build_folder(&self.plugins_dir) {
             Ok(own) => own,
             Err(e) => return failed(format!("Cannot make a folder for the build: {e}")),
         };
-        let outcome = runner.run(link, own.path(), cancel);
+        let (built, tmp) = (own.path().join("plugins"), own.path().join("tmp"));
+        let outcome = runner.run(link, &built, Some(&tmp), cancel);
         if !outcome.ok || cancel.is_cancelled() {
             return outcome;
         }
-        match ui_plugins::publish_trusted(&self.dir, link, own.path()) {
+        match ui_plugins::publish_trusted(&self.dir, link, &built) {
             Ok(()) => outcome,
             Err(error) => BuildOutcome { ok: false, error: Some(error), ..outcome },
         }
@@ -2960,7 +3000,7 @@ mod tests {
                 Duration::from_secs(5),
                 vec![("PATH".into(), "/usr/bin:/bin".into())],
             );
-            let outcome = runner.run(&link, &out_dir, &BuildCancel::new());
+            let outcome = runner.run(&link, &out_dir, None, &BuildCancel::new());
             assert!(!outcome.ok);
             let out_lines: Vec<&str> = outcome.output.lines().collect();
             assert_eq!(out_lines.len(), 40);
@@ -2976,7 +3016,7 @@ mod tests {
     }
 
     impl BuildRunner for BlockingTestRunner {
-        fn run(&self, link: &PluginLink, _plugins_dir: &Path, _cancel: &BuildCancel) -> BuildOutcome {
+        fn run(&self, link: &PluginLink, _plugins_dir: &Path, _tmp: Option<&Path>, _cancel: &BuildCancel) -> BuildOutcome {
             let n = self.count.fetch_add(1, Ordering::SeqCst) + 1;
             let _ = self.started.send(n);
             if n == 1 {
@@ -3081,7 +3121,7 @@ mod tests {
             cancelled: Arc<AtomicBool>,
         }
         impl BuildRunner for CancelAwareRunner {
-            fn run(&self, _link: &PluginLink, _plugins_dir: &Path, cancel: &BuildCancel) -> BuildOutcome {
+            fn run(&self, _link: &PluginLink, _plugins_dir: &Path, _tmp: Option<&Path>, cancel: &BuildCancel) -> BuildOutcome {
                 let _ = self.started.send(());
                 let start = Instant::now();
                 while !cancel.is_cancelled() && start.elapsed() < Duration::from_secs(60) {
@@ -3144,7 +3184,7 @@ mod tests {
             release_v2: Mutex<Option<mpsc::Receiver<()>>>,
         }
         impl BuildRunner for ConcurrencyTrackingRunner {
-            fn run(&self, link: &PluginLink, _plugins_dir: &Path, cancel: &BuildCancel) -> BuildOutcome {
+            fn run(&self, link: &PluginLink, _plugins_dir: &Path, _tmp: Option<&Path>, cancel: &BuildCancel) -> BuildOutcome {
                 let now_active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
                 self.max_active.fetch_max(now_active, Ordering::SeqCst);
                 self.commands.lock().unwrap().push(link.build_command.clone());
@@ -3328,7 +3368,7 @@ mod tests {
         let build = |cancel: Arc<BuildCancel>| {
             let (link, out) = (link.clone(), tmp.path().join("plugins"));
             let env = vec![("PATH".into(), "/usr/bin:/bin".into())];
-            thread::spawn(move || ShellBuildRunner::with_test_config(Duration::from_secs(10), env).run(&link, &out, &cancel))
+            thread::spawn(move || ShellBuildRunner::with_test_config(Duration::from_secs(10), env).run(&link, &out, None, &cancel))
         };
         let orphan_ended = |outcome: &BuildOutcome| {
             let orphan: libc::pid_t = outcome.output.trim().parse().unwrap();
@@ -3368,7 +3408,7 @@ mod tests {
         };
         let env = vec![("PATH".into(), "/usr/bin:/bin".into())];
         let runner = ShellBuildRunner::with_test_config(Duration::from_secs(10), env);
-        let outcome = runner.run(&link, &tmp.path().join("plugins"), &BuildCancel::new());
+        let outcome = runner.run(&link, &tmp.path().join("plugins"), None, &BuildCancel::new());
         assert_eq!((outcome.output.as_str(), outcome.error.as_deref()), ("/bin/sh 0", Some("Build failed (exit code 3)")));
     }
 
@@ -3396,7 +3436,7 @@ mod tests {
             build_cwd: src_a.display().to_string(),
         };
         let t0 = Instant::now();
-        let orphan_out = runner.run(&orphan_link, &cfg.join("plugins"), &BuildCancel::new());
+        let orphan_out = runner.run(&orphan_link, &cfg.join("plugins"), None, &BuildCancel::new());
         assert!(orphan_out.ok, "{orphan_out:?}");
         assert!(orphan_out.output.contains("leader-done"));
         assert!(t0.elapsed() < Duration::from_secs(2));
@@ -3548,7 +3588,7 @@ mod tests {
             count: AtomicUsize,
         }
         impl BuildRunner for OutputWritingRunner {
-            fn run(&self, link: &PluginLink, plugins_dir: &Path, _cancel: &BuildCancel) -> BuildOutcome {
+            fn run(&self, link: &PluginLink, plugins_dir: &Path, _tmp: Option<&Path>, _cancel: &BuildCancel) -> BuildOutcome {
                 self.count.fetch_add(1, Ordering::SeqCst);
                 let out = plugins_dir.join(&link.id);
                 fs::create_dir_all(&out).unwrap();
@@ -3610,7 +3650,7 @@ mod tests {
             Duration::from_secs(5),
             vec![("PATH".into(), "/usr/bin:/bin".into())],
         );
-        let outcome = runner.run(&link, &out_dir, &BuildCancel::new());
+        let outcome = runner.run(&link, &out_dir, None, &BuildCancel::new());
         assert!(outcome.ok, "{outcome:?}");
         assert!(!pwned.exists(), "metacharacters in path must never execute");
         assert!(outcome.output.contains(&out_dir.display().to_string()));
@@ -3734,7 +3774,7 @@ mod tests {
     }
 
     impl BuildRunner for WindowsWaitTestRunner {
-        fn run(&self, link: &PluginLink, _plugins_dir: &Path, cancel: &BuildCancel) -> BuildOutcome {
+        fn run(&self, link: &PluginLink, _plugins_dir: &Path, _tmp: Option<&Path>, cancel: &BuildCancel) -> BuildOutcome {
             use std::process::{Command, Stdio};
             let started = Instant::now();
             #[cfg(unix)]
@@ -3977,7 +4017,7 @@ mod tests {
     }
 
     impl BuildRunner for CountingRunner {
-        fn run(&self, link: &PluginLink, _plugins_dir: &Path, _cancel: &BuildCancel) -> BuildOutcome {
+        fn run(&self, link: &PluginLink, _plugins_dir: &Path, _tmp: Option<&Path>, _cancel: &BuildCancel) -> BuildOutcome {
             *lock_or_recover(&self.0).entry(link.id.clone()).or_default() += 1;
             BuildOutcome { ok: true, error: None, output: String::new(), duration_ms: 1 }
         }
@@ -4257,7 +4297,7 @@ mod tests {
     struct WorkRunner<F>(F, AtomicUsize);
 
     impl<F: Fn(&Path, usize) + Send + Sync> BuildRunner for WorkRunner<F> {
-        fn run(&self, link: &PluginLink, _plugins_dir: &Path, _cancel: &BuildCancel) -> BuildOutcome {
+        fn run(&self, link: &PluginLink, _plugins_dir: &Path, _tmp: Option<&Path>, _cancel: &BuildCancel) -> BuildOutcome {
             (self.0)(Path::new(&link.source_dir), self.1.fetch_add(1, Ordering::SeqCst) + 1);
             BuildOutcome { ok: true, error: None, output: String::new(), duration_ms: 1 }
         }
@@ -4267,7 +4307,7 @@ mod tests {
     struct WritingRunner<F>(F, AtomicUsize);
 
     impl<F: Fn(&PluginLink, usize) + Send + Sync> BuildRunner for WritingRunner<F> {
-        fn run(&self, link: &PluginLink, plugins_dir: &Path, _cancel: &BuildCancel) -> BuildOutcome {
+        fn run(&self, link: &PluginLink, plugins_dir: &Path, _tmp: Option<&Path>, _cancel: &BuildCancel) -> BuildOutcome {
             let n = self.1.fetch_add(1, Ordering::SeqCst) + 1;
             write_local(plugins_dir, &format!("build({n})"));
             (self.0)(link, n);
@@ -4335,6 +4375,54 @@ mod tests {
         assert_eq!(local.build().state, BuildState::Ok);
         assert_eq!((runs(cfg), local.trusted()), (None, false), "trust ended during the build");
         assert_eq!(fs::read_to_string(plugins_dir(cfg).join("local/index.js")).unwrap(), "build(4)");
+    }
+
+    /// The folders a trusted build is given, as the build itself sees them.
+    #[cfg(unix)]
+    #[test]
+    fn a_trusted_build_and_its_temporary_files_stay_out_of_shared_folders() {
+        let (tmp, cfg, mut links) = linked(&["local"]);
+        feature(&cfg, true);
+        let shared = tmp.path().join("shared");
+        fs::create_dir_all(&shared).unwrap();
+        let manifest = r#"{"id":"local","name":"Local","version":"1","hostApi":"0"}"#;
+        links[0].build_command = format!(
+            "mkdir -p \"$MCR_PLUGINS_DIR/local\" && echo 1 > \"$MCR_PLUGINS_DIR/local/index.js\" && echo '{manifest}' > \"$MCR_PLUGINS_DIR/local/manifest.json\" && test -w \"$TMPDIR\" && printf '%s\\n' \"$MCR_PLUGINS_DIR\" \"$TMPDIR\" \"$TMP\" \"$TEMP\" && ls -ld \"$TMPDIR/..\""
+        );
+        PluginLinksFile { links: links.clone() }.save(&cfg).unwrap();
+        let env = vec![("PATH".into(), "/usr/bin:/bin".into()), ("TMPDIR".into(), shared.display().to_string())];
+        let mgr = PluginLinkManager::open_with_runner(&cfg, Duration::from_millis(20), Arc::new(ShellBuildRunner::with_test_config(Duration::from_secs(20), env)));
+        let build = || {
+            mgr.rebuild("local").unwrap();
+            assert!(wait_until(Duration::from_secs(20), || !matches!(status(&snapshot_of(&mgr), "local").state, BuildState::Building | BuildState::Idle)));
+            let built = status(&snapshot_of(&mgr), "local");
+            assert_eq!(built.state, BuildState::Ok, "{built:?}");
+            built.output.lines().map(str::to_owned).collect::<Vec<_>>()
+        };
+        // Not trusted: as the person's own shell has it
+        let seen = build();
+        assert_eq!((Path::new(&seen[0]), Path::new(&seen[1])), (plugins_dir(&cfg).as_path(), shared.as_path()));
+
+        ui_plugins::trust(&cfg, "local", |_| true).unwrap();
+        let seen = build();
+        let own = Path::new(&seen[0]).parent().unwrap();
+        assert_eq!(own.parent(), Some(plugins_dir(&cfg).as_path()));
+        assert!(own.file_name().unwrap().to_str().unwrap().starts_with(ui_plugins::BUILD_FOLDER));
+        assert!(seen[1..4].iter().all(|tmp| Path::new(tmp) == own.join("tmp")), "{seen:?}");
+        assert!(seen[4].starts_with("drwx------"), "{seen:?}");
+        assert_eq!(runs(&cfg).as_deref(), Some("1\n"));
+        assert!(!own.exists());
+        assert_eq!(fs::read_dir(&shared).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn folders_of_killed_builds_go_at_the_next_start_and_plugins_stay() {
+        let (_tmp, cfg, _links) = linked(&["local"]);
+        let left = plugins_dir(&cfg).join(format!("{}Ab12", ui_plugins::BUILD_FOLDER));
+        fs::create_dir_all(left.join("tmp")).unwrap();
+        write_local(&plugins_dir(&cfg), "1");
+        let _open = open_counting(&cfg);
+        assert!(!left.exists() && plugins_dir(&cfg).join("local/index.js").exists());
     }
 
     #[test]

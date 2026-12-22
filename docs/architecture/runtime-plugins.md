@@ -1,6 +1,6 @@
 # Runtime UI Plugins & Hot Reload (`MCR-596`)
 
-External UI plugins load from `<config_dir>/plugins/<id>/` (macOS: `~/Library/Application Support/agent-mcr/`) without rebuilding the app.
+UI plugins load from `<config_dir>/plugins/<id>/` without rebuilding the app.
 
 ## Consent
 
@@ -13,9 +13,9 @@ A plugin runs in the window with **full app and Tauri IPC access**: no sandbox, 
 - `ui_plugin_revoke` unloads it in every window. Its timers or listeners may stay until the window reloads.
 - Linking a source lets the service run its build; approving a plugin allows no build. The result is approved only for a **trusted** link (MCR-685).
 - **Trust** is per link, off by default, granted only in the native dialog of `ui_plugin_trust`; no service op or agent tool grants it. The approval entry holds the whole link (id, folders, command): any difference, unlinking or revoking ends it.
-- **Only that build's output**: a trusted build writes to a private folder; the service reads it there, publishes those bytes and approves their digest. Whatever else writes the plugins folder waits. What the build reads is trusted: source, working folder, its packages.
+- **Only that build's output**: a trusted build gets `plugins/.build-*` (0700) for its output and as `TMPDIR`; the service publishes and approves the bytes it reads there. Never the shared temporary folder: a sandboxed Codex may write it (MCR-243), and npm loads code from it. Whatever else writes the plugins folder waits. What the build reads is trusted: source, working folder, packages.
 - Window and service change approvals and links under `ui-plugin-approvals.lock`.
-- No wall: any program of the same user, an approved plugin included, can write these files.
+- No wall: any program of the same user outside a sandbox, an approved plugin included, can write these files and `.build-*`.
 
 ## Plugin Layout & Manifest
 
@@ -24,7 +24,7 @@ A plugin runs in the window with **full app and Tauri IPC access**: no sandbox, 
 ## Shared Modules & `@agent-mcr/host` v0
 
 - `initPluginHost()` (`src/plugins/host.ts`) sets `globalThis.__MCR_HOST__` before plugins load.
-- The static import map in `index.html` maps the 9 allowed bare specifiers to shims in `public/plugin-shims/`; modules load from Blob URLs. WebView2 is untested.
+- The import map in `index.html` maps the 9 allowed specifiers to `public/plugin-shims/`; modules load from Blob URLs. WebView2 is untested.
 - `@agent-mcr/host` (`HOST_API_VERSION = "0"`) is **unstable** and holds only what `rex-mode` imports.
 
 ## Loader, Watcher & Failure Rules
@@ -37,12 +37,12 @@ A plugin runs in the window with **full app and Tauri IPC access**: no sandbox, 
 
 ## Authoring
 
-`PLUGIN_GUIDE` in `harness.rs` (guide topic `plugins`) says how. `npm run plugin:build <name>` builds `plugins/<name>/` atomically into the plugins folder, or into `MCR_PLUGINS_DIR`.
+`PLUGIN_GUIDE` in `harness.rs` (guide topic `plugins`) says how. `npm run plugin:build <name>` writes to the plugins folder or `MCR_PLUGINS_DIR`.
 
 ## Linked Plugin Sources (`MCR-610`)
 
 - **Config (`src-tauri/src/plugin_links.rs`)**: `plugin-links.json` in `<config_dir>`; app-only (`plugin_links` / `plugin_links_rebuild`), never exposed to MCP/agent tools.
 - **Service**: `PluginLinkManager` runs in `--harness` and keeps it alive while links exist only with background consent. Builds run in a process group/job killed on exit, timeout, unlink, edit, or `Drop`.
-- **A source folder may never answer** (a share that went away), and the service must still start, serve and stop. Each folder has its own check, walk and watcher outside the state lock. Status says when edits are not watched, and warns after 2 s for a folder, 10 s for a watcher. Builds wait only for the folder.
+- **A source folder may never answer** (a share that went away), and the service must still start, serve and stop. Its check, walk and watcher run outside the state lock. Status says when edits are not watched, and warns after 2 s (folder) or 10 s (watcher). Builds wait only for the folder.
 - **An event is no edit**: macOS replays old ones. It asks for a walk, made every 10 s too; a build is due when files differ from what the last build found. After a build only contents count.
-- **Limits**: what hangs keeps its thread until the share answers. Above 20,000 files only events count.
+- **Limits**: what hangs keeps its thread until it answers. Over 20,000 files only events count.

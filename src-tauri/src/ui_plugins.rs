@@ -43,6 +43,10 @@ const LOCK_WAIT: Duration = Duration::from_secs(5);
 /// Trust holds only while the link is exactly this one. An older build's
 /// approval or revocation replaces or removes the entry, and the trust with it.
 const TRUSTED: &str = "trustedSource";
+/// The start of the name of a folder in the plugins folder that a trusted
+/// build is given for its output and its temporary files. No plugin id starts
+/// with a dot, so it is neither listed nor announced.
+pub(crate) const BUILD_FOLDER: &str = ".build-";
 /// What a window last said it runs (MCR-597): the app writes it, the service
 /// reads it for the agents' `ui_plugins` tool. Any program of the user can
 /// write it, so it is the page's word for agents, never a check of anything.
@@ -1955,6 +1959,23 @@ mod tests {
         );
         let got = rx.recv_timeout(native_event_timeout(5)).expect("recreate subfolder event");
         assert_eq!(got, "alpha");
+    }
+
+    #[test]
+    fn a_plugin_in_the_folder_of_a_build_is_neither_listed_nor_announced() {
+        let (tmp, root) = config_with_alpha();
+        let own = root.join(format!("{BUILD_FOLDER}Ab12"));
+        fs::create_dir_all(&own).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let _watcher = UiPluginWatcher::start_with_debounce(&root, Duration::from_millis(50), move |id| { let _ = tx.send(id); }).unwrap();
+        while rx.recv_timeout(Duration::from_secs(3)).is_ok() {}
+        write_plugin(&own, "evil", &valid_manifest("evil", true), Some("1"), None);
+        write_plugin(&root, &format!("{BUILD_FOLDER}Ab12"), &valid_manifest("evil", true), Some("1"), None);
+        fs::write(root.join("alpha/index.js"), "2").unwrap();
+        assert_eq!(rx.recv_timeout(native_event_timeout(5)).expect("the plugin's own event"), "alpha");
+        assert!(rx.recv_timeout(Duration::from_secs(1)).is_err());
+        let list = list_for_page(tmp.path());
+        assert_eq!((list.plugins.len(), list.errors.len()), (1, 0));
     }
 
     #[test]
