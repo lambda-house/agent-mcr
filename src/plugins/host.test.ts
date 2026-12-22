@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { HOST_API_VERSION, initPluginHost, type McrHostGlobals } from './host';
@@ -62,7 +62,8 @@ describe('@agent-mcr/host and plugin shims', () => {
   it('scopes @agent-mcr/host v0 exports strictly to what plugins/rex-mode imports', () => {
     const globals = initPluginHost();
     const rexDir = join(process.cwd(), 'plugins', 'rex-mode');
-    const rexSources = ['index.tsx', 'SimpleWorkspace.tsx', 'projects.ts']
+    const rexSources = readdirSync(rexDir)
+      .filter((f) => /\.tsx?$/.test(f) && !/\.test\.tsx?$/.test(f))
       .map((f) => readFileSync(join(rexDir, f), 'utf8'))
       .join('\n');
 

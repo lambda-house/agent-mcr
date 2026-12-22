@@ -1,11 +1,14 @@
 /* ============================================================
-   Simple Mode (Rex-style) plugin styles.
+   Spatial Grid Mode: full-window canvas workspace.
    Uses only variables from @lambda-house/tokens.
    ============================================================ */
 
 .rex-shell {
-  display: flex;
-  flex-direction: column;
+  /* Motion: a strong ease-out for things that arrive or answer a press (review-animations STANDARDS) */
+  --rex-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  /* Default cards, frames and tiles get a quieter border than the app's lines */
+  --rex-line-soft: color-mix(in srgb, var(--text) 7%, transparent);
+  position: relative;
   width: 100%;
   height: 100vh;
   background: var(--canvas);
@@ -15,17 +18,567 @@
   user-select: none;
 }
 
-/* Top bar: macOS overlay title bar = Rex tab bar */
+/* ------------------------------------------------------------
+   Canvas surface
+   ------------------------------------------------------------ */
+
+.rex-canvas {
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  touch-action: none;
+  background: var(--canvas);
+  cursor: default;
+}
+
+.rex-canvas.panning,
+.rex-canvas[data-panning] {
+  cursor: grabbing;
+}
+
+.rex-canvas-grid {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-image: radial-gradient(circle, var(--line) 1px, transparent 1.2px);
+  background-repeat: repeat;
+  opacity: 0.7;
+}
+
+.rex-canvas-world {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 0;
+  transform-origin: 0 0;
+  will-change: transform;
+}
+
+/* ------------------------------------------------------------
+   Windows on the canvas
+   ------------------------------------------------------------ */
+
+.rex-window {
+  position: absolute;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--surface-1);
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  box-shadow: var(--shadow-md);
+  overflow: hidden;
+  user-select: none;
+  transition: border-color var(--dur-fast) var(--ease-standard),
+    box-shadow var(--dur-fast) var(--ease-standard);
+}
+
+.rex-window.focused {
+  border-color: var(--accent-line);
+  box-shadow: var(--shadow-lg), 0 0 0 1px var(--accent-line);
+}
+
+.rex-window-strip {
+  /* The header chip drops its least needed parts when the strip is narrow (see .rex-chip) */
+  container-type: inline-size;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  min-height: 30px;
+  padding: 0 6px 0 10px;
+  box-sizing: border-box;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--line-subtle);
+  color: var(--text-muted);
+  font-size: var(--fs-11);
+  font-weight: 500;
+  cursor: grab;
+  touch-action: none;
+  flex-shrink: 0;
+}
+
+.rex-window.focused .rex-window-strip {
+  background: var(--surface-1);
+  color: var(--text);
+  border-bottom-color: var(--line);
+}
+
+.rex-window-strip:active {
+  cursor: grabbing;
+}
+
+.rex-window-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.rex-window-title-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.rex-window-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.rex-window-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background var(--dur-fast) var(--ease-standard),
+    color var(--dur-fast) var(--ease-standard);
+}
+
+.rex-window-btn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.rex-window-btn:focus-visible,
+.rex-icon-btn:focus-visible,
+.rex-attention-btn:focus-visible,
+.rex-launch-btn:focus-visible,
+.rex-empty-card button:focus-visible,
+.rex-empty-folder:focus-within,
+.rex-palette-item:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.rex-window-body {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--canvas);
+  user-select: text;
+}
+
+.rex-window-terminal {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.rex-window-terminal > * {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+.rex-window-missing {
+  padding: var(--sp-5);
+  text-align: center;
+  font-size: var(--fs-12);
+  color: var(--text-muted);
+}
+
+/* Resize grip at the bottom-right corner of each window */
+.rex-window-resize {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 18px;
+  height: 18px;
+  cursor: nwse-resize;
+  touch-action: none;
+  z-index: 3;
+  background:
+    linear-gradient(135deg, transparent 0 46%, var(--line-strong) 46% 52%, transparent 52% 100%),
+    linear-gradient(135deg, transparent 0 66%, var(--line-strong) 66% 72%, transparent 72% 100%);
+  background-size: 100% 100%;
+  opacity: 0.75;
+}
+
+.rex-window-resize:hover,
+.rex-window.focused .rex-window-resize {
+  opacity: 1;
+}
+
+/* ------------------------------------------------------------
+   Hosted panels and workspace views inside a window
+   ------------------------------------------------------------ */
+
+.rex-sheet-fill {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.rex-sheet-fill > * {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+.rex-window-view .session-cockpit {
+  height: 100%;
+}
+
+/* Session panels (Changes, Profile & Usage, Memory & Documents) fill the window as they fill a
+   pane in the default app, instead of taking a side column's share of its height */
+.rex-window-view .rex-window-body > .hs-stats {
+  flex: 1 1 auto;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: none;
+  min-height: 0;
+  border-left: 0;
+}
+
+.rex-sheet-stats {
+  flex: 1 1 auto;
+  width: 100%;
+  min-height: 0;
+  overflow: auto;
+  border-left: none;
+  background: var(--canvas);
+}
+
+/* Blank body for terminal windows keeps the terminal notice hidden */
+.rex-shell .hs-terminal-notice {
+  display: none;
+}
+
+/* ------------------------------------------------------------
+   Empty screen
+   ------------------------------------------------------------ */
+
+.rex-canvas-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  padding-top: var(--titlebar-height);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.rex-launch-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: var(--fs-12);
+  font-weight: 500;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-standard),
+    border-color var(--dur-fast) var(--ease-standard);
+}
+
+.rex-launch-btn:hover:not(:disabled) {
+  background: var(--hover);
+  border-color: var(--line-strong);
+}
+
+.rex-launch-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* One card in the middle for every state: a title, a line, one main action */
+.rex-empty-grid {
+  flex: 1;
+  min-width: 0;
+  box-sizing: border-box;
+  display: flex;
+  padding: var(--sp-4);
+  overflow: auto;
+}
+
+.rex-empty-grid > * {
+  pointer-events: auto;
+}
+
+.rex-empty-card {
+  box-sizing: border-box;
+  width: 360px;
+  max-width: 100%;
+  /* Centred, but never cut off at the top of a low window */
+  margin: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  padding: 20px;
+  border: 1px solid var(--line);
+  border-radius: calc(var(--r-lg) * 1.5);
+  background: var(--canvas);
+  color: var(--text-muted);
+  font-size: var(--fs-12);
+}
+
+.rex-empty-card h2 {
+  margin: 0;
+  color: var(--text);
+  font-size: var(--fs-14);
+  font-weight: 600;
+}
+
+.rex-empty-card p {
+  margin: 0;
+  line-height: 1.5;
+}
+
+.rex-primary-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 36px;
+  min-width: 0;
+  padding: 0 var(--sp-3);
+  border: 0;
+  border-radius: var(--r-md);
+  background: var(--accent-fill);
+  color: var(--text-on-accent);
+  font-size: var(--fs-13);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+/* The ring stands clear of a fill in its own colour, and over the button beside it */
+.rex-empty-card .rex-primary-btn:focus-visible {
+  position: relative;
+  z-index: 1;
+  outline-offset: 2px;
+}
+
+.rex-primary-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent-fill) 88%, black);
+}
+
+.rex-primary-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.rex-empty-start {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+
+.rex-empty-folder {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  height: 36px;
+  box-sizing: border-box;
+  padding: 0 var(--sp-3);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  color: var(--text);
+}
+
+.rex-empty-folder:not(:has(select:disabled)):hover {
+  background: var(--hover);
+}
+
+.rex-empty-folder:has(select:disabled) {
+  opacity: 0.55;
+}
+
+.rex-empty-folder > svg {
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+.rex-empty-folder > span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The native folder list covers the label: the label is what is seen, the list what is used */
+.rex-empty-folder select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+
+/* The usual agent, and beside it the menu of the others */
+.rex-empty-split {
+  display: flex;
+  gap: 1px;
+}
+
+.rex-empty-split > :first-child {
+  flex: 1;
+}
+
+.rex-empty-split > :not(:last-child) {
+  border-start-end-radius: 0;
+  border-end-end-radius: 0;
+}
+
+.rex-empty-others {
+  width: 36px;
+  padding: 0;
+  border-start-start-radius: 0;
+  border-end-start-radius: 0;
+}
+
+/* Past sessions: quiet rows whose text lines up with the card's */
+.rex-empty-past {
+  display: flex;
+  flex-direction: column;
+  margin-top: var(--sp-3);
+  /* The last row's own padding is not extra space at the card's end */
+  margin-bottom: -6px;
+}
+
+.rex-empty-past-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.rex-empty-past-head h3 {
+  margin: 0;
+  font-size: var(--fs-12);
+  font-weight: 500;
+}
+
+.rex-empty-link {
+  min-height: 24px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.rex-empty-link:hover {
+  color: var(--text);
+  text-decoration: underline;
+}
+
+.rex-empty-past-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin: 0 calc(var(--sp-2) * -1);
+  padding: 6px var(--sp-2);
+  border: 0;
+  border-radius: var(--r-md);
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.rex-empty-past-row:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.rex-empty-past-row:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.rex-empty-past-row > svg {
+  flex-shrink: 0;
+}
+
+.rex-empty-past-row > span {
+  flex: 1;
+  min-width: 0;
+}
+
+.rex-empty-past-row strong,
+.rex-empty-past-row small > span {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rex-empty-past-row strong {
+  color: var(--text);
+  font-weight: 500;
+}
+
+/* A long folder is cut, never the age behind it */
+.rex-empty-past-row small {
+  display: flex;
+  gap: 4px;
+  font-size: var(--fs-11);
+  white-space: nowrap;
+}
+
+/* ------------------------------------------------------------
+   Floating top bar
+   ------------------------------------------------------------ */
+
 .rex-topbar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 40;
   display: flex;
   align-items: center;
   box-sizing: border-box;
   height: var(--titlebar-height);
   min-height: var(--titlebar-height);
-  padding: 9px var(--sp-2) 0;
-  gap: var(--sp-1);
-  background: var(--surface-1);
+  padding: 9px 12px 0;
+  gap: var(--sp-2);
+  background: color-mix(in srgb, var(--surface-1) 82%, transparent);
   border-bottom: 1px solid var(--line-subtle);
+  backdrop-filter: blur(14px) saturate(1.2);
+}
+
+.rex-topbar-spacer {
+  flex: 1;
+  min-width: 8px;
+}
+
+.rex-topbar-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
   flex-shrink: 0;
 }
 
@@ -43,7 +596,8 @@
   color: var(--text-muted);
   font-size: var(--fs-12);
   cursor: pointer;
-  transition: background var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
+  transition: background var(--dur-fast) var(--ease-standard),
+    color var(--dur-fast) var(--ease-standard);
 }
 
 .rex-icon-btn:hover:not(:disabled) {
@@ -51,312 +605,47 @@
   color: var(--text);
 }
 
-.rex-icon-btn.active {
-  background: var(--accent-bg);
-  color: var(--accent);
-  border-color: var(--accent-line);
-}
-
-.rex-topbar .rex-sidebar-toggle {
-  margin-left: -6px;
-}
-
 .rex-icon-btn:disabled {
   opacity: 0.45;
   cursor: default;
 }
 
-.rex-mode-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 24px;
-  padding: 0 9px;
-  border: 1px solid var(--line);
-  border-radius: var(--r-full);
-  background: var(--surface-2);
-  color: var(--text);
-  font-size: var(--fs-11);
-  font-weight: 500;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard);
-}
-
-.rex-mode-btn:hover {
-  background: var(--hover);
-  border-color: var(--line-strong);
-}
-
-/* Tabs strip inside the top bar */
-.rex-tabs {
-  display: flex;
-  align-items: center;
-  gap: 3px;
-  flex: 1;
-  min-width: 0;
-  overflow-x: auto;
-  scrollbar-width: none;
-  padding: 0 var(--sp-1);
-}
-
-.rex-tabs::-webkit-scrollbar {
-  display: none;
-}
-
-.rex-tab {
+.rex-attention-btn {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   height: 26px;
-  max-width: 200px;
-  padding: 0 6px 0 8px;
-  border: 1px solid transparent;
-  border-radius: var(--r-md);
-  background: transparent;
-  color: var(--text-muted);
-  font-size: var(--fs-12);
-  cursor: pointer;
-  flex-shrink: 0;
-  transition: background var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
-}
-
-.rex-tab:hover {
-  background: var(--hover);
-  color: var(--text);
-}
-
-.rex-tab.active {
-  background: var(--canvas);
-  color: var(--text);
-  border-color: var(--line);
-}
-
-.rex-tab-title {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.rex-tab-close {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 16px;
-  height: 16px;
-  border: none;
-  border-radius: var(--r-sm);
-  background: transparent;
-  color: var(--text-muted);
-  cursor: pointer;
-  padding: 0;
-  opacity: 0.6;
-}
-
-.rex-tab-close:hover {
-  background: var(--surface-3);
-  color: var(--text);
-  opacity: 1;
-}
-
-.rex-topbar-tools {
-  display: flex;
-  align-items: center;
-  gap: 3px;
-  flex-shrink: 0;
-}
-
-/* Main workspace body */
-.rex-body {
-  display: flex;
-  flex: 1;
-  min-height: 0;
-  overflow: hidden;
-}
-
-/* Left sidebar */
-.rex-sidebar {
-  width: 290px;
-  min-width: 200px;
-  max-width: 50vw;
-  display: flex;
-  flex-direction: column;
-  /* As the standard Live list: rows sit on the canvas, hover is surface-2 */
-  background: var(--canvas);
-  border-right: 1px solid var(--line-subtle);
-  flex-shrink: 0;
-}
-
-/* Drag handle between the sidebar and the stage; only a hover/active line shows */
-.rex-sidebar-resizer {
-  flex: 0 0 5px;
-  margin: 0 -3px 0 -2px;
-  position: relative;
-  z-index: 12;
-  cursor: col-resize;
-  background: transparent;
-}
-
-.rex-sidebar-resizer::after {
-  content: '';
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 2px;
-  width: 1px;
-  background: transparent;
-  transition: background var(--dur-fast) var(--ease-standard);
-}
-
-.rex-sidebar-resizer:hover::after,
-.rex-sidebar-resizer.active::after {
-  background: var(--accent-fill);
-}
-
-body:has(.rex-sidebar-resizer.active) {
-  cursor: col-resize;
-  user-select: none;
-}
-
-.rex-sidebar-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: var(--sp-2) var(--sp-3);
+  padding: 0 10px;
+  border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent);
+  border-radius: var(--r-full);
+  background: color-mix(in srgb, var(--warn) 14%, transparent);
+  color: var(--warn);
   font-size: var(--fs-11);
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: var(--text-muted);
-  border-bottom: 1px solid var(--line-subtle);
-}
-
-.rex-sidebar-head-tools {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-}
-
-.rex-sidebar-list {
-  flex: 1;
-  min-height: 0;
-  overflow: hidden;
-  padding: 8px;
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-2);
-}
-
-.rex-error {
-  padding: var(--sp-2);
-  border-radius: var(--r-md);
-  background: var(--danger-bg);
-  border: 1px solid var(--danger-line);
-  color: var(--danger);
-  font-size: var(--fs-12);
-  line-height: 1.4;
-}
-
-.rex-consent {
-  padding: var(--sp-3);
-  border-radius: var(--r-md);
-  background: var(--surface-2);
-  border: 1px solid var(--line);
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-2);
-  font-size: var(--fs-12);
-  color: var(--text-muted);
-}
-
-.rex-consent strong {
-  color: var(--text);
-}
-
-/* Session rows reuse the standard Live list markup and styles (hs-* in harness.css).
-   Meter column matches standard 122px at default/wide widths and narrows gently down to 200px. */
-.rex-sidebar-list.hs-list {
-  position: relative;
-  background: transparent;
-  --hs-meter-w: clamp(96px, 42%, 122px);
-}
-
-.rex-flat-list {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-height: 0;
-}
-
-/* Mirror .session-cockpit .hs-item from harness.css (rex-mode sits outside .session-cockpit),
-   allowing the full-width branch pill to wrap tightly onto the second line. */
-.rex-sidebar .hs-item {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  column-gap: 8px;
-  row-gap: 3px;
-  padding: 5px 8px;
-  border: 0;
-  background: transparent;
-  color: var(--text);
-  text-align: left;
+  font-weight: 500;
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background var(--dur-fast) var(--ease-standard),
+    border-color var(--dur-fast) var(--ease-standard);
 }
 
-.rex-branch-row {
-  flex: 0 0 100%;
-  width: 100%;
-  min-width: 0;
+/* "need you" appears when someone starts asking: it settles in rather than popping up (its
+   transition is with the press feedback under Motion) */
+@starting-style {
+  .rex-attention-btn {
+    opacity: 0;
+    scale: 0.95;
+  }
 }
 
-/* Branch pill: same border and text as the standard subfolder pill, spanning 100% width and wrapping cleanly */
-.rex-branch-row .hs-rel.subdir.rex-branch-tag {
-  display: flex;
-  align-items: flex-start;
-  gap: 4px;
-  width: 100%;
-  max-width: none;
-  margin: 0;
-  box-sizing: border-box;
-  padding: 1px 6px;
-  border-radius: 7px;
-  font-size: 10px;
-  line-height: 1.35;
-  white-space: normal;
-  overflow: visible;
-  text-overflow: clip;
+.rex-attention-btn:hover {
+  background: color-mix(in srgb, var(--warn) 22%, transparent);
+  border-color: color-mix(in srgb, var(--warn) 65%, transparent);
 }
 
-.rex-branch-row .rex-branch-tag > svg {
-  flex: 0 0 auto;
-  margin-top: 2px;
-}
-
-.rex-branch-row .rex-branch-tag > span {
-  flex: 1 1 0;
-  min-width: 0;
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
-
-.rex-sidebar .hs-actions > button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 4px;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--text-muted);
-  cursor: pointer;
-}
-
-.rex-sidebar .hs-actions > button:hover {
-  color: var(--text);
-}
+/* ------------------------------------------------------------
+   Status dots
+   ------------------------------------------------------------ */
 
 @keyframes rex-pulse {
   0%, 100% { opacity: 1; }
@@ -397,297 +686,128 @@ body:has(.rex-sidebar-resizer.active) {
   background: var(--text-faint);
 }
 
-.rex-sidebar-empty {
-  padding: var(--sp-3) var(--sp-2);
-  font-size: var(--fs-12);
-  color: var(--text-muted);
-  line-height: 1.5;
-}
+/* ------------------------------------------------------------
+   Notices (errors / background consent)
+   ------------------------------------------------------------ */
 
-/* Main stage (single or 2-pane split) */
-.rex-stage {
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-  position: relative;
-  overflow: hidden;
-}
-
-.rex-panes {
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-}
-
-/* Arbitrary split tree: vertical/horizontal groups of panes, resized with SplitHandle */
-.rex-split {
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-}
-
-.rex-split-row {
-  flex-direction: row;
-}
-
-.rex-split-col {
-  flex-direction: column;
-}
-
-.rex-split-child {
-  display: flex;
-  min-width: 0;
-  min-height: 0;
-  overflow: hidden;
-}
-
-.rex-pane {
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
+.rex-notices {
+  position: absolute;
+  top: calc(var(--titlebar-height) + 8px);
+  left: 16px;
+  right: 16px;
+  z-index: 60;
   display: flex;
   flex-direction: column;
-  position: relative;
-  background: var(--canvas);
-}
-
-.rex-pane-strip-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  flex-shrink: 0;
-}
-
-/* No notice bar under the terminal in simple mode (dropped-input / session-ended messages) */
-.rex-shell .hs-terminal-notice {
-  display: none;
-}
-
-.rex-pane-strip {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
+  align-items: flex-start;
   gap: var(--sp-2);
-  height: 26px;
-  padding: 0 var(--sp-2);
-  background: var(--surface-1);
-  border-bottom: 1px solid var(--line-subtle);
-  font-size: var(--fs-11);
-  color: var(--text-muted);
-  flex-shrink: 0;
+  pointer-events: none;
 }
 
-.rex-pane.focused .rex-pane-strip {
-  color: var(--text);
-  border-bottom-color: var(--accent-line);
+.rex-notices > * {
+  pointer-events: auto;
 }
 
-.rex-pane-strip-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.rex-pane-terminal {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-}
-
-/* Blank split pane picker */
-.rex-pane-picker {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: var(--sp-3) var(--sp-4);
-  background: var(--canvas);
-  overflow: hidden;
-}
-
-.rex-palette.rex-split-palette {
-  width: 100%;
-  max-width: 440px;
-  max-height: min(30vh, 280px, 100%);
-  margin: 0 auto;
-}
-
-/* Panel / view hosted full size inside a split pane */
-.rex-split-view-body {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: auto;
-  background: var(--canvas);
-}
-
-.rex-split-view-body > * {
-  flex: 1;
-  min-height: 0;
-  min-width: 0;
-}
-
-.rex-split-view-body .hs-stats {
-  width: 100%;
-  border-left: none;
-}
-
-/* Empty state */
-.rex-empty {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: var(--sp-6);
-}
-
-.rex-empty-card {
-  width: 100%;
-  max-width: 440px;
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-4);
-}
-
-.rex-empty-head {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.rex-empty-head h2 {
-  margin: 0;
-  font-size: var(--fs-16);
-  font-weight: 600;
-  color: var(--text);
-}
-
-.rex-empty-head p {
-  margin: 0;
-  font-size: var(--fs-13);
-  color: var(--text-muted);
-}
-
-.rex-empty-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--sp-2);
-}
-
-.rex-launch-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  height: 32px;
-  padding: 0 12px;
-  border: 1px solid var(--line);
+.rex-error {
+  max-width: 560px;
+  padding: var(--sp-2) var(--sp-3);
   border-radius: var(--r-md);
-  background: var(--surface-2);
-  color: var(--text);
+  background: var(--danger-bg);
+  border: 1px solid var(--danger-line);
+  color: var(--danger);
   font-size: var(--fs-12);
-  font-weight: 500;
-  cursor: pointer;
-  transition: background var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard);
+  line-height: 1.4;
+  box-shadow: var(--shadow-sm);
 }
 
-.rex-launch-btn:hover:not(:disabled) {
-  background: var(--hover);
-  border-color: var(--line-strong);
-}
-
-.rex-launch-btn:disabled {
-  opacity: 0.5;
-  cursor: default;
-}
-
-.rex-shortcuts {
+.rex-consent {
+  max-width: 520px;
+  padding: var(--sp-3);
+  border-radius: var(--r-md);
+  background: var(--surface-1);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-md);
   display: flex;
   flex-wrap: wrap;
-  gap: var(--sp-3);
-  font-size: var(--fs-11);
+  align-items: center;
+  gap: var(--sp-2);
+  font-size: var(--fs-12);
   color: var(--text-muted);
 }
 
-.rex-shortcuts kbd {
-  font-family: var(--font-mono);
-  font-size: var(--fs-11);
-  padding: 1px 5px;
-  border-radius: var(--r-sm);
-  background: var(--surface-2);
-  border: 1px solid var(--line);
+.rex-consent strong {
+  flex: 0 0 100%;
   color: var(--text);
-  margin-right: 4px;
 }
 
-/* Changes drawer on the right */
-.rex-drawer {
-  width: 360px;
-  min-width: 280px;
-  max-width: 50vw;
-  display: flex;
-  flex-direction: column;
-  background: var(--surface-1);
-  border-left: 1px solid var(--line);
-  flex-shrink: 0;
-}
-
-.rex-drawer-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 6px var(--sp-3);
-  border-bottom: 1px solid var(--line-subtle);
-  font-size: var(--fs-12);
-  font-weight: 600;
-}
-
-.rex-drawer-body {
+.rex-consent span {
   flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
+  min-width: 180px;
+  line-height: 1.4;
 }
 
-.rex-drawer-body .hs-stats {
-  width: 100%;
-  border-left: none;
-  flex: 1;
+.rex-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 
-/* Quick Palette (Cmd+K) */
 .rex-palette-backdrop {
   position: fixed;
   inset: 0;
-  background: var(--overlay);
-  display: flex;
-  align-items: flex-start;
-  justify-content: center;
-  padding-top: 14vh;
   z-index: 1200;
+  display: block;
+  width: auto;
+  height: auto;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: var(--overlay);
+  backdrop-filter: blur(3px);
 }
 
 .rex-palette {
+  position: fixed;
+  top: 14vh;
+  left: 0;
+  right: 0;
+  bottom: auto;
+  z-index: 1201;
   width: 520px;
   max-width: calc(100vw - 32px);
   max-height: 62vh;
+  height: auto;
+  margin: 0 auto;
+  padding: 0;
   display: flex;
   flex-direction: column;
+  gap: 0;
   background: var(--surface-1);
   border: 1px solid var(--line-strong);
   border-radius: var(--r-lg);
   box-shadow: var(--shadow-lg);
+  color: var(--text);
+  font-size: var(--fs-13);
   overflow: hidden;
+}
+
+.rex-palette > [data-slot="command"] {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  max-width: none;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  overflow: hidden;
+  outline: none;
 }
 
 .rex-palette-input-wrap {
@@ -697,31 +817,49 @@ body:has(.rex-sidebar-resizer.active) {
   padding: 10px var(--sp-3);
   border-bottom: 1px solid var(--line-subtle);
   color: var(--text-muted);
+  flex-shrink: 0;
 }
 
 .rex-palette-input {
   flex: 1;
+  min-width: 0;
+  height: auto;
+  padding: 0;
   border: none;
+  border-radius: 0;
   outline: none;
   background: transparent;
   color: var(--text);
   font-size: var(--fs-14);
   font-family: var(--font-sans);
+  user-select: text;
+}
+
+.rex-palette-input::placeholder {
+  color: var(--text-muted);
 }
 
 .rex-palette-list {
   flex: 1;
   min-height: 0;
+  max-height: none;
   overflow-y: auto;
   padding: var(--sp-1);
 }
 
+.rex-palette-group-wrap {
+  display: block;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
 .rex-palette-item {
   width: 100%;
+  min-height: 0;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: var(--sp-2);
+  gap: 8px;
   padding: 7px 10px;
   border: none;
   border-radius: var(--r-md);
@@ -730,30 +868,47 @@ body:has(.rex-sidebar-resizer.active) {
   font-size: var(--fs-13);
   text-align: left;
   cursor: pointer;
+  outline: none;
+  user-select: none;
 }
 
-.rex-palette-item:hover,
-.rex-palette-item.active {
+.rex-palette-item[data-highlighted] {
   background: var(--selected);
+  color: var(--text);
 }
 
-.rex-palette-item-left {
+.rex-palette-item[data-modality="keyboard"][data-highlighted] {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.rex-palette-item-icon {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  min-width: 0;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--text-muted);
 }
 
 .rex-palette-item-title {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+.rex-palette-item-title mark {
+  background: transparent;
+  color: var(--accent);
+  font-weight: 600;
+}
+
 .rex-palette-item-meta {
+  margin-left: auto;
   font-size: var(--fs-11);
   color: var(--text-muted);
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .rex-palette-group {
@@ -772,59 +927,1700 @@ body:has(.rex-sidebar-resizer.active) {
   color: var(--text-muted);
 }
 
-/* Full-mode view overlay sheet (Past, Integrations, Board, Stats) */
-.rex-sheet-backdrop {
-  position: fixed;
-  inset: 0;
-  background: var(--overlay);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 40px 28px;
-  z-index: 1100;
+/* The status region stays in the DOM while commands match; it takes no room then */
+.rex-palette-empty:empty {
+  display: none;
 }
 
-.rex-sheet {
-  width: min(1080px, 100%);
-  height: min(760px, 100%);
+/* Agent cards on the Spatial Grid, drawn like the Live list's agent rows */
+.rex-grid .rex-agent-card {
+  position: absolute;
+  z-index: 1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 2px;
+  box-sizing: border-box;
+  padding: 5px 0 4px;
+  border: 1px solid var(--rex-line-soft);
+  border-radius: 10px;
+  background: var(--surface-1);
+  color: var(--text);
+  font-size: var(--fs-12);
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  overflow: hidden;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18), 0 6px 18px rgba(0, 0, 0, 0.12);
+  transition: background 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.rex-grid .rex-agent-card:hover {
+  background: var(--surface-2);
+}
+
+.rex-grid .rex-agent-card:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.rex-grid .rex-agent-card.idle:not(:hover):not(:focus-visible) > .rex-agent-card-item {
+  opacity: 0.62;
+}
+
+.rex-grid .rex-agent-card.idle:hover > .rex-agent-card-item {
+  opacity: 0.92;
+}
+
+/* The row inside the card: the words on the left, the meters in one fixed column on the right */
+.rex-agent-card-item {
+  flex: 0 0 100%;
+  min-width: 0;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  box-sizing: border-box;
+  padding: 2px 8px 2px 9px;
+}
+
+.rex-agent-card .rex-agent-card-item .hs-item-text {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.rex-agent-card .hs-meters {
+  --hs-meter-w: 122px;
+  flex: 0 0 122px;
+}
+
+.rex-agent-card .hs-under {
+  display: block;
+}
+
+.rex-agent-card .hs-item-text small.hs-permission-detail {
+  display: none;
+}
+
+.rex-agent-card:focus-visible .hs-item-text small.hs-permission-detail {
+  display: block;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* Branch / worktree tag: its own line under the row, the whole width for a long branch name */
+.rex-branch-row {
+  flex: 0 0 100%;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  box-sizing: border-box;
+  margin: 3px 0 1px;
+  padding: 0 10px 0 9px;
+  color: var(--text-muted);
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+.rex-branch-row > svg {
+  flex: 0 0 auto;
+  color: var(--text-faint);
+}
+
+.rex-branch-tag {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  padding: 0 5px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--surface-2);
+  color: var(--text-muted);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ------------------------------------------------------------
+   Spatial Grid: the base surface under the windows, agents as cards in project frames
+   ------------------------------------------------------------ */
+
+.rex-canvas-base {
+  position: absolute;
+  inset: var(--titlebar-height) 0 0 0;
+  /* Its own stacking context: the grid's toolbar and pills stay under every window */
+  z-index: 0;
+  isolation: isolate;
+  display: flex;
+}
+
+.rex-grid {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  outline: none;
+  touch-action: none;
+  user-select: none;
+  background: var(--canvas);
+  color: var(--text);
+}
+
+.rex-grid.space {
+  cursor: grab;
+}
+
+.rex-grid.panning {
+  cursor: grabbing;
+}
+
+.rex-grid-bg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.rex-grid-bg pattern rect {
+  fill: none;
+  /* The cells are a faint guide, almost invisible: the cards and groups carry the structure */
+  stroke: color-mix(in srgb, var(--text) 2.5%, transparent);
+  stroke-width: 1;
+}
+
+.rex-grid-world {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 0;
+}
+
+.rex-grid-world > * {
+  position: absolute;
+  left: 0;
+  top: 0;
+}
+
+/* Project frames: a dashed outline round a project's cards, its name on a handle above */
+.rex-grid-frame {
+  box-sizing: border-box;
+  border: 1px dashed var(--rex-line-soft);
+  border-radius: calc(var(--r-lg) * 1.5);
+  background: color-mix(in srgb, var(--surface-1) 45%, transparent);
+  cursor: grab;
+  /* Groups that make room glide to their new place with their cards */
+  transition: transform 200ms var(--rex-ease-out), border-color var(--dur-fast) var(--ease-standard);
+}
+
+.rex-grid-frame.dragging {
+  cursor: grabbing;
+  transition: none;
+}
+
+.rex-grid-frame.selected,
+.rex-grid-frame.flash {
+  border-color: var(--line-strong);
+  background: color-mix(in srgb, var(--surface-2) 60%, transparent);
+}
+
+.rex-grid-frame-label {
+  position: absolute;
+  left: 4px;
+  bottom: 100%;
+  max-width: calc(100% - 8px);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  margin-bottom: 2px;
+  padding: 0 2px 0 7px;
+  box-sizing: border-box;
+  border-radius: var(--r-sm);
+  color: var(--text-muted);
+  font-size: var(--fs-11);
+  font-weight: 500;
+  cursor: grab;
+}
+
+.rex-grid-frame-label:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.rex-grid-frame-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rex-grid-frame-label .rex-window-btn {
+  width: 18px;
+  height: 18px;
+}
+
+/* A collapsed project, its short version: name on top; its agents' marks, counts and either who needs
+   you or what it cost below */
+.rex-grid-tile {
   display: flex;
   flex-direction: column;
-  background: var(--canvas);
+  justify-content: center;
+  gap: 5px;
+  box-sizing: border-box;
+  padding: 0 8px 0 12px;
+  border: 1px solid var(--rex-line-soft);
+  border-radius: calc(var(--r-lg) * 1.5);
+  background: var(--surface-1);
+  color: var(--text-muted);
+  font-size: var(--fs-11);
+  cursor: grab;
+  box-shadow: var(--shadow-sm);
+  transition: transform 200ms var(--rex-ease-out), opacity 180ms var(--rex-ease-out),
+    translate 180ms var(--rex-ease-out);
+}
+
+.rex-grid-tile.needs-you {
+  border-color: color-mix(in srgb, var(--warn) 70%, transparent);
+}
+
+.rex-grid-tile:hover,
+.rex-grid-tile.selected {
+  background: var(--surface-2);
+}
+
+.rex-grid-tile.selected {
+  border-color: var(--line-strong);
+}
+
+.rex-grid-tile.dimmed {
+  opacity: 0.45;
+}
+
+.rex-grid-tile.dragging {
+  z-index: 5;
+  transition: none;
+}
+
+.rex-grid-tile-head,
+.rex-grid-tile-facts {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.rex-grid-tile-head .rex-window-btn {
+  margin-left: auto;
+  width: 18px;
+  height: 18px;
+}
+
+.rex-grid-tile-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  font-size: var(--fs-12);
+  font-weight: 600;
+}
+
+.rex-grid-tile-marks {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.rex-grid-tile-working,
+.rex-grid-tile-needs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.rex-grid-tile-spacer {
+  flex: 1;
+}
+
+.rex-grid-tile-needs {
+  padding: 1px 7px;
+  border: 1px solid color-mix(in srgb, var(--warn) 70%, transparent);
+  border-radius: 9px;
+  color: var(--warn);
+  font-weight: 600;
+}
+
+.rex-grid-tile-cost {
+  flex-shrink: 0;
+  color: var(--text-faint);
+}
+
+/* Cards: the Live row inside a fixed cell span */
+.rex-grid .rex-grid-card {
+  align-content: flex-start;
+  left: 0;
+  top: 0;
+  transition: transform 200ms var(--rex-ease-out), opacity 180ms var(--rex-ease-out),
+    translate 180ms var(--rex-ease-out), background 0.12s ease, border-color 0.12s ease;
+}
+
+/* A card or a short group that arrives (a new agent, a project unfolded or folded) fades and settles
+   in place instead of popping in. Not by scale: it composes with the positioning transform round the
+   grid's origin, so a card far from it flew in from the top left; a small translate does not */
+@starting-style {
+  .rex-grid .rex-grid-card,
+  .rex-grid-tile {
+    opacity: 0;
+    translate: 0 4px;
+  }
+}
+
+.rex-grid .rex-grid-card.dragging {
+  z-index: 6;
+  transition: none;
+  box-shadow: var(--shadow-lg);
+}
+
+.rex-grid .rex-grid-card.selected {
+  border-color: var(--accent-line);
+  box-shadow: 0 0 0 1px var(--accent-line), 0 6px 18px rgba(0, 0, 0, 0.12);
+}
+
+.rex-grid .rex-grid-card.dimmed {
+  opacity: 0.45;
+}
+
+/* The hover focus eases: the others dim and come back, and the card lights, over about a quarter
+   second, instead of switching at once */
+.rex-grid .rex-grid-card,
+.rex-grid-tile {
+  transition-property: transform, opacity, translate, background, border-color, box-shadow;
+  transition-duration: 200ms, 260ms, 180ms, 220ms, 220ms, 220ms;
+  transition-timing-function: var(--rex-ease-out);
+}
+
+.rex-grid .rex-grid-card.dragging,
+.rex-grid-tile.dragging {
+  transition: none;
+}
+
+.rex-grid .rex-grid-card:is(.flash, .msg-in) {
+  border-color: var(--text-muted);
+}
+
+.rex-grid .rex-grid-card.msg-out {
+  border-color: var(--line-strong);
+}
+
+.rex-grid-compact {
+  flex: 0 0 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 0 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* A short card that needs you keeps an amber outline, as a short group does */
+.rex-grid .rex-grid-card.compact.needs-you {
+  border-color: color-mix(in srgb, var(--warn) 70%, transparent);
+}
+
+.rex-grid-compact-top {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.rex-grid-compact-top > svg {
+  flex: none;
+}
+
+.rex-grid-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.rex-grid-compact-top .hs-state {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+/* One line of what it does now: its question, its status, its latest action when it set none, or its result */
+.rex-grid-compact-line {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+  font-size: var(--fs-11);
+}
+
+.rex-grid-compact-line.mono {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+.rex-grid-compact-line:is(.asks, .status) {
+  color: var(--text);
+}
+
+.rex-short-figures {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  color: var(--text-muted);
+  font-size: 10.5px;
+}
+
+.rex-short-context {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.rex-short-context .rex-metrics-bar {
+  flex: 0 0 40px;
+  width: 40px;
+}
+
+.rex-short-branch {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+  margin-left: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-faint);
+}
+
+/* A session that needs you: its question leads the card; these open it or mark it seen */
+.rex-grid-hitl {
+  flex: 0 0 100%;
+  display: flex;
+  gap: 8px;
+  box-sizing: border-box;
+  padding: 8px 8px 4px 9px;
+}
+
+.rex-grid-hitl-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  color: var(--text-muted);
+  font-size: var(--fs-11);
+  font-family: var(--font-sans);
+  cursor: pointer;
+}
+
+.rex-grid-hitl-btn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.rex-grid-hitl-btn:focus-visible,
+.rex-grid-selbar button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.rex-grid-resize {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 14px;
+  height: 14px;
+  /* Width, and a full card's height from two rows to four (a short card dragged down becomes full) */
+  cursor: nwse-resize;
+  opacity: 0;
+  background: linear-gradient(135deg, transparent 0 55%, var(--line-strong) 55% 62%, transparent 62% 100%);
+}
+
+.rex-grid-card:hover > .rex-grid-resize {
+  opacity: 1;
+}
+
+/* Where a dragged card or tile lands; red where it cannot */
+.rex-grid-ghost {
+  box-sizing: border-box;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+  pointer-events: none;
+  transition: transform 90ms var(--rex-ease-out);
+}
+
+.rex-grid-ghost.invalid {
+  border: 1px dashed var(--danger-line);
+  background: var(--danger-bg);
+}
+
+.rex-grid-selection {
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--accent) 7%, transparent);
+  cursor: grab;
+}
+
+.rex-grid-selbar {
+  z-index: 9;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-full);
+  background: var(--surface-1);
+  box-shadow: var(--shadow-md);
+  white-space: nowrap;
+}
+
+.rex-grid-selbar-count {
+  padding: 0 8px;
+  color: var(--text-muted);
+  font-size: var(--fs-11);
+}
+
+.rex-grid-selbar button {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: var(--r-full);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--fs-11);
+  font-family: var(--font-sans);
+  cursor: pointer;
+}
+
+.rex-grid-selbar button:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+/* Links: solid from a supervisor to its executors, dashed between sessions that talk */
+.rex-grid-links {
+  overflow: visible;
+  pointer-events: none;
+}
+
+.rex-grid-link path {
+  fill: none;
+  stroke: var(--line-strong);
+  stroke-width: 1.25;
+  transition: stroke 220ms var(--rex-ease-out), opacity 260ms var(--rex-ease-out);
+}
+
+.rex-grid-link.peer path {
+  stroke-dasharray: 4 4;
+}
+
+.rex-grid-link circle {
+  fill: var(--line-strong);
+}
+
+.rex-grid-link.hi path {
+  stroke: var(--text-muted);
+  stroke-width: 1.6;
+}
+
+.rex-grid-link.hi circle {
+  fill: var(--text-muted);
+}
+
+.rex-grid-link.dim path {
+  stroke: var(--line-subtle);
+}
+
+.rex-grid-link.dim circle {
+  fill: var(--line-subtle);
+}
+
+/* What passes between sessions: a packet along the link, its kind on a pill */
+.rex-grid-msg {
+  color: var(--text-muted);
+  animation: rex-grid-fade 5.2s ease forwards;
+}
+
+.rex-grid-msg.task {
+  color: var(--accent);
+}
+
+.rex-grid-msg.message {
+  color: var(--cat-blue);
+}
+
+.rex-grid-msg.done {
+  color: var(--ok);
+}
+
+.rex-grid-msg.needs {
+  color: var(--warn);
+}
+
+.rex-grid-msg path {
+  fill: none;
+  stroke: currentColor;
+}
+
+.rex-grid-msg path.trail {
+  stroke-opacity: 0.3;
+  stroke-width: 1.5;
+}
+
+.rex-grid-msg path.flow {
+  stroke-opacity: 0.75;
+  stroke-width: 1.25;
+  stroke-dasharray: 4 6;
+  animation: rex-grid-flow 0.7s linear infinite;
+}
+
+.rex-grid-msg polygon,
+.rex-grid-msg circle {
+  fill: currentColor;
+}
+
+.rex-grid-msg circle.halo {
+  opacity: 0.25;
+}
+
+.rex-grid-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 260px;
+  padding: 1px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-full);
+  background: var(--surface-1);
+  box-shadow: var(--shadow-sm);
+  color: var(--text);
+  font-size: 10px;
+  font-family: var(--font-mono);
+  white-space: nowrap;
+  pointer-events: none;
+  animation: rex-grid-fade 5.2s ease forwards;
+}
+
+.rex-grid-pill-dot {
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--text-muted);
+}
+
+.rex-grid-pill.task .rex-grid-pill-dot {
+  background: var(--accent);
+}
+
+.rex-grid-pill.message .rex-grid-pill-dot {
+  background: var(--cat-blue);
+}
+
+.rex-grid-pill.done .rex-grid-pill-dot {
+  background: var(--ok);
+}
+
+.rex-grid-pill.needs .rex-grid-pill-dot {
+  background: var(--warn);
+}
+
+.rex-grid-pill-tag {
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+.rex-grid-pill-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@keyframes rex-grid-fade {
+  0% { opacity: 0; }
+  4% { opacity: 1; }
+  83% { opacity: 1; }
+  100% { opacity: 0; }
+}
+
+@keyframes rex-grid-flow {
+  from { stroke-dashoffset: 20; }
+  to { stroke-dashoffset: 0; }
+}
+
+.rex-grid-marquee {
+  position: absolute;
+  box-sizing: border-box;
+  border: 1px solid var(--accent-line);
+  border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  pointer-events: none;
+}
+
+.rex-grid-command {
+  position: absolute;
+  top: 44px;
+  left: 50%;
+  z-index: 30;
+  width: min(480px, calc(100% - 32px));
+  max-height: min(380px, calc(100% - 60px));
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-lg);
+  background: var(--surface-1);
+  box-shadow: var(--shadow-lg);
+  font-size: var(--fs-13);
+  overflow: hidden;
+}
+
+.rex-grid-command > [data-slot="command"] {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  max-width: none;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  overflow: hidden;
+  outline: none;
+}
+
+.rex-grid-command .rex-palette-item-meta {
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: 55%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rex-grid-frame,
+  .rex-grid-tile,
+  .rex-grid .rex-grid-card,
+  .rex-grid-ghost,
+  .rex-grid-link path {
+    transition: none;
+  }
+
+  .rex-grid-msg,
+  .rex-grid-pill,
+  .rex-grid-msg path.flow {
+    animation: none;
+  }
+}
+
+/* Packets and pills fly above the cards (which sit at z-index 1) */
+.rex-grid-messages {
+  z-index: 3;
+}
+
+.rex-grid-pill {
+  z-index: 4;
+}
+
+/* State badges on cards and window headers: the coloured dot and the words carry the state, with no
+   filled or coloured badge behind them (owner, 21 Dec) */
+.rex-shell .hs-state:is(.working, .waiting, .done, .failed) {
+  border-color: var(--line);
+  background: transparent;
+  color: var(--text-muted);
+}
+
+.rex-shell .hs-item-text small.hs-needs {
+  color: var(--text);
+}
+
+.rex-shell .hs-state.working .hs-dot,
+.rex-shell .hs-state.working .hs-dot::after {
+  background: var(--accent);
+}
+
+/* Project and branch tags give way first when the strip is narrow */
+.rex-window-title > .rex-window-tag {
+  flex: 0 1 auto;
+  min-width: 24px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* A session opened from the grid: grows from its card into a large panel over the grid */
+.rex-expand-backdrop {
+  will-change: opacity;
+  position: absolute;
+  inset: var(--titlebar-height) 0 0 0;
+  z-index: 30;
+  background: var(--overlay);
+  transition: opacity 200ms var(--rex-ease-out);
+}
+
+@starting-style {
+  .rex-expand-backdrop {
+    opacity: 0;
+  }
+}
+
+.rex-expand-backdrop.away {
+  opacity: 0;
+}
+
+.rex-expand {
+  --expand-w: min(1080px, calc(100% - 48px));
+  --expand-h: min(740px, calc(100% - var(--titlebar-height) - 48px));
+  position: absolute;
+  z-index: 31;
+  left: calc((100% - var(--expand-w)) / 2);
+  top: calc(var(--titlebar-height) + (100% - var(--titlebar-height) - var(--expand-h)) / 2);
+  width: var(--expand-w);
+  height: var(--expand-h);
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface-1);
   border: 1px solid var(--line-strong);
   border-radius: var(--r-lg);
   box-shadow: var(--shadow-lg);
   overflow: hidden;
+  /* Only a transform moves it: its size, and the terminal's, stay final throughout */
+  transform-origin: 0 0;
+  /* Always on its own compositing layer. In WebKit (the app's web view) a card's masked text (the
+     fade at the bottom of its current work) is a composited layer of its own; once the panel had
+     stopped moving it lost its layer, and WebKit then sometimes drew that card text over it */
+  will-change: transform;
+  transition: transform 200ms var(--rex-ease-out), opacity 200ms var(--rex-ease-out);
 }
 
-.rex-sheet-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: var(--sp-2) var(--sp-3);
+/* Its content moves with it: only a transform scales the panel, so the terminal never refits. It
+   used to be hidden while the panel moved, which showed as a blank panel flashing on open and close.
+   Leaving, the panel shrinks onto its card and fades into it. */
+.rex-expand.leave {
+  opacity: 0;
+  transition: transform 160ms var(--rex-ease-out), opacity 160ms var(--rex-ease-out);
+}
+
+.rex-expand-strip {
   background: var(--surface-1);
-  border-bottom: 1px solid var(--line-subtle);
-  font-size: var(--fs-13);
-  font-weight: 600;
   color: var(--text);
+  cursor: default;
 }
 
-.rex-sheet-body {
-  flex: 1;
+@media (prefers-reduced-motion: reduce) {
+  .rex-expand,
+  .rex-expand-backdrop {
+    transition: none;
+  }
+}
+
+/* Opening and closing a window: a short scale and fade from and back to its centre. Transitions, not
+   keyframes, so a window closed while it opens turns back from where it is. A window that was already
+   there (a hot swap) has no rex-window-new and does not replay it. */
+.rex-window.rex-window-new {
+  transition: opacity 180ms cubic-bezier(0.2, 0.8, 0.2, 1), transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    border-color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-fast) var(--ease-standard);
+}
+
+@starting-style {
+  .rex-window.rex-window-new {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+}
+
+.rex-window.closing {
+  opacity: 0;
+  transform: scale(0.97);
+  pointer-events: none;
+  transition: opacity 120ms var(--rex-ease-out), transform 120ms var(--rex-ease-out);
+}
+
+.rex-window:focus {
+  outline: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rex-window.rex-window-new,
+  .rex-window.closing {
+    transition: none;
+  }
+}
+
+/* A full card fills its rows: the current work takes the room the other lines leave, the
+   secondary facts (tasks, waits, refs, shells, subagents, branch) sit at the bottom, and text past the
+   card's real bottom fades out. All layout, no script per frame. */
+.rex-grid-card-inner {
+  flex: 0 0 100%;
+  align-self: stretch;
+  height: 100%;
   min-height: 0;
   display: flex;
   flex-direction: column;
+  min-width: 0;
+}
+
+/* The name and the state share the first line; everything under it has the card's whole width.
+   What a low card has no room for is cut here, not drawn over the lines below */
+.rex-grid-card-inner > .rex-agent-card-item {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 122px;
+  grid-template-rows: auto minmax(1.4em, 1fr);
+  grid-auto-rows: max-content;
+  align-items: stretch;
+  gap: 0 8px;
+  overflow: hidden;
+}
+
+.rex-grid-card-inner > .rex-agent-card-item > .hs-item-text {
+  display: contents;
+}
+
+.rex-grid-card-inner > .rex-agent-card-item > .hs-item-text > :not(strong) {
+  grid-column: 1 / -1;
+}
+
+.rex-grid-card-inner > .rex-agent-card-item > .hs-meters {
+  grid-area: 1 / 2;
+}
+
+.rex-grid-card-inner > :not(.rex-agent-card-item) {
+  flex: 0 0 auto;
+}
+
+/* What the agent is doing now: right under its name, as many lines as the card has room for */
+.rex-grid-card .rex-grid-lead {
+  flex: 1 1 auto;
+  min-height: 1.4em;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 2px;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 10px), transparent);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 10px), transparent);
+  color: var(--text);
+  font-size: var(--fs-12);
+  line-height: 1.4;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.rex-grid-lead-text {
+  flex: 0 0 auto;
+}
+
+/* The question is the lead line already */
+.rex-grid-card .hs-item-text small.hs-needs {
+  display: none;
+}
+
+/* A mark that is not a need (a notice, a done report): plain information, no attention colour */
+.rex-shell .hs-item-text small.hs-notice {
+  color: var(--text-muted);
+}
+
+/* While it works: its own status, whole in the tooltip when it is longer than the lines here */
+.rex-grid-status {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+
+.rex-grid-status.none {
+  color: var(--text-muted);
+}
+
+/* Its latest actions: one quiet line under a status, or without one the lead, the current one first */
+.rex-grid-status + .rex-grid-actions {
+  line-height: 1.3;
+}
+
+.rex-grid-actions {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+ul.rex-grid-actions li {
+  /* The list's rows are flex boxes, where a long line is cut with no ellipsis */
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rex-grid-actions li.now {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.rex-grid-result-tag {
+  margin-right: 6px;
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+/* The secondary facts under the current work breathe: a few pixels between each line */
+.rex-grid-card .hs-item-text > small {
+  margin-top: 4px;
+}
+
+/* A card held at two rows has room for one of them, and for none beside a button */
+.rex-grid-card.low .hs-item-text > small:not(.hs-permission-detail) ~ small,
+.rex-grid-card.low:is(.needs-you, :has(.rex-peek-btn)) .hs-item-text > small {
+  display: none;
+}
+
+.rex-grid-card .rex-branch-row {
+  gap: 6px;
+  margin-top: 6px;
+}
+
+/* Running shells and subagents: the Live list's rows and bracket, inside the card */
+.rex-grid-card .rex-grid-card-inner > ul.hs-subs {
+  flex: 0 0 auto;
+  margin: 6px 9px 0 10px;
+  padding: 0 0 0 8px;
+}
+
+.rex-grid-card ul.hs-subs li {
+  align-items: center;
+}
+
+.rex-grid-card ul.hs-subs .hs-item-text {
+  flex: 0 1 auto;
+}
+
+.rex-grid-card ul.hs-subs .hs-dot {
+  margin-top: 0;
+}
+
+.rex-grid-card ul.hs-subs li > small,
+.rex-grid-card ul.hs-subs li.rex-more {
+  flex: 0 0 auto;
+  color: var(--text-muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* A grid card's session strip: context, then time, cost, cache, compactions, model and tokens */
+.rex-metrics {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 6px 9px 0;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.rex-metrics-context,
+.rex-metrics-figures {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.rex-metrics-figures {
+  gap: 10px;
+}
+
+.rex-metrics-label {
+  color: var(--text-faint);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+.rex-metrics-bar,
+.rex-chip-bar {
+  position: relative;
+  flex: 1 1 auto;
+  height: 5px;
+  min-width: 24px;
+  border-radius: 3px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+.rex-metrics-bar > span,
+.rex-chip-bar > span {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: inherit;
+  background: var(--accent-fill);
+}
+
+.rex-metrics-bar.high > span,
+.rex-chip-bar.high > span {
+  background: var(--warn);
+}
+
+.rex-metrics-value.high {
+  color: var(--warn);
+}
+
+.rex-figure {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 3px;
+}
+
+.rex-figure > svg {
+  color: var(--text-faint);
+}
+
+.rex-figure.ember,
+.rex-figure.ember > svg {
+  color: var(--cat-orange);
+}
+
+.rex-figure.faint {
+  color: var(--text-faint);
+}
+
+.rex-metrics-spacer {
+  flex: 1 1 auto;
+}
+
+.rex-metrics-model {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-faint);
+  font-size: 10px;
+}
+
+/* A session window's chip in its title strip: context with a small bar, then time, cost, cache and
+   compactions, each a part set apart by a thin rule */
+.rex-chip {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  height: 20px;
+  padding: 0 1px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-2);
+  color: var(--text-muted);
+  font-size: var(--fs-11);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.rex-chip-part {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  padding: 0 7px;
+}
+
+/* No part or icon gives up width: WebKit (the app's web view) shrank the icons of a constrained chip
+   to nothing, and the time icon then sat on the context figures */
+.rex-chip-part > *,
+.rex-figure > svg,
+.rex-short-figures svg {
+  flex: none;
+}
+
+.rex-chip-part + .rex-chip-part {
+  border-left: 1px solid var(--line);
+}
+
+.rex-chip-part > svg {
+  color: var(--text-muted);
+}
+
+.rex-chip-part strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.rex-chip-part.ember > svg,
+.rex-chip-part.ember strong {
+  color: var(--cat-orange);
+}
+
+.rex-chip-label {
+  color: var(--text-faint);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.rex-chip-bar {
+  flex: 0 0 40px;
+  width: 40px;
+  min-width: 40px;
+  height: 4px;
+  background: var(--line);
+}
+
+/* Less room in the strip: the chip gives up parts, least needed first, rather than crowding its
+   figures and icons onto each other */
+@container (max-width: 860px) {
+  .rex-chip-part:is(.cache, .compactions) {
+    display: none;
+  }
+}
+
+@container (max-width: 720px) {
+  .rex-chip-part.cost,
+  .rex-chip-part.ctx .rex-chip-faint,
+  .rex-chip-part.ctx .rex-chip-label {
+    display: none;
+  }
+}
+
+@container (max-width: 560px) {
+  .rex-chip {
+    display: none;
+  }
+}
+
+.rex-chip-faint {
+  color: var(--text-faint);
+  font-size: 10.5px;
+}
+
+/* The state stays whole in a window's title strip; the tags give way */
+.rex-window-state {
+  flex-shrink: 0;
+}
+
+/* Only the current-work area gives up height when the card is short: the name and the fact lines keep theirs */
+.rex-grid-card .hs-item-text > :not(.rex-grid-lead) {
+  flex-shrink: 0;
+}
+
+/* The agent panel shows its Changes, Memory & Documents or Profile beside the terminal, not in a
+   window away from it. The panel widens for it; the terminal refits once per toggle. */
+.rex-expand.with-side {
+  --expand-w: min(1400px, calc(100% - 48px));
+}
+
+.rex-expand-body {
+  flex-direction: row;
+}
+
+.rex-expand-main {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.rex-expand-side {
+  flex: 0 0 clamp(320px, 34%, 480px);
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-left: 1px solid var(--line);
+  background: var(--surface-1);
+}
+
+/* The view fills the column top to bottom and scrolls inside itself */
+.rex-expand-side > * {
+  flex: 1 1 auto;
+  min-height: 0;
+  height: 100%;
   overflow: auto;
 }
 
-.rex-sheet-fill {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
+.rex-expand-strip .rex-window-btn[aria-pressed='true'] {
+  background: var(--selected);
+  color: var(--text);
 }
 
-.rex-sheet-stats {
-  padding: var(--sp-4);
-  width: 100%;
-  border-left: none;
+/* ------------------------------------------------------------
+   Motion
+   ------------------------------------------------------------ */
+
+/* Press feedback on the buttons that start or answer something: a small, fast give */
+.rex-launch-btn,
+.rex-primary-btn,
+.rex-grid-hitl-btn,
+.rex-attention-btn {
+  transition-property: background, border-color, color, opacity, scale;
+  transition-duration: var(--dur-fast), var(--dur-fast), var(--dur-fast), 200ms, 160ms;
+  transition-timing-function: var(--ease-standard), var(--ease-standard), var(--ease-standard), var(--rex-ease-out),
+    var(--rex-ease-out);
+}
+
+.rex-launch-btn:active:not(:disabled),
+.rex-primary-btn:active:not(:disabled),
+.rex-grid-hitl-btn:active,
+.rex-attention-btn:active {
+  scale: 0.97;
+}
+
+/* The empty screen is seen rarely: its card rises in */
+.rex-empty-card {
+  transition: opacity 200ms var(--rex-ease-out), translate 200ms var(--rex-ease-out);
+}
+
+@starting-style {
+  .rex-empty-card {
+    opacity: 0;
+    translate: 0 6px;
+  }
+}
+
+/* Reduced motion: no movement, no pulse; colour and opacity changes stay */
+@media (prefers-reduced-motion: reduce) {
+  .rex-dot.working {
+    animation: none;
+  }
+
+  .rex-grid .rex-grid-card,
+  .rex-grid-tile {
+    translate: none !important;
+  }
+
+  .rex-attention-btn,
+  .rex-launch-btn,
+  .rex-primary-btn,
+  .rex-grid-hitl-btn {
+    scale: none !important;
+  }
+
+  .rex-empty-card {
+    translate: none !important;
+  }
+}
+
+/* ------------------------------------------------------------
+   An agent's result on hover
+   ------------------------------------------------------------ */
+
+.rex-peek {
+  z-index: 8;
+  display: flex;
+  flex-direction: column;
+  max-height: 420px;
+  box-sizing: border-box;
+  border: 1px solid var(--line-strong);
+  border-radius: calc(var(--r-lg) * 1.5);
+  background: var(--surface-1);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.4);
+  color: var(--text);
+  font-size: var(--fs-12);
+  cursor: default;
+  user-select: text;
+  transform-origin: 0 0;
+  transition: opacity 150ms var(--rex-ease-out), scale 150ms var(--rex-ease-out);
+}
+
+.rex-peek.left {
+  transform-origin: 100% 0;
+}
+
+/* It grows out of the card it belongs to */
+@starting-style {
+  .rex-peek {
+    opacity: 0;
+    scale: 0.97;
+  }
+}
+
+.rex-peek-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: none;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.rex-peek-head strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.rex-peek-tag {
+  flex: none;
+  color: var(--text-faint);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.rex-peek-when {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-faint);
+  font-size: var(--fs-11);
+  white-space: nowrap;
+}
+
+.rex-peek-spacer {
+  flex: 1;
+}
+
+.rex-peek-head button {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font-size: var(--fs-11);
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-standard), scale 160ms var(--rex-ease-out);
+}
+
+.rex-peek-head button:hover {
+  background: var(--hover);
+}
+
+.rex-peek-head button:active {
+  scale: 0.97;
+}
+
+.rex-peek-body {
+  min-height: 0;
+  overflow: auto;
+  padding: 10px 14px 14px;
+}
+
+/* Markdown in the result card */
+.rex-md {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  color: var(--text-muted);
+  line-height: 1.55;
+}
+
+.rex-md > * {
+  margin: 0;
+}
+
+.rex-md :is(h3, h4, h5, h6) {
+  color: var(--text);
+  font-size: var(--fs-13);
+  font-weight: 600;
+}
+
+.rex-md h3 {
+  font-size: var(--fs-14);
+}
+
+.rex-md :is(ul, ol) {
+  padding-left: 18px;
+}
+
+.rex-md li + li {
+  margin-top: 2px;
+}
+
+.rex-md strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.rex-md code {
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.rex-md pre {
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  overflow-x: auto;
+}
+
+.rex-md pre code {
+  padding: 0;
+  background: none;
+  white-space: pre;
+}
+
+.rex-md blockquote {
+  padding-left: 10px;
+  border-left: 2px solid var(--line-strong);
+}
+
+.rex-md-link {
+  color: var(--text);
+  text-decoration: underline;
+  text-decoration-color: var(--line-strong);
+}
+
+/* The button at the end of a card's result that opens it in full */
+.rex-peek-btn {
+  align-self: flex-start;
+  flex: none;
+  width: fit-content;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid var(--rex-line-soft);
+  border-radius: 6px;
+  background: var(--surface-1);
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard),
+    scale 160ms var(--rex-ease-out);
+}
+
+.rex-peek-btn:hover,
+.rex-peek-btn.open {
+  background: var(--hover);
+  color: var(--text);
+  border-color: var(--line);
+}
+
+.rex-peek-btn:active {
+  scale: 0.97;
+}
+
+.rex-peek-btn:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+/* A short card: its one line, the button at its end */
+.rex-grid-compact-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.rex-grid-compact-row .rex-grid-compact-line {
+  flex: 1 1 auto;
+}
+
+:is(.rex-grid-compact-row, .rex-branch-row) .rex-figure {
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+:is(.rex-grid-compact-row, .rex-branch-row) .rex-figure > svg {
+  color: inherit;
+}
+
+.rex-grid-compact-row .rex-peek-btn {
+  height: 16px;
+  padding: 0 5px;
+  font-size: 10px;
+}
+
+.rex-peek-head .rex-peek-close {
+  padding: 0 4px;
+  border-color: transparent;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rex-peek {
+    scale: none !important;
+  }
+}
+
+/* + Agent on a group's name and on a folded group: a new agent in that project */
+.rex-grid-add {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 18px;
+  padding: 0 6px;
+  border: 1px solid var(--rex-line-soft);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 10.5px;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard),
+    scale 160ms var(--rex-ease-out);
+}
+
+.rex-grid-add:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.rex-grid-add:active {
+  scale: 0.97;
+}
+
+.rex-grid-add:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.rex-grid-tile-head .rex-grid-add {
+  margin-left: auto;
+}
+
+.rex-grid-tile-head .rex-grid-add + .rex-window-btn {
+  margin-left: 0;
 }

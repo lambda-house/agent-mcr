@@ -190,6 +190,10 @@ async function main() {
       },
       rolldownOptions: {
         external: SHARED_EXTERNALS,
+        output: {
+          // Plugins are installed as a single index.js; inline dynamic imports so no sibling chunk is referenced.
+          codeSplitting: false,
+        },
       },
       ...(mode === 'dev' ? { watch: { include: [`${srcDir}/**`] } } : {}),
     },

@@ -1,0 +1,105 @@
+import type { ReactNode } from 'react';
+
+/**
+ * A small markdown reader for an agent's result: headings, lists, quotes, fenced code, paragraphs,
+ * and inline code, bold, italic and links (shown as text, never followed). It builds React elements
+ * only, so nothing in the text is ever read as HTML. The host gives plugins no markdown renderer.
+ */
+export function Markdown({ text }: { text: string }) {
+  return <div className="rex-md">{blocks(text)}</div>;
+}
+
+function blocks(text: string): ReactNode[] {
+  const lines = text.replace(/\r\n?/g, '\n').split('\n');
+  const out: ReactNode[] = [];
+  let i = 0;
+  const key = () => out.length;
+  while (i < lines.length) {
+    const line = lines[i];
+    const fence = /^\s*(```|~~~)/.exec(line);
+    if (fence) {
+      const code: string[] = [];
+      i += 1;
+      while (i < lines.length && !lines[i].trimStart().startsWith(fence[1])) code.push(lines[i++]);
+      i += 1;
+      out.push(
+        <pre key={key()}>
+          <code>{code.join('\n')}</code>
+        </pre>,
+      );
+      continue;
+    }
+    const heading = /^(#{1,6})\s+(.*)$/.exec(line);
+    if (heading) {
+      const level = Math.min(heading[1].length + 2, 6);
+      const Tag = `h${level}` as 'h3';
+      out.push(<Tag key={key()}>{inline(heading[2])}</Tag>);
+      i += 1;
+      continue;
+    }
+    if (/^\s*([-*+]|\d+[.)])\s+/.test(line)) {
+      const ordered = /^\s*\d/.test(line);
+      const items: string[] = [];
+      while (i < lines.length && /^\s*([-*+]|\d+[.)])\s+/.test(lines[i])) {
+        items.push(lines[i].replace(/^\s*([-*+]|\d+[.)])\s+/, ''));
+        i += 1;
+      }
+      const List = ordered ? 'ol' : 'ul';
+      out.push(
+        <List key={key()}>
+          {items.map((it, n) => (
+            <li key={n}>{inline(it)}</li>
+          ))}
+        </List>,
+      );
+      continue;
+    }
+    if (/^\s*>/.test(line)) {
+      const quote: string[] = [];
+      while (i < lines.length && /^\s*>/.test(lines[i])) quote.push(lines[i++].replace(/^\s*>\s?/, ''));
+      out.push(<blockquote key={key()}>{inline(quote.join(' '))}</blockquote>);
+      continue;
+    }
+    if (!line.trim()) {
+      i += 1;
+      continue;
+    }
+    const para: string[] = [];
+    while (i < lines.length && lines[i].trim() && !/^\s*(```|~~~|#{1,6}\s|>|([-*+]|\d+[.)])\s+)/.test(lines[i])) {
+      para.push(lines[i++].trim());
+    }
+    out.push(<p key={key()}>{inline(para.join(' '))}</p>);
+  }
+  return out;
+}
+
+const INLINE = /(`[^`]+`)|(\*\*[^*]+\*\*|__[^_]+__)|(\*[^*\s][^*]*\*|_[^_\s][^_]*_)|(\[[^\]]+\]\([^)]*\))/;
+
+function inline(text: string): ReactNode[] {
+  const out: ReactNode[] = [];
+  let rest = text;
+  while (rest) {
+    const m = INLINE.exec(rest);
+    if (!m) {
+      out.push(rest);
+      break;
+    }
+    if (m.index) out.push(rest.slice(0, m.index));
+    const t = m[0];
+    const k = out.length;
+    if (m[1]) out.push(<code key={k}>{t.slice(1, -1)}</code>);
+    else if (m[2]) out.push(<strong key={k}>{inline(t.slice(2, -2))}</strong>);
+    else if (m[3]) out.push(<em key={k}>{inline(t.slice(1, -1))}</em>);
+    else {
+      const label = t.slice(1, t.indexOf(']('));
+      const href = t.slice(t.indexOf('](') + 2, -1);
+      out.push(
+        <span key={k} className="rex-md-link" title={href}>
+          {inline(label)}
+        </span>,
+      );
+    }
+    rest = rest.slice(m.index + t.length);
+  }
+  return out;
+}
