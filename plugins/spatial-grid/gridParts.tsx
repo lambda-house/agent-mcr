@@ -3,7 +3,8 @@ import { BookOpen, Check, Copy, CornerDownRight, Plus, ExternalLink, Square, Fol
 import { Markdown } from './markdown';
 import { AgentMark, STATE_LABEL, hostedState, sessionSummary, type Hosted } from '@agent-mcr/host';
 import type { Session } from '@lambda-house/journal';
-import { CardMetrics, GridHostedRow, RunningCounts, RunningLists, ShortFigures, asksOperator, runningOf, sessionMetrics, stateMark } from './liveRow';
+import { CardMetrics, GridHostedRow, RunningCounts, ShortFigures, asksOperator, runningDetails, runningLine, sessionMetrics, stateMark } from './liveRow';
+import { Tip } from './tip';
 import { samplePolyline, type Point, type PxRect, type RoutedEdge } from './gridGeometry';
 import { MIN_FULL_ROWS, type LinkKind, type MessageKind } from './gridModel';
 import { Results, resultLines, type Result } from './result';
@@ -381,6 +382,8 @@ export interface GridCardProps {
   onMeasure: (id: string, height: number) => void;
   /** Its latest tool calls from its transcript, newest first, while it works */
   actions?: string[];
+  /** When its last turn ended: a status set before that says nothing about this one */
+  turnEnd?: number;
   /** The tallest the person let this card be, when they did */
   maxRows?: number;
   /** Opens (or closes) the card with its result in full (see `peekText`) */
@@ -419,6 +422,7 @@ export function GridCard({
   onOpen,
   onMeasure,
   actions,
+  turnEnd = 0,
   maxRows,
   onPeek,
   peeking,
@@ -461,22 +465,24 @@ export function GridCard({
   const last = h.harness?.lastMessage?.trim();
   // An ended session has no summary: its last words still lead its card, as while it was idle
   const summary = sessionSummary(h.exit && last ? { ...h, exit: null, harness: { ...h.harness!, state: 'idle' } } : h, now);
-  // What it is doing now leads the card: its question when it needs you; while it works, its own status
-  // as in the Live list, or its latest action when it set none; once a turn ended with words, that result
+  // One thing leads the card: its question when it needs you; while it works, what it does now, in
+  // its own words if it gave them this turn, else its latest step; once a turn ended with words, that result
   const working = !asks && state === 'working';
   const result = !asks && !working && (!!last || !!finished);
-  const said = asks ? h.harness?.attention?.text ?? '' : finished?.short ?? (result && last ? resultLines(last) : summary?.text ?? '');
+  const setAt = h.harness?.statusSince ?? 0;
+  const status = setAt && setAt <= turnEnd ? '' : h.harness?.status?.trim() ?? '';
+  const said = asks
+    ? h.harness?.attention?.text ?? ''
+    : working
+      ? status || actions?.[0] || 'Starting on it'
+      : finished?.short ?? (result && last ? resultLines(last) : summary?.text ?? '');
   const freshTag = fresh && <span className="sg-new">New</span>;
-  const latest = working ? actions ?? [] : [];
-  // Under a status one action is enough: it shows the agent moves on, and the status may be old
-  const doing = said ? latest.slice(0, 1) : latest;
-  const lead = said || (working && !doing.length ? 'No status yet' : '');
+  const steps = working ? actions ?? [] : [];
   const peekable = !!onPeek && !!(finished?.full || peekText(h, now));
-  const running = runningOf(h, now);
-  const limit = running.shells.length && running.subs.length ? 2 : 3;
-  // A card the person holds at its lowest has no room for the lists: their counts stand by the branch
+  // What runs beside its turn: one grey line, its details in a tooltip
+  const beside = asks || terminal ? '' : runningLine(h, now);
+  // A card the person holds at its lowest has less room for the text above it
   const low = !compact && maxRows === MIN_FULL_ROWS;
-  const counted = low && running.shells.length + running.subs.length > 0;
   const badge = <BadgeSlot s={s} compact={compact} now={now} onResize={onResize} onCloseSession={onCloseSession} />;
   const classes = [
     'sg-agent-card',
@@ -558,11 +564,11 @@ export function GridCard({
           </span>
           <span className="sg-grid-compact-row">
             <span
-              className={`sg-grid-compact-line${lead && !terminal ? '' : ' mono'}${asks ? ' asks' : working && said ? ' status' : ''}`}
-              title={result ? undefined : terminal ? h.cwd : lead || doing[0]}
+              className={`sg-grid-compact-line${said && !terminal ? '' : ' mono'}${asks ? ' asks' : working ? ' status' : ''}`}
+              title={result ? undefined : terminal ? h.cwd : said}
             >
               {freshTag}
-              {terminal ? `$ ${h.cwd}` : lead || doing[0]}
+              {terminal ? `$ ${h.cwd}` : said}
             </span>
             <RunningCounts hosted={h} now={now} />
           </span>
@@ -586,23 +592,17 @@ export function GridCard({
               under={
                 <>
                 {/* A result has its button for the whole; anything else cut here has it in the tooltip */}
-                <span ref={growRef} className="sg-grid-lead" title={(!result && said) || undefined}>
+                <span ref={growRef} className="sg-grid-lead" title={(!result && !working && said) || undefined}>
                   <span className="sg-grid-lead-clip">
                   <span ref={leadRef} className={`sg-grid-lead-text${result ? ' result' : ''}`}>
                     {freshTag}
-                    {working && lead ? (
-                      <span className={`sg-grid-status${said ? '' : ' none'}`}>{lead}</span>
+                    {working ? (
+                      // Its whole words and its latest steps, one per line
+                      <Tip className="sg-grid-status" lines={[said, ...steps.filter((x, i) => i > 0 || x !== said)]}>
+                        {said}
+                      </Tip>
                     ) : (
-                      lead
-                    )}
-                    {doing.length > 0 && (
-                      <ul className="sg-grid-actions" aria-label="Latest actions">
-                        {doing.map((a, i) => (
-                          <li key={`${i}:${a}`} className={!said && i === 0 ? 'now' : undefined} title={a}>
-                            {a}
-                          </li>
-                        ))}
-                      </ul>
+                      said
                     )}
                   </span>
                   </span>
@@ -613,16 +613,15 @@ export function GridCard({
               }
             />
           </div>
-          {!low && <RunningLists hosted={h} label={s.label} limit={limit} now={now} />}
-          {(s.branch || counted) && (
-            <span className="sg-branch-row" title={s.branch && `Worktree / branch: ${s.branch}`}>
-              {s.branch && (
-                <>
-                  <GitBranch size={10} aria-hidden="true" />
-                  <span className="sg-branch-tag">{s.branch}</span>
-                </>
-              )}
-              {counted && <RunningCounts hosted={h} now={now} />}
+          {beside && (
+            <Tip className="sg-grid-beside" lines={runningDetails(h, now)}>
+              {beside}
+            </Tip>
+          )}
+          {s.branch && (
+            <span className="sg-branch-row" title={`Worktree / branch: ${s.branch}`}>
+              <GitBranch size={10} aria-hidden="true" />
+              <span className="sg-branch-tag">{s.branch}</span>
             </span>
           )}
           {asks && (

@@ -191,6 +191,8 @@ export interface Tracked {
   named?: boolean;
   /** What the agent says it is doing (its `set_status` tool) */
   status?: string;
+  /** When `status` was last set, by the service's clock; 0 or absent when unknown */
+  statusSince?: number;
   /** The part it plays, in its own words or the supervisor's */
   role?: string;
   /** The person has an unsent line in its input box: notices and tasks wait (MCR-85) */
