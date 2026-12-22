@@ -9,6 +9,9 @@ export function Markdown({ text }: { text: string }) {
   return <div className="rex-md">{blocks(text)}</div>;
 }
 
+/** What ends a paragraph: the start of another block, by the same rules as `blocks` reads them */
+const BLOCK_START = /^(?:\s*(?:```|~~~|>|(?:[-*+]|\d+[.)])\s)| {0,3}#{1,6}\s)/;
+
 function blocks(text: string): ReactNode[] {
   const lines = text.replace(/\r\n?/g, '\n').split('\n');
   const out: ReactNode[] = [];
@@ -29,7 +32,7 @@ function blocks(text: string): ReactNode[] {
       );
       continue;
     }
-    const heading = /^(#{1,6})\s+(.*)$/.exec(line);
+    const heading = /^ {0,3}(#{1,6})\s+(.*)$/.exec(line);
     if (heading) {
       const level = Math.min(heading[1].length + 2, 6);
       const Tag = `h${level}` as 'h3';
@@ -64,27 +67,45 @@ function blocks(text: string): ReactNode[] {
       i += 1;
       continue;
     }
-    const para: string[] = [];
-    while (i < lines.length && lines[i].trim() && !/^\s*(```|~~~|#{1,6}\s|>|([-*+]|\d+[.)])\s+)/.test(lines[i])) {
-      para.push(lines[i++].trim());
-    }
+    // Always takes the line it is on: a line no branch takes would hang the window
+    const para = [lines[i++].trim()];
+    while (i < lines.length && lines[i].trim() && !BLOCK_START.test(lines[i])) para.push(lines[i++].trim());
     out.push(<p key={key()}>{inline(para.join(' '))}</p>);
   }
   return out;
 }
 
-const INLINE = /(`[^`]+`)|(\*\*[^*]+\*\*|__[^_]+__)|(\*[^*\s][^*]*\*|_[^_\s][^_]*_)|(\[[^\]]+\]\([^)]*\))/;
+const INLINE =
+  /(`[^`]+`)|(\*\*[^*]+\*\*|__[^_]+__)|(\*[^*\s](?:[^*]*[^*\s])?\*|_[^_\s](?:[^_]*[^_\s])?_)|(\[[^\]]+\]\([^)]*\))/g;
+
+const wordAt = (text: string, i: number) => i >= 0 && i < text.length && /[\p{L}\p{N}_]/u.test(text[i]);
+
+/** Whether the mark at `from` to `to` is part of a word or a sum (`MAX_RETRY_COUNT`, `2*3*4`), not emphasis */
+function insideWord(text: string, from: number, to: number): boolean {
+  const before = wordAt(text, from - 1);
+  const after = wordAt(text, to);
+  // Bold may end within a word (`**Note**s`), as people write it
+  return text.startsWith('**', from) ? before && after : before || after;
+}
 
 function inline(text: string): ReactNode[] {
   const out: ReactNode[] = [];
-  let rest = text;
-  while (rest) {
-    const m = INLINE.exec(rest);
+  // `at`: up to where the text is out; `look`: from where the next mark is looked for
+  let at = 0;
+  let look = 0;
+  while (at < text.length) {
+    INLINE.lastIndex = look;
+    const m = INLINE.exec(text);
     if (!m) {
-      out.push(rest);
+      out.push(text.slice(at));
       break;
     }
-    if (m.index) out.push(rest.slice(0, m.index));
+    const end = m.index + m[0].length;
+    if ((m[2] || m[3]) && insideWord(text, m.index, end)) {
+      look = m.index + (m[2] ? 2 : 1);
+      continue;
+    }
+    if (m.index > at) out.push(text.slice(at, m.index));
     const t = m[0];
     const k = out.length;
     if (m[1]) out.push(<code key={k}>{t.slice(1, -1)}</code>);
@@ -99,7 +120,7 @@ function inline(text: string): ReactNode[] {
         </span>,
       );
     }
-    rest = rest.slice(m.index + t.length);
+    at = look = end;
   }
   return out;
 }

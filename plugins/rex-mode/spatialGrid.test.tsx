@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { harnessApi, journal, type Hosted } from '@agent-mcr/host';
 import SpatialGrid, { type GridSession } from './SpatialGrid';
 import { GRID } from './gridGeometry';
+import { framesClash } from './gridModel';
 import { clearPluginState } from '../../src/plugins/pluginState';
 
 vi.mock('@agent-mcr/host', async (importOriginal) => ({
@@ -331,5 +332,49 @@ describe('SpatialGrid', () => {
     await act(async () => [...host.querySelectorAll<HTMLButtonElement>('.rex-peek button')].find((b) => b.textContent?.includes('Open agent'))!.click());
     expect(onOpen).toHaveBeenCalledWith('p1');
     expect(host.querySelector('.rex-peek')).toBeNull();
+  });
+
+  it('scrolls an open result with the wheel, and opens no agent for an Enter on a button of its card', async () => {
+    localStorage.clear();
+    clearPluginState('rex-mode');
+    const done = session('p1', '/w/p', 'Client', { state: 'idle' });
+    (done.hosted.harness as { lastMessage?: string }).lastMessage = '## Done';
+    const onOpen = vi.fn();
+    await act(async () => root.render(<SpatialGrid sessions={[done]} onOpen={onOpen} />));
+    const card = host.querySelector<HTMLElement>('[data-session-id="p1"]')!;
+    const enter = (el: Element) => act(async () => el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
+    const button = card.querySelector<HTMLButtonElement>('.rex-peek-btn')!;
+    await enter(button);
+    expect(onOpen).not.toHaveBeenCalled();
+    await enter(card);
+    expect(onOpen).toHaveBeenCalledWith('p1');
+
+    await act(async () => button.click());
+    // Taken by the grid (it pans), the wheel does not scroll what it is over
+    const taken = (el: Element) => {
+      const wheel = new WheelEvent('wheel', { deltaY: 40, bubbles: true, cancelable: true });
+      act(() => void el.dispatchEvent(wheel));
+      return wheel.defaultPrevented;
+    };
+    expect(taken(host.querySelector('.rex-peek .rex-md')!)).toBe(false);
+    expect(taken(card)).toBe(true);
+  });
+
+  it('packs a selection over two projects each in its own place, with no frame over another', async () => {
+    localStorage.clear();
+    clearPluginState('rex-mode');
+    const sessions = ['m1', 'm2'].map((id) => session(id, '/w/m', id)).concat(['n1', 'n2'].map((id) => session(id, '/w/n', id)));
+    await act(async () => root.render(<SpatialGrid sessions={sessions} onOpen={() => {}} />));
+    for (const { hosted } of sessions) {
+      await act(async () => host.querySelector(`[data-session-id="${hosted.id}"]`)!
+        .dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, shiftKey: true })));
+    }
+    for (let i = 0; i < 2; i += 1) {
+      await act(async () => host.querySelector('.rex-grid')!.dispatchEvent(new KeyboardEvent('keydown', { key: 's', bubbles: true })));
+      const cards = JSON.parse(localStorage.getItem('rex-mode.grid-layout')!).cards as Record<string, { col: number; row: number; colSpan: number; rowSpan: number }>;
+      expect(Object.values(cards).map((c) => c.rowSpan)).toEqual(Array(4).fill(i ? 2 : 1));
+      const nodes = sessions.map((s) => ({ id: s.hosted.id, project: s.project }));
+      expect(framesClash(nodes, Object.entries(cards).map(([id, c]) => ({ id, ...c })), new Set(['/w/m', '/w/n']))).toBe(false);
+    }
   });
 });

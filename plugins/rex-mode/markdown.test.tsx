@@ -22,4 +22,22 @@ describe('Markdown (an agent result)', () => {
     expect(out).not.toContain('<b>');
     expect(out).toContain('&lt;img');
   });
+
+  it('ends on every line, also on one that only looks like the start of a block', () => {
+    expect(html('Run:\n  # install deps\nnpm ci')).toContain('<h3>install deps</h3>');
+    // Four spaces in is no heading, and still text
+    expect(html('Run:\n    # install deps\nnpm ci')).toBe('<div class="rex-md"><p>Run: # install deps npm ci</p></div>');
+    for (const line of ['#', ' #', '# ', '-', '- ', '1.', '1. ', '>', '    >', '\t# x', '```', '  ~~~']) {
+      expect(html(`a\n${line}\nb`), JSON.stringify(line)).toContain('a');
+    }
+  });
+
+  it('reads no emphasis into names and sums', () => {
+    const plain = (text: string) => expect(html(text)).toBe(`<div class="rex-md"><p>${text}</p></div>`);
+    plain('MAX_RETRY_COUNT and my_module__init__py');
+    plain('2*3*4 is 2**3**1 and *.ts or *.tsx');
+    plain('größe_über_alles');
+    expect(html('_a_ (*b*), **c**s, __d__')).toBe('<div class="rex-md"><p><em>a</em> (<em>b</em>), <strong>c</strong>s, <strong>d</strong></p></div>');
+    expect(html('snake_case then _this_')).toBe('<div class="rex-md"><p>snake_case then <em>this</em></p></div>');
+  });
 });

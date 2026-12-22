@@ -1,5 +1,5 @@
 import type { Hosted } from '@agent-mcr/host';
-import { TILE_SPAN, boundsOf, hasCollision, packRects, rectsOverlap, type Cell, type GridRect, type Obstacle } from './gridGeometry';
+import { TILE_SPAN, boundsOf, findFreeCell, hasCollision, packRects, rectsOverlap, type Cell, type GridRect, type Obstacle } from './gridGeometry';
 
 /**
  * Where a card sits. A compact card is one row; a full card's height follows its content (see
@@ -225,35 +225,65 @@ function projectBoxes(nodes: GridNode[], layout: GridLayout): Map<string, GridRe
   return boxes;
 }
 
+/** A whole project moved: its cards, and its tile. A collapsed one keeps its cards under its tile. */
+function shiftProject(layout: GridLayout, nodes: GridNode[], project: string, dCol: number, dRow: number): GridLayout {
+  const cards = { ...layout.cards };
+  for (const n of nodes) {
+    const c = n.project === project && cards[n.id];
+    if (c) cards[n.id] = { ...c, col: c.col + dCol, row: c.row + dRow };
+  }
+  const place = layout.projects[project];
+  if (!place?.collapsed) return { ...layout, cards };
+  return { cards, projects: { ...layout.projects, [project]: { ...place, col: place.col + dCol, row: place.row + dRow } } };
+}
+
+/** Moves cards and tiles by whole cells; a tile takes its hidden cards along, so it opens where it is. */
+export function moveItems(layout: GridLayout, nodes: GridNode[], ids: ReadonlySet<string>, dCol: number, dRow: number): GridLayout {
+  const cards = { ...layout.cards };
+  for (const id of ids) if (cards[id]) cards[id] = { ...cards[id], col: cards[id].col + dCol, row: cards[id].row + dRow };
+  let next: GridLayout = { ...layout, cards };
+  for (const id of ids) if (id.startsWith('proj:')) next = shiftProject(next, nodes, id.slice(5), dCol, dRow);
+  return next;
+}
+
 /**
- * After a group is dropped where others are: every group it lands on moves down until it is clear,
- * and so on for the groups those land on. Only downwards, so it always ends.
+ * After a group is dropped or grows where others are: it stays, and every group that is in the way
+ * moves down until it is clear of it and of the others. Taken from top to bottom, each against all
+ * that have their place already, so two groups pushed down never land on each other.
  */
 export function makeRoom(layout: GridLayout, nodes: GridNode[], project: string): GridLayout {
-  let cards = layout.cards;
-  let projects = layout.projects;
-  const settled = new Set([project]);
-  const queue = [project];
-  while (queue.length) {
-    const fixed = queue.shift()!;
-    const boxes = projectBoxes(nodes, { cards, projects });
-    const a = boxes.get(fixed);
-    if (!a) continue;
-    for (const [other, b] of boxes) {
-      if (settled.has(other) || !rectsOverlap(a, b)) continue;
-      const delta = a.row + a.rowSpan - b.row;
-      const place = projects[other];
-      if (place?.collapsed) {
-        projects = { ...projects, [other]: { ...place, row: place.row + delta } };
-      } else {
-        cards = { ...cards };
-        for (const n of nodes) if (n.project === other && cards[n.id]) cards[n.id] = { ...cards[n.id], row: cards[n.id].row + delta };
-      }
-      settled.add(other);
-      queue.push(other);
+  const boxes = projectBoxes(nodes, layout);
+  const fixed = boxes.get(project);
+  if (!fixed) return layout;
+  const settled = [fixed];
+  let next = layout;
+  const others = [...boxes].filter(([p]) => p !== project).sort(([, a], [, b]) => a.row - b.row || a.col - b.col);
+  for (const [other, box] of others) {
+    const at = { ...box };
+    // Only downwards, so it always ends
+    for (let hit = settled.find((s) => rectsOverlap(at, s)); hit; hit = settled.find((s) => rectsOverlap(at, s))) {
+      at.row = hit.row + hit.rowSpan;
     }
+    settled.push(at);
+    if (at.row !== box.row) next = shiftProject(next, nodes, other, 0, at.row - box.row);
   }
-  return cards === layout.cards && projects === layout.projects ? layout : { cards, projects };
+  return next;
+}
+
+/** A collapsed project opened: its cards where they were, as one block; other groups make room for it. */
+export function expandProject(layout: GridLayout, nodes: GridNode[], project: string): GridLayout {
+  const place = layout.projects[project];
+  if (!place?.collapsed) return layout;
+  const cards = { ...layout.cards };
+  const placed: Obstacle[] = [];
+  for (const n of nodes) {
+    const c = n.project === project && cards[n.id];
+    if (!c) continue;
+    // Free of each other: one that arrived while the project was closed may be on another
+    cards[n.id] = { ...c, ...findFreeCell(c.colSpan, c.rowSpan, placed, { col: c.col, row: c.row }) };
+    placed.push({ id: n.id, ...cards[n.id] });
+  }
+  return makeRoom({ cards, projects: { ...layout.projects, [project]: { ...place, collapsed: false } } }, nodes, project);
 }
 
 const pairKey = (a: string, b: string) => (a < b ? `${a}|${b}` : `${b}|${a}`);
