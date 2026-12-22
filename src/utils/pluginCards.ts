@@ -41,11 +41,15 @@ const sentence = (text: string) => text[0].toUpperCase() + text.slice(1).replace
 
 function waiting(card: PluginCard): CardState {
   const approvedBefore = card.known?.approvedDigest !== undefined;
-  const what = card.link?.trusted
-    ? 'These files are not from a build of the trusted source, so they wait for you.'
-    : approvedBefore ? 'Its files changed since you approved it.' : 'It does not run until you approve it. Approve it only if you wrote it or trust who did.';
+  const label = 'Waiting for your approval';
+  if (card.link?.trusted) {
+    // Put there another way, or built before the trust or while runtime plugins were off: which one is not known here
+    const meanwhile = card.running ? `Version ${card.running} runs until then.` : 'It does not run until then.';
+    return { label, tone: 'warn', text: `These files were not approved as a build of the trusted source. Rebuild it or approve them here. ${meanwhile}`, action: 'approve' };
+  }
+  const what = approvedBefore ? 'Its files changed since you approved it.' : 'It does not run until you approve it. Approve it only if you wrote it or trust who did.';
   const meanwhile = card.running ? ` Version ${card.running} runs until you approve them.` : approvedBefore ? ' It does not run until you approve them.' : '';
-  return { label: 'Waiting for your approval', tone: 'warn', text: what + meanwhile, action: 'approve' };
+  return { label, tone: 'warn', text: what + meanwhile, action: 'approve' };
 }
 
 export function cardState(card: PluginCard, featureOn: boolean): CardState {

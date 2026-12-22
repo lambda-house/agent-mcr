@@ -36,7 +36,10 @@ it.each<[string, ReturnType<typeof only>, string, string | undefined, string]>([
   ['never approved', only({ files: 'a' }), 'Waiting for your approval', 'approve', 'does not run until you approve it'],
   ['changed while it runs', only({ files: 'b', approved: 'a', runs: '1' }), 'Waiting for your approval', 'approve', 'Version 1 runs until you approve them'],
   ['changed and not running', only({ files: 'b', approved: 'a' }), 'Waiting for your approval', 'approve', 'does not run until you approve them'],
-  ['files beside a trusted source', only({ files: 'b', approved: 'a', runs: '1' }, link('demo', {}, true)), 'Waiting for your approval', 'approve', 'not from a build of the trusted source'],
+  // Copied there, or built while runtime plugins were off: the card cannot know which
+  ['files of a trusted source that were not approved', only({ files: 'b', approved: 'a', runs: '1' }, link('demo', {}, true)), 'Waiting for your approval', 'approve',
+    'These files were not approved as a build of the trusted source. Rebuild it or approve them here. Version 1 runs until then.'],
+  ['the same, never approved', only({ files: 'b' }, link('demo', {}, true)), 'Waiting for your approval', 'approve', 'approve them here. It does not run until then.'],
   ['running', only({ files: 'a', approved: 'a', runs: '2' }), 'Running', undefined, ''],
   ['switched off', only({ files: 'a', approved: 'a', runs: '2' }, undefined, { enabled: false }), 'Switched off', undefined, ''],
   ['no build yet', only({}, link('demo', { state: 'idle' })), 'No build yet', undefined, 'source is linked'],
