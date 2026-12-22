@@ -100,7 +100,6 @@ function Card({ card, state, dir, busy, editing, children, on }: {
   const { action } = state;
   const details = [
     { label: 'Plugin ID', value: id, mono: true },
-    ...(known?.manifest.description ? [{ label: 'About', value: known.manifest.description }] : []),
     ...(link ? [
       { label: 'Source folder', value: link.sourceDir, mono: true },
       { label: 'Build command', value: link.buildCommand, mono: true },
@@ -123,7 +122,8 @@ function Card({ card, state, dir, busy, editing, children, on }: {
             <Badge tone={state.tone} dot>{state.label}</Badge>
             {link?.trusted && <Badge tone="accent" title="Its builds run without asking you">Trusted source</Badge>}
           </div>
-          <p className="settings-plugin-desc" role={state.tone === 'danger' ? 'alert' : undefined}>{state.text}</p>
+          {state.text && <p className="settings-plugin-desc" role={state.tone === 'danger' ? 'alert' : undefined}>{state.text}</p>}
+          {known?.manifest.description && <p className="settings-plugin-desc">{known.manifest.description}</p>}
         </div>
         <div className="settings-runtime-plugin-main">
           {action && <Button variant="primary" size="sm" disabled={busy} onClick={() => on.main(action)}>{ACTION[action]}</Button>}

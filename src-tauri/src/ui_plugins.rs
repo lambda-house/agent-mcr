@@ -51,6 +51,8 @@ const MAX_STATUS_BYTES: u64 = 256 * 1024;
 const MAX_REPORTED: usize = 100;
 /// A plugin writes its own name and version: no more than this of them is shown in the question
 const MAX_SHOWN_CHARS: usize = 60;
+/// Its description, on its card in Settings → Plugins
+const MAX_DESCRIPTION_CHARS: usize = 200;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -405,7 +407,9 @@ fn feature_on(config_dir: &Path) -> bool {
 
 /// One plugin for the page. The code goes along only when the bytes just read
 /// are the approved ones: nothing is read again between the check and the use.
-fn view(bundle: UiPluginBundle, approved_digest: Option<String>, trusted: &[PluginLink], with_code: bool) -> UiPluginView {
+fn view(mut bundle: UiPluginBundle, approved_digest: Option<String>, trusted: &[PluginLink], with_code: bool) -> UiPluginView {
+    // The page shows it; the digest is of the file as it is
+    bundle.manifest.description = bundle.manifest.description.map(|d| shown_to(&d, MAX_DESCRIPTION_CHARS)).filter(|d| !d.is_empty());
     let runs = with_code && approved_digest.as_deref() == Some(bundle.digest.as_str());
     UiPluginView {
         trusted: trusted.iter().any(|link| link.id == bundle.manifest.id),
@@ -563,6 +567,10 @@ pub fn for_agents(config_dir: &Path, now_ms: u64, links: &[LinkSnapshot]) -> Val
 /// A plugin's own words on one short line, without characters that could
 /// reorder or hide the rest of the question.
 fn shown(text: &str) -> String {
+    shown_to(text, MAX_SHOWN_CHARS)
+}
+
+fn shown_to(text: &str, max: usize) -> String {
     let clean: String = text
         .chars()
         .map(|c| if c.is_whitespace() { ' ' } else { c })
@@ -572,10 +580,10 @@ fn shown(text: &str) -> String {
         })
         .collect();
     let line = clean.split_whitespace().collect::<Vec<_>>().join(" ");
-    if line.chars().count() <= MAX_SHOWN_CHARS {
+    if line.chars().count() <= max {
         return line;
     }
-    line.chars().take(MAX_SHOWN_CHARS).chain(['\u{2026}']).collect()
+    line.chars().take(max).chain(['\u{2026}']).collect()
 }
 
 const OFF: &str = "Runtime plugins are off: turn them on in Settings \u{2192} Features first";
@@ -1360,6 +1368,23 @@ mod tests {
         // An unreadable status file shows no report, and fails nothing
         fs::write(dir.join(STATUS_FILE), "{not json").unwrap();
         assert_eq!(for_agents(dir, 10_000, &[])["reportAgeSeconds"], Value::Null);
+    }
+
+    #[test]
+    fn the_page_gets_a_plugins_description_cut_and_cleaned() {
+        let (tmp, root) = config_with_alpha();
+        let dir = tmp.path();
+        let described = |text: &str| {
+            let mut manifest: Value = serde_json::from_str(&valid_manifest("alpha", true)).unwrap();
+            manifest["description"] = json!(text);
+            fs::write(root.join("alpha/manifest.json"), manifest.to_string()).unwrap();
+            let read = read_for_page(dir, "alpha").unwrap().unwrap().manifest.description;
+            assert_eq!(list_for_page(dir).plugins[0].manifest.description, read);
+            read
+        };
+        assert_eq!(described("Shows\n\n the \u{202e}hours\u{200b}.").as_deref(), Some("Shows the hours."));
+        assert_eq!(described(&"x".repeat(5000)).unwrap().chars().count(), MAX_DESCRIPTION_CHARS + 1);
+        assert_eq!(described(" \u{200b}\n"), None);
     }
 
     #[test]

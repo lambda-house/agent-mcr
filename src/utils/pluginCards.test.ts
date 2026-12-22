@@ -37,8 +37,8 @@ it.each<[string, ReturnType<typeof only>, string, string | undefined, string]>([
   ['changed while it runs', only({ files: 'b', approved: 'a', runs: '1' }), 'Waiting for your approval', 'approve', 'Version 1 runs until you approve them'],
   ['changed and not running', only({ files: 'b', approved: 'a' }), 'Waiting for your approval', 'approve', 'does not run until you approve them'],
   ['files beside a trusted source', only({ files: 'b', approved: 'a', runs: '1' }, link('demo', {}, true)), 'Waiting for your approval', 'approve', 'not from a build of the trusted source'],
-  ['running', only({ files: 'a', approved: 'a', runs: '2' }), 'Running', undefined, 'full access'],
-  ['switched off', only({ files: 'a', approved: 'a', runs: '2' }, undefined, { enabled: false }), 'Switched off', undefined, 'Switch it on'],
+  ['running', only({ files: 'a', approved: 'a', runs: '2' }), 'Running', undefined, ''],
+  ['switched off', only({ files: 'a', approved: 'a', runs: '2' }, undefined, { enabled: false }), 'Switched off', undefined, ''],
   ['no build yet', only({}, link('demo', { state: 'idle' })), 'No build yet', undefined, 'source is linked'],
   ['building', only({ files: 'b', approved: 'a', runs: '1' }, link('demo', { state: 'building' })), 'Building…', undefined, 'Version 1 runs meanwhile'],
   ['a failed build', only({ files: 'a', approved: 'a', runs: '2' }, link('demo', { state: 'error', error: 'Build failed (exit code 1)' })), 'Build failed', 'build', 'Build failed (exit code 1). Version 2 still runs.'],
@@ -48,7 +48,9 @@ it.each<[string, ReturnType<typeof only>, string, string | undefined, string]>([
   ['the feature off', only({}, link('demo'), { on: false }), 'Not running', undefined, 'Runtime plugins are off'],
 ])('says of %s what it is and what to do', (_, found, label, action, text) => {
   expect([found.label, found.action]).toEqual([label, action]);
-  expect(found.text).toContain(text);
+  // Nothing to say where the label says it all: the plugin's own description stands there
+  if (text) expect(found.text).toContain(text);
+  else expect(found.text).toBeUndefined();
 });
 
 it('keeps errors of the folder and the approvals file apart from the plugins', () => {

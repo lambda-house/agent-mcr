@@ -22,7 +22,8 @@ export interface PluginCard {
 export interface CardState {
   label: string;
   tone: 'neutral' | 'ok' | 'warn' | 'danger';
-  text: string;
+  /** What the label does not say; the plugin's own description comes after it */
+  text?: string;
   /** What the person can do about it; a card with one comes first */
   action?: 'approve' | 'build' | 'retry';
 }
@@ -64,8 +65,8 @@ export function cardState(card: PluginCard, featureOn: boolean): CardState {
   if (waitsForApproval(card)) return waiting(card);
   if (!card.known) return { label: 'No build yet', tone: 'neutral', text: 'Its source is linked. Build it, or edit the source, to get the plugin.' };
   if (running === undefined) return { label: 'Not running', tone: 'neutral', text: 'It is approved, but not loaded.' };
-  if (!card.enabled) return { label: 'Switched off', tone: 'neutral', text: 'Switch it on to use it.' };
-  return { label: 'Running', tone: 'ok', text: 'It runs with full access.' };
+  if (!card.enabled) return { label: 'Switched off', tone: 'neutral' };
+  return { label: 'Running', tone: 'ok' };
 }
 
 /** Every plugin once: those with something for the person to do first, then by name. */

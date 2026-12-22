@@ -90,6 +90,24 @@ it('shows a linked plugin once, with its approval, its source and its build, and
   expect(host.textContent).not.toContain('src/plugins');
 });
 
+it('says on the card what a plugin does, after what the person has to know, and nothing when it does not say', async () => {
+  vi.spyOn(runtimePlugins as unknown as { importBlob: (code: string, id: string) => Promise<unknown> }, 'importBlob')
+    .mockImplementation(async (_code, id) => ({ plugin: createPlugin({ id, name: id, setup: () => {} }) }));
+  const about = (p: UiPluginView, description: string): UiPluginView => ({ ...p, manifest: { ...p.manifest, description } });
+  plugins = [
+    about({ ...plugin('clock', 'a', 'a'), code: '//' }, 'Shows the hours.'),
+    about(plugin('fresh', 'b'), 'Counts words.'),
+    { ...plugin('silent', 'c', 'c'), code: '//' },
+  ];
+  await show();
+  const lines = (id: string) => [...card(id).querySelectorAll('.settings-plugin-desc')].map(p => p.textContent);
+  expect(lines('clock')).toEqual(['Shows the hours.']);
+  expect(lines('fresh')).toEqual(['It does not run until you approve it. Approve it only if you wrote it or trust who did.', 'Counts words.']);
+  expect(lines('silent')).toEqual([]);
+  expect(host.textContent).not.toContain('It runs with full access');
+  expect(host.textContent!.split('Shows the hours.')).toHaveLength(2);
+});
+
 it('asks the backend to approve or revoke by id only, and shows why it refused', async () => {
   plugins = [plugin('fresh', 'a'), plugin('changed', 'b2', 'b1')];
   await show();
