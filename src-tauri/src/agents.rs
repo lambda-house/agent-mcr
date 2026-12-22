@@ -1267,6 +1267,14 @@ pub(crate) fn claude_only_faint(plain: &str, styled: &str) -> bool {
     claude_faint_text(plain, styled).is_some()
 }
 
+/// Whether the box's rules and mark are drawn as in the composer in use, not
+/// faint: a dialog may stand over a dimmed one. `plain` and `styled` as above
+pub(crate) fn claude_frame_in_use(plain: &str, styled: &str) -> bool {
+    let Some((lines, at, low)) = claude_frame_at(plain) else { return false };
+    let styled: Vec<&str> = styled.lines().map(str::trim_end).collect();
+    styled.get(at - 1).is_some_and(|l| claude_named_rule(l)) && styled.get(at).is_some_and(|l| l.starts_with('\u{276f}')) && styled.get(low) == Some(&lines[low])
+}
+
 /// Text that starts like a menu's choice: "1. Yes"
 fn claude_choice(text: &str) -> bool {
     text.split_once(". ").is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))

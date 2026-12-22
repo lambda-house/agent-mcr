@@ -1318,6 +1318,12 @@ impl ClaudeScreen {
     fn with_text(&self) -> bool {
         self.views.iter().all(|view| adapter("claude").input_box_with_text(view))
     }
+
+    /// Text that Claude Code did not draw itself, in a box that is in use
+    fn operators_line(&self) -> bool {
+        let [plain, styled] = &self.rows;
+        self.with_text() && crate::agents::claude_frame_in_use(plain, styled) && !crate::agents::claude_only_faint(plain, styled)
+    }
 }
 
 /// What the harness typed into Claude Code's box without an Enter, as
@@ -8809,6 +8815,14 @@ impl Harness {
         Some(now.empty() || now.suggests())
     }
 
+    /// Whether Claude Code's input box is back where a dialog stood: empty, or
+    /// with a line the operator began after the answer. A dialog draws no such
+    /// box, and a menu's choice is not taken for text. It ends the mark only:
+    /// typing there still asks `composer_ready`
+    fn composer_back(&self, session: &str) -> bool {
+        self.claude_screen(session).is_ok_and(|now| now.empty() || now.suggests() || now.operators_line())
+    }
+
     /// Whether an Enter alone may go to Claude Code (MCR-539): onto what the
     /// harness typed there, seen in the box, with no key or line of the
     /// operator's since; else only into an empty box, where it does nothing.
@@ -11733,7 +11747,7 @@ impl Harness {
                     }
                     tries.insert(id.into(), now);
                 }
-                if self.composer_ready(id) == Some(true) {
+                if self.composer_back(id) {
                     let idle = self.update(|s| finish_claude_prompt(s, id, mark));
                     if idle {
                         self.pump(id);
@@ -23335,7 +23349,7 @@ Esc to cancel";
     }
 
     /// MCR-539 review 2: what only looks like a suggestion. No task is typed,
-    /// no form of Enter goes in, and an answered prompt's mark stays
+    /// no form of Enter goes in. Only the operator's own line ends an answered prompt's mark
     #[cfg(unix)]
     #[test]
     fn claude_text_and_dialogs_are_no_suggestion() {
@@ -23364,6 +23378,7 @@ Esc to cancel";
             ("no rule above", hint.replacen(&rule, "Search", 1)),
             ("scrolled away", format!("{hint}{}", "\n".repeat(45))),
         ];
+        let mut cleared = Vec::new();
         for (what, screen) in cases {
             let (dir, runner, h) = prompted_rig("claude");
             let show = || drop(lock(&h.shown).insert("p".into(), screen.clone()));
@@ -23380,12 +23395,20 @@ Esc to cancel";
             h.hook("p", "Stop", &json!({"session_id": PROMPTED}));
             lock(&h.look_tried).clear();
             h.look("p", "", Some(now_ms()));
-            assert!(prompt_mark(&lock(&h.store).sessions["p"]).is_some(), "{what}");
+            if prompt_mark(&lock(&h.store).sessions["p"]).is_none() {
+                cleared.push(what);
+            }
             assert!(lock(&h.typed).as_ref().unwrap().is_empty(), "{what}");
             drop(h);
             drop(runner);
             let _ = std::fs::remove_dir_all(&dir);
         }
+        // A line of the operator's own stands in the composer, so the prompt was answered
+        // (`operators_line`). Under a dialog, a menu or a dimmed box the mark stays
+        assert_eq!(cleared, [
+            "an accepted suggestion", "typed text, its completion faint", "one typed letter, its completion faint", "typed text under the cursor",
+            "one letter under the cursor", "a faint part in typed text", "dictated words, the cursor behind them", "the marks' own characters", "a second row of typed text",
+        ]);
     }
 
     /// The same proof over the bytes a runner serves: what is on screen now,
@@ -23633,6 +23656,35 @@ Esc to cancel";
         lock(&h.shown).insert("p".into(), claude_idle_screen());
         lock(&h.look_tried).clear();
         h.look("p", "", Some(now_ms()));
+    }
+
+    /// An answered prompt's mark goes although the operator already types the
+    /// next line, and nothing is typed onto that line. A dialog keeps its mark
+    #[cfg(unix)]
+    #[test]
+    fn a_line_begun_after_the_answer_does_not_keep_claudes_prompt_mark() {
+        let rule = "\u{2500}".repeat(80);
+        let boxed = |text: &str| format!("Running a long command\n{rule}\n\u{276f} {text}\n{rule}\n  auto mode on\n");
+        let menu = "Do you want to proceed?\n\u{276f} 1. Yes\n  2. No\n".to_string();
+        for (screen, answered) in [(boxed("and then check the logs"), true), (boxed("1. Yes"), false), (menu, false)] {
+            let (dir, runner, h) = prompted_rig("claude");
+            h.hook("p", "UserPromptSubmit", &json!({"session_id": PROMPTED}));
+            h.hook("p", "Notification", &json!({"session_id": PROMPTED, "notification_type": "permission_prompt", "message": "Claude needs your permission to use Bash"}));
+            h.tool("task_assign", &json!({"session": "p", "text": "Step one"})).ok();
+            lock(&h.shown).insert("p".into(), screen.clone());
+            lock(&h.look_tried).clear();
+            h.look("p", "", Some(now_ms()));
+            let t = lock(&h.store).sessions["p"].clone();
+            assert_eq!((t.state.as_str(), t.attention.is_none()), if answered { ("working", true) } else { ("waiting", false) }, "{screen}");
+            // The turn ends with the line still there: idle, and the line is left alone
+            h.hook("p", "Stop", &json!({"session_id": PROMPTED}));
+            h.pump("p");
+            assert_eq!(lock(&h.store).sessions["p"].state == "idle", answered, "{screen}");
+            assert_eq!(typed_lines(&h, "p"), Vec::<String>::new(), "{screen}");
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// Until a thread waits for the writer's lock, which the test holds: the
