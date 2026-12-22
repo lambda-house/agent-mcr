@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Spatial Grid Mode** now comes with Agent MCR: all your agents as cards on one grid, grouped by project. Switch it on in Settings → Plugins, under Built-in plugins. It is off by default, needs no build and no approval, and is updated with each release. It was the external plugin Simple Mode (`rex-mode`): whether it was on, your card places and your pinned folders carry over. An old `rex-mode` copy no longer runs, and Settings → Plugins says what to do with it and with its linked source. If you build Spatial Grid Mode yourself, your approved copy is used in place of the shipped one, and its card says so (MCR-686).
 - Linked plugin sources: edits made while the service starts to watch a folder are now built, and Settings → Plugins shows that time. Late macOS events, the app's own files and a build's own output no longer start extra builds. If the source changes during five builds in a row, the next one waits, from ten seconds up to five minutes, and Settings shows when it starts. An edit that macOS never reports is built too, usually within 15 seconds. After a build hangs in a working folder that stopped answering, relinking or changing the command starts a new one (MCR-610).
 - Agents learn how to change Agent MCR with a UI plugin (guide topic `plugins`, skill `agent-mcr:plugins`), and the `ui_plugins` tool shows each plugin's approval, whether the app window runs it, and its last load or setup error. Only you approve a plugin (MCR-597).
 

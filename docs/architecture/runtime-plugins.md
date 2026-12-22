@@ -1,10 +1,10 @@
 # Runtime UI Plugins & Hot Reload (`MCR-596`)
 
-UI plugins load from `<config_dir>/plugins/<id>/` without rebuilding the app.
+UI plugins load from `<config_dir>/plugins/<id>/` without rebuilding the app. The app's own: [shipped-plugins.md](shipped-plugins.md).
 
 ## Consent
 
-A plugin runs in the window with **full app and Tauri IPC access**: no sandbox, nothing limits its code. So:
+A plugin runs in the window with **full app and Tauri IPC access**: no sandbox, no limits. So:
 
 - The feature `runtime-plugins` (Experimental) is off by default. Off, no plugin is read, approved or runs.
 - Each plugin needs the person's approval in a native dialog opened from Rust (`ui_plugin_approve`); the page never grants it. Rust builds the question from what it reads, and reads again after it.
@@ -31,18 +31,18 @@ A plugin runs in the window with **full app and Tauri IPC access**: no sandbox, 
 
 - **Path containment (`ui_plugins.rs`)**: rejects invalid ids, files >10 MiB, and symlinks that lead out of the plugin's folder.
 - **Hot reload (`UiPluginWatcher`)**: watches `<config_dir>/plugins`, debounces 300 ms per id and emits `ui-plugin-changed`. `RuntimePluginManager` swaps once the files are approved; `dev` is only a label.
-- **Errors**: a load or setup error rolls back what was registered, shows in Settings → Plugins, and leaves other plugins running. Ids of built-in or `required` plugins are refused.
-- **A crash** in what a plugin draws, its palette hooks or session enrichers unloads the plugin (`src/plugins/contain.ts`); the window goes on (without an app wrapper: the full UI); it shows as a load error. The same files run again only on "Try again" or in a new window. Not contained: an endless loop, styles, a label that is no text.
+- **Errors**: a load or setup error rolls back what was registered, shows in Settings → Plugins, and leaves other plugins running. Ids of built-in or `required` plugins are refused, a shipped one's is not.
+- **A crash** in what a plugin draws, its palette hooks or session enrichers unloads the plugin (`src/plugins/contain.ts`); the window goes on (without an app wrapper: the full UI), with a load error. The same files run again only on "Try again" or in a new window. Not contained: an endless loop, styles, a label that is no text.
 - **No React Fast Refresh**: a swap remounts the plugin. `usePluginState` keeps view state (cleared on disable/removal; guard first-mount actions there); `useHostedSessions()` is the shared session poll (`null` before the first read: prune only when non-null).
 
 ## Authoring
 
-`PLUGIN_GUIDE` in `harness.rs` (guide topic `plugins`) says how. `npm run plugin:build <name>` writes to the plugins folder or `MCR_PLUGINS_DIR`.
+See `PLUGIN_GUIDE` in `harness.rs`. `npm run plugin:build <name>` writes to the plugins folder or `MCR_PLUGINS_DIR`.
 
 ## Linked Plugin Sources (`MCR-610`)
 
 - **Config (`src-tauri/src/plugin_links.rs`)**: `plugin-links.json` in `<config_dir>`; app-only (`plugin_links` / `plugin_links_rebuild`), never exposed to MCP/agent tools.
 - **Service**: `PluginLinkManager` runs in `--harness` and keeps it alive while links exist only with background consent. Builds run in a process group/job killed on exit, timeout, unlink, edit, or `Drop`.
-- **A source folder may never answer** (a share that went away), and the service must still start, serve and stop. Its check, walk and watcher run outside the state lock. Status says when edits are not watched, and warns after 2 s (folder) or 10 s (watcher). Builds wait only for the folder.
+- **A source folder may never answer** (a share that went away), and the service must still start, serve and stop. Its check, walk and watcher run outside the state lock. Status warns after 2 s (folder) or 10 s (watcher). Builds wait only for the folder.
 - **An event is no edit**: macOS replays old ones. It asks for a walk, made every 10 s too; a build is due when files differ from what the last build found. After a build only contents count.
 - **Limits**: what hangs keeps its thread until it answers. Over 20,000 files only events count.
