@@ -506,7 +506,7 @@ pub fn for_agents(config_dir: &Path, now_ms: u64, links: &[LinkSnapshot]) -> Val
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         .unwrap_or(Value::Null);
     let page: Vec<Value> = status["plugins"].as_array().into_iter().flatten().filter_map(reported).collect();
-    // A built-in with the same id is another plugin: the runtime refuses the external one
+    // A built-in with the same id is another plugin: the page refuses the external one, or runs its own until this one is approved (MCR-686)
     let in_page = |id: &str| page.iter().find(|p| p["id"] == id && p["source"] == "external");
     // Where the service builds it from; null: nobody linked a source
     let link = |id: &str| {
@@ -1575,6 +1575,27 @@ mod tests {
         // What lies in the folder is not approved by it
         assert_eq!(code(dir), None);
         untrust(dir, "alpha").unwrap();
+        assert!(trusted_links(dir).is_empty());
+    }
+
+    #[test]
+    fn a_link_at_a_new_id_has_nothing_of_the_trust_and_approval_of_the_old_one() {
+        // As rex-mode became spatial-grid (MCR-686): the same source, also when only the links file is edited
+        let (tmp, root) = config_with_alpha();
+        let dir = tmp.path();
+        let old = link_alpha(dir);
+        approve(dir, "alpha", |_| true).unwrap();
+        trust(dir, "alpha", |_| true).unwrap();
+        let moved = PluginLink { id: "beta".into(), ..old };
+        PluginLinksFile { links: vec![moved.clone()] }.save(dir).unwrap();
+        assert!(!trusted_links(dir).contains(&moved));
+
+        let built = TempDir::new().unwrap();
+        write_plugin(built.path(), "beta", &valid_manifest("beta", true), Some("export {}"), None);
+        publish_trusted(dir, &moved, built.path()).unwrap();
+        assert!(root.join("beta/index.js").exists());
+        assert_eq!(read_for_page(dir, "beta").unwrap().unwrap().code, None);
+        keep_trust_of(dir, &lock_approvals(dir).unwrap(), &[moved]).unwrap();
         assert!(trusted_links(dir).is_empty());
     }
 
