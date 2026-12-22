@@ -946,6 +946,11 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent, leaving = NO
   // closed (its X, Esc, the button again, or a press on the grid)
   const [peek, setPeek] = useState<{ id: string } | null>(null);
   const results = useContext(Results);
+  /** Closing the result gives the focus back to the button that opened it */
+  const closePeek = () => {
+    if (peek) rootRef.current?.querySelector<HTMLElement>(`[data-session-id="${CSS.escape(peek.id)}"] .sg-peek-btn`)?.focus({ preventScroll: true });
+    setPeek(null);
+  };
   const onPeek = useCallback(
     (id: string) => {
       onSeen?.(id);
@@ -959,11 +964,14 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent, leaving = NO
   }, [peek, byId, results]);
 
   const onKeyDown = (e: React.KeyboardEvent) => {
-    if ((e.target as Element).closest('input, textarea, button')) return;
+    // Before the rule for buttons: the focus is on one of the result's, or on the one that opened it
     if (e.key === 'Escape' && peek) {
       e.stopPropagation();
-      setPeek(null);
-    } else if (e.key === 'Escape') {
+      closePeek();
+      return;
+    }
+    if ((e.target as Element).closest('input, textarea, button')) return;
+    if (e.key === 'Escape') {
       if (selected.size || selectedProject) {
         e.stopPropagation();
         setSelected(new Set());
@@ -1160,11 +1168,7 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent, leaving = NO
               s={byId.get(peek.id)!}
               rect={r}
               side={side}
-              onClose={() => setPeek(null)}
-              onOpen={(id) => {
-                setPeek(null);
-                onOpen(id);
-              }}
+              onClose={closePeek}
             />
           );
         })()}

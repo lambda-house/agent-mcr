@@ -315,8 +315,7 @@ describe('SpatialGrid', () => {
     clearPluginState('spatial-grid');
     const done = session('p1', '/w/p', 'Client', { state: 'idle' });
     (done.hosted.harness as { lastMessage?: string }).lastMessage = '## Done\n- Added **client**';
-    const onOpen = vi.fn();
-    await act(async () => root.render(<SpatialGrid sessions={[done]} onOpen={onOpen} />));
+    await act(async () => root.render(<SpatialGrid sessions={[done]} onOpen={() => {}} />));
     const card = host.querySelector<HTMLElement>('[data-session-id="p1"]')!;
     const lead = card.querySelector<HTMLElement>('.sg-grid-lead')!;
     // Hovering shows nothing: no result card, no raw tooltip
@@ -338,11 +337,23 @@ describe('SpatialGrid', () => {
     // The pointer leaving changes nothing; its X closes it, the button opens it again
     await act(async () => lead.dispatchEvent(new PointerEvent('pointerout', { bubbles: true })));
     expect(host.querySelector('.sg-peek')).not.toBeNull();
+    // Two icon buttons and no words above the text; it keeps its name for a screen reader
+    expect([...peek.querySelectorAll('.sg-peek-head button')].map((b) => b.getAttribute('aria-label'))).toEqual(['Copy', 'Close (Esc)']);
+    expect(peek.querySelector('.sg-peek-head')!.textContent).toBe('');
+    expect(peek.getAttribute('aria-label')).toBe('Full result of Client');
+
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+    await act(async () => peek.querySelector<HTMLButtonElement>('button[aria-label="Copy"]')!.click());
+    expect(writeText).toHaveBeenCalledWith(expect.stringContaining('**client**'));
+    expect(peek.querySelector('[role="status"]')!.textContent).toBe('Copied');
+
     await act(async () => peek.querySelector<HTMLButtonElement>('button[aria-label="Close (Esc)"]')!.click());
     expect(host.querySelector('.sg-peek')).toBeNull();
+    expect(document.activeElement).toBe(button);
     await act(async () => button.click());
-    await act(async () => [...host.querySelectorAll<HTMLButtonElement>('.sg-peek button')].find((b) => b.textContent?.includes('Open agent'))!.click());
-    expect(onOpen).toHaveBeenCalledWith('p1');
+    await act(async () => button.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
     expect(host.querySelector('.sg-peek')).toBeNull();
+    expect(document.activeElement).toBe(button);
   });
 });

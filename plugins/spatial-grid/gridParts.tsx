@@ -1,5 +1,5 @@
-import { useContext, useLayoutEffect, useRef, type default as React } from 'react';
-import { BookOpen, Check, Copy, CornerDownRight, Plus, ExternalLink, Square, Folder, GitBranch, Maximize2, Minimize2, Network, PowerOff, SquareArrowOutUpRight, X } from 'lucide-react';
+import { useContext, useEffect, useState, useLayoutEffect, useRef, type default as React } from 'react';
+import { BookOpen, Check, Copy, CornerDownRight, Plus, ExternalLink, Square, Folder, GitBranch, Maximize2, Minimize2, Network, PowerOff, X } from 'lucide-react';
 import { Markdown } from './markdown';
 import { AgentMark, STATE_LABEL, hostedState, sessionSummary, type Hosted } from '@agent-mcr/host';
 import type { Session } from '@lambda-house/journal';
@@ -705,6 +705,10 @@ function PeekButton({ label, open, onClick }: { label: string; open: boolean; on
       aria-expanded={open}
       onPointerDown={stop}
       onDoubleClick={stop}
+      // Enter and Space press the button, not the card under it; Escape still reaches the grid
+      onKeyDown={(e) => {
+        if (e.key !== 'Escape') e.stopPropagation();
+      }}
       onClick={(e) => {
         e.stopPropagation();
         onClick();
@@ -716,53 +720,56 @@ function PeekButton({ label, open, onClick }: { label: string; open: boolean; on
   );
 }
 
-/** An agent's result in full: rendered as markdown beside its card, with Copy, Open agent and Close. */
+/** An agent's result in full: rendered as markdown beside its card, with Copy and Close. */
 export function ResultPeek({
   s,
   rect,
   side,
   onClose,
-  onOpen,
 }: {
   s: GridSession;
   rect: PxRect;
   side: 'right' | 'left';
   onClose: () => void;
-  onOpen: (id: string) => void;
 }) {
   const h = s.hosted;
   const now = Date.now();
   const finished = useContext(Results)[h.id];
   const text = finished?.full || peekText(h, now);
-  const result = !!finished || !!h.harness?.lastMessage?.trim();
+  // The tick after a copy, for a moment
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = setTimeout(() => setCopied(false), COPIED_MS);
+    return () => clearTimeout(timer);
+  }, [copied]);
   const x = side === 'right' ? rect.left + rect.width + 12 : rect.left - 12 - PEEK_WIDTH;
   return (
     <div
       className={`sg-peek ${side}`}
       role="dialog"
-      aria-label={`${s.label}: ${result ? 'result' : 'status'}`}
+      aria-label={`Full result of ${s.label}`}
       // Placed by left/top, not a transform: its grow-in scale then works round its own corner
       style={{ width: PEEK_WIDTH, left: x, top: rect.top }}
       onPointerDown={stop}
       onWheel={stop}
     >
       <div className="sg-peek-head">
-        <AgentMark profile={h.harness?.profile || h.meta.profile || ''} size={13} />
-        <strong>{s.label}</strong>
-        <span className="sg-peek-tag">{result ? 'Result' : 'Status'}</span>
-        <StateBadge h={h} now={now} />
-        <span className="sg-peek-spacer" />
-        <button type="button" onClick={() => void navigator.clipboard?.writeText(text).catch(() => {})}>
-          <Copy size={11} aria-hidden="true" />
-          Copy
+        <button
+          type="button"
+          className="sg-window-btn"
+          aria-label="Copy"
+          title="Copy"
+          onClick={() => void navigator.clipboard?.writeText(text).then(() => setCopied(true), () => {})}
+        >
+          {copied ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
         </button>
-        <button type="button" onClick={() => onOpen(h.id)}>
-          <SquareArrowOutUpRight size={11} aria-hidden="true" />
-          Open agent
-        </button>
-        <button type="button" className="sg-peek-close" aria-label="Close (Esc)" title="Close (Esc)" onClick={onClose}>
+        <button type="button" className="sg-window-btn" aria-label="Close (Esc)" title="Close (Esc)" onClick={onClose}>
           <X size={12} aria-hidden="true" />
         </button>
+        <span className="sg-sr-only" role="status">
+          {copied ? 'Copied' : ''}
+        </span>
       </div>
       <div className="sg-peek-body">
         <Markdown text={text} />
@@ -772,3 +779,4 @@ export function ResultPeek({
 }
 
 export const PEEK_WIDTH = 440;
+const COPIED_MS = 1500;
