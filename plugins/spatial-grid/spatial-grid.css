@@ -964,11 +964,6 @@
   outline-offset: 1px;
 }
 
-/* An idle card's words step back; its badge does not, it has to be read. A finished one keeps its words */
-.sg-grid .sg-agent-card.idle.state-idle:not(:hover):not(:focus-visible) > .sg-agent-card-item > .hs-item-text > * {
-  opacity: 0.72;
-}
-
 /* The row inside the card: the words on the left, the meters in one fixed column on the right */
 .sg-agent-card-item {
   flex: 0 0 100%;
@@ -1184,10 +1179,6 @@
     translate 180ms var(--sg-ease-out);
 }
 
-.sg-grid-tile.needs-you {
-  border-color: color-mix(in srgb, var(--warn) 70%, transparent);
-}
-
 .sg-grid-tile:hover,
 .sg-grid-tile.selected {
   background: var(--surface-2);
@@ -1312,11 +1303,6 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
-}
-
-/* A short card that needs you keeps an amber outline, as a short group does */
-.sg-grid .sg-grid-card.compact.needs-you {
-  border-color: color-mix(in srgb, var(--warn) 70%, transparent);
 }
 
 .sg-grid-compact-top {
@@ -2677,37 +2663,6 @@ ul.sg-grid-actions li {
   margin-left: 0;
 }
 
-/* ------------------------------------------------------------
-   The whole card says its state too, more quietly than its badge: an edge and a tint, never a stripe
-   ------------------------------------------------------------ */
-.sg-grid .sg-grid-card.state-working {
-  border-color: color-mix(in srgb, var(--accent) 45%, var(--sg-line-soft));
-  background: color-mix(in srgb, var(--accent) 6%, var(--surface-1));
-}
-
-/* A result nobody has opened is bright; opened, the card goes calm and only the badge stays green */
-.sg-grid .sg-grid-card.state-done {
-  border-color: color-mix(in srgb, var(--ok) 30%, var(--sg-line-soft));
-  background: color-mix(in srgb, var(--ok) 2%, var(--surface-1));
-}
-
-.sg-grid .sg-grid-card.state-done.fresh {
-  border-color: var(--ok);
-  background: color-mix(in srgb, var(--ok) 14%, var(--surface-1));
-}
-
-/* Needs you is the strongest: a full amber edge, twice as thick without moving what is inside */
-.sg-grid .sg-grid-card.needs-you,
-.sg-grid .sg-grid-card.compact.needs-you {
-  border-color: var(--warn);
-  background: color-mix(in srgb, var(--warn-bg) 75%, var(--surface-1));
-  box-shadow: 0 0 0 1px var(--warn), 0 6px 18px rgba(0, 0, 0, 0.18);
-}
-
-.sg-grid .sg-grid-card:is(.state-working, .state-done):hover {
-  filter: brightness(1.06);
-}
-
 /* A terminal: a screen with a prompt, not an agent's card */
 .sg-grid .sg-grid-card.terminal {
   border-color: var(--line-strong);
@@ -2966,6 +2921,6 @@ ul.sg-grid-actions li {
 }
 
 /* The done report is the card's result already */
-.sg-grid-card.state-done .hs-item-text small.hs-notice {
+.sg-grid-card.reported .hs-item-text small.hs-notice {
   display: none;
 }

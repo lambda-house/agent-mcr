@@ -249,7 +249,7 @@ describe('SpatialGrid', () => {
     // Folded, the project is one short group: its agents, how many work, who needs you
     await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Collapse a"]')!.click());
     const tile = host.querySelector<HTMLElement>('.sg-grid-tile')!;
-    expect(tile.classList.contains('needs-you')).toBe(true);
+    expect(tile.querySelector('.sg-grid-tile-needs')).not.toBeNull();
     expect(tile.querySelector('.sg-grid-tile-name')?.textContent).toBe('a');
     expect(tile.textContent).toContain('3 agents');
     expect(tile.querySelector('.sg-grid-tile-working')?.textContent).toBe('2 working');

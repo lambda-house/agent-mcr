@@ -3,7 +3,7 @@ import { BookOpen, Check, Copy, CornerDownRight, Plus, ExternalLink, Square, Fol
 import { Markdown } from './markdown';
 import { AgentMark, STATE_LABEL, hostedState, sessionSummary, type Hosted } from '@agent-mcr/host';
 import type { Session } from '@lambda-house/journal';
-import { CardMetrics, GridHostedRow, RunningCounts, RunningLists, ShortFigures, asksOperator, rowIdle, runningOf, sessionMetrics, stateMark } from './liveRow';
+import { CardMetrics, GridHostedRow, RunningCounts, RunningLists, ShortFigures, asksOperator, runningOf, sessionMetrics, stateMark } from './liveRow';
 import { samplePolyline, type Point, type PxRect, type RoutedEdge } from './gridGeometry';
 import { MIN_FULL_ROWS, type LinkKind, type MessageKind } from './gridModel';
 import type { Closing } from './closing';
@@ -174,7 +174,7 @@ export function ProjectTile({
   const cost = costs.some((c) => c !== null) ? costs.reduce<number>((sum, c) => sum + (c ?? 0), 0) : null;
   return (
     <div
-      className={`sg-grid-tile${selected ? ' selected' : ''}${dimmed ? ' dimmed' : ''}${dragging ? ' dragging' : ''}${waiting ? ' needs-you' : ''}`}
+      className={`sg-grid-tile${selected ? ' selected' : ''}${dimmed ? ' dimmed' : ''}${dragging ? ' dragging' : ''}`}
       style={{ width: rect.width, height: rect.height, transform: `translate(${rect.left}px, ${rect.top}px)` }}
       title={name}
       onPointerDown={onPointerDown}
@@ -562,13 +562,12 @@ export function GridCard({
     'hs-list',
     'hs-row',
     compact ? 'compact' : '',
-    terminal ? 'terminal' : `state-${asks ? 'waiting' : mark.kind}`,
+    terminal ? 'terminal' : '',
+    finished?.outcome === 'done' ? 'reported' : '',
     closing ? `closing-${closing.step}` : '',
-    fresh ? 'fresh' : '',
     low ? 'low' : '',
     asks ? 'needs-you' : '',
     state === 'waiting' ? 'is-waiting' : '',
-    !terminal && rowIdle(h) ? 'idle' : '',
     className,
   ]
     .filter(Boolean)

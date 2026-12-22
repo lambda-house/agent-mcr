@@ -92,10 +92,6 @@ export function noticeText(h: Hosted): string {
   return mark && !asksOperator(h) && !h.exit ? mark.text : '';
 }
 
-/** Rows that are dimmed: idle or ended, unless something asks for the person. */
-export const rowIdle = (h: Hosted): boolean =>
-  !asksOperator(h) && (hostedState(h) === 'idle' || !!h.exit) && !(!h.exit && h.shells?.length);
-
 /** Alive, quiet or suspended shell command state. */
 export function shellHealth(sh: HostedShell, now: number): 'active' | 'quiet' | 'stopped' {
   if (sh.stopped) return 'stopped';
