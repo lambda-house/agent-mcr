@@ -4,6 +4,8 @@ import {
   GRID,
   PAN_KEEP,
   PORT_INSET,
+  BUNDLE_GAP,
+  runsOver,
   clampPan,
   findFreeCell,
   gridToPx,
@@ -123,7 +125,7 @@ describe('grid geometry', () => {
     expect(r.end).toEqual({ x: rects.b.left, y: rects.b.top + PORT_INSET });
   });
 
-  it('keeps six executors apart on their supervisor, in their order and through no card', () => {
+  it('leaves a supervisor in one bundle for six executors, in their order, on top of nothing and through no card', () => {
     const at = [[0, 4], [3, 4], [6, 4], [0, 7], [3, 7], [6, 7]];
     const obstacles = [card('s', 3, 0), ...at.map(([c, row], i) => card(`e${i}`, c, row))];
     const rects = lay(obstacles);
@@ -131,9 +133,34 @@ describe('grid geometry', () => {
     const starts = at.map((_, i) => routes[`s>e${i}`].start);
     expect(new Set(starts.map((p) => `${p.x},${p.y}`)).size).toBe(6);
     expect(Math.max(starts[0].x, starts[3].x)).toBeLessThan(Math.min(starts[2].x, starts[5].x));
+    // One side, one bundle about its middle, 6px apart
+    const xs = starts.map((p) => p.x).sort((a, c) => a - c);
+    expect(new Set(starts.map((p) => p.y))).toEqual(new Set([rects.s.top + rects.s.height]));
+    expect(xs.slice(1).map((x, i) => x - xs[i])).toEqual(Array(5).fill(BUNDLE_GAP));
+    expect((xs[0] + xs[5]) / 2).toBe(rects.s.left + rects.s.width / 2);
+    const all = at.map((_, i) => routes[`s>e${i}`].points);
+    all.forEach((a, i) => all.slice(i + 1).forEach((c, j) => expect(runsOver(a, c), `e${i} on e${i + 1 + j}`).toBe(false)));
     for (const [i] of at.entries()) {
       for (const o of obstacles) expect(through(routes[`s>e${i}`].points, rects[o.id]), `e${i} through ${o.id}`).toBe(false);
     }
+  });
+
+  it('moves a bundle towards targets that all lie to one side, and keeps a side link for one beside', () => {
+    const obstacles = [card('s', 8, 0), card('a', 0, 4), card('b', 3, 4), card('beside', 13, 0)];
+    const rects = lay(obstacles);
+    const routes = routeEdges([link('s', 'a'), link('s', 'b'), link('s', 'beside')], rects, obstacles);
+    const [a, b] = [routes['s>a'].start, routes['s>b'].start];
+    expect([a.y, b.y]).toEqual([rects.s.top + rects.s.height, rects.s.top + rects.s.height]);
+    expect(b.x - a.x).toBe(BUNDLE_GAP);
+    expect(a.x).toBe(rects.s.left + PORT_INSET);
+    expect(routes['s>beside'].start.x).toBe(rects.s.left + rects.s.width);
+  });
+
+  it('brings the links of one card in as a bundle too', () => {
+    const obstacles = [card('a', 0, 0), card('b', 4, 0), card('t', 2, 5)];
+    const routes = routeEdges([link('a', 't'), link('b', 't')], lay(obstacles), obstacles);
+    expect(routes['b>t'].end.y).toBe(routes['a>t'].end.y);
+    expect(routes['b>t'].end.x - routes['a>t'].end.x).toBe(BUNDLE_GAP);
   });
 
   it('links a folded project tile and a compact card through no card', () => {

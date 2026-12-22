@@ -395,9 +395,11 @@ type Side = 'left' | 'right' | 'top' | 'bottom';
 const gutterX = (gx: number) => GRID.PAD + gx * GRID.PITCH_X - GRID.GAP / 2;
 const gutterY = (gy: number) => GRID.TOP + gy * GRID.PITCH_Y - GRID.GAP / 2;
 
-/** How far a port stays from a card's corner (past its rounding), and from the next port on a side */
+/** How far a port stays from a card's corner (past its rounding) */
 export const PORT_INSET = 14;
-const PORT_GAP = 16;
+/** Several links on one side leave as one bundle: this far apart, and this wide at most */
+export const BUNDLE_GAP = 6;
+export const BUNDLE_WIDTH = 40;
 
 type Span = [number, number];
 
@@ -428,13 +430,81 @@ function nearest(a: Span, b: Span): [number, number] {
   return a[0] > b[1] ? [a[0], b[1]] : [a[1], b[0]];
 }
 
-/** Keeps the ports of one side apart, each as near as it can stay to where it wants to be. */
-export function spreadPorts(wanted: number[], [lo, hi]: Span): number[] {
-  const gap = wanted.length > 1 ? Math.min(PORT_GAP, (hi - lo) / (wanted.length - 1)) : 0;
-  const out = wanted.map((w) => clamp(w, lo, hi));
-  for (let i = 1; i < out.length; i += 1) out[i] = Math.max(out[i], out[i - 1] + gap);
-  for (let i = out.length - 1; i >= 0; i -= 1) out[i] = Math.min(out[i], i === out.length - 1 ? hi : out[i + 1] - gap);
-  return out;
+/**
+ * Where the links of one side leave it: together, in the order of their targets, about the middle of
+ * the side, or towards the targets when all of them lie to one side.
+ */
+export function bundlePorts(toward: number[], [lo, hi]: Span): number[] {
+  const n = toward.length;
+  const gap = Math.min(BUNDLE_GAP, Math.min(BUNDLE_WIDTH, hi - lo) / (n - 1));
+  const half = (gap * (n - 1)) / 2;
+  const mid = (lo + hi) / 2;
+  const first = Math.min(...toward);
+  const last = Math.max(...toward);
+  const aim = last < mid ? last : first > mid ? first : mid;
+  const centre = clamp(aim, lo + half, hi - half);
+  return toward.map((_, i) => centre - half + i * gap);
+}
+
+const opposite: Record<Side, Side> = { left: 'right', right: 'left', top: 'bottom', bottom: 'top' };
+
+/** Whether a link can leave `a` on `side` for `b`: `b` is wholly past that side, and not plainly beside it. */
+function canFace(a: PxRect, b: PxRect, side: Side): boolean {
+  if (side === 'bottom') return b.top >= a.top + a.height;
+  if (side === 'top') return b.top + b.height <= a.top;
+  if (side === 'right') return b.left >= a.left + a.width;
+  return b.left + b.width <= a.left;
+}
+
+/**
+ * A card with several links keeps to one side where it can: the side most of them face. A target
+ * keeps its own side when it lies beside the card (overlaps it along that side).
+ */
+function preferOneSide(pairs: Array<{ from: string; to: string; sides: [Side, Side] }>, rects: Record<string, PxRect>): void {
+  const links = new Map<string, Array<{ pair: (typeof pairs)[number]; end: 0 | 1 }>>();
+  for (const pair of pairs) {
+    for (const end of [0, 1] as const) {
+      const node = end ? pair.to : pair.from;
+      links.set(node, [...(links.get(node) ?? []), { pair, end }]);
+    }
+  }
+  const settled = new Set<object>();
+  // The busiest card decides first
+  for (const [node, list] of [...links].sort((a, b) => b[1].length - a[1].length)) {
+    if (list.length < 2) continue;
+    const others = list.map(({ pair, end }) => rects[end ? pair.from : pair.to]);
+    // The side that reaches the most of them; on a tie below, then above
+    const [side] = (['bottom', 'top', 'right', 'left'] as const)
+      .map((s) => [s, others.filter((o) => canFace(rects[node], o, s)).length] as const)
+      .reduce((best, next) => (next[1] > best[1] ? next : best));
+    list.forEach(({ pair, end }, i) => {
+      if (!settled.has(pair) && canFace(rects[node], others[i], side)) {
+        pair.sides = end ? [opposite[side], side] : [side, opposite[side]];
+      }
+      settled.add(pair);
+    });
+  }
+}
+
+/** Whether two paths run on top of each other anywhere. */
+export function runsOver(a: Point[], b: Point[]): boolean {
+  return a.slice(1).some((q, i) => {
+    const p = a[i];
+    return b.slice(1).some((t, j) => {
+      const s = b[j];
+      return (['x', 'y'] as const).some((axis) => {
+        const other = axis === 'x' ? 'y' : 'x';
+        return (
+          Math.abs(p[axis] - q[axis]) < 0.5 &&
+          Math.abs(s[axis] - t[axis]) < 0.5 &&
+          Math.abs(p[axis] - s[axis]) < 2 &&
+          Math.min(Math.max(p[other], q[other]), Math.max(s[other], t[other])) -
+            Math.max(Math.min(p[other], q[other]), Math.min(s[other], t[other])) >
+            1
+        );
+      });
+    });
+  });
 }
 
 /** Whether the path stays out of every card (touching an edge, as a port does, is out). */
@@ -453,9 +523,10 @@ export function clearOfCards(points: Point[], cards: PxRect[]): boolean {
 }
 
 /**
- * Routes each edge between the rects of its ends: it leaves and enters at the closest points of the
- * two cards, straight where nothing is in the way, else with one crossbar between them, else through
- * the gutters. Several ports on one side stay apart; later edges avoid gutters earlier ones took.
+ * Routes each edge between the rects of its ends: a single link leaves and enters at the closest
+ * points of the two cards, straight where nothing is in the way, else with one crossbar between them,
+ * else through the gutters. Several links of one side leave (or arrive) as a bundle, and share the way
+ * a few pixels apart, never on top of each other.
  */
 export function routeEdges(
   edges: GridEdge[],
@@ -482,17 +553,19 @@ export function routeEdges(
   }
   const sides = new Map<string, End[]>();
   const metas: Array<{ edge: GridEdge; from: End; to: End; fromObs: GridRect; toObs: GridRect }> = [];
-  for (const edge of edges) {
+  const drawn = edges.filter((e) => rects[e.from] && rects[e.to]);
+  const pairs = drawn.map((e) => ({ from: e.from, to: e.to, sides: facingSides(rects[e.from], rects[e.to]) }));
+  preferOneSide(pairs, rects);
+  for (const [index, edge] of drawn.entries()) {
     const fr = rects[edge.from];
     const tr = rects[edge.to];
-    if (!fr || !tr) continue;
     const fromObs = obsById.get(edge.from) ?? inferred(fr);
     const toObs = obsById.get(edge.to) ?? inferred(tr);
     limits.minCol = Math.min(limits.minCol, fromObs.col - 1, toObs.col - 1);
     limits.maxCol = Math.max(limits.maxCol, fromObs.col + fromObs.colSpan + 1, toObs.col + toObs.colSpan + 1);
     limits.minRow = Math.min(limits.minRow, fromObs.row - 1, toObs.row - 1);
     limits.maxRow = Math.max(limits.maxRow, fromObs.row + fromObs.rowSpan + 1, toObs.row + toObs.rowSpan + 1);
-    const [fromSide, toSide] = facingSides(fr, tr);
+    const [fromSide, toSide] = pairs[index].sides;
     const alongX = fromSide === 'top' || fromSide === 'bottom';
     const [p, q] = nearest(portSpan(fr, alongX), portSpan(tr, alongX));
     const middle = (r: PxRect) => (alongX ? r.left + r.width / 2 : r.top + r.height / 2);
@@ -508,8 +581,9 @@ export function routeEdges(
   const span = (end: End) => portSpan(rects[end.node], end.side === 'top' || end.side === 'bottom');
   const alone = (end: End) => sides.get(`${end.node}\n${end.side}`)!.length === 1;
   for (const list of sides.values()) {
+    if (list.length < 2) continue;
     list.sort((a, c) => a.toward - c.toward);
-    spreadPorts(list.map((end) => end.at), span(list[0])).forEach((at, i) => (list[i].at = at));
+    bundlePorts(list.map((end) => end.toward), span(list[0])).forEach((at, i) => (list[i].at = at));
   }
   // A port alone on its side follows the other end where it can, so the line stays straight
   for (const { from, to } of metas) {
@@ -535,33 +609,36 @@ export function routeEdges(
     return { node: { gx, gy }, stub: { x: port.x, y: gutterY(gy) } };
   };
 
-  const congestion = new Map<string, number>();
-  const crossbars = new Map<string, number>();
-  const lanes = [0, -4, 4, -7, 7];
+  /** The gutter segments taken, by the card whose link took them: its own links may share them */
+  const taken: Array<{ source: string; key: string }> = [];
+  const routed: Point[][] = [];
+  const free = (path: Point[]) => !routed.some((other) => runsOver(path, other));
+  const lanes = [0, 3, -3, 6, -6, 7.5, -7.5];
 
   /** Straight, or one crossbar half way across the gap or beside either card; null when cards are in the way. */
   const direct = (from: End, sp: Point, ep: Point): Point[] | null => {
     const alongX = from.side === 'top' || from.side === 'bottom';
+    const along = alongX ? 'x' : 'y';
     const out = from.side === 'bottom' || from.side === 'right' ? 1 : -1;
     const [s, e] = alongX ? [sp.y, ep.y] : [sp.x, ep.x];
-    if (Math.abs(sp[alongX ? 'x' : 'y'] - ep[alongX ? 'x' : 'y']) < 0.75) {
+    if (Math.abs(sp[along] - ep[along]) < 0.75) {
       return clearOfCards([sp, ep], cards) ? [sp, ep] : null;
     }
     const half = GRID.GAP / 2;
     if ((e - s) * out <= 0) return null;
+    // Within a bundle the outermost link turns first, so that the others do not cross it
+    const bundle = sides.get(`${from.node}\n${from.side}`)!;
+    const i = bundle.indexOf(from);
+    const rank = ep[along] < sp[along] ? i : bundle.length - 1 - i;
+    const own = clamp((rank - (bundle.length - 1) / 2) * 3, -7.5, 7.5) * out;
     for (const bar of [(s + e) / 2, e - out * half, s + out * half]) {
-      // Cards' own lines to the same place share a crossbar; others that would lie on it step aside
-      const key = `${alongX}:${Math.round(bar)}`;
-      const taken = crossbars.get(`${from.node}:${key}`);
-      const shift = taken ?? lanes[(crossbars.get(key) ?? 0) % lanes.length];
-      const v = bar + shift;
-      const path = alongX
-        ? [sp, { x: sp.x, y: v }, { x: ep.x, y: v }, ep]
-        : [sp, { x: v, y: sp.y }, { x: v, y: ep.y }, ep];
-      if (!clearOfCards(path, cards)) continue;
-      if (taken === undefined) crossbars.set(key, (crossbars.get(key) ?? 0) + 1);
-      crossbars.set(`${from.node}:${key}`, shift);
-      return path;
+      for (const shift of [own, ...lanes]) {
+        const v = bar + shift;
+        const path = alongX
+          ? [sp, { x: sp.x, y: v }, { x: ep.x, y: v }, ep]
+          : [sp, { x: v, y: sp.y }, { x: v, y: ep.y }, ep];
+        if (clearOfCards(path, cards) && free(path)) return path;
+      }
     }
     return null;
   };
@@ -569,22 +646,22 @@ export function routeEdges(
   const viaGutters = (from: End, to: End, fromObs: GridRect, toObs: GridRect, sp: Point, ep: Point): Point[] => {
     const s = endpoint(from.side, fromObs, sp);
     const e = endpoint(to.side, toObs, ep);
-    const path = findGutterPath(s.node, e.node, limits, obstacles, congestion);
+    const crowd = new Map<string, number>();
+    for (const t of taken) if (t.source !== from.node) crowd.set(t.key, (crowd.get(t.key) ?? 0) + 1);
+    const path = findGutterPath(s.node, e.node, limits, obstacles, crowd);
     if (!path?.length) return [sp, s.stub, e.stub, ep];
-    let busiest = 0;
     for (let i = 0; i < path.length - 1; i += 1) {
-      const k = segKey(path[i].gx, path[i].gy, path[i + 1].gx, path[i + 1].gy);
-      const used = congestion.get(k) ?? 0;
-      busiest = Math.max(busiest, used);
-      congestion.set(k, used + 1);
+      taken.push({ source: from.node, key: segKey(path[i].gx, path[i].gy, path[i + 1].gx, path[i + 1].gy) });
     }
-    const shift = lanes[busiest % lanes.length];
-    const pts = path.map((n) => ({ x: gutterX(n.gx) + shift, y: gutterY(n.gy) + shift }));
-    const first = pts[0];
-    const last = pts[pts.length - 1];
-    const inStart = from.side === 'left' || from.side === 'right' ? { x: first.x, y: sp.y } : { x: sp.x, y: first.y };
-    const inEnd = to.side === 'left' || to.side === 'right' ? { x: last.x, y: ep.y } : { x: ep.x, y: last.y };
-    return [sp, inStart, ...pts, inEnd, ep];
+    const shifted = (shift: number) => {
+      const pts = path.map((n) => ({ x: gutterX(n.gx) + shift, y: gutterY(n.gy) + shift }));
+      const first = pts[0];
+      const last = pts[pts.length - 1];
+      const inStart = from.side === 'left' || from.side === 'right' ? { x: first.x, y: sp.y } : { x: sp.x, y: first.y };
+      const inEnd = to.side === 'left' || to.side === 'right' ? { x: last.x, y: ep.y } : { x: ep.x, y: last.y };
+      return simplifyOrthogonal([sp, inStart, ...pts, inEnd, ep]);
+    };
+    return shifted(lanes.find((shift) => free(shifted(shift))) ?? 0);
   };
 
   const out: Record<string, RoutedEdge> = {};
@@ -593,6 +670,7 @@ export function routeEdges(
     const ep = portPoint(to);
     const points = simplifyOrthogonal(direct(from, sp, ep) ?? viaGutters(from, to, fromObs, toObs, sp, ep));
     if (points.length < 2) continue;
+    routed.push(points);
     const metrics = polylineMetrics(points);
     const last = points[points.length - 1];
     const prev = points[points.length - 2];
