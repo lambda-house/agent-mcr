@@ -54,8 +54,8 @@ npm run plugin:build <name>   # writes index.js, optional style.css, manifest.js
 npm run plugin:dev <name>     # watch mode; rebuilds atomically; the running app swaps it in once you approve it
 ```
 
-A runtime plugin runs with the app's full access, so it runs only when you allow it: turn on **Runtime plugins** (Experimental, off by default), then use **Review and approve…** in **Settings → Plugins**. The approval is for exactly those files: after each rebuild, approve again (the version you approved runs on meanwhile). **Revoke** unloads the plugin.
+A runtime plugin runs with the app's full access, so it runs only when you allow it: turn on **Runtime plugins** (Experimental, off by default), then use **Review and approve…** in **Settings → Plugins**. The approval is for exactly those files: after each rebuild, approve again (the version you approved runs on meanwhile). **Revoke approval** unloads the plugin.
 
-For persistent dev rebuilds that survive terminal, runner, and window restarts, open **Settings → Plugins → Linked plugin sources** and click **Link plugin source…** to let the background `--harness` service watch the source folder, rebuild on edits (`MCR_PLUGINS_DIR`), and report build status/output. Linking allows the build only; the built plugin still needs your approval.
+For persistent dev rebuilds that survive terminal, runner, and window restarts, open **Settings → Plugins** and click **Link plugin source…** to let the background `--harness` service watch the source folder, rebuild on edits (`MCR_PLUGINS_DIR`), and report build status/output. Linking allows the build only; the built plugin still needs your approval, unless you turn on **Trust this source** on its card: then any code written into that folder runs with full access without a question.
 
 Output lands in `~/Library/Application Support/agent-mcr/plugins/<id>/` on macOS (override with `--out <dir>` or `MCR_PLUGINS_DIR`; pass `--prod` for `dev: false`). See `docs/architecture/runtime-plugins.md` for architecture, containment rules, and security notes.

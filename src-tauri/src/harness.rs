@@ -268,8 +268,8 @@ A note on the board is read by every session that starts later, until it expires
 - At most 10 live notes per session; text up to 2000 characters.
 "#;
 
-/// Claude Code plugin for one launch (`--plugin-dir`): the two skills.
-pub fn claude_plugin() -> [(&'static str, String); 3] {
+/// Claude Code plugin for one launch (`--plugin-dir`): the three skills.
+pub fn claude_plugin() -> [(&'static str, String); 4] {
     let manifest = json!({ "name": "agent-mcr", "version": env!("CARGO_PKG_VERSION"), "description": "Working next to other agent sessions hosted by Agent MCR" });
     let peers = format!(
         "---\nname: peers\ndescription: How to see, message and cooperate with the other agent sessions (Claude Code, Codex) hosted next to you by Agent MCR, using the mcr tools. Read at the start of a session, before your first message to a peer, when a message arrives in your inbox, or when your work may overlap with another session in the same folder.\n---\n\n{PEER_GUIDE}"
@@ -277,7 +277,10 @@ pub fn claude_plugin() -> [(&'static str, String); 3] {
     let reporting = format!(
         "---\nname: reporting\ndescription: How to tell the operator of Agent MCR that you need their assessment or that a piece of work is complete (the mcr report tool), and how to read and leave notes for later sessions on the bulletin board (bulletin_read, bulletin_post). Read before your first report or note, when you are blocked on a human decision, and when you finish a task.\n---\n\n{REPORT_GUIDE}"
     );
-    [(".claude-plugin/plugin.json", manifest.to_string()), ("skills/peers/SKILL.md", peers), ("skills/reporting/SKILL.md", reporting)]
+    let plugins = format!(
+        "---\nname: plugins\ndescription: How to change Agent MCR's look or behaviour with a runtime UI plugin: where its source and build go, the @agent-mcr/host API, keeping state across a hot swap, the operator's approval and trust in a linked source, and the ui_plugins tool that tells which version runs and whether it loaded. Read when the operator asks to change how Agent MCR looks or behaves.\n---\n\n{PLUGIN_GUIDE}"
+    );
+    [(".claude-plugin/plugin.json", manifest.to_string()), ("skills/peers/SKILL.md", peers), ("skills/reporting/SKILL.md", reporting), ("skills/plugins/SKILL.md", plugins)]
 }
 
 /// The plugin of a session with a role: the two skills and its role guide
@@ -4221,8 +4224,43 @@ fn short_text(text: &str, chars: usize) -> String {
 /// `session_status` answer (1,200 characters, 100 times a day), and stayed
 /// in each caller's context.
 const CONTEXT_GUIDE: &str = "# The context figures of whoami, overview and session_status\n\ncontext: from the agent's transcript, its own usage records, deduplicated; times are what the files say, not a live process. cacheLikelyWarm is an estimate from the recorded cache lifetime (Codex and Qwen Code record none: one hour is assumed); tokensEstimated means the size was estimated from a compaction summary, or is Qwen Code's own estimate after a compression. inputEquivalent is null for Qwen Code (no list-price study of its models). unattributedTurns are responses the harness cannot put in a round it knows (before a restart, or before the first task): the round figures and reasons leave them out. complete false: the transcript was not read to its end within this request: the figures are those of its last full read, readAgeSeconds ago, and freshRecommended is null; before any full read only rounds is given. freshRecommended applies comms contract rules 11 and 13 to executors (not leads) with fixed limits.\n";
+/// How an agent changes Agent MCR with a UI plugin (MCR-597): the `plugins`
+/// topic of the `guide` tool and the skill `agent-mcr:plugins`. Not in the
+/// whole guide: few sessions need it.
+const PLUGIN_GUIDE: &str = r#"# Changing Agent MCR with a UI plugin
+
+When the operator asks to change how Agent MCR looks or behaves, a UI plugin can often do it without a new build of the app: an ES module the app loads at runtime and swaps in live when its files change.
+
+## First: which source is the running one?
+Call `ui_plugins`. `linkedSource.folder` is the folder the background service builds the plugin from: edit there, not in another copy. Without a linked source, compare `version` (the files in the plugins folder) and `runningVersion` (what the window runs) with `plugins/<id>/manifest.json` in your checkout. Several worktrees can hold the same plugin, and building an older one replaces a newer one: when your source is older than what runs, find the newer source first, or ask.
+
+## Writing one
+- Source in an Agent MCR checkout, `plugins/<id>/`: `manifest.json` (`id`, `name`, `version`, `hostApi: "0"`, `dev`, optional `description` and `defaultDisabled`) and `index.tsx`, which exports `plugin = createPlugin({ id, name, setup(api) { ...; return cleanup } })`. `plugins/rex-mode/` is a complete example.
+- Only `react`, `react/jsx-runtime`, `react-dom`, `react-dom/client`, `@lambda-house/workbench`, `@lambda-house/ui`, `@lambda-house/journal`, `lucide-react` and `@agent-mcr/host` (v0, unstable) are shared with the app; another package is bundled into the plugin, and the app's own `src/` cannot be imported.
+- `api` registers what the plugin adds: top tabs, palette providers, pane types, sidebar sections, empty-pane actions, session enrichers, app wrappers, window tools, overlays, settings tabs, component overrides and events (`src/plugins/sdk.ts`).
+- What it cannot do: use anything of the app that `@agent-mcr/host` (`src/plugins/host.ts`) does not export, add a backend command, or change the runner or the service. That needs a change of the app and a new build of it. Say so; do not work around it.
+- A swap remounts the plugin (no Fast Refresh): keep view state in `usePluginState(pluginId, key, initial)`, read live sessions with `useHostedSessions()`, and return a cleanup from `setup` for anything it starts.
+- Raise `version` with every change the operator can see, in `manifest.json` and in `createPlugin` if it is there too: it is how you and they tell which one runs.
+
+## Building it
+- With a linked source: just edit. The service builds a moment after each save; do not run a build yourself, its output would wait for approval. `linkedSource.lastBuild` is `building`, `ok` or `error`, with `error` and the end of the `output`.
+- Without one: `npm run plugin:build <id>` writes `index.js`, `style.css` and `manifest.json` into Agent MCR's plugins folder (`folder` in `ui_plugins`), and `npm run plugin:dev <id>` rebuilds on each edit while its terminal runs. The operator can link the source folder in Settings → Plugins.
+
+## Only the operator lets it run
+A plugin runs with the app's full access. Nothing of it runs until the operator has turned on Runtime plugins (Settings → Features) and approved exactly its files in Settings → Plugins; every rebuild needs a new approval, and the approved version runs on meanwhile.
+
+The operator can trust a linked source (`linkedSource.trusted`). Then each build the service makes of it runs at once, unasked: what you save there is live code with full access, so save only what is meant to run, and nothing half done. Files from any other build still wait. Trust ends when the link's folder or command changes, on unlink and on revoke.
+
+Never approve a plugin or trust a source yourself, ask a peer to, or edit the approvals, links or status files.
+
+## Did it load?
+After a build, call `ui_plugins`: `approval` (approved, changed since approved, not approved, not built yet), `loaded`, `runningVersion`, and `error` with `errorAgeSeconds`, as the main app window last reported. It reports only on a change, so `reportAgeSeconds` is the time since the last change, and the window may have closed since. An error after approval is a failure to load or set up, or a crash in what it draws, its palette provider or its session enricher: the plugin is then off and the window goes on without it. Fix it and build again. Nothing contains an endless loop, styles that hide the app, or a label that is not text: check for these yourself. `runtimePlugins: false`: the feature is off.
+
+## At the end, tell the operator
+What changed and where to see it, the new version, whether it runs already or waits for their approval in Settings → Plugins, and what you could not do in a plugin.
+"#;
 /// The parts of the `guide` tool's answer a caller can ask for alone.
-const GUIDE_TOPICS: [&str; 4] = ["peers", "reporting", "role", "context"];
+const GUIDE_TOPICS: [&str; 5] = ["peers", "reporting", "role", "context", "plugins"];
 /// The `guide` tool's answer: the whole guide, or one part of it when a
 /// topic is named (MCR-463: the whole is 19,000 characters, and a session
 /// that needs one rule read all of it). `role` is the caller's role guide,
@@ -4236,6 +4274,7 @@ fn guide_answer(topic: Option<&str>, role: Option<&str>) -> Result<String, Strin
         Some("peers") => Ok(PEER_GUIDE.into()),
         Some("reporting") => Ok(REPORT_GUIDE.into()),
         Some("context") => Ok(CONTEXT_GUIDE.into()),
+        Some("plugins") => Ok(PLUGIN_GUIDE.into()),
         Some("role") => role.map(str::to_owned).ok_or_else(|| "You have no role guide: you were started without an agent profile.".into()),
         Some(other) => Err(format!("No such topic: {other}. Topics: {}; without one, the whole guide", GUIDE_TOPICS.join(", "))),
     }
@@ -10771,6 +10810,8 @@ impl Harness {
                 };
                 json!({ "guide": guide_answer(topic, role.as_deref())? })
             }
+            // Read with the store unlocked: it asks the file system
+            "ui_plugins" => crate::ui_plugins::for_agents(&self.dir, now_ms(), &self.plugin_links.last_known().links),
             "link_work" | "unlink_work" | "list_work" => {
                 let list = name == "list_work";
                 let fields = args.as_object().ok_or("Expected an object")?;
@@ -13320,7 +13361,8 @@ fn agent_tools() -> Value {
     let tool = |name: &str, description: &str, props: Value, required: &[&str], read_only: bool| json!({"name": name, "description": description, "annotations": {"readOnlyHint": read_only, "destructiveHint": false, "openWorldHint": false}, "inputSchema": {"type": "object", "properties": props, "required": required, "additionalProperties": false}});
     let to = json!({"type": "string", "description": "The peer's name, id or mcr:<id> pointer (see list_peers)"});
     let mut tools = vec![
-        tool("guide", "The working rules for sessions that see each other here: when and how to reach a peer, and what a message from a peer is. Read it before your first message to a peer.", json!({"topic": {"type": "string", "enum": GUIDE_TOPICS, "description": "One part alone: peers, reporting, role (your role's rules) or context (what the context figures mean). Without it, the whole guide"}}), &[], true),
+        tool("guide", "The working rules for sessions that see each other here: when and how to reach a peer, and what a message from a peer is. Read it before your first message to a peer.", json!({"topic": {"type": "string", "enum": GUIDE_TOPICS, "description": "One part alone: peers, reporting, role (your role's rules), context (what the context figures mean) or plugins (changing Agent MCR's look and behaviour with a UI plugin). Without it, the whole guide but plugins"}}), &[], true),
+        tool("ui_plugins", "Agent MCR's UI plugins: whether runtime plugins are on, each plugin's id, version, source (built-in or external), dev flag and approval, its linked source (folder, whether the operator trusts it, last build), the version the app window runs, and its last error with its age. Read before you change a plugin, and after a build to see whether it loaded. Guide topic plugins says how to write one.", json!({}), &[], true),
         tool("overview", "Your session and its executor tree only: state and status ages in seconds, open tasks, unread messages, waits, latest open report and attention. Unknown ages are null. Each session's context: its context size in tokens, seconds since its last model turn and whether the prompt cache is likely still warm, its rounds (tasks) and the turns of the latest, its input-equivalent tokens so far, and for executors freshRecommended (reasons to start a fresh one instead of reusing it).", json!({}), &[], true),
         tool("whoami", "This session as the harness knows it: id, name, agent kind, folder, state, and its context (as in overview).", json!({}), &[], true),
         tool("list_peers", "The other running agent sessions on this machine: id, name, agent kind (claude, codex, qwen, shell), folder, state, role and what they say they are doing; `formerIds`: the ids a session had before a restart or a resume, so an older `mcr:<id>` still names it. Sessions in your folder come first: `folder` is same, below (a subfolder of yours) or above (it contains yours). Call it when you start and before you change shared files.", json!({"same_folder": {"type": "boolean", "description": "Only the sessions in your folder, below it or above it"}, "verbose": {"type": "boolean", "description": "Every field of every peer. Without it an entry leaves out what is null, false or empty, and a peer elsewhere shows less"}}), &[], true),
@@ -15611,8 +15653,18 @@ mod tests {
         assert!(h.tool("plugin_links_rebuild", &json!({"id": "demo-plugin"})).is_err());
         for catalog in [agent_tools(), supervisor_tools()] {
             let tools = catalog["tools"].as_array().unwrap();
-            assert!(!tools.iter().any(|t| t["name"].as_str().is_some_and(|n| n.starts_with("plugin_links"))));
+            assert!(!tools.iter().any(|t| t["name"].as_str().is_some_and(|n| n.starts_with("plugin_links") || n.contains("trust"))));
         }
+        // Nor can the app's own requests to the service make a source trusted (MCR-685): only the window's native dialog does
+        for op in ["ui_plugin_trust", "plugin_links_trust"] {
+            assert!(h.control(&json!({"op": op, "id": "demo-plugin", "on": true})).is_err());
+        }
+        for key in ["trusted", "trustedSource"] {
+            let mut link = links[0].clone();
+            link[key] = json!(true);
+            assert!(h.control(&json!({"op": "plugin_links", "links": [link]})).is_err());
+        }
+        assert!(h.control(&json!({"op": "plugin_links"})).unwrap()["links"][0]["trusted"].is_null());
 
         // Invalid file on disk reports error via snapshot on fresh Harness::open
         std::fs::write(dir.join(crate::plugin_links::FILE), "{bad").unwrap();
@@ -19563,8 +19615,15 @@ mod tests {
         assert!(told.contains(" -c 'developer_instructions=\"You run in a terminal hosted by Agent MCR"), "{told}");
         assert!(told.ends_with("\"' 11111111-2222-3333-4444-555555555555"), "{told}");
         assert!(!PEER_NOTE.contains('\'') && !PEER_NOTE.contains('"'), "quoted into a shell word and a TOML string");
-        let [(manifest, _), (skill, body), (second, reporting)] = claude_plugin();
-        assert_eq!((manifest, skill, second), (".claude-plugin/plugin.json", "skills/peers/SKILL.md", "skills/reporting/SKILL.md"));
+        let [(manifest, _), (skill, body), (second, reporting), (third, plugins)] = claude_plugin();
+        assert_eq!((manifest, skill, second, third), (".claude-plugin/plugin.json", "skills/peers/SKILL.md", "skills/reporting/SKILL.md", "skills/plugins/SKILL.md"));
+        // How an agent changes the app with a plugin, and that only the operator lets it run (MCR-597)
+        assert!(plugins.starts_with("---\nname: plugins\ndescription: ") && plugins.ends_with(PLUGIN_GUIDE));
+        assert!(PLUGIN_GUIDE.contains("Never approve a plugin or trust a source yourself") && PLUGIN_GUIDE.contains("usePluginState") && PLUGIN_GUIDE.contains("`ui_plugins`"));
+        // What live use showed was missing (MCR-685): where the running version comes from, linked and trusted sources, the limits
+        for said in ["`linkedSource.folder`", "`runningVersion`", "do not run a build yourself", "`linkedSource.trusted`", "Say so; do not work around it", "Raise `version`", "tell the operator"] {
+            assert!(PLUGIN_GUIDE.contains(said), "{said}");
+        }
         assert!(body.starts_with("---\nname: peers\ndescription: ") && body.contains("## Rules"));
         assert!(reporting.starts_with("---\nname: reporting\ndescription: ") && reporting.contains("needs_human") && reporting.contains("expires_hours"));
         // When a status report fits, and what it is not (MCR-73)
@@ -19576,9 +19635,9 @@ mod tests {
         // Every tool the note and the guides name exists
         let tools = agent_tools();
         let names: Vec<&str> = tools["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
-        for name in ["list_peers", "bulletin_read", "bulletin_post", "bulletin_remove", "set_status", "report", "send_message", "ask", "reply", "read_inbox"] {
+        for name in ["list_peers", "bulletin_read", "bulletin_post", "bulletin_remove", "set_status", "report", "send_message", "ask", "reply", "read_inbox", "ui_plugins"] {
             assert!(names.contains(&name), "{name}");
-            assert!(PEER_NOTE.contains(name) || PEER_GUIDE.contains(name) || REPORT_GUIDE.contains(name), "{name} is not explained");
+            assert!(PEER_NOTE.contains(name) || PEER_GUIDE.contains(name) || REPORT_GUIDE.contains(name) || PLUGIN_GUIDE.contains(name), "{name} is not explained");
         }
         // Only the supervisor session is given the supervisor tools
         assert!(claude_mcp("/x", false, true)["mcpServers"]["supervisor"].is_null());
@@ -21353,7 +21412,9 @@ mod tests {
         assert_eq!(guide_answer(Some("reporting"), None).unwrap(), REPORT_GUIDE);
         assert_eq!(guide_answer(Some("role"), Some("## Implementer\nrules")).unwrap(), "## Implementer\nrules");
         assert!(guide_answer(Some("role"), None).unwrap_err().contains("no role guide"));
-        assert!(guide_answer(Some("nope"), None).unwrap_err().contains("peers, reporting, role, context"));
+        assert!(guide_answer(Some("nope"), None).unwrap_err().contains("peers, reporting, role, context, plugins"));
+        assert_eq!(guide_answer(Some("plugins"), None).unwrap(), PLUGIN_GUIDE);
+        assert!(!whole.contains(PLUGIN_GUIDE), "the whole guide leaves plugins out");
         // What the figures mean is in the guide; an answer that carries figures only points there
         let context = guide_answer(Some("context"), None).unwrap();
         assert!(context.contains("cacheLikelyWarm") && context.contains("freshRecommended") && context.contains("unattributedTurns"));

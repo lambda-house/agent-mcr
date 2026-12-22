@@ -12,8 +12,7 @@ import { openExternal } from '../utils/tauri';
 import { useStore } from '../store';
 import { useSessionsView } from '../sessionsView';
 import { pluginRegistry } from '../plugins';
-import RuntimePluginsSection from './RuntimePluginsSection';
-import { PluginLinksSection } from './PluginLinksSection';
+import PluginsPage from './PluginsPage';
 import HarnessSettingsSection from './HarnessSettingsSection';
 import InferenceSettingsPage from './InferenceSettings';
 import RolesSettings from './RolesSettings';
@@ -85,14 +84,7 @@ const About: React.FC = () => {
   );
 };
 
-const RuntimePluginsNotice: React.FC = () => (
-  <div>
-    Built-in plugins live in <code>src/plugins/*/index.ts(x)</code>. Runtime plugins are listed here only while they run.
-  </div>
-);
-
 export function appSettingsTabs(): SettingsTab[] {
-  const basePluginsTab = pluginsTab(pluginRegistry.workbench, <RuntimePluginsNotice />);
   return [
     { id: 'about', label: 'About', icon: <Info size={15} />, group: 'Application', order: 90, render: () => <About /> },
     { id: 'agents', label: 'Agents', icon: <Bot size={15} />, group: 'Workspace & Agent', order: 69, render: () => <AgentsSettings /> },
@@ -103,15 +95,7 @@ export function appSettingsTabs(): SettingsTab[] {
     // A memory window has no terminals, and the main window would not see a change made there
     ...(documentWindowPath ? [] : [{ id: 'terminal', label: 'Terminal', icon: <SquareTerminal size={15} />, group: 'Application', order: 15, render: () => <TerminalSettings /> }]),
     { id: 'features', label: 'Features', icon: <FlaskConical size={15} />, group: 'Application', order: 80, render: () => <FeaturesSettings /> },
-    {
-      ...basePluginsTab,
-      render: () => (
-        <>
-          {basePluginsTab.render()}
-          <RuntimePluginsSection />
-          <PluginLinksSection />
-        </>
-      ),
-    },
+    // The workbench's tab, with a page that also shows runtime plugins, their approval and their linked source
+    { ...pluginsTab(pluginRegistry.workbench), render: () => <PluginsPage /> },
   ];
 }

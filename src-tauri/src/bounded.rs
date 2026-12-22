@@ -106,7 +106,7 @@ pub fn run(argv: &[String], cwd: Option<&Path>, env: &[(String, String)], until:
 }
 
 /// Whether the process `pid` has ended, without reaping it
-fn leader_ended(pid: libc::pid_t) -> bool {
+pub(crate) fn leader_ended(pid: libc::pid_t) -> bool {
     // SAFETY: a zeroed siginfo_t is a valid out parameter for waitid
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     // SAFETY: waitid writes only into `info`; WNOWAIT leaves the child unreaped

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Linked plugin sources: edits made while the service starts to watch a folder are now built, and Settings → Plugins shows that time. Late macOS events, the app's own files and a build's own output no longer start extra builds. If the source changes during five builds in a row, the next one waits, from ten seconds up to five minutes, and Settings shows when it starts. An edit that macOS never reports is built too, usually within 15 seconds. After a build hangs in a working folder that stopped answering, relinking or changing the command starts a new one (MCR-610).
+- Agents learn how to change Agent MCR with a UI plugin (guide topic `plugins`, skill `agent-mcr:plugins`), and the `ui_plugins` tool shows each plugin's approval, whether the app window runs it, and its last load or setup error. Only you approve a plugin (MCR-597).
+
 ## Agent MCR 202612.21.1 (2026-12-21)
 
 - Claude Code sessions again use Claude’s standard built-in tools unless a role specifies a tool list.

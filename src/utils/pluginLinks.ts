@@ -15,9 +15,15 @@ export interface LinkBuildStatus {
   durationMs?: number;
   error?: string;
   output: string;
+  /** The folder is not watched yet; absent once it is, and from an older service */
+  watchPending?: boolean;
+  /** The source changed during the last build and is built again then (ms since 1970) */
+  nextBuildAt?: number;
 }
 
 export interface LinkSnapshot extends PluginLink {
+  /** The person trusts it: the service's builds of it run without a question. Only told here; a save cannot say it */
+  trusted?: boolean;
   status: LinkBuildStatus;
 }
 

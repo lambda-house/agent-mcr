@@ -74,50 +74,67 @@
   gap: var(--sp-1);
 }
 
-.settings-plugin-link-card {
-  padding: var(--sp-3);
+/* Settings → Plugins: a card per runtime plugin (PluginsPage.tsx) */
+.settings-runtime-plugin {
+  /* The dialog can be made narrow in a wide window */
+  container-type: inline-size;
   display: flex;
   flex-direction: column;
-  gap: var(--sp-2);
+  gap: var(--sp-1);
 }
 
-.settings-plugin-link-head {
+.settings-modal .settings-runtime-plugin { padding: 14px 16px; }
+
+/* What waits for the person has a border in the state's colour */
+.settings-modal .settings-runtime-plugin.is-warn { border-color: var(--warn-line); }
+.settings-modal .settings-runtime-plugin.is-danger { border-color: var(--danger-line); }
+
+.settings-runtime-plugin-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  padding-bottom: var(--sp-2);
+}
+
+.settings-runtime-plugin-head .settings-plugin-desc { overflow-wrap: anywhere; }
+
+.settings-runtime-plugin-main {
   display: flex;
   align-items: center;
+  flex: none;
+  gap: var(--sp-3);
+}
+
+.settings-runtime-plugin-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
   justify-content: space-between;
   gap: var(--sp-2);
-  flex-wrap: wrap;
+  padding-top: var(--sp-2);
+  border-top: 1px solid var(--line);
 }
 
-.settings-plugin-link-title {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-  flex-wrap: wrap;
-}
+.settings-runtime-plugin-foot details { min-width: 0; font-size: var(--fs-12); }
+/* Open it takes the card's width, and the buttons go below */
+.settings-runtime-plugin-foot details[open] { flex: 1 0 100%; }
+.settings-runtime-plugin-foot summary { width: max-content; padding: 4px 0; color: var(--text-muted); cursor: pointer; }
+.settings-runtime-plugin-foot summary:hover { color: var(--text); }
+.settings-plugin-details { padding: var(--sp-2) 0; font-size: var(--fs-12); }
 
-.settings-plugin-link-time {
-  font-size: var(--fs-12);
-  color: var(--text-muted);
-}
+.settings-modal .settings-section-title-row:has(.settings-plugins-link) { flex-wrap: wrap; }
+.settings-plugins-link { margin-left: auto; }
+.settings-plugins-built-in { margin-top: 28px; }
 
-.settings-plugin-link-meta {
-  font-size: var(--fs-12);
-  color: var(--text-muted);
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  word-break: break-all;
-}
-
-.settings-plugin-link-label {
-  color: var(--text-muted);
+@container (max-width: 520px) {
+  .settings-runtime-plugin-head { flex-wrap: wrap; }
+  .settings-runtime-plugin-main { flex: 1 0 100%; justify-content: space-between; }
 }
 
 .settings-plugin-link-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: var(--sp-2);
-  margin-top: var(--sp-1);
 }
 
 .settings-plugin-link-output {
@@ -134,11 +151,4 @@
   overflow: auto;
   white-space: pre-wrap;
   word-break: break-word;
-}
-
-.settings-plugin-link-log-toggle {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: var(--sp-1);
 }

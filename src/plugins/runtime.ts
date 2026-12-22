@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { pluginRegistry, type McrPlugin } from './sdk';
 import { isBuiltInOrRequiredPlugin } from './index';
+import { isolatedPalette } from './isolatedPalette';
 import { clearPluginState } from './pluginState';
 
 export const SUPPORTED_HOST_API = '0';
@@ -27,6 +28,8 @@ export interface UiPluginView {
   digest: string;
   /** The files the person approved; other than `digest` once they changed */
   approvedDigest?: string;
+  /** The person trusts its linked source: the approval follows the service's builds */
+  trusted?: boolean;
   code?: string;
   css?: string;
 }
@@ -65,6 +68,7 @@ export interface RuntimePluginDeps {
   importBlob?: (code: string, id: string) => Promise<{ plugin?: McrPlugin; default?: McrPlugin }>;
   onChanged?: (handler: (id: string) => void) => Promise<() => void>;
   onPolicy?: (handler: () => void) => Promise<() => void>;
+  onCrash?: (handler: (id: string, error: unknown) => void) => () => void;
   registry?: Pick<typeof pluginRegistry, 'register' | 'unregister' | 'setEnabled'>;
   isReservedId?: (id: string) => boolean;
 }
@@ -101,6 +105,7 @@ export class RuntimePluginManager {
   private readonly importBlob: (code: string, id: string) => Promise<{ plugin?: McrPlugin; default?: McrPlugin }>;
   private readonly onChanged: (handler: (id: string) => void) => Promise<() => void>;
   private readonly onPolicy: (handler: () => void) => Promise<() => void>;
+  private readonly onCrash: (handler: (id: string, error: unknown) => void) => () => void;
   private readonly registry: Pick<typeof pluginRegistry, 'register' | 'unregister' | 'setEnabled'>;
   private readonly isReservedId: (id: string) => boolean;
 
@@ -108,6 +113,8 @@ export class RuntimePluginManager {
   private known = new Map<string, KnownRuntimePlugin>();
   private loaded = new Map<string, LoadedRuntimePlugin>();
   private errors = new Map<string, string>();
+  /** Files that threw while they drew, and what: not run again until they change or the person asks */
+  private crashes = new Map<string, { digest: string; message: string }>();
   private snapshot: RuntimePluginState = { dir: '', known: this.known, loaded: this.loaded, errors: this.errors };
   private listeners = new Set<() => void>();
   private queues = new Map<string, Promise<void>>();
@@ -125,6 +132,7 @@ export class RuntimePluginManager {
         if (event.payload?.id) handler(event.payload.id);
       }));
     this.onPolicy = deps.onPolicy ?? (async (handler) => listen(PLUGINS_POLICY_EVENT, () => handler()));
+    this.onCrash = deps.onCrash ?? pluginRegistry.onCrash;
     this.registry = deps.registry ?? pluginRegistry;
     this.isReservedId = deps.isReservedId ?? isBuiltInOrRequiredPlugin;
   }
@@ -184,6 +192,24 @@ export class RuntimePluginManager {
     this.loaded.delete(id);
   }
 
+  /** What a plugin drew threw: the window goes on without it, and Settings → Plugins says why */
+  private crashed(id: string, error: unknown): void {
+    const digest = this.loaded.get(id)?.digest;
+    // A built-in, or unloaded since
+    if (digest === undefined) return;
+    const message = `crashed while drawing: ${errorText(error)}`;
+    this.crashes.set(id, { digest, message });
+    this.unload(id);
+    this.failPlugin(id, message, error);
+    this.notify();
+  }
+
+  /** The person's "Try again" after a failed load or a crash */
+  retry(id: string): Promise<void> {
+    this.crashes.delete(id);
+    return this.handleChanged(id);
+  }
+
   /** Runs the plugin's code: only `processChanged` calls it, with code the backend gave for the approved files */
   private async loadBundle(bundle: UiPluginView & { code: string }): Promise<boolean> {
     const { manifest } = bundle;
@@ -227,7 +253,14 @@ export class RuntimePluginManager {
         injectPluginStyle(id, bundle.css);
         let userCleanup: void | (() => void);
         try {
-          userCleanup = candidate.setup(api);
+          userCleanup = candidate.setup({
+            ...api,
+            registerPaletteProvider: (theirs) => {
+              const { provider, source } = isolatedPalette(theirs, (error) => this.crashed(id, error));
+              api.registerPaletteProvider(provider);
+              api.registerGlobalOverlay({ id: `palette:${theirs.id}`, render: source });
+            },
+          });
         } catch (error) {
           setupError = error;
           removePluginStyle(id);
@@ -330,8 +363,9 @@ export class RuntimePluginManager {
     this.known.set(id, { manifest, digest, approvedDigest });
 
     if (code === undefined || digest !== approvedDigest) {
-      // Not approved as it is now. The version that runs stays only while it is the approved one
-      if (this.loaded.get(id)?.digest !== approvedDigest) this.unload(id);
+      // Not approved as it is now. The version that runs stays only while it is the approved one, or
+      // while builds of a trusted source follow each other: the approval may be one build ahead of this window
+      if (approvedDigest === undefined || (!bundle.trusted && this.loaded.get(id)?.digest !== approvedDigest)) this.unload(id);
       if (approvedDigest === undefined) clearPluginState(id);
       this.errors.delete(id);
       this.notify();
@@ -345,6 +379,14 @@ export class RuntimePluginManager {
       return;
     }
 
+    const crash = this.crashes.get(id);
+    if (crash?.digest === digest) {
+      this.errors.set(id, crash.message);
+      this.notify();
+      return;
+    }
+    this.crashes.delete(id);
+
     // `dev` decides nothing here: files run only after the person approved exactly them
     if (this.loaded.get(id)?.digest !== digest && !(await this.loadBundle({ ...bundle, code }))) {
       this.unload(id);
@@ -356,6 +398,7 @@ export class RuntimePluginManager {
     if (this.startPromise) return this.startPromise;
     this.startPromise = (async () => {
       // Listening first: what changes during the load is read after it
+      this.unlisten.push(this.onCrash((id, error) => this.crashed(id, error)));
       this.unlisten.push(await this.onChanged((id) => void this.handleChanged(id)));
       this.unlisten.push(await this.onPolicy(() => {
         this.policyVersion++;
@@ -385,6 +428,7 @@ export class RuntimePluginManager {
     this.loaded.clear();
     this.known.clear();
     this.errors.clear();
+    this.crashes.clear();
     this.startPromise = null;
     this.notify();
   }
@@ -396,6 +440,8 @@ export const runtimePlugins = new RuntimePluginManager();
 export const runtimePluginApi = {
   approve: (id: string) => invoke<boolean>('ui_plugin_approve', { id }),
   revoke: (id: string) => invoke<void>('ui_plugin_revoke', { id }),
+  /** On asks in a native dialog as well; answers whether the source is trusted now */
+  trust: (id: string, on: boolean) => invoke<boolean>('ui_plugin_trust', { id, on }),
 };
 
 export function startRuntimePlugins(): Promise<void> {
