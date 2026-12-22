@@ -27,6 +27,8 @@ export interface UiPluginView {
   digest: string;
   /** The files the person approved; other than `digest` once they changed */
   approvedDigest?: string;
+  /** The person trusts its linked source: the approval follows the service's builds */
+  trusted?: boolean;
   code?: string;
   css?: string;
 }
@@ -353,8 +355,9 @@ export class RuntimePluginManager {
     this.known.set(id, { manifest, digest, approvedDigest });
 
     if (code === undefined || digest !== approvedDigest) {
-      // Not approved as it is now. The version that runs stays only while it is the approved one
-      if (this.loaded.get(id)?.digest !== approvedDigest) this.unload(id);
+      // Not approved as it is now. The version that runs stays only while it is the approved one, or
+      // while builds of a trusted source follow each other: the approval may be one build ahead of this window
+      if (approvedDigest === undefined || (!bundle.trusted && this.loaded.get(id)?.digest !== approvedDigest)) this.unload(id);
       if (approvedDigest === undefined) clearPluginState(id);
       this.errors.delete(id);
       this.notify();
@@ -429,6 +432,8 @@ export const runtimePlugins = new RuntimePluginManager();
 export const runtimePluginApi = {
   approve: (id: string) => invoke<boolean>('ui_plugin_approve', { id }),
   revoke: (id: string) => invoke<void>('ui_plugin_revoke', { id }),
+  /** On asks in a native dialog as well; answers whether the source is trusted now */
+  trust: (id: string, on: boolean) => invoke<boolean>('ui_plugin_trust', { id, on }),
 };
 
 export function startRuntimePlugins(): Promise<void> {

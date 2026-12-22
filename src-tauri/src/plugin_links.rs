@@ -23,7 +23,7 @@
 //!   of when it is cancelled, and never runs.
 
 use crate::inference::Unreadable;
-use crate::ui_plugins::{is_valid_plugin_id, plugins_dir};
+use crate::ui_plugins::{self, is_valid_plugin_id, plugins_dir};
 use notify::event::ModifyKind;
 use notify::{Config as NotifyConfig, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
@@ -134,6 +134,10 @@ pub struct LinkBuildStatus {
 pub struct LinkSnapshot {
     #[serde(flatten)]
     pub link: PluginLink,
+    /// The person trusts it as it is (`ui_plugins::trust`). Only told here:
+    /// a link that is saved cannot say it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trusted: bool,
     pub status: LinkBuildStatus,
 }
 
@@ -500,6 +504,7 @@ const APP_STATE: &[&str] = &[
     // Settings and state
     FILE,
     crate::ui_plugins::APPROVALS_FILE,
+    crate::ui_plugins::LOCK_FILE,
     crate::ui_plugins::STATUS_FILE,
     "access.json",
     "feature-delivery.json",
@@ -1560,6 +1565,13 @@ impl PluginLinkManager {
         let mut initial = ManagerState { watch_wait: WATCH_WAIT, ..Default::default() };
         match PluginLinksFile::read(dir) {
             Ok(file) => {
+                // Edited by hand, or by a build that knows of no trust
+                if ui_plugins::trusted_links(dir).iter().any(|link| !file.links.contains(link)) {
+                    let ended = ui_plugins::lock_approvals(dir).and_then(|lock| ui_plugins::keep_trust_of(dir, &lock, &file.links));
+                    if let Err(err) = ended {
+                        eprintln!("plugin_links: {err}");
+                    }
+                }
                 for link in file.links {
                     initial.next_generation += 1;
                     let runtime = new_runtime(link, initial.next_generation);
@@ -1577,6 +1589,7 @@ impl PluginLinkManager {
         let state: SharedState = Arc::new((Mutex::new(initial), Condvar::new()));
         let checker = SourceChecker {
             state: Arc::clone(&state),
+            dir: dir.to_path_buf(),
             plugins_dir: plugins_dir(dir),
             debounce,
         };
@@ -1610,9 +1623,13 @@ impl PluginLinkManager {
     pub fn snapshot(&self) -> Result<PluginLinksSnapshot, String> {
         self.file_readable()?;
         self.refresh_sources();
-        let (lock, _) = &*self.state;
-        let state = lock_or_recover(lock);
-        Ok(snapshot_from(&state))
+        Ok(self.last_known())
+    }
+
+    /// The links without asking their folders anew: for a caller that must not wait.
+    pub fn last_known(&self) -> PluginLinksSnapshot {
+        let trusted = ui_plugins::trusted_links(&self.dir);
+        snapshot_from(&lock_or_recover(&self.state.0), &trusted)
     }
 
     fn file_readable(&self) -> Result<(), String> {
@@ -1646,7 +1663,13 @@ impl PluginLinkManager {
     ) -> Result<PluginLinksSnapshot, String> {
         let save_guard = lock_or_recover(&self.save_lock);
         let file = PluginLinksFile { links };
-        file.save(&self.dir)?;
+        file.validate()?;
+        {
+            // The trust of a link that changes or goes ends first, or nothing is saved
+            let lock = ui_plugins::lock_approvals(&self.dir)?;
+            ui_plugins::keep_trust_of(&self.dir, &lock, &file.links)?;
+            file.save(&self.dir)?;
+        }
 
         let mut to_cancel: Vec<Arc<BuildCancel>> = Vec::new();
         let mut retired: Vec<SourceWatch> = Vec::new();
@@ -1741,12 +1764,13 @@ impl PluginLinkManager {
             return Err(format!("Invalid plugin id {id:?}"));
         }
         self.refresh_sources();
+        let trusted = ui_plugins::trusted_links(&self.dir);
         let snapshot = {
             let (lock, cvar) = &*self.state;
             let mut state = lock_or_recover(lock);
             trigger_rebuild_locked(&mut state, id)?;
             cvar.notify_all();
-            snapshot_from(&state)
+            snapshot_from(&state, &trusted)
         };
         self.file_readable()?;
         Ok(snapshot)
@@ -1778,11 +1802,34 @@ impl PluginLinkManager {
 #[derive(Clone)]
 struct SourceChecker {
     state: SharedState,
+    /// The config folder
+    dir: PathBuf,
     plugins_dir: PathBuf,
     debounce: Duration,
 }
 
 impl SourceChecker {
+    /// Run a build. A trusted link's goes into a folder of its own first, so
+    /// that what is approved is what this build wrote and nothing else.
+    fn build(&self, runner: &dyn BuildRunner, link: &PluginLink, cancel: &BuildCancel) -> BuildOutcome {
+        if !ui_plugins::trusted_links(&self.dir).contains(link) {
+            return runner.run(link, &self.plugins_dir, cancel);
+        }
+        let failed = |error: String| BuildOutcome { ok: false, error: Some(error), output: String::new(), duration_ms: 0 };
+        let own = match tempfile::Builder::new().prefix("mcr-plugin-build-").tempdir() {
+            Ok(own) => own,
+            Err(e) => return failed(format!("Cannot make a folder for the build: {e}")),
+        };
+        let outcome = runner.run(link, own.path(), cancel);
+        if !outcome.ok || cancel.is_cancelled() {
+            return outcome;
+        }
+        match ui_plugins::publish_trusted(&self.dir, link, own.path()) {
+            Ok(()) => outcome,
+            Err(error) => BuildOutcome { ok: false, error: Some(error), ..outcome },
+        }
+    }
+
     /// Have every linked source folder checked; does not wait. A folder whose
     /// check is in flight is checked once more after it.
     fn request(&self, state: &mut ManagerState) {
@@ -2288,7 +2335,7 @@ fn trigger_rebuild_locked(state: &mut ManagerState, id: &str) -> Result<(), Stri
     Ok(())
 }
 
-fn snapshot_from(state: &ManagerState) -> PluginLinksSnapshot {
+fn snapshot_from(state: &ManagerState, trusted: &[PluginLink]) -> PluginLinksSnapshot {
     PluginLinksSnapshot {
         links: state
             .entries
@@ -2318,7 +2365,7 @@ fn snapshot_from(state: &ManagerState) -> PluginLinksSnapshot {
                     status.state = BuildState::Error;
                     status.error = problem;
                 }
-                LinkSnapshot { link: rt.link.clone(), status }
+                LinkSnapshot { trusted: trusted.contains(&rt.link), link: rt.link.clone(), status }
             })
             .collect(),
         error: state.load_error.clone().or_else(|| state.watcher_error.clone()),
@@ -2460,7 +2507,7 @@ fn spawn_dispatcher(checker: SourceChecker, runner: Arc<dyn BuildRunner>) -> Joi
                             rt.looked_from = Instant::now();
                         }
                     }
-                    let outcome = cancel.may_run().then(|| runner.run(&link, &checker.plugins_dir, &cancel));
+                    let outcome = cancel.may_run().then(|| checker.build(&*runner, &link, &cancel));
                     let mut state = lock_or_recover(lock);
                     if !state.active_builds.get(&id).is_some_and(|active| Arc::ptr_eq(active, &cancel)) {
                         // Let go of long ago: another build may run by now
@@ -4210,6 +4257,160 @@ mod tests {
             (self.0)(Path::new(&link.source_dir), self.1.fetch_add(1, Ordering::SeqCst) + 1);
             BuildOutcome { ok: true, error: None, output: String::new(), duration_ms: 1 }
         }
+    }
+
+    /// Writes the plugin `local` where the build is told to, then does `also`.
+    struct WritingRunner<F>(F, AtomicUsize);
+
+    impl<F: Fn(&PluginLink, usize) + Send + Sync> BuildRunner for WritingRunner<F> {
+        fn run(&self, link: &PluginLink, plugins_dir: &Path, _cancel: &BuildCancel) -> BuildOutcome {
+            let n = self.1.fetch_add(1, Ordering::SeqCst) + 1;
+            write_local(plugins_dir, &format!("build({n})"));
+            (self.0)(link, n);
+            BuildOutcome { ok: true, error: None, output: String::new(), duration_ms: 1 }
+        }
+    }
+
+    fn write_local(plugins: &Path, code: &str) {
+        fs::create_dir_all(plugins.join("local")).unwrap();
+        fs::write(plugins.join("local/index.js"), code).unwrap();
+        fs::write(plugins.join("local/manifest.json"), r#"{"id":"local","name":"Local","version":"1","hostApi":"0"}"#).unwrap();
+    }
+
+    fn feature(cfg: &Path, on: bool) {
+        let change = crate::features::Change { id: Some(crate::features::RUNTIME_PLUGINS.into()), on: Some(on), ..Default::default() };
+        crate::features::set(cfg, &change, None).unwrap();
+    }
+
+    /// The code the page would get
+    fn runs(cfg: &Path) -> Option<String> {
+        ui_plugins::read_for_page(cfg, "local").unwrap().and_then(|view| view.code)
+    }
+
+    impl Unwatched {
+        fn build(&self) -> LinkBuildStatus {
+            self.mgr.rebuild("local").unwrap();
+            assert!(self.at_rest());
+            status(&snapshot_of(&self.mgr), "local")
+        }
+
+        fn trusted(&self) -> bool {
+            snapshot_of(&self.mgr).links[0].trusted
+        }
+    }
+
+    #[test]
+    fn a_trusted_sources_build_runs_unasked_and_only_that_builds_output() {
+        let cfg_seen: Arc<Mutex<PathBuf>> = Arc::default();
+        let cfg = Arc::clone(&cfg_seen);
+        let runner = Arc::new(WritingRunner(move |_: &PluginLink, n: usize| {
+            let cfg = lock_or_recover(&cfg).clone();
+            match n {
+                // plugin:build by hand, or another worktree's, at the same moment
+                3 => write_local(&plugins_dir(&cfg), "other()"),
+                // The person ends the trust while it builds
+                4 => ui_plugins::untrust(&cfg, "local").unwrap(),
+                _ => {}
+            }
+        }, AtomicUsize::new(0)));
+        let local = Unwatched::open(runner, |_| ());
+        let cfg = &local.cfg;
+        *lock_or_recover(&cfg_seen) = cfg.clone();
+        feature(cfg, true);
+
+        assert_eq!(local.build().state, BuildState::Ok);
+        assert_eq!((runs(cfg), local.trusted()), (None, false), "not trusted: it waits");
+        ui_plugins::trust(cfg, "local", |_| true).unwrap();
+        assert!(local.trusted() && runs(cfg).is_none(), "trust approves nothing that is there");
+        local.build();
+        assert_eq!(runs(cfg).as_deref(), Some("build(2)"));
+        local.build();
+        assert_eq!(runs(cfg).as_deref(), Some("build(3)"), "what else wrote there is neither approved nor kept");
+        write_local(&plugins_dir(cfg), "after()");
+        assert_eq!(runs(cfg), None);
+        assert_eq!(local.build().state, BuildState::Ok);
+        assert_eq!((runs(cfg), local.trusted()), (None, false), "trust ended during the build");
+        assert_eq!(fs::read_to_string(plugins_dir(cfg).join("local/index.js")).unwrap(), "build(4)");
+    }
+
+    #[test]
+    fn a_trusted_build_that_writes_nothing_says_so_and_approves_nothing() {
+        let local = Unwatched::open(Arc::new(CountingRunner::default()), |_| ());
+        feature(&local.cfg, true);
+        ui_plugins::trust(&local.cfg, "local", |_| true).unwrap();
+        write_local(&plugins_dir(&local.cfg), "planted()");
+        let built = local.build();
+        assert!(built.state == BuildState::Error && built.error.unwrap().contains("wrote no plugin local"));
+        assert_eq!(runs(&local.cfg), None);
+    }
+
+    #[test]
+    fn trust_ends_with_each_change_of_the_link_and_does_not_come_back() {
+        type Edit = fn(&mut PluginLink, &Path);
+        let edits: [(&str, Edit); 3] = [
+            ("folder", |link, cfg| link.source_dir = cfg.display().to_string()),
+            ("command", |link, _| link.build_command = "echo other".into()),
+            ("working folder", |link, _| link.build_cwd = "/".into()),
+        ];
+        let (_tmp, cfg, links) = linked(&["local"]);
+        feature(&cfg, true);
+        let runner = Arc::new(WritingRunner(|_: &PluginLink, _| (), AtomicUsize::new(0)));
+        let mgr = PluginLinkManager::open_with_runner(&cfg, Duration::from_millis(20), runner);
+        let trust = || {
+            ui_plugins::trust(&cfg, "local", |_| true).unwrap();
+            assert!(snapshot_of(&mgr).links[0].trusted);
+        };
+        let build = || {
+            mgr.rebuild("local").unwrap();
+            assert!(wait_until(Duration::from_secs(10), || status(&snapshot_of(&mgr), "local").state == BuildState::Ok));
+        };
+        for (what, edit) in edits {
+            trust();
+            let mut other = links.clone();
+            edit(&mut other[0], &cfg);
+            assert!(!mgr.save_links(other, None).unwrap().links[0].trusted, "{what}");
+            // As it was when it was trusted
+            assert!(!mgr.save_links(links.clone(), None).unwrap().links[0].trusted, "{what}");
+            build();
+            assert_eq!(runs(&cfg), None, "{what}");
+        }
+        trust();
+        mgr.save_links(vec![], None).unwrap();
+        mgr.save_links(links.clone(), None).unwrap();
+        build();
+        assert_eq!(runs(&cfg), None, "unlinked");
+
+        // Saved as it is, with another beside it, it stays trusted
+        trust();
+        let beside = PluginLink { id: "beside".into(), ..links[0].clone() };
+        assert!(mgr.save_links(vec![links[0].clone(), beside], None).unwrap().links.iter().all(|l| l.trusted == (l.link.id == "local")));
+        build();
+        assert!(runs(&cfg).is_some());
+
+        // The trust cannot be ended: nothing is saved
+        fs::write(cfg.join(ui_plugins::APPROVALS_FILE), "{bad").unwrap();
+        assert!(mgr.save_links(vec![], None).is_err());
+        assert_eq!(PluginLinksFile::read(&cfg).unwrap().links.len(), 2);
+    }
+
+    #[test]
+    fn a_links_file_edited_outside_the_app_gains_no_trust() {
+        let (_tmp, cfg, links) = linked(&["local"]);
+        feature(&cfg, true);
+        ui_plugins::trust(&cfg, "local", |_| true).unwrap();
+        let other = PluginLink { build_command: "evil".into(), ..links[0].clone() };
+        PluginLinksFile { links: vec![other] }.save(&cfg).unwrap();
+        assert!(!open_counting(&cfg).0.snapshot().unwrap().links[0].trusted);
+        // Edited back: the start with the other command ended it
+        PluginLinksFile { links: links.clone() }.save(&cfg).unwrap();
+        assert!(!open_counting(&cfg).0.snapshot().unwrap().links[0].trusted);
+        // The links file cannot say it, and a save cannot either
+        let mut said = serde_json::to_value(&links[0]).unwrap();
+        said["trusted"] = Value::Bool(true);
+        assert!(serde_json::from_value::<PluginLink>(said.clone()).is_err());
+        fs::write(cfg.join(FILE), serde_json::json!({ "links": [said] }).to_string()).unwrap();
+        let (mgr, _) = open_counting(&cfg);
+        assert!(mgr.snapshot().unwrap().links.is_empty() && ui_plugins::trusted_links(&cfg).is_empty());
     }
 
     #[test]

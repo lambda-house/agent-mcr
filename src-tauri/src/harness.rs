@@ -10799,7 +10799,7 @@ impl Harness {
                 json!({ "guide": guide_answer(topic, role.as_deref())? })
             }
             // Read with the store unlocked: it asks the file system
-            "ui_plugins" => crate::ui_plugins::for_agents(&self.dir, now_ms()),
+            "ui_plugins" => crate::ui_plugins::for_agents(&self.dir, now_ms(), &self.plugin_links.last_known().links),
             "link_work" | "unlink_work" | "list_work" => {
                 let list = name == "list_work";
                 let fields = args.as_object().ok_or("Expected an object")?;
@@ -15641,8 +15641,18 @@ mod tests {
         assert!(h.tool("plugin_links_rebuild", &json!({"id": "demo-plugin"})).is_err());
         for catalog in [agent_tools(), supervisor_tools()] {
             let tools = catalog["tools"].as_array().unwrap();
-            assert!(!tools.iter().any(|t| t["name"].as_str().is_some_and(|n| n.starts_with("plugin_links"))));
+            assert!(!tools.iter().any(|t| t["name"].as_str().is_some_and(|n| n.starts_with("plugin_links") || n.contains("trust"))));
         }
+        // Nor can the app's own requests to the service make a source trusted (MCR-685): only the window's native dialog does
+        for op in ["ui_plugin_trust", "plugin_links_trust"] {
+            assert!(h.control(&json!({"op": op, "id": "demo-plugin", "on": true})).is_err());
+        }
+        for key in ["trusted", "trustedSource"] {
+            let mut link = links[0].clone();
+            link[key] = json!(true);
+            assert!(h.control(&json!({"op": "plugin_links", "links": [link]})).is_err());
+        }
+        assert!(h.control(&json!({"op": "plugin_links"})).unwrap()["links"][0]["trusted"].is_null());
 
         // Invalid file on disk reports error via snapshot on fresh Harness::open
         std::fs::write(dir.join(crate::plugin_links::FILE), "{bad").unwrap();

@@ -454,6 +454,22 @@ describe('RuntimePluginManager', () => {
     expect(g.imported).toEqual(['v1', 'v3']);
   });
 
+  it('keeps a trusted source running between two builds, until its approval is revoked', async () => {
+    const [v1, v2, v3] = ['v1', 'v2', 'v3'].map((code) => makeBundle({ code }));
+    const g = gated({ ...v1, trusted: true });
+    await g.mgr.start();
+    // The service approved v2, and v3 is being written before this window looked
+    g.state.view = { ...unapproved(v3, v2.digest), trusted: true };
+    await g.mgr.handleChanged('ext-demo');
+    expect(g.tab()).toBe('v1');
+    g.state.view = { ...v3, trusted: true };
+    await g.mgr.handleChanged('ext-demo');
+    expect(g.tab()).toBe('v3');
+    g.state.view = unapproved(v3);
+    await g.mgr.handleChanged('ext-demo');
+    expect(g.tab()).toBeUndefined();
+  });
+
   it.each([true, false])('unloads a revoked plugin (dev: %s)', async (dev) => {
     const v1 = makeBundle({ code: 'v1', css: '.v1{}', dev });
     const g = gated(v1);
