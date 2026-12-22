@@ -806,9 +806,10 @@ fn poll_and_drain<R1: std::io::Read + std::os::fd::AsRawFd, R2: std::io::Read + 
 
 /// The build's shell runs nothing before a line comes on its input: `spawn`
 /// waits as long as a dead share holds the working folder, and the build may be
-/// cancelled and replaced by then.
+/// cancelled and replaced by then. The same shell runs the command: a second
+/// one costs as long again as the first (17 ms here, far more under load).
 #[cfg(unix)]
-const GATED: &str = "read -r _ || exit 1; exec /bin/sh -c \"$1\" </dev/null";
+const GATED: &str = "read -r _ || exit 1; exec </dev/null; eval \"shift; $1\"";
 
 #[cfg(unix)]
 fn run_shell_command_once(
@@ -3233,6 +3234,22 @@ mod tests {
         drop(stall);
         assert!(orphan_ended(&running.join().unwrap()));
         assert_eq!(*lock_or_recover(&cancel.leader_held), [true, true]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_sees_nothing_of_the_gate_before_it() {
+        let tmp = TempDir::new().unwrap();
+        let link = PluginLink {
+            id: "gated".into(),
+            source_dir: tmp.path().display().to_string(),
+            build_command: "cat; echo \"$0 $#\"; exit 3".into(),
+            build_cwd: tmp.path().display().to_string(),
+        };
+        let env = vec![("PATH".into(), "/usr/bin:/bin".into())];
+        let runner = ShellBuildRunner::with_test_config(Duration::from_secs(10), env);
+        let outcome = runner.run(&link, &tmp.path().join("plugins"), &BuildCancel::new());
+        assert_eq!((outcome.output.as_str(), outcome.error.as_deref()), ("/bin/sh 0", Some("Build failed (exit code 3)")));
     }
 
     #[cfg(unix)]
