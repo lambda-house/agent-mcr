@@ -1530,7 +1530,7 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
             onClick={focusNextWaiting}
           >
             <span className="sg-dot waiting" />
-            <span>{waitingCount} need you</span>
+            <span>{waitingCount} {waitingCount === 1 ? 'needs' : 'need'} you</span>
           </button>
         )}
         <div className="sg-topbar-tools" {...NO_DRAG}>

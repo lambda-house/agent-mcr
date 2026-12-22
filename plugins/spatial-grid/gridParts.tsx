@@ -205,7 +205,7 @@ export function ProjectTile({
         {waiting > 0 ? (
           <span className="hs-state waiting sg-tile-state sg-grid-tile-needs">
             <span className="hs-dot waiting" aria-hidden="true" />
-            {waiting} need you
+            {waiting} {waiting === 1 ? 'needs' : 'need'} you
           </span>
         ) : (
           cost !== null && <span className="sg-grid-tile-cost">${cost.toFixed(2)}</span>

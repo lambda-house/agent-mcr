@@ -253,7 +253,7 @@ describe('SpatialGrid', () => {
     expect(tile.querySelector('.sg-grid-tile-name')?.textContent).toBe('a');
     expect(tile.textContent).toContain('3 agents');
     expect(tile.querySelector('.sg-grid-tile-working')?.textContent).toBe('2 working');
-    expect(tile.querySelector('.sg-grid-tile-needs')?.textContent).toBe('1 need you');
+    expect(tile.querySelector('.sg-grid-tile-needs')?.textContent).toBe('1 needs you');
   });
 
   it('never drags a full card down to one row; a short card dragged down becomes full', async () => {

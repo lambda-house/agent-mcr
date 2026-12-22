@@ -805,7 +805,7 @@ describe('Spatial Grid Mode plugin', () => {
     await flush();
 
     const button = host.querySelector<HTMLButtonElement>('.sg-attention-btn')!;
-    expect(button.textContent).toContain('1 need you');
+    expect(button.textContent).toContain('1 needs you');
     await clickButton('.sg-attention-btn');
 
     const panel = expanded()!;
@@ -815,7 +815,7 @@ describe('Spatial Grid Mode plugin', () => {
     expect(host.querySelectorAll('.sg-window')).toHaveLength(0);
     // Opened is not answered: the live prompt keeps it in "need you", and nothing was acknowledged
     expect(harnessApi.ack).not.toHaveBeenCalled();
-    expect(host.querySelector('.sg-attention-btn')?.textContent).toContain('1 need you');
+    expect(host.querySelector('.sg-attention-btn')?.textContent).toContain('1 needs you');
     expect(panel.querySelector('button[aria-label="Mark seen"]')).toBeNull();
 
     // A second press while it is open stays on the one asking agent, still as the panel

@@ -2769,7 +2769,7 @@ ul.sg-grid-actions li {
   z-index: 2;
   display: flex;
   align-items: center;
-  justify-content: center;
+  justify-content: flex-end;
   gap: 8px;
   opacity: 0;
   pointer-events: none;
