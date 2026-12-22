@@ -11,7 +11,7 @@ import {
   CommandItemText,
   CommandList,
 } from '@ui-sdk/react/command';
-import { AgentMark, harnessApi, journal, usePluginState } from '@agent-mcr/host';
+import { AgentMark, harnessApi, journal, usePluginState, type Hosted } from '@agent-mcr/host';
 import { recentActions } from './activity';
 import { asksOperator } from './liveRow';
 import {
@@ -413,29 +413,38 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
 
   /* ---- what working agents are doing: their latest tool calls, from the session index ---- */
 
-  const [actions, setActions] = useState<Record<string, string[]>>({});
-  // Working agents whose transcript the index knows: id, provider and conversation id
+  // Each with the end of the turn before it: once that moves, a new turn runs and they no longer show
+  const [actions, setActions] = useState<Record<string, { after: number; lines: string[] }>>({});
+  // When each agent's last turn ended: its last words, or the last time it was seen idle, as an
+  // interrupted turn leaves no words
+  const idleSince = useRef<Record<string, number>>({});
+  for (const { hosted: h } of sessions) if (h.harness?.state === 'idle') idleSince.current[h.id] = h.harness.since;
+  const turnEnd = (h: Hosted) => Math.max(idleSince.current[h.id] ?? 0, h.harness?.lastMessageAt ?? 0);
+  // Working agents whose transcript the index knows: id, provider, conversation id and that end
   const watched = sessions
     .flatMap((s) => {
       const t = s.hosted.harness;
       const provider = t?.profile || s.hosted.meta.profile || '';
       return t?.state === 'working' && t.agentSession && (provider === 'claude' || provider === 'codex')
-        ? [`${s.hosted.id}|${provider}|${t.agentSession}`]
+        ? [`${s.hosted.id}|${provider}|${t.agentSession}|${turnEnd(s.hosted)}`]
         : [];
     })
     .join('\n');
   useEffect(() => {
     if (!watched) return;
-    const targets = watched.split('\n').map((line) => line.split('|') as [string, string, string]);
+    const targets = watched.split('\n').map((line) => line.split('|'));
     let alive = true;
     const poll = async () => {
       // Only with session access on, as the rest of the app reads transcripts
       if (document.hidden || !journal.store.getState().enabled) return;
-      for (const [id, provider, conversation] of targets) {
+      for (const [id, provider, conversation, end] of targets) {
+        const after = Number(end);
         try {
-          const lines = recentActions((await journal.host.detail(provider, conversation)).events ?? []);
+          const lines = recentActions((await journal.host.detail(provider, conversation)).events ?? [], undefined, after);
           if (!alive) return;
-          setActions((prev) => (prev[id]?.join('\n') === lines.join('\n') ? prev : { ...prev, [id]: lines }));
+          setActions((prev) =>
+            prev[id]?.after === after && prev[id].lines.join('\n') === lines.join('\n') ? prev : { ...prev, [id]: { after, lines } },
+          );
         } catch {
           /* no record of that conversation yet: the card shows what the agent says it is doing */
         }
@@ -1098,7 +1107,7 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
               onHover={(id) => setHovered((cur) => (id ?? (cur === o.id ? null : cur)))}
               onOpen={onOpen}
               onMeasure={onMeasure}
-              actions={actions[o.id]}
+              actions={actions[o.id]?.after === turnEnd(s.hosted) ? actions[o.id].lines : undefined}
               maxRows={layout.cards[o.id]?.maxRows}
               onPeek={onPeek}
               peeking={peek?.id === o.id}

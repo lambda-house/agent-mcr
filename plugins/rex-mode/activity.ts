@@ -40,10 +40,18 @@ export function describeAction(e: Pick<SessionEvent, 'kind' | 'text' | 'tool'>):
   return oneLine(what ? `${name} ${what}` : name);
 }
 
-/** The latest actions of a transcript, newest first. */
-export function recentActions(events: Array<Pick<SessionEvent, 'kind' | 'text' | 'tool'>>, count = RECENT_ACTIONS): string[] {
+/**
+ * The latest actions of the turn that runs now, newest first: those since the newest user message. The
+ * index can lag behind that message, so nothing up to `after`, when the last turn ended (ms), counts either.
+ */
+export function recentActions(
+  events: Array<Pick<SessionEvent, 'kind' | 'text' | 'tool'> & { at?: string }>,
+  count = RECENT_ACTIONS,
+  after = 0,
+): string[] {
   const out: string[] = [];
   for (let i = events.length - 1; i >= 0 && out.length < count; i -= 1) {
+    if (events[i].kind === 'user' || Date.parse(events[i].at ?? '') <= after) break;
     const line = describeAction(events[i]);
     if (line) out.push(line);
   }

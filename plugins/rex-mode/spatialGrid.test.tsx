@@ -2,7 +2,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { harnessApi, type Hosted } from '@agent-mcr/host';
+import { harnessApi, journal, type Hosted } from '@agent-mcr/host';
 import SpatialGrid, { type GridSession } from './SpatialGrid';
 import { GRID } from './gridGeometry';
 import { clearPluginState } from '../../src/plugins/pluginState';
@@ -105,6 +105,58 @@ describe('SpatialGrid', () => {
     const busy = { ...ex, hosted: { ...ex.hosted, openTasks: 1 } as Hosted };
     await act(async () => root.render(<SpatialGrid sessions={[sup, busy]} onOpen={() => {}} />));
     expect(host.querySelector('.rex-grid-pill.task')?.textContent).toContain('task');
+  });
+
+  describe('latest actions of a working agent', () => {
+    const T0 = Date.parse('2026-12-22T10:00:00Z');
+    const event = (kind: string, after: number, command = '') => ({
+      seq: after, at: new Date(T0 + after).toISOString(), kind, tool: command ? 'Bash' : null, text: command ? JSON.stringify({ command }) : 'words',
+    });
+    let events: ReturnType<typeof event>[];
+    const show = async (state: string, since: number, lastMessageAt?: number) => {
+      const s = session('ag', '/w/turn', 'Agent', { state });
+      Object.assign(s.hosted.harness!, { agentSession: 'conv', since: T0 + since, ...(lastMessageAt && { lastMessage: 'Done', lastMessageAt: T0 + lastMessageAt }) });
+      await act(async () => root.render(<SpatialGrid sessions={[s]} onOpen={() => {}} />));
+      return [...host.querySelectorAll('.rex-grid-actions li')].map((li) => li.textContent);
+    };
+    beforeEach(() => {
+      localStorage.clear();
+      clearPluginState('rex-mode');
+      journal.store.getState().setEnabled(true);
+      events = [event('user', 0), event('tool', 1_000, 'git push origin main')];
+      vi.spyOn(journal.host, 'detail').mockImplementation(async () => ({ events }) as never);
+    });
+    afterEach(() => journal.store.getState().setEnabled(false));
+
+    it.each([
+      ['ended with words', 2_000],
+      ['was interrupted', undefined],
+    ])('go when a turn starts after one that %s, though the index still ends in that one', async (_, lastMessageAt) => {
+      expect(await show('working', 0)).toEqual(['Bash git push origin main']);
+      expect(await show('idle', 2_000, lastMessageAt)).toEqual([]);
+      expect(await show('working', 60_000, lastMessageAt)).toEqual([]);
+      expect(host.querySelector('.rex-grid-status')?.textContent).toBe('No status yet');
+
+      // The index has read on
+      events = [...events, event('user', 60_000), event('tool', 61_000, 'npm test')];
+      await show('idle', 70_000, 70_000);
+      events = [...events, event('user', 80_000), event('tool', 81_000, 'ls')];
+      expect(await show('working', 80_000, 70_000)).toEqual(['Bash ls']);
+    });
+
+    it('go at once, before the transcript is read again', async () => {
+      expect(await show('working', 0)).toHaveLength(1);
+      vi.mocked(journal.host.detail).mockReturnValue(new Promise(() => {}));
+      // The idle time between was too short to be seen
+      expect(await show('working', 3_000, 2_000)).toEqual([]);
+    });
+
+    it('stay when the same turn goes on after a permission prompt', async () => {
+      expect(await show('working', 0)).toHaveLength(1);
+      await show('waiting', 1_500);
+      vi.mocked(journal.host.detail).mockReturnValue(new Promise(() => {}));
+      expect(await show('working', 5_000)).toEqual(['Bash git push origin main']);
+    });
   });
 
   it('keeps card places, sizes and the pan across a restart of the app, and a restarted session keeps its card', async () => {

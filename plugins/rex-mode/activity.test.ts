@@ -19,4 +19,18 @@ describe('agent actions from its transcript', () => {
     const events = [tool('Read', { file_path: '/a.ts' }), { kind: 'result', tool: null, text: '' }, tool('Edit', { file_path: '/b.ts' }), tool('Bash', { command: 'npm test' })];
     expect(recentActions(events, 2)).toEqual(['Bash npm test', 'Edit b.ts']);
   });
+
+  it('keeps to the turn that runs now: nothing from before the newest user message', () => {
+    const push = tool('Bash', { command: 'git push origin main' });
+    const user = { kind: 'user', tool: null, text: 'Now the docs' };
+    expect(recentActions([push, user])).toEqual([]);
+    expect(recentActions([push, user, { kind: 'assistant', tool: null, text: 'Reading' }, tool('Read', { file_path: '/a.md' })])).toEqual(['Read a.md']);
+  });
+
+  it('leaves out what is not newer than the end of the last turn, while the index has no new message yet', () => {
+    const at = (iso: string, command: string) => ({ ...tool('Bash', { command }), at: iso });
+    const events = [at('2026-12-22T10:00:00Z', 'old'), at('2026-12-22T10:00:09Z', 'new')];
+    expect(recentActions(events, 4, Date.parse('2026-12-22T10:00:05Z'))).toEqual(['Bash new']);
+    expect(recentActions(events, 4, Date.parse('2026-12-22T10:00:10Z'))).toEqual([]);
+  });
 });
