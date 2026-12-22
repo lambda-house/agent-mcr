@@ -183,6 +183,11 @@ pub struct BuildCancel {
     cancelled: AtomicBool,
     #[cfg(test)]
     tree_terminations: std::sync::atomic::AtomicUsize,
+    /// For each signal to a group: whether its leader was still unreaped.
+    #[cfg(all(unix, test))]
+    leader_held: Mutex<Vec<bool>>,
+    /// Set only while the leader is not reaped: until then no other process
+    /// can get its pid. Signals go out under this lock, so none is late.
     #[cfg(unix)]
     pgid: Mutex<Option<libc::pid_t>>,
     #[cfg(windows)]
@@ -213,6 +218,7 @@ impl BuildCancel {
         }
     }
 
+    /// Before the leader is reaped, never after.
     #[cfg(unix)]
     pub fn clear_pgid(&self) {
         let mut guard = lock_or_recover(&self.pgid);
@@ -240,7 +246,10 @@ impl BuildCancel {
         self.tree_terminations.fetch_add(1, Ordering::SeqCst);
         #[cfg(unix)]
         if let Some(pgid) = *lock_or_recover(&self.pgid) {
-            // SAFETY: `pgid` is cleared before `wait()` reaps the leader, so this group still exists or is a zombie awaiting our own wait.
+            #[cfg(test)]
+            // SAFETY: signal 0 only asks; it finds a zombie, and no process that was reaped.
+            lock_or_recover(&self.leader_held).push(unsafe { libc::kill(pgid, 0) } == 0);
+            // SAFETY: `pgid` is cleared, under this lock, before the leader is reaped: running or a zombie, it still holds the id.
             unsafe { libc::killpg(pgid, libc::SIGKILL) };
         }
         #[cfg(windows)]
@@ -749,8 +758,7 @@ fn run_shell_command_once(
 
         if cancel.is_cancelled() {
             cancelled = true;
-            // SAFETY: `pid` is our own process group leader, not yet reaped.
-            unsafe { libc::killpg(pid, libc::SIGKILL) };
+            cancel.terminate_tree();
             cancel.clear_pgid();
             let _ = child.wait();
             break;
@@ -758,8 +766,7 @@ fn run_shell_command_once(
 
         if started.elapsed() >= timeout {
             timed_out = true;
-            // SAFETY: `pid` is our own process group leader, not yet reaped.
-            unsafe { libc::killpg(pid, libc::SIGKILL) };
+            cancel.terminate_tree();
             let drain_deadline = Instant::now() + Duration::from_millis(50);
             while (stdout.is_some() || stderr.is_some()) && Instant::now() < drain_deadline {
                 poll_and_drain(&mut stdout, &mut stderr, &mut tail, 10);
@@ -769,27 +776,19 @@ fn run_shell_command_once(
             break;
         }
 
-        match child.try_wait() {
-            Ok(Some(s)) => {
-                status = Some(s);
-                // Kill any backgrounded/orphan descendants that might still hold stdout/stderr open.
-                // SAFETY: `pid` is our process group id; killing remaining members closes orphan pipe ends.
-                unsafe { libc::killpg(pid, libc::SIGKILL) };
-                cancel.clear_pgid();
-                let drain_deadline = Instant::now() + Duration::from_millis(100);
-                while (stdout.is_some() || stderr.is_some()) && Instant::now() < drain_deadline {
-                    poll_and_drain(&mut stdout, &mut stderr, &mut tail, 10);
-                }
-                break;
+        if crate::bounded::leader_ended(pid) {
+            #[cfg(test)]
+            stall::pass(&link.build_cwd, stall::Step::Ended);
+            // Kill any backgrounded/orphan descendants that might still hold stdout/stderr open,
+            // and only then reap the leader: its zombie keeps the group's id from being reused.
+            cancel.terminate_tree();
+            cancel.clear_pgid();
+            let drain_deadline = Instant::now() + Duration::from_millis(100);
+            while (stdout.is_some() || stderr.is_some()) && Instant::now() < drain_deadline {
+                poll_and_drain(&mut stdout, &mut stderr, &mut tail, 10);
             }
-            Ok(None) => {}
-            Err(_) => {
-                // SAFETY: `pid` is our process group leader.
-                unsafe { libc::killpg(pid, libc::SIGKILL) };
-                cancel.clear_pgid();
-                let _ = child.wait();
-                break;
-            }
+            status = child.wait().ok();
+            break;
         }
     }
 
@@ -2065,9 +2064,11 @@ pub(crate) mod stall {
     pub(crate) enum Step {
         Check,
         Watch,
+        /// The leader of a build in this working folder ended, and is not reaped.
+        Ended,
     }
 
-    /// By source folder: the step that hangs, and how many threads reached it.
+    /// By folder: the step that hangs, and how many threads reached it.
     static HELD: Mutex<BTreeMap<String, (Step, usize)>> = Mutex::new(BTreeMap::new());
     static CHANGED: Condvar = Condvar::new();
 
@@ -2665,8 +2666,10 @@ mod tests {
             build_cwd: src.display().to_string(),
         };
         mgr.save_links(vec![link], Some("slow")).unwrap();
-        assert!(wait_until(Duration::from_secs(2), || marker.exists()));
-        let pid: libc::pid_t = fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
+        // The shell makes the file before it writes to it
+        let read_pid = || fs::read_to_string(&marker).ok()?.trim().parse::<libc::pid_t>().ok();
+        assert!(wait_until(Duration::from_secs(2), || read_pid().is_some()));
+        let pid = read_pid().unwrap();
 
         let start = Instant::now();
         drop(mgr);
@@ -2677,6 +2680,58 @@ mod tests {
             // SAFETY: kill(..., 0) only probes process existence.
             unsafe { libc::kill(pid, 0) != 0 }
         }));
+    }
+
+    /// Whether the process is gone, or a zombie on its way out.
+    #[cfg(unix)]
+    fn process_ended(pid: libc::pid_t) -> bool {
+        let out = std::process::Command::new("/bin/ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap();
+        let stat = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        stat.is_empty() || stat.starts_with('Z')
+    }
+
+    /// The build is held where its leader has ended and nothing is cleaned up:
+    /// a cancel that comes just then must find the leader unreaped, or the id
+    /// it signals could be another process's.
+    #[cfg(unix)]
+    #[test]
+    fn a_group_is_signalled_only_while_its_leader_is_unreaped() {
+        let tmp = TempDir::new().unwrap();
+        let link = PluginLink {
+            id: "orphan".into(),
+            source_dir: tmp.path().display().to_string(),
+            build_command: "sleep 30 & echo $!".into(),
+            build_cwd: tmp.path().display().to_string(),
+        };
+        let build = |cancel: Arc<BuildCancel>| {
+            let (link, out) = (link.clone(), tmp.path().join("plugins"));
+            let env = vec![("PATH".into(), "/usr/bin:/bin".into())];
+            thread::spawn(move || ShellBuildRunner::with_test_config(Duration::from_secs(10), env).run(&link, &out, &cancel))
+        };
+        let orphan_ended = |outcome: &BuildOutcome| {
+            let orphan: libc::pid_t = outcome.output.trim().parse().unwrap();
+            wait_until(Duration::from_secs(2), || process_ended(orphan))
+        };
+
+        // The leader alone ends: its zombie does not keep the group from being killed
+        let cancel = BuildCancel::new();
+        let outcome = build(Arc::clone(&cancel)).join().unwrap();
+        assert!(outcome.ok && orphan_ended(&outcome), "{outcome:?}");
+        assert_eq!(*lock_or_recover(&cancel.leader_held), [true]);
+        assert!(lock_or_recover(&cancel.pgid).is_none());
+        // It is reaped now: a late cancel signals nothing
+        cancel.cancel();
+        assert_eq!(*lock_or_recover(&cancel.leader_held), [true]);
+
+        let stall = stall::Stall::hold(tmp.path(), stall::Step::Ended);
+        let cancel = BuildCancel::new();
+        let running = build(Arc::clone(&cancel));
+        stall.wait_reached();
+        cancel.cancel();
+        assert_eq!(*lock_or_recover(&cancel.leader_held), [true]);
+        drop(stall);
+        assert!(orphan_ended(&running.join().unwrap()));
+        assert_eq!(*lock_or_recover(&cancel.leader_held), [true, true]);
     }
 
     #[cfg(unix)]
