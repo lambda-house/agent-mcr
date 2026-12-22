@@ -964,12 +964,9 @@
   outline-offset: 1px;
 }
 
-.sg-grid .sg-agent-card.idle:not(:hover):not(:focus-visible) > .sg-agent-card-item {
-  opacity: 0.62;
-}
-
-.sg-grid .sg-agent-card.idle:hover > .sg-agent-card-item {
-  opacity: 0.92;
+/* An idle card's words step back; its badge does not, it has to be read. A finished one keeps its words */
+.sg-grid .sg-agent-card.idle.state-idle:not(:hover):not(:focus-visible) > .sg-agent-card-item > .hs-item-text > * {
+  opacity: 0.72;
 }
 
 /* The row inside the card: the words on the left, the meters in one fixed column on the right */
@@ -989,8 +986,8 @@
 }
 
 .sg-agent-card .hs-meters {
-  --hs-meter-w: 122px;
-  flex: 0 0 122px;
+  --hs-meter-w: 128px;
+  flex: 0 0 128px;
 }
 
 .sg-agent-card .hs-under {
@@ -1746,12 +1743,73 @@
   z-index: 4;
 }
 
-/* State badges on cards and window headers: the coloured dot and the words carry the state, with no
-   filled or coloured badge behind them (owner, 21 Dec) */
+/* State badges on cards and window headers: each state has its own background, so a full grid is read
+   at a glance (the operator, MCR-687; this replaces the no-fill rule of 21 Dec). One width, so badges
+   line up and a card does not shift when its state changes. The words and the dot, tick or icon stay:
+   colour never stands alone. Needs you is the only solid warm one. */
+.sg-shell .hs-state,
 .sg-shell .hs-state:is(.working, .waiting, .done, .failed) {
-  border-color: var(--line);
+  --sg-hue: var(--text-muted);
+  box-sizing: border-box;
+  flex: none;
+  width: 128px;
+  height: 20px;
+  padding: 0 12px;
+  border: 1px solid color-mix(in srgb, var(--sg-hue) 55%, transparent);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--sg-hue) 16%, var(--surface-1));
+  color: var(--text);
+}
+
+.sg-shell .hs-state.working {
+  --sg-hue: var(--accent);
+}
+
+.sg-shell .hs-state.done {
+  --sg-hue: var(--ok);
+}
+
+.sg-shell .hs-state.failed {
+  --sg-hue: var(--danger);
+}
+
+.sg-shell .hs-state.done > svg {
+  color: var(--ok);
+}
+
+/* Quiet ones: no hue, and an idle dot is a hollow ring */
+.sg-shell .hs-state:is(.idle, .running, .starting, .exited, .terminal) {
+  border-color: var(--line-strong);
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.sg-shell .hs-state.idle .hs-dot {
   background: transparent;
-  color: var(--text-muted);
+  box-shadow: inset 0 0 0 1.5px var(--text-muted);
+}
+
+.sg-shell .hs-state.exited {
+  border-style: dashed;
+  background: transparent;
+}
+
+.sg-shell .hs-state.terminal {
+  border-radius: 5px;
+  background: var(--canvas);
+  font-family: var(--font-mono, monospace);
+  font-weight: 500;
+}
+
+.sg-shell .hs-state.waiting {
+  border-color: var(--warn);
+  background: var(--warn);
+  color: var(--canvas);
+}
+
+.sg-shell .hs-state.waiting .hs-dot {
+  background: var(--canvas);
+  box-shadow: none;
 }
 
 .sg-shell .hs-item-text small.hs-needs {
@@ -1761,6 +1819,10 @@
 .sg-shell .hs-state.working .hs-dot,
 .sg-shell .hs-state.working .hs-dot::after {
   background: var(--accent);
+}
+
+.sg-shell .hs-state.working .hs-dot {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 35%, transparent);
 }
 
 /* Project and branch tags give way first when the strip is narrow */
@@ -1891,7 +1953,7 @@
   flex: 1 1 auto;
   min-height: 0;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 122px;
+  grid-template-columns: minmax(0, 1fr) 128px;
   grid-template-rows: auto minmax(1.4em, 1fr);
   grid-auto-rows: max-content;
   align-items: stretch;
@@ -2623,4 +2685,196 @@ ul.sg-grid-actions li {
 
 .sg-grid-tile-head .sg-grid-add + .sg-window-btn {
   margin-left: 0;
+}
+
+/* ------------------------------------------------------------
+   The whole card says its state too, more quietly than its badge: an edge and a tint, never a stripe
+   ------------------------------------------------------------ */
+.sg-grid .sg-grid-card.state-working {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--sg-line-soft));
+  background: color-mix(in srgb, var(--accent) 6%, var(--surface-1));
+}
+
+.sg-grid .sg-grid-card.state-done {
+  border-color: color-mix(in srgb, var(--ok) 45%, var(--sg-line-soft));
+  background: color-mix(in srgb, var(--ok) 6%, var(--surface-1));
+}
+
+/* Needs you is the strongest: a full amber edge, twice as thick without moving what is inside */
+.sg-grid .sg-grid-card.needs-you,
+.sg-grid .sg-grid-card.compact.needs-you {
+  border-color: var(--warn);
+  background: color-mix(in srgb, var(--warn-bg) 75%, var(--surface-1));
+  box-shadow: 0 0 0 1px var(--warn), 0 6px 18px rgba(0, 0, 0, 0.18);
+}
+
+.sg-grid .sg-grid-card:is(.state-working, .state-done):hover {
+  filter: brightness(1.06);
+}
+
+/* A terminal: a screen with a prompt, not an agent's card */
+.sg-grid .sg-grid-card.terminal {
+  border-color: var(--line-strong);
+  border-radius: 6px;
+  background: var(--canvas);
+}
+
+.sg-grid .sg-grid-card.terminal.selected {
+  border-color: var(--accent-line);
+}
+
+.sg-term-top {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  padding: 2px 8px 0 9px;
+}
+
+.sg-term-top > svg {
+  flex: none;
+}
+
+.sg-term-top .hs-state {
+  margin-left: auto;
+}
+
+.sg-term .sg-grid-lead {
+  padding: 4px 9px 0;
+}
+
+.sg-term-screen,
+.terminal .sg-grid-compact-line {
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+/* Close session, on the card: out of sight until the card is pointed at or has the keyboard */
+.sg-card-close {
+  position: absolute;
+  right: 14px;
+  bottom: 4px;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--surface-2);
+  color: var(--text-muted);
+  cursor: pointer;
+  opacity: 0;
+}
+
+.sg-grid-card:hover > .sg-card-close,
+.sg-grid-card:focus-within > .sg-card-close {
+  opacity: 1;
+}
+
+.sg-card-close:hover,
+.sg-card-close:focus-visible {
+  border-color: var(--danger);
+  color: var(--text);
+}
+
+.sg-close-sheet {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  box-sizing: border-box;
+  padding: 6px 12px;
+  border-radius: inherit;
+  background: color-mix(in srgb, var(--surface-1) 96%, transparent);
+  color: var(--text);
+  text-align: center;
+  cursor: default;
+}
+
+.sg-grid-card.compact > .sg-close-sheet {
+  gap: 4px;
+  padding: 2px 8px;
+}
+
+.sg-close-said {
+  max-width: 100%;
+  overflow: hidden;
+  font-size: var(--fs-12);
+  font-weight: 600;
+  line-height: 1.35;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+
+.sg-grid-card.compact .sg-close-said {
+  -webkit-line-clamp: 1;
+}
+
+.sg-close-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.sg-close-actions:empty {
+  display: none;
+}
+
+.sg-close-btn {
+  height: 24px;
+  padding: 0 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--surface-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.sg-close-btn.danger {
+  border-color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 18%, var(--surface-1));
+}
+
+.sg-close-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* A question or a refusal is never faded by the hover focus of another card */
+.sg-grid .sg-grid-card:is(.closing-ask, .closing-stuck, .closing-refused).dimmed {
+  opacity: 1;
+}
+
+/* Gone: the card fades out, and its links with it */
+.sg-grid .sg-grid-card.closing-leaving {
+  opacity: 0;
+  translate: 0 4px;
+  pointer-events: none;
+}
+
+.sg-grid-link {
+  transition: opacity 180ms var(--sg-ease-out);
+}
+
+.sg-grid-link.leaving {
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sg-grid-link {
+    transition: none;
+  }
 }

@@ -61,13 +61,11 @@ import {
   NO_DRAG,
   PLATFORM,
   PanesView,
-  STATE_LABEL,
   SessionProfile,
   TerminalPane,
   agentProfileLabel,
   boardPanes,
   harnessApi,
-  hostedState,
   journal,
   liveSessionLabel,
   needsYou,
@@ -106,8 +104,10 @@ import {
   type CanvasView,
   type CanvasWindow,
 } from './canvasModel';
+import { useCloseSessions } from './closing';
 import { flattenActiveSessions } from './projects';
-import { HeaderFigures, asksOperator, canMarkSeen, sessionMetrics, stateMark } from './liveRow';
+import { HeaderFigures, asksOperator, canMarkSeen, sessionMetrics } from './liveRow';
+import { StateBadge } from './gridParts';
 
 const PINNED_KEY = 'spatial-grid.pinned-folders';
 const PLUGIN_ID = 'spatial-grid';
@@ -596,48 +596,25 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
     }
   }, [expandSession]);
 
-  // Close session, as Live's: hang the session up, and once it has ended remove it (`forget` with
-  // close, which also checks a managed worktree). It used to only hang up, so the agent stayed listed.
-  const closingIds = useRef(new Set<string>());
-  const removeSession = useCallback(
-    async (id: string) => {
-      closingIds.current.delete(id);
+  const [note, setNote] = useState('');
+  const closeSessions = useCloseSessions(hostedById, {
+    refresh: () => void refresh(),
+    onClosed: (id, kept) => {
       setCanvas((prev) => closeWindowsForSession(prev, id));
-      try {
-        await harnessApi.forget(id, true);
-      } catch (e) {
-        setError(errText(e));
-      }
-      void refresh();
+      if (kept) setNote(kept);
     },
-    [refresh, setCanvas],
-  );
-  const closeSession = useCallback(
-    async (h: Hosted) => {
-      if (expandedId === h.id) collapseSession(false);
-      if (h.exit) {
-        await removeSession(h.id);
-        return;
-      }
-      closingIds.current.add(h.id);
-      try {
-        await harnessApi.signal(h.id, 'HUP');
-      } catch (e) {
-        closingIds.current.delete(h.id);
-        setError(errText(e));
-      }
-      void refresh();
-    },
-    [expandedId, collapseSession, removeSession, refresh],
-  );
-  // A session closed here that has now ended is removed
-  useEffect(() => {
-    for (const id of closingIds.current) {
-      const h = hostedById.get(id);
-      if (!h) closingIds.current.delete(id);
-      else if (h.exit) void removeSession(id);
-    }
-  }, [hostedById, removeSession]);
+  });
+  const { closing } = closeSessions;
+  // From a card, the panel, a window or the Control Panel: the card shows the rest, so what covers it goes
+  const closeSession = (id: string) => {
+    const h = hostedById.get(id);
+    if (!h) return;
+    if (expandedId === id) collapseSession(false);
+    setCanvas((prev) => closeWindowsForSession(prev, id));
+    closeSessions.close(h);
+  };
+  const closeRef = useRef(closeSession);
+  closeRef.current = closeSession;
 
   const allowBackground = useCallback(async () => {
     try {
@@ -708,7 +685,10 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
     [expandSession],
   );
 
-  const activeSessions = useMemo(() => flattenActiveSessions(hosted, pinned), [hosted, pinned]);
+  const activeSessions = useMemo(
+    () => flattenActiveSessions(hosted, pinned, new Set(Object.keys(closing))),
+    [hosted, pinned, closing],
+  );
   const flatById = useMemo(
     () => new Map(activeSessions.map((f) => [f.session.id, f])),
     [activeSessions],
@@ -723,12 +703,10 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
     return counts;
   }, [hosted]);
 
-  // The Spatial Grid shows every running agent, named and measured as its Live row is
+  // The Spatial Grid shows every running agent and terminal, named and measured as its Live row is
   const gridSessions = useMemo<GridSession[]>(
     () =>
-      activeSessions
-        .filter((f) => isAgentProfile(f.session))
-        .map(({ session: h, projectRoot, branchTag }) => {
+      activeSessions.map(({ session: h, projectRoot, branchTag }) => {
           const profile = h.harness?.profile || h.meta.profile || '';
           return {
             hosted: h,
@@ -741,13 +719,13 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
         }),
     [activeSessions, status?.home, sessionTitles, indexedByKey],
   );
-  const noAgents = gridSessions.length === 0;
+  const noCards = gridSessions.length === 0;
 
   // Read again when the service is allowed and when the last agent ends: the empty screen starts
   // from what ran last
   useEffect(() => {
-    if (paletteOpen || noAgents || canvas.windows.length === 0) loadResumable();
-  }, [paletteOpen, noAgents, consentNeeded, canvas.windows.length, loadResumable]);
+    if (paletteOpen || noCards || canvas.windows.length === 0) loadResumable();
+  }, [paletteOpen, noCards, consentNeeded, canvas.windows.length, loadResumable]);
 
   // Changes, Profile & Usage and Memory & Documents open beside the agent's window when it is open
   const openView = useCallback(
@@ -899,6 +877,16 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
       icon: <Radar size={13} />,
       run: () => void openSupervisor(),
     });
+
+    for (const { session: h } of active) {
+      items.push({
+        id: `end:${h.id}`,
+        group: 'Close Session',
+        label: `Close session ${liveSessionLabel(h, sessionTitles)}`,
+        icon: <PowerOff size={13} />,
+        run: () => closeRef.current(h.id),
+      });
+    }
 
     // 6. Open windows, to close from here
     const label = (id: string) => {
@@ -1280,9 +1268,7 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
         };
       }
       const label = liveSessionLabel(h, sessionTitles);
-      const state = hostedState(h);
       const now = Date.now();
-      const mark = stateMark(h, now);
       const profile = h.harness?.profile || h.meta.profile || '';
       const indexed = h.harness?.agentSession ? indexedByKey.get(`${profile}:${h.harness.agentSession}`) : undefined;
       const executors = executorCounts.get(h.id) ?? 0;
@@ -1327,14 +1313,7 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
                 {flat.branchTag}
               </span>
             )}
-            <span className={`hs-state ${mark.kind} sg-window-state`}>
-              {mark.kind === 'done' ? (
-                <Check size={10} strokeWidth={3} aria-label={STATE_LABEL[state]} />
-              ) : (
-                <span className={`hs-dot ${state}`} aria-label={STATE_LABEL[state]} />
-              )}
-              <span className="hs-state-text">{mark.label}</span>
-            </span>
+            <StateBadge h={h} now={now} className="sg-window-state" />
             <HeaderFigures m={sessionMetrics(h, indexed, now)} />
           </>
         ),
@@ -1392,7 +1371,7 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
               title="Close session: ends it and removes the agent"
               onClick={(e) => {
                 e.stopPropagation();
-                void closeSession(h);
+                closeRef.current(h.id);
               }}
             >
               <PowerOff size={12} />
@@ -1422,7 +1401,7 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
   // session list and the past sessions have both answered
   const nothingPinned = pinned.length === 0;
   const emptyKnown = consentAsked || (statusAsked && !status) || (live !== null && (!nothingPinned || resumableRead !== null));
-  const emptyState = noAgents && emptyKnown && (
+  const emptyState = noCards && emptyKnown && (
     <EmptyGrid
       chosen={startFolder}
       pinned={pinned}
@@ -1460,6 +1439,13 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
         base={
           <SpatialGrid
             sessions={gridSessions}
+            closing={closing}
+            closeActions={{
+              close: (id) => closeRef.current(id),
+              confirm: closeSessions.confirm,
+              seenAndClose: closeSessions.seenAndClose,
+              cancel: closeSessions.cancel,
+            }}
             onOpen={expandSession}
             onNewAgent={(folder) => {
               setNewStep({ folder });
@@ -1489,15 +1475,9 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
               <div className="sg-window-strip sg-expand-strip">
                 <span className="sg-window-title">{chrome.heading}</span>
                 <span className="sg-window-actions">
-                  {/* Its views show inside the panel; Stop acts on the canvas, and the panel steps aside for it */}
-                  <span
-                    className="sg-window-actions"
-                    onClickCapture={(e) => {
-                      if (!(e.target as Element).closest('[data-side]')) collapseSession(false);
-                    }}
-                  >
-                    {chrome.actions}
-                  </span>
+                  {/* Its views show inside the panel. Nothing here may collapse it from a capture handler: the
+                      panel would be gone before the button's own click, which then never ran */}
+                  {chrome.actions}
                   {canMarkSeen(expandedHosted) && (
                     <button
                       type="button"
@@ -1577,8 +1557,16 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
         </div>
       </header>
 
-      {(error || (consentNeeded && gridSessions.length > 0)) && (
+      {(error || note || (consentNeeded && gridSessions.length > 0)) && (
         <div className="sg-notices">
+          {note && (
+            <div className="sg-consent" role="status">
+              <span>{note}</span>
+              <Button size="sm" onClick={() => setNote('')}>
+                Dismiss
+              </Button>
+            </div>
+          )}
           {error && (
             <div className="sg-error" role="alert">
               {error}

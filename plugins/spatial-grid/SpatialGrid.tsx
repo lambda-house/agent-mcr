@@ -73,9 +73,11 @@ import {
   SHOWN_MS,
   SelectionBar,
   TRAVEL_MS,
+  type CloseActions,
   type FlyingMessage,
   type GridSession,
 } from './gridParts';
+import type { Closing } from './closing';
 
 export type { GridSession } from './gridParts';
 
@@ -194,13 +196,16 @@ export interface SpatialGridProps {
   onOpen: (id: string) => void;
   /** + Agent on a group: start a new agent in that project */
   onNewAgent?: (project: string) => void;
+  /** Sessions being closed, and what their cards can do about it */
+  closing?: Record<string, Closing>;
+  closeActions?: CloseActions;
 }
 
 /**
  * Agents as cards on a grid, grouped in project frames, with links between supervisors and their
  * executors and between sessions that talk, and what passes between them drawn along those links.
  */
-export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGridProps) {
+export default function SpatialGrid({ sessions, onOpen, onNewAgent, closing, closeActions }: SpatialGridProps) {
   const reducedMotion = useReducedMotion();
   const rootRef = useRef<HTMLDivElement>(null);
   const patternId = `sg-grid-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
@@ -844,6 +849,23 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
   };
 
   const waiting = sessions.filter((s) => asksOperator(s.hosted));
+  const leaving = useMemo(
+    () => new Set(Object.entries(closing ?? {}).flatMap(([id, c]) => (c.step === 'leaving' ? [id] : []))),
+    [closing],
+  );
+  // A question asked from elsewhere (the Control Panel) must be seen: its card comes into view
+  const asked = Object.entries(closing ?? {}).find(([, c]) => c.step === 'ask')?.[0];
+  useEffect(() => {
+    if (!asked) return;
+    const { byId: all, layout: l, pan: p, view: v, obstacles: obs } = live.current;
+    const card = obs.find((o) => o.id === asked);
+    const r = card && gridToPx(card);
+    const shown = r && r.left + p.x >= 0 && r.top + p.y >= 0 && r.left + r.width + p.x <= v.w && r.top + r.height + p.y <= v.h;
+    const s = all.get(asked);
+    // focusSession also opens a folded project
+    if (s && (!shown || l.projects[s.project]?.collapsed)) focusSession(asked);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [asked]);
 
   /* ---- background: marquee selection or panning ---- */
 
@@ -1042,7 +1064,7 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
           />
         )}
 
-        <LinksLayer links={edges} routes={routes} highlighted={highlighted} />
+        <LinksLayer links={edges} routes={routes} highlighted={highlighted} leaving={leaving} />
 
         {interaction && 'preview' in interaction &&
           interaction.preview.map((r) => {
@@ -1111,6 +1133,8 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
               maxRows={layout.cards[o.id]?.maxRows}
               onPeek={onPeek}
               peeking={peek?.id === o.id}
+              closing={closing?.[o.id]}
+              close={closeActions}
             />
           );
         })}

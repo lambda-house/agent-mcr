@@ -79,8 +79,9 @@ function statePriority(h: Hosted): number {
  * waiting -> working -> idle -> shell terminals.
  * Worktrees and subfolders resolve to their parent `projectRoot` with a `branchTag`.
  */
-export function flattenActiveSessions(hosted: Hosted[], pinned: string[]): FlatSession[] {
-  const visible = hosted.filter((h) => !h.meta.install && !h.exit);
+export function flattenActiveSessions(hosted: Hosted[], pinned: string[], keep?: ReadonlySet<string>): FlatSession[] {
+  // `keep`: ended sessions whose close has not finished stay until it has
+  const visible = hosted.filter((h) => !h.meta.install && (!h.exit || !!keep?.has(h.id)));
   const supervisorFolders = sectionFolders(visible);
 
   const rootSet = new Set<string>(pinned);

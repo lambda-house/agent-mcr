@@ -1,11 +1,12 @@
 import { useLayoutEffect, useRef, type default as React } from 'react';
-import { BookOpen, Check, Copy, CornerDownRight, Plus, ExternalLink, Folder, GitBranch, Maximize2, Minimize2, Network, SquareArrowOutUpRight, X } from 'lucide-react';
+import { BookOpen, Check, Copy, CornerDownRight, Plus, ExternalLink, Folder, GitBranch, Maximize2, Minimize2, Network, PowerOff, SquareArrowOutUpRight, SquareTerminal, X } from 'lucide-react';
 import { Markdown } from './markdown';
 import { AgentMark, STATE_LABEL, hostedState, sessionSummary, type Hosted } from '@agent-mcr/host';
 import type { Session } from '@lambda-house/journal';
 import { CardMetrics, GridHostedRow, RunningCounts, RunningLists, ShortFigures, asksOperator, rowIdle, runningOf, sessionMetrics, stateMark } from './liveRow';
 import { samplePolyline, type Point, type PxRect, type RoutedEdge } from './gridGeometry';
 import { MIN_FULL_ROWS, type LinkKind, type MessageKind } from './gridModel';
+import type { Closing } from './closing';
 
 /** A session as the grid shows it: its live record and how the rest of spatial-grid names it. */
 export interface GridSession {
@@ -88,6 +89,27 @@ export function ProjectFrame({
   );
 }
 
+export const isTerminal = (h: Hosted) => (h.harness?.profile || h.meta.profile || 'shell') === 'shell';
+
+/** A card's or a window's state. A terminal has no agent state: it says what it is, not working or idle. */
+export function StateBadge({ h, now, className }: { h: Hosted; now: number; className?: string }) {
+  const state = hostedState(h);
+  const terminal = isTerminal(h) && !h.exit;
+  const mark = terminal ? { kind: 'terminal', label: 'Terminal' } : stateMark(h, now);
+  return (
+    <span className={`hs-state ${mark.kind}${className ? ` ${className}` : ''}`}>
+      {terminal ? (
+        <SquareTerminal size={11} aria-hidden="true" />
+      ) : mark.kind === 'done' ? (
+        <Check size={10} strokeWidth={3} aria-label={STATE_LABEL[state]} />
+      ) : (
+        <span className={`hs-dot ${state}`} aria-label={STATE_LABEL[state]} />
+      )}
+      <span className="hs-state-text">{mark.label}</span>
+    </span>
+  );
+}
+
 /** + Agent on a group: a new agent in that project */
 function AddAgentButton({ name, onAdd }: { name: string; onAdd: () => void }) {
   return (
@@ -131,6 +153,8 @@ export function ProjectTile({
   onExpand: () => void;
 }) {
   const waiting = members.filter((m) => asksOperator(m.hosted)).length;
+  const terminals = members.filter((m) => isTerminal(m.hosted)).length;
+  const agents = members.length - terminals;
   const working = members.filter((m) => hostedState(m.hosted) === 'working').length;
   const now = Date.now();
   const costs = members.map((m) => sessionMetrics(m.hosted, m.indexed, now).cost);
@@ -165,7 +189,9 @@ export function ProjectTile({
           ))}
         </span>
         <span>
-          {members.length} agent{members.length === 1 ? '' : 's'}
+          {[agents && `${agents} agent${agents === 1 ? '' : 's'}`, terminals && `${terminals} terminal${terminals === 1 ? '' : 's'}`]
+            .filter(Boolean)
+            .join(' · ')}
         </span>
         {working > 0 && (
           <span className="sg-grid-tile-working">
@@ -191,8 +217,11 @@ export function LinksLayer({
   links,
   routes,
   highlighted,
+  leaving,
 }: {
-  links: Array<{ id: string; kind: LinkKind }>;
+  /** Cards on their way out: their links go with them */
+  leaving?: ReadonlySet<string>;
+  links: Array<{ id: string; kind: LinkKind; from: string; to: string }>;
   routes: Record<string, RoutedEdge>;
   highlighted: ReadonlySet<string> | null;
 }) {
@@ -201,7 +230,7 @@ export function LinksLayer({
       {links.map((link) => {
         const r = routes[link.id];
         if (!r) return null;
-        const state = highlighted ? (highlighted.has(link.id) ? ' hi' : ' dim') : '';
+        const state = leaving?.has(link.from) || leaving?.has(link.to) ? ' leaving' : highlighted ? (highlighted.has(link.id) ? ' hi' : ' dim') : '';
         return (
           <g key={link.id} className={`sg-grid-link ${link.kind}${state}`}>
             <path d={r.d} />
@@ -283,6 +312,83 @@ export interface GridCardProps {
   onPeek?: (id: string) => void;
   /** Its result card is open */
   peeking?: boolean;
+  /** Where its close stands, while it is being closed */
+  closing?: Closing;
+  close?: CloseActions;
+}
+
+/** What a card can do about closing its session */
+export interface CloseActions {
+  close: (id: string) => void;
+  confirm: (id: string, force?: boolean) => void;
+  seenAndClose: (id: string) => void;
+  cancel: (id: string) => void;
+}
+
+/** The question, the wait or the refusal of a close, over the card it is about. */
+function CloseSheet({ s, closing, actions }: { s: GridSession; closing: Closing; actions: CloseActions }) {
+  const id = s.hosted.id;
+  const { step, why, unseen } = closing;
+  const ended = !!closing.h.exit || !!s.hosted.exit;
+  const terminal = isTerminal(s.hosted);
+  const said =
+    step === 'ask'
+      ? terminal
+        ? 'Close this terminal? What runs in it stops.'
+        : hostedState(s.hosted) === 'working'
+          ? 'It is working. End it now?'
+          : 'It is not finished. End it now?'
+      : step === 'stuck'
+        ? 'Still running: it did not end when asked.'
+        : step === 'refused'
+          ? unseen
+            ? 'Not closed: it left a report you have not seen.'
+            : `Not closed: ${why}`
+          : 'Closing…';
+  const button = (label: string, run: () => void, kind = '', focus = false) => (
+    <button type="button" className={`sg-close-btn${kind}`} autoFocus={focus} onClick={run}>
+      {label}
+    </button>
+  );
+  return (
+    <span
+      className={`sg-close-sheet ${step}`}
+      role={step === 'ask' ? 'alertdialog' : step === 'closing' || step === 'leaving' ? 'status' : 'alert'}
+      aria-label={step === 'ask' ? `Close ${s.label}?` : undefined}
+      onPointerDown={stop}
+      onDoubleClick={stop}
+      onClick={stop}
+      onKeyDown={(e) => {
+        e.stopPropagation();
+        if (e.key === 'Escape' && step !== 'closing') actions.cancel(id);
+      }}
+    >
+      <span className="sg-close-said" title={why}>
+        {said}
+      </span>
+      <span className="sg-close-actions">
+        {step === 'ask' && (
+          <>
+            {button(terminal ? 'Close terminal' : 'End session', () => actions.confirm(id), ' danger')}
+            {button('Keep', () => actions.cancel(id), '', true)}
+          </>
+        )}
+        {step === 'stuck' && (
+          <>
+            {button('Force close', () => actions.confirm(id, true), ' danger')}
+            {button('Keep', () => actions.cancel(id))}
+          </>
+        )}
+        {step === 'refused' && (
+          <>
+            {unseen ? button('Mark seen and close', () => actions.seenAndClose(id), ' danger') : button('Try again', () => actions.confirm(id))}
+            {/* An ended session has no card without this: it stays listed in Live */}
+            {button(ended ? 'Hide' : 'Keep', () => actions.cancel(id))}
+          </>
+        )}
+      </span>
+    </span>
+  );
 }
 
 /** What the result card on hover shows: the last turn's words, or a long status; nothing while it asks or works. */
@@ -315,6 +421,8 @@ export function GridCard({
   maxRows,
   onPeek,
   peeking,
+  closing,
+  close,
 }: GridCardProps) {
   const innerRef = useRef<HTMLDivElement>(null);
   const growRef = useRef<HTMLSpanElement>(null);
@@ -342,7 +450,8 @@ export function GridCard({
   const h = s.hosted;
   const now = Date.now();
   const state = hostedState(h);
-  const mark = stateMark(h, now);
+  const terminal = isTerminal(h);
+  const mark = terminal && !h.exit ? { kind: 'terminal', label: 'Terminal' } : stateMark(h, now);
   const asks = asksOperator(h);
   const last = h.harness?.lastMessage?.trim();
   // An ended session has no summary: its last words still lead its card, as while it was idle
@@ -368,10 +477,12 @@ export function GridCard({
     'hs-list',
     'hs-row',
     compact ? 'compact' : '',
+    terminal ? 'terminal' : `state-${asks ? 'waiting' : mark.kind}`,
+    closing ? `closing-${closing.step}` : '',
     low ? 'low' : '',
     asks ? 'needs-you' : '',
     state === 'waiting' ? 'is-waiting' : '',
-    rowIdle(h) ? 'idle' : '',
+    !terminal && rowIdle(h) ? 'idle' : '',
     className,
   ]
     .filter(Boolean)
@@ -401,7 +512,7 @@ export function GridCard({
       role="button"
       tabIndex={0}
       aria-label={`${s.label}, ${mark.label}`}
-      title={`${s.label} · ${STATE_LABEL[state]}\n${h.cwd}\nDouble-click to open it · S for a short or full card`}
+      title={`${s.label} · ${terminal && !h.exit ? 'terminal' : STATE_LABEL[state]}\n${h.cwd}\nDouble-click to open it · S for a short or full card`}
       onPointerDown={(e) => onPointerDown(e, h.id)}
       onDoubleClick={() => onOpen(h.id)}
       onKeyDown={(e) => {
@@ -410,28 +521,41 @@ export function GridCard({
       onPointerEnter={() => onHover(h.id)}
       onPointerLeave={() => onHover(null)}
     >
-      {compact ? (
+      {terminal && !compact ? (
+        <div ref={innerRef} className="sg-grid-card-inner sg-term">
+          <span className="sg-term-top">
+            <AgentMark profile="shell" size={12} />
+            <strong className="sg-grid-name">{s.label}</strong>
+            <StateBadge h={h} now={now} />
+          </span>
+          <span ref={growRef} className="sg-grid-lead">
+            <span ref={leadRef} className="sg-grid-lead-text sg-term-screen">
+              <span aria-hidden="true">$ </span>
+              {h.cwd}
+            </span>
+          </span>
+          {s.branch && (
+            <span className="sg-branch-row" title={`Worktree / branch: ${s.branch}`}>
+              <GitBranch size={10} aria-hidden="true" />
+              <span className="sg-branch-tag">{s.branch}</span>
+            </span>
+          )}
+        </div>
+      ) : compact ? (
         <div className="sg-grid-compact">
           <span className="sg-grid-compact-top">
             {before}
             <AgentMark profile={h.harness?.profile || h.meta.profile || ''} size={12} />
             <strong className="sg-grid-name">{s.label}</strong>
             {after}
-            <span className={`hs-state ${mark.kind}`}>
-              {mark.kind === 'done' ? (
-                <Check size={10} strokeWidth={3} aria-label={STATE_LABEL[state]} />
-              ) : (
-                <span className={`hs-dot ${state}`} aria-label={STATE_LABEL[state]} />
-              )}
-              <span className="hs-state-text">{mark.label}</span>
-            </span>
+            <StateBadge h={h} now={now} />
           </span>
           <span className="sg-grid-compact-row">
             <span
-              className={`sg-grid-compact-line${lead ? '' : ' mono'}${asks ? ' asks' : working && said ? ' status' : ''}`}
-              title={result ? undefined : lead || doing[0]}
+              className={`sg-grid-compact-line${lead && !terminal ? '' : ' mono'}${asks ? ' asks' : working && said ? ' status' : ''}`}
+              title={result ? undefined : terminal ? h.cwd : lead || doing[0]}
             >
-              {lead || doing[0]}
+              {terminal ? `$ ${h.cwd}` : lead || doing[0]}
             </span>
             <RunningCounts hosted={h} now={now} />
             {peekable && <PeekButton label={s.label} open={!!peeking} onClick={() => onPeek?.(h.id)} />}
@@ -499,6 +623,24 @@ export function GridCard({
           <CardMetrics m={sessionMetrics(h, s.indexed, now)} />
         </div>
       )}
+      {close && !closing && (
+        <button
+          type="button"
+          className="sg-card-close"
+          aria-label={`Close session ${s.label}`}
+          title="Close session: ends it and removes the card"
+          onPointerDown={stop}
+          onDoubleClick={stop}
+          onKeyDown={stop}
+          onClick={(e) => {
+            e.stopPropagation();
+            close.close(h.id);
+          }}
+        >
+          <PowerOff size={11} aria-hidden="true" />
+        </button>
+      )}
+      {close && closing && <CloseSheet s={s} closing={closing} actions={close} />}
       <span
         className="sg-grid-resize"
         aria-hidden="true"

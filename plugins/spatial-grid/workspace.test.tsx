@@ -134,7 +134,17 @@ const chooseFromPalette = async (label: string) => {
   await act(async () => item.click());
   await flush();
 };
+const listed = (stamp: string, sessions: Hosted[]) => vi.mocked(harnessApi.listSince).mockResolvedValue({ stamp, sessions });
+const idle2 = () => makeSession({ id: 'sess-2', cwd: '/Users/dev/project-b', profile: 'codex', label: 'Codex', name: 'Add tests', state: 'idle' });
+const ended = (id: string) =>
+  Object.assign(id === 'sess-2' ? idle2() : makeSession({ id, state: 'idle' }), { exit: { code: 0, signal: 'SIGHUP', at: 5 } });
+const showGrid = async () => {
+  pluginRegistry.setEnabled(plugin.id, true);
+  await act(async () => root.render(<GridWorkspace titleBar="native" />));
+  await flush();
+};
 const gridCards = () => [...host.querySelectorAll<HTMLElement>('.sg-canvas-base .sg-grid-card')];
+const cardOf = (id: string) => gridCards().find((c) => c.dataset.sessionId === id)!;
 const openFromGrid = async (label: string) => {
   const card = gridCards().find((c) => c.getAttribute('aria-label')?.startsWith(`${label},`));
   if (!card) throw new Error(`Grid card not found: ${label}`);
@@ -860,28 +870,67 @@ describe('Spatial Grid Mode plugin', () => {
     expect(host.querySelector('.sg-attention-btn')).toBeNull();
   });
 
-  it('Close session ends the agent and then removes it, from its window or its panel', async () => {
+  // The operator changed this (MCR-687): ending a working session is asked once, at its card
+  it('Close session ends a working agent after one question and then removes it, from its panel', async () => {
     vi.mocked(harnessApi.signal).mockResolvedValue(undefined);
     vi.mocked(harnessApi.forget).mockResolvedValue(null);
-    pluginRegistry.setEnabled(plugin.id, true);
-    await act(async () => root.render(<GridWorkspace titleBar="native" />));
-    await flush();
+    await showGrid();
 
     await openFromGrid('Fix auth');
     await clickButton('.sg-expand button[aria-label="Close session Fix auth"]');
+    expect(expanded()).toBeNull();
+    expect(cardOf('sess-1').textContent).toContain('It is working. End it now?');
+    expect(harnessApi.signal).not.toHaveBeenCalled();
+    await clickButton('.sg-close-btn.danger');
     expect(harnessApi.signal).toHaveBeenCalledWith('sess-1', 'HUP');
     expect(harnessApi.forget).not.toHaveBeenCalled();
-    expect(expanded()).toBeNull();
+    expect(cardOf('sess-1').textContent).toContain('Closing…');
 
     // It ended: it is removed (with the worktree check of a close), not left listed
-    const ended = makeSession({ id: 'sess-1', profile: 'claude', label: 'Claude Code', name: 'Fix auth', state: 'idle' });
-    Object.assign(ended, { exit: { code: 0, signal: 'SIGHUP', at: 5 } });
-    vi.mocked(harnessApi.listSince).mockResolvedValue({
-      stamp: '2',
-      sessions: [ended, makeSession({ id: 'sess-2', cwd: '/Users/dev/project-b', profile: 'codex', label: 'Codex', name: 'Add tests', state: 'idle' })],
-    });
-    await settle(400);
+    listed('2', [ended('sess-1'), idle2()]);
+    await settle(700);
     expect(harnessApi.forget).toHaveBeenCalledWith('sess-1', true);
+    expect(gridCards().map((c) => c.dataset.sessionId)).toEqual(['sess-2']);
+  });
+
+  it('Close session on an idle agent closes it at once, from its card', async () => {
+    vi.mocked(harnessApi.signal).mockResolvedValue(undefined);
+    await showGrid();
+    await clickButton('.sg-card-close[aria-label="Close session Add tests"]');
+    expect(harnessApi.signal).toHaveBeenCalledWith('sess-2', 'HUP');
+  });
+
+  it('keeps the card and says why when the service refuses to forget it', async () => {
+    vi.mocked(harnessApi.signal).mockResolvedValue(undefined);
+    vi.mocked(harnessApi.forget).mockRejectedValue("Mark the session's report as seen before forgetting it");
+    await showGrid();
+    await openPalette();
+    await chooseFromPalette('Close session Add tests');
+    listed('2', [ended('sess-2')]);
+    await settle(500);
+    expect(cardOf('sess-2').querySelector('[role="alert"]')!.textContent).toContain('a report you have not seen');
+
+    vi.mocked(harnessApi.forget).mockResolvedValue(null);
+    await clickButton('.sg-close-btn.danger');
+    await settle(400);
+    expect(harnessApi.ack).toHaveBeenCalledWith('sess-2', undefined);
+    expect(gridCards()).toHaveLength(0);
+  });
+
+  it('shows a terminal on the grid without an agent state, and asks before closing it', async () => {
+    const terminal = makeSession({ id: 'term', profile: 'shell', name: 'npm run dev' });
+    delete (terminal as { harness?: unknown }).harness;
+    listed('1', [terminal]);
+    await showGrid();
+    const shown = cardOf('term');
+    expect(shown.classList.contains('terminal')).toBe(true);
+    expect(shown.querySelector('.hs-state')!.textContent).toBe('Terminal');
+    expect(shown.textContent).toContain('/Users/dev/project-a');
+    await openFromGrid('npm run dev');
+    expect(terminalIds()).toEqual(['term']);
+    await clickButton('.sg-expand button[aria-label^="Close session"]');
+    expect(cardOf('term').textContent).toContain('What runs in it stops.');
+    expect(harnessApi.signal).not.toHaveBeenCalled();
   });
 
   it('asks where a new agent starts: the folder after the profile, or the profile from a group', async () => {
