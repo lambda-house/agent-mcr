@@ -130,6 +130,11 @@ describe('what a grid card says its agent does now', () => {
     expect(beside()!.textContent).toBe('1 command may be stuck');
   });
 
+  it('ends a short card with the full result button, after the figures', () => {
+    draw({ state: 'idle', lastMessage: 'All done. '.repeat(30) }, {}, { compact: true });
+    expect(host.querySelector('.sg-grid-compact-foot')!.lastElementChild!.className).toContain('sg-peek-btn');
+  });
+
   it('has one line on a short card: the same words, with small counts', () => {
     const running = { shells: [shell(1, 'a'), shell(2, 'b')], subagents: [sub('1', 'Map')] };
     draw({ status: 'Reading plugin_links.rs' }, running, { compact: true, actions: ACTIONS });

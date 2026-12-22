@@ -1972,8 +1972,12 @@
   mask-image: linear-gradient(to bottom, #000 calc(100% - 10px), transparent);
 }
 
+/* At the right end, under the text */
 .sg-grid-lead > .sg-peek-btn {
+  align-self: flex-end;
   margin-top: -4px;
+  /* Above the text's fade, so its top takes the press too */
+  position: relative;
 }
 
 .sg-grid-lead-text {
@@ -2793,7 +2797,7 @@
 }
 
 .sg-grid-compact-foot > .sg-peek-btn {
-  height: 15px;
+  height: 14px;
   padding: 0 5px;
   font-size: 10px;
 }
@@ -2831,16 +2835,20 @@
 }
 
 .sg-grid-compact {
-  gap: 1px;
+  gap: 3px;
 }
 
-.sg-grid-compact-top {
-  margin-bottom: 3px;
-}
-
-.sg-grid-compact-row,
-.sg-grid-compact-foot {
+.sg-grid-compact-row {
   height: 15px;
+}
+
+.sg-grid-compact-foot {
+  height: 14px;
+}
+
+/* The resize corner keeps clear of the button that ends the last line */
+.sg-grid-card.compact > .sg-grid-resize {
+  width: 10px;
 }
 
 .sg-grid-compact-line {

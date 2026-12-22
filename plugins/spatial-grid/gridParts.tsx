@@ -577,8 +577,8 @@ export function GridCard({
           </span>
           {/* Under the text, on the figures' line: a short card has no line to spare for it */}
           <span className="sg-grid-compact-foot">
-            {peekable && <PeekButton label={s.label} open={!!peeking} onClick={() => onPeek?.(h.id)} />}
             <ShortFigures m={sessionMetrics(h, s.indexed, now)} branch={s.branch} />
+            {peekable && <PeekButton label={s.label} open={!!peeking} onClick={() => onPeek?.(h.id)} />}
           </span>
         </div>
       ) : (
