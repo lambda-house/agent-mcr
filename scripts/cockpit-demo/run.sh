@@ -30,7 +30,13 @@
 set -eu
 repo="$(cd "$(dirname "$0")/../.." && pwd)"
 demo="${COCKPIT_DEMO_HOME:-/tmp/mcr-cockpit-demo}"
-bin="$demo/agent-mcr-demo"
+# macOS keeps a window's storage (what Settings hold, which plugins are on)
+# under the program's name in the person's own Library, whatever HOME says, and
+# lets one window per app identifier run: a demo in a home of its own has both
+# of its own
+suffix=""
+[ "$demo" = /tmp/mcr-cockpit-demo ] || suffix="-$(basename "$demo" | tr -cd 'A-Za-z0-9-')"
+bin="$demo/agent-mcr-demo$suffix"
 clean() { env -i HOME="$demo" PATH="$demo/bin:/usr/bin:/bin:/usr/sbin:/sbin" SHELL=/bin/zsh USER="$(id -un)" LOGNAME="$(id -un)" LANG=en_US.UTF-8 TERM=xterm-256color COCKPIT_DEMO_BIN="$bin" "$@"; }
 # The same in the background, as the program itself and not a shell around it:
 # the pid kept in a file is then the program's, which `ours` can check
@@ -83,7 +89,7 @@ if [ "${1:-start}" != "open" ]; then
     const w = JSON.parse(fs.readFileSync(file, "utf8")).app.windows[0];
     process.stdout.write(JSON.stringify({ ...w, title: "COCKPIT DEMO - separate home, not your live app" }));
   ')"
-  (cd "$repo/src-tauri" && TAURI_CONFIG="{\"identifier\":\"cc.lambdahouse.agent-mcr.demo\",\"productName\":\"Agent MCR demo\",\"app\":{\"windows\":[$window_config]}}" cargo build)
+  (cd "$repo/src-tauri" && TAURI_CONFIG="{\"identifier\":\"cc.lambdahouse.agent-mcr.demo$suffix\",\"productName\":\"Agent MCR demo\",\"app\":{\"windows\":[$window_config]}}" cargo build)
   mkdir -p "$demo/bin" "$config"
   # A copy, so a later build does not replace the program the demo's runner, service and window are
   if ! cmp -s "$repo/src-tauri/target/debug/agent-mcr" "$bin"; then
