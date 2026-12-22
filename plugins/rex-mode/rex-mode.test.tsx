@@ -639,12 +639,17 @@ describe('Spatial Grid Mode plugin', () => {
       // Said once: not also in the notice strip
       expect(host.querySelector('.rex-consent')).toBeNull();
 
+      vi.mocked(harnessApi.allowBackground).mockRejectedValueOnce(new Error('launchd said no'));
+      await act(async () => main().click());
+      expect(host.textContent).toContain('launchd said no');
+
       vi.mocked(harnessApi.allowBackground).mockResolvedValue(true);
       vi.mocked(harnessApi.status).mockResolvedValue(makeStatus());
       vi.mocked(harnessApi.resumable).mockResolvedValue([past({ agent: 'codex' })]);
       await act(async () => main().click());
       await flush();
-      expect(harnessApi.allowBackground).toHaveBeenCalled();
+      expect(harnessApi.allowBackground).toHaveBeenCalledTimes(2);
+      expect(host.textContent).not.toContain('launchd said no');
       expect(main().textContent).toBe('Start Codex');
     });
 

@@ -1950,6 +1950,8 @@ impl SourceChecker {
         let (lock, cvar) = &*self.state;
         let mut guard = lock_or_recover(lock);
         let state = &mut *guard;
+        // A build that was cancelled before it ran keeps nothing busy
+        state.forget_unstarted();
         let Some(current) = state.sources.get_mut(source) else { return };
         let next = WALK_INTERVAL.max(started.elapsed() * WALK_REST);
         current.walk_at = Some(Instant::now() + next);
@@ -2008,6 +2010,14 @@ impl SourceChecker {
                         if !facts.exists {
                             if !rt.missing {
                                 rt.missing = true;
+                                // What was queued, was about to run or failed, maybe as
+                                // the folder went, is not built: due when it is back,
+                                // even unchanged
+                                let failed = rt.status.state == BuildState::Error && !is_source_error(&rt.status);
+                                if rt.queued || rt.status.state == BuildState::Building || failed {
+                                    rt.base = None;
+                                    rt.edited = true;
+                                }
                                 rt.queued = false;
                                 to_cancel.extend(active.cloned());
                                 rt.status.state = BuildState::Error;
@@ -2266,10 +2276,15 @@ fn check_source(source: &str) -> SourceFacts {
     }
 }
 
+/// Whether the error is of the folder, and not of a build.
+fn is_source_error(status: &LinkBuildStatus) -> bool {
+    let of_source = |e: &str| e.starts_with("Source folder not found:") || e.starts_with("Cannot watch source folder");
+    status.state == BuildState::Error && status.error.as_deref().is_some_and(of_source)
+}
+
 /// The folder is there and watched again: its errors no longer hold.
 fn clear_source_error(status: &mut LinkBuildStatus) {
-    let of_source = |e: &str| e.starts_with("Source folder not found:") || e.starts_with("Cannot watch source folder");
-    if status.state == BuildState::Error && status.error.as_deref().is_some_and(of_source) {
+    if is_source_error(status) {
         status.state = BuildState::Idle;
         status.error = None;
     }
@@ -2548,11 +2563,14 @@ fn spawn_dispatcher(checker: SourceChecker, runner: Arc<dyn BuildRunner>) -> Joi
                     {
                         let mut state = lock_or_recover(lock);
                         let rt = state.entries.get_mut(&id).filter(|rt| rt.generation == generation);
-                        if let Some(rt) = rt.filter(|_| !cancel.is_cancelled()) {
+                        // A folder that went is due when it is back: `base` stays as it is
+                        if let Some(rt) = rt.filter(|rt| !cancel.is_cancelled() && !rt.missing) {
                             rt.base = Some(base);
                             rt.looked_from = Instant::now();
                         }
                     }
+                    #[cfg(test)]
+                    stall::pass(&link.source_dir, stall::Step::Ready);
                     let outcome = cancel.may_run().then(|| checker.build(&*runner, &link, &cancel));
                     let mut state = lock_or_recover(lock);
                     if !state.active_builds.get(&id).is_some_and(|active| Arc::ptr_eq(active, &cancel)) {
@@ -2620,6 +2638,8 @@ pub(crate) mod stall {
         Check,
         Watch,
         Walk,
+        /// A build has looked at the folder, and runs nothing yet.
+        Ready,
         /// By working folder: a build looks at its folders.
         Build,
         /// By working folder: the shell is there, and nothing runs in it yet.
@@ -4929,6 +4949,57 @@ mod tests {
             }), "back first: {back_first}");
             assert!(local.at_rest());
             assert_eq!(runner.1.load(Ordering::SeqCst), 2, "back first: {back_first}");
+        }
+    }
+
+    /// The same when the folder goes before the build runs anything, or when
+    /// the build fails for it and ends before a check finds it gone.
+    #[cfg(unix)]
+    #[test]
+    fn an_edit_whose_build_did_not_run_or_failed_as_the_folder_went_is_built_when_it_is_back() {
+        struct Failing(PathBuf, bool, AtomicUsize);
+        impl BuildRunner for Failing {
+            fn run(&self, link: &PluginLink, _plugins_dir: &Path, _tmp: Option<&Path>, _cancel: &BuildCancel) -> BuildOutcome {
+                let ok = self.2.fetch_add(1, Ordering::SeqCst) > 0 || !self.1;
+                if !ok {
+                    fs::rename(&link.source_dir, &self.0).unwrap();
+                }
+                BuildOutcome { ok, error: (!ok).then(|| "no such file".into()), output: String::new(), duration_ms: 1 }
+            }
+        }
+        for fails in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let away = tmp.path().join("away");
+            let runner = Arc::new(Failing(away.clone(), fails, AtomicUsize::new(0)));
+            let local = Unwatched::open(runner.clone(), |source| fs::write(source.join("index.ts"), "v1").unwrap());
+            assert!(local.at_rest());
+            let missing = |gone: bool| wait_until(Duration::from_secs(10), || {
+                let _ = local.mgr.snapshot();
+                lock_or_recover(&local.mgr.state.0).entries["local"].missing == gone
+            });
+            // One step of a folder at a time: dropped, it lets go of the registration too
+            let stall = (!fails).then(|| stall::Stall::hold(&local.source, stall::Step::Ready));
+            fs::write(local.source.join("index.ts"), "v2, longer").unwrap();
+            local.send(WRITTEN, &local.source.join("index.ts"));
+            if let Some(stall) = &stall {
+                stall.wait_reached();
+                fs::rename(&local.source, &away).unwrap();
+            }
+            assert!(missing(true), "fails: {fails}");
+            drop(stall);
+            assert!(wait_until(Duration::from_secs(10), || lock_or_recover(&local.mgr.state.0).active_builds.is_empty()));
+            assert_eq!(status(&snapshot_of(&local.mgr), "local").state, BuildState::Error);
+
+            fs::rename(&away, &local.source).unwrap();
+            assert!(missing(false), "fails: {fails}");
+            // As the end of its registration does
+            let source = local.source.display().to_string();
+            local.mgr.checker.request_walk(&mut lock_or_recover(&local.mgr.state.0), &source, true);
+            assert!(wait_until(Duration::from_secs(10), || {
+                status(&snapshot_of(&local.mgr), "local").state == BuildState::Ok
+            }), "fails: {fails}");
+            assert!(local.at_rest());
+            assert_eq!(runner.2.load(Ordering::SeqCst), 1 + usize::from(fails), "fails: {fails}");
         }
     }
 

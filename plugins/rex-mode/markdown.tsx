@@ -76,7 +76,7 @@ function blocks(text: string): ReactNode[] {
 }
 
 const INLINE =
-  /(`[^`]+`)|(\*\*[^*]+\*\*|__[^_]+__)|(\*[^*\s](?:[^*]*[^*\s])?\*|_[^_\s](?:[^_]*[^_\s])?_)|(\[[^\]]+\]\([^)]*\))/g;
+  /(`[^`]+`)|(\*\*[^*\s](?:[^*]*[^*\s])?\*\*|__[^_\s](?:[^_]*[^_\s])?__)|(\*[^*\s](?:[^*]*[^*\s])?\*|_[^_\s](?:[^_]*[^_\s])?_)|(\[[^\]]+\]\([^)]*\))/g;
 
 const wordAt = (text: string, i: number) => i >= 0 && i < text.length && /[\p{L}\p{N}_]/u.test(text[i]);
 
@@ -84,8 +84,11 @@ const wordAt = (text: string, i: number) => i >= 0 && i < text.length && /[\p{L}
 function insideWord(text: string, from: number, to: number): boolean {
   const before = wordAt(text, from - 1);
   const after = wordAt(text, to);
-  // Bold may end within a word (`**Note**s`), as people write it
-  return text.startsWith('**', from) ? before && after : before || after;
+  // Bold may be part of a word (`**Note**s`, `foo**bar**baz`), and scripts without spaces have no
+  // other place for it: only a digit beside it makes it a power (`2**n**k`)
+  const digitAt = (i: number) => /\p{N}/u.test(text.charAt(i));
+  if (text.startsWith('**', from)) return before && after && (digitAt(from - 1) || digitAt(to));
+  return before || after;
 }
 
 function inline(text: string): ReactNode[] {
@@ -102,7 +105,9 @@ function inline(text: string): ReactNode[] {
     }
     const end = m.index + m[0].length;
     if ((m[2] || m[3]) && insideWord(text, m.index, end)) {
-      look = m.index + (m[2] ? 2 : 1);
+      // Its end mark opens nothing after a word (`2**n**k and x**n**2`), and may elsewhere (`x*y (*z*)`)
+      const mark = m[2] ? 2 : 1;
+      look = wordAt(text, end - mark - 1) ? end : m.index + mark;
       continue;
     }
     if (m.index > at) out.push(text.slice(at, m.index));

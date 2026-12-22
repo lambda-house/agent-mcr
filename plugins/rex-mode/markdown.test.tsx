@@ -38,6 +38,11 @@ describe('Markdown (an agent result)', () => {
     plain('2*3*4 is 2**3**1 and *.ts or *.tsx');
     plain('größe_über_alles');
     expect(html('_a_ (*b*), **c**s, __d__')).toBe('<div class="rex-md"><p><em>a</em> (<em>b</em>), <strong>c</strong>s, <strong>d</strong></p></div>');
+    expect(html('foo**bar**baz')).toBe('<div class="rex-md"><p>foo<strong>bar</strong>baz</p></div>');
+    expect(html('これは**太字**です')).toBe('<div class="rex-md"><p>これは<strong>太字</strong>です</p></div>');
+    plain('2**n**k and x**n**2');
+    expect(html('x*y (*z*) and 2**y (**z**)')).toBe('<div class="rex-md"><p>x*y (<em>z</em>) and 2**y (<strong>z</strong>)</p></div>');
+    expect(html('2** and **bold** or ** and _x_')).toBe('<div class="rex-md"><p>2** and <strong>bold</strong> or ** and <em>x</em></p></div>');
     expect(html('snake_case then _this_')).toBe('<div class="rex-md"><p>snake_case then <em>this</em></p></div>');
   });
 });
