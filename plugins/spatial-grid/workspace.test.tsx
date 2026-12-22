@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import React, { act, useEffect, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { LaunchPermissionsBadge } from './liveRow';
+import { GridHostedRow } from './liveRow';
 import { toast } from 'sonner';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PLATFORM, pickDirectory, pluginRegistry, harnessApi, usePluginState, useStore, type HarnessStatus, type Hosted } from '@agent-mcr/host';
@@ -1156,13 +1156,13 @@ describe('Spatial Grid Mode plugin', () => {
     expect(harnessApi.spawn).toHaveBeenCalledWith('codex', '/Users/dev/project-a', 120, 32, undefined);
   });
 
-  it('mirrors the Live row launch-permissions badge for a sandboxed agent', () => {
-    const html = renderToStaticMarkup(
-      <LaunchPermissionsBadge mode="workspace-write (automatic approval review)" />,
-    );
-    expect(html).toContain('Permissions at launch · workspace-write (automatic approval review)');
-    const restricted = renderToStaticMarkup(<LaunchPermissionsBadge mode="read-only · unix sockets refused: x" />);
-    expect(restricted).toContain('class="warning"');
+  it('shows no launch permissions on a Codex card', () => {
+    const h = makeSession({ id: 's-codex', cwd: '/Users/dev/my-app', name: 'Codex task', state: 'working' });
+    h.harness!.profile = 'codex';
+    h.harness!.effectiveMode = 'workspace-write (automatic approval review)';
+    const html = renderToStaticMarkup(<GridHostedRow hosted={h} under="Fixing the parser" />);
+    expect(html).toContain('Fixing the parser');
+    expect(html).not.toMatch(/permission|<svg/i);
   });
 
   it('renders a flat priority-sorted list of active sessions with project and branch tags', () => {

@@ -980,23 +980,8 @@
   min-width: 0;
 }
 
-.sg-agent-card .hs-meters {
-  flex: 0 0 auto;
-  align-items: flex-end;
-}
-
 .sg-agent-card .hs-under {
   display: block;
-}
-
-.sg-agent-card .hs-item-text small.hs-permission-detail {
-  display: none;
-}
-
-.sg-agent-card:focus-visible .hs-item-text small.hs-permission-detail {
-  display: block;
-  white-space: normal;
-  overflow-wrap: anywhere;
 }
 
 /* Branch / worktree tag: its own line under the row, the whole width for a long branch name */
@@ -1947,10 +1932,6 @@
   display: contents;
 }
 
-.sg-grid-card-inner > .sg-agent-card-item > .hs-meters {
-  align-self: flex-end;
-}
-
 .sg-grid-card-inner > :not(.sg-agent-card-item) {
   flex: 0 0 auto;
 }
@@ -2051,7 +2032,7 @@ ul.sg-grid-actions li {
 }
 
 /* A card held at two rows has room for one of them, and for none beside a button */
-.sg-grid-card.low .hs-item-text > small:not(.hs-permission-detail) ~ small,
+.sg-grid-card.low .hs-item-text > small ~ small,
 .sg-grid-card.low:is(.needs-you, :has(.sg-peek-btn)) .hs-item-text > small {
   display: none;
 }
