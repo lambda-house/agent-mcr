@@ -3,7 +3,7 @@ import { createElement } from 'react';
 import { Puzzle } from 'lucide-react';
 import { PluginRegistry, useSurfaceShown, type LayoutNode, type PaletteProvider, type PluginApi as WorkbenchPluginApi, type WorkbenchView, type WorkbenchWindowTool } from '@lambda-house/workbench';
 import { SESSIONS_VIEWS } from '../sessionsView';
-import { Contained } from './contain';
+import { appDrawn, Contained } from './contain';
 import type { LayoutPreset, PaneItem } from '../utils/paneLayout';
 import type { HarnessStatus, Hosted, Resumable } from '../utils/harness';
 import type { Session } from '../utils/sessions';
@@ -271,7 +271,10 @@ function mcrApi(api: WorkbenchPluginApi, onCrash: (error: unknown) => void): Plu
       },
     }),
     // Without its wrapper the window is the full UI
-    registerAppWrapper: wrapper => api.contribute('workbench:wrapper', { ...wrapper, wrap: children => contained(wrapper, () => wrapper.wrap(children), () => children) }),
+    registerAppWrapper: wrapper => api.contribute('workbench:wrapper', { ...wrapper, wrap: children => {
+      const app = appDrawn(() => children);
+      return contained(wrapper, () => wrapper.wrap(app), () => app);
+    } }),
     registerWindowTool: tool => api.contribute('workbench:window-tool', { ...tool, render: () => contained(tool, tool.render) }),
     registerGlobalOverlay: overlay => api.contribute('sessions:overlay', { ...overlay, render: ctx => contained(overlay, () => overlay.render(ctx)) }),
     // A plugin's tab without a group or icon goes under Workspace & Agent, with the puzzle
@@ -281,7 +284,11 @@ function mcrApi(api: WorkbenchPluginApi, onCrash: (error: unknown) => void): Plu
     }),
     overrideComponent: (slot, render) => {
       const draw = render as (ctx: { defaultRender?: () => React.ReactNode }) => React.ReactNode;
-      const drawn: typeof draw = ctx => contained(render, () => draw(ctx), ctx.defaultRender);
+      const drawn: typeof draw = ctx => {
+        const { defaultRender } = ctx;
+        const own = defaultRender && (() => appDrawn(defaultRender));
+        return contained(render, () => draw(own ? { ...ctx, defaultRender: own } : ctx), own);
+      };
       api.overrideSlot(slot, drawn as typeof render);
     },
     onEvent: (event, handler) => api.onEvent(event, handler),

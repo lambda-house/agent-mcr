@@ -37,6 +37,7 @@ import {
   CARD_SIZE,
   carryLayout,
   emptyLayout,
+  expandProject,
   parseLayout,
   savedLayout,
   MAX_CARD_ROWS,
@@ -46,6 +47,7 @@ import {
   framesClash,
   isCompact,
   makeRoom,
+  moveItems,
   placeNewCards,
   reportTraffic,
   sessionLinks,
@@ -336,7 +338,7 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
     const el = rootRef.current;
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
-      if ((e.target as Element | null)?.closest?.('.rex-grid-command')) return;
+      if ((e.target as Element | null)?.closest?.('.rex-grid-command, .rex-peek')) return;
       e.preventDefault();
       cancelAnimationFrame(panAnim.current);
       const unit = e.deltaMode === 1 ? 16 : 1;
@@ -565,20 +567,7 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
   const update = (fn: (l: GridLayout) => GridLayout) => setStored((prev) => fn(placeNewCards(prev, live.current.nodes)));
 
   const commitMove = (ids: ReadonlySet<string>, dCol: number, dRow: number) =>
-    update((l) => {
-      const cards = { ...l.cards };
-      const places = { ...l.projects };
-      for (const id of ids) {
-        if (id.startsWith('proj:')) {
-          const p = id.slice(5);
-          const place = places[p];
-          if (place) places[p] = { ...place, col: place.col + dCol, row: place.row + dRow };
-        } else if (cards[id]) {
-          cards[id] = { ...cards[id], col: cards[id].col + dCol, row: cards[id].row + dRow };
-        }
-      }
-      return { cards, projects: places };
-    });
+    update((l) => moveItems(l, live.current.nodes, ids, dCol, dRow));
 
   const setCard = (id: string, patch: Partial<CardPlace>) =>
     update((l) => (l.cards[id] ? { ...l, cards: { ...l.cards, [id]: { ...l.cards[id], ...patch } } } : l));
@@ -777,17 +766,26 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
       if (mode === 'expand' && isCompact(l.cards[o.id])) return { colSpan: o.colSpan, rowSpan: CARD_SIZE.rowSpan, compact: false };
       return { colSpan: o.colSpan, rowSpan: o.rowSpan, compact: isCompact(l.cards[o.id]) };
     };
-    const items = chosen.map((o) => ({ id: o.id, ...sizeOf(o) }));
-    const origin = { col: Math.min(...chosen.map((o) => o.col)), row: Math.min(...chosen.map((o) => o.row)) };
-    const width = Math.min(12, Math.max(6, Math.min(items.length, 3) * 3));
-    const at = packRects(items, obs.filter((o) => !sel.has(o.id)), origin, width);
-    update((cur) => {
-      const cards = { ...cur.cards };
-      for (const it of items) {
-        cards[it.id] = { ...at[it.id], colSpan: it.colSpan, rowSpan: it.rowSpan, compact: it.compact };
+    // Each project in its own place: packed together, their frames would cross
+    const groups = new Map<string, Obstacle[]>();
+    for (const o of chosen) {
+      const project = live.current.byId.get(o.id)?.project ?? '';
+      groups.set(project, [...(groups.get(project) ?? []), o]);
+    }
+    const placed = obs.filter((o) => !sel.has(o.id));
+    const packed: Record<string, CardPlace> = {};
+    for (const own of groups.values()) {
+      const items = own.map((o) => ({ id: o.id, ...sizeOf(o) }));
+      const origin = { col: Math.min(...own.map((o) => o.col)), row: Math.min(...own.map((o) => o.row)) };
+      const width = Math.min(12, Math.max(6, Math.min(items.length, 3) * 3));
+      const at = packRects(items, placed, origin, width);
+      for (const { id, ...size } of items) {
+        packed[id] = { ...at[id], ...size };
+        placed.push({ id, ...at[id], colSpan: size.colSpan, rowSpan: size.rowSpan });
       }
-      return { ...cur, cards };
-    });
+    }
+    const [first] = groups.keys();
+    update((cur) => makeRoom({ ...cur, cards: { ...cur.cards, ...packed } }, live.current.nodes, first));
   };
 
   const toggleProject = (project: string) => {
@@ -802,16 +800,7 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
       setSelected((prev) => new Set([...prev].filter((id) => !members.some((m) => m.id === id))));
       return;
     }
-    const places = { ...l.projects, [project]: { ...place, collapsed: false } };
-    const placed = visibleObstacles(ns.filter((n) => n.project !== project), { ...l, projects: places });
-    const cards = { ...l.cards };
-    for (const m of members) {
-      const c = cards[m.id];
-      if (!c) continue;
-      cards[m.id] = { ...c, ...findFreeCell(c.colSpan, c.rowSpan, placed, c) };
-      placed.push({ id: m.id, col: cards[m.id].col, row: cards[m.id].row, colSpan: c.colSpan, rowSpan: c.rowSpan });
-    }
-    update(() => ({ cards, projects: places }));
+    update((cur) => expandProject(cur, live.current.nodes, project));
   };
 
   const focusRect = (r: GridRect) => {

@@ -2564,7 +2564,8 @@ fn spawn_dispatcher(checker: SourceChecker, runner: Arc<dyn BuildRunner>) -> Joi
                         // Also after an edit of the link cancelled it: the build of
                         // the new command can start now
                         rt.building = false;
-                        let outcome = outcome.filter(|_| rt.generation == generation && !cancel.is_cancelled() && !rt.missing);
+                        let current = rt.generation == generation;
+                        let outcome = outcome.filter(|_| current && !cancel.is_cancelled() && !rt.missing);
                         if let Some(outcome) = outcome {
                             rt.settling = true;
                             rt.looked_from = Instant::now();
@@ -2583,6 +2584,15 @@ fn spawn_dispatcher(checker: SourceChecker, runner: Arc<dyn BuildRunner>) -> Joi
                             };
                             // Edits made during the build, or its own output?
                             checker.request_walk(&mut state, &link.source_dir, true);
+                        } else if current {
+                            // The folder went away during it. What it was to build is
+                            // not built: due when the folder is back, even unchanged
+                            rt.base = None;
+                            rt.edited = true;
+                            if !rt.missing {
+                                // Back already, and the look at it may be over
+                                checker.request_walk(&mut state, &link.source_dir, true);
+                            }
                         }
                     }
                     cvar.notify_all();
@@ -4870,6 +4880,56 @@ mod tests {
             status(&snapshot_of(&mgr), "share").state == BuildState::Ok
         }));
         assert_eq!(runner.runs("share"), 1);
+    }
+
+    /// The folder goes away while an edit is built and comes back as it was:
+    /// after the build has ended, or before.
+    #[cfg(unix)]
+    #[test]
+    fn an_edit_whose_build_the_folder_left_is_built_when_it_is_back() {
+        for back_first in [false, true] {
+            let (release, wait) = mpsc::channel::<()>();
+            let wait = Mutex::new(wait);
+            let runner = Arc::new(WorkRunner(move |_: &Path, n: usize| {
+                if n == 1 {
+                    let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(20));
+                }
+            }, AtomicUsize::new(0)));
+            let local = Unwatched::open(runner.clone(), |source| fs::write(source.join("index.ts"), "v1").unwrap());
+            assert!(local.at_rest());
+            fs::write(local.source.join("index.ts"), "v2, longer").unwrap();
+            local.send(WRITTEN, &local.source.join("index.ts"));
+            assert!(wait_until(Duration::from_secs(10), || runner.1.load(Ordering::SeqCst) == 1));
+
+            let missing = || lock_or_recover(&local.mgr.state.0).entries["local"].missing;
+            let seen = |gone: bool| wait_until(Duration::from_secs(10), || {
+                let _ = local.mgr.snapshot();
+                missing() == gone
+            });
+            let source = local.source.display().to_string();
+            let away = local.source.with_extension("away");
+            let ended = || wait_until(Duration::from_secs(10), || lock_or_recover(&local.mgr.state.0).active_builds.is_empty());
+            fs::rename(&local.source, &away).unwrap();
+            assert!(seen(true));
+            if !back_first {
+                release.send(()).unwrap();
+                assert!(ended());
+            }
+            fs::rename(&away, &local.source).unwrap();
+            assert!(seen(false));
+            if back_first {
+                // Its registration hangs, so only the end of the build has it looked at
+                release.send(()).unwrap();
+            } else {
+                // As the end of its registration does, which hangs in this test
+                local.mgr.checker.request_walk(&mut lock_or_recover(&local.mgr.state.0), &source, true);
+            }
+            assert!(wait_until(Duration::from_secs(10), || {
+                status(&snapshot_of(&local.mgr), "local").state == BuildState::Ok
+            }), "back first: {back_first}");
+            assert!(local.at_rest());
+            assert_eq!(runner.1.load(Ordering::SeqCst), 2, "back first: {back_first}");
+        }
     }
 
     #[test]

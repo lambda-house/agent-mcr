@@ -88,8 +88,8 @@ function EditLink({ link, busy, onError, onSave, onCancel }: {
 
 const ACTION: Record<NonNullable<CardState['action']>, string> = { approve: 'Review and approve…', build: 'Build again', retry: 'Try again' };
 
-function Card({ card, state, dir, busy, editing, children, on }: {
-  card: PluginCard; state: CardState; dir: string; busy: boolean; editing: boolean; children?: ReactNode;
+function Card({ card, state, dir, busy, linksBlocked, editing, children, on }: {
+  card: PluginCard; state: CardState; dir: string; busy: boolean; /** Nothing can be done with the links now: an approval can */ linksBlocked: boolean; editing: boolean; children?: ReactNode;
   on: {
     main: (action: NonNullable<CardState['action']>) => void; approve: () => void; revoke: () => void;
     rebuild: () => void; edit: () => void; unlink: () => void; /** Absent: it cannot be switched now */ trust?: (on: boolean) => void;
@@ -126,18 +126,18 @@ function Card({ card, state, dir, busy, editing, children, on }: {
           {known?.manifest.description && <p className="settings-plugin-desc">{known.manifest.description}</p>}
         </div>
         <div className="settings-runtime-plugin-main">
-          {action && <Button variant="primary" size="sm" disabled={busy} onClick={() => on.main(action)}>{ACTION[action]}</Button>}
+          {action && <Button variant="primary" size="sm" disabled={action === 'build' ? linksBlocked : busy} onClick={() => on.main(action)}>{ACTION[action]}</Button>}
           {card.enabled !== undefined && <SettingsToggle label={`Toggle ${name}`} checked={card.enabled} onChange={(next) => pluginRegistry.setEnabled(id, next)} />}
         </div>
       </div>
       {link && <div>
         <SettingRow label="Linked source" description={buildLine(link.status)} control={action !== 'build' &&
-          <Button size="sm" disabled={busy || link.status.state === 'building'} onClick={on.rebuild}>{link.status.lastBuildAt ? 'Rebuild now' : 'Build now'}</Button>} />
+          <Button size="sm" disabled={linksBlocked || link.status.state === 'building'} onClick={on.rebuild}>{link.status.lastBuildAt ? 'Rebuild now' : 'Build now'}</Button>} />
         {(on.trust || link.trusted) && <SettingRow label="Trust this source"
           description={link.trusted
             ? 'On: whatever is written in its folder, by an agent too, is built and runs with full access without asking you.'
             : 'Off: each new build waits for your approval. On, builds run at once, also of code an agent wrote.'}
-          control={<SettingsToggle label={`Trust the source of ${name}`} checked={!!link.trusted} onChange={(next) => { if (!busy) on.trust?.(next); }} />} />}
+          control={<SettingsToggle label={`Trust the source of ${name}`} checked={!!link.trusted} onChange={(next) => { if (!(next ? linksBlocked : busy)) on.trust?.(next); }} />} />}
       </div>}
       {children}
       <div className="settings-runtime-plugin-foot">
@@ -148,8 +148,8 @@ function Card({ card, state, dir, busy, editing, children, on }: {
         </details>
         <div className="settings-plugin-link-actions">
           {action !== 'approve' && waitsForApproval(card) && <Button variant="ghost" size="sm" disabled={busy} onClick={on.approve}>{ACTION.approve}</Button>}
-          {link && !editing && <Button variant="ghost" size="sm" disabled={busy} onClick={on.edit}>Edit link</Button>}
-          {link && <Button variant="ghost" size="sm" disabled={busy} onClick={on.unlink}>Unlink</Button>}
+          {link && !editing && <Button variant="ghost" size="sm" disabled={linksBlocked} onClick={on.edit}>Edit link</Button>}
+          {link && <Button variant="ghost" size="sm" disabled={linksBlocked} onClick={on.unlink}>Unlink</Button>}
           {known?.approvedDigest !== undefined && <Button variant="ghost" size="sm" disabled={busy} onClick={on.revoke}>Revoke approval</Button>}
         </div>
       </div>
@@ -184,6 +184,8 @@ export function PluginsPage({ api = pluginLinksApi }: { api?: PluginLinksApi }) 
   const [failed, setFailed] = useIncidentState('settings.plugins.failed', '');
   const links = usePluginLinks(api, setInvalid, setFailed);
   const [draft, setDraft] = useState<LinkDefaults | null>(null);
+  // Another folder picked over an open form starts the form again
+  const [picked, setPicked] = useState(0);
   const [editing, setEditing] = useState('');
 
   const cards = pluginCards(state, links.links, (id) => pluginRegistry.isEnabled(id), on);
@@ -193,7 +195,9 @@ export function PluginsPage({ api = pluginLinksApi }: { api?: PluginLinksApi }) 
 
   const pick = () => links.run(async () => {
     const found = await api.pickSource();
-    if (found) setDraft(found);
+    if (!found) return;
+    setDraft(found);
+    setPicked((n) => n + 1);
   });
   const trust = (id: string, next: boolean) => links.run(async () => {
     // What was built before it was trusted is not approved: a new build is
@@ -222,12 +226,12 @@ export function PluginsPage({ api = pluginLinksApi }: { api?: PluginLinksApi }) 
           </p>
           <div className="settings-plugin-link-actions"><Button size="sm" onClick={() => void links.refresh()}>Retry</Button></div>
         </div>}
-        {draft && <NewLink from={draft} taken={(id) => links.links.some((l) => l.id === id)} busy={blocked} onError={setFailed} onCancel={() => setDraft(null)}
+        {draft && <NewLink key={picked} from={draft} taken={(id) => links.links.some((l) => l.id === id)} busy={blocked} onError={setFailed} onCancel={() => setDraft(null)}
           onSave={(link) => void links.save([...toLinks(links.links), link], link.id).then((ok) => { if (ok) setDraft(null); })} />}
         {cards.map((card) => {
           const { id, link } = card;
           return (
-            <Card key={id} card={card} state={cardState(card, on)} dir={state.dir} busy={blocked} editing={editing === id} on={{
+            <Card key={id} card={card} state={cardState(card, on)} dir={state.dir} busy={links.busy} linksBlocked={blocked} editing={editing === id} on={{
               main: (action) => void (action === 'approve' ? approve(id) : action === 'build' ? links.rebuild(id) : links.run(() => runtimePlugins.retry(id))),
               approve: () => void approve(id),
               revoke: () => void links.run(async () => { await runtimePluginApi.revoke(id); await links.refresh(); }),

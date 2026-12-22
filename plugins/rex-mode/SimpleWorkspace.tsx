@@ -235,6 +235,11 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
   // A new agent's second step in the Control Panel: the folder for a chosen profile, or the profile
   // for a chosen folder (a group's + Agent). Nothing starts in a folder the person did not see.
   const [newStep, setNewStep] = useState<{ profile: string; label: string } | { folder: string } | null>(null);
+  // Every way of closing it forgets the step, or the next ⌘K would open in the middle of one
+  const closePalette = useCallback(() => {
+    setPaletteOpen(false);
+    setNewStep(null);
+  }, []);
 
   const [fitRequest, setFitRequest] = useState(0);
   const requestFit = useCallback(() => setFitRequest((n) => n + 1), []);
@@ -248,6 +253,15 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     };
   }, []);
 
+  // What the last read of the status said, if it failed: a read that works again clears that and
+  // not what an action said, which stays until the next action
+  const statusError = useRef('');
+  const showStatusError = useCallback((text: string) => {
+    const before = statusError.current;
+    statusError.current = text;
+    setError((shown) => (shown && shown !== before ? shown : text));
+  }, []);
+
   const refresh = useCallback(async () => {
     try {
       const s = await harnessApi.status();
@@ -255,7 +269,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
       setStatus(s);
       setStatusAsked(true);
       setConsentNeeded(false);
-      setError('');
+      showStatusError('');
     } catch (e) {
       if (!mounted.current) return;
       setStatusAsked(true);
@@ -263,10 +277,10 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         setConsentNeeded(true);
         setConsentAsked(true);
       } else {
-        setError(errText(e));
+        showStatusError(errText(e));
       }
     }
-  }, []);
+  }, [showStatusError]);
 
   useEffect(() => {
     void refresh();
@@ -359,7 +373,6 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     (topSessionWindow && topSessionWindow.content.kind === 'session'
       ? topSessionWindow.content.sessionId
       : null);
-  const focusedSession = contextSessionId ? hostedById.get(contextSessionId) ?? null : null;
 
   // The agents the login shell finds, as Live asks for them: null until it answers, undefined when it
   // cannot tell. Asked again when Settings closes, where an agent may have been installed.
@@ -396,13 +409,6 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
       .sort((a, b) => terminal(a.id) - terminal(b.id));
   }, [status, foundAgents]);
 
-  const defaultCwd = useMemo(() => {
-    if (focusedSession?.cwd) return focusedSession.cwd;
-    if (pinned[0]) return pinned[0];
-    if (hosted[0]?.cwd) return hosted[0].cwd;
-    return status?.home ?? '';
-  }, [focusedSession, pinned, hosted, status]);
-
   // A session opened from the grid grows out of its card into a large panel centred over the grid, as
   // in the Spatial Grid design; Esc (outside the terminal), the backdrop or Close shrink it back.
   const shellRef = useRef<HTMLDivElement>(null);
@@ -422,6 +428,17 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
   const setExpandedId = useCallback((id: string | null) => setExpand((e) => (e.id === id ? e : { ...e, id })), []);
   const setExpandPhase = useCallback((phase: 'enter' | 'open' | 'leave') => setExpand((e) => (e.phase === phase ? e : { ...e, phase })), []);
   useEffect(() => setStoredExpanded(expand.id), [expand.id, setStoredExpanded]);
+
+  // The agent the person works with: the one in the panel, else that of the focused window
+  const focusedSessionId = expandedId ?? contextSessionId;
+  const focusedSession = focusedSessionId ? hostedById.get(focusedSessionId) ?? null : null;
+  const defaultCwd = useMemo(() => {
+    if (focusedSession?.cwd) return focusedSession.cwd;
+    if (pinned[0]) return pinned[0];
+    if (hosted[0]?.cwd) return hosted[0].cwd;
+    return status?.home ?? '';
+  }, [focusedSession, pinned, hosted, status]);
+
   // The panel keeps its final size from the first frame (the terminal inside fits once, never per
   // frame); only a transform takes it from the card's rect and back (FLIP), its content moving with it.
   // `enter` and `leave` are the moving phases.
@@ -616,6 +633,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
   const closeSession = useCallback(
     async (h: Hosted) => {
       if (expandedId === h.id) collapseSession(false);
+      setError('');
       if (h.exit) {
         await removeSession(h.id);
         return;
@@ -754,6 +772,11 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
   const openView = useCallback(
     (view: CanvasView, sessionId?: string) => {
       const scoped = SCOPED_VIEWS.includes(view) ? sessionId : undefined;
+      if (scoped && scoped === expandedId) {
+        // Its agent is in the panel: a window would open behind it
+        setExpandSide({ id: scoped, view });
+        return;
+      }
       const content: CanvasContent = { kind: 'view', view, sessionId: scoped };
       setCanvas((prev) => {
         const anchor = scoped
@@ -762,7 +785,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         return addWindow(prev, content, canvasSizeRef.current, anchor);
       });
     },
-    [setCanvas],
+    [expandedId, setCanvas],
   );
   const waitingCount = useMemo(
     () => hosted.filter((h) => !h.meta.install && asksOperator(h)).length,
@@ -774,7 +797,8 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     const waiting = hosted.filter((h) => !h.meta.install && asksOperator(h));
     if (waiting.length === 0) return;
     const current = expandedId ?? contextSessionId;
-    const next = waiting.find((h) => h.id !== current) ?? waiting[0];
+    // The one after it, round to the first: with three, each has its turn
+    const next = waiting[(waiting.findIndex((h) => h.id === current) + 1) % waiting.length];
     expandSession(next.id);
   }, [hosted, expandedId, contextSessionId, expandSession]);
 
@@ -1108,9 +1132,11 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         if (paletteOpen) {
           e.preventDefault();
           e.stopPropagation();
-          setPaletteOpen(false);
+          closePalette();
         } else if (
           document.querySelector('.rex-expand') &&
+          // Settings or another dialog over the panel takes this Esc
+          !document.querySelector('[role="dialog"]:not(.rex-expand, .rex-peek), [role="alertdialog"], [role="menu"]') &&
           !(e.target as Element | null)?.closest?.('.rex-expand .rex-window-body')
         ) {
           // Esc inside the terminal stays the agent's (it interrupts a turn); elsewhere it closes the panel
@@ -1129,7 +1155,8 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
 
       if ((!e.shiftKey && key === 'k') || (e.shiftKey && key === 'p')) {
         claim();
-        setPaletteOpen((v) => !v);
+        if (paletteOpen) closePalette();
+        else setPaletteOpen(true);
       } else if (!e.shiftKey && key === ',') {
         claim();
         setSettingsOpen(true);
@@ -1145,6 +1172,9 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
       } else if (e.shiftKey && key === 'g' && focusedSession) {
         claim();
         openView('changes', focusedSession.id);
+      } else if (!e.shiftKey && key === 'w' && expandedId) {
+        claim();
+        collapseRef.current();
       } else if (!e.shiftKey && key === 'w' && focusedWin) {
         claim();
         closeWin(focusedWin.id);
@@ -1160,6 +1190,8 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [
     paletteOpen,
+    closePalette,
+    expandedId,
     setSettingsOpen,
     startable,
     startSession,
@@ -1601,8 +1633,8 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
       <Dialog
         open={paletteOpen}
         onOpenChange={(open) => {
-          setPaletteOpen(open);
-          if (!open) setNewStep(null);
+          if (open) setPaletteOpen(true);
+          else closePalette();
         }}
       >
         <DialogBackdrop className="rex-palette-backdrop" />
@@ -1612,8 +1644,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
             key={newStep ? JSON.stringify(newStep) : 'root'}
             onAction={(value) => {
               const chosen = paletteItems.find((item) => item.id === value);
-              setPaletteOpen(false);
-              setNewStep(null);
+              closePalette();
               chosen?.run();
             }}
           >

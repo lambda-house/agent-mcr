@@ -254,3 +254,32 @@ it('switches a running plugin on and off, lists the built-in ones apart, and tri
   await click(button('Try again', card('rex')));
   expect(card('rex').textContent).toContain('Running');
 });
+
+it('ends an approval or a trust also while the links cannot be read, and changes no link then', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  plugins = [plugin('rex', 'a', 'a'), plugin('fresh', 'b')]; links = { links: [linked({ trusted: true })] };
+  await show();
+  answers.harness_plugin_links = () => Promise.reject('plugin-links.json is a link');
+  await poll();
+  for (const text of ['Rebuild now', 'Edit link', 'Unlink']) expect(button(text, card('rex')).disabled, text).toBe(true);
+  await click(toggle('Trust the source of Name of rex'));
+  expect(called('ui_plugin_trust')).toEqual([{ id: 'rex', on: false }]);
+  await click(button('Revoke approval', card('rex')));
+  expect(called('ui_plugin_revoke')).toEqual([{ id: 'rex' }]);
+  await click(button('Review and approve…', card('fresh')));
+  expect(called('ui_plugin_approve')).toEqual([{ id: 'fresh' }]);
+  expect(called('harness_plugin_links_rebuild')).toEqual([]);
+});
+
+it('fills an open form again when another folder is picked', async () => {
+  answers.plugin_links_pick_source = async () => ({ ...LINK });
+  links = { links: [linked({ id: 'other' })] };
+  await show();
+  await click(button('Link plugin source…'));
+  await type('New plugin ID', 'mine');
+  answers.plugin_links_pick_source = async () => ({ ...LINK, id: 'two', sourceDir: '/repo/plugins/two' });
+  await click(button('Link plugin source…'));
+  const form = host.querySelector('[aria-label="New plugin source link"]')!;
+  expect(form.querySelector<HTMLInputElement>('input[aria-label="New plugin ID"]')!.value).toBe('two');
+  expect(form.textContent).toContain('/repo/plugins/two');
+});

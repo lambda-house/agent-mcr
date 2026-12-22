@@ -1254,4 +1254,99 @@ describe('Spatial Grid Mode plugin', () => {
     expect(windowIds()).toHaveLength(0);
     expect(gridCards()).toHaveLength(2);
   });
+
+  const press = async (key: string, more: KeyboardEventInit = {}) => {
+    const mod = key === 'Escape' ? {} : PLATFORM === 'macos' ? { metaKey: true } : { ctrlKey: true };
+    const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...mod, ...more });
+    await act(async () => void document.body.dispatchEvent(event));
+    await flush();
+    return event;
+  };
+  const show = async () => {
+    pluginRegistry.setEnabled(plugin.id, true);
+    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await flush();
+  };
+
+  it('the keys and the Control Panel act on the agent in the panel', async () => {
+    await show();
+    await openFromGrid('Add tests');
+    await press('g', { shiftKey: true });
+    expect(expanded()!.querySelector('[data-testid="changes-pane"]')?.getAttribute('data-session-id')).toBe('sess-2');
+    await openPalette();
+    await chooseFromPalette('Profile & Usage');
+    expect(expanded()!.querySelector('[data-testid="profile-pane"]')?.textContent).toBe('sess-2');
+    expect(windowIds()).toEqual([]);
+
+    // Close is the panel's, not the window's (or the app's) behind it
+    expect((await press('w')).defaultPrevented).toBe(true);
+    await settle(320);
+    expect(expanded()).toBeNull();
+    expect((await press('w')).defaultPrevented).toBe(false);
+  });
+
+  it('Esc closes a dialog over the panel first', async () => {
+    await show();
+    await openFromGrid('Fix auth');
+    const settings = document.createElement('div');
+    settings.setAttribute('role', 'dialog');
+    document.body.append(settings);
+    expect((await press('Escape')).defaultPrevented).toBe(false);
+    await settle(320);
+    expect(expanded()).not.toBeNull();
+    settings.remove();
+    await press('Escape');
+    await settle(320);
+    expect(expanded()).toBeNull();
+  });
+
+  it('forgets a half-made new session however the Control Panel is closed', async () => {
+    await show();
+    for (const close of [() => press('Escape'), () => press('k')]) {
+      await press('t');
+      expect(paletteText()).toContain('Start Claude Code in');
+      await close();
+      await press('k');
+      expect(paletteText()).toContain('New Claude Code');
+      expect(paletteText()).not.toContain('Start Claude Code in');
+      await press('Escape');
+    }
+  });
+
+  it('"need you" goes round all that ask', async () => {
+    const asking = ['a', 'b', 'c'].map((id) => {
+      const h = makeSession({ id, name: `Agent ${id}`, state: 'idle' });
+      (h.harness as { attention?: unknown }).attention = { kind: 'permission', text: 'Allow?', since: 1 };
+      return h;
+    });
+    vi.mocked(harnessApi.listSince).mockResolvedValue({ stamp: '1', sessions: asking });
+    await show();
+    const seen: string[] = [];
+    for (let i = 0; i < 4; i += 1) {
+      await clickButton('.rex-attention-btn');
+      seen.push(terminalIds().join());
+    }
+    expect(seen).toEqual(['a', 'b', 'c', 'a']);
+  });
+
+  it('keeps why a session could not be closed when the next status read works', async () => {
+    vi.mocked(harnessApi.signal).mockRejectedValue(new Error('no such process'));
+    await show();
+    await openFromGrid('Fix auth');
+    await clickButton('.rex-expand button[aria-label^="Close session"]');
+    await settle(20);
+    expect(vi.mocked(harnessApi.status).mock.calls.length).toBeGreaterThan(1);
+    expect(host.querySelector('.rex-error')?.textContent).toContain('no such process');
+
+    // The next action starts clean; what a status read said goes with the next one that works
+    vi.mocked(harnessApi.signal).mockResolvedValue(undefined);
+    vi.mocked(harnessApi.status).mockRejectedValueOnce(new Error('service is busy'));
+    await openFromGrid('Fix auth');
+    await clickButton('.rex-expand button[aria-label^="Close session"]');
+    await settle(20);
+    expect(host.querySelector('.rex-error')?.textContent).toContain('service is busy');
+    await openPalette();
+    await chooseFromPalette('Refresh Sessions');
+    expect(host.querySelector('.rex-error')).toBeNull();
+  });
 });
