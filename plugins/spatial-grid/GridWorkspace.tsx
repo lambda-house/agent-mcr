@@ -604,6 +604,7 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
   ];
   const { results, see } = useResults(hosted, openIds);
   const closeSessions = useCloseSessions(hostedById, {
+    executorsOf: (id) => hosted.filter((h) => !h.exit && h.harness?.supervisor === id).length,
     refresh: () => void refresh(),
     onClosed: (id, kept) => {
       setCanvas((prev) => closeWindowsForSession(prev, id));
@@ -612,12 +613,12 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
   });
   const { closing } = closeSessions;
   // From a card, the panel, a window or the Control Panel: the card shows the rest, so what covers it goes
-  const closeSession = (id: string) => {
+  const closeSession = (id: string, ask = false) => {
     const h = hostedById.get(id);
     if (!h) return;
     if (expandedId === id) collapseSession(false);
     setCanvas((prev) => closeWindowsForSession(prev, id));
-    closeSessions.close(h);
+    closeSessions.close(h, ask);
   };
   const closeRef = useRef(closeSession);
   closeRef.current = closeSession;

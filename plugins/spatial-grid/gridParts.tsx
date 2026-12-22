@@ -6,7 +6,7 @@ import type { Session } from '@lambda-house/journal';
 import { CardMetrics, GridHostedRow, RunningCounts, RunningLists, ShortFigures, asksOperator, runningOf, sessionMetrics, stateMark } from './liveRow';
 import { samplePolyline, type Point, type PxRect, type RoutedEdge } from './gridGeometry';
 import { MIN_FULL_ROWS, type LinkKind, type MessageKind } from './gridModel';
-import type { Closing } from './closing';
+import { stakes, type Closing } from './closing';
 import { Results, resultLines, type Result } from './result';
 
 /** A session as the grid shows it: its live record and how the rest of spatial-grid names it. */
@@ -403,7 +403,7 @@ export interface CloseActions {
 }
 
 /** The question, the wait or the refusal of a close, over the card it is about. */
-function CloseSheet({ s, closing, actions }: { s: GridSession; closing: Closing; actions: CloseActions }) {
+function CloseSheet({ s, executors, closing, actions }: { s: GridSession; executors: number; closing: Closing; actions: CloseActions }) {
   const id = s.hosted.id;
   const { step, why, unseen } = closing;
   const ended = !!closing.h.exit || !!s.hosted.exit;
@@ -412,9 +412,8 @@ function CloseSheet({ s, closing, actions }: { s: GridSession; closing: Closing;
     step === 'ask'
       ? terminal
         ? 'Close this terminal? What runs in it stops.'
-        : hostedState(s.hosted) === 'working'
-          ? 'It is working. End it now?'
-          : 'It is not finished. End it now?'
+        : // Read from the session as it is now: what is at stake may have changed since the press
+          (stakes(s.hosted, executors)[0]?.concat(' End it now?') ?? 'Close this session?')
       : step === 'stuck'
         ? 'Still running: it did not end when asked.'
         : step === 'refused'
@@ -714,7 +713,7 @@ export function GridCard({
           <CardMetrics m={sessionMetrics(h, s.indexed, now)} />
         </div>
       )}
-      {close && closing && <CloseSheet s={s} closing={closing} actions={close} />}
+      {close && closing && <CloseSheet s={s} executors={executors} closing={closing} actions={close} />}
       <span
         className="sg-grid-resize"
         aria-hidden="true"

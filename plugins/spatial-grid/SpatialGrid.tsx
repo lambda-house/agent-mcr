@@ -561,7 +561,7 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent, closing, clo
   const executors = useMemo(() => {
     const counts = new Map<string, number>();
     for (const h of hostedList) {
-      const sup = h.harness?.supervisor;
+      const sup = h.exit ? '' : h.harness?.supervisor;
       if (sup) counts.set(sup, (counts.get(sup) ?? 0) + 1);
     }
     return counts;

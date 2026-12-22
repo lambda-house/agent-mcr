@@ -17,11 +17,37 @@ export const FORGET_WAIT_MS = 30_000;
 /** The card's way out (spatial-grid.css) */
 export const LEAVE_MS = 180;
 
+const count = (n: number, one: string, many: string) => (n === 1 ? `1 ${one}` : `${n} ${many}`);
+
 /**
- * Whether closing may end real work. Only an agent known to be idle, or a session that has ended,
- * closes at once. A terminal asks: what runs in it is not known.
+ * What ending a session would lose, the most pressing first, in plain words; empty when nothing.
+ * The harness's `idle_to_end`, plus subagents, shells and waits. `executors`: its agents still running.
  */
-export const asksFirst = (h: Hosted): boolean => !h.exit && (hostedState(h) !== 'idle' || !!h.shells?.length);
+export function stakes(h: Hosted, executors: number): string[] {
+  if (h.exit) return [];
+  const t = h.harness;
+  const state = hostedState(h);
+  const mark = t?.attention;
+  const subagents = h.subagents?.filter((a) => !a.finished).length ?? 0;
+  return [
+    executors > 0 && `${count(executors, 'of its agents is', 'of its agents are')} still running.`,
+    mark?.kind === 'permission' && 'It is asking for your permission.',
+    (mark?.report === 'needs_human' || mark?.kind === 'assessment') && 'It is waiting for your answer.',
+    t?.unsent ? 'Text typed into it was not sent.' : t?.draft && 'You have an unsent line in it.',
+    state === 'working' && 'It is working.',
+    state !== 'working' && state !== 'idle' && 'It is not finished.',
+    !!h.openTasks && `It has ${count(h.openTasks, 'open task', 'open tasks')}.`,
+    subagents > 0 && `${count(subagents, 'subagent is', 'subagents are')} still running.`,
+    !!h.shells?.length && `${count(h.shells.length, 'command is', 'commands are')} still running.`,
+    !!h.waits?.length && `It waits for ${h.waits[0].on}.`,
+  ].filter((x): x is string => !!x);
+}
+
+/**
+ * Whether closing may end real work. Only an idle or ended session with nothing in flight closes at
+ * once. A terminal asks: what runs in it is not known.
+ */
+export const asksFirst = (h: Hosted, executors = 0): boolean => stakes(h, executors).length > 0;
 
 const unseenReport = (why: string) => why.includes('report as seen');
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -29,7 +55,11 @@ const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 /** Close session: hang the program up and, once it has ended, have the service forget it. */
 export function useCloseSessions(
   hostedById: ReadonlyMap<string, Hosted>,
-  { onClosed, refresh }: { onClosed: (id: string, note: string) => void; refresh: () => void },
+  {
+    onClosed,
+    refresh,
+    executorsOf,
+  }: { onClosed: (id: string, note: string) => void; refresh: () => void; executorsOf: (id: string) => number },
 ) {
   const [closing, setClosing] = useState<Record<string, Closing>>({});
   const current = useRef(closing);
@@ -131,11 +161,11 @@ export function useCloseSessions(
 
   return {
     closing,
-    /** Asks first where work may be lost, else closes at once */
-    close: (h: Hosted) => {
+    /** Asks first where work may be lost, or when told to, else closes at once */
+    close: (h: Hosted, ask = false) => {
       const step = current.current[h.id]?.step;
       if (step === 'closing' || step === 'leaving') return;
-      if (asksFirst(h)) put(h.id, { h, step: 'ask' });
+      if (ask || asksFirst(h, executorsOf(h.id))) put(h.id, { h, step: 'ask' });
       else hangUp(h, 'HUP');
     },
     /** The card's yes: end it (`force`: it ignored the hangup) */
