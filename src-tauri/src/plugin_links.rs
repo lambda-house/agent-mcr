@@ -181,6 +181,9 @@ impl TailBuffer {
 #[derive(Default)]
 pub struct BuildCancel {
     cancelled: AtomicBool,
+    /// Nothing of the build runs yet: its folders are looked at, or its shell
+    /// waits to be let go. A call on a dead share can keep it here for ever.
+    preparing: Mutex<bool>,
     #[cfg(test)]
     tree_terminations: std::sync::atomic::AtomicUsize,
     /// For each signal to a group: whether its leader was still unreaped.
@@ -201,6 +204,26 @@ impl BuildCancel {
 
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// From here to `may_run` the build runs nothing.
+    fn prepare(&self) {
+        *lock_or_recover(&self.preparing) = true;
+    }
+
+    /// Asked right before the build's own command runs; not after a cancel.
+    fn may_run(&self) -> bool {
+        let mut preparing = lock_or_recover(&self.preparing);
+        let go = !self.is_cancelled();
+        *preparing &= !go;
+        go
+    }
+
+    /// Cancelled before it ran anything, and it never will: another build of
+    /// the plugin may start, though this one's thread may still hang.
+    fn never_runs(&self) -> bool {
+        let preparing = lock_or_recover(&self.preparing);
+        self.is_cancelled() && *preparing
     }
 
     #[cfg(test)]
@@ -259,7 +282,11 @@ impl BuildCancel {
     }
 
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
+        {
+            // With `may_run`: the build either ran before this, or never does
+            let _preparing = lock_or_recover(&self.preparing);
+            self.cancelled.store(true, Ordering::SeqCst);
+        }
         self.terminate_tree();
     }
 }
@@ -695,6 +722,12 @@ fn poll_and_drain<R1: std::io::Read + std::os::fd::AsRawFd, R2: std::io::Read + 
     drain_nonblocking_fd(stderr, tail);
 }
 
+/// The build's shell runs nothing before a line comes on its input: `spawn`
+/// waits as long as a dead share holds the working folder, and the build may be
+/// cancelled and replaced by then.
+#[cfg(unix)]
+const GATED: &str = "read -r _ || exit 1; exec /bin/sh -c \"$1\" </dev/null";
+
 #[cfg(unix)]
 fn run_shell_command_once(
     link: &PluginLink,
@@ -709,14 +742,13 @@ fn run_shell_command_once(
 
     let started = Instant::now();
     let mut cmd = Command::new("/bin/sh");
-    cmd.arg("-c")
-        .arg(&link.build_command)
+    cmd.args(["-c", GATED, "/bin/sh", &link.build_command])
         .current_dir(&link.build_cwd)
         .env_clear()
         .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .env("MCR_PLUGINS_DIR", plugins_dir)
         .env("NO_COLOR", "1")
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
@@ -737,7 +769,14 @@ fn run_shell_command_once(
     };
 
     let pid = child.id() as libc::pid_t;
+    #[cfg(test)]
+    stall::pass(&link.build_cwd, stall::Step::Start);
     cancel.register_pgid(pid);
+    let gate = child.stdin.take();
+    if cancel.may_run() {
+        // An error means that the shell is gone, which the loop below sees
+        let _ = gate.map(|mut gate| gate.write_all(b"\n"));
+    }
 
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
@@ -915,6 +954,15 @@ fn run_shell_command_windows(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    // Here there is no gate as on Unix: from now on the build counts as running
+    if !cancel.may_run() {
+        return BuildOutcome {
+            ok: false,
+            error: Some("Build cancelled".to_string()),
+            output: String::new(),
+            duration_ms: 0,
+        };
+    }
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
@@ -1043,6 +1091,9 @@ impl BuildRunner for ShellBuildRunner {
                 duration_ms: 0,
             };
         }
+        cancel.prepare();
+        #[cfg(test)]
+        stall::pass(&link.build_cwd, stall::Step::Build);
         if !Path::new(&link.source_dir).is_dir() {
             return BuildOutcome {
                 ok: false,
@@ -1075,6 +1126,7 @@ impl BuildRunner for ShellBuildRunner {
                 run_shell_command_once(link, plugins_dir, &env, self.timeout, cancel);
             if !cancel.is_cancelled() && !outcome.ok && code == Some(127) && from_cache {
                 self.invalidate_cache();
+                cancel.prepare();
                 let (fresh_env, _) = self.resolved_env(true);
                 return run_shell_command_once(link, plugins_dir, &fresh_env, self.timeout, cancel)
                     .1;
@@ -1182,7 +1234,7 @@ struct ManagerState {
     /// By `source_dir`: when the registration of a watcher in flight began. On
     /// a thread of its own, so that a slow one does not hold up the checks.
     registering: BTreeMap<String, Instant>,
-    active_builds: BTreeMap<String, (u64, Arc<BuildCancel>)>,
+    active_builds: BTreeMap<String, Arc<BuildCancel>>,
     next_generation: u64,
     load_error: Option<String>,
     watcher_error: Option<String>,
@@ -1191,6 +1243,15 @@ struct ManagerState {
 }
 
 impl ManagerState {
+    /// Let go of cancelled builds that will never run: their threads may hang
+    /// in a folder that does not answer, and must not hold up the next build.
+    fn forget_unstarted(&mut self) {
+        self.active_builds.retain(|_, cancel| !cancel.never_runs());
+        for (id, rt) in &mut self.entries {
+            rt.building &= self.active_builds.contains_key(id);
+        }
+    }
+
     fn linked_sources(&self) -> BTreeSet<String> {
         self.entries.values().map(|rt| rt.link.source_dir.clone()).collect()
     }
@@ -1357,7 +1418,7 @@ impl PluginLinkManager {
                         existing.debounce_until = None;
                         existing.queued = false;
                         // Keep `building` true if an old worker is still unwinding; cancel it now.
-                        let still_building = if let Some((_, cancel)) = state.active_builds.get(&id) {
+                        let still_building = if let Some(cancel) = state.active_builds.get(&id) {
                             to_cancel.push(Arc::clone(cancel));
                             true
                         } else {
@@ -1376,7 +1437,7 @@ impl PluginLinkManager {
 
             // Remaining entries in `state.entries` were unlinked: cancel any in-flight build.
             for removed_id in state.entries.keys() {
-                if let Some((_, cancel)) = state.active_builds.get(removed_id) {
+                if let Some(cancel) = state.active_builds.get(removed_id) {
                     to_cancel.push(Arc::clone(cancel));
                 }
             }
@@ -1404,6 +1465,8 @@ impl PluginLinkManager {
         for cancel in to_cancel {
             cancel.cancel();
         }
+        // The dispatcher may have looked before the cancels
+        self.state.1.notify_all();
         drop(retired);
         // A folder that does not answer must not hold up the next save, which
         // may be the one that unlinks it.
@@ -1499,7 +1562,7 @@ impl SourceChecker {
                         if !rt.checked && check.started < rt.since {
                             continue;
                         }
-                        let active = state.active_builds.get(id).map(|(_, cancel)| cancel);
+                        let active = state.active_builds.get(id);
                         if replaced && rt.checked {
                             rt.debounce_until = Some(Instant::now() + self.debounce);
                         }
@@ -1548,6 +1611,7 @@ impl SourceChecker {
         for cancel in to_cancel {
             cancel.cancel();
         }
+        self.state.1.notify_all();
         again
     }
 
@@ -1773,7 +1837,7 @@ impl Drop for PluginLinkManager {
             let list = state
                 .active_builds
                 .values()
-                .map(|(_, c)| Arc::clone(c))
+                .cloned()
                 .collect();
             cvar.notify_all();
             list
@@ -1791,7 +1855,11 @@ impl Drop for PluginLinkManager {
         let deadline = Instant::now() + DROP_WAIT;
         let (lock, cvar) = &*self.state;
         let mut state = lock_or_recover(lock);
-        while !state.active_builds.is_empty() {
+        loop {
+            state.forget_unstarted();
+            if state.active_builds.is_empty() {
+                break;
+            }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
@@ -1902,6 +1970,7 @@ fn spawn_dispatcher(checker: SourceChecker, runner: Arc<dyn BuildRunner>) -> Joi
                         last_reconcile = Instant::now();
                     }
 
+                    state.forget_unstarted();
                     let now = Instant::now();
                     let mut ready = Vec::new();
                     let mut next_deadline: Option<Instant> = None;
@@ -1962,10 +2031,8 @@ fn spawn_dispatcher(checker: SourceChecker, runner: Arc<dyn BuildRunner>) -> Joi
                     }
 
                     if !ready.is_empty() {
-                        for (id, gen, _, cancel) in &ready {
-                            state
-                                .active_builds
-                                .insert(id.clone(), (*gen, Arc::clone(cancel)));
+                        for (id, _, _, cancel) in &ready {
+                            state.active_builds.insert(id.clone(), Arc::clone(cancel));
                         }
                         break ready;
                     }
@@ -2010,34 +2077,27 @@ fn spawn_dispatcher(checker: SourceChecker, runner: Arc<dyn BuildRunner>) -> Joi
                     let outcome = runner_clone.run(&link, &plugins_dir_clone, &cancel);
                     let (lock, cvar) = &*state_clone;
                     let mut state = lock_or_recover(lock);
-                    if state
-                        .active_builds
-                        .get(&id)
-                        .is_some_and(|(active_gen, _)| *active_gen == generation)
-                    {
-                        state.active_builds.remove(&id);
+                    if !state.active_builds.get(&id).is_some_and(|active| Arc::ptr_eq(active, &cancel)) {
+                        // Let go of long ago: another build may run by now
+                        return;
                     }
-                    let has_active = state.active_builds.contains_key(&id);
+                    state.active_builds.remove(&id);
                     if let Some(rt) = state.entries.get_mut(&id) {
-                        if rt.generation == generation {
-                            rt.building = false;
-                            if !cancel.is_cancelled() && !rt.missing {
-                                rt.status = LinkBuildStatus {
-                                    state: if outcome.ok {
-                                        BuildState::Ok
-                                    } else {
-                                        BuildState::Error
-                                    },
-                                    last_build_at: Some(crate::runner::now_ms()),
-                                    duration_ms: Some(outcome.duration_ms),
-                                    error: outcome.error,
-                                    output: outcome.output,
-                                };
-                            }
-                        } else if !has_active {
-                            // An edit occurred mid-build and cancelled this generation; release building flag
-                            // so the queued/new generation can start now.
-                            rt.building = false;
+                        // Also after an edit of the link cancelled it: the build of
+                        // the new command can start now
+                        rt.building = false;
+                        if rt.generation == generation && !cancel.is_cancelled() && !rt.missing {
+                            rt.status = LinkBuildStatus {
+                                state: if outcome.ok {
+                                    BuildState::Ok
+                                } else {
+                                    BuildState::Error
+                                },
+                                last_build_at: Some(crate::runner::now_ms()),
+                                duration_ms: Some(outcome.duration_ms),
+                                error: outcome.error,
+                                output: outcome.output,
+                            };
                         }
                     }
                     cvar.notify_all();
@@ -2064,7 +2124,11 @@ pub(crate) mod stall {
     pub(crate) enum Step {
         Check,
         Watch,
-        /// The leader of a build in this working folder ended, and is not reaped.
+        /// By working folder: a build looks at its folders.
+        Build,
+        /// By working folder: the shell is there, and nothing runs in it yet.
+        Start,
+        /// By working folder: the shell ended, and is not reaped.
         Ended,
     }
 
@@ -2680,6 +2744,63 @@ mod tests {
             // SAFETY: kill(..., 0) only probes process existence.
             unsafe { libc::kill(pid, 0) != 0 }
         }));
+    }
+
+    /// The share with the working folder went away: the build hangs before its
+    /// shell starts, or its shell comes up long after the build was replaced.
+    #[cfg(unix)]
+    #[test]
+    fn a_stalled_build_folder_holds_up_no_build_after_a_relink_and_never_writes() {
+        for (step, relink) in [(stall::Step::Build, false), (stall::Step::Start, false), (stall::Step::Build, true), (stall::Step::Start, true)] {
+            let (tmp, cfg, links) = linked(&["share"]);
+            let (dead, written) = (tmp.path().join("dead"), tmp.path().join("written"));
+            fs::create_dir_all(&dead).unwrap();
+            let build = |name: &str, cwd: &Path| PluginLink {
+                build_command: format!("echo {name} >> '{}'; echo {name}", written.display()),
+                build_cwd: cwd.display().to_string(),
+                ..links[0].clone()
+            };
+            let env = vec![("PATH".into(), "/usr/bin:/bin".into())];
+            let runner = Arc::new(ShellBuildRunner::with_test_config(Duration::from_secs(30), env));
+            let mgr = PluginLinkManager::open_with_runner(&cfg, Duration::from_millis(20), runner);
+            let save = |links: Vec<PluginLink>, rebuild: Option<&'static str>| {
+                let mgr = Arc::clone(&mgr);
+                stall::returns("save", move || mgr.save_links(links, rebuild)).unwrap()
+            };
+            let built = |name: &str| {
+                assert!(wait_until(Duration::from_secs(5), || {
+                    let status = status(&snapshot_of(&mgr), "share");
+                    status.state == BuildState::Ok && status.output == name
+                }), "{step:?} {relink}: {:?}", snapshot_of(&mgr));
+            };
+
+            let stall = stall::Stall::hold(&dead, step);
+            save(vec![build("old", &dead)], Some("share"));
+            stall.wait_reached();
+            let old = Arc::clone(&lock_or_recover(&mgr.state.0).active_builds["share"]);
+            // Time in which a shell that is there would have written
+            thread::sleep(Duration::from_millis(200));
+            assert!(!written.exists());
+            if relink {
+                save(Vec::new(), None);
+            }
+            save(vec![build("new", tmp.path())], Some("share"));
+            built("new");
+
+            // It answers now: the old build runs nothing, and says nothing of the link
+            drop(stall);
+            assert!(wait_until(Duration::from_secs(5), || Arc::strong_count(&old) == 1));
+            assert_eq!(fs::read_to_string(&written).unwrap(), "new\n");
+            built("new");
+
+            // Nor does one that hangs keep the service from stopping
+            let stall = stall::Stall::hold(&dead, step);
+            save(vec![build("old", &dead)], Some("share"));
+            stall.wait_reached();
+            let start = Instant::now();
+            stall::returns("drop", move || drop(mgr));
+            assert!(start.elapsed() < DROP_WAIT);
+        }
     }
 
     /// Whether the process is gone, or a zombie on its way out.
