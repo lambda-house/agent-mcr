@@ -40,7 +40,7 @@ const PICK = 'pick';
 const profileName = (p: { id: string; label: string }) => (p.id === 'shell' ? 'Terminal' : p.label);
 
 /**
- * Simple Mode with no agent: one card with one main action. Before the background service is allowed
+ * Spatial Grid Mode with no agent: one card with one main action. Before the background service is allowed
  * that is allowing it, before the first folder choosing one, and then starting the usual agent in the
  * usual folder. The other agents and folders are one step away in their menus.
  */

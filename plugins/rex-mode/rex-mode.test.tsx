@@ -215,8 +215,22 @@ afterEach(async () => {
   pluginRegistry.unregister(plugin.id);
 });
 
-describe('rex-mode plugin', () => {
-  it('is disabled by default and activates/deactivates Simple Mode solely via plugin enablement', async () => {
+describe('Spatial Grid Mode plugin', () => {
+  it('goes by one name, also where it is turned off', async () => {
+    const manifest = JSON.parse(readFileSync(`${process.cwd()}/plugins/rex-mode/manifest.json`, 'utf8'));
+    expect(manifest.name).toBe('Spatial Grid Mode');
+    expect([plugin.id, plugin.name, plugin.description]).toEqual([manifest.id, manifest.name, manifest.description]);
+
+    pluginRegistry.setEnabled(plugin.id, true);
+    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await flush();
+    await openPalette();
+    expect(`${manifest.description} ${document.body.textContent}`).not.toMatch(/\brex\b|simple mode/i);
+    await chooseFromPalette('Turn off Spatial Grid Mode');
+    expect(pluginRegistry.isEnabled(plugin.id)).toBe(false);
+  });
+
+  it('is off by default and shows or hides the grid solely via plugin enablement', async () => {
     expect(pluginRegistry.isEnabled(plugin.id)).toBe(false);
     expect(pluginRegistry.getAppWrappers().some((w) => w.id === 'rex-mode')).toBe(false);
     expect(pluginRegistry.workbench.items('workbench:window-tool').some((t) => t.id === 'rex-mode-switch')).toBe(false);
@@ -344,7 +358,8 @@ describe('rex-mode plugin', () => {
     expect(text).toContain('Settings…');
     expect(text).not.toContain('Hide Sidebar');
     expect(text).not.toContain('Show Sidebar');
-    expect(text).not.toContain('Spatial Grid');
+    // The grid is the base surface, no view to open: the name stands only where the plugin is turned off
+    expect(text.replace('Turn off Spatial Grid Mode', '')).not.toContain('Spatial Grid');
 
     await chooseFromPalette('Changes (Git diff)');
     expect(palette()).toBeNull();

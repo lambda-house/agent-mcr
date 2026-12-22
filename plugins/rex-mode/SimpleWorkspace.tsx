@@ -268,7 +268,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     void refresh();
   }, [refresh]);
 
-  // Know whether session access is on (the journal store may not have been asked yet in simple mode)
+  // Know whether session access is on (the journal store may not have been asked yet in Spatial Grid Mode)
   useEffect(() => {
     if (journalState.enabled !== null) return;
     let alive = true;
@@ -974,8 +974,8 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
       {
         id: 'app:disable-plugin',
         group: 'Application',
-        label: 'Disable Simple Mode (Rex) Plugin',
-        meta: 'Return to Full UI',
+        label: 'Turn off Spatial Grid Mode',
+        meta: 'Return to the full workspace',
         icon: <PowerOff size={13} />,
         run: () => pluginRegistry.setEnabled('rex-mode', false),
       },
@@ -1094,7 +1094,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     return groups;
   }, [paletteItems]);
 
-  // Rex keyboard shortcuts (capture phase + stopPropagation prevents Workbench useCommandKeys from firing underneath)
+  // Keyboard shortcuts (capture phase + stopPropagation prevents Workbench useCommandKeys from firing underneath)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = PLATFORM === 'macos' ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;

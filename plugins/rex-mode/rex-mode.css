@@ -1,5 +1,5 @@
 /* ============================================================
-   Simple Mode (Rex-style) — full-window canvas workspace.
+   Spatial Grid Mode: full-window canvas workspace.
    Uses only variables from @lambda-house/tokens.
    ============================================================ */
 
@@ -266,7 +266,7 @@
   background: var(--canvas);
 }
 
-/* Blank body for terminal windows keeps the old simple-mode notice hidden */
+/* Blank body for terminal windows keeps the terminal notice hidden */
 .rex-shell .hs-terminal-notice {
   display: none;
 }

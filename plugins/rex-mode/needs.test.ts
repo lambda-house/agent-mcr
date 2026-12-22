@@ -6,7 +6,7 @@ import { asksOperator, canMarkSeen, noticeText } from './liveRow';
 const session = (harness: Record<string, unknown>, extra: Partial<Hosted> = {}): Hosted =>
   ({ id: 's', cwd: '/p', argv: [], started: 0, meta: {}, exit: null, ...extra, harness: { state: 'working', ...harness } }) as unknown as Hosted;
 
-describe('asksOperator: what rex-mode counts as "need you"', () => {
+describe('asksOperator: what Spatial Grid Mode counts as "need you"', () => {
   it('counts a prompt in the terminal, its own or a subagent of it, and a needs_human ask', () => {
     expect(asksOperator(session({ state: 'waiting', attention: { kind: 'permission', text: 'Allow Bash?', since: 1 } }))).toBe(true);
     // A Claude subagent's prompt waits in this same terminal: the harness marks it `child`, and only here can it be answered

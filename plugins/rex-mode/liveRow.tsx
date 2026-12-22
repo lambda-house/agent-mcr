@@ -68,7 +68,7 @@ function estimatedCost(s: Session): number | null {
  * prompt on record. A needs_human mark outlives prompts the harness types (a message or task notice
  * is not the operator's answer), so a session that is working again has moved on and is left out;
  * it comes back if it stops with the report still open. An ended session counts only with an open
- * needs_human report. The host's `needsYou` is true for any mark, so rex-mode decides here.
+ * needs_human report. The host's `needsYou` is true for any mark, so Spatial Grid Mode decides here.
  */
 export function asksOperator(h: Hosted): boolean {
   const mark = h.harness?.attention as (NonNullable<Hosted['harness']>['attention'] & { own?: boolean }) | undefined;

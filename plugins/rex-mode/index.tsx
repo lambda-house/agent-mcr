@@ -55,10 +55,10 @@ function RexModeShell({ children }: { children: ReactNode }) {
 
 export const plugin = createPlugin({
   id: 'rex-mode',
-  name: 'Simple Mode (Rex)',
+  name: 'Spatial Grid Mode',
   version: '1.1.0',
   description:
-    'Full-window canvas workspace where sessions, terminals, and app views open as movable windows (with a Control Panel). Enable this plugin to use Simple Mode; disable it to return to the full Workbench UI.',
+    'See all your agents as cards on one grid, grouped by project: which ones work, what they do now and which need you. Open a card to use its terminal. While this is on, it takes the place of the usual window; turn it off to return to the full workspace.',
   defaultDisabled: true,
   setup(api) {
     api.registerAppWrapper({
