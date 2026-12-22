@@ -310,6 +310,40 @@ describe('SpatialGrid', () => {
     expect(place().m2).toMatchObject({ col: 2, row: 4 });
   });
 
+  it('keeps the wheel and the keys over a result for its text, and leaves the grid its own', async () => {
+    localStorage.clear();
+    clearPluginState('spatial-grid');
+    const done = session('p1', '/w/p', 'Client', { state: 'idle' });
+    (done.hosted.harness as { lastMessage?: string }).lastMessage = 'Done.';
+    await act(async () => root.render(<SpatialGrid sessions={[done]} onOpen={() => {}} />));
+    await act(async () => host.querySelector<HTMLButtonElement>('.sg-peek-btn')!.click());
+    const body = host.querySelector<HTMLElement>('.sg-peek-body')!;
+    expect(document.activeElement).toBe(body);
+    const pan = () => host.querySelector<HTMLElement>('.sg-grid-world')!.style.transform;
+    const wheel = async (el: Element, init: WheelEventInit = {}) => {
+      const e = new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: 200 });
+      // happy-dom drops the modifiers of a wheel event
+      for (const [k, v] of Object.entries(init)) Object.defineProperty(e, k, { value: v });
+      await act(async () => void el.dispatchEvent(e));
+      return e.defaultPrevented;
+    };
+    const before = pan();
+    // Over the text the browser scrolls it (also at its end: overscroll-behavior); elsewhere nothing moves
+    expect(await wheel(body.querySelector('.sg-md')!)).toBe(false);
+    expect(await wheel(host.querySelector('.sg-peek-head strong')!)).toBe(true);
+    expect(await wheel(body, { ctrlKey: true })).toBe(true);
+    expect(await wheel(body, { metaKey: true })).toBe(true);
+    expect(pan()).toBe(before);
+    for (const [key, code] of [[' ', 'Space'], ['s', 'KeyS'], ['/', 'Slash'], ['ArrowDown', 'ArrowDown']]) {
+      const e = new KeyboardEvent('keydown', { key, code, bubbles: true, cancelable: true });
+      await act(async () => void body.dispatchEvent(e));
+      expect(e.defaultPrevented).toBe(false);
+    }
+    expect(host.querySelector('.sg-grid.space, .sg-grid-command')).toBeNull();
+    // Beside the panel the wheel is the grid's, as ever
+    expect(await wheel(host.querySelector('.sg-grid-bg')!)).toBe(true);
+  });
+
   it('opens a result in full from the button at its end, not on hover, and closes it', async () => {
     localStorage.clear();
     clearPluginState('spatial-grid');
@@ -337,9 +371,9 @@ describe('SpatialGrid', () => {
     // The pointer leaving changes nothing; its X closes it, the button opens it again
     await act(async () => lead.dispatchEvent(new PointerEvent('pointerout', { bubbles: true })));
     expect(host.querySelector('.sg-peek')).not.toBeNull();
-    // Two icon buttons and no words above the text; it keeps its name for a screen reader
+    // The word Result and two icon buttons above the text; it keeps its name for a screen reader
     expect([...peek.querySelectorAll('.sg-peek-head button')].map((b) => b.getAttribute('aria-label'))).toEqual(['Copy', 'Close (Esc)']);
-    expect(peek.querySelector('.sg-peek-head')!.textContent).toBe('');
+    expect(peek.querySelector('.sg-peek-head')!.textContent).toBe('Result');
     expect(peek.getAttribute('aria-label')).toBe('Full result of Client');
 
     const writeText = vi.fn().mockResolvedValue(undefined);

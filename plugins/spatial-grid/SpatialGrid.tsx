@@ -351,7 +351,15 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent, leaving = NO
     const el = rootRef.current;
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
-      if ((e.target as Element | null)?.closest?.('.sg-grid-command')) return;
+      const target = e.target as Element | null;
+      if (target?.closest?.('.sg-grid-command')) return;
+      // Over the result the wheel is its text's, never the grid's. Nothing else there takes it: no pinch
+      // or Cmd+wheel zooms the page, and over the header nothing moves. At an end of the text it stops
+      // there (spatial-grid.css)
+      if (target?.closest?.('.sg-peek')) {
+        if (e.ctrlKey || e.metaKey || !target.closest('.sg-peek-body')) e.preventDefault();
+        return;
+      }
       e.preventDefault();
       cancelAnimationFrame(panAnim.current);
       const unit = e.deltaMode === 1 ? 16 : 1;
@@ -951,6 +959,10 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent, leaving = NO
     if (peek) rootRef.current?.querySelector<HTMLElement>(`[data-session-id="${CSS.escape(peek.id)}"] .sg-peek-btn`)?.focus({ preventScroll: true });
     setPeek(null);
   };
+  // Opening it gives its text the focus. Not on a redraw of the same one, as after a drag of the grid
+  useEffect(() => {
+    if (peek) rootRef.current?.querySelector<HTMLElement>('.sg-peek-body')?.focus({ preventScroll: true });
+  }, [peek]);
   const onPeek = useCallback(
     (id: string) => {
       onSeen?.(id);
@@ -970,7 +982,8 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent, leaving = NO
       closePeek();
       return;
     }
-    if ((e.target as Element).closest('input, textarea, button')) return;
+    // The keys of the result's text scroll it (arrows, Space, Home), not the grid
+    if ((e.target as Element).closest('input, textarea, button, .sg-peek')) return;
     if (e.key === 'Escape') {
       if (selected.size || selectedProject) {
         e.stopPropagation();

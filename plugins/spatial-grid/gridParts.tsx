@@ -752,9 +752,10 @@ export function ResultPeek({
       // Placed by left/top, not a transform: its grow-in scale then works round its own corner
       style={{ width: PEEK_WIDTH, left: x, top: rect.top }}
       onPointerDown={stop}
-      onWheel={stop}
+      onDoubleClick={stop}
     >
       <div className="sg-peek-head">
+        <strong>Result</strong>
         <button
           type="button"
           className="sg-window-btn"
@@ -771,9 +772,8 @@ export function ResultPeek({
           {copied ? 'Copied' : ''}
         </span>
       </div>
-      <div className="sg-peek-body">
-        {/* The buttons' room in the first line: the text wraps before them */}
-        <span className="sg-peek-room" aria-hidden="true" />
+      {/* Takes the focus on opening, so the keys scroll it */}
+      <div className="sg-peek-body" tabIndex={0}>
         <Markdown text={text} />
       </div>
     </div>
