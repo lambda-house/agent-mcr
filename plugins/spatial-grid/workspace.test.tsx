@@ -906,6 +906,18 @@ describe('Spatial Grid Mode plugin', () => {
     expect(cardOf('sess-2').querySelector('.hs-state')!.textContent).toContain('Stopped');
   });
 
+  it('always asks when the Control Panel closes a session, listed after the windows', async () => {
+    await showGrid();
+    await openSessionWindow('sess-1');
+    await openPalette();
+    const text = paletteText();
+    expect(text.indexOf('Close Fix auth')).toBeGreaterThan(-1);
+    expect(text.indexOf('Close Fix auth')).toBeLessThan(text.indexOf('Close session '));
+    await chooseFromPalette('Close session Add tests');
+    expect(harnessApi.signal).not.toHaveBeenCalled();
+    expect(cardOf('sess-2').textContent).toContain('Close this session?');
+  });
+
   it('has Minimize/Expand and Close session where the badge is, and neither opens the card', async () => {
     await showGrid();
     const slot = () => cardOf('sess-2').querySelector('.sg-badge-slot')!;
@@ -934,6 +946,7 @@ describe('Spatial Grid Mode plugin', () => {
     await showGrid();
     await openPalette();
     await chooseFromPalette('Close session Add tests');
+    await clickButton('.sg-close-btn.danger');
     listed('2', [ended('sess-2')]);
     await settle(500);
     expect(cardOf('sess-2').querySelector('[role="alert"]')!.textContent).toContain('a report you have not seen');

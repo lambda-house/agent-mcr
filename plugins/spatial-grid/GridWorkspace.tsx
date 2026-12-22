@@ -885,16 +885,6 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
       run: () => void openSupervisor(),
     });
 
-    for (const { session: h } of active) {
-      items.push({
-        id: `end:${h.id}`,
-        group: 'Close Session',
-        label: `Close session ${liveSessionLabel(h, sessionTitles)}`,
-        icon: <PowerOff size={13} />,
-        run: () => closeRef.current(h.id),
-      });
-    }
-
     // 6. Open windows, to close from here
     const label = (id: string) => {
       const h = hostedById.get(id);
@@ -923,6 +913,17 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
         label: 'Close All Windows',
         icon: <X size={13} />,
         run: () => open.forEach((w) => closeWin(w.id)),
+      });
+    }
+
+    for (const { session: h } of active) {
+      items.push({
+        id: `end:${h.id}`,
+        group: 'Close Session',
+        label: `Close session ${liveSessionLabel(h, sessionTitles)}`,
+        icon: <PowerOff size={13} />,
+        // Typed and entered without a look at the card: always asked (review)
+        run: () => closeRef.current(h.id, true),
       });
     }
 
