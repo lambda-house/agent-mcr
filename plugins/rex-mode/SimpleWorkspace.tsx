@@ -210,6 +210,8 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
   const [consentNeeded, setConsentNeeded] = useState(false);
   // Once asked for, the empty screen stays after the answer instead of waiting for the first list
   const [consentAsked, setConsentAsked] = useState(false);
+  // The first status call answered or failed. `error` cannot tell: the next start clears it
+  const [statusAsked, setStatusAsked] = useState(false);
   const [error, setError] = useState('');
   const [starting, setStarting] = useState(false);
   // The folder chosen on the empty screen; the next start takes it, then the usual one shows again
@@ -251,10 +253,12 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
       const s = await harnessApi.status();
       if (!mounted.current) return;
       setStatus(s);
+      setStatusAsked(true);
       setConsentNeeded(false);
       setError('');
     } catch (e) {
       if (!mounted.current) return;
+      setStatusAsked(true);
       if (notAllowed(e)) {
         setConsentNeeded(true);
         setConsentAsked(true);
@@ -373,7 +377,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
       alive = false;
     };
   }, [settingsOpen]);
-  const lookingForAgents = foundAgents === null || (!status && !error);
+  const lookingForAgents = foundAgents === null || !statusAsked;
 
   // The installed agents and the terminal; every one while it is not known which are installed.
   // `status.profiles` alone is every agent this build knows.
@@ -1418,7 +1422,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
   // Nothing shows before it is known which of its states is true: a first run is one only when the
   // session list and the past sessions have both answered
   const nothingPinned = pinned.length === 0;
-  const emptyKnown = consentAsked || !!error || (live !== null && (!nothingPinned || resumableRead !== null));
+  const emptyKnown = consentAsked || (statusAsked && !status) || (live !== null && (!nothingPinned || resumableRead !== null));
   const emptyState = noAgents && emptyKnown && (
     <EmptyGrid
       chosen={startFolder}

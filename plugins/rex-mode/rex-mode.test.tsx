@@ -648,6 +648,34 @@ describe('Spatial Grid Mode plugin', () => {
       expect(main().textContent).toBe('Start Codex');
     });
 
+    it('gives the button back when an agent ends, though the status could not be read when the window opened', async () => {
+      vi.mocked(harnessApi.status).mockRejectedValueOnce(new Error('no answer'));
+      await show(['/Users/dev/app'], [past()]);
+      expect(host.querySelector('[role="alert"]')?.textContent).toContain('no answer');
+      const running = { stamp: '2', sessions: [makeSession({ id: 'sess-new', cwd: '/Users/dev/app' })] };
+      vi.mocked(harnessApi.listSince).mockResolvedValue(running);
+      await act(async () => main().click());
+      await settle(300);
+      expect(card()).toBeNull();
+      vi.mocked(harnessApi.listSince).mockResolvedValue({ stamp: '3', sessions: [] });
+      await settle(300);
+      expect(main().textContent).toBe('Start Claude Code');
+      expect([...card()!.querySelectorAll<HTMLButtonElement>('button')].filter((b) => b.disabled)).toEqual([]);
+    });
+
+    it('stays while an agent starts, though neither the status nor the session list could be read', async () => {
+      localStorage.setItem('agent-mcr-simple-folders', JSON.stringify(['/Users/dev/app']));
+      vi.mocked(harnessApi.status).mockRejectedValue(new Error('no answer'));
+      vi.mocked(harnessApi.listSince).mockReturnValue(new Promise(() => {}));
+      vi.mocked(harnessApi.spawn).mockReturnValue(new Promise(() => {}));
+      pluginRegistry.setEnabled(plugin.id, true);
+      await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+      await flush();
+      await act(async () => main().click());
+      expect(card()).not.toBeNull();
+      expect(main().textContent).toBe('Starting…');
+    });
+
     it('starts from what ran last when the last agent ends', async () => {
       await show(['/Users/dev/app', '/Users/dev/site']);
       vi.mocked(harnessApi.listSince).mockResolvedValue({ stamp: '2', sessions: [makeSession({ cwd: '/Users/dev/site' })] });
