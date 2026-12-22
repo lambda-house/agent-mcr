@@ -1,8 +1,9 @@
 // @vitest-environment happy-dom
-import { act, type ReactNode } from 'react';
+import { act, useState, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { Workbench } from '@lambda-house/workbench';
+import type { Resumable } from '../utils/harness';
 import { createPlugin, pluginRegistry, type McrPlugin, type PluginApi } from './index';
 import { reportPluginStatus, type ReportedPlugin } from './report';
 import { RuntimePluginManager, type UiPluginView } from './runtime';
@@ -47,7 +48,7 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
-  act(() => { root.unmount(); mgr.dispose(); });
+  act(() => { root.unmount(); mgr.dispose(); pluginRegistry.unregister('surface'); });
   host.remove();
   vi.restoreAllMocks();
 });
@@ -75,6 +76,85 @@ it.each(crashing)('falls back to the full UI when %s throws, says why, and loads
   await read('3', (api) => api.registerAppWrapper({ id: 'mode', wrap: () => <p>Simple mode again</p> }));
   expect(host.textContent).toBe('Simple mode again');
   expect(mgr.getSnapshot().errors.size).toBe(0);
+});
+
+/** The window with the palette open. Sessions, which draws the overlays, stands in as a surface of its own */
+const palette = async () => {
+  const Overlays = () => <>{pluginRegistry.getGlobalOverlays().map((o) => <div key={o.id}>{o.render({} as never)}</div>)}</>;
+  act(() => pluginRegistry.workbench.register({ id: 'surface', name: 'Surface', required: true, setup: (api) => api.contribute('workbench:surface', { id: 'sessions', label: 'Sessions', render: () => <Overlays /> }) }));
+  act(() => root.render(
+    <Workbench registry={pluginRegistry.workbench} surface="sessions" onSurface={() => {}} commandContext={() => null} useCommandContext={() => null}
+      menu={[{ id: 'app.command', label: 'A command', run: () => {} }]} palette={{ open: true, onOpenChange: () => {} }} settings={{ open: false, onOpenChange: () => {} }} />,
+  ));
+  await settle();
+};
+const search = (query: string) => act(async () => {
+  const input = document.querySelector<HTMLInputElement>('.cmd-search__input')!;
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, query);
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+});
+// Without the built-in command panel's own groups
+const found = () => [...document.querySelectorAll('.cmd-group:is([aria-label="Mode"], [aria-label="Commands"]) .cmd-item__label')].map((l) => l.textContent);
+
+it('lists what a plugin finds in the palette, by the query and its own state', async () => {
+  let more!: (n: number) => void;
+  await read('2', (api) => api.registerPaletteProvider({ id: 'mode-items', order: 1, useResults: (query) => {
+    const [count, setCount] = useState(1);
+    more = setCount;
+    return { items: Array.from({ length: count }, (_, i) => ({ id: `i${i}`, group: 'Mode', label: `${query}#${i}`, run: () => {} })), toolbar: <b data-filter>all</b> };
+  } }));
+  await palette();
+  expect(found()).toEqual(['#0', 'A command']);
+  expect(document.querySelector('.cmd-subbar [data-filter]')).not.toBeNull();
+  await search('comm');
+  expect(found()).toEqual(['comm#0', 'A command']);
+  act(() => more(2));
+  expect(found()).toEqual(['comm#0', 'comm#1', 'A command']);
+});
+
+const inPalette: Array<[string, (query: string) => ReturnType<Parameters<PluginApi['registerPaletteProvider']>[0]['useResults']>]> = [
+  ['its hook throws', () => { throw new Error('no such pane'); }],
+  // Fewer hooks than the render before: React blames the component that called them
+  ['its hook throws on a later query, before its other hooks', (query) => {
+    if (query) throw new Error('no such pane');
+    useState(0);
+    return { items: [] };
+  }],
+  ['it answers with no list', () => ({}) as never],
+  ['a row it made throws', () => ({ items: [{ id: 'x', group: 'Mode', label: 'x', row: <Boom />, run: () => {} }] })],
+  ['its filters throw', () => ({ items: [], toolbar: <Boom /> })],
+];
+it.each(inPalette)('keeps the palette and the window when %s', async (_, useResults) => {
+  await read('2', (api) => api.registerPaletteProvider({ id: 'mode-items', useResults }));
+  await palette();
+  await search('comm');
+  expect(found()).toEqual(['A command']);
+  expect(fullUi()).not.toBeNull();
+  expect(mgr.getSnapshot().errors.get('ext-mode')).toMatch(/^crashed while drawing: /);
+  expect(mgr.getSnapshot().loaded.has('ext-mode')).toBe(false);
+});
+
+it.each(['registerTopTab', 'registerSettingsTab', 'registerEmptyAction'] as const)('keeps the window when the icon given to %s throws', async (register) => {
+  await read('2', (api) => (api[register] as (x: object) => void)({ id: 'mode-x', label: 'Mode', title: 'Mode', subtitle: '', icon: <Boom />, render: () => null, onClick: () => {} }));
+  const icons = [...pluginRegistry.getTopTabs(), ...pluginRegistry.getSettingsTabs(), ...pluginRegistry.getEmptyActions()].filter((x) => x.id === 'mode-x');
+  expect(icons).toHaveLength(1);
+  act(() => root.render(<p>Still here{icons[0].icon}</p>));
+  expect(host.textContent).toBe('Still here');
+  expect(mgr.getSnapshot().errors.get('ext-mode')).toContain('no such pane');
+});
+
+it('takes no error and nothing but words from what a plugin says of past sessions', async () => {
+  const past = { id: 's' } as Resumable;
+  const say = () => pluginRegistry.getSessionEnrichers().map((e) => e.enrichResumable?.(past));
+  await read('2', (api) => api.registerSessionEnricher({ id: 'mode-tags', enrichResumable: () => ({ role: { evil: 1 } as never, tags: ['ok', 7 as never] }) }));
+  expect(say()).toEqual([{ role: undefined, tags: ['ok'] }]);
+  expect(mgr.getSnapshot().errors.size).toBe(0);
+
+  await read('3', (api) => api.registerSessionEnricher({ id: 'mode-tags', enrichResumable: () => { throw new Error('no such pane'); } }));
+  expect(say()).toEqual([null]);
+  await settle();
+  expect(mgr.getSnapshot().errors.get('ext-mode')).toContain('no such pane');
+  expect(say()).toEqual([]);
 });
 
 it('does not run the crashed files again on every notice, only when asked to', async () => {

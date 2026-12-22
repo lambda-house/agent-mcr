@@ -244,9 +244,10 @@ function TopTabView({ tab }: { tab: TopTabPlugin }) {
 function mcrApi(api: WorkbenchPluginApi, onCrash: (error: unknown) => void): PluginApi {
   const contained = (owner: unknown, draw: () => React.ReactNode, fallback?: () => React.ReactNode) =>
     createElement(Contained, { owner, draw, fallback, onCrash });
+  const icon = (owner: unknown, node: React.ReactNode) => node && contained(owner, () => node);
   return {
     registerTopTab: tab => api.contribute('workbench:view', {
-      surface: 'sessions', id: tab.id, label: tab.label, title: tab.title, icon: tab.icon, order: tab.order,
+      surface: 'sessions', id: tab.id, label: tab.label, title: tab.title, icon: icon(tab, tab.icon), order: tab.order,
       render: () => contained(tab, () => createElement(TopTabView, { tab })),
     }),
     registerPaletteProvider: provider => api.contribute('workbench:palette-provider', provider),
@@ -254,8 +255,21 @@ function mcrApi(api: WorkbenchPluginApi, onCrash: (error: unknown) => void): Plu
       ...pane, renderTitle: ctx => contained(pane, () => pane.renderTitle(ctx)), renderBody: ctx => contained(pane, () => pane.renderBody(ctx)),
     }),
     registerSidebarSection: section => api.contribute('live:sidebar-section', { ...section, render: ctx => contained(section, () => section.render(ctx)) }),
-    registerEmptyAction: action => api.contribute('live:empty-action', action),
-    registerSessionEnricher: enricher => api.contribute('live:session-enricher', enricher),
+    registerEmptyAction: action => api.contribute('live:empty-action', { ...action, icon: icon(action, action.icon) }),
+    // Live calls it while it draws its list: it gets words or nothing, never an error
+    registerSessionEnricher: enricher => api.contribute('live:session-enricher', {
+      ...enricher,
+      enrichResumable: past => {
+        try {
+          const said = enricher.enrichResumable?.(past);
+          return said ? { ...said, role: typeof said.role === 'string' ? said.role : undefined, tags: said.tags?.filter(tag => typeof tag === 'string') } : null;
+        } catch (error) {
+          // Not while Live draws: the plugin is unloaded for it
+          queueMicrotask(() => onCrash(error));
+          return null;
+        }
+      },
+    }),
     // Without its wrapper the window is the full UI
     registerAppWrapper: wrapper => api.contribute('workbench:wrapper', { ...wrapper, wrap: children => contained(wrapper, () => wrapper.wrap(children), () => children) }),
     registerWindowTool: tool => api.contribute('workbench:window-tool', { ...tool, render: () => contained(tool, tool.render) }),
@@ -263,7 +277,7 @@ function mcrApi(api: WorkbenchPluginApi, onCrash: (error: unknown) => void): Plu
     // A plugin's tab without a group or icon goes under Workspace & Agent, with the puzzle
     registerSettingsTab: tab => api.contribute('workbench:settings-tab', {
       id: tab.id, label: tab.label, group: tab.group ?? 'Workspace & Agent', order: tab.order ?? 100,
-      icon: tab.icon ?? createElement(Puzzle, { size: 15 }), render: () => contained(tab, tab.render),
+      icon: icon(tab, tab.icon) ?? createElement(Puzzle, { size: 15 }), render: () => contained(tab, tab.render),
     }),
     overrideComponent: (slot, render) => {
       const draw = render as (ctx: { defaultRender?: () => React.ReactNode }) => React.ReactNode;

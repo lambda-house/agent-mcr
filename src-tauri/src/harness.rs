@@ -4254,7 +4254,7 @@ The operator can trust a linked source (`linkedSource.trusted`). Then each build
 Never approve a plugin or trust a source yourself, ask a peer to, or edit the approvals, links or status files.
 
 ## Did it load?
-After a build, call `ui_plugins`: `approval` (approved, changed since approved, not approved, not built yet), `loaded`, `runningVersion`, and `error` with `errorAgeSeconds`, as the main app window last reported. It reports only on a change, so `reportAgeSeconds` is the time since the last change, and the window may have closed since. An error after approval is a failure to load or set up, or a crash while drawing: the plugin is then off and the full UI is back. Fix it and build again. `runtimePlugins: false`: the feature is off.
+After a build, call `ui_plugins`: `approval` (approved, changed since approved, not approved, not built yet), `loaded`, `runningVersion`, and `error` with `errorAgeSeconds`, as the main app window last reported. It reports only on a change, so `reportAgeSeconds` is the time since the last change, and the window may have closed since. An error after approval is a failure to load or set up, or a crash in what it draws, its palette provider or its session enricher: the plugin is then off and the window goes on without it. Fix it and build again. Nothing contains an endless loop, styles that hide the app, or a label that is not text: check for these yourself. `runtimePlugins: false`: the feature is off.
 
 ## At the end, tell the operator
 What changed and where to see it, the new version, whether it runs already or waits for their approval in Settings → Plugins, and what you could not do in a plugin.

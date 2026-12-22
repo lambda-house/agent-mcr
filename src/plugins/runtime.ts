@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { pluginRegistry, type McrPlugin } from './sdk';
 import { isBuiltInOrRequiredPlugin } from './index';
+import { isolatedPalette } from './isolatedPalette';
 import { clearPluginState } from './pluginState';
 
 export const SUPPORTED_HOST_API = '0';
@@ -252,7 +253,14 @@ export class RuntimePluginManager {
         injectPluginStyle(id, bundle.css);
         let userCleanup: void | (() => void);
         try {
-          userCleanup = candidate.setup(api);
+          userCleanup = candidate.setup({
+            ...api,
+            registerPaletteProvider: (theirs) => {
+              const { provider, source } = isolatedPalette(theirs, (error) => this.crashed(id, error));
+              api.registerPaletteProvider(provider);
+              api.registerGlobalOverlay({ id: `palette:${theirs.id}`, render: source });
+            },
+          });
         } catch (error) {
           setupError = error;
           removePluginStyle(id);
