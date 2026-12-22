@@ -112,7 +112,7 @@ function Card({ card, state, dir, busy, editing, children, on }: {
     ...(known?.approvedDigest && known.approvedDigest !== known.digest ? [{ label: 'Approved SHA-256', value: known.approvedDigest, mono: true }] : []),
   ];
   return (
-    <div className={`settings-card settings-runtime-plugin${action ? ` needs-you is-${state.tone}` : ''}`} role="group" aria-labelledby={title} data-plugin={id}>
+    <div className={`settings-card settings-runtime-plugin${action ? ` is-${state.tone}` : ''}`} role="group" aria-labelledby={title} data-plugin={id}>
       <div className="settings-runtime-plugin-head">
         <div className="settings-plugin-icon" aria-hidden="true"><Puzzle size={16} /></div>
         <div className="settings-plugin-body">

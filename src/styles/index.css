@@ -85,10 +85,9 @@
 
 .settings-modal .settings-runtime-plugin { padding: 14px 16px; }
 
-/* What waits for the person stands out: its edge has the state's colour */
-.settings-modal .settings-runtime-plugin.needs-you { border-left-width: 4px; padding-left: 13px; }
-.settings-modal .settings-runtime-plugin.is-warn { border-color: var(--warn-line); border-left-color: var(--warn); }
-.settings-modal .settings-runtime-plugin.is-danger { border-color: var(--danger-line); border-left-color: var(--danger); }
+/* What waits for the person has a border in the state's colour */
+.settings-modal .settings-runtime-plugin.is-warn { border-color: var(--warn-line); }
+.settings-modal .settings-runtime-plugin.is-danger { border-color: var(--danger-line); }
 
 .settings-runtime-plugin-head {
   display: flex;
