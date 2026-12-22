@@ -189,6 +189,7 @@ export interface SimpleWorkspaceProps {
 export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
   const theme = useStore((s) => s.theme);
   const setTheme = useStore((s) => s.setTheme);
+  const settingsOpen = useStore((s) => s.settingsOpen);
   const setSettingsOpen = useStore((s) => s.setSettingsOpen);
 
   const [status, setStatus] = useState<HarnessStatus | null>(null);
@@ -356,15 +357,40 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
       : null);
   const focusedSession = contextSessionId ? hostedById.get(contextSessionId) ?? null : null;
 
+  // The agents the login shell finds, as Live asks for them: null until it answers, undefined when it
+  // cannot tell. Asked again when Settings closes, where an agent may have been installed.
+  const [foundAgents, setFoundAgents] = useState<string[] | null | undefined>(null);
+  useEffect(() => {
+    if (settingsOpen) return;
+    let alive = true;
+    Promise.resolve()
+      .then(() => harnessApi.installedAgents())
+      .catch(() => undefined)
+      .then((ids) => {
+        if (alive) setFoundAgents(ids ?? undefined);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [settingsOpen]);
+  const lookingForAgents = foundAgents === null || (!status && !error);
+
+  // The installed agents and the terminal; every one while it is not known which are installed.
+  // `status.profiles` alone is every agent this build knows.
   const startable = useMemo(() => {
-    const profiles = status?.profiles ?? [];
-    if (profiles.length > 0) return profiles;
-    return [
-      { id: 'claude', label: 'Claude Code' },
-      { id: 'codex', label: 'Codex' },
-      { id: 'shell', label: 'Terminal' },
-    ];
-  }, [status]);
+    const profiles = status?.profiles?.length
+      ? status.profiles
+      : [
+          { id: 'claude', label: 'Claude Code' },
+          { id: 'codex', label: 'Codex' },
+          { id: 'shell', label: 'Terminal' },
+        ];
+    // An agent before a terminal program (Pi), as in Live
+    const terminal = (id: string) => Number(status?.agents?.find((a) => a.id === id)?.kind === 'terminal');
+    return profiles
+      .filter((p) => p.id === 'shell' || !foundAgents || foundAgents.includes(p.id))
+      .sort((a, b) => terminal(a.id) - terminal(b.id));
+  }, [status, foundAgents]);
 
   const defaultCwd = useMemo(() => {
     if (focusedSession?.cwd) return focusedSession.cwd;
@@ -1400,6 +1426,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
       folders={folderChoices}
       fallback={defaultCwd}
       profiles={startable}
+      looking={lookingForAgents}
       past={resumable}
       firstRun={nothingPinned && resumable.length === 0 && !hosted.some((h) => !h.meta.install)}
       consentNeeded={consentNeeded}

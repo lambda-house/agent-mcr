@@ -13,7 +13,10 @@ export interface EmptyGridProps {
   folders: string[];
   /** Where an agent starts when neither a pinned folder nor a past session tells */
   fallback: string;
+  /** What can be started here: the installed agents and the terminal */
   profiles: { id: string; label: string }[];
+  /** Not known yet which agents are installed: nothing starts */
+  looking: boolean;
   past: PastSession[];
   /** No folder yet: nothing pinned, nothing ran, nothing to pick up */
   firstRun: boolean;
@@ -42,7 +45,7 @@ const profileName = (p: { id: string; label: string }) => (p.id === 'shell' ? 'T
  * usual folder. The other agents and folders are one step away in their menus.
  */
 export default function EmptyGrid(props: EmptyGridProps) {
-  const { pinned, profiles, past, firstRun, consentNeeded, busy, active, fullFolder, shortFolder } = props;
+  const { pinned, profiles, looking, past, firstRun, consentNeeded, busy, active, fullFolder, shortFolder } = props;
   const mainRef = useRef<HTMLButtonElement>(null);
   const othersRef = useRef<HTMLButtonElement>(null);
   const [menuAt, setMenuAt] = useState<{ top: number; right: number } | null>(null);
@@ -52,7 +55,7 @@ export default function EmptyGrid(props: EmptyGridProps) {
   useEffect(() => {
     if (!active || busy || consentNeeded) return;
     if (!document.activeElement || document.activeElement === document.body) mainRef.current?.focus({ preventScroll: true });
-  }, [active, busy, consentNeeded, firstRun]);
+  }, [active, busy, looking, consentNeeded, firstRun]);
 
   // The menu stands beside the card: inside, the card's entrance transform would misplace it
   const card = (title: string, children: ReactNode, menu?: ReactNode) => (
@@ -93,12 +96,15 @@ export default function EmptyGrid(props: EmptyGridProps) {
   const folders = props.folders.includes(cwd) ? props.folders : [cwd, ...props.folders];
   const usual = usualAgent(profiles, past, cwd);
   const others = profiles.filter((p) => p.id !== usual.id);
-  // One whose folder is gone cannot be resumed: it stays in All past sessions
-  const recent = past.filter((r) => !r.gone).slice(0, 3);
+  // One whose folder or agent is gone cannot be resumed: it stays in All past sessions
+  const recent = past.filter((r) => !r.gone && profiles.some((p) => p.id === r.agent)).slice(0, 3);
 
   return card(
     'No agents running',
     <>
+      {!looking && usual.id === 'shell' && (
+        <p>No agent was found on your PATH. Settings → Agents shows what it found, and the install guides.</p>
+      )}
       <div className="rex-empty-start">
         <label className="rex-empty-folder" title={fullFolder(cwd)}>
           <Folder size={14} aria-hidden="true" />
@@ -123,10 +129,10 @@ export default function EmptyGrid(props: EmptyGridProps) {
             ref={mainRef}
             type="button"
             className="rex-primary-btn"
-            disabled={busy}
+            disabled={busy || looking}
             onClick={() => props.onStart(usual.id, cwd)}
           >
-            {busy ? 'Starting…' : `Start ${profileName(usual)}`}
+            {busy ? 'Starting…' : looking ? 'Looking for agents…' : `Start ${profileName(usual)}`}
           </button>
           {others.length > 0 && (
             <button
@@ -137,7 +143,7 @@ export default function EmptyGrid(props: EmptyGridProps) {
               title="Start another agent"
               aria-haspopup="menu"
               aria-expanded={!!menuAt}
-              disabled={busy}
+              disabled={busy || looking}
               onClick={(e) => {
                 const box = e.currentTarget.getBoundingClientRect();
                 setMenuAt(menuAt ? null : { top: box.bottom + 4, right: window.innerWidth - box.right });
@@ -167,7 +173,7 @@ export default function EmptyGrid(props: EmptyGridProps) {
                 className="rex-empty-past-row"
                 aria-label={`Resume ${title}, ${shortFolder(r.cwd)}, ${age}`}
                 title={`${title}\n${fullFolder(r.cwd)}`}
-                disabled={busy}
+                disabled={busy || looking}
                 onClick={() => props.onResume(r)}
               >
                 <AgentMark profile={r.agent} size={14} />

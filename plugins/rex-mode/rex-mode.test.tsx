@@ -66,6 +66,7 @@ vi.mock('@agent-mcr/host', async (importOriginal) => ({
     status: vi.fn(),
     listSince: vi.fn(),
     resumable: vi.fn(),
+    installedAgents: vi.fn(),
     spawn: vi.fn(),
     supervisor: vi.fn(),
     signal: vi.fn(),
@@ -199,6 +200,7 @@ beforeEach(() => {
     ],
   });
   vi.mocked(harnessApi.resumable).mockResolvedValue([]);
+  vi.mocked(harnessApi.installedAgents).mockResolvedValue(['claude', 'codex']);
   vi.mocked(harnessApi.ack).mockResolvedValue(undefined);
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   host = document.createElement('div');
@@ -453,6 +455,73 @@ describe('rex-mode plugin', () => {
       await show(['/Users/dev/app']);
       expect(main().textContent).toBe('Start Claude Code');
       expect(host.querySelector('button[aria-label="Start another agent"]')).toBeNull();
+    });
+
+    const others = async () => {
+      await clickButton('button[aria-label="Start another agent"]');
+      return [...host.querySelectorAll('[role="menuitem"]')].map((i) => i.textContent);
+    };
+
+    it('offers only installed agents, and the terminal', async () => {
+      vi.mocked(harnessApi.installedAgents).mockResolvedValue(['codex']);
+      await show(['/Users/dev/app'], [past({ title: 'Of Claude' }), past({ id: 'c2', agent: 'codex', title: 'Of Codex' })]);
+      expect(main().textContent).toBe('Start Codex');
+      expect([...card()!.querySelectorAll('.rex-empty-past-row strong')].map((t) => t.textContent)).toEqual(['Of Codex']);
+      expect(await others()).toEqual(['Terminal']);
+      await act(async () => main().click());
+      expect(harnessApi.spawn).toHaveBeenCalledWith('codex', '/Users/dev/app', 120, 32, undefined);
+    });
+
+    it.each([
+      ['no answer', () => Promise.resolve(null)],
+      ['a failure', () => Promise.reject(new Error('no shell'))],
+    ])('offers every agent after %s to which ones are installed', async (_, answer) => {
+      vi.mocked(harnessApi.installedAgents).mockImplementation(answer);
+      await show(['/Users/dev/app']);
+      expect(main().textContent).toBe('Start Claude Code');
+      expect(await others()).toEqual(['Codex', 'Terminal']);
+    });
+
+    it('starts nothing until it knows which agents are installed, then gives the button the focus', async () => {
+      let answer!: (ids: string[]) => void;
+      vi.mocked(harnessApi.installedAgents).mockReturnValue(new Promise((resolve) => (answer = resolve)));
+      await show(['/Users/dev/app'], [past({ agent: 'codex' })]);
+      expect(main().textContent).toBe('Looking for agents…');
+      const buttons = [...card()!.querySelectorAll<HTMLButtonElement>('button')];
+      expect(buttons.filter((b) => !b.disabled).map((b) => b.textContent)).toEqual(['All past sessions']);
+      await act(async () => answer(['codex']));
+      await flush();
+      expect(main().textContent).toBe('Start Codex');
+      expect(main().disabled).toBe(false);
+      expect(document.activeElement).toBe(main());
+    });
+
+    it('starts a terminal and says where to get an agent when none is installed, until Settings found one', async () => {
+      vi.mocked(harnessApi.installedAgents).mockResolvedValue([]);
+      await show(['/Users/dev/app']);
+      expect(main().textContent).toBe('Start Terminal');
+      expect(main().disabled).toBe(false);
+      expect(card()!.textContent).toContain('No agent was found on your PATH');
+      expect(host.querySelector('button[aria-label="Start another agent"]')).toBeNull();
+
+      vi.mocked(harnessApi.installedAgents).mockResolvedValue(['codex']);
+      await act(async () => useStore.getState().setSettingsOpen(true));
+      await act(async () => useStore.getState().setSettingsOpen(false));
+      await flush();
+      expect(main().textContent).toBe('Start Codex');
+      expect(card()!.textContent).not.toContain('No agent was found');
+    });
+
+    it('starts an agent rather than a terminal program that is listed before it', async () => {
+      const list = [['shell', 'terminal'], ['pi', 'terminal'], ['opencode', 'agent']];
+      vi.mocked(harnessApi.status).mockResolvedValue({
+        ...makeStatus(),
+        profiles: list.map(([id]) => ({ id, label: id, command: id })),
+        agents: list.map(([id, kind]) => ({ id, kind })),
+      } as unknown as HarnessStatus);
+      vi.mocked(harnessApi.installedAgents).mockResolvedValue(['pi', 'opencode']);
+      await show(['/Users/dev/app']);
+      expect(main().textContent).toBe('Start opencode');
     });
 
     it('starts in another folder chosen from the list', async () => {
