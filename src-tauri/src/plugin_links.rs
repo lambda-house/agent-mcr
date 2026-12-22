@@ -839,10 +839,11 @@ fn tmp_env(tmp: Option<&Path>) -> impl Iterator<Item = (&'static str, &Path)> {
     ["TMPDIR", "TMP", "TEMP"].into_iter().filter_map(move |name| Some((name, tmp?)))
 }
 
-/// Where a trusted build puts its output and its temporary files, which the
-/// build script stages in and npm reads compiled code from. Not in the shared
-/// temporary folder: a sandboxed agent that cannot write the plugin's source
-/// may write there (MCR-243), and what it put there would be approved.
+/// Where a build puts its temporary files, which the build script stages in
+/// and npm reads compiled code from, and a trusted one its output as well. Not
+/// in the shared temporary folder: a sandboxed agent that cannot write the
+/// plugin's source may write there (MCR-243), and what it put there would be
+/// approved, by the trust or by the person, whom the question cannot show it.
 fn private_build_folder(plugins_dir: &Path) -> std::io::Result<tempfile::TempDir> {
     fs::create_dir_all(plugins_dir)?;
     let mut folder = tempfile::Builder::new();
@@ -1852,18 +1853,19 @@ struct SourceChecker {
 }
 
 impl SourceChecker {
-    /// Run a build. A trusted link's goes into a folder of its own first, so
-    /// that what is approved is what this build wrote and nothing else.
+    /// Run a build, its temporary files in a folder of its own. A trusted
+    /// link's output goes there first too, so that what is approved is what
+    /// this build wrote and nothing else.
     fn build(&self, runner: &dyn BuildRunner, link: &PluginLink, cancel: &BuildCancel) -> BuildOutcome {
-        if !ui_plugins::trusted_links(&self.dir).contains(link) {
-            return runner.run(link, &self.plugins_dir, None, cancel);
-        }
         let failed = |error: String| BuildOutcome { ok: false, error: Some(error), output: String::new(), duration_ms: 0 };
         let own = match private_build_folder(&self.plugins_dir) {
             Ok(own) => own,
             Err(e) => return failed(format!("Cannot make a folder for the build: {e}")),
         };
         let (built, tmp) = (own.path().join("plugins"), own.path().join("tmp"));
+        if !ui_plugins::trusted_links(&self.dir).contains(link) {
+            return runner.run(link, &self.plugins_dir, Some(&tmp), cancel);
+        }
         let outcome = runner.run(link, &built, Some(&tmp), cancel);
         if !outcome.ok || cancel.is_cancelled() {
             return outcome;
@@ -4377,10 +4379,10 @@ mod tests {
         assert_eq!(fs::read_to_string(plugins_dir(cfg).join("local/index.js")).unwrap(), "build(4)");
     }
 
-    /// The folders a trusted build is given, as the build itself sees them.
+    /// The folders a build is given, as the build itself sees them.
     #[cfg(unix)]
     #[test]
-    fn a_trusted_build_and_its_temporary_files_stay_out_of_shared_folders() {
+    fn a_build_and_its_temporary_files_stay_out_of_shared_folders() {
         let (tmp, cfg, mut links) = linked(&["local"]);
         feature(&cfg, true);
         let shared = tmp.path().join("shared");
@@ -4399,9 +4401,12 @@ mod tests {
             assert_eq!(built.state, BuildState::Ok, "{built:?}");
             built.output.lines().map(str::to_owned).collect::<Vec<_>>()
         };
-        // Not trusted: as the person's own shell has it
+        // Not trusted: straight into the plugins folder, with temporary files of its own
         let seen = build();
-        assert_eq!((Path::new(&seen[0]), Path::new(&seen[1])), (plugins_dir(&cfg).as_path(), shared.as_path()));
+        assert_eq!(Path::new(&seen[0]), plugins_dir(&cfg));
+        let own = Path::new(&seen[1]).parent().unwrap();
+        assert!(own.parent() == Some(plugins_dir(&cfg).as_path()) && own.file_name().unwrap().to_str().unwrap().starts_with(ui_plugins::BUILD_FOLDER) && !own.exists(), "{seen:?}");
+        assert!(seen[2] == seen[1] && seen[3] == seen[1] && seen[4].starts_with("drwx------"), "{seen:?}");
 
         ui_plugins::trust(&cfg, "local", |_| true).unwrap();
         let seen = build();

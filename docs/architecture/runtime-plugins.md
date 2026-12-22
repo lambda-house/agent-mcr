@@ -13,7 +13,7 @@ A plugin runs in the window with **full app and Tauri IPC access**: no sandbox, 
 - `ui_plugin_revoke` unloads it in every window. Its timers may stay until the window reloads.
 - Linking a source lets the service run its build; approving a plugin allows no build. The result is approved only for a **trusted** link (MCR-685).
 - **Trust** is per link, off by default, granted only in the native dialog of `ui_plugin_trust`; no service op or agent tool grants it. The approval entry holds the whole link (id, folders, command): any difference, unlinking or revoking ends it.
-- **Only that build's output**: a trusted build gets `plugins/.build-*` (0700) for its output and as `TMPDIR`; the service publishes and approves the bytes it reads there. Never the shared temporary folder: a sandboxed Codex may write it (MCR-243), and npm loads code from it. Whatever else writes the plugins folder waits. What the build reads is trusted: source, working folder, packages.
+- **Only that build's output**: every build gets `plugins/.build-*` (0700) as `TMPDIR`, a trusted one for its output too: the service publishes and approves the bytes it reads there. Never the shared temporary folder: a sandboxed Codex may write it (MCR-243), and npm loads code from it. What else writes the plugins folder waits. What the build reads is trusted: source, working folder, packages.
 - Window and service change approvals and links under `ui-plugin-approvals.lock`.
 - No wall: any program of the same user outside a sandbox, an approved plugin included, can write these files and `.build-*`.
 
@@ -24,7 +24,7 @@ A plugin runs in the window with **full app and Tauri IPC access**: no sandbox, 
 ## Shared Modules & `@agent-mcr/host` v0
 
 - `initPluginHost()` (`src/plugins/host.ts`) sets `globalThis.__MCR_HOST__` before plugins load.
-- The import map in `index.html` maps the 9 allowed specifiers to `public/plugin-shims/`; modules load from Blob URLs. WebView2 is untested.
+- The import map in `index.html` maps the 9 allowed specifiers to `public/plugin-shims/`; modules load from Blob URLs. WebView2: untested.
 - `@agent-mcr/host` (`HOST_API_VERSION = "0"`) is **unstable** and holds only what `rex-mode` imports.
 
 ## Loader, Watcher & Failure Rules

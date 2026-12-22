@@ -43,8 +43,8 @@ const LOCK_WAIT: Duration = Duration::from_secs(5);
 /// Trust holds only while the link is exactly this one. An older build's
 /// approval or revocation replaces or removes the entry, and the trust with it.
 const TRUSTED: &str = "trustedSource";
-/// The start of the name of a folder in the plugins folder that a trusted
-/// build is given for its output and its temporary files. No plugin id starts
+/// The start of the name of a folder in the plugins folder that a build is
+/// given for its temporary files, and a trusted one for its output. No plugin id starts
 /// with a dot, so it is neither listed nor announced.
 pub(crate) const BUILD_FOLDER: &str = ".build-";
 /// What a window last said it runs (MCR-597): the app writes it, the service
