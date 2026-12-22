@@ -461,6 +461,71 @@ pub fn resolve_link_defaults(source_dir: &Path) -> LinkDefaults {
     }
 }
 
+/// What the app itself writes in its config folder. A linked folder may contain
+/// that folder, and a save there is no edit of a plugin. Below the config
+/// folder; a `*` at the end stands for any rest of the name. Everything in a
+/// folder named here goes too. The temporary files of an atomic write end in
+/// `.tmp`, which is ignored everywhere. A new state file is added here.
+const APP_STATE: &[&str] = &[
+    // Settings and state
+    FILE,
+    crate::ui_plugins::APPROVALS_FILE,
+    "access.json",
+    "feature-delivery.json",
+    "features.json",
+    "inference.json",
+    "reference-links.json",
+    "roles.yaml",
+    "background.state",
+    "incidents-v1.json",
+    // With the copies kept of an unreadable one (`<name>.unread-…`)
+    "harness-state.*",
+    "harness-numbers.*",
+    "memory-state.*",
+    "slack-state.json",
+    // The history of agent units, a file per project and image
+    "unit-*",
+    // Made by `tempfile`, before it gets its name
+    ".tmp*",
+    // The service and the runner
+    "harness.lock",
+    "harness.log",
+    "harness.sock",
+    "runner.log",
+    "runner.sock",
+    // The files of a launch (`Adapter::files`)
+    "antigravity-plugin",
+    "antigravity-settings.json",
+    "claude-hooks*",
+    "claude-mcp*",
+    "claude-plugin*",
+    "claude-supervisor-*",
+    "opencode-plugin",
+    "qwen-hooks.json",
+    "qwen-mcp*",
+    "role-settings-*",
+    // Folders
+    "analysis",
+    "endpoint-homes",
+    "profiles/.versions",
+    "read-state",
+    "sessions",
+    "supervisor",
+];
+
+fn is_app_state(below_config: &Path) -> bool {
+    APP_STATE.iter().any(|entry| {
+        let mut names = below_config.components();
+        entry.split('/').all(|want| {
+            let name = names.next().and_then(|c| c.as_os_str().to_str());
+            name.is_some_and(|name| match want.strip_suffix('*') {
+                Some(start) => name.starts_with(start),
+                None => name == want,
+            })
+        })
+    })
+}
+
 /// Returns `true` when a filesystem event path should not trigger a rebuild.
 pub fn should_ignore_event_path(
     canon_source: &Path,
@@ -469,14 +534,13 @@ pub fn should_ignore_event_path(
     raw_plugins_dir: &Path,
     event_path: &Path,
 ) -> bool {
-    // A linked folder can contain the app's config directory. FSEvents
-    // may deliver our own link save after the watcher has registered.
     let generated = |plugins: &Path| {
         event_path.starts_with(plugins)
-            || (event_path.parent() == plugins.parent()
-                && event_path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                    matches!(n, FILE | crate::ui_plugins::APPROVALS_FILE)
-                }))
+            || plugins.parent().is_some_and(|config| {
+                // Not for a source inside the config folder: what it is in is not state
+                (config.starts_with(canon_source) || config.starts_with(raw_source))
+                    && event_path.strip_prefix(config).is_ok_and(is_app_state)
+            })
     };
     if generated(raw_plugins_dir) || canon_plugins_dir.is_some_and(generated) {
         return true;
@@ -2362,6 +2426,61 @@ mod tests {
                 assert!(!ignore(&root.join("src").join(file)));
             }
             assert!(!ignore(&root.join("cfg/index.ts")));
+        }
+    }
+
+    #[test]
+    fn what_the_app_writes_in_its_config_folder_is_not_an_edit() {
+        let (root, cfg) = (Path::new("/repo"), Path::new("/repo/cfg"));
+        let ignored = |source: &Path, path: &str| {
+            should_ignore_event_path(source, source, None, &cfg.join("plugins"), &cfg.join(path))
+        };
+        let mut written: Vec<String> = [
+            "harness-state.json",
+            "harness-state.json.tmp",
+            "harness-state.unread-20261221-3.json",
+            "harness-numbers.unread-20261221.json",
+            "memory-state.json",
+            "slack-state.json",
+            "harness.sock",
+            "runner.log",
+            ".tmpAb12Cd",
+            ".features.json.mdviewer-71.tmp",
+            "sessions",
+            "sessions/index.sqlite-wal",
+            "read-state/12ab.json",
+            "analysis/mcp.sock",
+            "endpoint-homes/codex-1/config.toml",
+            "profiles/.versions/lead@claude/ab.toml",
+            "claude-plugin-lead/skills/role/SKILL.md",
+            "unit-plugin-ab12/skills/role/SKILL.md",
+            "role-settings-ab12.json",
+            "unit-ab12-cd34.backup",
+            "antigravity-plugin/agent-mcr/plugin.json",
+        ]
+        .map(String::from)
+        .to_vec();
+        // The files of a launch, from the adapters themselves
+        for adapter in crate::agents::adapters() {
+            for (supervisor, memory) in [(false, false), (false, true), (true, false), (true, true)] {
+                let files = adapter.files("/app", supervisor, memory);
+                written.extend(files.into_iter().map(|(name, _)| name));
+            }
+        }
+        assert!(written.iter().any(|name| name == "claude-mcp.json"));
+        for path in &written {
+            assert!(ignored(root, path), "{path}");
+            assert!(ignored(cfg, path), "{path}");
+        }
+        // Source, though the app's folder holds it
+        for path in ["index.ts", "profiles/index.ts", "sessions.ts", "my-plugin/sessions/index.ts", "my-plugin/features.json"] {
+            assert!(!ignored(root, path) && !ignored(cfg, path), "{path}");
+        }
+        // A source inside the config folder is all source, whatever its folder is called
+        for source in ["my-plugin", "supervisor/my-plugin", "sessions"] {
+            for file in ["index.ts", "features.json", "sessions/list.ts"] {
+                assert!(!ignored(&cfg.join(source), &format!("{source}/{file}")), "{source}/{file}");
+            }
         }
     }
 
