@@ -95,10 +95,8 @@ describe('what a grid card says its agent does now', () => {
     expect(lead().textContent).toBe('Running tests');
     draw({ status: 'New words', statusSince: 300 }, {}, { actions: ACTIONS, turnEnd: 200 });
     expect(lead().textContent).toBe('New words');
-    draw({ since: Date.now() - MIN / 2 });
+    draw({});
     expect(lead().textContent).toBe('Starting on it');
-    draw({ since: Date.now() - 2 * MIN });
-    expect(lead().textContent).toBe('Working');
   });
 
   it('leads with the question when it needs you, and with the result once it stopped or ended', () => {

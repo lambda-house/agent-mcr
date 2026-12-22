@@ -404,9 +404,6 @@ export function peekText(h: Hosted, now: number): string {
   return full.length > 140 ? full : '';
 }
 
-/** How long a turn with nothing known of it still counts as starting */
-const STARTING_MS = 60_000;
-
 /** A card's border and padding around its content (spatial-grid.css) */
 export const CARD_CHROME_PX = 11;
 /** How tall the fade at the bottom of the current-work area is (spatial-grid.css) */
@@ -477,7 +474,7 @@ export function GridCard({
   const said = asks
     ? h.harness?.attention?.text ?? ''
     : working
-      ? status || actions?.[0] || (now - (h.harness?.since ?? now) > STARTING_MS ? 'Working' : 'Starting on it')
+      ? status || actions?.[0] || 'Starting on it'
       : finished?.short ?? (result && last ? resultLines(last) : summary?.text ?? '');
   const freshTag = fresh && <span className="sg-new">New</span>;
   const steps = working ? actions ?? [] : [];

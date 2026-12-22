@@ -118,7 +118,7 @@ describe('SpatialGrid', () => {
       Object.assign(s.hosted.harness!, { agentSession: 'conv', since: T0 + since, ...(lastMessageAt && { lastMessage: 'Done', lastMessageAt: T0 + lastMessageAt }) });
       await act(async () => root.render(<SpatialGrid sessions={[s]} onOpen={() => {}} />));
       const said = host.querySelector('.sg-grid-status')?.textContent;
-      return said && !['Starting on it', 'Working'].includes(said) ? [said] : [];
+      return said && said !== 'Starting on it' ? [said] : [];
     };
     beforeEach(() => {
       localStorage.clear();
@@ -136,7 +136,7 @@ describe('SpatialGrid', () => {
       expect(await show('working', 0)).toEqual(['Running a command']);
       expect(await show('idle', 2_000, lastMessageAt)).toEqual([]);
       expect(await show('working', 60_000, lastMessageAt)).toEqual([]);
-      expect(host.querySelector('.sg-grid-status')?.textContent).toMatch(/^(Starting on it|Working)$/);
+      expect(host.querySelector('.sg-grid-status')?.textContent).toBe('Starting on it');
 
       // The index has read on
       events = [...events, event('user', 60_000), event('tool', 61_000, 'npm test')];
