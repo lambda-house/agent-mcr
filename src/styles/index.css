@@ -125,6 +125,7 @@
 .settings-modal .settings-section-title-row:has(.settings-plugins-link) { flex-wrap: wrap; }
 .settings-plugins-link { margin-left: auto; }
 .settings-plugins-built-in { margin-top: 28px; }
+.settings-plugin-row-error { display: block; margin-top: var(--sp-1); color: var(--danger); }
 
 @container (max-width: 520px) {
   .settings-runtime-plugin-head { flex-wrap: wrap; }

@@ -11,6 +11,9 @@ import type { LinkDefaults, LinkSnapshot, PluginLink, PluginLinksSnapshot } from
 import { PluginsPage } from './PluginsPage';
 import { POLL_INTERVAL_MS } from './usePluginLinks';
 
+// The page needs its switch, not its workspace
+vi.mock('../../plugins/spatial-grid/plugin', () => ({ plugin: { id: 'spatial-grid', name: 'Spatial Grid Mode', setup: () => {} } }));
+vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
 vi.mock('@tauri-apps/api/core', async importOriginal => ({ ...await importOriginal<object>(), invoke: vi.fn() }));
 
 const feature = (on: boolean): FeaturesStatus => ({
@@ -53,9 +56,9 @@ afterEach(() => {
   host.remove(); useFeatures.setState({ status: null }); vi.useRealTimers();
 });
 
-const show = async () => {
+const show = async (load = () => runtimePlugins.loadAll()) => {
   useFeatures.setState({ status: feature(on) });
-  await act(async () => { await runtimePlugins.loadAll(); root.render(<PluginsPage />); });
+  await act(async () => { await load(); root.render(<PluginsPage />); });
 };
 const poll = () => act(async () => { await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS); });
 const card = (id: string) => host.querySelector<HTMLElement>(`[data-plugin="${id}"]`)!;
@@ -253,4 +256,55 @@ it('switches a running plugin on and off, lists the built-in ones apart, and tri
   expect(card('demo').querySelector('[role="alert"]')!.textContent).toContain('bad syntax');
   await click(button('Try again', card('demo')));
   expect(card('demo').textContent).toContain('Running');
+});
+
+const GRID = 'spatial-grid';
+const switches = () => host.querySelectorAll('input[aria-label="Toggle Spatial Grid Mode"]');
+
+it('offers Spatial Grid Mode as one built-in switch, off, with runtime plugins off', async () => {
+  on = false;
+  await show(() => runtimePlugins.start());
+  expect(switches()).toHaveLength(1);
+  expect(toggle('Toggle Spatial Grid Mode').checked).toBe(false);
+  expect(card(GRID)).toBeNull();
+  await click(toggle('Toggle Spatial Grid Mode'));
+  expect([toggle('Toggle Spatial Grid Mode').checked, pluginRegistry.isEnabled(GRID)]).toEqual([true, true]);
+  await click(toggle('Toggle Spatial Grid Mode'));
+  expect(pluginRegistry.isEnabled(GRID)).toBe(false);
+});
+
+it('keeps that one switch while the copy of a linked source runs, says which one runs, and goes back on unlink', async () => {
+  vi.spyOn(runtimePlugins as unknown as { importBlob: (code: string, id: string) => Promise<unknown> }, 'importBlob')
+    .mockImplementation(async (_code, id) => ({ plugin: createPlugin({ id, name: 'Mine', setup: () => {} }) }));
+  plugins = [{ ...plugin(GRID, 'a', 'a'), code: '//' }];
+  links = { links: [linked({ id: GRID, trusted: true })] };
+  await show(() => runtimePlugins.start());
+  expect(switches()).toHaveLength(1);
+  expect(host.querySelector(`[aria-label="Toggle Name of ${GRID}"]`)).toBeNull();
+  expect(card(GRID).textContent).toContain('This copy is used instead of the version that comes with Agent MCR.');
+  expect(host.querySelector('.settings-plugins-built-in')!.textContent).toContain('Your own copy, version 1, is used instead');
+
+  answers.ui_plugin_revoke = async () => { plugins = [plugin(GRID, 'a')]; await runtimePlugins.handleChanged(GRID); };
+  await click(button('Unlink', card(GRID)));
+  expect(saved()).toEqual([{ links: [], rebuildId: null }]);
+  expect(called('ui_plugin_revoke')).toEqual([{ id: GRID }]);
+  expect(card(GRID).textContent).toContain('Not used');
+  expect(card(GRID).textContent).toContain('The version that comes with Agent MCR is used instead.');
+  expect(host.textContent).not.toContain('needs you');
+});
+
+it('moves the link of the former id only as the person confirms it, without its trust', async () => {
+  const old: PluginLink = { id: 'rex-mode', sourceDir: '/repo/plugins/rex-mode', buildCommand: 'npm run plugin:build rex-mode', buildCwd: '/repo' };
+  links = { links: [linked(), linked({ ...old, trusted: true })] };
+  await show(() => runtimePlugins.start());
+  expect(card('rex-mode').textContent).toContain('Replaced');
+  expect(card('rex-mode').textContent).toContain('The trust does not move with it');
+  expect(saved()).toEqual([]);
+  await click(button('Move link…', card('rex-mode')));
+  expect(host.querySelector('[aria-label="New plugin source link"]')!.textContent).toContain('/repo/plugins/spatial-grid');
+  expect(saved()).toEqual([]);
+  await click(button('Link & build'));
+  expect(saved()).toEqual([{ links: [LINK, { id: GRID, sourceDir: '/repo/plugins/spatial-grid', buildCommand: 'npm run plugin:build spatial-grid', buildCwd: '/repo' }], rebuildId: GRID }]);
+  expect(called('ui_plugin_trust')).toEqual([]);
+  expect(card('rex-mode')).toBeNull();
 });

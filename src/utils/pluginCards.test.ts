@@ -16,6 +16,7 @@ const state = (plugins: Record<string, Plugin>): RuntimePluginState => {
     known: new Map(all.filter(([, p]) => p.files).map(([id, p]) => [id, { manifest: manifest(id), digest: p.files!, approvedDigest: p.approved }])),
     loaded: new Map(all.filter(([, p]) => p.runs).map(([id, p]) => [id, { manifest: manifest(id, p.runs), digest: p.approved! }])),
     errors: new Map(all.filter(([, p]) => p.error).map(([id, p]) => [id, p.error!])),
+    shippedErrors: new Map(),
   };
 };
 const only = (plugin: Plugin, linked?: LinkSnapshot, { on = true, enabled = true } = {}) => {
@@ -54,6 +55,39 @@ it.each<[string, ReturnType<typeof only>, string, string | undefined, string]>([
   // Nothing to say where the label says it all: the plugin's own description stands there
   if (text) expect(found.text).toContain(text);
   else expect(found.text).toBeUndefined();
+});
+
+const grid = (plugin: Plugin, linked?: LinkSnapshot, on = true) => {
+  const [card] = pluginCards(state({ 'spatial-grid': plugin }), linked ? [linked] : [], () => true, on);
+  return cardState(card, on);
+};
+const SHIPPED = 'The version that comes with Agent MCR is used instead.';
+const THEIRS = 'This copy is used instead of the version that comes with Agent MCR.';
+it.each<[string, ReturnType<typeof grid>, string, string | undefined, string]>([
+  ['runs', grid({ files: 'a', approved: 'a', runs: '2' }), 'Running', undefined, THEIRS],
+  ['only lies there', grid({ files: 'a' }), 'Not used', undefined, `You have not approved this copy. ${SHIPPED}`],
+  ['was built from a linked source', grid({ files: 'a' }, link('spatial-grid')), 'Waiting for your approval', 'approve', SHIPPED],
+  ['changed while it runs', grid({ files: 'b', approved: 'a', runs: '1' }), 'Waiting for your approval', 'approve', THEIRS],
+  ['failed to load', grid({ files: 'a', approved: 'a', error: 'plugin setup failed: boom' }), 'Did not load', 'retry', SHIPPED],
+  ['is linked while the feature is off', grid({}, link('spatial-grid'), false), 'Not running', undefined, SHIPPED],
+])('says which one is used when a copy of a shipped plugin %s', (_, found, label, action, text) => {
+  expect([found.label, found.action]).toEqual([label, action]);
+  expect(found.text).toContain(text);
+});
+
+it('says what to do with a copy and a link under the former id of a shipped plugin', () => {
+  const old = { ...link('rex-mode', { state: 'error', error: 'Source folder not found' }, true), sourceDir: '/rex-mode/plugins/rex-mode', buildCommand: 'npm run plugin:build rex-mode', buildCwd: '/rex-mode' };
+  const cards = (links: LinkSnapshot[], plugins: Record<string, Plugin> = {}) => pluginCards(state(plugins), links, () => true, true);
+  const [both] = cards([old], { 'rex-mode': { error: 'never runs' } });
+  // Only the folder and the command that carry the plugin's name: the checkout may be called anything
+  expect(both.former?.moved).toEqual({ id: 'spatial-grid', sourceDir: '/rex-mode/plugins/spatial-grid', buildCommand: 'npm run plugin:build spatial-grid', buildCwd: '/rex-mode' });
+  expect(cardState(both, true)).toMatchObject({ label: 'Replaced', action: 'move' });
+  expect(cardState(both, true).text).toMatch(/never runs.*move the link.*trust does not move.*delete the folder rex-mode in \/p\.$/);
+
+  const [files] = cards([], { 'rex-mode': { error: 'never runs' } });
+  expect(cardState(files, true)).toMatchObject({ label: 'Replaced', action: undefined });
+  const [linkedTwice] = cards([old, link('spatial-grid')]).filter((c) => c.former);
+  expect(cardState(linkedTwice, true)).toMatchObject({ action: undefined, text: expect.stringContaining('unlink this one') });
 });
 
 it('keeps errors of the folder and the approvals file apart from the plugins', () => {

@@ -106,7 +106,6 @@ import {
   type CanvasView,
   type CanvasWindow,
 } from './canvasModel';
-import './spatial-grid.css';
 import { flattenActiveSessions } from './projects';
 import { HeaderFigures, asksOperator, canMarkSeen, sessionMetrics, stateMark } from './liveRow';
 

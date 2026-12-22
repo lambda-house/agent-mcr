@@ -15,6 +15,7 @@ describe('reportPluginStatus', () => {
       known: new Map([['demo', { manifest: manifest('demo', '1.1.0'), digest: 'd' }], ['broken', { manifest: manifest('broken', '0.1.0'), digest: 'e' }]]),
       loaded: new Map([['demo', { manifest: manifest('demo', '1.1.0'), digest: 'd' }]]),
       errors: new Map([['broken', 'plugin setup failed: boom']]),
+      shippedErrors: new Map(),
     };
     const listeners: (() => void)[] = [];
     const sent: ReportedPlugin[][] = [];
@@ -56,6 +57,7 @@ describe('reportPluginStatus', () => {
       known: new Map([['layouts', { manifest: manifest('layouts', '9'), digest: 'x' }]]),
       loaded: new Map(),
       errors: new Map([['layouts', 'id is taken by a built-in plugin']]),
+      shippedErrors: new Map(),
     };
     const sent: ReportedPlugin[][] = [];
     let fail = true;

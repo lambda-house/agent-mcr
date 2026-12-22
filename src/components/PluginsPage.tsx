@@ -3,8 +3,9 @@ import { Puzzle } from 'lucide-react';
 import { Badge, Button, DescList, SettingRow } from '@lambda-house/ui';
 import { SettingsSection, SettingsToggle } from '@lambda-house/workbench';
 import { pluginRegistry, usePluginVersion } from '../plugins';
+import { SHIPPED_PLUGINS } from '../plugins/shipped';
 import { useIncidentState } from '../utils/incidents';
-import { runtimePluginApi, runtimePlugins, useRuntimePluginState } from '../plugins/runtime';
+import { runtimePluginApi, runtimePlugins, useRuntimePluginState, type RuntimePluginState } from '../plugins/runtime';
 import { FEATURE, featureOn, useFeatures } from '../utils/features';
 import { cardState, folderErrors, pluginCards, waitsForApproval, type CardState, type PluginCard } from '../utils/pluginCards';
 import { pluginLinksApi, type LinkDefaults, type LinkSnapshot, type PluginLink, type PluginLinksApi } from '../utils/pluginLinks';
@@ -86,7 +87,7 @@ function EditLink({ link, busy, onError, onSave, onCancel }: {
   );
 }
 
-const ACTION: Record<NonNullable<CardState['action']>, string> = { approve: 'Review and approve…', build: 'Build again', retry: 'Try again' };
+const ACTION: Record<NonNullable<CardState['action']>, string> = { approve: 'Review and approve…', build: 'Build again', retry: 'Try again', move: 'Move link…' };
 
 function Card({ card, state, dir, busy, editing, children, on }: {
   card: PluginCard; state: CardState; dir: string; busy: boolean; editing: boolean; children?: ReactNode;
@@ -127,10 +128,10 @@ function Card({ card, state, dir, busy, editing, children, on }: {
         </div>
         <div className="settings-runtime-plugin-main">
           {action && <Button variant="primary" size="sm" disabled={busy} onClick={() => on.main(action)}>{ACTION[action]}</Button>}
-          {card.enabled !== undefined && <SettingsToggle label={`Toggle ${name}`} checked={card.enabled} onChange={(next) => pluginRegistry.setEnabled(id, next)} />}
+          {card.enabled !== undefined && !card.shipped && <SettingsToggle label={`Toggle ${name}`} checked={card.enabled} onChange={(next) => pluginRegistry.setEnabled(id, next)} />}
         </div>
       </div>
-      {link && <div>
+      {link && !card.former && <div>
         <SettingRow label="Linked source" description={buildLine(link.status)} control={action !== 'build' &&
           <Button size="sm" disabled={busy || link.status.state === 'building'} onClick={on.rebuild}>{link.status.lastBuildAt ? 'Rebuild now' : 'Build now'}</Button>} />
         {(on.trust || link.trusted) && <SettingRow label="Trust this source"
@@ -148,7 +149,7 @@ function Card({ card, state, dir, busy, editing, children, on }: {
         </details>
         <div className="settings-plugin-link-actions">
           {action !== 'approve' && waitsForApproval(card) && <Button variant="ghost" size="sm" disabled={busy} onClick={on.approve}>{ACTION.approve}</Button>}
-          {link && !editing && <Button variant="ghost" size="sm" disabled={busy} onClick={on.edit}>Edit link</Button>}
+          {link && !editing && !card.former && <Button variant="ghost" size="sm" disabled={busy} onClick={on.edit}>Edit link</Button>}
           {link && <Button variant="ghost" size="sm" disabled={busy} onClick={on.unlink}>Unlink</Button>}
           {known?.approvedDigest !== undefined && <Button variant="ghost" size="sm" disabled={busy} onClick={on.revoke}>Revoke approval</Button>}
         </div>
@@ -157,15 +158,31 @@ function Card({ card, state, dir, busy, editing, children, on }: {
   );
 }
 
-function BuiltInPlugins({ external }: { external: ReadonlyMap<string, unknown> }) {
+/** A plugin that comes with the app: its one switch, whichever copy of it runs */
+function ShippedRow({ id, state: { loaded, shippedErrors } }: { id: string; state: RuntimePluginState }) {
+  const { name, description } = SHIPPED_PLUGINS.find((p) => p.id === id)!;
+  const enabled = pluginRegistry.isEnabled(id);
+  const own = loaded.get(id);
+  const error = enabled && !own ? shippedErrors.get(id) : undefined;
+  return (
+    <SettingRow label={name} description={<>
+      {description}
+      {own && <> Your own copy, version {own.manifest.version}, is used instead of the one that comes with Agent MCR.</>}
+      {error && <span role="alert" className="settings-plugin-row-error">It does not run: {error}. Switch it off and on to try again.</span>}
+    </>} control={<SettingsToggle label={`Toggle ${name}`} checked={enabled} onChange={(on) => pluginRegistry.setEnabled(id, on)} />} />
+  );
+}
+
+function BuiltInPlugins({ state }: { state: RuntimePluginState }) {
+  const shipped = (id: string) => SHIPPED_PLUGINS.some((p) => p.id === id);
   // The app's own parts (required) are always on: not listed
-  const plugins = pluginRegistry.workbench.listPlugins().filter((p) => !p.required && !external.has(p.id));
+  const plugins = pluginRegistry.workbench.listPlugins().filter((p) => !p.required && (shipped(p.id) || !state.loaded.has(p.id)));
   if (plugins.length === 0) return null;
   return (
     <div className="settings-plugins-built-in">
-      <SettingsSection title="Built-in plugins" description="Parts of Agent MCR you can switch off. A change applies at once.">
+      <SettingsSection title="Built-in plugins" description="Parts of Agent MCR you can switch on and off. A change applies at once.">
         <div className="settings-card">
-          {plugins.map((p) => (
+          {plugins.map((p) => shipped(p.id) ? <ShippedRow key={p.id} id={p.id} state={state} /> : (
             <SettingRow key={p.id} label={p.name} description={p.description} control={
               <SettingsToggle label={`Toggle ${p.name}`} checked={p.enabled} onChange={(on) => pluginRegistry.setEnabled(p.id, on)} />
             } />
@@ -183,7 +200,8 @@ export function PluginsPage({ api = pluginLinksApi }: { api?: PluginLinksApi }) 
   const [invalid, setInvalid] = useIncidentState('settings.plugins.invalid', '');
   const [failed, setFailed] = useIncidentState('settings.plugins.failed', '');
   const links = usePluginLinks(api, setInvalid, setFailed);
-  const [draft, setDraft] = useState<LinkDefaults | null>(null);
+  /** `replaces`: the link at a former id that goes when this one is saved */
+  const [draft, setDraft] = useState<LinkDefaults & { replaces?: string } | null>(null);
   const [editing, setEditing] = useState('');
 
   const cards = pluginCards(state, links.links, (id) => pluginRegistry.isEnabled(id), on);
@@ -222,18 +240,24 @@ export function PluginsPage({ api = pluginLinksApi }: { api?: PluginLinksApi }) 
           </p>
           <div className="settings-plugin-link-actions"><Button size="sm" onClick={() => void links.refresh()}>Retry</Button></div>
         </div>}
-        {draft && <NewLink from={draft} taken={(id) => links.links.some((l) => l.id === id)} busy={blocked} onError={setFailed} onCancel={() => setDraft(null)}
-          onSave={(link) => void links.save([...toLinks(links.links), link], link.id).then((ok) => { if (ok) setDraft(null); })} />}
+        {draft && <NewLink key={draft.sourceDir} from={draft} taken={(id) => links.links.some((l) => l.id === id)} busy={blocked} onError={setFailed} onCancel={() => setDraft(null)}
+          onSave={(link) => void links.save([...toLinks(links.links).filter((l) => l.id !== draft.replaces), link], link.id).then((ok) => { if (ok) setDraft(null); })} />}
         {cards.map((card) => {
           const { id, link } = card;
           return (
             <Card key={id} card={card} state={cardState(card, on)} dir={state.dir} busy={blocked} editing={editing === id} on={{
-              main: (action) => void (action === 'approve' ? approve(id) : action === 'build' ? links.rebuild(id) : links.run(() => runtimePlugins.retry(id))),
+              main: (action) => {
+                if (action === 'move') setDraft({ ...card.former!.moved!, replaces: id });
+                else void (action === 'approve' ? approve(id) : action === 'build' ? links.rebuild(id) : links.run(() => runtimePlugins.retry(id)));
+              },
               approve: () => void approve(id),
               revoke: () => void links.run(async () => { await runtimePluginApi.revoke(id); await links.refresh(); }),
               rebuild: () => void links.rebuild(id),
               edit: () => setEditing(id),
-              unlink: () => void links.save(toLinks(links.links).filter((l) => l.id !== id)),
+              unlink: () => void links.save(toLinks(links.links).filter((l) => l.id !== id)).then((ok) => {
+                // Without its source, the copy built from it gives way to the shipped one
+                if (ok && card.shipped) return links.run(() => runtimePluginApi.revoke(id));
+              }),
               // Off, the backend refuses to trust; what is trusted can always be ended
               trust: on || link?.trusted ? (next) => void trust(id, next) : undefined,
             }}>
@@ -247,7 +271,7 @@ export function PluginsPage({ api = pluginLinksApi }: { api?: PluginLinksApi }) 
           <div className="settings-plugin-link-actions">{linkButton}</div>
         </div>}
       </SettingsSection>
-      <BuiltInPlugins external={state.loaded} />
+      <BuiltInPlugins state={state} />
     </>
   );
 }

@@ -47,9 +47,10 @@ export function reportPluginStatus(deps: Partial<ReportDeps> = {}): () => void {
   const snapshot = (): ReportedPlugin[] => {
     const state = runtime.getSnapshot();
     // A registered runtime plugin is a loaded one; an id the folder shares with a built-in stays the built-in's
-    const rows: ReportedPlugin[] = registry.listPlugins().map((p) => ({
-      id: p.id, version: p.version, source: state.loaded.has(p.id) ? 'external' : 'built-in', enabled: p.enabled, loaded: p.enabled,
-    }));
+    const rows: ReportedPlugin[] = registry.listPlugins().map((p) => {
+      const external = state.loaded.has(p.id);
+      return { id: p.id, version: p.version, source: external ? 'external' : 'built-in', enabled: p.enabled, loaded: p.enabled && (external || !state.shippedErrors.has(p.id)) };
+    });
     // A runtime plugin that failed before it registered is still named
     for (const id of state.errors.keys()) {
       if (!rows.some((r) => r.id === id && r.source === 'external')) rows.push({ id, version: state.known.get(id)?.manifest.version, source: 'external', enabled: false, loaded: false });

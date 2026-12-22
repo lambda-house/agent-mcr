@@ -15,6 +15,15 @@ describe('plugin system', () => {
     expect(pluginRegistry.workbench.items('workbench:palette-provider').some(p => p.id === 'command-panel:sessions')).toBe(true);
   });
 
+  it('starts with a shipped plugin on when it was on under its former id', async () => {
+    localStorage.setItem('agent-mcr:enabled-plugins', '["rex-mode"]');
+    vi.resetModules();
+    const { pluginRegistry: next } = await import('./sdk');
+    next.register(createPlugin({ id: 'spatial-grid', name: 'Grid', defaultDisabled: true, setup() {} }));
+    expect(next.isEnabled('spatial-grid')).toBe(true);
+    localStorage.removeItem('agent-mcr:enabled-plugins');
+  });
+
   it('registers, toggles, and cleans up extension points and events', () => {
     const onSelected = vi.fn();
     const custom = createPlugin({
