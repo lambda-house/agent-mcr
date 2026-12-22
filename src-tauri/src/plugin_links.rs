@@ -1947,11 +1947,14 @@ impl SourceChecker {
                 _retired = std::mem::replace(&mut current.watcher, new.watcher);
                 current.watched = Some(facts);
                 current.failed = new.start_error.is_some() || new.watch_error.is_some();
-                for rt in state.entries.values_mut().filter(|rt| rt.link.source_dir == source) {
+                // A folder that went meanwhile cannot be watched either: a check
+                // has said so already, and says when it is back
+                let there = |rt: &&mut PluginRuntime| rt.link.source_dir == source && !rt.missing;
+                for rt in state.entries.values_mut().filter(there) {
                     if let Some(err) = &new.watch_error {
                         rt.status.state = BuildState::Error;
                         rt.status.error = Some(err.clone());
-                    } else if !current.failed && !rt.missing {
+                    } else if !current.failed {
                         clear_source_error(&mut rt.status);
                     }
                 }
@@ -4313,6 +4316,25 @@ mod tests {
         wait_source_watched(&mgr, &links[0].source_dir);
         fs::write(share.join("index.ts"), "v2").unwrap();
         assert!(wait_until(native_event_timeout(10), || runner.runs("share") > 0));
+    }
+
+    #[test]
+    fn a_folder_that_goes_while_its_watcher_registers_stays_not_found() {
+        let mut local = Unwatched::open(Arc::new(CountingRunner::default()), |_| ());
+        let source = local.source.display().to_string();
+        fs::remove_dir_all(&local.source).unwrap();
+        let not_found = || {
+            let error = status(&snapshot_of(&local.mgr), "local").error;
+            assert!(error.as_deref().is_some_and(|e| e.starts_with("Source folder not found:")), "{error:?}");
+        };
+        not_found();
+        // It cannot be watched now; the folder above it is, until it is back
+        local.stall = None;
+        assert!(wait_until(Duration::from_secs(30), || {
+            let state = lock_or_recover(&local.mgr.state.0);
+            state.sources[&source].watched.as_ref().is_some_and(|facts| !facts.exists) && state.registering.is_empty()
+        }));
+        not_found();
     }
 
     #[test]
