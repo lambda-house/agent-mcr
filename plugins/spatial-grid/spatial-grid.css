@@ -2390,6 +2390,8 @@ ul.sg-grid-actions li {
    ------------------------------------------------------------ */
 
 .sg-peek {
+  /* Scrolled text is cut by the rounded edge */
+  overflow: hidden;
   z-index: 8;
   display: flex;
   flex-direction: column;
@@ -2419,19 +2421,44 @@ ul.sg-grid-actions li {
   }
 }
 
-/* Two buttons and nothing else: no line under them; the text scrolls below, never beneath them */
+/* Two buttons floating over the text, which fills the panel. Behind them alone a soft patch of the
+   panel's colour keeps them readable over scrolled text; what is beside them takes the pointer */
 .sg-peek-head {
+  position: absolute;
+  top: 11px;
+  right: 8px;
+  z-index: 1;
   display: flex;
-  justify-content: flex-end;
   gap: 2px;
-  flex: none;
-  padding: 4px 4px 0;
+  border-radius: var(--r-sm);
+  background: var(--surface-1);
+  box-shadow: 0 0 8px 5px var(--surface-1);
+  pointer-events: none;
+}
+
+.sg-peek-head > button {
+  pointer-events: auto;
+}
+
+.sg-peek-room {
+  float: right;
+  width: 44px;
+  height: 16px;
+}
+
+/* Blocks, not a flex column: only so do their first lines wrap beside the buttons' room */
+.sg-peek-body > .sg-md {
+  display: block;
+}
+
+.sg-peek-body > .sg-md > * + * {
+  margin-top: 8px;
 }
 
 .sg-peek-body {
   min-height: 0;
   overflow: auto;
-  padding: 0 14px 14px;
+  padding: 14px;
 }
 
 /* Markdown in the result card */

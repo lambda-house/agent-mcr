@@ -772,6 +772,8 @@ export function ResultPeek({
         </span>
       </div>
       <div className="sg-peek-body">
+        {/* The buttons' room in the first line: the text wraps before them */}
+        <span className="sg-peek-room" aria-hidden="true" />
         <Markdown text={text} />
       </div>
     </div>
