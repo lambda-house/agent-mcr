@@ -17,6 +17,10 @@
 //!   command edit, or manager drop. Output keeps the last 256 KiB (40 lines).
 //!   Deleted or moved source folders are reported as errors and reattached
 //!   automatically when recreated.
+//! - **Trust (MCR-685).** A build allows nothing to run, but for a link the
+//!   person trusts: its build writes into a folder made for it alone, and
+//!   `ui_plugins::publish_trusted` publishes and approves what is there. No op
+//!   grants trust; a link that changes or goes loses it before it is saved.
 //! - **A source folder may never answer** (a network share that went away).
 //!   Each folder has its own check, walk and watcher registration off the
 //!   service startup path. A build that hangs before it ran anything is let go
@@ -4350,7 +4354,7 @@ mod tests {
         let edits: [(&str, Edit); 3] = [
             ("folder", |link, cfg| link.source_dir = cfg.display().to_string()),
             ("command", |link, _| link.build_command = "echo other".into()),
-            ("working folder", |link, _| link.build_cwd = "/".into()),
+            ("working folder", |link, cfg| link.build_cwd = cfg.parent().unwrap().display().to_string()),
         ];
         let (_tmp, cfg, links) = linked(&["local"]);
         feature(&cfg, true);

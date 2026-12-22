@@ -1654,7 +1654,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let test = "ui_plugins::tests::two_processes_lose_none_of_each_others_approvals";
         let writers = ["one", "two"].map(|name| {
-            std::process::Command::new(std::env::current_exe().unwrap())
+            std::process::Command::new(crate::peer::current_exe().unwrap())
                 .args(["--exact", test])
                 .env("MCR_TEST_APPROVALS", tmp.path())
                 .env("MCR_TEST_WRITER", name)
