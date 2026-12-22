@@ -52,9 +52,14 @@ const SOURCE_WAIT: Duration = Duration::from_secs(2);
 /// edits are not watched. Longer: on a busy Mac FSEvents takes seconds to start
 /// a stream on a folder that answers at once.
 const WATCH_WAIT: Duration = Duration::from_secs(10);
-/// FSEvents reports to a new stream also what happened shortly before it
-/// started, on a busy Mac seconds later: the creation of the folder itself too.
-const REPLAYS_EVENTS: bool = cfg!(target_os = "macos");
+/// The most files a source folder is compared by. In a larger one an event is
+/// taken for an edit, and an edit without an event is missed.
+const MAX_SOURCE_FILES: usize = if cfg!(test) { 200 } else { 20_000 };
+/// The most bytes read to compare contents; past them size and time decide.
+const MAX_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
+/// A file whose content was another after each of so many builds in a row is
+/// written by the build itself, and starts no more of them.
+const OWN_OUTPUT_BUILDS: u32 = 5;
 #[cfg(unix)]
 const ENV_CACHE_TTL: Duration = Duration::from_secs(60);
 #[cfg(unix)]
@@ -1212,11 +1217,156 @@ struct PluginRuntime {
     /// finished. Until then nothing is known of it and no build starts.
     checked: bool,
     missing: bool,
-    debounce_until: Option<Instant>,
     building: bool,
     queued: bool,
     generation: u64,
     status: LinkBuildStatus,
+    /// The source folder as the last build found it, or as it was first seen.
+    /// `None`: not looked at yet.
+    base: Option<SourcePrint>,
+    /// An event named the folder or a file in it since `base`.
+    edited: bool,
+    /// A build ended, and what it left in the folder is not looked at yet.
+    settling: bool,
+    /// What a walk that began before this found is out of date.
+    looked_from: Instant,
+    /// The files that builds changed, and in how many builds in a row.
+    own_output: BTreeMap<PathBuf, u32>,
+}
+
+impl PluginRuntime {
+    /// Queue a build if the source folder is not as the last build found it.
+    /// Returns whether it is not, but still changes: `rested` is false.
+    fn look(&mut self, print: &SourcePrint, rested: bool) -> bool {
+        // For the folder itself, or all of it when there is nothing to compare
+        let whole = || BTreeSet::from([PathBuf::new()]);
+        let changed = match (&self.base, print) {
+            (Some(Some(base)), Some(now)) => {
+                let files = now.changes(base, self.settling);
+                let replaced = self.edited && !self.settling && base.folder != now.folder;
+                if files.is_empty() && replaced { whole() } else { files }
+            }
+            _ if self.edited => whole(),
+            _ => BTreeSet::new(),
+        };
+        let mut due = !changed.is_empty();
+        if due && !rested {
+            return true;
+        }
+        if self.settling {
+            // By content: a build that writes the same again must not start
+            // the next one, and one that always writes something else must stop
+            let before = std::mem::take(&mut self.own_output);
+            let builds = |file: &PathBuf| before.get(file).map_or(1, |n| n + 1);
+            self.own_output = changed.into_iter().map(|file| (builds(&file), file)).map(|(n, file)| (file, n)).collect();
+            due = self.own_output.values().any(|n| *n < OWN_OUTPUT_BUILDS);
+        }
+        if due {
+            self.queued = true;
+            self.status.state = BuildState::Building;
+        } else if self.base.is_none() || self.settling || self.edited {
+            self.base = Some(print.clone());
+        }
+        self.settling = false;
+        self.edited = false;
+        false
+    }
+}
+
+/// A file of a source folder. Links are not followed: a link is its target's path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileMark {
+    size: u64,
+    modified: Option<SystemTime>,
+    /// A hash; `None` past `MAX_SOURCE_BYTES` or when it cannot be read.
+    content: Option<u64>,
+}
+
+/// What a walk of a source folder found: every file but those that
+/// `should_ignore_event_path` names. An empty folder counts for nothing.
+#[derive(Debug, PartialEq, Eq)]
+struct SourceTree {
+    /// Another folder in its place is an edit when an event says so too: a
+    /// share may give its folders new numbers.
+    folder: Option<(u64, u64)>,
+    files: BTreeMap<PathBuf, FileMark>,
+}
+
+/// `None`: more than `MAX_SOURCE_FILES`, or not readable.
+type SourcePrint = Option<Arc<SourceTree>>;
+
+impl SourceTree {
+    /// The files that are new, gone or changed since `before`; a file written
+    /// again with the same content only unless `by_content`.
+    fn changes(&self, before: &Self, by_content: bool) -> BTreeSet<PathBuf> {
+        let same = |a: &FileMark, b: &FileMark| {
+            let content = a.content.is_some().then_some(a.content == b.content).filter(|_| b.content.is_some());
+            let times = a.size == b.size && a.modified == b.modified;
+            if by_content { content.unwrap_or(times) } else { times && content.unwrap_or(true) }
+        };
+        let gone = before.files.keys().filter(|f| !self.files.contains_key(*f));
+        let other = self.files.iter().filter(|(f, now)| !before.files.get(*f).is_some_and(|b| same(now, b)));
+        gone.chain(other.map(|(f, _)| f)).cloned().collect()
+    }
+}
+
+/// Look through a source folder. May never return, as everything that touches it.
+fn walk_source(source: &str, plugins_dir: &Path) -> SourcePrint {
+    #[cfg(test)]
+    stall::pass(source, stall::Step::Walk);
+    let raw = Path::new(source);
+    let root = canonicalize_best_effort(raw);
+    let canon_plugins = canonicalize_best_effort(plugins_dir);
+    let mut files = BTreeMap::new();
+    let mut bytes_left = MAX_SOURCE_BYTES;
+    let mut folders = vec![root.clone()];
+    while let Some(folder) = folders.pop() {
+        let entries = match fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            Err(_) if folder == root => return None,
+            // Gone meanwhile, or closed to us: a build cannot read it either
+            Err(_) => continue,
+        };
+        for path in entries.flatten().map(|e| e.path()) {
+            if should_ignore_event_path(&root, raw, Some(&canon_plugins), plugins_dir, &path) {
+                continue;
+            }
+            // Not what the folder says of its entry: on Windows that can be old
+            let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+            if meta.is_dir() {
+                folders.push(path);
+            } else if let Ok(name) = path.strip_prefix(&root) {
+                let content = content_hash(&path, &meta, &mut bytes_left);
+                files.insert(name.to_path_buf(), FileMark { size: meta.len(), modified: meta.modified().ok(), content });
+            }
+            if files.len() + folders.len() > MAX_SOURCE_FILES {
+                return None;
+            }
+        }
+    }
+    #[cfg(unix)]
+    let folder = dir_identity(&root);
+    #[cfg(not(unix))]
+    let folder = None;
+    Some(Arc::new(SourceTree { folder, files }))
+}
+
+fn content_hash(path: &Path, meta: &fs::Metadata, bytes_left: &mut u64) -> Option<u64> {
+    use std::hash::Hasher;
+    use std::io::Read;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    if meta.is_symlink() {
+        hasher.write(fs::read_link(path).ok()?.as_os_str().as_encoded_bytes());
+        return Some(hasher.finish());
+    }
+    if meta.len() > *bytes_left {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    crate::transcript_stats::open_regular(path).ok()?.take(*bytes_left).read_to_end(&mut bytes).ok()?;
+    *bytes_left -= bytes.len() as u64;
+    hasher.write(&bytes);
+    Some(hasher.finish())
 }
 
 /// What a check of a source folder found.
@@ -1240,37 +1390,9 @@ struct SourceWatch {
     failed: bool,
     /// When the last finished check began.
     checked_from: Option<Instant>,
-    /// When the watcher last named the folder itself, until a check that began
-    /// later has finished.
-    noticed: Option<Instant>,
-    /// The folder the builds are of; a folder put in its place is an edit.
-    #[cfg(unix)]
-    built_from: Option<(u64, u64)>,
-}
-
-impl SourceWatch {
-    /// Take in a check that began at `started`. Returns whether the watcher
-    /// named the folder and another one is in its place: without the notice it
-    /// may be a share that gives its folders new numbers, and with the folder
-    /// unchanged the notice is an old one.
-    fn replaced(&mut self, started: Instant, facts: &SourceFacts) -> bool {
-        let noticed = self.noticed.is_some_and(|at| at <= started);
-        if noticed {
-            self.noticed = None;
-        }
-        #[cfg(unix)]
-        {
-            if !facts.exists || self.built_from.is_none() {
-                self.built_from = facts.id;
-            } else if noticed && self.built_from != facts.id {
-                self.built_from = facts.id;
-                return true;
-            }
-        }
-        #[cfg(not(unix))]
-        let _ = facts;
-        false
-    }
+    /// When to walk the folder: something was seen to change in it, and is
+    /// given `debounce` to come to rest. Until a walk that began later ended.
+    look_at: Option<Instant>,
 }
 
 /// A check in flight. It outlives an unlink, so a folder that hangs holds one
@@ -1295,6 +1417,9 @@ struct ManagerState {
     sources: BTreeMap<String, SourceWatch>,
     /// By `source_dir`.
     checks: BTreeMap<String, SourceCheck>,
+    /// By `source_dir`: the walks in flight. Not part of a check, which must
+    /// answer in `SOURCE_WAIT`: a large folder takes longer.
+    walks: BTreeMap<String, SourceCheck>,
     /// By `source_dir`: when the registration of a watcher in flight began. On
     /// a thread of its own, so that a slow one does not hold up the checks.
     registering: BTreeMap<String, Instant>,
@@ -1325,9 +1450,11 @@ impl ManagerState {
         self.checks.get(source).is_some_and(|c| c.started.elapsed() >= SOURCE_WAIT)
     }
 
-    /// The folder answered, but its watcher is still not registered.
+    /// The folder answered, but its watcher is still not registered, or a walk
+    /// of it does not end.
     fn is_unwatched(&self, source: &str) -> bool {
-        self.registering.get(source).is_some_and(|since| since.elapsed() >= WATCH_WAIT)
+        let walk = self.walks.get(source).map(|walk| &walk.started);
+        self.registering.get(source).into_iter().chain(walk).any(|since| since.elapsed() >= WATCH_WAIT)
     }
 
     /// Until when to wait for a check of `source` that began at `asked` or
@@ -1474,12 +1601,18 @@ impl PluginLinkManager {
                         next_entries.insert(id, existing);
                     } else {
                         state.next_generation += 1;
+                        if existing.link.source_dir != link.source_dir {
+                            existing.base = None;
+                            existing.edited = false;
+                        }
+                        existing.settling = false;
+                        existing.own_output.clear();
                         existing.link = link;
                         existing.since = Instant::now();
+                        existing.looked_from = existing.since;
                         existing.checked = false;
                         existing.missing = false;
                         existing.generation = state.next_generation;
-                        existing.debounce_until = None;
                         existing.queued = false;
                         // Keep `building` true if an old worker is still unwinding; cancel it now.
                         let still_building = if let Some(cancel) = state.active_builds.get(&id) {
@@ -1562,8 +1695,12 @@ impl PluginLinkManager {
         if state.stopped {
             return;
         }
+        let state = &mut *state;
         if let Some(rt) = state.entries.get_mut(id) {
-            rt.debounce_until = Some(Instant::now() + self.debounce);
+            // With nothing to compare with, it is an edit
+            rt.base = None;
+            rt.edited = true;
+            state.sources.entry(rt.link.source_dir.clone()).or_default().look_at = Some(Instant::now() + self.debounce);
             cvar.notify_all();
         }
     }
@@ -1606,6 +1743,69 @@ impl SourceChecker {
         while self.publish_facts(source, check_source(source)) {}
     }
 
+    /// Have a source folder compared with what its last build started from;
+    /// does not wait. One walk of a folder at a time, and one more after it.
+    fn request_walk(&self, state: &mut ManagerState, source: &str) {
+        if state.stopped {
+            return;
+        }
+        if let Some(walk) = state.walks.get_mut(source) {
+            walk.again = true;
+            return;
+        }
+        let (checker, name) = (self.clone(), source.to_owned());
+        if spawn_on_source(state, move || while checker.walk(&name) {}) {
+            state.walks.insert(source.to_owned(), SourceCheck { started: Instant::now(), again: false });
+        }
+    }
+
+    /// Returns whether to walk once more.
+    fn walk(&self, source: &str) -> bool {
+        self.look(source);
+        let mut state = lock_or_recover(&self.state.0);
+        let stopped = state.stopped;
+        let again = state.walks.get_mut(source).is_some_and(|walk| {
+            walk.started = Instant::now();
+            std::mem::replace(&mut walk.again, false) && !stopped
+        });
+        if !again {
+            state.walks.remove(source);
+        }
+        self.state.1.notify_all();
+        again
+    }
+
+    fn look(&self, source: &str) {
+        let started = Instant::now();
+        let print = walk_source(source, &self.plugins_dir);
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock_or_recover(lock);
+        let state = &mut *guard;
+        let Some(current) = state.sources.get_mut(source) else { return };
+        let rested = current.look_at.is_some_and(|at| at <= started);
+        let mut look_again = false;
+        for (id, rt) in state.entries.iter_mut().filter(|(_, rt)| rt.link.source_dir == source) {
+            // A build in progress may be writing there: its end asks for a walk
+            let busy = rt.queued || rt.building || state.active_builds.contains_key(id);
+            if busy || rt.missing || !rt.checked {
+                continue;
+            }
+            if started < rt.looked_from {
+                look_again = true;
+                continue;
+            }
+            rt.looked_from = started;
+            look_again |= rt.look(&print, rested);
+        }
+        if rested {
+            current.look_at = None;
+        }
+        if look_again && current.look_at.is_none() {
+            current.look_at = Some(Instant::now() + self.debounce);
+        }
+        cvar.notify_all();
+    }
+
     /// Apply what a check found to the links that have this source folder now:
     /// they may have been edited or unlinked since it began. Returns whether
     /// to check once more.
@@ -1618,7 +1818,7 @@ impl SourceChecker {
             let again = match (state.checks.get_mut(source), state.sources.get_mut(source)) {
                 (Some(check), Some(current)) if !state.stopped => {
                     current.checked_from = Some(check.started);
-                    let replaced = current.replaced(check.started, &facts);
+                    let mut unseen = false;
                     for (id, rt) in state.entries.iter_mut().filter(|(_, rt)| rt.link.source_dir == source) {
                         // Older than the link: a folder made just before "Link &
                         // build" would be called missing, and the build dropped.
@@ -1627,14 +1827,10 @@ impl SourceChecker {
                             continue;
                         }
                         let active = state.active_builds.get(id);
-                        if replaced && rt.checked {
-                            rt.debounce_until = Some(Instant::now() + self.debounce);
-                        }
                         rt.checked = true;
                         if !facts.exists {
                             if !rt.missing {
                                 rt.missing = true;
-                                rt.debounce_until = None;
                                 rt.queued = false;
                                 to_cancel.extend(active.cloned());
                                 rt.status.state = BuildState::Error;
@@ -1644,8 +1840,13 @@ impl SourceChecker {
                                 rt.status.state = BuildState::Error;
                                 rt.status.error = Some(not_found(source));
                             }
-                        } else if std::mem::replace(&mut rt.missing, false) {
-                            clear_source_error(&mut rt.status);
+                        } else {
+                            unseen |= rt.base.is_none();
+                            if std::mem::replace(&mut rt.missing, false) {
+                                clear_source_error(&mut rt.status);
+                                // It may come back as another
+                                unseen = true;
+                            }
                         }
                     }
                     let again = std::mem::replace(&mut check.again, false);
@@ -1656,11 +1857,18 @@ impl SourceChecker {
                     if current.watched.as_ref() != Some(&facts) && !state.registering.contains_key(source) {
                         let (checker, name) = (self.clone(), source.to_owned());
                         if spawn_on_source(state, move || {
+                            // Before anything is watched: what changes from
+                            // here on differs from it, with or without an event
+                            if facts.exists {
+                                checker.look(&name);
+                            }
                             let registration = checker.register(&name, &facts);
                             checker.publish_watch(&name, facts, registration);
                         }) {
                             state.registering.insert(source.to_owned(), Instant::now());
                         }
+                    } else if unseen && !state.registering.contains_key(source) {
+                        self.request_walk(state, source);
                     }
                     again
                 }
@@ -1703,8 +1911,10 @@ impl SourceChecker {
                 if new.start_error.is_some() {
                     state.watcher_error = new.start_error;
                 }
-                // The folder may have changed since the check this came from
+                // The folder may have changed since the check this came from,
+                // and its files before the watcher was there
                 self.request_source(state, source.to_owned());
+                self.request_walk(state, source);
             }
             _ => _retired = new.watcher,
         }
@@ -1736,7 +1946,6 @@ impl SourceChecker {
             raw_plugins_dir: self.plugins_dir.clone(),
             canon_plugins_dir: canonicalize_best_effort(&self.plugins_dir),
             debounce: self.debounce,
-            replays: REPLAYS_EVENTS,
         };
         // Weak: the state holds the watcher, which holds this callback
         let state_ref = Arc::downgrade(&self.state);
@@ -1777,8 +1986,6 @@ struct SourceEvents {
     raw_plugins_dir: PathBuf,
     canon_plugins_dir: PathBuf,
     debounce: Duration,
-    /// `REPLAYS_EVENTS`, except in a test
-    replays: bool,
 }
 
 impl SourceEvents {
@@ -1803,7 +2010,8 @@ impl SourceEvents {
             EventKind::Create(_) | EventKind::Remove(_) => true,
             EventKind::Modify(ModifyKind::Metadata(_)) => false,
             EventKind::Modify(_) => true,
-            _ => false,
+            // Events were dropped
+            _ => event.need_rescan(),
         };
         if !relevant {
             return;
@@ -1812,40 +2020,32 @@ impl SourceEvents {
             .paths
             .iter()
             .any(|p| self.raw_src.starts_with(p) || self.canon_src.starts_with(p));
-        // The event may be older than the link. Not an edit by itself: the
-        // check it asks for finds whether another folder is there now.
-        let is_notice = |p: &Path| self.replays && (p == self.raw_src || p == self.canon_src);
-        let noticed = event.paths.iter().any(|p| is_notice(p));
-        let edited = event.paths.iter().any(|p| {
-            !is_notice(p)
-                && !should_ignore_event_path(
+        let edited = event.need_rescan()
+            || event.paths.iter().any(|p| {
+                !should_ignore_event_path(
                     &self.canon_src,
                     &self.raw_src,
                     Some(self.canon_plugins_dir.as_path()),
                     &self.raw_plugins_dir,
                     p,
                 )
-        });
+            });
         if !edited && !needs_resync {
             return;
         }
-        let mut state = lock_or_recover(lock);
+        let mut guard = lock_or_recover(lock);
+        let state = &mut *guard;
         if state.stopped {
             return;
         }
         state.needs_resync |= needs_resync;
-        if noticed {
-            if let Some(current) = state.sources.get_mut(&self.name) {
-                current.noticed = Some(Instant::now());
-            }
+        // Not an edit by itself: macOS reports to a new stream also what
+        // happened before it started. The walk finds whether one was made
+        if let Some(current) = state.sources.get_mut(&self.name) {
+            current.look_at = Some(Instant::now() + self.debounce);
         }
-        if edited {
-            let deadline = Instant::now() + self.debounce;
-            for rt in state.entries.values_mut() {
-                if rt.link.source_dir == self.name && !rt.missing {
-                    rt.debounce_until = Some(deadline);
-                }
-            }
+        for rt in state.entries.values_mut().filter(|rt| rt.link.source_dir == self.name) {
+            rt.edited |= edited;
         }
         cvar.notify_all();
     }
@@ -1961,11 +2161,15 @@ fn new_runtime(link: PluginLink, generation: u64) -> PluginRuntime {
         since: Instant::now(),
         checked: false,
         missing: false,
-        debounce_until: None,
         building: false,
         queued: false,
         generation,
         status: LinkBuildStatus::default(),
+        base: None,
+        edited: false,
+        settling: false,
+        looked_from: Instant::now(),
+        own_output: BTreeMap::new(),
     }
 }
 
@@ -1974,7 +2178,6 @@ fn trigger_rebuild_locked(state: &mut ManagerState, id: &str) -> Result<(), Stri
         .entries
         .get_mut(id)
         .ok_or_else(|| format!("Plugin {id:?} is not linked"))?;
-    rt.debounce_until = None;
     if rt.missing {
         rt.queued = false;
         rt.status.state = BuildState::Error;
@@ -2037,7 +2240,20 @@ fn spawn_dispatcher(checker: SourceChecker, runner: Arc<dyn BuildRunner>) -> Joi
                     state.forget_unstarted();
                     let now = Instant::now();
                     let mut ready = Vec::new();
-                    let mut next_deadline: Option<Instant> = None;
+                    // Where something changed and has come to rest, see what
+                    let rested: Vec<String> = state
+                        .sources
+                        .iter()
+                        .filter(|(source, s)| {
+                            let looks = |at: Instant| state.walks.get(*source).is_some_and(|w| w.again || w.started >= at);
+                            s.look_at.is_some_and(|at| at <= now && !looks(at))
+                        })
+                        .map(|(source, _)| source.clone())
+                        .collect();
+                    for source in rested {
+                        checker.request_walk(&mut state, &source);
+                    }
+                    let next_look = state.sources.values().filter_map(|s| s.look_at).filter(|at| *at > now).min();
 
                     let active_ids: BTreeSet<String> =
                         state.active_builds.keys().cloned().collect();
@@ -2053,30 +2269,7 @@ fn spawn_dispatcher(checker: SourceChecker, runner: Arc<dyn BuildRunner>) -> Joi
                     for (id, rt) in state.entries.iter_mut() {
                         let active = active_ids.contains(id);
                         let held = held.contains(id);
-                        if let Some(deadline) = rt.debounce_until {
-                            if deadline <= now {
-                                rt.debounce_until = None;
-                                if rt.missing {
-                                    continue;
-                                }
-                                if active || rt.building || held {
-                                    rt.queued = true;
-                                } else {
-                                    rt.building = true;
-                                    rt.queued = false;
-                                    rt.status.state = BuildState::Building;
-                                    ready.push((
-                                        id.clone(),
-                                        rt.generation,
-                                        rt.link.clone(),
-                                        BuildCancel::new(),
-                                    ));
-                                }
-                            } else {
-                                next_deadline =
-                                    Some(next_deadline.map_or(deadline, |cur| cur.min(deadline)));
-                            }
-                        } else if !active && !held && !rt.building && rt.queued {
+                        if !active && !held && !rt.building && rt.queued {
                             rt.queued = false;
                             if rt.missing {
                                 rt.status.state = BuildState::Error;
@@ -2084,6 +2277,9 @@ fn spawn_dispatcher(checker: SourceChecker, runner: Arc<dyn BuildRunner>) -> Joi
                                 continue;
                             }
                             rt.building = true;
+                            // What the events so far named, this build finds
+                            rt.edited = false;
+                            rt.settling = false;
                             rt.status.state = BuildState::Building;
                             ready.push((
                                 id.clone(),
@@ -2101,7 +2297,7 @@ fn spawn_dispatcher(checker: SourceChecker, runner: Arc<dyn BuildRunner>) -> Joi
                         break ready;
                     }
 
-                    let wait_for = match next_deadline {
+                    let wait_for = match next_look {
                         None if state.entries.is_empty() => None,
                         None => Some(
                             RECONCILE_INTERVAL.saturating_sub(last_reconcile.elapsed()),
@@ -2134,12 +2330,21 @@ fn spawn_dispatcher(checker: SourceChecker, runner: Arc<dyn BuildRunner>) -> Joi
             };
 
             for (id, generation, link, cancel) in to_run {
-                let state_clone = Arc::clone(&checker.state);
-                let runner_clone = Arc::clone(&runner);
-                let plugins_dir_clone = checker.plugins_dir.clone();
+                let (checker, runner) = (checker.clone(), Arc::clone(&runner));
                 thread::spawn(move || {
-                    let outcome = runner_clone.run(&link, &plugins_dir_clone, &cancel);
-                    let (lock, cvar) = &*state_clone;
+                    let (lock, cvar) = &*checker.state;
+                    // Right before the build: a later change is one it may not have read
+                    cancel.prepare();
+                    let base = walk_source(&link.source_dir, &checker.plugins_dir);
+                    {
+                        let mut state = lock_or_recover(lock);
+                        let rt = state.entries.get_mut(&id).filter(|rt| rt.generation == generation);
+                        if let Some(rt) = rt.filter(|_| !cancel.is_cancelled()) {
+                            rt.base = Some(base);
+                            rt.looked_from = Instant::now();
+                        }
+                    }
+                    let outcome = cancel.may_run().then(|| runner.run(&link, &checker.plugins_dir, &cancel));
                     let mut state = lock_or_recover(lock);
                     if !state.active_builds.get(&id).is_some_and(|active| Arc::ptr_eq(active, &cancel)) {
                         // Let go of long ago: another build may run by now
@@ -2150,7 +2355,10 @@ fn spawn_dispatcher(checker: SourceChecker, runner: Arc<dyn BuildRunner>) -> Joi
                         // Also after an edit of the link cancelled it: the build of
                         // the new command can start now
                         rt.building = false;
-                        if rt.generation == generation && !cancel.is_cancelled() && !rt.missing {
+                        let outcome = outcome.filter(|_| rt.generation == generation && !cancel.is_cancelled() && !rt.missing);
+                        if let Some(outcome) = outcome {
+                            rt.settling = true;
+                            rt.looked_from = Instant::now();
                             rt.status = LinkBuildStatus {
                                 state: if outcome.ok {
                                     BuildState::Ok
@@ -2162,6 +2370,8 @@ fn spawn_dispatcher(checker: SourceChecker, runner: Arc<dyn BuildRunner>) -> Joi
                                 error: outcome.error,
                                 output: outcome.output,
                             };
+                            // Edits made during the build, or its own output?
+                            checker.request_walk(&mut state, &link.source_dir);
                         }
                     }
                     cvar.notify_all();
@@ -2188,6 +2398,7 @@ pub(crate) mod stall {
     pub(crate) enum Step {
         Check,
         Watch,
+        Walk,
         /// By working folder: a build looks at its folders.
         Build,
         /// By working folder: the shell is there, and nothing runs in it yet.
@@ -3690,85 +3901,275 @@ mod tests {
         }
     }
 
-    /// The native watcher never registers here: the test gives the events.
+    /// A link whose native watcher never registers: the test gives the events.
+    struct Unwatched {
+        source: PathBuf,
+        cfg: PathBuf,
+        mgr: Arc<PluginLinkManager>,
+        stall: Option<stall::Stall>,
+        _tmp: TempDir,
+    }
+
+    impl Unwatched {
+        /// `fill` makes the source folder's files before it is first looked at.
+        fn open(runner: Arc<dyn BuildRunner>, fill: impl FnOnce(&Path)) -> Self {
+            let (tmp, cfg, links) = linked(&["local"]);
+            let source = PathBuf::from(&links[0].source_dir);
+            fill(&source);
+            let stall = stall::Stall::hold(&source, stall::Step::Watch);
+            let mgr = PluginLinkManager::open_with_runner(&cfg, Duration::from_millis(20), runner);
+            stall.wait_reached();
+            Self { source, cfg, mgr, stall: Some(stall), _tmp: tmp }
+        }
+
+        fn send(&self, kind: EventKind, path: &Path) {
+            let events = SourceEvents {
+                name: self.source.display().to_string(),
+                raw_src: self.source.clone(),
+                canon_src: canonicalize_best_effort(&self.source),
+                raw_plugins_dir: plugins_dir(&self.cfg),
+                canon_plugins_dir: canonicalize_best_effort(&plugins_dir(&self.cfg)),
+                debounce: Duration::from_millis(20),
+            };
+            events.handle(&self.mgr.state, Ok(Event::new(kind).add_path(path.to_path_buf())));
+        }
+
+        /// Nothing builds, is queued or is still to be looked at.
+        fn at_rest(&self) -> bool {
+            wait_until(Duration::from_secs(10), || {
+                let state = lock_or_recover(&self.mgr.state.0);
+                let rt = &state.entries["local"];
+                state.sources.values().all(|s| s.look_at.is_none())
+                    && state.walks.is_empty()
+                    && state.active_builds.is_empty()
+                    && !rt.queued
+                    && !rt.settling
+            })
+        }
+    }
+
+    const CREATED: EventKind = EventKind::Create(notify::event::CreateKind::Any);
+    const WRITTEN: EventKind = EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Content));
+    const RENAMED: EventKind = EventKind::Modify(ModifyKind::Name(notify::event::RenameMode::Any));
+
     #[cfg(unix)]
     #[test]
-    fn an_old_notice_of_the_source_folder_is_no_edit_and_a_replaced_folder_is() {
-        use notify::event::{CreateKind, DataChange, RenameMode};
-        let (tmp, cfg, links) = linked(&["local"]);
-        let source = PathBuf::from(&links[0].source_dir);
+    fn an_old_notice_is_no_edit_and_a_replaced_folder_is() {
+        let runner = Arc::new(CountingRunner::default());
         // A symlink, so that another folder takes its place in one step: a
         // periodic check between two would find the folder missing
-        let replace = |n: usize| {
-            let (folder, next) = (tmp.path().join(format!("folder-{n}")), tmp.path().join("next"));
+        let replace = |source: &Path, n: usize| {
+            let tmp = source.parent().unwrap().parent().unwrap();
+            let (folder, next) = (tmp.join(format!("folder-{n}")), tmp.join("next"));
             fs::create_dir_all(&folder).unwrap();
             std::os::unix::fs::symlink(&folder, &next).unwrap();
-            fs::rename(&next, &source).unwrap();
+            fs::rename(&next, source).unwrap();
         };
-        fs::remove_dir(&source).unwrap();
-        replace(0);
-        let stall = stall::Stall::hold(&source, stall::Step::Watch);
-        let (mgr, runner) = open_counting(&cfg);
-        stall.wait_reached();
-        let events = |replays| SourceEvents {
-            name: links[0].source_dir.clone(),
-            raw_src: source.clone(),
-            canon_src: canonicalize_best_effort(&source),
-            raw_plugins_dir: plugins_dir(&cfg),
-            canon_plugins_dir: canonicalize_best_effort(&plugins_dir(&cfg)),
-            debounce: Duration::from_millis(20),
-            replays,
-        };
-        let send = |replays, kind, path: &Path| {
-            events(replays).handle(&mgr.state, Ok(Event::new(kind).add_path(path.to_path_buf())));
-        };
-        // The snapshot waits for a check that began after the event. No build
-        // is due, runs or has run: each step to one happens under the lock.
-        let not_building = |runs: usize| {
-            assert!(wait_until(Duration::from_secs(10), || {
-                snapshot_of(&mgr);
-                lock_or_recover(&mgr.state.0).sources[&links[0].source_dir].noticed.is_none()
-            }));
-            let state = lock_or_recover(&mgr.state.0);
-            let rt = &state.entries["local"];
-            rt.debounce_until.is_none() && !rt.queued && !rt.building && runner.runs("local") == runs
-        };
-        let built = |runs: usize| {
-            wait_until(Duration::from_secs(10), || {
-                runner.runs("local") == runs && status(&snapshot_of(&mgr), "local").state == BuildState::Ok
-            })
-        };
-        let created = EventKind::Create(CreateKind::Folder);
-        let renamed = EventKind::Modify(ModifyKind::Name(RenameMode::Any));
+        let local = Unwatched::open(runner.clone(), |source| {
+            fs::remove_dir(source).unwrap();
+            replace(source, 0);
+            fs::write(source.join("old.ts"), "v1").unwrap();
+        });
+        let source = local.source.clone();
+        let builds = |runs: usize| local.at_rest() && runner.runs("local") == runs;
 
-        // The folder was made before the link, and the event comes late
-        assert_eq!(status(&snapshot_of(&mgr), "local").state, BuildState::Idle);
-        for path in [source.clone(), canonicalize_best_effort(&source)] {
-            send(true, created, &path);
-            assert!(not_building(0));
+        // The folder and a file in it were made before the link, and the events come late
+        for path in [source.clone(), canonicalize_best_effort(&source), source.join("old.ts")] {
+            local.send(CREATED, &path);
+            assert!(builds(0), "{path:?}");
         }
-        assert_eq!(status(&snapshot_of(&mgr), "local").state, BuildState::Idle);
+        assert_eq!(status(&snapshot_of(&local.mgr), "local").state, BuildState::Idle);
 
-        // A file in it is an edit, as before
-        send(true, EventKind::Modify(ModifyKind::Data(DataChange::Content)), &source.join("index.ts"));
-        assert!(built(1));
+        // A file that is written is an edit, once
+        fs::write(source.join("index.ts"), "v1").unwrap();
+        local.send(WRITTEN, &source.join("index.ts"));
+        assert!(builds(1));
+        local.send(WRITTEN, &source.join("index.ts"));
+        assert!(builds(1));
 
         // Another folder in its place is an edit, once
-        replace(1);
-        send(true, renamed, &source);
-        assert!(built(2));
-        send(true, renamed, &source);
-        assert!(not_building(2));
+        replace(&source, 1);
+        local.send(RENAMED, &source);
+        assert!(builds(2));
+        local.send(RENAMED, &source);
+        assert!(builds(2));
 
-        // Also when a periodic check saw it before the event came
-        replace(2);
-        assert!(not_building(2));
-        send(true, renamed, &source);
-        assert!(built(3));
+        // Also when both are empty and a periodic check saw it before the event came
+        replace(&source, 2);
+        snapshot_of(&local.mgr);
+        assert!(builds(2));
+        local.send(RENAMED, &source);
+        assert!(builds(3));
+    }
 
-        // Where events are never old, the folder's own is an edit
-        send(false, renamed, &source);
-        assert!(built(4));
+    #[test]
+    fn an_edit_without_an_event_of_its_own_is_built_once() {
+        // Made while the watcher registers: nothing reports it
+        let runner = Arc::new(CountingRunner::default());
+        let mut local = Unwatched::open(runner.clone(), |source| fs::write(source.join("index.ts"), "v1").unwrap());
+        fs::write(local.source.join("index.ts"), "edited").unwrap();
+        assert!(local.at_rest());
+        assert_eq!(runner.runs("local"), 0);
+        local.stall = None;
+        assert!(wait_until(Duration::from_secs(10), || runner.runs("local") == 1));
+        assert!(local.at_rest());
+        assert_eq!(runner.runs("local"), 1);
+
+        // The folder moved, was edited and came back between two checks: the
+        // events name the folder, which is the same one
+        let runner = Arc::new(CountingRunner::default());
+        let local = Unwatched::open(runner.clone(), |source| fs::write(source.join("index.ts"), "v1").unwrap());
+        let (source, away) = (&local.source, local.source.with_extension("away"));
+        {
+            // No check comes between
+            let _state = lock_or_recover(&local.mgr.state.0);
+            fs::rename(source, &away).unwrap();
+            fs::write(away.join("index.ts"), "edited").unwrap();
+            fs::rename(&away, source).unwrap();
+        }
+        local.send(RENAMED, source);
+        local.send(RENAMED, source);
+        assert!(local.at_rest());
+        assert_eq!(runner.runs("local"), 1);
+    }
+
+    /// Runs `work` with the source folder and the number of the build.
+    struct WorkRunner<F>(F, AtomicUsize);
+
+    impl<F: Fn(&Path, usize) + Send + Sync> BuildRunner for WorkRunner<F> {
+        fn run(&self, link: &PluginLink, _plugins_dir: &Path, _cancel: &BuildCancel) -> BuildOutcome {
+            (self.0)(Path::new(&link.source_dir), self.1.fetch_add(1, Ordering::SeqCst) + 1);
+            BuildOutcome { ok: true, error: None, output: String::new(), duration_ms: 1 }
+        }
+    }
+
+    #[test]
+    fn edits_made_during_a_build_queue_one_more() {
+        let runner = Arc::new(WorkRunner(
+            |source: &Path, n: usize| {
+                if n == 1 {
+                    for text in ["v2", "v3"] {
+                        fs::write(source.join("index.ts"), text).unwrap();
+                    }
+                }
+            },
+            AtomicUsize::new(0),
+        ));
+        let local = Unwatched::open(runner.clone(), |_| ());
+        local.mgr.rebuild("local").unwrap();
+        assert!(wait_until(Duration::from_secs(10), || runner.1.load(Ordering::SeqCst) == 2));
+        assert!(local.at_rest());
+        assert_eq!(runner.1.load(Ordering::SeqCst), 2);
+    }
+
+    /// The build writes into its own source folder, or puts another in its
+    /// place, with the same content each time or with other content.
+    #[test]
+    fn a_build_that_replaces_its_own_source_does_not_loop() {
+        for (whole, same) in [(false, true), (false, false), (true, true), (true, false)] {
+            let runner = Arc::new(WorkRunner(
+                move |source: &Path, n: usize| {
+                    let output = if same { "out".to_string() } else { format!("out {n}") };
+                    if !whole {
+                        return fs::write(source.join("index.js"), output).unwrap();
+                    }
+                    let (next, old) = (source.with_extension("next"), source.with_extension("old"));
+                    fs::create_dir_all(&next).unwrap();
+                    fs::copy(source.join("index.ts"), next.join("index.ts")).unwrap();
+                    fs::write(next.join("index.js"), output).unwrap();
+                    fs::rename(source, &old).unwrap();
+                    fs::rename(&next, source).unwrap();
+                    fs::remove_dir_all(&old).unwrap();
+                },
+                AtomicUsize::new(0),
+            ));
+            let local = Unwatched::open(runner.clone(), |source| fs::write(source.join("index.ts"), "v1").unwrap());
+            // Its own events come late, and build nothing more
+            let builds = || {
+                assert!(local.at_rest());
+                for path in [local.source.clone(), local.source.join("index.js"), local.source.join("index.ts")] {
+                    local.send(CREATED, &path);
+                }
+                assert!(local.at_rest());
+                runner.1.load(Ordering::SeqCst)
+            };
+            local.mgr.rebuild("local").unwrap();
+            // The first output is new; the same again is not
+            assert_eq!(builds(), if same { 2 } else { OWN_OUTPUT_BUILDS as usize }, "{whole} {same}");
+            let before = builds();
+            // An edit builds as ever
+            fs::write(local.source.join("index.ts"), "edited").unwrap();
+            local.send(WRITTEN, &local.source.join("index.ts"));
+            assert_eq!(builds(), before + 1, "{whole} {same}");
+        }
+    }
+
+    #[test]
+    fn a_folder_too_large_to_compare_builds_on_its_events() {
+        let runner = Arc::new(CountingRunner::default());
+        let local = Unwatched::open(runner.clone(), |source| {
+            for n in 0..=MAX_SOURCE_FILES {
+                fs::write(source.join(format!("{n}.ts")), "v1").unwrap();
+            }
+        });
+        assert!(walk_source(&local.source.display().to_string(), &plugins_dir(&local.cfg)).is_none());
+        assert!(local.at_rest());
+        assert_eq!(runner.runs("local"), 0);
+        for runs in [1, 2] {
+            local.send(WRITTEN, &local.source.join("0.ts"));
+            assert!(local.at_rest());
+            assert_eq!(runner.runs("local"), runs);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_walk_leaves_out_what_events_leave_out_and_follows_no_link() {
+        let (tmp, cfg, links) = linked(&["local"]);
+        let (source, elsewhere) = (PathBuf::from(&links[0].source_dir), tmp.path().join("elsewhere"));
+        for folder in ["src/deep", "node_modules/a", "dist", ".git"] {
+            fs::create_dir_all(source.join(folder)).unwrap();
+            fs::write(source.join(folder).join("a.ts"), "v1").unwrap();
+        }
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(elsewhere.join("b.ts"), "v1").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, source.join("link")).unwrap();
+        std::os::unix::fs::symlink(&source, source.join("loop")).unwrap();
+        // Reading it would never return
+        let pipe = std::ffi::CString::new(source.join("pipe").display().to_string()).unwrap();
+        // SAFETY: `pipe` is a valid C string.
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        let name = source.display().to_string();
+        let print = stall::returns("walk", move || walk_source(&name, &plugins_dir(&cfg))).unwrap();
+        let files: Vec<&str> = print.files.keys().filter_map(|f| f.to_str()).collect();
+        assert_eq!(files, ["link", "loop", "pipe", "src/deep/a.ts"]);
+    }
+
+    /// A walk that hangs keeps one thread, and holds up nothing else.
+    #[test]
+    fn a_walk_that_does_not_end_holds_up_no_other_link_and_no_relink() {
+        let (tmp, cfg, links) = linked(&["share", "local"]);
+        let stall = stall::Stall::hold(Path::new(&links[0].source_dir), stall::Step::Walk);
+        let (mgr, runner) = open_counting(&cfg);
+        stall.wait_reached();
+        let rebuild = |id: &'static str| {
+            let mgr = Arc::clone(&mgr);
+            stall::returns("rebuild", move || mgr.rebuild(id)).unwrap();
+        };
+        rebuild("local");
+        assert!(wait_until(Duration::from_secs(5), || runner.runs("local") == 1));
+        // The build walks the folder first, and hangs there too
+        rebuild("share");
+        assert!(wait_until(Duration::from_secs(5), || stall.reached() == 2));
+        assert_eq!(runner.runs("share"), 0);
+        let new = tmp.path().join("elsewhere");
+        fs::create_dir_all(&new).unwrap();
+        let link = PluginLink { source_dir: new.display().to_string(), ..links[0].clone() };
+        let save = Arc::clone(&mgr);
+        stall::returns("save", move || save.save_links(vec![link], Some("share"))).unwrap();
+        assert!(wait_until(Duration::from_secs(5), || runner.runs("share") == 1));
+        stall::returns("drop", move || drop(mgr));
+        assert_eq!(stall.reached(), 2);
     }
 
     #[test]
