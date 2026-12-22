@@ -2710,37 +2710,22 @@ ul.sg-grid-actions li {
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  gap: 8px;
+  gap: 2px;
   opacity: 0;
   pointer-events: none;
   transition: opacity 120ms ease;
 }
 
+/* They are the window header's buttons (`.sg-window-btn`); the press reaches a little past each, not
+   into the other */
 .sg-badge-actions > button {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 32px;
-  height: 24px;
-  padding: 0;
-  border: 1px solid var(--line-strong);
-  border-radius: 7px;
-  background: var(--surface-2);
-  color: var(--text);
-  cursor: pointer;
+  position: relative;
 }
 
-.sg-badge-actions > button:hover {
-  background: var(--surface-3);
-}
-
-.sg-badge-actions > .sg-card-close:hover {
-  border-color: var(--danger);
-}
-
-.sg-badge-actions > button:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: -1px;
+.sg-badge-actions > button::after {
+  content: '';
+  position: absolute;
+  inset: -3px -1px;
 }
 
 /* `:has(:focus-visible)`, not `:focus-within`: after a mouse press the badge comes back */

@@ -348,7 +348,7 @@ function BadgeSlot({
       <span className="sg-badge-actions">
         {onResize &&
           button(
-            'sg-card-size',
+            'sg-window-btn sg-card-size',
             `${size} ${s.label}`,
             size,
             compact ? <Maximize2 size={12} aria-hidden="true" /> : <Minimize2 size={12} aria-hidden="true" />,
@@ -356,7 +356,7 @@ function BadgeSlot({
           )}
         {close &&
           button(
-            'sg-card-close',
+            'sg-window-btn sg-card-close',
             `Close session ${s.label}`,
             'Close session: ends it and removes the card',
             <PowerOff size={12} aria-hidden="true" />,
