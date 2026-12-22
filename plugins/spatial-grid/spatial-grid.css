@@ -2076,8 +2076,9 @@ ul.sg-grid-actions li {
   flex: 0 1 auto;
 }
 
-.sg-grid-card ul.hs-subs .hs-dot {
-  margin-top: 0;
+/* A dot takes the room of a command's icon (11px), so both lists stand in the same columns */
+.sg-grid .sg-grid-card ul.hs-subs .hs-dot {
+  margin: 0 2.5px;
 }
 
 .sg-grid-card ul.hs-subs li > small,
