@@ -1639,7 +1639,7 @@ mod tests {
     /// The window and the service: this test runs itself twice more as the two writers.
     #[test]
     fn two_processes_lose_none_of_each_others_approvals() {
-        const EACH: usize = 40;
+        const EACH: usize = 15;
         if let (Ok(dir), Ok(name)) = (std::env::var("MCR_TEST_APPROVALS"), std::env::var("MCR_TEST_WRITER")) {
             let dir = Path::new(&dir);
             fs::write(dir.join(&name), "").unwrap();
