@@ -66,7 +66,8 @@ export function ProjectFrame({
   return (
     <div
       className={`sg-grid-frame${selected ? ' selected' : ''}${flash ? ' flash' : ''}${dragging ? ' dragging' : ''}`}
-      style={{ width: rect.width + 16, height: rect.height + 16, transform: `translate(${rect.left - 8}px, ${rect.top - 8}px)` }}
+      // By left and top, not a transform: a transform would keep its name below the links
+      style={{ width: rect.width + 16, height: rect.height + 16, left: rect.left - 8, top: rect.top - 8 }}
       // The whole group moves by its frame (the space round its cards) as well as by its name
       onPointerDown={onLabelPointerDown}
       title={`${name}: drag to move the group`}

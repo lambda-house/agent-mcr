@@ -2,10 +2,11 @@ import { describe, expect, it } from 'vitest';
 import type { Hosted } from '@agent-mcr/host';
 import {
   GRID,
+  headerRects,
   PAN_KEEP,
   PORT_INSET,
   BUNDLE_GAP,
-  runsOver,
+  tracks,
   clampPan,
   findFreeCell,
   gridToPx,
@@ -20,6 +21,11 @@ import {
 } from './gridGeometry';
 import { MAX_CARD_ROWS, fitRows, makeRoom, settleRows, framesClash, isCompact, placeNewCards, reportTraffic, sessionLinks, sessionTraffic, trafficSnapshot, visibleObstacles } from './gridModel';
 
+const runsOver = (a: Array<{ x: number; y: number }>, b: Array<{ x: number; y: number }>) => {
+  const drawn = tracks();
+  drawn.add(a);
+  return !drawn.free(b);
+};
 const card = (id: string, col: number, row: number, colSpan = 3, rowSpan = 2): Obstacle => ({ id, col, row, colSpan, rowSpan });
 const inside = (p: { x: number; y: number }, r: PxRect) =>
   p.x > r.left + 0.5 && p.x < r.left + r.width - 0.5 && p.y > r.top + 0.5 && p.y < r.top + r.height - 0.5;
@@ -161,6 +167,35 @@ describe('grid geometry', () => {
     const routes = routeEdges([link('a', 't'), link('b', 't')], lay(obstacles), obstacles);
     expect(routes['b>t'].end.y).toBe(routes['a>t'].end.y);
     expect(routes['b>t'].end.x - routes['a>t'].end.x).toBe(BUNDLE_GAP);
+  });
+
+  it('runs over no group name, + Agent or Collapse button, its own group or another', () => {
+    // A supervisor in one group, executors in two others below; one-card groups with long names
+    const obstacles = [
+      card('s', 3, 0), card('s2', 7, 0),
+      card('long', 4, 4, 2, 2),
+      card('e1', 0, 8), card('e2', 4, 8), card('e3', 4, 11),
+    ];
+    const groups = [
+      { name: '~/shop', ids: ['s', 's2'] },
+      { name: '~/a-very-long-project-name-that-fills-its-group', ids: ['long'] },
+      { name: '~/blog', ids: ['e1', 'e2', 'e3'] },
+    ];
+    const rects = lay(obstacles);
+    const headers = groups.flatMap((g) => {
+      const members = g.ids.map((id) => rects[id]);
+      const left = Math.min(...members.map((r) => r.left));
+      const top = Math.min(...members.map((r) => r.top));
+      const width = Math.max(...members.map((r) => r.left + r.width)) - left;
+      return headerRects({ left, top, width, height: 0 }, g.name);
+    });
+    const edges = ['long', 'e1', 'e2', 'e3'].flatMap((to) => [link('s', to), ...(to === 'e3' ? [link('s2', to)] : [])]);
+    const routes = routeEdges(edges, rects, obstacles, headers);
+    for (const e of edges) {
+      const points = routes[e.id].points;
+      for (const [i, h] of headers.entries()) expect(through(points, h), `${e.id} over header ${i}`).toBe(false);
+      for (const o of obstacles) expect(through(points, rects[o.id]), `${e.id} through ${o.id}`).toBe(false);
+    }
   });
 
   it('links a folded project tile and a compact card through no card', () => {

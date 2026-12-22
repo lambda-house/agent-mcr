@@ -1105,7 +1105,7 @@
   background: color-mix(in srgb, var(--surface-1) 45%, transparent);
   cursor: grab;
   /* Groups that make room glide to their new place with their cards */
-  transition: transform 200ms var(--sg-ease-out), border-color var(--dur-fast) var(--ease-standard);
+  transition: left 200ms var(--sg-ease-out), top 200ms var(--sg-ease-out), border-color var(--dur-fast) var(--ease-standard);
 }
 
 .sg-grid-frame.dragging {
@@ -2897,4 +2897,12 @@ ul.sg-grid-actions li {
 
 .sg-grid-compact-top {
   margin-bottom: 2px;
+}
+
+/* Links go round a group's name and buttons. Where no way exists they pass behind: the two stand above
+   the links, on the frame's own ground, and take the press */
+.sg-grid-frame-label,
+.sg-grid-frame-collapse {
+  z-index: 2;
+  background: color-mix(in srgb, var(--surface-1) 45%, var(--canvas));
 }

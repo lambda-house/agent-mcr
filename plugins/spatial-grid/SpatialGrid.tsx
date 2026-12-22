@@ -24,6 +24,7 @@ import {
   focusPan,
   gridToPx,
   hasCollision,
+  headerRects,
   packRects,
   rectsOverlap,
   routeEdges,
@@ -511,7 +512,17 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent, closing, clo
     }
     return out;
   }, [links, visual]);
-  const routes = useMemo(() => routeEdges(edges, rects, obstacles), [edges, rects, obstacles]);
+  // The groups' names and Collapse buttons: no line runs over them
+  const headers = useMemo(
+    () =>
+      [...projects].flatMap(([id, p]) => {
+        if (collapsed.has(id)) return [];
+        const box = unionPx(p.members.flatMap((m) => (rects[m.hosted.id] ? [rects[m.hosted.id]] : [])));
+        return box ? headerRects(box, p.name) : [];
+      }),
+    [projects, collapsed, rects],
+  );
+  const routes = useMemo(() => routeEdges(edges, rects, obstacles, headers), [edges, rects, obstacles, headers]);
 
   const flying = useMemo(
     () =>
@@ -522,7 +533,7 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent, closing, clo
           const to = visual(m.to);
           if (!from || !to || from === to) return { ...m, route: null, pill: null };
           const own = edges.find((e) => e.from === from && e.to === to);
-          const route = (own && routes[own.id]) || routeEdges([{ id: m.id, from, to }], rects, obstacles)[m.id] || null;
+          const route = (own && routes[own.id]) || routeEdges([{ id: m.id, from, to }], rects, obstacles, headers)[m.id] || null;
           // A short link between neighbours runs in an 18px gutter: its label goes in the gap above the receiver instead
           const target = rects[to];
           const pill =
