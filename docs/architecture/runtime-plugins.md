@@ -40,7 +40,7 @@ Each plugin folder `<plugins>/<id>/` (`id`: 1–64 chars `[a-z0-9][a-z0-9_-]*`) 
 1. Create `plugins/<name>/` with `manifest.json`, `index.ts(x)`, and optional CSS.
 2. `npm run plugin:build <name>` (or `plugin:dev` to watch) writes it atomically into `<config_dir>/plugins/<id>/`; or link the source in Settings → Plugins.
 3. Turn the feature on and approve the build in Settings → Plugins, again after each rebuild.
-4. Agents: guide `plugins`, `ui_plugins` (MCR-597).
+4. Agents: guide `plugins`, `ui_plugins`.
 
 ## Linked Plugin Sources (`MCR-610`)
 
