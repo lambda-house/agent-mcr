@@ -1402,7 +1402,7 @@ struct SourceWatch {
     look_at: Option<Instant>,
 }
 
-/// A check in flight. It outlives an unlink, so a folder that hangs holds one
+/// A check or a walk in flight. It outlives an unlink, so a folder that hangs holds one
 /// thread however often it is linked again.
 struct SourceCheck {
     started: Instant,
@@ -2423,8 +2423,10 @@ pub(crate) mod stall {
         /// By working folder: a build looks at its folders.
         Build,
         /// By working folder: the shell is there, and nothing runs in it yet.
+        #[cfg(unix)]
         Start,
         /// By working folder: the shell ended, and is not reaped.
+        #[cfg(unix)]
         Ended,
     }
 
@@ -4214,8 +4216,10 @@ mod tests {
 
         // A folder that is not there is an error, and only that
         fs::remove_dir_all(&local.source).unwrap();
-        let gone = status(&snapshot_of(&local.mgr), "local");
-        assert!(gone.state == BuildState::Error && !gone.watch_pending);
+        assert!(wait_until(Duration::from_secs(5), || {
+            let gone = status(&snapshot_of(&local.mgr), "local");
+            gone.state == BuildState::Error && !gone.watch_pending
+        }));
     }
 
     #[test]
