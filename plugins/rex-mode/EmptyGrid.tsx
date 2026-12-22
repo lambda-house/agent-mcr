@@ -1,189 +1,201 @@
-import { useState } from 'react';
-import { ChevronsUpDown, Folder, FolderOpen, FolderPlus, History, Plus, RotateCcw, ShieldAlert } from 'lucide-react';
-import { AgentMark, runningFor } from '@agent-mcr/host';
-
-/** A past session the empty grid offers to pick up (`Resumable` of the harness). */
-export interface PastSession {
-  agent: string;
-  id: string;
-  cwd: string;
-  modified: number;
-  title?: string;
-  gone?: boolean;
-}
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { ChevronDown, ChevronsUpDown, Folder } from 'lucide-react';
+import { Menu, formatAge } from '@lambda-house/ui';
+import { AgentMark } from '@agent-mcr/host';
+import { usualAgent, usualFolder, type PastSession } from './projects';
 
 export interface EmptyGridProps {
-  /** Where an agent starts unless the person picks another folder */
-  folder: string;
+  /** The folder the person chose here; without one, the usual folder */
+  chosen: string | null;
   /** The person's pinned project folders */
+  pinned: string[];
+  /** Every folder to choose from, the pinned ones among them */
   folders: string[];
+  /** Where an agent starts when neither a pinned folder nor a past session tells */
+  fallback: string;
   profiles: { id: string; label: string }[];
   past: PastSession[];
   /** No folder yet: nothing pinned, nothing ran, nothing to pick up */
   firstRun: boolean;
   consentNeeded: boolean;
   busy: boolean;
-  mod: string;
-  /** A folder as the person reads it (`~/…`, shortened) */
-  folderLabel: (path: string) => string;
+  /** Nothing lies over the screen: it may take the focus */
+  active: boolean;
+  /** A folder as the person reads it (`~/…`), whole and shortened */
+  fullFolder: (path: string) => string;
+  shortFolder: (path: string) => string;
   onStart: (profile: string, cwd: string) => void;
+  onChooseFolder: (path: string) => void;
   onPickFolder: () => void;
   onAllow: () => void;
   onResume: (past: PastSession) => void;
   onAllPast: () => void;
 }
 
-const PICK = '\u0000pick';
+/** The folder list's last entry; folders are absolute paths, so none is called this */
+const PICK = 'pick';
+const profileName = (p: { id: string; label: string }) => (p.id === 'shell' ? 'Terminal' : p.label);
 
 /**
- * Simple Mode with no agent: the grid before its first card. The folder's group with a card slot to
- * start in, the other pinned folders as empty groups, past sessions to pick up and one line of keys.
- * Before the first folder, only the folder choice; before the background service is allowed, only that.
+ * Simple Mode with no agent: one card with one main action. Before the background service is allowed
+ * that is allowing it, before the first folder choosing one, and then starting the usual agent in the
+ * usual folder. The other agents and folders are one step away in their menus.
  */
 export default function EmptyGrid(props: EmptyGridProps) {
-  const { folder, folders, profiles, past, firstRun, consentNeeded, busy, mod, folderLabel } = props;
-  const [chosen, setChosen] = useState<string | null>(null);
-  const cwd = chosen ?? folder;
+  const { pinned, profiles, past, firstRun, consentNeeded, busy, active, fullFolder, shortFolder } = props;
+  const mainRef = useRef<HTMLButtonElement>(null);
+  const othersRef = useRef<HTMLButtonElement>(null);
+  const [menuAt, setMenuAt] = useState<{ top: number; right: number } | null>(null);
+
+  // The main action takes the focus when nothing else has it. Never the consent: a stray Enter must
+  // not allow the background service.
+  useEffect(() => {
+    if (!active || busy || consentNeeded) return;
+    if (!document.activeElement || document.activeElement === document.body) mainRef.current?.focus({ preventScroll: true });
+  }, [active, busy, consentNeeded, firstRun]);
+
+  // The menu stands beside the card: inside, the card's entrance transform would misplace it
+  const card = (title: string, children: ReactNode, menu?: ReactNode) => (
+    <div className="rex-empty-grid">
+      <section className="rex-empty-card" aria-label={title}>
+        <h2>{title}</h2>
+        {children}
+      </section>
+      {menu}
+    </div>
+  );
 
   if (consentNeeded) {
-    return (
-      <div className="rex-empty-grid centered">
-        <section className="rex-empty-note">
-          <h2>
-            <ShieldAlert size={15} aria-hidden="true" />
-            Allow the background service
-          </h2>
-          <p>Agents run in a background service so they keep working when this window closes. Nothing starts until you allow it.</p>
-          <button type="button" className="rex-primary-btn" onClick={props.onAllow}>
-            Allow background service
-          </button>
-        </section>
-      </div>
+    return card(
+      'Allow the background service',
+      <>
+        <p>Agents run in a background service so they keep working when this window closes. Nothing starts until you allow it.</p>
+        <button type="button" className="rex-primary-btn" onClick={props.onAllow}>
+          Allow background service
+        </button>
+      </>,
     );
   }
 
   if (firstRun) {
-    return (
-      <div className="rex-empty-grid centered">
-        <section className="rex-empty-frame first">
-          <FolderPlus size={22} aria-hidden="true" />
-          <h2>Choose a project folder</h2>
-          <p>Agents start in a folder; its group appears here.</p>
-          <button type="button" className="rex-primary-btn" onClick={props.onPickFolder}>
-            <FolderOpen size={12} aria-hidden="true" />
-            Choose folder…
-          </button>
-        </section>
-      </div>
+    return card(
+      'No project folder yet',
+      <>
+        <p>An agent works inside one folder. Choose the folder of your project.</p>
+        <button ref={mainRef} type="button" className="rex-primary-btn" onClick={props.onPickFolder}>
+          Choose folder…
+        </button>
+      </>,
     );
   }
 
-  const choices = [...new Set([folder, ...folders, ...(chosen ? [chosen] : [])].filter(Boolean))];
-  const others = folders.filter((f) => f !== cwd).slice(0, 3);
-  const now = Date.now();
+  const cwd = props.chosen ?? usualFolder(pinned, past, props.fallback);
+  const folders = props.folders.includes(cwd) ? props.folders : [cwd, ...props.folders];
+  const usual = usualAgent(profiles, past, cwd);
+  const others = profiles.filter((p) => p.id !== usual.id);
+  // One whose folder is gone cannot be resumed: it stays in All past sessions
+  const recent = past.filter((r) => !r.gone).slice(0, 3);
 
-  return (
-    <div className="rex-empty-grid">
-      <div className="rex-empty-groups">
-        <section className="rex-empty-group" aria-label={`Start an agent in ${folderLabel(cwd)}`}>
-          <span className="rex-empty-group-label">
-            <Folder size={11} aria-hidden="true" />
-            {folderLabel(cwd)}
-          </span>
-          <div className="rex-empty-frame">
-            <div className="rex-empty-slot">
-              <strong>Start an agent here</strong>
-              <label className="rex-empty-folder" title={cwd}>
-                <Folder size={11} aria-hidden="true" />
-                <span>{folderLabel(cwd)}</span>
-                <ChevronsUpDown size={10} aria-hidden="true" />
-                <select
-                  aria-label="Folder"
-                  value={cwd}
-                  onChange={(e) => (e.target.value === PICK ? props.onPickFolder() : setChosen(e.target.value))}
-                >
-                  {choices.map((f) => (
-                    <option key={f} value={f}>
-                      {folderLabel(f)}
-                    </option>
-                  ))}
-                  <option value={PICK}>Choose another folder…</option>
-                </select>
-              </label>
-              <span className="rex-empty-profiles">
-                {profiles.map((p) => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    className="rex-launch-btn"
-                    disabled={busy}
-                    onClick={() => props.onStart(p.id, cwd)}
-                  >
-                    <AgentMark profile={p.id} size={13} />
-                    <span>{p.id === 'shell' ? 'Terminal' : p.label}</span>
-                  </button>
-                ))}
-              </span>
-            </div>
-            <small className="rex-empty-hint">The agent's card takes this place.</small>
-          </div>
-        </section>
-        {others.map((f) => (
-          <section key={f} className="rex-empty-group small">
-            <span className="rex-empty-group-label" title={f}>
-              <Folder size={11} aria-hidden="true" />
-              {folderLabel(f)}
-              <button type="button" className="rex-empty-add" aria-label={`Start an agent in ${folderLabel(f)}`} onClick={() => setChosen(f)}>
-                <Plus size={10} aria-hidden="true" />
-                Agent
-              </button>
-            </span>
-            <div className="rex-empty-frame" />
-          </section>
-        ))}
+  return card(
+    'No agents running',
+    <>
+      <div className="rex-empty-start">
+        <label className="rex-empty-folder" title={fullFolder(cwd)}>
+          <Folder size={14} aria-hidden="true" />
+          <span>{shortFolder(cwd)}</span>
+          <ChevronsUpDown size={12} aria-hidden="true" />
+          <select
+            aria-label="Folder"
+            value={cwd}
+            disabled={busy}
+            onChange={(e) => (e.target.value === PICK ? props.onPickFolder() : props.onChooseFolder(e.target.value))}
+          >
+            {folders.map((f) => (
+              <option key={f} value={f}>
+                {fullFolder(f)}
+              </option>
+            ))}
+            <option value={PICK}>Choose another folder…</option>
+          </select>
+        </label>
+        <div className="rex-empty-split">
+          <button
+            ref={mainRef}
+            type="button"
+            className="rex-primary-btn"
+            disabled={busy}
+            onClick={() => props.onStart(usual.id, cwd)}
+          >
+            {busy ? 'Starting…' : `Start ${profileName(usual)}`}
+          </button>
+          {others.length > 0 && (
+            <button
+              ref={othersRef}
+              type="button"
+              className="rex-primary-btn rex-empty-others"
+              aria-label="Start another agent"
+              title="Start another agent"
+              aria-haspopup="menu"
+              aria-expanded={!!menuAt}
+              disabled={busy}
+              onClick={(e) => {
+                const box = e.currentTarget.getBoundingClientRect();
+                setMenuAt(menuAt ? null : { top: box.bottom + 4, right: window.innerWidth - box.right });
+              }}
+            >
+              <ChevronDown size={14} aria-hidden="true" />
+            </button>
+          )}
+        </div>
       </div>
 
       {past.length > 0 && (
-        <section className="rex-empty-past" aria-label="Pick up where you left off">
-          <span className="rex-empty-past-head">
-            <History size={12} aria-hidden="true" />
-            <strong>Pick up where you left off</strong>
+        <div className="rex-empty-past">
+          <div className="rex-empty-past-head">
+            <h3>Resume</h3>
             <button type="button" className="rex-empty-link" onClick={props.onAllPast}>
-              · All past sessions
+              All past sessions
             </button>
-          </span>
-          <span className="rex-empty-past-row">
-            {past.slice(0, 3).map((r) => (
-              <span key={r.id} className="rex-empty-past-card">
-                <span className="rex-empty-past-top">
-                  <AgentMark profile={r.agent} size={13} />
-                  <strong>{r.title || r.agent}</strong>
-                  <small>{runningFor(r.modified, now)} ago</small>
+          </div>
+          {recent.map((r) => {
+            const title = r.title || profiles.find((p) => p.id === r.agent)?.label || r.agent;
+            const age = formatAge(r.modified);
+            return (
+              <button
+                key={r.id}
+                type="button"
+                className="rex-empty-past-row"
+                aria-label={`Resume ${title}, ${shortFolder(r.cwd)}, ${age}`}
+                title={`${title}\n${fullFolder(r.cwd)}`}
+                disabled={busy}
+                onClick={() => props.onResume(r)}
+              >
+                <AgentMark profile={r.agent} size={14} />
+                <span>
+                  <strong>{title}</strong>
+                  <small>
+                    <span>{shortFolder(r.cwd)}</span> · {age}
+                  </small>
                 </span>
-                <span className="rex-empty-past-foot">
-                  <span title={r.cwd}>{folderLabel(r.cwd)}</span>
-                  <button type="button" disabled={busy || r.gone} title={r.gone ? 'Its folder is gone' : undefined} onClick={() => props.onResume(r)}>
-                    <RotateCcw size={10} aria-hidden="true" />
-                    Resume
-                  </button>
-                </span>
-              </span>
-            ))}
-          </span>
-        </section>
+              </button>
+            );
+          })}
+        </div>
       )}
-
-      <footer className="rex-empty-keys">
-        <span>
-          <kbd>{mod}K</kbd>Control panel
-        </span>
-        <span>
-          <kbd>{mod}T</kbd>New session
-        </span>
-        <span>
-          <kbd>{mod},</kbd>Settings
-        </span>
-      </footer>
-    </div>
+    </>,
+    menuAt && (
+      <Menu
+        label="Start another agent"
+        at={menuAt}
+        anchorRef={othersRef}
+        onClose={() => setMenuAt(null)}
+        items={others.map((p) => ({
+          key: p.id,
+          label: profileName(p),
+          icon: <AgentMark profile={p.id} size={14} />,
+          onSelect: () => props.onStart(p.id, cwd),
+        }))}
+      />
+    ),
   );
 }

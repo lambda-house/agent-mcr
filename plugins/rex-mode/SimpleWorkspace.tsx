@@ -202,11 +202,17 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     [live, added],
   );
   const hostedById = useMemo(() => new Map(hosted.map((h) => [h.id, h])), [hosted]);
-  const [resumable, setResumable] = useState<Resumable[]>([]);
+  // null until the first read answers
+  const [resumableRead, setResumable] = useState<Resumable[] | null>(null);
+  const resumable = useMemo(() => resumableRead ?? [], [resumableRead]);
   const [pinned, setPinned] = useState<string[]>(readPinned);
   const [consentNeeded, setConsentNeeded] = useState(false);
+  // Once asked for, the empty screen stays after the answer instead of waiting for the first list
+  const [consentAsked, setConsentAsked] = useState(false);
   const [error, setError] = useState('');
   const [starting, setStarting] = useState(false);
+  // The folder chosen on the empty screen; the next start takes it, then the usual one shows again
+  const [startFolder, setStartFolder] = useState<string | null>(null);
 
   // Session figures and titles come from the shared journal index
   const journalState = useSyncExternalStore(journal.store.subscribe, journal.store.getState);
@@ -250,6 +256,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
       if (!mounted.current) return;
       if (notAllowed(e)) {
         setConsentNeeded(true);
+        setConsentAsked(true);
       } else {
         setError(errText(e));
       }
@@ -311,13 +318,10 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         if (mounted.current) setResumable(list.slice(0, 15));
       })
       .catch(() => {
-        /* resumable requires session workspace access; ignore silently */
+        // resumable requires session workspace access; without it there is nothing to offer
+        if (mounted.current) setResumable((prev) => prev ?? []);
       });
   }, []);
-
-  useEffect(() => {
-    if (paletteOpen || canvas.windows.length === 0) loadResumable();
-  }, [paletteOpen, canvas.windows.length, loadResumable]);
 
   // Drop windows whose session was forgotten
   useEffect(() => {
@@ -513,7 +517,10 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
   const pickAndAddFolder = useCallback(async () => {
     try {
       const dir = await pickDirectory();
-      if (dir) addFolder(dir);
+      if (dir) {
+        addFolder(dir);
+        setStartFolder(dir);
+      }
     } catch (e) {
       setError(errText(e));
     }
@@ -532,6 +539,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         const created = await harnessApi.spawn(profile, folder, 120, 32, options?.resume);
         if (!mounted.current) return;
         setHosted((prev) => (prev.some((x) => x.id === created.id) ? prev : [created, ...prev]));
+        setStartFolder(null);
         // It opens as its card does: the panel over the grid, where its card appears
         expandSession(created.id);
       } catch (e) {
@@ -704,6 +712,13 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         }),
     [activeSessions, status?.home, sessionTitles, indexedByKey],
   );
+  const noAgents = gridSessions.length === 0;
+
+  // Read again when the service is allowed and when the last agent ends: the empty screen starts
+  // from what ran last
+  useEffect(() => {
+    if (paletteOpen || noAgents || canvas.windows.length === 0) loadResumable();
+  }, [paletteOpen, noAgents, consentNeeded, canvas.windows.length, loadResumable]);
 
   // Changes, Profile & Usage and Memory & Documents open beside the agent's window when it is open
   const openView = useCallback(
@@ -1374,18 +1389,26 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
 
   const home = status?.home ?? '';
 
-  const emptyState = (
+  // Nothing shows before it is known which of its states is true: a first run is one only when the
+  // session list and the past sessions have both answered
+  const nothingPinned = pinned.length === 0;
+  const emptyKnown = consentAsked || !!error || (live !== null && (!nothingPinned || resumableRead !== null));
+  const emptyState = noAgents && emptyKnown && (
     <EmptyGrid
-      folder={defaultCwd}
-      folders={pinned}
+      chosen={startFolder}
+      pinned={pinned}
+      folders={folderChoices}
+      fallback={defaultCwd}
       profiles={startable}
       past={resumable}
-      firstRun={pinned.length === 0 && resumable.length === 0 && !hosted.some((h) => !h.meta.install)}
+      firstRun={nothingPinned && resumable.length === 0 && !hosted.some((h) => !h.meta.install)}
       consentNeeded={consentNeeded}
       busy={starting}
-      mod={modSymbol}
-      folderLabel={(path) => shortPath(tildePath(path, home))}
+      active={!paletteOpen && !expandedId}
+      fullFolder={(path) => tildePath(path, home)}
+      shortFolder={(path) => shortPath(tildePath(path, home))}
       onStart={(profile, cwd) => void startSession(profile, cwd)}
+      onChooseFolder={setStartFolder}
       onPickFolder={() => void pickAndAddFolder()}
       onAllow={() => void allowBackground()}
       onResume={(r) => void startSession('', r.cwd, { resume: r.id })}
@@ -1400,7 +1423,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         onState={setCanvas}
         chrome={windowChrome}
         renderBody={renderWindowBody}
-        empty={gridSessions.length > 0 ? undefined : emptyState}
+        empty={emptyState}
         fitRequest={fitRequest}
         onSize={handleCanvasSize}
         onClose={closeWin}
