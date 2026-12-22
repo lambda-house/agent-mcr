@@ -106,6 +106,7 @@ import {
 } from './canvasModel';
 import { Toaster, toast } from 'sonner';
 import { isHidden, useCloseSessions } from './closing';
+import { aloneKey } from './gridModel';
 import { Results, useResults } from './result';
 import { flattenActiveSessions } from './projects';
 import { HeaderFigures, asksOperator, canMarkSeen, sessionMetrics } from './liveRow';
@@ -139,6 +140,8 @@ function savePinned(folders: string[]) {
 
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+/** Where a card stands on the grid: in its project, but the Supervisor's alone (its folder is the app's own) */
+const gridProject = (h: Hosted, root: string) => (h.meta.role === 'supervisor' ? aloneKey(h.id) : root);
 const isAgentProfile = (h: Hosted) => (h.harness?.profile || h.meta.profile || 'shell') !== 'shell';
 const modSymbol = PLATFORM === 'macos' ? '⌘' : 'Ctrl+';
 
@@ -721,7 +724,7 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
   );
   const activeSessions = useMemo(() => allActive.filter((f) => !hidden.has(f.session.id)), [allActive, hidden]);
   const held = useMemo(
-    () => allActive.filter((f) => hidden.has(f.session.id)).map((f) => ({ id: f.session.id, project: f.projectRoot })),
+    () => allActive.filter((f) => hidden.has(f.session.id)).map((f) => ({ id: f.session.id, project: gridProject(f.session, f.projectRoot) })),
     [allActive, hidden],
   );
   const flatById = useMemo(
@@ -745,7 +748,7 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
           const profile = h.harness?.profile || h.meta.profile || '';
           return {
             hosted: h,
-            project: projectRoot,
+            project: gridProject(h, projectRoot),
             projectName: shortPath(tildePath(projectRoot, status?.home ?? '')),
             branch: branchTag,
             label: liveSessionLabel(h, sessionTitles),

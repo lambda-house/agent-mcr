@@ -45,6 +45,7 @@ import {
   fitRows,
   settleRows,
   framesClash,
+  isAlone,
   isCompact,
   makeRoom,
   placeNewCards,
@@ -521,7 +522,7 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent, leaving = NO
   const headers = useMemo(
     () =>
       [...projects].flatMap(([id, p]) => {
-        if (collapsed.has(id)) return [];
+        if (collapsed.has(id) || isAlone(id)) return [];
         const box = unionPx(p.members.flatMap((m) => (rects[m.hosted.id] ? [rects[m.hosted.id]] : [])));
         return box ? headerRects(box, p.name) : [];
       }),
@@ -623,7 +624,7 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent, leaving = NO
     const [first] = ids;
     if (ids.size === 1 && first?.startsWith('proj:')) return first.slice(5);
     const project = first ? live.current.byId.get(first)?.project : undefined;
-    if (!project) return null;
+    if (!project || isAlone(project)) return null;
     const members = live.current.nodes.filter((n) => n.project === project).map((n) => n.id);
     return members.length === ids.size && members.every((id) => ids.has(id)) ? project : null;
   };
@@ -997,7 +998,7 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent, leaving = NO
   /* ---- render ---- */
 
   const frames = [...projects].flatMap(([id, p]) => {
-    if (collapsed.has(id)) return [];
+    if (collapsed.has(id) || isAlone(id)) return [];
     const rect = unionPx(p.members.flatMap((m) => (rects[m.hosted.id] ? [rects[m.hosted.id]] : [])));
     return rect ? [{ id, name: p.name, members: p.members, rect }] : [];
   });
@@ -1241,7 +1242,7 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent, leaving = NO
               </CommandGroup>
               <CommandGroup className="sg-palette-group-wrap">
                 <CommandGroupLabel className="sg-palette-group">Projects</CommandGroupLabel>
-                {[...projects].map(([id, p]) => (
+                {[...projects].filter(([id]) => !isAlone(id)).map(([id, p]) => (
                   <React.Fragment key={id}>
                     <CommandItem value={`project:${id}`} label={`Go to ${p.name}`} keywords={[id]} className="sg-palette-item">
                       <CommandItemIcon className="sg-palette-item-icon">

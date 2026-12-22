@@ -1003,6 +1003,7 @@ describe('Spatial Grid Mode plugin', () => {
       await tick(6500);
       listed('2', [makeSession(), ended('sess-2')]);
       await tick(1000);
+      await tick(500);
       expect(ids()).toContain('sess-2');
       expect(toastSaying('Add tests was not closed').textContent).toContain('a report you have not seen');
       vi.mocked(harnessApi.forget).mockResolvedValue(null);
@@ -1035,6 +1036,36 @@ describe('Spatial Grid Mode plugin', () => {
       await tick(500);
       expect(toastSaying('Its worktree /w is kept: it has changes').querySelector('button')).toBeNull();
     });
+  });
+
+  it('stands the Supervisor alone, without a frame, though its folder was kept as collapsed (MCR-686)', async () => {
+    const sup = makeSession({ id: 'sup', cwd: '/Users/dev/app', name: 'Supervisor', state: 'idle' });
+    sup.meta.role = 'supervisor';
+    const terminal = makeSession({ id: 'term', cwd: '/Users/dev/app', profile: 'shell', name: 'zsh' });
+    delete (terminal as { harness?: unknown }).harness;
+    const place = { col: 0, row: 1, colSpan: 3, rowSpan: 2 };
+    localStorage.setItem(
+      'spatial-grid.grid-layout',
+      JSON.stringify({ cards: { sup: place, term: { ...place, col: 3 } }, projects: { '/Users/dev/app': { collapsed: true, col: 0, row: 1 } } }),
+    );
+    listed('1', [sup, terminal]);
+    await showGrid();
+    // The terminal's group stays collapsed, the Supervisor does not count in it and lies clear of its tile
+    expect(gridCards().map((c) => c.dataset.sessionId)).toEqual(['sup']);
+    const tile = host.querySelector<HTMLElement>('.sg-grid-tile')!;
+    expect(tile.textContent).not.toContain('2');
+    expect(cardOf('sup').style.transform).not.toBe(tile.style.transform);
+    expect(host.querySelectorAll('.sg-grid-frame')).toHaveLength(0);
+  });
+
+  it('gives a lone Supervisor no frame, name or + Agent', async () => {
+    const sup = makeSession({ id: 'sup', cwd: '/Users/dev/app', name: 'Supervisor', state: 'idle' });
+    sup.meta.role = 'supervisor';
+    listed('1', [sup]);
+    await showGrid();
+    expect(cardOf('sup')).toBeDefined();
+    expect(host.querySelector('.sg-grid-frame, .sg-grid-tile')).toBeNull();
+    expect(host.querySelector('.sg-canvas-base')!.textContent).not.toContain('+ Agent');
   });
 
   it('shows a result as new until it is opened, and opening answers nothing that asks', async () => {
