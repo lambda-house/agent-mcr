@@ -32,6 +32,8 @@
     "@lambda-house/workbench": "*",
     "@lezer/highlight": "^1.2.5",
     "@tauri-apps/api": "^2.12.2",
+    "@ui-sdk/core": "^0.1.0-beta.26",
+    "@ui-sdk/react": "^0.1.0-beta.26",
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/addon-unicode11": "^0.9.0",
     "@xterm/addon-webgl": "^0.19.0",

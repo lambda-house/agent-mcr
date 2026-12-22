@@ -1,11 +1,20 @@
 // @vitest-environment happy-dom
-import { act, useEffect, useState } from 'react';
+import { readFileSync } from 'node:fs';
+import React, { act, useEffect, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { LaunchPermissionsBadge } from './liveRow';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { pluginRegistry, harnessApi, type HarnessStatus, type Hosted } from '@agent-mcr/host';
+import { PLATFORM, pickDirectory, pluginRegistry, harnessApi, usePluginState, useStore, type HarnessStatus, type Hosted } from '@agent-mcr/host';
+import { addWindow, initialCanvas, type CanvasState } from './canvasModel';
 import SimpleWorkspace from './SimpleWorkspace';
 import { plugin } from './index';
-import { flattenActiveSessions } from './projects';
+import { flattenActiveSessions, usualAgent, usualFolder, type PastSession } from './projects';
+
+vi.mock('@lambda-house/journal', async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  JournalView: () => <div data-testid="journal-view">Past sessions</div>,
+}));
 
 vi.mock('@agent-mcr/host', async (importOriginal) => ({
   ...(await importOriginal<object>()),
@@ -22,22 +31,42 @@ vi.mock('@agent-mcr/host', async (importOriginal) => ({
   DocumentsPane: ({ folder }: { folder: string }) => <div data-testid="documents-pane">{folder}</div>,
   SessionProfile: ({ session }: { session: Hosted }) => <div data-testid="profile-pane">{session.id}</div>,
   AppCountersList: () => <div data-testid="all-stats-view">Stats</div>,
+  PanesView: ({ view }: { view: string }) => <div data-testid={`panes-${view}`}>{view}</div>,
+  FeatureGate: ({ children }: { children: React.ReactNode }) => <>{children}</>,
+  boardPanes: ['board-reports', 'board-notes', 'board-work'].map((type) => ({
+    type,
+    render: () => <div data-testid={`view-${type}`}>{type}</div>,
+  })),
   // The real hook polls the host's own harnessApi, which this mock replaces: read the mock instead
   useHostedSessions: () => {
     const [list, setList] = useState<Hosted[] | null>(null);
     useEffect(() => {
       let on = true;
-      void harnessApi.listSince('').then((a) => on && a.sessions && setList(a.sessions));
+      let last = '';
+      // Read again now and then, as the real poll does, but only change when the list does
+      const read = () =>
+        void harnessApi.listSince('')?.then((a) => {
+          const key = JSON.stringify(a?.sessions ?? null);
+          if (on && a?.sessions && key !== last) {
+            last = key;
+            setList(a.sessions);
+          }
+        });
+      read();
+      const timer = setInterval(read, 200);
       return () => {
         on = false;
+        clearInterval(timer);
       };
     }, []);
     return list;
   },
+  pickDirectory: vi.fn(),
   harnessApi: {
     status: vi.fn(),
     listSince: vi.fn(),
     resumable: vi.fn(),
+    installedAgents: vi.fn(),
     spawn: vi.fn(),
     supervisor: vi.fn(),
     signal: vi.fn(),
@@ -86,8 +115,80 @@ const flush = async () => {
   });
 };
 
+const windowOf = (pane: Element | null) => pane?.closest<HTMLElement>('.rex-window') ?? null;
+const windowIds = () => [...host.querySelectorAll<HTMLElement>('.rex-window')].map((w) => w.getAttribute('data-window-id'));
+const terminalIds = () =>
+  [...host.querySelectorAll<HTMLElement>('[data-testid="terminal-pane"]')].map((e) => e.getAttribute('data-session-id'));
+const focusedWindow = () => host.querySelector<HTMLElement>('.rex-window.focused');
+const openPalette = async () => {
+  await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Control panel"]')!.click());
+  await flush();
+};
+const palette = () => document.querySelector<HTMLElement>('[role="dialog"]:not(.rex-expand)');
+const paletteText = () => palette()?.textContent ?? '';
+const chooseFromPalette = async (label: string) => {
+  const item = [...(palette()?.querySelectorAll<HTMLElement>('[data-slot="command-item"]') ?? [])].find((el) =>
+    el.textContent?.includes(label),
+  );
+  if (!item) throw new Error(`Palette item "${label}" not found in: ${paletteText()}`);
+  await act(async () => item.click());
+  await flush();
+};
+const gridCards = () => [...host.querySelectorAll<HTMLElement>('.rex-canvas-base .rex-grid-card')];
+const openFromGrid = async (label: string) => {
+  const card = gridCards().find((c) => c.getAttribute('aria-label')?.startsWith(`${label},`));
+  if (!card) throw new Error(`Grid card not found: ${label}`);
+  await act(async () => card.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })));
+  await flush();
+};
+const expanded = () => host.querySelector<HTMLElement>('.rex-expand');
+const openWindow = async (label: string) => {
+  await openPalette();
+  await chooseFromPalette(label);
+};
+/**
+ * A session window as a new session, a resume or the Supervisor opens one. Opening an existing agent
+ * (card, "need you", Control Panel) never makes a window, so tests that need one put it on the canvas.
+ */
+const openSessionWindow = async (sessionId: string) => {
+  let set: ((next: (prev: CanvasState) => CanvasState) => void) | undefined;
+  function Probe() {
+    set = usePluginState<CanvasState>(plugin.id, 'canvas', initialCanvas)[1];
+    return null;
+  }
+  const probeRoot = createRoot(document.createElement('div'));
+  await act(async () => probeRoot.render(<Probe />));
+  await act(async () => set!((prev) => addWindow(prev, { kind: 'session', sessionId }, { w: 1200, h: 800 })));
+  await act(async () => probeRoot.unmount());
+  await flush();
+};
+const settle = async (ms: number) => {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, ms));
+  });
+};
+const clickButton = async (selector: string) => {
+  const button = host.querySelector<HTMLButtonElement>(selector);
+  if (!button) throw new Error(`Button not found: ${selector}`);
+  await act(async () => button.click());
+  await flush();
+};
+
+const setReducedMotion = (reduce: boolean) =>
+  Object.defineProperty(window, 'matchMedia', {
+    configurable: true,
+    value: (query: string) => ({
+      matches: reduce && query.includes('reduce'),
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }),
+  });
+
 beforeEach(() => {
   vi.resetAllMocks();
+  // Most tests check what windows do, not how they move: transitions are off unless a test turns them on
+  setReducedMotion(true);
   localStorage.clear();
   pluginRegistry.register(plugin);
   vi.mocked(harnessApi.status).mockResolvedValue(makeStatus());
@@ -99,6 +200,7 @@ beforeEach(() => {
     ],
   });
   vi.mocked(harnessApi.resumable).mockResolvedValue([]);
+  vi.mocked(harnessApi.installedAgents).mockResolvedValue(['claude', 'codex']);
   vi.mocked(harnessApi.ack).mockResolvedValue(undefined);
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   host = document.createElement('div');
@@ -113,8 +215,22 @@ afterEach(async () => {
   pluginRegistry.unregister(plugin.id);
 });
 
-describe('rex-mode plugin', () => {
-  it('is disabled by default and activates/deactivates Simple Mode solely via plugin enablement', async () => {
+describe('Spatial Grid Mode plugin', () => {
+  it('goes by one name, also where it is turned off', async () => {
+    const manifest = JSON.parse(readFileSync(`${process.cwd()}/plugins/rex-mode/manifest.json`, 'utf8'));
+    expect(manifest.name).toBe('Spatial Grid Mode');
+    expect([plugin.id, plugin.name, plugin.description]).toEqual([manifest.id, manifest.name, manifest.description]);
+
+    pluginRegistry.setEnabled(plugin.id, true);
+    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await flush();
+    await openPalette();
+    expect(`${manifest.description} ${document.body.textContent}`).not.toMatch(/\brex\b|simple mode/i);
+    await chooseFromPalette('Turn off Spatial Grid Mode');
+    expect(pluginRegistry.isEnabled(plugin.id)).toBe(false);
+  });
+
+  it('is off by default and shows or hides the grid solely via plugin enablement', async () => {
     expect(pluginRegistry.isEnabled(plugin.id)).toBe(false);
     expect(pluginRegistry.getAppWrappers().some((w) => w.id === 'rex-mode')).toBe(false);
     expect(pluginRegistry.workbench.items('workbench:window-tool').some((t) => t.id === 'rex-mode-switch')).toBe(false);
@@ -137,17 +253,98 @@ describe('rex-mode plugin', () => {
     expect(pluginRegistry.getAppWrappers().some((w) => w.id === 'rex-mode')).toBe(false);
   });
 
-  it('Control Panel exposes Full-mode panels & views (without sidebar toggle) and can disable the plugin', async () => {
+  it('shows the Spatial Grid as the base surface and opens a session from a card as a panel over it', async () => {
     pluginRegistry.setEnabled(plugin.id, true);
     await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
     await flush();
 
-    const openPanel = () => host.querySelector<HTMLButtonElement>('button[aria-label="Control panel"]')!;
-    await act(async () => openPanel().click());
+    expect(host.querySelector('.rex-canvas')).not.toBeNull();
+    expect(host.querySelector('.rex-shell > .rex-topbar')).not.toBeNull();
+    expect(host.querySelector('.rex-sidebar')).toBeNull();
+    expect(host.querySelector('.rex-stage')).toBeNull();
 
-    const dialog = host.querySelector('[role="dialog"][aria-label="Control panel"]')!;
+    // The grid is there first, outside any window, with a card per running agent and no window open
+    const base = host.querySelector('.rex-canvas > .rex-canvas-base > .rex-grid');
+    expect(base).not.toBeNull();
+    expect(base!.closest('.rex-window')).toBeNull();
+    expect(gridCards().map((c) => c.getAttribute('data-session-id')).sort()).toEqual(['sess-1', 'sess-2']);
+    expect(host.querySelectorAll('.rex-window')).toHaveLength(0);
+    expect(host.querySelector('.rex-canvas-empty')).toBeNull();
+
+    // A card opens its session as the Spatial Grid did: one large panel over the grid, not a canvas window
+    await openFromGrid('Fix auth');
+    const panel = expanded()!;
+    expect(panel).not.toBeNull();
+    expect(panel.getAttribute('role')).toBe('dialog');
+    expect(host.querySelectorAll('.rex-window')).toHaveLength(0);
+    expect(terminalIds()).toEqual(['sess-1']);
+    expect(gridCards()).toHaveLength(2);
+    expect(panel.textContent).toContain('Fix auth');
+    expect(panel.querySelector('button[aria-label="Changes for Fix auth"]')).not.toBeNull();
+    expect(panel.querySelector('button[aria-label="Close (Esc)"]')).not.toBeNull();
+
+    // Esc in the terminal stays the agent's; elsewhere it shrinks the panel back to its card
+    await act(async () =>
+      panel.querySelector('[data-testid="terminal-pane"]')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })),
+    );
+    expect(expanded()).not.toBeNull();
+    await act(async () => document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+    await settle(320);
+    expect(expanded()).toBeNull();
+    expect(terminalIds()).toEqual([]);
+
+    // The card is the only way in from the grid: no open-in-window button, on the card or the panel
+    expect(host.querySelector('.rex-canvas-base .rex-grid-card button[aria-label^="Open "]')).toBeNull();
+    await openFromGrid('Fix auth');
+    expect(expanded()!.querySelector('button[aria-label$="as a window"]')).toBeNull();
+    await clickButton('.rex-expand button[aria-label="Close (Esc)"]');
+    await settle(320);
+
+    // A session that has a window (one a start, resume or the Supervisor opened) is focused there instead of a second view
+    await openSessionWindow('sess-1');
+    expect(terminalIds()).toEqual(['sess-1']);
+    const win = windowOf(host.querySelector('[data-testid="terminal-pane"][data-session-id="sess-1"]'))!;
+    expect(win.getAttribute('data-window-kind')).toBe('session');
+    await openFromGrid('Fix auth');
+    expect(expanded()).toBeNull();
+    expect(win.classList.contains('focused')).toBe(true);
+  });
+
+  it('opens an agent from the Control Panel Sessions list as its card panel, never as a window', async () => {
+    pluginRegistry.setEnabled(plugin.id, true);
+    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await flush();
+
+    await openPalette();
+    await chooseFromPalette('Add tests');
+    expect(palette()).toBeNull();
+    const panel = expanded()!;
+    expect(panel).not.toBeNull();
+    expect(panel.textContent).toContain('Add tests');
+    expect(terminalIds()).toEqual(['sess-2']);
+    expect(host.querySelectorAll('.rex-window')).toHaveLength(0);
+
+    // Another agent from the list takes the panel over; still no window
+    await openPalette();
+    await chooseFromPalette('Fix auth');
+    expect(expanded()!.textContent).toContain('Fix auth');
+    expect(terminalIds()).toEqual(['sess-1']);
+    expect(host.querySelectorAll('.rex-window')).toHaveLength(0);
+  });
+
+  it('Control Panel lists sessions, panels and workspace views and opens views as canvas windows', async () => {
+    pluginRegistry.setEnabled(plugin.id, true);
+    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await flush();
+    await openSessionWindow('sess-1');
+
+    await openPalette();
+    const dialog = palette();
     expect(dialog).not.toBeNull();
-    const text = dialog.textContent ?? '';
+    const text = paletteText();
+    expect(text).toContain('Fix auth');
+    expect(text).toContain('Add tests');
+    expect(text).toContain('New Claude Code');
     expect(text).toContain('Changes (Git diff)');
     expect(text).toContain('Memory & Agent Documents');
     expect(text).toContain('Profile & Usage');
@@ -161,67 +358,581 @@ describe('rex-mode plugin', () => {
     expect(text).toContain('Settings…');
     expect(text).not.toContain('Hide Sidebar');
     expect(text).not.toContain('Show Sidebar');
+    // The grid is the base surface, no view to open: the name stands only where the plugin is turned off
+    expect(text.replace('Turn off Spatial Grid Mode', '')).not.toContain('Spatial Grid');
 
-    // Open Changes drawer from Control Panel
-    const changesItem = [...dialog.querySelectorAll<HTMLButtonElement>('[role="option"]')].find((b) =>
-      b.textContent?.includes('Changes (Git diff)'),
-    )!;
-    await act(async () => changesItem.click());
-    expect(host.querySelector('[data-testid="changes-pane"]')).not.toBeNull();
+    await chooseFromPalette('Changes (Git diff)');
+    expect(palette()).toBeNull();
+    const changesWindow = windowOf(host.querySelector('[data-testid="changes-pane"]'));
+    expect(changesWindow).not.toBeNull();
+    expect(changesWindow!.getAttribute('data-window-kind')).toBe('view');
+    expect(changesWindow!.textContent).toContain('Changes');
+    expect(changesWindow!.classList.contains('focused')).toBe(true);
+    expect(windowIds()).toHaveLength(2);
+    expect(changesWindow!.querySelector('[data-testid="changes-pane"]')?.getAttribute('data-session-id')).toBe('sess-1');
 
-    // Open All Session Stats overlay from Control Panel
-    await act(async () => openPanel().click());
-    const statsItem = [...host.querySelectorAll<HTMLButtonElement>('[role="option"]')].find((b) =>
-      b.textContent?.includes('All Session Stats'),
-    )!;
-    await act(async () => statsItem.click());
-    expect(host.querySelector('[data-testid="all-stats-view"]')).not.toBeNull();
+    // Opening the same view again focuses the existing window instead of duplicating it
+    await openPalette();
+    await chooseFromPalette('Changes (Git diff)');
+    expect(windowIds()).toHaveLength(2);
+
+    await openPalette();
+    await chooseFromPalette('All Session Stats');
+    const statsWindow = windowOf(host.querySelector('[data-testid="all-stats-view"]'));
+    expect(statsWindow).not.toBeNull();
+    expect(statsWindow!.getAttribute('data-window-kind')).toBe('view');
+    expect(statsWindow!.classList.contains('focused')).toBe(true);
+    expect(windowIds()).toHaveLength(3);
   });
 
-  it('starts a new session from the empty state when no sessions exist', async () => {
-    vi.mocked(harnessApi.listSince).mockResolvedValue({ stamp: '1', sessions: [] });
-    const created = makeSession({ id: 'sess-new', cwd: '/Users/dev' });
-    vi.mocked(harnessApi.spawn).mockResolvedValue(created);
+  it('keeps the Control Panel dialog top-anchored with auto height so WebKit does not collapse it', () => {
+    // The dialog is a fixed popover in the top layer. WebKit collapses a
+    // fixed popover with inset: 0 + height: fit-content and a flex-column
+    // child to border height (a 4px strip), so the palette must not rely on
+    // that combination. Verified in WKWebView: dialog height 558px with items
+    // visible and clickable.
+    const css = readFileSync(`${process.cwd()}/plugins/rex-mode/rex-mode.css`, 'utf8');
+    const rule = css.match(/\.rex-palette\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(rule).not.toBe('');
+    const declarations = Object.fromEntries(
+      rule
+        .split(';')
+        .map((line) => line.split(':'))
+        .filter(([prop, value]) => prop?.trim() && value?.trim())
+        .map(([prop, ...rest]) => [prop.trim(), rest.join(':').trim()]),
+    );
+    expect(declarations.position).toBe('fixed');
+    expect(declarations.top).toBe('14vh');
+    expect(declarations.bottom).toBe('auto');
+    expect(declarations.height).toBe('auto');
+    expect(declarations.inset).toBeUndefined();
+  });
 
+  describe('with no agent running', () => {
+    const past = (over: Partial<PastSession> = {}): PastSession => ({
+      agent: 'claude',
+      id: 'conv-1',
+      cwd: '/Users/dev/app',
+      modified: Date.now() - 3_600_000,
+      title: 'Old task',
+      ...over,
+    });
+    const card = () => host.querySelector<HTMLElement>('.rex-canvas-empty .rex-empty-card');
+    const main = () => card()!.querySelector<HTMLButtonElement>('.rex-primary-btn')!;
+    const folder = () => card()!.querySelector<HTMLSelectElement>('select[aria-label="Folder"]')!;
+    const chooseFolder = async (value: string) => {
+      await act(async () => {
+        folder().value = value;
+        folder().dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      await flush();
+    };
+    const show = async (pinned: string[], sessions: PastSession[] = []) => {
+      localStorage.setItem('agent-mcr-simple-folders', JSON.stringify(pinned));
+      vi.mocked(harnessApi.listSince).mockResolvedValue({ stamp: '1', sessions: [] });
+      vi.mocked(harnessApi.resumable).mockResolvedValue(sessions);
+      vi.mocked(harnessApi.spawn).mockResolvedValue(makeSession({ id: 'sess-new', cwd: '/Users/dev/app' }));
+      pluginRegistry.setEnabled(plugin.id, true);
+      await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+      await flush();
+    };
+
+    it('starts the usual agent in the usual folder with one click, from the button that has the focus', async () => {
+      await show(['/Users/dev/app', '/Users/dev/site'], [past({ agent: 'codex', cwd: '/Users/dev/site/web' }), past({ id: 'conv-2' })]);
+      expect(folder().value).toBe('/Users/dev/site');
+      expect(main().textContent).toBe('Start Codex');
+      expect(document.activeElement).toBe(main());
+
+      await act(async () => main().click());
+      await flush();
+      expect(harnessApi.spawn).toHaveBeenCalledWith('codex', '/Users/dev/site', 120, 32, undefined);
+      // It opens as its card does: the panel over the grid, no window
+      expect(host.querySelectorAll('.rex-window')).toHaveLength(0);
+      expect(expanded()?.querySelector('[data-testid="terminal-pane"]')?.getAttribute('data-session-id')).toBe('sess-new');
+    });
+
+    it.each([
+      ['Codex', 'codex'],
+      ['Terminal', 'shell'],
+    ])('starts %s from the menu of the other agents', async (label, id) => {
+      await show(['/Users/dev/app']);
+      expect(main().textContent).toBe('Start Claude Code');
+      await clickButton('button[aria-label="Start another agent"]');
+      const items = [...host.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
+      expect(items.map((i) => i.textContent)).toEqual(['Codex', 'Terminal']);
+      await act(async () => items.find((i) => i.textContent === label)!.click());
+      await flush();
+      expect(harnessApi.spawn).toHaveBeenCalledWith(id, '/Users/dev/app', 120, 32, undefined);
+    });
+
+    it('has no menu of other agents when there is only one to start', async () => {
+      vi.mocked(harnessApi.status).mockResolvedValue({ ...makeStatus(), profiles: makeStatus().profiles.slice(0, 1) });
+      await show(['/Users/dev/app']);
+      expect(main().textContent).toBe('Start Claude Code');
+      expect(host.querySelector('button[aria-label="Start another agent"]')).toBeNull();
+    });
+
+    const others = async () => {
+      await clickButton('button[aria-label="Start another agent"]');
+      return [...host.querySelectorAll('[role="menuitem"]')].map((i) => i.textContent);
+    };
+
+    it('offers only installed agents, and the terminal', async () => {
+      vi.mocked(harnessApi.installedAgents).mockResolvedValue(['codex']);
+      await show(['/Users/dev/app'], [past({ title: 'Of Claude' }), past({ id: 'c2', agent: 'codex', title: 'Of Codex' })]);
+      expect(main().textContent).toBe('Start Codex');
+      expect([...card()!.querySelectorAll('.rex-empty-past-row strong')].map((t) => t.textContent)).toEqual(['Of Codex']);
+      expect(await others()).toEqual(['Terminal']);
+      await act(async () => main().click());
+      expect(harnessApi.spawn).toHaveBeenCalledWith('codex', '/Users/dev/app', 120, 32, undefined);
+    });
+
+    it.each([
+      ['no answer', () => Promise.resolve(null)],
+      ['a failure', () => Promise.reject(new Error('no shell'))],
+    ])('offers every agent after %s to which ones are installed', async (_, answer) => {
+      vi.mocked(harnessApi.installedAgents).mockImplementation(answer);
+      await show(['/Users/dev/app']);
+      expect(main().textContent).toBe('Start Claude Code');
+      expect(await others()).toEqual(['Codex', 'Terminal']);
+    });
+
+    it('starts nothing until it knows which agents are installed, then gives the button the focus', async () => {
+      let answer!: (ids: string[]) => void;
+      vi.mocked(harnessApi.installedAgents).mockReturnValue(new Promise((resolve) => (answer = resolve)));
+      await show(['/Users/dev/app'], [past({ agent: 'codex' })]);
+      expect(main().textContent).toBe('Looking for agents…');
+      const buttons = [...card()!.querySelectorAll<HTMLButtonElement>('button')];
+      expect(buttons.filter((b) => !b.disabled).map((b) => b.textContent)).toEqual(['All past sessions']);
+      await act(async () => answer(['codex']));
+      await flush();
+      expect(main().textContent).toBe('Start Codex');
+      expect(main().disabled).toBe(false);
+      expect(document.activeElement).toBe(main());
+    });
+
+    it('starts a terminal and says where to get an agent when none is installed, until Settings found one', async () => {
+      vi.mocked(harnessApi.installedAgents).mockResolvedValue([]);
+      await show(['/Users/dev/app']);
+      expect(main().textContent).toBe('Start Terminal');
+      expect(main().disabled).toBe(false);
+      expect(card()!.textContent).toContain('No agent was found on your PATH');
+      expect(host.querySelector('button[aria-label="Start another agent"]')).toBeNull();
+
+      vi.mocked(harnessApi.installedAgents).mockResolvedValue(['codex']);
+      await act(async () => useStore.getState().setSettingsOpen(true));
+      await act(async () => useStore.getState().setSettingsOpen(false));
+      await flush();
+      expect(main().textContent).toBe('Start Codex');
+      expect(card()!.textContent).not.toContain('No agent was found');
+    });
+
+    it('starts an agent rather than a terminal program that is listed before it', async () => {
+      const list = [['shell', 'terminal'], ['pi', 'terminal'], ['opencode', 'agent']];
+      vi.mocked(harnessApi.status).mockResolvedValue({
+        ...makeStatus(),
+        profiles: list.map(([id]) => ({ id, label: id, command: id })),
+        agents: list.map(([id, kind]) => ({ id, kind })),
+      } as unknown as HarnessStatus);
+      vi.mocked(harnessApi.installedAgents).mockResolvedValue(['pi', 'opencode']);
+      await show(['/Users/dev/app']);
+      expect(main().textContent).toBe('Start opencode');
+    });
+
+    it('starts in another folder chosen from the list', async () => {
+      await show(['/Users/dev/app', '/Users/dev/site']);
+      expect(folder().value).toBe('/Users/dev/app');
+      await chooseFolder('/Users/dev/site');
+      await act(async () => main().click());
+      expect(harnessApi.spawn).toHaveBeenCalledWith('claude', '/Users/dev/site', 120, 32, undefined);
+    });
+
+    it('adds a folder from the list and starts there', async () => {
+      await show(['/Users/dev/app'], [past()]);
+      vi.mocked(pickDirectory).mockResolvedValue('/Users/dev/new');
+      await chooseFolder([...folder().options].find((o) => o.textContent === 'Choose another folder…')!.value);
+      expect(folder().value).toBe('/Users/dev/new');
+      expect(JSON.parse(localStorage.getItem('agent-mcr-simple-folders')!)).toEqual(['/Users/dev/new', '/Users/dev/app']);
+      await act(async () => main().click());
+      expect(harnessApi.spawn).toHaveBeenCalledWith('claude', '/Users/dev/new', 120, 32, undefined);
+    });
+
+    it('resumes one of the last three past sessions that still have their folder', async () => {
+      await show(['/Users/dev/app'], [past({ id: 'lost', title: 'Lost', gone: true }), past(), past({ id: 'c2' }), past({ id: 'c3' }), past({ id: 'c4' })]);
+      const rows = [...card()!.querySelectorAll<HTMLButtonElement>('.rex-empty-past-row')];
+      expect(rows).toHaveLength(3);
+      expect(rows[0].getAttribute('aria-label')).toBe('Resume Old task, ~/app, 1 h ago');
+      await act(async () => rows[0].click());
+      expect(harnessApi.spawn).toHaveBeenCalledWith('', '/Users/dev/app', 120, 32, 'conv-1');
+    });
+
+    it('opens all past sessions', async () => {
+      await show(['/Users/dev/app'], [past()]);
+      await clickButton('.rex-empty-link');
+      expect(host.querySelector('.rex-window [data-testid="journal-view"]')).not.toBeNull();
+    });
+
+    it('leaves the Control Panel, New session and Settings to the top bar and their keys', async () => {
+      await show(['/Users/dev/app']);
+      expect(card()!.textContent).not.toContain('Settings');
+      expect(host.querySelector('.rex-topbar button[aria-label="Control panel"]')).not.toBeNull();
+      await openPalette();
+      expect(paletteText()).toContain('New Claude Code');
+      await act(async () => document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+      expect(palette()).toBeNull();
+
+      const mac = PLATFORM === 'macos';
+      await act(async () =>
+        document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 't', metaKey: mac, ctrlKey: !mac, bubbles: true })),
+      );
+      await flush();
+      expect(paletteText()).toContain('Start Claude Code in');
+
+      await clickButton('.rex-topbar button[aria-label="Settings"]');
+      expect(useStore.getState().settingsOpen).toBe(true);
+      useStore.getState().setSettingsOpen(false);
+    });
+
+    it('takes no second start while one is in progress, and gives the button back when it fails', async () => {
+      await show(['/Users/dev/app'], [past()]);
+      let fail!: (e: Error) => void;
+      vi.mocked(harnessApi.spawn).mockReturnValue(new Promise((_, reject) => (fail = reject)));
+      await act(async () => main().click());
+      expect(main().textContent).toBe('Starting…');
+      expect(folder().disabled).toBe(true);
+      const buttons = [...card()!.querySelectorAll<HTMLButtonElement>('button')];
+      expect(buttons.filter((b) => !b.disabled).map((b) => b.textContent)).toEqual(['All past sessions']);
+
+      await act(async () => fail(new Error('no such command')));
+      await flush();
+      expect(main().textContent).toBe('Start Claude Code');
+      expect(main().disabled).toBe(false);
+      expect(host.querySelector('[role="alert"]')?.textContent).toContain('no such command');
+    });
+
+    it('asks only for a folder on the first run, once it knows that it is one', async () => {
+      let answer!: (list: PastSession[]) => void;
+      vi.mocked(harnessApi.listSince).mockResolvedValue({ stamp: '1', sessions: [] });
+      vi.mocked(harnessApi.resumable).mockReturnValue(new Promise((resolve) => (answer = resolve)));
+      pluginRegistry.setEnabled(plugin.id, true);
+      await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+      await flush();
+      expect(card()).toBeNull();
+      await act(async () => answer([]));
+      await flush();
+      expect(card()!.querySelector('h2')?.textContent).toBe('No project folder yet');
+      expect([...card()!.querySelectorAll('button')].map((b) => b.textContent)).toEqual(['Choose folder…']);
+
+      vi.mocked(pickDirectory).mockResolvedValue('/Users/dev/app');
+      await act(async () => main().click());
+      await flush();
+      expect(folder().value).toBe('/Users/dev/app');
+      expect(main().textContent).toBe('Start Claude Code');
+    });
+
+    it('asks only for the background service before it is allowed, and never gives that button the focus itself', async () => {
+      vi.mocked(harnessApi.status).mockRejectedValue(new Error('Background processes are not allowed'));
+      await show(['/Users/dev/app']);
+      expect(card()!.querySelector('h2')?.textContent).toBe('Allow the background service');
+      expect([...card()!.querySelectorAll('button')].map((b) => b.textContent)).toEqual(['Allow background service']);
+      expect(document.activeElement).not.toBe(main());
+      // Said once: not also in the notice strip
+      expect(host.querySelector('.rex-consent')).toBeNull();
+
+      vi.mocked(harnessApi.allowBackground).mockResolvedValue(true);
+      vi.mocked(harnessApi.status).mockResolvedValue(makeStatus());
+      vi.mocked(harnessApi.resumable).mockResolvedValue([past({ agent: 'codex' })]);
+      await act(async () => main().click());
+      await flush();
+      expect(harnessApi.allowBackground).toHaveBeenCalled();
+      expect(main().textContent).toBe('Start Codex');
+    });
+
+    it('gives the button back when an agent ends, though the status could not be read when the window opened', async () => {
+      vi.mocked(harnessApi.status).mockRejectedValueOnce(new Error('no answer'));
+      await show(['/Users/dev/app'], [past()]);
+      expect(host.querySelector('[role="alert"]')?.textContent).toContain('no answer');
+      const running = { stamp: '2', sessions: [makeSession({ id: 'sess-new', cwd: '/Users/dev/app' })] };
+      vi.mocked(harnessApi.listSince).mockResolvedValue(running);
+      await act(async () => main().click());
+      await settle(300);
+      expect(card()).toBeNull();
+      vi.mocked(harnessApi.listSince).mockResolvedValue({ stamp: '3', sessions: [] });
+      await settle(300);
+      expect(main().textContent).toBe('Start Claude Code');
+      expect([...card()!.querySelectorAll<HTMLButtonElement>('button')].filter((b) => b.disabled)).toEqual([]);
+    });
+
+    it('stays while an agent starts, though neither the status nor the session list could be read', async () => {
+      localStorage.setItem('agent-mcr-simple-folders', JSON.stringify(['/Users/dev/app']));
+      vi.mocked(harnessApi.status).mockRejectedValue(new Error('no answer'));
+      vi.mocked(harnessApi.listSince).mockReturnValue(new Promise(() => {}));
+      vi.mocked(harnessApi.spawn).mockReturnValue(new Promise(() => {}));
+      pluginRegistry.setEnabled(plugin.id, true);
+      await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+      await flush();
+      await act(async () => main().click());
+      expect(card()).not.toBeNull();
+      expect(main().textContent).toBe('Starting…');
+    });
+
+    it('starts from what ran last when the last agent ends', async () => {
+      await show(['/Users/dev/app', '/Users/dev/site']);
+      vi.mocked(harnessApi.listSince).mockResolvedValue({ stamp: '2', sessions: [makeSession({ cwd: '/Users/dev/site' })] });
+      await settle(300);
+      expect(card()).toBeNull();
+      vi.mocked(harnessApi.resumable).mockResolvedValue([past({ agent: 'codex', cwd: '/Users/dev/site' })]);
+      vi.mocked(harnessApi.listSince).mockResolvedValue({ stamp: '3', sessions: [] });
+      await settle(300);
+      expect(folder().value).toBe('/Users/dev/site');
+      expect(main().textContent).toBe('Start Codex');
+    });
+
+    it('works out the usual folder and agent from the pinned folders and past sessions', () => {
+      const site = past({ agent: 'codex', cwd: '/w/site/web' });
+      const elsewhere = past({ agent: 'qwen', cwd: '/tmp/x' });
+      expect(usualFolder(['/w/app', '/w/site'], [elsewhere, site], '/home')).toBe('/w/site');
+      expect(usualFolder(['/w', '/w/site'], [site], '/home')).toBe('/w/site');
+      expect(usualFolder(['/w/app'], [elsewhere], '/home')).toBe('/w/app');
+      expect(usualFolder([], [past({ gone: true }), elsewhere], '/home')).toBe('/tmp/x');
+      expect(usualFolder([], [], '/home')).toBe('/home');
+
+      const profiles = [{ id: 'shell' }, { id: 'claude' }, { id: 'codex' }];
+      expect(usualAgent(profiles, [past({ cwd: '/w/app' }), site], '/w/site').id).toBe('codex');
+      expect(usualAgent(profiles, [elsewhere, site], '/w/app').id).toBe('codex');
+      expect(usualAgent(profiles, [elsewhere], '/w/app').id).toBe('claude');
+      expect(usualAgent([{ id: 'shell' }], [site], '/w/site').id).toBe('shell');
+    });
+  });
+
+  it('shows Changes, Memory & Documents and Profile beside the terminal inside the agent panel', async () => {
+    pluginRegistry.setEnabled(plugin.id, true);
+    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await flush();
+    await openFromGrid('Fix auth');
+
+    for (const [button, pane] of [
+      ['Changes for Fix auth', 'changes-pane'],
+      ['Documents for Fix auth', 'documents-pane'],
+      ['Profile for Fix auth', 'profile-pane'],
+    ] as const) {
+      await clickButton(`.rex-expand button[aria-label="${button}"]`);
+      const panel = expanded()!;
+      expect(panel).not.toBeNull();
+      expect(panel.classList.contains('with-side')).toBe(true);
+      // Beside the agent's own terminal, in the panel: no canvas window, the terminal stays
+      expect(panel.querySelector(`.rex-expand-side [data-testid="${pane}"]`)).not.toBeNull();
+      expect(panel.querySelectorAll('.rex-expand-side > *')).toHaveLength(1);
+      expect(panel.querySelector('.rex-expand-main [data-testid="terminal-pane"]')?.getAttribute('data-session-id')).toBe('sess-1');
+      expect(panel.querySelector(`button[aria-label="${button}"]`)?.getAttribute('aria-pressed')).toBe('true');
+      expect(host.querySelectorAll('.rex-window')).toHaveLength(0);
+    }
+
+    // The same button again hides it
+    await clickButton('.rex-expand button[aria-label="Profile for Fix auth"]');
+    expect(expanded()!.querySelector('.rex-expand-side')).toBeNull();
+    expect(expanded()!.classList.contains('with-side')).toBe(false);
+
+    // Another agent's panel starts without the view
+    await clickButton('.rex-expand button[aria-label="Changes for Fix auth"]');
+    await clickButton('.rex-expand button[aria-label="Close (Esc)"]');
+    await settle(320);
+    await openFromGrid('Add tests');
+    expect(expanded()!.querySelector('.rex-expand-side')).toBeNull();
+  });
+
+  it('opens session panels from the window toolbar and closes windows back to the grid', async () => {
+    pluginRegistry.setEnabled(plugin.id, true);
+    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await flush();
+    await openSessionWindow('sess-1');
+
+    await clickButton('button[aria-label="Documents for Fix auth"]');
+    expect(host.querySelector('[data-testid="documents-pane"]')?.textContent).toBe('/Users/dev/project-a');
+
+    await clickButton('button[aria-label="Profile for Fix auth"]');
+    expect(host.querySelector('[data-testid="profile-pane"]')?.textContent).toBe('sess-1');
+
+    await clickButton('button[aria-label="Changes for Fix auth"]');
+    expect(windowIds()).toHaveLength(4);
+    expect(host.querySelector('[data-testid="changes-pane"]')).not.toBeNull();
+
+    const profileWindow = windowOf(host.querySelector('[data-testid="profile-pane"]'))!;
+    const closeProfile = profileWindow.querySelector<HTMLButtonElement>('button[aria-label^="Close "]:not([aria-label^="Close session"])')!;
+    await act(async () => closeProfile.click());
+    await flush();
+    expect(host.querySelector('[data-testid="profile-pane"]')).toBeNull();
+    expect(windowIds()).toHaveLength(3);
+
+    // Closing every window leaves the grid, with every running agent still on it
+    for (const win of [...host.querySelectorAll<HTMLElement>('.rex-window')]) {
+      await act(async () => win.querySelector<HTMLButtonElement>('button[aria-label^="Close "]:not([aria-label^="Close session"])')!.click());
+      await flush();
+    }
+    expect(windowIds()).toHaveLength(0);
+    expect(gridCards()).toHaveLength(2);
+    expect(host.querySelector('.rex-canvas-world .rex-agent-card')).toBeNull();
+  });
+
+  it('mounts after the reader and journal providers so host panels like Memory & Documents have their context', () => {
+    pluginRegistry.setEnabled(plugin.id, true);
+    const wrapper = pluginRegistry.getAppWrappers().find((w) => w.id === 'rex-mode');
+    expect(wrapper?.order).toBeGreaterThan(20); // reader: 10, journal: 20 (Workbench: first order is outermost)
+  });
+
+  it('"need you" opens the asking agent as the card panel over the grid, never as a window', async () => {
+    const asking = makeSession({ id: 'sess-1', profile: 'claude', label: 'Claude Code', name: 'Fix auth', state: 'idle' });
+    (asking.harness as { attention?: unknown }).attention = { kind: 'permission', text: 'Allow npm test?', since: 1_700_000_000_000 };
+    vi.mocked(harnessApi.listSince).mockResolvedValue({
+      stamp: '1',
+      sessions: [
+        asking,
+        makeSession({ id: 'sess-2', cwd: '/Users/dev/project-b', profile: 'codex', label: 'Codex', name: 'Add tests', state: 'idle' }),
+      ],
+    });
+    pluginRegistry.setEnabled(plugin.id, true);
     await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
     await flush();
 
-    const claudeBtn = [...host.querySelectorAll<HTMLButtonElement>('.rex-launch-btn')].find((b) =>
-      b.textContent?.includes('Claude Code'),
-    )!;
-    await act(async () => claudeBtn.click());
-    await flush();
+    const button = host.querySelector<HTMLButtonElement>('.rex-attention-btn')!;
+    expect(button.textContent).toContain('1 need you');
+    await clickButton('.rex-attention-btn');
 
-    expect(harnessApi.spawn).toHaveBeenCalledWith('claude', '/Users/dev', 120, 32, undefined);
-    expect(host.querySelector('[data-testid="terminal-pane"]')?.getAttribute('data-session-id')).toBe('sess-new');
+    const panel = expanded()!;
+    expect(panel).not.toBeNull();
+    expect(panel.textContent).toContain('Fix auth');
+    expect(terminalIds()).toEqual(['sess-1']);
+    expect(host.querySelectorAll('.rex-window')).toHaveLength(0);
+    // Opened is not answered: the live prompt keeps it in "need you", and nothing was acknowledged
+    expect(harnessApi.ack).not.toHaveBeenCalled();
+    expect(host.querySelector('.rex-attention-btn')?.textContent).toContain('1 need you');
+    expect(panel.querySelector('button[aria-label="Mark seen"]')).toBeNull();
+
+    // A second press while it is open stays on the one asking agent, still as the panel
+    await clickButton('.rex-attention-btn');
+    expect(expanded()).not.toBeNull();
+    expect(terminalIds()).toEqual(['sess-1']);
+    expect(host.querySelectorAll('.rex-window')).toHaveLength(0);
   });
 
-  it('renders a flat priority-sorted list of active sessions with project and branch tags', async () => {
+  it('opening an agent takes only a notification as seen', async () => {
+    const told = makeSession({ id: 'sess-1', profile: 'claude', label: 'Claude Code', name: 'Fix auth', state: 'idle' });
+    (told.harness as { attention?: unknown }).attention = { kind: 'notification', text: 'Turn ended', since: 5 };
+    vi.mocked(harnessApi.listSince).mockResolvedValue({ stamp: '1', sessions: [told] });
+    pluginRegistry.setEnabled(plugin.id, true);
+    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await flush();
+    expect(host.querySelector('.rex-attention-btn')).toBeNull();
+    await openFromGrid('Fix auth');
+    expect(harnessApi.ack).toHaveBeenCalledWith('sess-1', 5);
+  });
+
+  it('an ended session with an open ask stays in "need you" until Mark seen in its panel', async () => {
+    const ended = makeSession({ id: 'sess-9', profile: 'claude', label: 'Claude Code', name: 'Gone', state: 'idle' });
+    Object.assign(ended, { exit: { code: 0, signal: null, at: 2 } });
+    (ended.harness as { attention?: unknown }).attention = { kind: 'assessment', report: 'needs_human', text: 'Pick one', since: 42 };
+    vi.mocked(harnessApi.listSince).mockResolvedValue({ stamp: '1', sessions: [ended] });
+    pluginRegistry.setEnabled(plugin.id, true);
+    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await flush();
+
+    await clickButton('.rex-attention-btn');
+    expect(expanded()).not.toBeNull();
+    expect(host.querySelectorAll('.rex-window')).toHaveLength(0);
+    expect(harnessApi.ack).not.toHaveBeenCalled();
+    await clickButton('.rex-expand button[aria-label="Mark seen"]');
+    expect(harnessApi.ack).toHaveBeenCalledTimes(1);
+    expect(harnessApi.ack).toHaveBeenCalledWith('sess-9', 42);
+  });
+
+  it('shows no "need you" for agent messages, done reports or a need the agent moved on from', async () => {
+    const messaged = makeSession({ id: 'sess-1', profile: 'claude', label: 'Claude Code', name: 'Fix auth', state: 'idle' });
+    Object.assign(messaged, { unread: 3, openTasks: 1 });
+    const done = makeSession({ id: 'sess-2', cwd: '/Users/dev/project-b', profile: 'codex', label: 'Codex', name: 'Add tests', state: 'idle' });
+    (done.harness as { attention?: unknown }).attention = { kind: 'notification', report: 'done', text: 'Merged', since: 1 };
+    const movedOn = makeSession({ id: 'sess-3', name: 'Docs', state: 'working' });
+    (movedOn.harness as { attention?: unknown }).attention = { kind: 'assessment', report: 'needs_human', text: 'Pick one', since: 1 };
+    vi.mocked(harnessApi.listSince).mockResolvedValue({ stamp: '1', sessions: [messaged, done, movedOn] });
+    pluginRegistry.setEnabled(plugin.id, true);
+    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await flush();
+    expect(gridCards()).toHaveLength(3);
+    expect(host.querySelector('.rex-attention-btn')).toBeNull();
+  });
+
+  it('Close session ends the agent and then removes it, from its window or its panel', async () => {
+    vi.mocked(harnessApi.signal).mockResolvedValue(undefined);
+    vi.mocked(harnessApi.forget).mockResolvedValue(null);
+    pluginRegistry.setEnabled(plugin.id, true);
+    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await flush();
+
+    await openFromGrid('Fix auth');
+    await clickButton('.rex-expand button[aria-label="Close session Fix auth"]');
+    expect(harnessApi.signal).toHaveBeenCalledWith('sess-1', 'HUP');
+    expect(harnessApi.forget).not.toHaveBeenCalled();
+    expect(expanded()).toBeNull();
+
+    // It ended: it is removed (with the worktree check of a close), not left listed
+    const ended = makeSession({ id: 'sess-1', profile: 'claude', label: 'Claude Code', name: 'Fix auth', state: 'idle' });
+    Object.assign(ended, { exit: { code: 0, signal: 'SIGHUP', at: 5 } });
+    vi.mocked(harnessApi.listSince).mockResolvedValue({
+      stamp: '2',
+      sessions: [ended, makeSession({ id: 'sess-2', cwd: '/Users/dev/project-b', profile: 'codex', label: 'Codex', name: 'Add tests', state: 'idle' })],
+    });
+    await settle(400);
+    expect(harnessApi.forget).toHaveBeenCalledWith('sess-1', true);
+  });
+
+  it('asks where a new agent starts: the folder after the profile, or the profile from a group', async () => {
+    const created = makeSession({ id: 'sess-new', cwd: '/Users/dev/project-b' });
+    vi.mocked(harnessApi.spawn).mockResolvedValue(created);
+    pluginRegistry.setEnabled(plugin.id, true);
+    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await flush();
+
+    // New Claude Code no longer starts at once in a guessed folder: it asks for the folder
+    await openPalette();
+    await chooseFromPalette('New Claude Code');
+    expect(harnessApi.spawn).not.toHaveBeenCalled();
+    expect(paletteText()).toContain('Start Claude Code in');
+    expect(paletteText()).toContain('project-a');
+    expect(paletteText()).toContain('project-b');
+    expect(paletteText()).toContain('Choose another folder');
+    await chooseFromPalette('project-b');
+    expect(harnessApi.spawn).toHaveBeenCalledWith('claude', '/Users/dev/project-b', 120, 32, undefined);
+
+    // + Agent on a group: the profile is chosen, the folder is the group's
+    vi.mocked(harnessApi.spawn).mockClear();
+    const add = host.querySelector<HTMLButtonElement>('.rex-canvas-base .rex-grid-frame button[aria-label^="New agent in"][aria-label$="project-a"]')!;
+    await act(async () => add.click());
+    await flush();
+    expect(paletteText()).toContain('New agent in');
+    await chooseFromPalette('New Codex');
+    expect(harnessApi.spawn).toHaveBeenCalledWith('codex', '/Users/dev/project-a', 120, 32, undefined);
+  });
+
+  it('mirrors the Live row launch-permissions badge for a sandboxed agent', () => {
+    const html = renderToStaticMarkup(
+      <LaunchPermissionsBadge mode="workspace-write (automatic approval review)" />,
+    );
+    expect(html).toContain('Permissions at launch · workspace-write (automatic approval review)');
+    const restricted = renderToStaticMarkup(<LaunchPermissionsBadge mode="read-only · unix sockets refused: x" />);
+    expect(restricted).toContain('class="warning"');
+  });
+
+  it('renders a flat priority-sorted list of active sessions with project and branch tags', () => {
     const main = makeSession({ id: 's-main', cwd: '/Users/dev/my-app', name: 'Main task', state: 'working' });
     const wt1 = makeSession({ id: 's-wt1', cwd: '/Users/dev/my-app/.worktrees/feat-oauth', name: 'OAuth fix', state: 'working' });
     const wt2 = makeSession({ id: 's-wt2', cwd: '/Users/dev/my-app/.claude/worktrees/ui-polish', name: 'UI polish', state: 'idle' });
     const ended = makeSession({ id: 's-old', cwd: '/Users/dev/my-app', name: 'Old done task', state: 'idle' });
     ended.exit = { code: 0, signal: null, at: 1_700_000_001_000 };
-    (wt1.harness as { attention?: unknown }).attention = { text: 'Allow npm test?', since: 1_700_000_000_000 };
+    (wt1.harness as { attention?: unknown }).attention = { kind: 'permission', text: 'Allow npm test?', since: 1_700_000_000_000 };
 
     const flat = flattenActiveSessions([main, wt1, wt2, ended], []);
     expect(flat.map((s) => s.session.id)).toEqual(['s-wt1', 's-main', 's-wt2']);
     expect(flat.every((s) => s.projectRoot === '/Users/dev/my-app')).toBe(true);
     expect(flat.map((s) => s.branchTag)).toEqual(['feat-oauth', undefined, 'ui-polish']);
-
-    vi.mocked(harnessApi.listSince).mockResolvedValue({ stamp: '2', sessions: [main, wt1, wt2, ended] });
-    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
-    await flush();
-
-    const list = host.querySelector('ul[aria-label="Active sessions"]')!;
-    expect(list).not.toBeNull();
-    const rows = list.querySelectorAll('li');
-    expect(rows).toHaveLength(3);
-    expect(rows[0].textContent).toContain('OAuth fix');
-    expect(rows[0].textContent).toContain('Allow npm test?');
-    expect(rows[0].textContent).toContain('feat-oauth');
-    expect(rows[0].textContent).toContain('my-app');
-    expect(list.textContent).not.toContain('Old done task');
   });
 
   it('resolves wt/<branch> worktrees, percent-encoded branches, and harness.worktree.path fallback', () => {
@@ -256,172 +967,252 @@ describe('rex-mode plugin', () => {
     expect(byId.get('s-wt-fallback')?.branchTag).toBe('custom/worktree-branch');
   });
 
-  it('reuses Live hs-* row markup, supervisor/executor badges, subagents, shells, and full-width branch pill', async () => {
-    const longBranch = 'feature/very-long-worktree-branch-name-without-clipping-or-ellipsis';
-    const sup = makeSession({ id: 'sup-1', cwd: '/Users/dev/my-app', name: 'Supervisor', state: 'working' });
-    sup.meta.role = 'supervisor';
-    const exec = makeSession({
-      id: 'exec-1',
-      cwd: `/Users/dev/my-app/.worktrees/${encodeURIComponent(longBranch)}`,
-      name: 'Executor session',
-      state: 'working',
+  it('opens, focuses, arranges and fits canvas windows through the Control Panel', async () => {
+    pluginRegistry.setEnabled(plugin.id, true);
+    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await flush();
+
+    await openSessionWindow('sess-1');
+    await openSessionWindow('sess-2');
+    expect(terminalIds()).toEqual(['sess-1', 'sess-2']);
+    const session2 = windowOf(host.querySelector('[data-testid="terminal-pane"][data-session-id="sess-2"]'))!;
+    expect(session2.classList.contains('focused')).toBe(true);
+    expect(windowIds()).toHaveLength(2);
+
+    const session1 = windowOf(host.querySelector('[data-testid="terminal-pane"][data-session-id="sess-1"]'))!;
+    await act(async () => {
+      session1.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }));
     });
-    (exec as unknown as {
-      harness: Record<string, unknown>;
-      program?: unknown;
-      shells?: unknown[];
-      subagents?: unknown[];
-      waits?: unknown[];
-    }).harness = {
-      profile: 'claude',
-      state: 'waiting',
-      name: 'Executor session',
-      named: true,
-      supervisor: 'sup-1',
-      attention: { text: 'Approve build?', since: 1_700_000_000_000 },
-      status: 'Running sidebar alignment checks',
-      refs: ['mcr/w-596'],
-    };
-    (exec as unknown as { program: unknown }).program = {
-      records: [{ state: 'working', app: 'vite', msg: 'building', progress: 50, at: Date.now() }],
-    };
-    (exec as unknown as { shells: unknown[] }).shells = [
-      { pid: 42, command: 'npm run plugin:build rex-mode', started: Date.now() - 10_000 },
-    ];
-    (exec as unknown as { subagents: unknown[] }).subagents = [
-      {
-        id: 'sub-1',
-        description: 'Inspect CSS parity',
-        agentType: 'research',
-        model: 'sonnet',
-        started: Date.now() - 10_000,
-        lastActivity: Date.now() - 1000,
-      },
-    ];
-    (exec as unknown as { waits: unknown[] }).waits = [
-      {
-        id: 'w-1',
-        kind: 'human',
-        on: 'operator review',
-        ref: 'MCR-596',
-        since: Date.now() - 60_000,
-        expectBy: Date.now() + 60_000,
-        overdue: false,
-        escalated: null,
-      },
-    ];
-
-    vi.mocked(harnessApi.listSince).mockResolvedValue({ stamp: '3', sessions: [sup, exec] });
-    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
     await flush();
+    expect(session1.classList.contains('focused')).toBe(true);
+    expect(session2.classList.contains('focused')).toBe(false);
 
-    const listWrap = host.querySelector('.rex-sidebar-list.hs-list');
-    expect(listWrap).not.toBeNull();
-    const rows = [...listWrap!.querySelectorAll('ul.rex-flat-list > li.hs-row')];
-    expect(rows).toHaveLength(2);
+    // No zoom buttons in the corner any more: zoom and fit go by gesture, the keyboard and the Control Panel
+    const world = host.querySelector<HTMLElement>('.rex-canvas-world')!;
+    expect(host.querySelector('.rex-canvas-hud')).toBeNull();
+    for (const label of ['Zoom in', 'Zoom out', 'Reset zoom', 'Fit windows']) {
+      expect(host.querySelector(`button[aria-label="${label}"]`)).toBeNull();
+    }
 
-    const supRow = rows[0];
-    expect(supRow.classList.contains('is-supervisor')).toBe(true);
-    expect(supRow.querySelector('.hs-rel.supervisor')?.textContent).toBe('1');
-    expect(supRow.querySelector('.hs-meters .hs-state')).not.toBeNull();
-
-    const execRow = rows[1];
-    expect(execRow.classList.contains('is-executor')).toBe(true);
-    expect(execRow.classList.contains('needs-you')).toBe(true);
-    expect(execRow.querySelector('button.hs-item .hs-item-text')).not.toBeNull();
-    expect(execRow.querySelector('.hs-rel.executor')).not.toBeNull();
-    expect(execRow.querySelector('.hs-needs')?.textContent).toContain('Approve build?');
-    expect(execRow.querySelector('.hs-wait')?.textContent).toContain('waits for operator review');
-    expect(execRow.querySelector('.hs-work-refs')?.textContent).toContain('on mcr/w-596');
-    expect(execRow.querySelector('.hs-status')?.textContent).toContain('Running sidebar alignment checks');
-    expect(execRow.querySelector('.hs-program')?.textContent).toContain('building');
-    expect(execRow.querySelector('.hs-rel.subdir')?.textContent).toBe('~/my-app');
-    expect(execRow.querySelector('.rex-branch-row .hs-rel.subdir.rex-branch-tag')?.textContent).toBe(longBranch);
-    expect(execRow.querySelector('.hs-actions > button[aria-label="Stop Executor session"]')).not.toBeNull();
-    expect(execRow.querySelector('ul.hs-subs.hs-shells')?.textContent).toContain('npm run plugin:build rex-mode');
-    expect(execRow.querySelector('ul.hs-subs:not(.hs-shells)')?.textContent).toContain('Inspect CSS parity');
+    await openPalette();
+    await chooseFromPalette('Arrange Windows on Canvas');
+    const [first, second] = [...host.querySelectorAll<HTMLElement>('.rex-window')];
+    expect(first.style.left).not.toBe(second.style.left);
+    expect(second.style.left).not.toBe('28px');
+    await openPalette();
+    await chooseFromPalette('Fit Canvas to Windows');
+    expect(world.style.transform).toContain('scale(');
   });
 
-  it('opens a new terminal in the blank split when chosen from the split picker', async () => {
-    pluginRegistry.setEnabled(plugin.id, true);
-    const created = makeSession({ id: 'sess-split', cwd: '/Users/dev/project-a', profile: 'shell', label: 'Terminal', name: 'Terminal' });
-    vi.mocked(harnessApi.spawn).mockResolvedValue(created);
-    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
-    await flush();
-
-    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Split down"]')!.click());
-    const splitPicker = host.querySelector('[role="dialog"][aria-label="New split"]')!;
-    const terminalOption = [...splitPicker.querySelectorAll<HTMLButtonElement>('[role="option"]')].find((b) =>
-      b.textContent?.includes('New Terminal'),
-    )!;
-    await act(async () => terminalOption.click());
-    await flush();
-
-    expect(harnessApi.spawn).toHaveBeenCalledWith('shell', '/Users/dev/project-a', 120, 32, undefined);
-    const ids = [...host.querySelectorAll('[data-testid="terminal-pane"]')].map((e) => e.getAttribute('data-session-id'));
-    expect(ids).toEqual(['sess-1', 'sess-split']);
-    expect(host.querySelector('[aria-label="New split"]')).toBeNull();
-  });
-
-  it('opens session panels and workspace views inside the split pane full size', async () => {
+  it('opens Changes, Profile & Usage and Memory & Documents beside the agent they belong to', async () => {
     pluginRegistry.setEnabled(plugin.id, true);
     await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
     await flush();
+    const box = (el: HTMLElement) => ({
+      x: parseFloat(el.style.left),
+      y: parseFloat(el.style.top),
+      w: parseFloat(el.style.width),
+      h: parseFloat(el.style.height),
+    });
+    const overlaps = (a: ReturnType<typeof box>, b: ReturnType<typeof box>) =>
+      a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+    const adjacent = (view: ReturnType<typeof box>, agent: ReturnType<typeof box>) =>
+      !overlaps(view, agent) &&
+      (view.x === agent.x + agent.w + 16 ||
+        view.y === agent.y + agent.h + 16 ||
+        view.x + view.w + 16 === agent.x ||
+        view.y + view.h + 16 === agent.y);
 
-    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Split right"]')!.click());
-    const pickSplitOption = async (label: string) => {
-      const picker = host.querySelector('[role="dialog"][aria-label="New split"]')!;
-      const option = [...picker.querySelectorAll<HTMLButtonElement>('[role="option"]')].find((b) =>
-        b.textContent?.includes(label),
-      )!;
-      await act(async () => option.click());
-    };
+    await openSessionWindow('sess-1');
+    await openSessionWindow('sess-2');
+    await openPalette();
+    await chooseFromPalette('Arrange Windows on Canvas');
+    const agent1 = windowOf(host.querySelector('[data-testid="terminal-pane"][data-session-id="sess-1"]'))!;
+    const agent2 = windowOf(host.querySelector('[data-testid="terminal-pane"][data-session-id="sess-2"]'))!;
+    const b1 = box(agent1);
+    const b2 = box(agent2);
 
-    await pickSplitOption('Changes (Git diff)');
-    expect(host.querySelector('.rex-split-view-pane [data-testid="changes-pane"]')).not.toBeNull();
-    expect(host.querySelector('.rex-drawer')).toBeNull();
-    expect(host.querySelector('[aria-label="New split"]')).toBeNull();
+    for (const [button, pane] of [
+      ['Changes for ', 'changes-pane'],
+      ['Profile for ', 'profile-pane'],
+      ['Documents for ', 'documents-pane'],
+    ] as const) {
+      const btn = agent2.querySelector<HTMLButtonElement>(`button[aria-label^="${button}"]`)!;
+      await act(async () => btn.click());
+      await flush();
+      const view = windowOf(host.querySelector(`[data-testid="${pane}"]`))!;
+      expect(view).not.toBeNull();
+      expect(adjacent(box(view), b2)).toBe(true);
+      expect(overlaps(box(view), b1)).toBe(false);
+    }
+    expect(windowIds()).toHaveLength(5);
 
-    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Close Changes split pane"]')!.click());
-    expect(host.querySelector('.rex-split-view-pane')).toBeNull();
-    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Split down"]')!.click());
-    await pickSplitOption('All Session Stats');
-    expect(host.querySelector('.rex-split-view-pane [data-testid="all-stats-view"]')).not.toBeNull();
-    expect(host.querySelector('.rex-sheet-backdrop')).toBeNull();
+    // Asking again focuses the panel already open beside the agent rather than opening another
+    const changes = agent2.querySelector<HTMLButtonElement>(
+      'button[aria-label^="Changes for "]',
+    )!;
+    await act(async () => changes.click());
+    await flush();
+    expect(windowIds()).toHaveLength(5);
+    expect(focusedWindow()?.querySelector('[data-testid="changes-pane"]')).not.toBeNull();
   });
 
-  it('keeps the open tab, split, drawer and sidebar across a hot swap and does not auto-open again', async () => {
+  it('opens every app view in its own window and closes each by its button, Esc or the Control Panel', async () => {
     pluginRegistry.setEnabled(plugin.id, true);
     await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
     await flush();
-    const ids = () => [...host.querySelectorAll('[data-testid="terminal-pane"]')].map((e) => e.getAttribute('data-session-id'));
-    expect(ids()).toEqual(['sess-1']);
+    await openSessionWindow('sess-1');
+    const grid = host.querySelector<HTMLElement>('.rex-canvas-base .rex-grid')!;
 
-    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Split right"]')!.click());
-    // A split opens a blank pane with the control panel's choices, minus the Application group
-    const splitPicker = host.querySelector('[role="dialog"][aria-label="New split"]')!;
-    expect(splitPicker).not.toBeNull();
-    expect(host.querySelector('.ui-split-handle')).not.toBeNull();
-    expect(ids()).toEqual(['sess-1']);
-    const splitText = splitPicker.textContent ?? '';
-    expect(splitText).toContain('New Terminal');
-    expect(splitText).toContain('Add tests');
-    expect(splitText).not.toContain('Settings…');
-    expect(splitText).not.toContain('Split Pane Right');
-    expect(splitText).not.toContain('Disable Simple Mode');
-    const splitOption = [...splitPicker.querySelectorAll<HTMLButtonElement>('[role="option"]')].find((b) =>
-      b.textContent?.includes('Add tests'),
-    )!;
-    await act(async () => splitOption.click());
-    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Control panel"]')!.click());
-    const item = [...host.querySelectorAll<HTMLButtonElement>('[role="option"]')].find((b) =>
-      b.textContent?.includes('Changes (Git diff)'),
-    )!;
-    await act(async () => item.click());
-    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Toggle sidebar"]')!.click());
-    expect(ids()).toEqual(['sess-1', 'sess-2']);
+    const views: Array<[string, string]> = [
+      ['Changes (Git diff)', 'changes-pane'],
+      ['Memory & Agent Documents', 'documents-pane'],
+      ['Profile & Usage', 'profile-pane'],
+      ['Past Sessions (Session Inspector)', 'journal-view'],
+      ['Integrations (Slack)', 'panes-slack'],
+      ['Reports', 'view-board-reports'],
+      ['Bulletin Board (Notes)', 'view-board-notes'],
+      ['Work', 'view-board-work'],
+      ['All Session Stats', 'all-stats-view'],
+    ];
+    const closers = ['button', 'escape', 'palette'] as const;
+    for (const [i, [label, pane]] of views.entries()) {
+      for (const round of [0, 1]) {
+        // Opened twice: the second time shows that the first close left nothing behind
+        await openWindow(label);
+        const win = windowOf(host.querySelector(`[data-testid="${pane}"]`));
+        expect(win, `${label} opens in a window`).not.toBeNull();
+        expect(win!.getAttribute('data-window-kind')).toBe('view');
+        expect(win!.querySelector('.rex-window-body')!.firstElementChild).not.toBeNull();
+        const how = closers[(i + round) % closers.length];
+        if (how === 'button') {
+          await act(async () => win!.querySelector<HTMLButtonElement>('button[aria-label^="Close "]')!.click());
+        } else if (how === 'escape') {
+          await act(async () =>
+            win!.querySelector('.rex-window-body')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })),
+          );
+        } else {
+          const title = win!.getAttribute('aria-label')!;
+          await openPalette();
+          await chooseFromPalette(`Close ${title}`);
+        }
+        await flush();
+        await settle(20);
+        expect(host.querySelector(`[data-testid="${pane}"]`), `${label} closed by ${how}`).toBeNull();
+        expect(windowIds()).toHaveLength(1);
+        expect(document.activeElement).toBe(grid);
+      }
+    }
+
+    // Esc in a terminal is the agent's: its window stays
+    const terminal = host.querySelector('[data-testid="terminal-pane"]')!;
+    await act(async () => terminal.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+    expect(terminalIds()).toEqual(['sess-1']);
+  });
+
+  it('grows the agent panel from its card by a transform only, and shrinks it back the same way', async () => {
+    setReducedMotion(false);
+    pluginRegistry.setEnabled(plugin.id, true);
+    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await flush();
+
+    await openFromGrid('Fix auth');
+    const panel = expanded()!;
+    expect(panel.classList.contains('enter')).toBe(true);
+    // Its size never animates, so the terminal inside fits once: only a transform moves it
+    expect(panel.style.width).toBe('');
+    expect(panel.style.height).toBe('');
+    await settle(240);
+    expect(panel.classList.contains('open')).toBe(true);
+    expect(panel.style.transform).toBe('');
+    expect(terminalIds()).toEqual(['sess-1']);
+
+    await clickButton('.rex-expand button[aria-label="Close (Esc)"]');
+    expect(expanded()!.classList.contains('leave')).toBe(true);
+    // Opened again while it shrinks: it turns back, the same panel and terminal
+    await openFromGrid('Fix auth');
+    expect(expanded()).toBe(panel);
+    expect(panel.classList.contains('open')).toBe(true);
+    await settle(200);
+    expect(expanded()).toBe(panel);
+
+    // Once it starts to leave it never shows open again before it is gone (that frame was a blink)
+    const seen: string[] = [];
+    const watch = new MutationObserver(() => {
+      const p = expanded();
+      seen.push(p ? p.className : 'gone');
+    });
+    watch.observe(host, { subtree: true, childList: true, attributes: true, attributeFilter: ['class'] });
+    await clickButton('.rex-expand button[aria-label="Close (Esc)"]');
+    await settle(200);
+    watch.disconnect();
+    expect(expanded()).toBeNull();
+    const left = seen.findIndex((c) => c.includes('leave'));
+    expect(left).toBeGreaterThanOrEqual(0);
+    expect(seen.slice(left).some((c) => c.includes(' open'))).toBe(false);
+  });
+
+  it('plays a short close transition, and a window opened again while closing stays', async () => {
+    setReducedMotion(false);
+    pluginRegistry.setEnabled(plugin.id, true);
+    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await flush();
+    await openWindow('All Session Stats');
+    const win = windowOf(host.querySelector('[data-testid="all-stats-view"]'))!;
+    expect(win.classList.contains('rex-window-new')).toBe(true);
+
+    await act(async () => win.querySelector<HTMLButtonElement>('button[aria-label^="Close "]')!.click());
+    expect(win.classList.contains('closing')).toBe(true);
+    await settle(160);
+    expect(host.querySelector('[data-testid="all-stats-view"]')).toBeNull();
+
+    await openWindow('All Session Stats');
+    const again = windowOf(host.querySelector('[data-testid="all-stats-view"]'))!;
+    await act(async () => again.querySelector<HTMLButtonElement>('button[aria-label^="Close "]')!.click());
+    await openWindow('All Session Stats');
+    await settle(160);
+    const kept = windowOf(host.querySelector('[data-testid="all-stats-view"]'));
+    expect(kept).toBe(again);
+    expect(kept!.classList.contains('closing')).toBe(false);
+  });
+
+  it('keeps canvas windows, focus, window bounds, viewport and the grid across a hot swap', async () => {
+    pluginRegistry.setEnabled(plugin.id, true);
+    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await flush();
+    expect(windowIds()).toHaveLength(0);
+
+    // Collapse a project on the grid: that, its cards' places and its pan must survive the swap
+    await clickButton('.rex-canvas-base button[aria-label^="Collapse "]');
+    await openSessionWindow('sess-1');
+    await openSessionWindow('sess-2');
+    await openPalette();
+    await chooseFromPalette('Changes (Git diff)');
+    await openPalette();
+    await chooseFromPalette('Arrange Windows on Canvas');
+    await openPalette();
+    await chooseFromPalette('Fit Canvas to Windows');
+
+    const snapshot = () => ({
+      ids: windowIds(),
+      geometry: [...host.querySelectorAll<HTMLElement>('.rex-window')].map((w) => [
+        w.style.left,
+        w.style.top,
+        w.style.width,
+        w.style.height,
+      ]),
+      focused: focusedWindow()?.getAttribute('data-window-id') ?? null,
+      terminals: terminalIds(),
+      transform: host.querySelector<HTMLElement>('.rex-canvas-world')!.style.transform,
+      grid: [...host.querySelectorAll<HTMLElement>('.rex-grid-world, .rex-grid-card, .rex-grid-tile')].map(
+        (el) => `${el.className}|${el.style.transform}`,
+      ),
+    });
+    const before = snapshot();
+    expect(before.ids).toHaveLength(3);
+    expect(host.querySelectorAll('.rex-grid-tile')).toHaveLength(1);
+    expect(before.terminals.sort()).toEqual(['sess-1', 'sess-2']);
     expect(host.querySelector('[data-testid="changes-pane"]')).not.toBeNull();
-    expect(host.querySelector('.rex-sidebar')).toBeNull();
 
     // A swap unmounts the tree and mounts the new one while the plugin stays enabled
     await act(async () => root.unmount());
@@ -429,8 +1220,38 @@ describe('rex-mode plugin', () => {
     await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
     await flush();
 
-    expect(ids()).toEqual(['sess-1', 'sess-2']);
+    expect(snapshot()).toEqual(before);
     expect(host.querySelector('[data-testid="changes-pane"]')).not.toBeNull();
-    expect(host.querySelector('.rex-sidebar')).toBeNull();
+    expect(terminalIds()).toEqual(['sess-1', 'sess-2']);
+  });
+
+  it('draws grid cards as Live rows and opens a card from the keyboard, back to the grid on close', async () => {
+    vi.mocked(harnessApi.listSince).mockResolvedValue({
+      stamp: '1',
+      sessions: [
+        makeSession({ id: 'sess-1', cwd: '/Users/dev/wt/feature-x', profile: 'claude', name: 'Fix auth', state: 'working' }),
+        makeSession({ id: 'sess-2', cwd: '/Users/dev/project-b', profile: 'codex', name: 'Add tests', state: 'idle' }),
+      ],
+    });
+    pluginRegistry.setEnabled(plugin.id, true);
+    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await flush();
+
+    const card = gridCards().find((c) => c.getAttribute('data-session-id') === 'sess-1')!;
+    expect(card.textContent).toContain('Fix auth');
+    expect(card.querySelector('.rex-agent-card-item .hs-item-text')).not.toBeNull();
+    expect(card.querySelector('.rex-agent-card-item .hs-meters .hs-state')).not.toBeNull();
+    expect(card.querySelector('.rex-branch-row .rex-branch-tag')?.textContent).toBe('feature-x');
+
+    await act(async () => card.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
+    await flush();
+    expect(terminalIds()).toEqual(['sess-1']);
+    expect(expanded()).not.toBeNull();
+
+    await clickButton('.rex-expand button[aria-label="Close (Esc)"]');
+    await settle(320);
+    expect(expanded()).toBeNull();
+    expect(windowIds()).toHaveLength(0);
+    expect(gridCards()).toHaveLength(2);
   });
 });

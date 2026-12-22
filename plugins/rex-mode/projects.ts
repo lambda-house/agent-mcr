@@ -1,4 +1,32 @@
-import { pathBelow, sectionFolders, subfolderTag, type Hosted } from '@agent-mcr/host';
+import { pathBelow, sectionFolders, subfolderTag, type Hosted, type Resumable } from '@agent-mcr/host';
+import { asksOperator } from './liveRow';
+
+/** A past session to pick up (`Resumable` of the harness), newest first in every list here. */
+export type PastSession = Pick<Resumable, 'agent' | 'id' | 'cwd' | 'modified' | 'title' | 'gone'>;
+
+const isIn = (cwd: string, folder: string) => cwd === folder || pathBelow(cwd, folder) !== '';
+
+/**
+ * Where the next agent most likely starts: the pinned folder of the newest past session that ran in
+ * one, else the first pinned folder, else where the newest past session ran.
+ */
+export function usualFolder(pinned: string[], past: PastSession[], fallback: string): string {
+  const innerFirst = [...pinned].sort((a, b) => b.length - a.length);
+  const usable = past.filter((r) => !r.gone);
+  for (const r of usable) {
+    const pin = innerFirst.find((f) => isIn(r.cwd, f));
+    if (pin) return pin;
+  }
+  return pinned[0] ?? usable[0]?.cwd ?? fallback;
+}
+
+/** The installed agent that ran last in `folder`, else the one that ran last anywhere, else the first. */
+export function usualAgent<P extends { id: string }>(profiles: P[], past: PastSession[], folder: string): P {
+  const agents = profiles.filter((p) => p.id !== 'shell');
+  const of = (r?: PastSession) => agents.find((p) => p.id === r?.agent);
+  const ran = past.filter(of);
+  return of(ran.find((r) => isIn(r.cwd, folder)) ?? ran[0]) ?? agents[0] ?? profiles[0];
+}
 
 const WORKTREE_RE = /^(.+?)\/(?:\.worktrees|\.claude\/worktrees|\.codex\/worktrees|worktrees|wt)\/([^/]+)(?:\/.*)?$/;
 
@@ -40,7 +68,7 @@ export function resolveProjectRoot(cwd: string, knownRoots: string[]): { root: s
 
 function statePriority(h: Hosted): number {
   const isShell = (h.harness?.profile || h.meta.profile || 'shell') === 'shell';
-  if (h.harness?.attention || h.harness?.state === 'waiting') return 0;
+  if (asksOperator(h)) return 0;
   if (h.harness?.state === 'working' || h.harness?.state === 'starting') return 1;
   if (!isShell) return 2;
   return 3;

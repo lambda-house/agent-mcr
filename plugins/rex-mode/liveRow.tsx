@@ -1,10 +1,30 @@
 import type { ReactNode } from 'react';
-import { Check, Flame, Hourglass } from 'lucide-react';
+import {
+  Cable,
+  Check,
+  Coins,
+  Flame,
+  FolderLock,
+  FolderPen,
+  GitBranch,
+  Hourglass,
+  Network,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+  ShieldQuestion,
+  Terminal,
+  Timer,
+  UserRound,
+  Users,
+  type LucideIcon,
+} from 'lucide-react';
 import { formatAge } from '@lambda-house/ui';
 import { cacheState, compact, contextWindow, type Session } from '@lambda-house/journal';
-import { AgentMark, STATE_LABEL, hostedState, needsYou, runningFor, type Hosted } from '@agent-mcr/host';
+import { AgentMark, STATE_LABEL, hostedState, runningFor, subagentActive, type Hosted } from '@agent-mcr/host';
 
 type HostedShell = NonNullable<Hosted['shells']>[number];
+type HostedSubagent = NonNullable<Hosted['subagents']>[number];
 type ProgramRecord = NonNullable<NonNullable<Hosted['program']>['records']>[number];
 type StateMarkKind = 'working' | 'done' | 'idle' | 'waiting' | 'starting' | 'running' | 'exited' | 'failed';
 
@@ -38,9 +58,43 @@ function estimatedCost(s: Session): number | null {
   return total;
 }
 
+/**
+ * The one "need you" predicate (the top-bar button, its count, the grid's find list and tile counts):
+ * the operator must act on this session now. That is a prompt in its terminal (a permission or a
+ * question, its own or a subagent's in the same terminal, marked `child`; the plan approval dialog,
+ * marked `plan`), or an open needs_human report while the agent stays stopped for it.
+ * Never a need: the harness's own mark (`own`: a task or message notice waits at its input box),
+ * notices, done and status reports, unread messages or open tasks, a bare `waiting` state with no
+ * prompt on record. A needs_human mark outlives prompts the harness types (a message or task notice
+ * is not the operator's answer), so a session that is working again has moved on and is left out;
+ * it comes back if it stops with the report still open. An ended session counts only with an open
+ * needs_human report. The host's `needsYou` is true for any mark, so Spatial Grid Mode decides here.
+ */
+export function asksOperator(h: Hosted): boolean {
+  const mark = h.harness?.attention as (NonNullable<Hosted['harness']>['attention'] & { own?: boolean }) | undefined;
+  if (!mark) return false;
+  if (h.exit) return mark.report === 'needs_human';
+  if (mark.kind === 'permission') return !mark.own;
+  return mark.report === 'needs_human' && h.harness?.state !== 'working';
+}
+
+/**
+ * Whether "Mark seen" can take this need's mark away. The service's `ack` clears a notification, or
+ * the report mark of a session that has ended (its prompt can no longer be answered); it never
+ * answers a prompt or a live session's needs_human or plan ask. So the button is offered only for an
+ * ended session's open ask, where it does what it says.
+ */
+export const canMarkSeen = (h: Hosted): boolean => !!h.exit && asksOperator(h) && !!h.harness?.attention?.report;
+
+/** A mark that is not a need: shown as information, in no attention colour */
+export function noticeText(h: Hosted): string {
+  const mark = h.harness?.attention;
+  return mark && !asksOperator(h) && !h.exit ? mark.text : '';
+}
+
 /** Rows that are dimmed: idle or ended, unless something asks for the person. */
 export const rowIdle = (h: Hosted): boolean =>
-  !needsYou(h) && (hostedState(h) === 'idle' || !!h.exit) && !(!h.exit && h.shells?.length);
+  !asksOperator(h) && (hostedState(h) === 'idle' || !!h.exit) && !(!h.exit && h.shells?.length);
 
 /** Alive, quiet or suspended shell command state. */
 export function shellHealth(sh: HostedShell, now: number): 'active' | 'quiet' | 'stopped' {
@@ -48,12 +102,145 @@ export function shellHealth(sh: HostedShell, now: number): 'active' | 'quiet' | 
   return sh.quietSince !== undefined && now - sh.quietSince >= SHELL_QUIET_MS ? 'quiet' : 'active';
 }
 
-/** The row class of a live session by its prompt cache: glowing while warm, ashes once cold. */
-export function cacheClass(hosted: Hosted, session: Session | undefined, now: number): string {
-  const cache = !hosted.exit && session && cacheState(session, now);
-  if (!cache) return '';
-  if (cache.warm || hosted.harness?.state === 'working') return cache.cooling ? 'cache-warm cache-cooling' : 'cache-warm';
-  return cache.assumed ? '' : 'cache-cold';
+const SHELL_ORDER = { stopped: 0, active: 1, quiet: 2 } as const;
+
+/**
+ * What a session has running beside its own turn, the ones that matter first: a suspended shell goes
+ * nowhere until someone acts, an active one is the work, a quiet one may only be a server.
+ * An ended session runs nothing, whatever its last record says.
+ */
+export function runningOf(h: Hosted, now: number): { shells: HostedShell[]; subs: HostedSubagent[] } {
+  if (h.exit) return { shells: [], subs: [] };
+  return {
+    shells: [...(h.shells ?? [])].sort((a, b) => SHELL_ORDER[shellHealth(a, now)] - SHELL_ORDER[shellHealth(b, now)]),
+    subs: (h.subagents ?? [])
+      .filter((a) => !a.finished)
+      .sort((a, b) => Number(subagentActive(b, now)) - Number(subagentActive(a, now))),
+  };
+}
+
+/** "2 active, 1 quiet" */
+function countStates(states: string[]): string {
+  return ['stopped', 'active', 'quiet']
+    .map((state) => [state, states.filter((s) => s === state).length] as const)
+    .filter(([, n]) => n > 0)
+    .map(([state, n]) => `${n} ${state}`)
+    .join(', ');
+}
+
+const shellStates = (shells: HostedShell[], now: number) => countStates(shells.map((sh) => shellHealth(sh, now)));
+const subStates = (subs: HostedSubagent[], now: number) => countStates(subs.map((a) => (subagentActive(a, now) ? 'active' : 'quiet')));
+
+/** The first `limit` of a list and the rest; a rest of one is shown too, as its count would take the same line. */
+function firstFew<T>(all: T[], limit: number): [T[], T[]] {
+  return all.length <= limit + 1 ? [all, []] : [all.slice(0, limit), all.slice(limit)];
+}
+
+/**
+ * Running shells and subagents under a full card, as `LiveSessionRow` (`src/components/LiveWorkspace.tsx`)
+ * lists them under a Live row, with at most `limit` of each and a count of the others by state.
+ */
+export function RunningLists({ hosted, label, limit, now }: { hosted: Hosted; label: string; limit: number; now: number }) {
+  const { shells, subs } = runningOf(hosted, now);
+  const [someShells, moreShells] = firstFew(shells, limit);
+  const [someSubs, moreSubs] = firstFew(subs, limit);
+  return (
+    <>
+      {shells.length > 0 && (
+        <ul className="hs-subs hs-shells" aria-label={`Running shells of ${label}`}>
+          {someShells.map((sh) => {
+            const health = shellHealth(sh, now);
+            const quiet = health === 'quiet' ? runningFor(sh.quietSince ?? now, now) : '';
+            const why =
+              health === 'stopped'
+                ? 'Suspended: it is not running until it is continued.'
+                : health === 'quiet'
+                  ? `No processor use for ${quiet}: it may be waiting (the network, a lock, a sleep) or stuck.`
+                  : 'Using the processor: alive.';
+            const cpu = sh.cpu !== undefined ? ` · ${sh.cpu < 10 ? sh.cpu.toFixed(1) : Math.round(sh.cpu)}s of processor time` : '';
+            return (
+              <li
+                key={sh.pid}
+                className={health}
+                title={`${sh.command}\npid ${sh.pid} · running for ${runningFor(sh.started, now)}${cpu}\n${why}`}
+              >
+                <Terminal size={11} aria-label={`${health} shell`} />
+                <span className="hs-item-text">
+                  <strong>{sh.command}</strong>
+                </span>
+                <small>
+                  {health === 'stopped' ? 'stopped · ' : quiet ? `quiet ${quiet} · ` : ''}
+                  {runningFor(sh.started, now)}
+                </small>
+              </li>
+            );
+          })}
+          {moreShells.length > 0 && (
+            <li className="rex-more" title={moreShells.map((sh) => sh.command).join('\n')}>
+              +{moreShells.length} more: {shellStates(moreShells, now)}
+            </li>
+          )}
+        </ul>
+      )}
+      {subs.length > 0 && (
+        <ul className="hs-subs" aria-label={`Subagents of ${label}`}>
+          {someSubs.map((a) => {
+            const active = subagentActive(a, now);
+            const name = a.description || `Subagent ${a.id.slice(0, 8)}`;
+            return (
+              <li
+                key={a.id}
+                className={active ? 'active' : ''}
+                title={[
+                  name,
+                  [a.agentType, a.model, active ? 'active' : `quiet, last activity ${formatAge(a.lastActivity)}`, `started ${formatAge(a.started)}`]
+                    .filter(Boolean)
+                    .join(' · '),
+                ].join('\n')}
+              >
+                <span className={`hs-dot ${active ? 'working' : ''}`} aria-label={active ? 'active' : 'quiet'} />
+                <span className="hs-item-text">
+                  <strong>{name}</strong>
+                </span>
+                <small>
+                  {active ? '' : `quiet ${runningFor(a.lastActivity, now)} · `}
+                  {runningFor(a.started, now)}
+                </small>
+              </li>
+            );
+          })}
+          {moreSubs.length > 0 && (
+            <li className="rex-more" title={moreSubs.map((a) => a.description || a.id.slice(0, 8)).join('\n')}>
+              +{moreSubs.length} more: {subStates(moreSubs, now)}
+            </li>
+          )}
+        </ul>
+      )}
+    </>
+  );
+}
+
+/** The small count of running shells and subagents, where a card has no room for the lists; their states are in the tooltip. */
+export function RunningCounts({ hosted, now }: { hosted: Hosted; now: number }) {
+  const { shells, subs } = runningOf(hosted, now);
+  const shellWords = `${shells.length} running shell${shells.length === 1 ? '' : 's'}: ${shellStates(shells, now)}`;
+  const subWords = `${subs.length} subagent${subs.length === 1 ? '' : 's'}: ${subStates(subs, now)}`;
+  return (
+    <>
+      {shells.length > 0 && (
+        <span className="rex-figure" role="img" aria-label={shellWords} title={`${shellWords}\n${shells.map((sh) => sh.command).join('\n')}`}>
+          <Terminal size={10} aria-hidden="true" />
+          {shells.length}
+        </span>
+      )}
+      {subs.length > 0 && (
+        <span className="rex-figure" role="img" aria-label={subWords} title={`${subWords}\n${subs.map((a) => a.description || a.id.slice(0, 8)).join('\n')}`}>
+          <Users size={10} aria-hidden="true" />
+          {subs.length}
+        </span>
+      )}
+    </>
+  );
 }
 
 function formatUntil(ms: number, now: number): string {
@@ -88,14 +275,14 @@ function hostedDetail(h: Hosted): string {
   }
   return [
     h.openTasks ? `${h.openTasks} task${h.openTasks > 1 ? 's' : ''}` : '',
-    h.unread ? `${h.unread} unread` : '',
+    h.unread ? `${h.unread} message${h.unread > 1 ? 's' : ''}` : '',
     heldNote(h),
   ]
     .filter(Boolean)
     .join(' · ');
 }
 
-function stateMark(h: Hosted, now: number): { kind: StateMarkKind; label: string } {
+export function stateMark(h: Hosted, now: number): { kind: StateMarkKind; label: string } {
   const state = hostedState(h);
   const t = h.harness;
   if (state === 'working' && t) return { kind: 'working', label: `Working ${runningFor(t.since, now)}` };
@@ -104,7 +291,7 @@ function stateMark(h: Hosted, now: number): { kind: StateMarkKind; label: string
       ? { kind: 'done', label: `Stopped ${runningFor(t.lastMessageAt || t.since, now)} ago` }
       : { kind: 'idle', label: `Idle ${runningFor(t.since, now)}` };
   }
-  if (state === 'waiting') return { kind: 'waiting', label: 'Waiting for you' };
+  if (state === 'waiting') return { kind: 'waiting', label: asksOperator(h) ? 'Waiting for you' : 'Waiting' };
   return { kind: state, label: state[0].toUpperCase() + state.slice(1) };
 }
 
@@ -220,7 +407,7 @@ function metricsTooltip(s: Session, cost: number | null, now: number): string {
   return lines.join('\n');
 }
 
-function SessionFigures({ session: s, cache: withCache = true }: { session: Session; cache?: boolean }) {
+export function SessionFigures({ session: s, cache: withCache = true }: { session: Session; cache?: boolean }) {
   const c = s.context;
   const known = !!c && c.now > 0;
   const limit = known ? contextWindow(s) : null;
@@ -260,9 +447,210 @@ function SessionFigures({ session: s, cache: withCache = true }: { session: Sess
   );
 }
 
+/** What a live session has used, for the grid card's strip and the window header's chip. */
+export interface SessionMetrics {
+  used: number | null;
+  limit: number | null;
+  pct: number | null;
+  cost: number | null;
+  cache: { warm: boolean; text: string } | null;
+  compactions: number;
+  model: string;
+  tokensIn: number | null;
+  tokensOut: number | null;
+  time: string;
+  tooltip: string;
+}
+
+export function sessionMetrics(h: Hosted, s: Session | undefined, now: number): SessionMetrics {
+  const c = s?.context;
+  const used = c && c.now > 0 ? c.now : null;
+  const limit = s && used ? contextWindow(s)?.size ?? null : null;
+  const cache = s && !h.exit ? cacheState(s, now) : null;
+  const cost = s ? estimatedCost(s) : null;
+  return {
+    used,
+    limit,
+    pct: used && limit ? Math.min(100, Math.round((100 * used) / limit)) : null,
+    cost,
+    cache: cache && (cache.warm || !cache.assumed)
+      ? { warm: cache.warm, text: cache.warm ? `${cache.assumed ? '~' : ''}${runningFor(now, cache.until)}` : 'cold' }
+      : null,
+    compactions: c?.compactions ?? 0,
+    model: s?.model ? s.model.replace(/^claude-/, '').replace(/-\d{8}$/, '') : '',
+    tokensIn: s?.usageKnown ? s.usage.input : null,
+    tokensOut: s?.usageKnown ? s.usage.output : null,
+    time: runningFor(h.started, now),
+    tooltip: s ? metricsTooltip(s, cost, now) : '',
+  };
+}
+
+/** The grid card's strip: context on one line, time, cost, cache and compactions on the next, model and tokens at its end. */
+export function CardMetrics({ m }: { m: SessionMetrics }) {
+  return (
+    <span className="rex-metrics" title={m.tooltip || undefined}>
+      {m.used !== null && (
+        <span className="rex-metrics-context">
+          <span className="rex-metrics-label">Context</span>
+          <span className={`rex-metrics-bar${m.pct !== null && m.pct >= 80 ? ' high' : ''}`}>
+            <span style={{ width: `${m.pct ?? 0}%` }} />
+          </span>
+          <span className={`rex-metrics-value${m.pct !== null && m.pct >= 80 ? ' high' : ''}`}>
+            {compact(m.used)}
+            {m.limit ? ` / ${compact(m.limit)}` : ''}
+            {m.pct !== null ? ` · ${m.pct}%` : ''}
+          </span>
+        </span>
+      )}
+      <span className="rex-metrics-figures">
+        <Figure icon={<Timer size={10} />} value={m.time} title="Running for" />
+        {m.cost !== null && <Figure icon={<Coins size={10} />} value={`$${m.cost.toFixed(2)}`} title="Estimated cost" />}
+        {m.cache && <Figure icon={<Flame size={10} />} value={m.cache.text} tone={m.cache.warm ? 'ember' : 'faint'} title="Prompt cache" />}
+        {m.compactions > 0 && <Figure icon={<RefreshCw size={10} />} value={String(m.compactions)} title="Compactions" />}
+        <span className="rex-metrics-spacer" />
+        {(m.model || m.tokensIn !== null) && (
+          <span className="rex-metrics-model">
+            {[m.model, m.tokensIn !== null ? `${compact(m.tokensIn)} in` : '', m.tokensOut !== null ? `${compact(m.tokensOut)} out` : '']
+              .filter(Boolean)
+              .join(' · ')}
+          </span>
+        )}
+      </span>
+    </span>
+  );
+}
+
+/** A short card's figures: a small context bar with its percent, cost and time. */
+export function ShortFigures({ m, branch }: { m: SessionMetrics; branch?: string }) {
+  const high = m.pct !== null && m.pct >= 80;
+  return (
+    <span className="rex-short-figures" title={m.tooltip || undefined}>
+      {m.pct !== null && (
+        <span className="rex-short-context" title="Context">
+          <span className={`rex-metrics-bar${high ? ' high' : ''}`}>
+            <span style={{ width: `${m.pct}%` }} />
+          </span>
+          <span className={`rex-metrics-value${high ? ' high' : ''}`}>{m.pct}%</span>
+        </span>
+      )}
+      {m.cost !== null && <Figure icon={<Coins size={10} />} value={`$${m.cost.toFixed(2)}`} title="Estimated cost" />}
+      <Figure icon={<Timer size={10} />} value={m.time} title="Running for" />
+      {branch && (
+        <span className="rex-short-branch" title={`Worktree / branch: ${branch}`}>
+          <GitBranch size={10} aria-hidden="true" />
+          {branch}
+        </span>
+      )}
+    </span>
+  );
+}
+
+function Figure({ icon, value, title, tone }: { icon: ReactNode; value: string; title: string; tone?: 'ember' | 'faint' }) {
+  return (
+    <span className={`rex-figure${tone ? ` ${tone}` : ''}`} title={title}>
+      {icon}
+      {value}
+    </span>
+  );
+}
+
+/** The window header's chip: context with a small bar, then time, cost, cache and compactions, set apart by thin rules. */
+export function HeaderFigures({ m }: { m: SessionMetrics }) {
+  const parts: ReactNode[] = [];
+  if (m.used !== null) {
+    parts.push(
+      <span key="ctx" className="rex-chip-part ctx">
+        <span className="rex-chip-label">ctx</span>
+        <span className={`rex-chip-bar${m.pct !== null && m.pct >= 80 ? ' high' : ''}`}>
+          <span style={{ width: `${m.pct ?? 0}%` }} />
+        </span>
+        <strong>{compact(m.used)}</strong>
+        {m.limit ? <span className="rex-chip-faint">/ {compact(m.limit)}</span> : null}
+      </span>,
+    );
+  }
+  parts.push(
+    <span key="time" className="rex-chip-part time" title="Running for">
+      <Timer size={11} />
+      <strong>{m.time}</strong>
+    </span>,
+  );
+  if (m.cost !== null) {
+    parts.push(
+      <span key="cost" className="rex-chip-part cost" title="Estimated cost">
+        <Coins size={11} />
+        <strong>${m.cost.toFixed(2)}</strong>
+      </span>,
+    );
+  }
+  if (m.cache) {
+    parts.push(
+      <span key="cache" className={`rex-chip-part cache${m.cache.warm ? ' ember' : ''}`} title="Prompt cache">
+        <Flame size={11} />
+        <strong>{m.cache.text}</strong>
+        {m.cache.warm && <span className="rex-chip-faint">cache</span>}
+      </span>,
+    );
+  }
+  if (m.compactions > 0) {
+    parts.push(
+      <span key="compact" className="rex-chip-part compactions" title="Compactions">
+        <RefreshCw size={11} />
+        <strong>{m.compactions}</strong>
+      </span>,
+    );
+  }
+  const tip = [m.tooltip, [m.model, m.tokensIn !== null ? `${compact(m.tokensIn)} in · ${compact(m.tokensOut ?? 0)} out` : ''].filter(Boolean).join(' · ')]
+    .filter(Boolean)
+    .join('\n');
+  return (
+    <span className="rex-chip" title={tip || undefined}>
+      {parts}
+    </span>
+  );
+}
+
+const LAUNCH_ACCESS = new Map<string, [LucideIcon, string]>([
+  ['workspace-write', [FolderPen, 'Workspace write access']],
+  ['read-only', [FolderLock, 'Read-only access']],
+  ['unix sockets', [Cable, 'Unix sockets enabled']],
+  ['ports', [Network, 'Listening on TCP ports enabled at launch']],
+]);
+
+/** The launch permissions badge, as `LaunchPermissions` draws it in a Live row's meter column. */
+export function LaunchPermissionsBadge({ mode }: { mode: string }) {
+  const full = `Permissions at launch · ${mode}`;
+  const [rights, review] = mode.split(' (', 1)[0].split(' · ');
+  const icons: [LucideIcon, string][] = rights
+    .split(' + ')
+    .map((part) => LAUNCH_ACCESS.get(part) ?? [ShieldQuestion, part]);
+  if (review === 'automatic approval review') icons.push([ShieldCheck, 'Automatic approval review']);
+  else if (review === 'operator review requested') icons.push([UserRound, 'Operator review requested']);
+  else if (review) icons.push([ShieldQuestion, review]);
+  const routine = mode.endsWith(
+    ", implementers always ask the operator). Codex's managed policy can override this",
+  );
+  if (
+    (review === 'operator review requested' && !routine) ||
+    mode.includes('unix sockets refused:') ||
+    mode.includes('auto-mode roots not used:')
+  ) {
+    icons.push([ShieldAlert, 'Launch restriction']);
+  }
+  return (
+    <span className="hs-permissions" role="img" aria-label={full} title={full}>
+      {icons.map(([Icon, hint], i) => (
+        <span key={i} className={Icon === ShieldAlert ? 'warning' : undefined} title={`${hint}\n${full}`}>
+          <Icon size={13} aria-hidden="true" />
+        </span>
+      ))}
+    </span>
+  );
+}
+
 /**
  * Mirrors `HostedRow` (`src/components/SessionRow.tsx`) using only exports available
- * in `@agent-mcr/host` v0 (`07c10783`), so updated plugin bundles run in the installed app without a host rebuild.
+ * in `@agent-mcr/host` v0, so updated plugin bundles run in the installed app without a host rebuild.
  */
 export function RexHostedRow({
   hosted: h,
@@ -289,6 +677,9 @@ export function RexHostedRow({
   const detail = hostedDetail(h);
   const refs = h.harness?.refs ?? [];
   const hint = programHint(h, now);
+  // Codex is the agent the host puts behind a sandbox launch guard; its row carries the permissions badge.
+  const profile = h.harness?.profile || h.meta.profile || '';
+  const mode = !h.exit && profile === 'codex' ? h.harness?.effectiveMode : undefined;
   return (
     <>
       <span className="hs-item-text">
@@ -298,11 +689,14 @@ export function RexHostedRow({
           {after}
         </strong>
         {under}
-        {!h.exit && h.harness?.effectiveMode && h.harness.profile === 'codex' && (
-          <small title={`Permissions at launch · ${h.harness.effectiveMode}`}>{h.harness.effectiveMode}</small>
+        {mode && (
+          <small className="hs-permission-detail" aria-hidden="true">
+            Permissions at launch · {mode}
+          </small>
         )}
         {detail && <small>{detail}</small>}
-        {needsYou(h) && <small className="hs-needs">{h.harness?.attention?.text}</small>}
+        {asksOperator(h) && h.harness?.attention && <small className="hs-needs">{h.harness.attention.text}</small>}
+        {noticeText(h) && <small className="hs-notice">{noticeText(h)}</small>}
         {!h.exit &&
           (h.waits ?? []).map((w) => (
             <small
@@ -360,6 +754,7 @@ export function RexHostedRow({
           <span className="hs-state-text">{mark.label}</span>
         </span>
         {session && <SessionFigures session={session} cache={!h.exit} />}
+        {mode && <LaunchPermissionsBadge mode={mode} />}
       </span>
     </>
   );

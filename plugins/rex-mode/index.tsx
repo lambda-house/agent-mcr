@@ -1,4 +1,4 @@
-import { useMemo, type ReactNode } from 'react';
+import { Fragment, useMemo, type ReactNode } from 'react';
 import { SettingsDialog, appearanceTab, shortcutsTab, usePlugins, type SettingsTab } from '@lambda-house/workbench';
 import {
   appMenu,
@@ -9,6 +9,7 @@ import {
   useTitleBar,
 } from '@agent-mcr/host';
 import SimpleWorkspace from './SimpleWorkspace';
+import '@ui-sdk/core/web.css';
 import './rex-mode.css';
 
 function RexModeShell({ children }: { children: ReactNode }) {
@@ -18,6 +19,14 @@ function RexModeShell({ children }: { children: ReactNode }) {
   const theme = useStore((s) => s.theme);
   const setTheme = useStore((s) => s.setTheme);
   const revision = usePlugins(pluginRegistry.workbench);
+
+  // The Workbench is replaced by the shell, so its overlays (the agents' document watcher, the
+  // reader's dialogs) are drawn here instead; they sit inside the providers below.
+  const overlays = useMemo(
+    () => pluginRegistry.workbench.items('workbench:overlay'),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [revision],
+  );
 
   const settingsTabs = useMemo<SettingsTab[]>(
     () => [
@@ -37,21 +46,26 @@ function RexModeShell({ children }: { children: ReactNode }) {
     <>
       <SimpleWorkspace titleBar={titleBar} />
       <SettingsDialog open={settingsOpen} onClose={() => setSettingsOpen(false)} tabs={settingsTabs} />
+      {overlays.map((overlay) => (
+        <Fragment key={overlay.id}>{overlay.render()}</Fragment>
+      ))}
     </>
   );
 }
 
 export const plugin = createPlugin({
   id: 'rex-mode',
-  name: 'Simple Mode (Rex)',
-  version: '1.0.0',
+  name: 'Spatial Grid Mode',
+  version: '1.1.0',
   description:
-    'Minimalist Rex-style workspace (sidebar + tabs + split terminals + Control Panel). Enable this plugin to use Simple Mode; disable it to return to the full Workbench UI.',
+    'See all your agents as cards on one grid, grouped by project: which ones work, what they do now and which need you. Open a card to use its terminal. While this is on, it takes the place of the usual window; turn it off to return to the full workspace.',
   defaultDisabled: true,
   setup(api) {
     api.registerAppWrapper({
       id: 'rex-mode',
-      order: 0,
+      // After the reader (10) and journal (20) providers: the shell replaces the Workbench window,
+      // and the host's Memory & Documents pane needs the reader's context above it.
+      order: 30,
       wrap: (children) => <RexModeShell>{children}</RexModeShell>,
     });
   },
