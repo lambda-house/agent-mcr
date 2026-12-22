@@ -1,0 +1,58 @@
+import { expect, it } from 'vitest';
+import type { RuntimePluginState } from '../plugins/runtime';
+import { cardState, folderErrors, pluginCards } from './pluginCards';
+import type { LinkBuildStatus, LinkSnapshot } from './pluginLinks';
+
+const link = (id: string, status: Partial<LinkBuildStatus> = {}, trusted = false): LinkSnapshot =>
+  ({ id, sourceDir: `/src/${id}`, buildCommand: 'make', buildCwd: '/src', trusted, status: { state: 'ok', output: '', ...status } });
+
+/** `files` and `approved` are digests; `runs` is the version this window has loaded */
+interface Plugin { files?: string; approved?: string; runs?: string; error?: string }
+const state = (plugins: Record<string, Plugin>): RuntimePluginState => {
+  const manifest = (id: string, version = '2') => ({ id, name: id, version, hostApi: '0', dev: true });
+  const all = Object.entries(plugins);
+  return {
+    dir: '/p',
+    known: new Map(all.filter(([, p]) => p.files).map(([id, p]) => [id, { manifest: manifest(id), digest: p.files!, approvedDigest: p.approved }])),
+    loaded: new Map(all.filter(([, p]) => p.runs).map(([id, p]) => [id, { manifest: manifest(id, p.runs), digest: p.approved! }])),
+    errors: new Map(all.filter(([, p]) => p.error).map(([id, p]) => [id, p.error!])),
+  };
+};
+const only = (plugin: Plugin, linked?: LinkSnapshot, { on = true, enabled = true } = {}) => {
+  const [card] = pluginCards(state({ demo: plugin }), linked ? [linked] : [], () => enabled, on);
+  return cardState(card, on);
+};
+
+it('makes one card of a plugin however many places know of it, with what needs the person first', () => {
+  const cards = pluginCards(
+    state({ alpha: { files: 'a', approved: 'a', runs: '2' }, zeta: { files: 'b2', approved: 'b1', runs: '1' }, broken: { error: 'missing index.js' } }),
+    [link('alpha'), link('zeta', { state: 'idle' }), link('new', { state: 'idle' })], () => true, true,
+  );
+  expect(cards.map((c) => c.id)).toEqual(['broken', 'zeta', 'alpha', 'new']);
+  expect(cards.map((c) => !!c.link)).toEqual([false, true, true, true]);
+});
+
+it.each<[string, ReturnType<typeof only>, string, string | undefined, string]>([
+  ['never approved', only({ files: 'a' }), 'Waiting for your approval', 'approve', 'does not run until you approve it'],
+  ['changed while it runs', only({ files: 'b', approved: 'a', runs: '1' }), 'Waiting for your approval', 'approve', 'Version 1 runs until you approve them'],
+  ['changed and not running', only({ files: 'b', approved: 'a' }), 'Waiting for your approval', 'approve', 'does not run until you approve them'],
+  ['files beside a trusted source', only({ files: 'b', approved: 'a', runs: '1' }, link('demo', {}, true)), 'Waiting for your approval', 'approve', 'not from a build of the trusted source'],
+  ['running', only({ files: 'a', approved: 'a', runs: '2' }), 'Running', undefined, 'full access'],
+  ['switched off', only({ files: 'a', approved: 'a', runs: '2' }, undefined, { enabled: false }), 'Switched off', undefined, 'Switch it on'],
+  ['no build yet', only({}, link('demo', { state: 'idle' })), 'No build yet', undefined, 'source is linked'],
+  ['building', only({ files: 'b', approved: 'a', runs: '1' }, link('demo', { state: 'building' })), 'Building…', undefined, 'Version 1 runs meanwhile'],
+  ['a failed build', only({ files: 'a', approved: 'a', runs: '2' }, link('demo', { state: 'error', error: 'Build failed (exit code 1)' })), 'Build failed', 'build', 'Build failed (exit code 1). Version 2 still runs.'],
+  ['a source that went', only({}, link('demo', { state: 'error', error: 'Source folder not found: /src/demo' })), 'Source folder problem', 'build', '/src/demo'],
+  ['a failed load', only({ files: 'a', approved: 'a', error: 'plugin setup failed: boom' }), 'Did not load', 'retry', 'Plugin setup failed: boom.'],
+  ['a crash', only({ files: 'a', approved: 'a', error: 'crashed while drawing: boom' }), 'Crashed', 'retry', 'goes on without it'],
+  ['the feature off', only({}, link('demo'), { on: false }), 'Not running', undefined, 'Runtime plugins are off'],
+])('says of %s what it is and what to do', (_, found, label, action, text) => {
+  expect([found.label, found.action]).toEqual([label, action]);
+  expect(found.text).toContain(text);
+});
+
+it('keeps errors of the folder and the approvals file apart from the plugins', () => {
+  const found = state({ 'ui-plugin-approvals.json': { error: 'cannot be read' }, demo: { error: 'no' } });
+  expect(folderErrors(found)).toEqual(['cannot be read']);
+  expect(pluginCards(found, [], () => true, true).map((c) => c.id)).toEqual(['demo']);
+});

@@ -22,6 +22,8 @@ export interface LinkBuildStatus {
 }
 
 export interface LinkSnapshot extends PluginLink {
+  /** The person trusts it: the service's builds of it run without a question. Only told here; a save cannot say it */
+  trusted?: boolean;
   status: LinkBuildStatus;
 }
 
