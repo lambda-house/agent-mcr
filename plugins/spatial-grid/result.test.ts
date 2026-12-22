@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { describe, expect, it } from 'vitest';
 import type { Hosted } from '@agent-mcr/host';
-import { advance, resultLines, resultOf } from './result';
+import { advance, readRecords, resultLines, resultOf } from './result';
 import { flattenActiveSessions } from './projects';
 
 const session = (harness: object, extra: object = {}): Hosted =>
@@ -20,6 +20,13 @@ describe('the lines a finished card shows', () => {
 });
 
 describe('a finished agent', () => {
+  it('drops a kept record of another shape instead of throwing', () => {
+    localStorage.setItem('spatial-grid.results', JSON.stringify({ a: null, b: { report: {} }, c: 'x', d: { seen: 'y' }, e: { seen: 3 } }));
+    expect(readRecords()).toEqual({ e: { seen: 3 } });
+    localStorage.setItem('spatial-grid.results', 'null');
+    expect(readRecords()).toEqual({});
+  });
+
   it('is done only with a done report, which is remembered once its mark is gone, until a new turn', () => {
     const reported = session({ state: 'idle', lastMessageAt: 30, lastMessage: 'Bye.', attention: done });
     let records = advance({}, [reported]);

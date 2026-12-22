@@ -92,10 +92,23 @@ export function resultOf(h: Hosted, record: ResultRecord = {}): Result | null {
   };
 }
 
-function read(): Record<string, ResultRecord> {
+const number = (v: unknown) => v === undefined || typeof v === 'number';
+
+/** What was kept, without the records of another shape: one of those would throw at every draw. */
+export function readRecords(): Record<string, ResultRecord> {
   try {
-    const value = JSON.parse(localStorage.getItem(KEY) ?? '{}');
-    return value && typeof value === 'object' ? value : {};
+    const value: unknown = JSON.parse(localStorage.getItem(KEY) ?? '{}');
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+    return Object.fromEntries(
+      Object.entries(value as Record<string, ResultRecord | null>).filter(
+        (e): e is [string, ResultRecord] =>
+          !!e[1] &&
+          typeof e[1] === 'object' &&
+          number(e[1].turn) &&
+          number(e[1].seen) &&
+          (e[1].report === undefined || (typeof e[1].report?.text === 'string' && typeof e[1].report.at === 'number')),
+      ),
+    );
   } catch {
     return {};
   }
@@ -103,7 +116,7 @@ function read(): Record<string, ResultRecord> {
 
 /** `open`: the sessions whose terminal is in front of the person, whose results are seen as they come. */
 export function useResults(sessions: Hosted[], open: string[]) {
-  const [stored, setStored] = useState(read);
+  const [stored, setStored] = useState(readRecords);
   const records = useMemo(() => advance(stored, sessions), [stored, sessions]);
   useEffect(() => {
     if (records === stored) return;
