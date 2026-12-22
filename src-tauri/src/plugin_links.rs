@@ -55,6 +55,12 @@ const SOURCE_WAIT: Duration = Duration::from_secs(2);
 /// edits are not watched. Longer: on a busy Mac FSEvents takes seconds to start
 /// a stream on a folder that answers at once.
 const WATCH_WAIT: Duration = Duration::from_secs(10);
+/// How often a folder is walked without an event: macOS can deliver one late or
+/// never. By time and size only, 0.1 ms for `rex-mode` and 160 ms for 18,000
+/// files (a debug build on an SSD, 22 Dec 2026).
+const WALK_INTERVAL: Duration = Duration::from_secs(10);
+/// A slow folder waits so many times as long as its walk took, if that is more.
+const WALK_REST: u32 = 50;
 /// The most files a source folder is compared by. In a larger one an event is
 /// taken for an edit, and an edit without an event is missed.
 const MAX_SOURCE_FILES: usize = if cfg!(test) { 200 } else { 20_000 };
@@ -1317,8 +1323,9 @@ impl SourceTree {
     }
 }
 
-/// Look through a source folder. May never return, as everything that touches it.
-fn walk_source(source: &str, plugins_dir: &Path) -> SourcePrint {
+/// Look through a source folder, with `contents` also into its files. May never
+/// return, as everything that touches it.
+fn walk_source(source: &str, plugins_dir: &Path, contents: bool) -> SourcePrint {
     #[cfg(test)]
     stall::pass(source, stall::Step::Walk);
     let raw = Path::new(source);
@@ -1343,7 +1350,7 @@ fn walk_source(source: &str, plugins_dir: &Path) -> SourcePrint {
             if meta.is_dir() {
                 folders.push(path);
             } else if let Ok(name) = path.strip_prefix(&root) {
-                let content = content_hash(&path, &meta, &mut bytes_left);
+                let content = contents.then(|| content_hash(&path, &meta, &mut bytes_left)).flatten();
                 files.insert(name.to_path_buf(), FileMark { size: meta.len(), modified: meta.modified().ok(), content });
             }
             if files.len() + folders.len() > MAX_SOURCE_FILES {
@@ -1400,6 +1407,8 @@ struct SourceWatch {
     /// When to walk the folder: something was seen to change in it, and is
     /// given `debounce` to come to rest. Until a walk that began later ended.
     look_at: Option<Instant>,
+    /// When to walk it though nothing was seen.
+    walk_at: Option<Instant>,
 }
 
 /// A check or a walk in flight. It outlives an unlink, so a folder that hangs holds one
@@ -1764,7 +1773,8 @@ impl SourceChecker {
 
     /// Have a source folder compared with what its last build started from;
     /// does not wait. One walk of a folder at a time, and one more after it.
-    fn request_walk(&self, state: &mut ManagerState, source: &str) {
+    /// Without `contents` it only finds whether a walk with them is due.
+    fn request_walk(&self, state: &mut ManagerState, source: &str, contents: bool) {
         if state.stopped {
             return;
         }
@@ -1773,14 +1783,19 @@ impl SourceChecker {
             return;
         }
         let (checker, name) = (self.clone(), source.to_owned());
-        if spawn_on_source(state, move || while checker.walk(&name) {}) {
+        if spawn_on_source(state, move || {
+            let mut contents = contents;
+            while checker.walk(&name, contents) {
+                contents = true;
+            }
+        }) {
             state.walks.insert(source.to_owned(), SourceCheck { started: Instant::now(), again: false });
         }
     }
 
     /// Returns whether to walk once more.
-    fn walk(&self, source: &str) -> bool {
-        self.look(source);
+    fn walk(&self, source: &str, contents: bool) -> bool {
+        self.look(source, contents);
         let mut state = lock_or_recover(&self.state.0);
         let stopped = state.stopped;
         let again = state.walks.get_mut(source).is_some_and(|walk| {
@@ -1794,14 +1809,16 @@ impl SourceChecker {
         again
     }
 
-    fn look(&self, source: &str) {
+    fn look(&self, source: &str, contents: bool) {
         let started = Instant::now();
-        let print = walk_source(source, &self.plugins_dir);
+        let print = walk_source(source, &self.plugins_dir, contents);
         let (lock, cvar) = &*self.state;
         let mut guard = lock_or_recover(lock);
         let state = &mut *guard;
         let Some(current) = state.sources.get_mut(source) else { return };
-        let rested = current.look_at.is_some_and(|at| at <= started);
+        let next = WALK_INTERVAL.max(started.elapsed() * WALK_REST);
+        current.walk_at = Some(Instant::now() + next);
+        let rested = contents && current.look_at.is_some_and(|at| at <= started);
         let mut look_again = false;
         for (id, rt) in state.entries.iter_mut().filter(|(_, rt)| rt.link.source_dir == source) {
             // A build in progress may be writing there: its end asks for a walk
@@ -1811,6 +1828,10 @@ impl SourceChecker {
             }
             if started < rt.looked_from {
                 look_again = true;
+                continue;
+            }
+            if !contents {
+                look_again |= matches!((&rt.base, &print), (Some(Some(base)), Some(now)) if !now.changes(base, false).is_empty());
                 continue;
             }
             rt.looked_from = started;
@@ -1838,6 +1859,8 @@ impl SourceChecker {
                 (Some(check), Some(current)) if !state.stopped => {
                     current.checked_from = Some(check.started);
                     let mut unseen = false;
+                    // Not where only events count
+                    let mut comparable = false;
                     for (id, rt) in state.entries.iter_mut().filter(|(_, rt)| rt.link.source_dir == source) {
                         // Older than the link: a folder made just before "Link &
                         // build" would be called missing, and the build dropped.
@@ -1861,6 +1884,7 @@ impl SourceChecker {
                             }
                         } else {
                             unseen |= rt.base.is_none();
+                            comparable |= matches!(rt.base, Some(Some(_)));
                             if std::mem::replace(&mut rt.missing, false) {
                                 clear_source_error(&mut rt.status);
                                 // It may come back as another
@@ -1879,15 +1903,18 @@ impl SourceChecker {
                             // Before anything is watched: what changes from
                             // here on differs from it, with or without an event
                             if facts.exists {
-                                checker.look(&name);
+                                checker.look(&name, true);
                             }
                             let registration = checker.register(&name, &facts);
                             checker.publish_watch(&name, facts, registration);
                         }) {
                             state.registering.insert(source.to_owned(), Instant::now());
                         }
-                    } else if unseen && !state.registering.contains_key(source) {
-                        self.request_walk(state, source);
+                    } else if !state.registering.contains_key(source) {
+                        let overdue = comparable && current.walk_at.is_some_and(|at| at <= Instant::now());
+                        if unseen || (overdue && !state.walks.contains_key(source)) {
+                            self.request_walk(state, source, unseen);
+                        }
                     }
                     again
                 }
@@ -1933,7 +1960,7 @@ impl SourceChecker {
                 // The folder may have changed since the check this came from,
                 // and its files before the watcher was there
                 self.request_source(state, source.to_owned());
-                self.request_walk(state, source);
+                self.request_walk(state, source, true);
             }
             _ => _retired = new.watcher,
         }
@@ -2271,7 +2298,7 @@ fn spawn_dispatcher(checker: SourceChecker, runner: Arc<dyn BuildRunner>) -> Joi
                         .map(|(source, _)| source.clone())
                         .collect();
                     for source in rested {
-                        checker.request_walk(&mut state, &source);
+                        checker.request_walk(&mut state, &source, true);
                     }
                     let next_look = state.sources.values().filter_map(|s| s.look_at).filter(|at| *at > now).min();
 
@@ -2355,7 +2382,7 @@ fn spawn_dispatcher(checker: SourceChecker, runner: Arc<dyn BuildRunner>) -> Joi
                     let (lock, cvar) = &*checker.state;
                     // Right before the build: a later change is one it may not have read
                     cancel.prepare();
-                    let base = walk_source(&link.source_dir, &checker.plugins_dir);
+                    let base = walk_source(&link.source_dir, &checker.plugins_dir, true);
                     {
                         let mut state = lock_or_recover(lock);
                         let rt = state.entries.get_mut(&id).filter(|rt| rt.generation == generation);
@@ -2392,7 +2419,7 @@ fn spawn_dispatcher(checker: SourceChecker, runner: Arc<dyn BuildRunner>) -> Joi
                                 watch_pending: false,
                             };
                             // Edits made during the build, or its own output?
-                            checker.request_walk(&mut state, &link.source_dir);
+                            checker.request_walk(&mut state, &link.source_dir, true);
                         }
                     }
                     cvar.notify_all();
@@ -4061,6 +4088,34 @@ mod tests {
         assert_eq!(runner.runs("local"), 1);
     }
 
+    #[test]
+    fn an_edit_without_any_event_is_built_by_the_periodic_walk() {
+        let runner = Arc::new(CountingRunner::default());
+        let mut local = Unwatched::open(runner.clone(), |source| fs::write(source.join("index.ts"), "v1").unwrap());
+        local.stall = None;
+        let source = local.source.display().to_string();
+        wait_source_watched(&local.mgr, &source);
+        assert!(local.at_rest());
+        let walk = || {
+            {
+                let mut state = lock_or_recover(&local.mgr.state.0);
+                // No event from here on
+                state.sources.get_mut(&source).unwrap().watcher.take()
+            };
+            lock_or_recover(&local.mgr.state.0).sources.get_mut(&source).unwrap().walk_at = Some(Instant::now());
+            assert!(wait_until(Duration::from_secs(10), || {
+                snapshot_of(&local.mgr);
+                lock_or_recover(&local.mgr.state.0).sources[&source].walk_at.is_some_and(|at| at > Instant::now())
+            }));
+            assert!(local.at_rest());
+            runner.runs("local")
+        };
+        assert_eq!(walk(), 0);
+        fs::write(local.source.join("index.ts"), "edited").unwrap();
+        assert_eq!(walk(), 1);
+        assert_eq!(walk(), 1);
+    }
+
     /// Runs `work` with the source folder and the number of the build.
     struct WorkRunner<F>(F, AtomicUsize);
 
@@ -4140,7 +4195,7 @@ mod tests {
                 fs::write(source.join(format!("{n}.ts")), "v1").unwrap();
             }
         });
-        assert!(walk_source(&local.source.display().to_string(), &plugins_dir(&local.cfg)).is_none());
+        assert!(walk_source(&local.source.display().to_string(), &plugins_dir(&local.cfg), true).is_none());
         assert!(local.at_rest());
         assert_eq!(runner.runs("local"), 0);
         for runs in [1, 2] {
@@ -4168,7 +4223,7 @@ mod tests {
         // SAFETY: `pipe` is a valid C string.
         assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
         let name = source.display().to_string();
-        let print = stall::returns("walk", move || walk_source(&name, &plugins_dir(&cfg))).unwrap();
+        let print = stall::returns("walk", move || walk_source(&name, &plugins_dir(&cfg), true)).unwrap();
         let files: Vec<&str> = print.files.keys().filter_map(|f| f.to_str()).collect();
         assert_eq!(files, ["link", "loop", "pipe", "src/deep/a.ts"]);
     }
