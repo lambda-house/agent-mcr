@@ -40,6 +40,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub(crate) const FILE: &str = "plugin-links.json";
 const MAX_FILE: u64 = 256 * 1024;
 const MAX_LINKS: usize = 32;
+/// The most threads in source folders at a time: a check, a walk and a
+/// registration for each link. One in a folder that never answers outlives its
+/// link, so linking such folders one after another would add up.
+const MAX_SOURCE_THREADS: usize = 3 * MAX_LINKS;
+const TOO_MANY_THREADS: &str = "Too many plugin source folders are not answering, linked now or before: edits are not watched until they answer or the background service restarts";
 const MAX_PATH: usize = 1024;
 const MAX_COMMAND: usize = 1024;
 pub(crate) const MAX_OUTPUT_LINES: usize = 40;
@@ -1791,6 +1796,9 @@ impl SourceChecker {
             }
         }) {
             state.walks.insert(source.to_owned(), SourceCheck { started: Instant::now(), again: false });
+        } else if let Some(current) = state.sources.get_mut(source) {
+            // The dispatcher asks again
+            current.look_at.get_or_insert_with(Instant::now);
         }
     }
 
@@ -2103,8 +2111,15 @@ impl SourceEvents {
 
 /// Run `work`, which may never end, on a thread of its own.
 fn spawn_on_source(state: &mut ManagerState, work: impl FnOnce() + Send + 'static) -> bool {
+    if state.checks.len() + state.walks.len() + state.registering.len() >= MAX_SOURCE_THREADS {
+        state.watcher_error = Some(TOO_MANY_THREADS.into());
+        return false;
+    }
     match thread::Builder::new().spawn(work) {
-        Ok(_) => true,
+        Ok(_) => {
+            state.watcher_error.take_if(|err| err == TOO_MANY_THREADS);
+            true
+        }
         Err(err) => {
             state.watcher_error = Some(format!("Cannot check plugin source folders: {err}"));
             false
@@ -4335,6 +4350,38 @@ mod tests {
             state.sources[&source].watched.as_ref().is_some_and(|facts| !facts.exists) && state.registering.is_empty()
         }));
         not_found();
+    }
+
+    #[test]
+    fn folders_that_never_answer_take_a_bounded_number_of_threads() {
+        let (_tmp, cfg, links) = linked(&["local"]);
+        let (mgr, runner) = open_counting(&cfg);
+        wait_watched(&mgr);
+        let save = |links: Vec<PluginLink>| {
+            let mgr = Arc::clone(&mgr);
+            stall::returns("save", move || mgr.save_links(links, Some("local"))).unwrap()
+        };
+        stall::returns("save", { let mgr = Arc::clone(&mgr); move || mgr.save_links(Vec::new(), None) }).unwrap();
+        assert!(wait_until(Duration::from_secs(10), || {
+            let state = lock_or_recover(&mgr.state.0);
+            state.checks.is_empty() && state.walks.is_empty() && state.registering.is_empty()
+        }));
+        // Unlinked long ago, and their checks still hang
+        for n in 0..MAX_SOURCE_THREADS {
+            let hung = SourceCheck { started: Instant::now(), again: false };
+            lock_or_recover(&mgr.state.0).checks.insert(format!("/gone/{n}"), hung);
+        }
+        let refused = save(links.clone());
+        assert_eq!(refused.error.as_deref(), Some(TOO_MANY_THREADS));
+        assert!(refused.links[0].status.watch_pending);
+        assert_eq!(lock_or_recover(&mgr.state.0).checks.len(), MAX_SOURCE_THREADS);
+        assert_eq!(runner.runs("local"), 0);
+
+        // They answer: the link is checked, watched and built, and the error goes
+        lock_or_recover(&mgr.state.0).checks.clear();
+        assert!(wait_until(Duration::from_secs(10), || runner.runs("local") == 1));
+        wait_watched(&mgr);
+        assert_eq!(snapshot_of(&mgr).error, None);
     }
 
     #[test]
