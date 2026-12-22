@@ -3,6 +3,7 @@ import type { Hosted } from '@agent-mcr/host';
 import {
   GRID,
   PAN_KEEP,
+  PORT_INSET,
   clampPan,
   findFreeCell,
   gridToPx,
@@ -87,6 +88,60 @@ describe('grid geometry', () => {
       obstacles,
     );
     expect(routes['s>x'].start).not.toEqual(routes['s>y'].start);
+  });
+
+  const link = (from: string, to: string) => ({ id: `${from}>${to}`, from, to });
+  const lay = (obstacles: Obstacle[]) => Object.fromEntries(obstacles.map((o) => [o.id, gridToPx(o)]));
+  const through = (points: Array<{ x: number; y: number }>, r: PxRect) =>
+    points.slice(1).some((q, i) => {
+      const p = points[i];
+      return Array.from({ length: 40 }, (_, k) => (k + 0.5) / 40).some((t) => inside({ x: p.x + (q.x - p.x) * t, y: p.y + (q.y - p.y) * t }, r));
+    });
+
+  it('draws a straight line at the closest points where the cards overlap along a side', () => {
+    // A tall card and a compact one beside its lower end: not middle to middle
+    const obstacles = [card('a', 0, 0, 3, 4), card('b', 5, 3, 3, 1)];
+    const rects = lay(obstacles);
+    const r = routeEdges([link('a', 'b')], rects, obstacles)['a>b'];
+    expect(r.points).toHaveLength(2);
+    expect(r.start.x).toBe(rects.a.left + rects.a.width);
+    expect(r.end.x).toBe(rects.b.left);
+    expect(r.start.y).toBe(rects.b.top + rects.b.height / 2);
+
+    // A wide card over a narrow one near its end: top to bottom, straight down
+    const wide = [card('w', 0, 0, 8, 1), card('n', 6, 3, 2, 1)];
+    const down = routeEdges([link('w', 'n')], lay(wide), wide)['w>n'];
+    expect(down.points).toHaveLength(2);
+    expect(down.start.x).toBe(lay(wide).n.left + lay(wide).n.width / 2);
+  });
+
+  it('leaves a diagonal neighbour from the point nearest to it, clear of the rounded corner', () => {
+    const obstacles = [card('a', 0, 0), card('b', 6, 3)];
+    const rects = lay(obstacles);
+    const r = routeEdges([link('a', 'b')], rects, obstacles)['a>b'];
+    expect(r.start).toEqual({ x: rects.a.left + rects.a.width, y: rects.a.top + rects.a.height - PORT_INSET });
+    expect(r.end).toEqual({ x: rects.b.left, y: rects.b.top + PORT_INSET });
+  });
+
+  it('keeps six executors apart on their supervisor, in their order and through no card', () => {
+    const at = [[0, 4], [3, 4], [6, 4], [0, 7], [3, 7], [6, 7]];
+    const obstacles = [card('s', 3, 0), ...at.map(([c, row], i) => card(`e${i}`, c, row))];
+    const rects = lay(obstacles);
+    const routes = routeEdges(at.map((_, i) => link('s', `e${i}`)), rects, obstacles);
+    const starts = at.map((_, i) => routes[`s>e${i}`].start);
+    expect(new Set(starts.map((p) => `${p.x},${p.y}`)).size).toBe(6);
+    expect(Math.max(starts[0].x, starts[3].x)).toBeLessThan(Math.min(starts[2].x, starts[5].x));
+    for (const [i] of at.entries()) {
+      for (const o of obstacles) expect(through(routes[`s>e${i}`].points, rects[o.id]), `e${i} through ${o.id}`).toBe(false);
+    }
+  });
+
+  it('links a folded project tile and a compact card through no card', () => {
+    const obstacles = [card('proj:/p', 0, 0, 4, 1), card('wall', 0, 2, 4, 1), card('c', 1, 4, 3, 1)];
+    const rects = lay(obstacles);
+    const r = routeEdges([link('proj:/p', 'c')], rects, obstacles)['proj:/p>c'];
+    expect(through(r.points, rects.wall)).toBe(false);
+    expect(r.start.y).toBe(rects['proj:/p'].top + rects['proj:/p'].height);
   });
 });
 
