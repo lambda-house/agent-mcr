@@ -45,5 +45,6 @@ Each plugin folder `<plugins>/<id>/` (`id`: 1–64 chars `[a-z0-9][a-z0-9_-]*`) 
 
 - **Config (`src-tauri/src/plugin_links.rs`)**: `plugin-links.json` in `<config_dir>`; app-only (`plugin_links` / `plugin_links_rebuild`), never exposed to MCP/agent tools.
 - **Service**: `PluginLinkManager` runs in `--harness` and keeps it alive while links exist only with background consent. Builds run in a process group/job killed on exit, timeout, unlink, edit, or `Drop`.
-- **A source folder may never answer** (a share that went away), and the service must still start, serve and stop. Each folder has its own check and watcher outside the state lock. An answer on `harness.sock` therefore does not mean that edits are watched. Status warns after 2 s for a folder and 10 s for a watcher. Builds wait only for the folder. Early edits can be missed. macOS also replays older events: one naming the folder itself builds only if the folder was replaced.
-- **Limits**: a hung check keeps its thread until the share answers; a stalled build folder can block that link even after relinking until service restart.
+- **A source folder may never answer** (a share that went away), and the service must still start, serve and stop. Each folder has its own check, walk and watcher outside the state lock. An answer on `harness.sock` does not mean that edits are watched: status says when they are not, and warns after 2 s for a folder, 10 s for a watcher. Builds wait only for the folder.
+- **An event is no edit**: macOS replays old ones. It asks for a walk; a build is due when files differ from what the last build found. After a build only contents count.
+- **Limits**: what hangs keeps its thread until the share answers. Above 20,000 files only events count.

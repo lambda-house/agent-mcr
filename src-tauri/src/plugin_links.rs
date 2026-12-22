@@ -5,8 +5,10 @@
 //!   to MCP/agent tools). Each link stores `{ id, sourceDir, buildCommand,
 //!   buildCwd }`.
 //! - **Watch & build.** The `--harness` service owns the recursive `notify`
-//!   watcher (300 ms debounce per plugin id), ignoring `node_modules`, `dist`,
-//!   `.git`, temp files, and the output `plugins/` directory. Builds run in the
+//!   watcher (300 ms debounce per source folder), ignoring `node_modules`, `dist`,
+//!   `.git`, temp files, the output `plugins/` directory and the app's own state.
+//!   An event asks for a walk of the folder, and a build starts when the folder
+//!   differs from what the last build found. Builds run in the
 //!   operator's login-shell environment with `MCR_PLUGINS_DIR` pointing at
 //!   `<config_dir>/plugins`. At most one build runs per plugin at a time, and
 //!   edits during an active build queue at most one follow-up build.
@@ -16,8 +18,9 @@
 //!   Deleted or moved source folders are reported as errors and reattached
 //!   automatically when recreated.
 //! - **A source folder may never answer** (a network share that went away).
-//!   Each folder has its own check and watcher registration off the service
-//!   startup path. A stalled build directory can still hold up its own build.
+//!   Each folder has its own check, walk and watcher registration off the
+//!   service startup path. A build that hangs before it ran anything is let go
+//!   of when it is cancelled, and never runs.
 
 use crate::inference::Unreadable;
 use crate::ui_plugins::{is_valid_plugin_id, plugins_dir};
@@ -1719,8 +1722,11 @@ impl PluginLinkManager {
     }
 }
 
-/// Run source checks and watcher registration on dedicated threads.
-/// A call on a disconnected share may never return.
+/// Only threads of their own touch a source folder: per folder one for its
+/// check, one for the registration of its watcher and one for its walk, and per
+/// build one, which walks it too and starts the command. A call on a
+/// disconnected share may never return, so nothing waits for these threads
+/// without a limit, and none holds the state while it touches a folder.
 #[derive(Clone)]
 struct SourceChecker {
     state: SharedState,
