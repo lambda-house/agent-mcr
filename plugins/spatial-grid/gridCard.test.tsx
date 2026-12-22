@@ -143,6 +143,14 @@ describe('what a grid card says its agent does now', () => {
     expect(host.querySelector('.sg-branch-row [role="img"]')?.getAttribute('aria-label')).toBe('2 running shells: 1 active, 1 quiet');
   });
 
+  it('gives a short and a full card the same header', () => {
+    const head = () => host.querySelector('.sg-card-head')!.innerHTML.replace(/(Expand|Minimize) card|lucide-(maximize|minimize)-2|<path[^>]*><\/path>/g, '');
+    draw({}, {}, { executors: 2, supervisorName: 'Lead', onResize: () => {} });
+    const full = head();
+    draw({}, {}, { executors: 2, supervisorName: 'Lead', onResize: () => {}, compact: true });
+    expect(head()).toBe(full);
+  });
+
   it('has one line on a short card: the status, else the latest action, with small counts', () => {
     const running = { shells: [shell(1, 'a'), shell(2, 'b')], subagents: [sub('1', 'Map')] };
     draw({ status: 'Reading plugin_links.rs' }, running, { compact: true, actions: ACTIONS });

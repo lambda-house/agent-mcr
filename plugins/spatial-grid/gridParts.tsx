@@ -392,6 +392,24 @@ export interface GridCardProps {
   onResize?: (id: string) => void;
 }
 
+/**
+ * A card's header, the same short or full and for a terminal: nothing in it moves when a card is
+ * minimized or expanded.
+ */
+function CardHeader({ profile, label, before, after, badge }: { profile: string; label: string; before?: React.ReactNode; after?: React.ReactNode; badge: React.ReactNode }) {
+  return (
+    <span className="sg-card-head">
+      {before}
+      <AgentMark profile={profile} />
+      <strong className="sg-grid-name" title={label}>
+        {label}
+      </strong>
+      {after}
+      {badge}
+    </span>
+  );
+}
+
 /** What the result card on hover shows: the last turn's words, or a long status; nothing while it asks or works. */
 export function peekText(h: Hosted, now: number): string {
   if (asksOperator(h) || hostedState(h) === 'working') return '';
@@ -510,6 +528,9 @@ export function GridCard({
       </span>
     ) : undefined;
 
+  const profile = h.harness?.profile || h.meta.profile || '';
+  const head = <CardHeader profile={terminal ? 'shell' : profile} label={s.label} before={before} after={after} badge={badge} />;
+
   return (
     <div
       className={classes}
@@ -529,11 +550,7 @@ export function GridCard({
     >
       {terminal && !compact ? (
         <div ref={innerRef} className="sg-grid-card-inner sg-term">
-          <span className="sg-term-top">
-            <AgentMark profile="shell" size={12} />
-            <strong className="sg-grid-name">{s.label}</strong>
-            {badge}
-          </span>
+          {head}
           <span ref={growRef} className="sg-grid-lead">
             <span ref={leadRef} className="sg-grid-lead-text sg-term-screen">
               <span aria-hidden="true">$ </span>
@@ -549,13 +566,7 @@ export function GridCard({
         </div>
       ) : compact ? (
         <div className="sg-grid-compact">
-          <span className="sg-grid-compact-top">
-            {before}
-            <AgentMark profile={h.harness?.profile || h.meta.profile || ''} size={12} />
-            <strong className="sg-grid-name">{s.label}</strong>
-            {after}
-            {badge}
-          </span>
+          {head}
           <span className="sg-grid-compact-row">
             <span
               className={`sg-grid-compact-line${lead && !terminal ? '' : ' mono'}${asks ? ' asks' : working && said ? ' status' : ''}`}
@@ -574,15 +585,10 @@ export function GridCard({
         </div>
       ) : (
         <div ref={innerRef} className="sg-grid-card-inner">
+          {head}
           <div className="sg-agent-card-item">
             <GridHostedRow
               hosted={h}
-              label={s.label}
-              session={undefined}
-              summary={null}
-              before={before}
-              after={after}
-              badge={badge}
               under={
                 <>
                 {/* A result has its button for the whole; anything else cut here has it in the tooltip */}

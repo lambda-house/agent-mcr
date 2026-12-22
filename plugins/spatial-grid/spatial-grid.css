@@ -1298,22 +1298,36 @@
 .sg-grid-compact {
   flex: 0 0 100%;
   min-width: 0;
-  box-sizing: border-box;
-  padding: 0 10px;
   display: flex;
   flex-direction: column;
-  gap: 2px;
 }
 
-.sg-grid-compact-top {
+.sg-grid-compact-row,
+.sg-grid-compact-foot {
+  padding: 0 8px 0 9px;
+}
+
+/* One header for every card, short or full: the same place to the pixel in both */
+.sg-card-head {
   display: flex;
-  align-items: center;
-  gap: 5px;
+  flex: none;
+  align-items: flex-start;
   min-width: 0;
+  padding: 2px 8px 0 9px;
 }
 
-.sg-grid-compact-top > svg {
+.sg-card-head > .hs-rel.executor {
+  margin-top: 3px;
+}
+
+.sg-card-head > svg {
   flex: none;
+  margin: 1px 6px 0 0;
+}
+
+.sg-card-head > .hs-rel.supervisor {
+  flex: none;
+  margin-top: 1px;
 }
 
 .sg-grid-name {
@@ -1322,11 +1336,14 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-weight: 600;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 18px;
 }
 
-.sg-grid-compact-top .sg-badge-slot {
+.sg-card-head > .sg-badge-slot {
   margin-left: auto;
+  padding-left: 8px;
 }
 
 /* One line of what it does now: its question, its status, its latest action when it set none, or its result */
@@ -1919,12 +1936,10 @@
 .sg-grid-card-inner > .sg-agent-card-item {
   flex: 1 1 auto;
   min-height: 0;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  grid-template-rows: auto minmax(1.4em, 1fr);
-  grid-auto-rows: max-content;
+  flex-direction: column;
   align-items: stretch;
-  gap: 0 8px;
+  gap: 0;
+  padding-top: 0;
   overflow: hidden;
 }
 
@@ -1932,12 +1947,8 @@
   display: contents;
 }
 
-.sg-grid-card-inner > .sg-agent-card-item > .hs-item-text > :not(strong) {
-  grid-column: 1 / -1;
-}
-
 .sg-grid-card-inner > .sg-agent-card-item > .hs-meters {
-  grid-area: 1 / 2;
+  align-self: flex-end;
 }
 
 .sg-grid-card-inner > :not(.sg-agent-card-item) {
@@ -2057,7 +2068,7 @@ ul.sg-grid-actions li {
   padding: 0 0 0 8px;
 }
 
-.sg-grid-card ul.hs-subs li {
+.sg-grid .sg-grid-card ul.hs-subs li {
   align-items: center;
 }
 
@@ -2664,22 +2675,6 @@ ul.sg-grid-actions li {
 }
 
 /* A terminal's card is an agent's: the prompt icon, the monospace lines and the word tell it apart */
-.sg-term-top {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
-  padding: 2px 8px 0 9px;
-}
-
-.sg-term-top > svg {
-  flex: none;
-}
-
-.sg-term-top .sg-badge-slot {
-  margin-left: auto;
-}
-
 .sg-term .sg-grid-lead {
   padding: 0 9px;
 }
@@ -2848,24 +2843,22 @@ ul.sg-grid-actions li {
 /* A short card is one row high: 4px under its header and 8px under its last line, as much as stands
    above the first. The room comes from the line heights and gaps inside, not from the text */
 .sg-grid .sg-grid-card.compact {
-  padding: 4px 0 0;
-}
-
-.sg-grid-compact {
-  gap: 3px;
+  padding: 5px 0 0;
 }
 
 .sg-grid-compact-row {
   height: 15px;
+  margin-top: 4px;
 }
 
 .sg-grid-compact-foot {
   height: 14px;
+  margin-top: 3px;
 }
 
 /* The resize corner keeps clear of the button that ends the last line */
 .sg-grid-card.compact > .sg-grid-resize {
-  width: 10px;
+  width: 8px;
 }
 
 .sg-grid-compact-line {

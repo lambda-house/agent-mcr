@@ -241,11 +241,11 @@ describe('grid model', () => {
   });
 
   it('sizes a full card to whole rows of its content, up to a maximum', () => {
-    // One row holds 68px: 57px of content plus 11px of border and padding
+    // One row holds 72px: 61px of content plus 11px of border and padding
     // A full card never drops to one row, the short card's height
     expect(fitRows(10, 11, GRID.PITCH_Y, GRID.GAP)).toBe(2);
     expect(fitRows(57, 11, GRID.PITCH_Y, GRID.GAP)).toBe(2);
-    expect(fitRows(58 + GRID.PITCH_Y, 11, GRID.PITCH_Y, GRID.GAP)).toBe(3);
+    expect(fitRows(62 + GRID.PITCH_Y, 11, GRID.PITCH_Y, GRID.GAP)).toBe(3);
     expect(fitRows(2000, 11, GRID.PITCH_Y, GRID.GAP)).toBe(MAX_CARD_ROWS);
     // A working card only grows; a stopped one fits its content again
     expect(settleRows(2, 3, true)).toBe(3);

@@ -8,10 +8,10 @@
 
 export const GRID = {
   CELL_W: 108,
-  CELL_H: 68,
+  CELL_H: 72,
   GAP: 18,
   PITCH_X: 126,
-  PITCH_Y: 86,
+  PITCH_Y: 90,
   PAD: 24,
   TOP: 44,
 } as const;

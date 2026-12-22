@@ -1,7 +1,6 @@
 import type { ReactNode } from 'react';
 import {
   Cable,
-  Check,
   Coins,
   Flame,
   FolderLock,
@@ -21,7 +20,7 @@ import {
 } from 'lucide-react';
 import { formatAge } from '@lambda-house/ui';
 import { cacheState, compact, contextWindow, type Session } from '@lambda-house/journal';
-import { AgentMark, STATE_LABEL, hostedState, runningFor, subagentActive, type Hosted } from '@agent-mcr/host';
+import { STATE_LABEL, hostedState, runningFor, subagentActive, type Hosted } from '@agent-mcr/host';
 
 type HostedShell = NonNullable<Hosted['shells']>[number];
 type HostedSubagent = NonNullable<Hosted['subagents']>[number];
@@ -648,31 +647,8 @@ export function LaunchPermissionsBadge({ mode }: { mode: string }) {
  * Mirrors `HostedRow` (`src/components/SessionRow.tsx`) using only exports available
  * in `@agent-mcr/host` v0, so updated plugin bundles run in the installed app without a host rebuild.
  */
-export function GridHostedRow({
-  hosted: h,
-  label,
-  tooltip = label,
-  session,
-  summary,
-  before,
-  after,
-  under,
-  badge,
-}: {
-  hosted: Hosted;
-  label: string;
-  tooltip?: string;
-  session?: Session;
-  summary?: { lead: string; text: string; full: string } | null;
-  before?: ReactNode;
-  after?: ReactNode;
-  under?: ReactNode;
-  /** Stands where the state badge does (a card's badge and buttons) */
-  badge?: ReactNode;
-}) {
+export function GridHostedRow({ hosted: h, under }: { hosted: Hosted; under?: ReactNode }) {
   const now = Date.now();
-  const state = hostedState(h);
-  const mark = stateMark(h, now);
   const detail = hostedDetail(h);
   const refs = h.harness?.refs ?? [];
   const hint = programHint(h, now);
@@ -681,12 +657,13 @@ export function GridHostedRow({
   const mode = !h.exit && profile === 'codex' ? h.harness?.effectiveMode : undefined;
   return (
     <>
+      {/* The Codex sandbox's permissions, under the header */}
+      {mode && (
+        <span className="hs-meters">
+          <LaunchPermissionsBadge mode={mode} />
+        </span>
+      )}
       <span className="hs-item-text">
-        <strong title={tooltip}>
-          {before}
-          <AgentMark profile={h.harness?.profile || h.meta.profile || ''} /> {label}
-          {after}
-        </strong>
         {under}
         {mode && (
           <small className="hs-permission-detail" aria-hidden="true">
@@ -718,11 +695,6 @@ export function GridHostedRow({
             on {refs.join(', ')}
           </small>
         )}
-        {summary?.text && (
-          <small className="hs-status" title={summary.full || undefined}>
-            {summary.text}
-          </small>
-        )}
         {hint && (
           <small className={`hs-program${hint.disagrees ? ' disagrees' : ''}`} title={hint.full}>
             <span className="hs-program-lead">{hint.lead}</span>
@@ -742,20 +714,6 @@ export function GridHostedRow({
             <span className="hs-program-text">{hint.text}</span>
           </small>
         )}
-      </span>
-      <span className="hs-meters">
-        {badge ?? (
-          <span className={`hs-state ${mark.kind}`}>
-            {mark.kind === 'done' ? (
-              <Check size={10} strokeWidth={3} aria-label={STATE_LABEL[state]} />
-            ) : (
-              <span className={`hs-dot ${state}`} aria-label={STATE_LABEL[state]} />
-            )}
-            <span className="hs-state-text">{mark.label}</span>
-          </span>
-        )}
-        {session && <SessionFigures session={session} cache={!h.exit} />}
-        {mode && <LaunchPermissionsBadge mode={mode} />}
       </span>
     </>
   );

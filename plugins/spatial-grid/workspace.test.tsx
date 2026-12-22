@@ -1484,7 +1484,7 @@ describe('Spatial Grid Mode plugin', () => {
     const card = gridCards().find((c) => c.getAttribute('data-session-id') === 'sess-1')!;
     expect(card.textContent).toContain('Fix auth');
     expect(card.querySelector('.sg-agent-card-item .hs-item-text')).not.toBeNull();
-    expect(card.querySelector('.sg-agent-card-item .hs-meters .hs-state')).not.toBeNull();
+    expect(card.querySelector('.sg-card-head .hs-state')).not.toBeNull();
     expect(card.querySelector('.sg-branch-row .sg-branch-tag')?.textContent).toBe('feature-x');
 
     await act(async () => card.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
