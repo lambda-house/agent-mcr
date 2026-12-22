@@ -168,6 +168,35 @@ describe('PluginLinksSection', () => {
     expect(host.textContent).toContain('Building…');
   });
 
+  it('says that edits are not watched yet, not as an error, until they are', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const link = (status: PluginLinksSnapshot['links'][number]['status']): PluginLinksSnapshot => ({
+      links: [{ id: 'rex-mode', sourceDir: '/repo/rex', buildCommand: 'npm run build', buildCwd: '/repo', status }],
+    });
+    const api = makeApi(link({ state: 'idle', output: '', watchPending: true }));
+    const poll = () => act(async () => {
+      await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS);
+    });
+
+    await act(async () => root.render(<PluginLinksSection api={api} />));
+    await flush();
+    expect(host.textContent).toContain('Starting…');
+    expect(host.textContent).toContain('Edits are not watched yet');
+    expect(host.textContent).not.toContain('Watching');
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+
+    // Beside the result of a build that ended meanwhile
+    api.current = link({ state: 'ok', output: '', watchPending: true });
+    await poll();
+    expect(host.textContent).toContain('OK');
+    expect(host.textContent).toContain('Edits are not watched yet');
+
+    api.current = link({ state: 'idle', output: '' });
+    await poll();
+    expect(host.textContent).toContain('Watching');
+    expect(host.textContent).not.toContain('Edits are not watched yet');
+  });
+
   it('supports inline editing, Rebuild now, Unlink, and polling without wiping edit draft', async () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
     const api = makeApi({

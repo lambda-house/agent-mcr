@@ -102,6 +102,10 @@ pub struct LinkBuildStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub output: String,
+    /// The watcher is still being registered. No error: that takes seconds on
+    /// a busy Mac, and what is edited meanwhile is built after it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub watch_pending: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1429,6 +1433,8 @@ struct ManagerState {
     watcher_error: Option<String>,
     needs_resync: bool,
     stopped: bool,
+    /// `WATCH_WAIT`, except in a test
+    watch_wait: Duration,
 }
 
 impl ManagerState {
@@ -1454,7 +1460,14 @@ impl ManagerState {
     /// of it does not end.
     fn is_unwatched(&self, source: &str) -> bool {
         let walk = self.walks.get(source).map(|walk| &walk.started);
-        self.registering.get(source).into_iter().chain(walk).any(|since| since.elapsed() >= WATCH_WAIT)
+        self.registering.get(source).into_iter().chain(walk).any(|since| since.elapsed() >= self.watch_wait)
+    }
+
+    /// The folder is there, or not checked yet, and nobody watches it so far.
+    fn is_watch_pending(&self, rt: &PluginRuntime) -> bool {
+        let source = &rt.link.source_dir;
+        let watched = self.sources.get(source).is_some_and(|s| s.failed || s.watcher.is_some());
+        !rt.missing && (!watched || self.registering.contains_key(source))
     }
 
     /// Until when to wait for a check of `source` that began at `asked` or
@@ -1494,7 +1507,7 @@ impl PluginLinkManager {
         debounce: Duration,
         runner: Arc<dyn BuildRunner>,
     ) -> Arc<Self> {
-        let mut initial = ManagerState::default();
+        let mut initial = ManagerState { watch_wait: WATCH_WAIT, ..Default::default() };
         match PluginLinksFile::read(dir) {
             Ok(file) => {
                 for link in file.links {
@@ -2206,11 +2219,12 @@ fn snapshot_from(state: &ManagerState) -> PluginLinksSnapshot {
                 } else {
                     None
                 };
-                if problem.is_some() && !state.active_builds.contains_key(&rt.link.id) {
+                let shown = problem.is_some() && !state.active_builds.contains_key(&rt.link.id);
+                status.watch_pending = !shown && state.is_watch_pending(rt);
+                if shown {
                     status.state = BuildState::Error;
                     status.error = problem;
-                }
-                LinkSnapshot { link: rt.link.clone(), status }
+                }                LinkSnapshot { link: rt.link.clone(), status }
             })
             .collect(),
         error: state.load_error.clone().or_else(|| state.watcher_error.clone()),
@@ -2369,6 +2383,7 @@ fn spawn_dispatcher(checker: SourceChecker, runner: Arc<dyn BuildRunner>) -> Joi
                                 duration_ms: Some(outcome.duration_ms),
                                 error: outcome.error,
                                 output: outcome.output,
+                                watch_pending: false,
                             };
                             // Edits made during the build, or its own output?
                             checker.request_walk(&mut state, &link.source_dir);
@@ -3860,6 +3875,9 @@ mod tests {
             let share = Path::new(&links[0].source_dir);
             let stall = stall::Stall::hold(share, step);
             let (mgr, runner) = open_counting(&cfg);
+            // Late when the test says so, whatever `WATCH_WAIT` is
+            let never = Duration::from_secs(3600);
+            lock_or_recover(&mgr.state.0).watch_wait = never;
             assert!(mgr.has_links());
             stall.wait_reached();
 
@@ -3874,11 +3892,12 @@ mod tests {
                 assert!(wait_until(Duration::from_secs(5), || {
                     status(&snapshot_of(&mgr), "share").state == BuildState::Ok
                 }));
-                lock_or_recover(&mgr.state.0)
-                    .registering
-                    .insert(links[0].source_dir.clone(), Instant::now() - WATCH_WAIT);
+                let pending = status(&snapshot_of(&mgr), "share");
+                assert!(pending.state == BuildState::Ok && pending.watch_pending);
+                lock_or_recover(&mgr.state.0).watch_wait = Duration::ZERO;
                 let late = status(&snapshot_of(&mgr), "share");
                 assert!(late.state == BuildState::Error && late.error.unwrap().starts_with("Edits are not watched yet"));
+                lock_or_recover(&mgr.state.0).watch_wait = never;
             }
 
             // The other link is watched and builds
@@ -3894,7 +3913,8 @@ mod tests {
             // It answers: its own status is back, and edits build
             drop(stall);
             wait_source_watched(&mgr, &links[0].source_dir);
-            assert_ne!(status(&snapshot_of(&mgr), "share").state, BuildState::Error);
+            let watched = status(&snapshot_of(&mgr), "share");
+            assert!(watched.state != BuildState::Error && !watched.watch_pending);
             let before = runner.runs("share");
             fs::write(share.join("index.ts"), "v2").unwrap();
             assert!(wait_until(native_event_timeout(10), || runner.runs("share") > before), "{step:?}");
@@ -4170,6 +4190,26 @@ mod tests {
         assert!(wait_until(Duration::from_secs(5), || runner.runs("share") == 1));
         stall::returns("drop", move || drop(mgr));
         assert_eq!(stall.reached(), 2);
+    }
+
+    #[test]
+    fn a_link_says_at_once_that_its_edits_are_not_watched_yet() {
+        let runner = Arc::new(CountingRunner::default());
+        let mut local = Unwatched::open(runner, |_| ());
+        // No error, and additive: a page that does not know it reads the rest
+        let snap = snapshot_of(&local.mgr);
+        let pending = serde_json::to_value(status(&snap, "local")).unwrap();
+        assert_eq!(pending, serde_json::json!({"state": "idle", "output": "", "watchPending": true}));
+
+        local.stall = None;
+        wait_source_watched(&local.mgr, &local.source.display().to_string());
+        let watched = serde_json::to_value(status(&snapshot_of(&local.mgr), "local")).unwrap();
+        assert_eq!(watched, serde_json::json!({"state": "idle", "output": ""}));
+
+        // A folder that is not there is an error, and only that
+        fs::remove_dir_all(&local.source).unwrap();
+        let gone = status(&snapshot_of(&local.mgr), "local");
+        assert!(gone.state == BuildState::Error && !gone.watch_pending);
     }
 
     #[test]

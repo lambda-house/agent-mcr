@@ -15,6 +15,8 @@ export interface LinkBuildStatus {
   durationMs?: number;
   error?: string;
   output: string;
+  /** The folder is not watched yet; absent once it is, and from an older service */
+  watchPending?: boolean;
 }
 
 export interface LinkSnapshot extends PluginLink {

@@ -36,7 +36,7 @@ function toLinks(items: LinkSnapshot[]): PluginLink[] {
   }));
 }
 
-function statusBadge(state: LinkSnapshot['status']['state']): {
+function statusBadge({ state, watchPending }: LinkSnapshot['status']): {
   tone: 'neutral' | 'ok' | 'warn' | 'danger';
   label: string;
 } {
@@ -49,7 +49,7 @@ function statusBadge(state: LinkSnapshot['status']['state']): {
       return { tone: 'danger', label: 'Error' };
     case 'idle':
     default:
-      return { tone: 'neutral', label: 'Watching' };
+      return { tone: 'neutral', label: watchPending ? 'Starting…' : 'Watching' };
   }
 }
 
@@ -381,7 +381,7 @@ export const PluginLinksSection: React.FC<{ api?: PluginLinksApi }> = ({ api = p
       )}
 
       {links.map((item) => {
-        const badge = statusBadge(item.status.state);
+        const badge = statusBadge(item.status);
         const isEditing = editing?.id === item.id;
         const showOkLog = !!openLogs[item.id] && item.status.state !== 'error' && !!item.status.output;
         return (
@@ -394,6 +394,7 @@ export const PluginLinksSection: React.FC<{ api?: PluginLinksApi }> = ({ api = p
                 </Badge>
                 <span className="settings-plugin-link-time">
                   {formatBuildTime(item.status.lastBuildAt, item.status.durationMs)}
+                  {item.status.watchPending && ' · Edits are not watched yet'}
                 </span>
               </div>
               <div className="hs-local-actions">
