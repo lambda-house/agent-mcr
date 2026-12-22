@@ -125,12 +125,22 @@ export function savedLayout(layout: GridLayout, liveIds: string[]): GridLayout {
   return { cards, projects: layout.projects };
 }
 
-/** A stored layout read back, or null when it is not one. */
+/** Beyond so many cells no one put a card, and a search for a free place would take for ever */
+const FARTHEST = 1000;
+const onGrid = (n: unknown, least = -FARTHEST) => Number.isInteger(n) && (n as number) >= least && (n as number) <= FARTHEST;
+
+/**
+ * A stored layout read back, or null when it is not one. Another version of the plugin may have
+ * written it: a place this one cannot use is left out, and its card gets a new place.
+ */
 export function parseLayout(raw: string | null): GridLayout | null {
   if (!raw) return null;
   try {
     const v = JSON.parse(raw) as GridLayout;
-    return v && typeof v.cards === 'object' && v.cards && typeof v.projects === 'object' && v.projects ? v : null;
+    if (!v || typeof v.cards !== 'object' || !v.cards || typeof v.projects !== 'object' || !v.projects) return null;
+    const kept = <T extends Cell>(places: Record<string, T>, usable: (p: T) => boolean) =>
+      Object.fromEntries(Object.entries(places).filter(([, p]) => p && onGrid(p.col) && onGrid(p.row) && usable(p)));
+    return { cards: kept(v.cards, (c) => onGrid(c.colSpan, 1) && onGrid(c.rowSpan, 1)), projects: kept(v.projects, () => true) };
   } catch {
     return null;
   }

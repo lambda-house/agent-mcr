@@ -207,6 +207,19 @@ describe('SpatialGrid', () => {
     expect(host.querySelectorAll('.sg-grid-card')).toHaveLength(2);
   });
 
+  it('draws every card over a kept layout whose places another version wrote in a form unknown here', async () => {
+    const good = { col: 4, row: 0, colSpan: 5, rowSpan: 2 };
+    localStorage.setItem('spatial-grid.grid-layout', JSON.stringify({
+      cards: { a: null, b: { x: 1, y: 2 }, c: { ...good, col: 1e12 }, d: { ...good, colSpan: '3' }, good },
+      projects: { '/w/a': null, '/w/b': { collapsed: true } },
+    }));
+    clearPluginState('spatial-grid');
+    const sessions = ['a', 'b', 'c', 'd', 'good'].map((id) => session(id, id < 'c' ? '/w/a' : '/w/b', id));
+    await act(async () => root.render(<SpatialGrid sessions={sessions} onOpen={() => {}} />));
+    expect(host.querySelectorAll('.sg-grid-card')).toHaveLength(5);
+    expect(JSON.parse(localStorage.getItem('spatial-grid.grid-layout')!).cards.good).toMatchObject(good);
+  });
+
   it('turns cards short and back with S, and folds a project into a short group with its counts', async () => {
     localStorage.clear();
     clearPluginState('spatial-grid');
