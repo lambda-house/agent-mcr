@@ -1764,7 +1764,7 @@
 }
 
 /* Quiet ones: no hue, and an idle dot is a hollow ring */
-.sg-shell .hs-state:is(.idle, .running, .starting, .exited, .terminal) {
+.sg-shell .hs-state:is(.idle, .stopped, .running, .starting, .exited, .terminal) {
   border-color: var(--line-strong);
   background: var(--surface-2);
   color: var(--text);
@@ -2046,15 +2046,6 @@ ul.sg-grid-actions li {
 .sg-grid-actions li.now {
   color: var(--text);
   font-weight: 500;
-}
-
-.sg-grid-result-tag {
-  margin-right: 6px;
-  color: var(--text-muted);
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
 }
 
 /* The secondary facts under the current work breathe: a few pixels between each line */
@@ -2694,9 +2685,15 @@ ul.sg-grid-actions li {
   background: color-mix(in srgb, var(--accent) 6%, var(--surface-1));
 }
 
+/* A result nobody has opened is bright; opened, the card goes calm and only the badge stays green */
 .sg-grid .sg-grid-card.state-done {
-  border-color: color-mix(in srgb, var(--ok) 45%, var(--sg-line-soft));
-  background: color-mix(in srgb, var(--ok) 6%, var(--surface-1));
+  border-color: color-mix(in srgb, var(--ok) 30%, var(--sg-line-soft));
+  background: color-mix(in srgb, var(--ok) 2%, var(--surface-1));
+}
+
+.sg-grid .sg-grid-card.state-done.fresh {
+  border-color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 14%, var(--surface-1));
 }
 
 /* Needs you is the strongest: a full amber edge, twice as thick without moving what is inside */
@@ -2945,4 +2942,30 @@ ul.sg-grid-actions li {
   height: 16px;
   padding: 0 5px;
   font-size: 10px;
+}
+
+.sg-new {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 0 5px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 14px;
+}
+
+/* A result is two or three lines on the card; the whole of it is behind "Full result" */
+.sg-grid-card .sg-grid-lead-text.result {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+
+/* The done report is the card's result already */
+.sg-grid-card.state-done .hs-item-text small.hs-notice {
+  display: none;
 }

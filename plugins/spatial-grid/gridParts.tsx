@@ -1,5 +1,5 @@
-import { useLayoutEffect, useRef, type default as React } from 'react';
-import { BookOpen, Check, Copy, CornerDownRight, Plus, ExternalLink, Folder, GitBranch, Maximize2, Minimize2, Network, PowerOff, SquareArrowOutUpRight, SquareTerminal, X } from 'lucide-react';
+import { useContext, useLayoutEffect, useRef, type default as React } from 'react';
+import { BookOpen, Check, Copy, CornerDownRight, Plus, ExternalLink, Square, Folder, GitBranch, Maximize2, Minimize2, Network, PowerOff, SquareArrowOutUpRight, SquareTerminal, X } from 'lucide-react';
 import { Markdown } from './markdown';
 import { AgentMark, STATE_LABEL, hostedState, sessionSummary, type Hosted } from '@agent-mcr/host';
 import type { Session } from '@lambda-house/journal';
@@ -7,6 +7,7 @@ import { CardMetrics, GridHostedRow, RunningCounts, RunningLists, ShortFigures, 
 import { samplePolyline, type Point, type PxRect, type RoutedEdge } from './gridGeometry';
 import { MIN_FULL_ROWS, type LinkKind, type MessageKind } from './gridModel';
 import type { Closing } from './closing';
+import { Results, resultLines, type Result } from './result';
 
 /** A session as the grid shows it: its live record and how the rest of spatial-grid names it. */
 export interface GridSession {
@@ -92,17 +93,26 @@ export function ProjectFrame({
 
 export const isTerminal = (h: Hosted) => (h.harness?.profile || h.meta.profile || 'shell') === 'shell';
 
+/** A turn that ended is "Done" only when the agent handed in a done report; else it may only be pausing. */
+function outcomeMark(mark: { kind: string; label: string }, result?: Result) {
+  if (result?.outcome === 'done') return { kind: 'done', label: mark.label.replace(/^Stopped/, 'Done').replace(/^Idle (.*)$/, 'Done $1 ago') };
+  return mark.kind === 'done' ? { kind: 'stopped', label: mark.label } : mark;
+}
+
 /** A card's or a window's state. A terminal has no agent state: it says what it is, not working or idle. */
 export function StateBadge({ h, now, className }: { h: Hosted; now: number; className?: string }) {
   const state = hostedState(h);
   const terminal = isTerminal(h) && !h.exit;
-  const mark = terminal ? { kind: 'terminal', label: 'Terminal' } : stateMark(h, now);
+  const result = useContext(Results)[h.id];
+  const mark = terminal ? { kind: 'terminal', label: 'Terminal' } : outcomeMark(stateMark(h, now), result);
   return (
     <span className={`hs-state ${mark.kind}${className ? ` ${className}` : ''}`}>
       {terminal ? (
         <SquareTerminal size={11} aria-hidden="true" />
       ) : mark.kind === 'done' ? (
         <Check size={10} strokeWidth={3} aria-label={STATE_LABEL[state]} />
+      ) : mark.kind === 'stopped' ? (
+        <Square size={8} fill="currentColor" aria-label={STATE_LABEL[state]} />
       ) : (
         <span className={`hs-dot ${state}`} aria-label={STATE_LABEL[state]} />
       )}
@@ -154,6 +164,8 @@ export function ProjectTile({
   onExpand: () => void;
 }) {
   const waiting = members.filter((m) => asksOperator(m.hosted)).length;
+  const results = useContext(Results);
+  const unread = members.filter((m) => results[m.hosted.id]?.fresh).length;
   const terminals = members.filter((m) => isTerminal(m.hosted)).length;
   const agents = members.length - terminals;
   const working = members.filter((m) => hostedState(m.hosted) === 'working').length;
@@ -201,6 +213,7 @@ export function ProjectTile({
             {working} working
           </span>
         )}
+        {unread > 0 && <span className="hs-state done sg-tile-state sg-grid-tile-new">{unread} new</span>}
         <span className="sg-grid-tile-spacer" />
         {waiting > 0 ? (
           <span className="hs-state waiting sg-tile-state sg-grid-tile-needs">
@@ -519,7 +532,9 @@ export function GridCard({
   const now = Date.now();
   const state = hostedState(h);
   const terminal = isTerminal(h);
-  const mark = terminal && !h.exit ? { kind: 'terminal', label: 'Terminal' } : stateMark(h, now);
+  const finished = useContext(Results)[h.id];
+  const mark = terminal && !h.exit ? { kind: 'terminal', label: 'Terminal' } : outcomeMark(stateMark(h, now), finished);
+  const fresh = !!finished?.fresh;
   const asks = asksOperator(h);
   const last = h.harness?.lastMessage?.trim();
   // An ended session has no summary: its last words still lead its card, as while it was idle
@@ -527,13 +542,14 @@ export function GridCard({
   // What it is doing now leads the card: its question when it needs you; while it works, its own status
   // as in the Live list, or its latest action when it set none; once a turn ended with words, that result
   const working = !asks && state === 'working';
-  const result = !asks && !working && !!last;
-  const said = asks ? h.harness?.attention?.text ?? '' : summary?.text ?? '';
+  const result = !asks && !working && (!!last || !!finished);
+  const said = asks ? h.harness?.attention?.text ?? '' : finished?.short ?? (result && last ? resultLines(last) : summary?.text ?? '');
+  const freshTag = fresh && <span className="sg-new">New</span>;
   const latest = working ? actions ?? [] : [];
   // Under a status one action is enough: it shows the agent moves on, and the status may be old
   const doing = said ? latest.slice(0, 1) : latest;
   const lead = said || (working && !doing.length ? 'No status yet' : '');
-  const peekable = !!onPeek && !!peekText(h, now);
+  const peekable = !!onPeek && !!(finished?.full || peekText(h, now));
   const running = runningOf(h, now);
   const limit = running.shells.length && running.subs.length ? 2 : 3;
   // A card the person holds at its lowest has no room for the lists: their counts stand by the branch
@@ -548,6 +564,7 @@ export function GridCard({
     compact ? 'compact' : '',
     terminal ? 'terminal' : `state-${asks ? 'waiting' : mark.kind}`,
     closing ? `closing-${closing.step}` : '',
+    fresh ? 'fresh' : '',
     low ? 'low' : '',
     asks ? 'needs-you' : '',
     state === 'waiting' ? 'is-waiting' : '',
@@ -580,7 +597,7 @@ export function GridCard({
       style={{ width: rect.width, height: rect.height, transform: `translate(${rect.left}px, ${rect.top}px)` }}
       role="button"
       tabIndex={0}
-      aria-label={`${s.label}, ${mark.label}`}
+      aria-label={`${s.label}, ${mark.label}${fresh ? ', new result' : ''}`}
       title={`${s.label} · ${terminal && !h.exit ? 'terminal' : STATE_LABEL[state]}\n${h.cwd}\nDouble-click to open it · S for a short or full card`}
       onPointerDown={(e) => onPointerDown(e, h.id)}
       onDoubleClick={() => onOpen(h.id)}
@@ -624,6 +641,7 @@ export function GridCard({
               className={`sg-grid-compact-line${lead && !terminal ? '' : ' mono'}${asks ? ' asks' : working && said ? ' status' : ''}`}
               title={result ? undefined : terminal ? h.cwd : lead || doing[0]}
             >
+              {freshTag}
               {terminal ? `$ ${h.cwd}` : lead || doing[0]}
             </span>
             <RunningCounts hosted={h} now={now} />
@@ -650,8 +668,8 @@ export function GridCard({
                 {/* A result has its button for the whole; anything else cut here has it in the tooltip */}
                 <span ref={growRef} className="sg-grid-lead" title={(!result && said) || undefined}>
                   <span className="sg-grid-lead-clip">
-                  <span ref={leadRef} className="sg-grid-lead-text">
-                    {result && <span className="sg-grid-result-tag">Result</span>}
+                  <span ref={leadRef} className={`sg-grid-lead-text${result ? ' result' : ''}`}>
+                    {freshTag}
                     {working && lead ? (
                       <span className={`sg-grid-status${said ? '' : ' none'}`}>{lead}</span>
                     ) : (
@@ -789,8 +807,9 @@ export function ResultPeek({
 }) {
   const h = s.hosted;
   const now = Date.now();
-  const text = peekText(h, now);
-  const result = !!h.harness?.lastMessage?.trim();
+  const finished = useContext(Results)[h.id];
+  const text = finished?.full || peekText(h, now);
+  const result = !!finished || !!h.harness?.lastMessage?.trim();
   const x = side === 'right' ? rect.left + rect.width + 12 : rect.left - 12 - PEEK_WIDTH;
   return (
     <div
@@ -806,7 +825,7 @@ export function ResultPeek({
         <AgentMark profile={h.harness?.profile || h.meta.profile || ''} size={13} />
         <strong>{s.label}</strong>
         <span className="sg-peek-tag">{result ? 'Result' : 'Status'}</span>
-        <span className="sg-peek-when">{stateMark(h, now).label}</span>
+        <span className="sg-peek-when">{outcomeMark(stateMark(h, now), finished).label}</span>
         <span className="sg-peek-spacer" />
         <button type="button" onClick={() => void navigator.clipboard?.writeText(text).catch(() => {})}>
           <Copy size={11} aria-hidden="true" />

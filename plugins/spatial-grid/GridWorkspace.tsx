@@ -105,6 +105,7 @@ import {
   type CanvasWindow,
 } from './canvasModel';
 import { useCloseSessions } from './closing';
+import { Results, useResults } from './result';
 import { flattenActiveSessions } from './projects';
 import { HeaderFigures, asksOperator, canMarkSeen, sessionMetrics } from './liveRow';
 import { StateBadge } from './gridParts';
@@ -597,6 +598,11 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
   }, [expandSession]);
 
   const [note, setNote] = useState('');
+  const openIds = [
+    ...(expandedId ? [expandedId] : []),
+    ...canvas.windows.flatMap((w) => (w.content.kind === 'session' ? [w.content.sessionId] : [])),
+  ];
+  const { results, see } = useResults(hosted, openIds);
   const closeSessions = useCloseSessions(hostedById, {
     refresh: () => void refresh(),
     onClosed: (id, kept) => {
@@ -1426,6 +1432,7 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
   );
 
   return (
+    <Results.Provider value={results}>
     <div className="sg-shell" data-ui-mode="simple" ref={shellRef}>
       <GridCanvas
         state={canvas}
@@ -1440,6 +1447,7 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
           <SpatialGrid
             sessions={gridSessions}
             closing={closing}
+            onSeen={see}
             closeActions={{
               close: (id) => closeRef.current(id),
               confirm: closeSessions.confirm,
@@ -1645,5 +1653,6 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
         </DialogContent>
       </Dialog>
     </div>
+    </Results.Provider>
   );
 }

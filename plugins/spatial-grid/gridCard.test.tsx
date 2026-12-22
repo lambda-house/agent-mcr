@@ -98,9 +98,9 @@ describe('what a grid card says its agent does now', () => {
     draw({ state: 'waiting', status: 'Reading', attention: { kind: 'permission', text: 'Allow Bash(ls)?', since: 1 } }, {}, { actions: ACTIONS });
     expect(lead().textContent).toBe('Allow Bash(ls)?');
     draw({ state: 'idle', status: 'Reading', lastMessage: 'All done.' }, {}, { actions: ACTIONS });
-    expect(lead().textContent).toBe('ResultAll done.');
+    expect(lead().textContent).toBe('All done.');
     draw({ state: 'idle', lastMessage: 'All done.' }, { exit: { code: 0, at: Date.now() }, shells: [shell(1, 'npm test')], subagents: [sub('a', 'Map')] });
-    expect(lead().textContent).toBe('ResultAll done.');
+    expect(lead().textContent).toBe('All done.');
     // Nothing runs in an ended session, whatever its last record says
     expect(host.querySelector('.hs-subs')).toBeNull();
   });

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import React, { useCallback, useContext, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Folder, Search } from 'lucide-react';
 import {
   Command,
@@ -78,6 +78,7 @@ import {
   type GridSession,
 } from './gridParts';
 import type { Closing } from './closing';
+import { Results } from './result';
 
 export type { GridSession } from './gridParts';
 
@@ -199,13 +200,15 @@ export interface SpatialGridProps {
   /** Sessions being closed, and what their cards can do about it */
   closing?: Record<string, Closing>;
   closeActions?: CloseActions;
+  /** The person opened a session's result here */
+  onSeen?: (id: string) => void;
 }
 
 /**
  * Agents as cards on a grid, grouped in project frames, with links between supervisors and their
  * executors and between sessions that talk, and what passes between them drawn along those links.
  */
-export default function SpatialGrid({ sessions, onOpen, onNewAgent, closing, closeActions }: SpatialGridProps) {
+export default function SpatialGrid({ sessions, onOpen, onNewAgent, closing, closeActions, onSeen }: SpatialGridProps) {
   const reducedMotion = useReducedMotion();
   const rootRef = useRef<HTMLDivElement>(null);
   const patternId = `sg-grid-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
@@ -943,11 +946,18 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent, closing, clo
   // An agent's result in full, opened by the button at the end of its card's result; it stays until
   // closed (its X, Esc, the button again, or a press on the grid)
   const [peek, setPeek] = useState<{ id: string } | null>(null);
-  const onPeek = useCallback((id: string) => setPeek((cur) => (cur?.id === id ? null : { id })), []);
+  const results = useContext(Results);
+  const onPeek = useCallback(
+    (id: string) => {
+      onSeen?.(id);
+      setPeek((cur) => (cur?.id === id ? null : { id }));
+    },
+    [onSeen],
+  );
   // Nothing to show any more (it started working or asking, or went away): the card goes
   useEffect(() => {
-    if (peek && (!byId.get(peek.id) || !peekText(byId.get(peek.id)!.hosted, Date.now()))) setPeek(null);
-  }, [peek, byId]);
+    if (peek && (!byId.get(peek.id) || !(results[peek.id] || peekText(byId.get(peek.id)!.hosted, Date.now())))) setPeek(null);
+  }, [peek, byId, results]);
 
   const onKeyDown = (e: React.KeyboardEvent) => {
     if ((e.target as Element).closest('input, textarea, button')) return;

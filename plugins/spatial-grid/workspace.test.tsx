@@ -893,6 +893,19 @@ describe('Spatial Grid Mode plugin', () => {
     expect(gridCards().map((c) => c.dataset.sessionId)).toEqual(['sess-2']);
   });
 
+  it('shows a result as new until it is opened, and opening answers nothing that asks', async () => {
+    const finished = idle2();
+    Object.assign(finished.harness!, { lastMessage: 'Totals include tax.', lastMessageAt: 9 });
+    listed('1', [finished]);
+    await showGrid();
+    expect(cardOf('sess-2').querySelector('.sg-new')).not.toBeNull();
+    expect(cardOf('sess-2').getAttribute('aria-label')).toContain('new result');
+    await openFromGrid('Add tests');
+    expect(cardOf('sess-2').querySelector('.sg-new')).toBeNull();
+    expect(harnessApi.ack).not.toHaveBeenCalled();
+    expect(cardOf('sess-2').querySelector('.hs-state')!.textContent).toContain('Stopped');
+  });
+
   it('has Minimize/Expand and Close session where the badge is, and neither opens the card', async () => {
     await showGrid();
     const slot = () => cardOf('sess-2').querySelector('.sg-badge-slot')!;
