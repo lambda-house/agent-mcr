@@ -1,5 +1,5 @@
 import { useContext, useLayoutEffect, useRef, type default as React } from 'react';
-import { BookOpen, Check, Copy, CornerDownRight, Plus, ExternalLink, Square, Folder, GitBranch, Maximize2, Minimize2, Network, PowerOff, SquareArrowOutUpRight, SquareTerminal, X } from 'lucide-react';
+import { BookOpen, Check, Copy, CornerDownRight, Plus, ExternalLink, Square, Folder, GitBranch, Maximize2, Minimize2, Network, PowerOff, SquareArrowOutUpRight, X } from 'lucide-react';
 import { Markdown } from './markdown';
 import { AgentMark, STATE_LABEL, hostedState, sessionSummary, type Hosted } from '@agent-mcr/host';
 import type { Session } from '@lambda-house/journal';
@@ -102,14 +102,13 @@ function outcomeMark(mark: { kind: string; label: string }, result?: Result) {
 /** A card's or a window's state. A terminal has no agent state: it says what it is, not working or idle. */
 export function StateBadge({ h, now, className }: { h: Hosted; now: number; className?: string }) {
   const state = hostedState(h);
-  const terminal = isTerminal(h) && !h.exit;
   const result = useContext(Results)[h.id];
-  const mark = terminal ? { kind: 'terminal', label: 'Terminal' } : outcomeMark(stateMark(h, now), result);
+  // A running terminal has no state to say: its prompt icon tells what it is
+  if (isTerminal(h) && !h.exit) return null;
+  const mark = outcomeMark(stateMark(h, now), result);
   return (
     <span className={`hs-state ${mark.kind}${className ? ` ${className}` : ''}`}>
-      {terminal ? (
-        <SquareTerminal size={11} aria-hidden="true" />
-      ) : mark.kind === 'done' ? (
+      {mark.kind === 'done' ? (
         <Check size={10} strokeWidth={3} aria-label={STATE_LABEL[state]} />
       ) : mark.kind === 'stopped' ? (
         <Square size={8} fill="currentColor" aria-label={STATE_LABEL[state]} />
@@ -343,7 +342,7 @@ function BadgeSlot({
   );
   const size = compact ? 'Expand card' : 'Minimize card';
   return (
-    <span className="sg-badge-slot">
+    <span className={`sg-badge-slot${isTerminal(s.hosted) && !s.hosted.exit ? ' bare' : ''}`}>
       <StateBadge h={s.hosted} now={now} />
       <span className="sg-badge-actions">
         {onResize &&

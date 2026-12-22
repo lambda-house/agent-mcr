@@ -952,7 +952,10 @@ describe('Spatial Grid Mode plugin', () => {
     await showGrid();
     const shown = cardOf('term');
     expect(shown.classList.contains('terminal')).toBe(true);
-    expect(shown.querySelector('.hs-state')!.textContent).toBe('Terminal');
+    // The operator removed the "Terminal" badge (MCR-686): the word stays for a screen reader
+    expect(shown.querySelector('.hs-state')).toBeNull();
+    expect(shown.getAttribute('aria-label')).toBe('npm run dev, Terminal');
+    expect(shown.querySelectorAll('.sg-badge-slot.bare button')).toHaveLength(2);
     expect(shown.textContent).toContain('/Users/dev/project-a');
     await openFromGrid('npm run dev');
     expect(terminalIds()).toEqual(['term']);

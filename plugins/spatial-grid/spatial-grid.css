@@ -1750,7 +1750,7 @@
 }
 
 /* Quiet ones: no hue, and an idle dot is a hollow ring */
-.sg-shell .hs-state:is(.idle, .stopped, .running, .starting, .exited, .terminal) {
+.sg-shell .hs-state:is(.idle, .stopped, .running, .starting, .exited) {
   border-color: var(--line-strong);
   background: var(--surface-2);
   color: var(--text);
@@ -1764,11 +1764,6 @@
 .sg-shell .hs-state.exited {
   border-style: dashed;
   background: transparent;
-}
-
-.sg-shell .hs-state.terminal {
-  font-family: var(--font-mono, monospace);
-  font-weight: 500;
 }
 
 .sg-shell .hs-state.waiting {
@@ -1953,7 +1948,8 @@
   min-height: 1.4em;
   display: flex;
   flex-direction: column;
-  margin-top: 2px;
+  /* Clear room under the card's header, the same in every state */
+  margin-top: 8px;
   overflow: hidden;
   color: var(--text);
   font-size: var(--fs-12);
@@ -2679,7 +2675,7 @@ ul.sg-grid-actions li {
 }
 
 .sg-term .sg-grid-lead {
-  padding: 4px 9px 0;
+  padding: 0 9px;
 }
 
 .sg-term-screen,
@@ -2697,6 +2693,11 @@ ul.sg-grid-actions li {
   flex: none;
   width: 128px;
   height: 20px;
+}
+
+/* A terminal has no badge: room for the two buttons only, so its name never moves */
+.sg-badge-slot.bare {
+  width: 46px;
 }
 
 .sg-badge-slot > .hs-state {
@@ -2896,4 +2897,13 @@ ul.sg-grid-actions li {
 /* The done report is the card's result already */
 .sg-grid-card.reported .hs-item-text small.hs-notice {
   display: none;
+}
+
+/* The short card's room under its header: 4px, taken from the card's own padding, not from the text */
+.sg-grid .sg-grid-card.compact {
+  padding: 4px 0 3px;
+}
+
+.sg-grid-compact-top {
+  margin-bottom: 2px;
 }

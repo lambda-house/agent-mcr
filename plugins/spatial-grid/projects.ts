@@ -81,8 +81,8 @@ function statePriority(h: Hosted): number {
  */
 export function flattenActiveSessions(hosted: Hosted[], pinned: string[], keep?: ReadonlySet<string>): FlatSession[] {
   // `keep`: ended sessions whose close has not finished stay until it has
-  // An agent that failed stays until it is closed, or it would vanish unnoticed
-  const failed = (h: Hosted) => hostedState(h) === 'failed' && (h.harness?.profile || h.meta.profile || 'shell') !== 'shell';
+  // What failed stays until it is closed, or it would vanish unnoticed
+  const failed = (h: Hosted) => hostedState(h) === 'failed';
   const visible = hosted.filter((h) => !h.meta.install && (!h.exit || !!keep?.has(h.id) || failed(h)));
   const supervisorFolders = sectionFolders(visible);
 

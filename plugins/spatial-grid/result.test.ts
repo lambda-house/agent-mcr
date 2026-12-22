@@ -37,6 +37,7 @@ describe('a finished agent', () => {
   it('that crashed stays on the grid; a clean exit and a hangup do not', () => {
     const exit = (code: number, signal: string | null = null) => session({ state: 'idle' }, { exit: { code, signal, at: 1 } });
     expect(flattenActiveSessions([exit(1)], [])).toHaveLength(1);
+    expect(flattenActiveSessions([{ ...exit(1), harness: undefined, meta: { profile: 'shell' } }], [])).toHaveLength(1);
     expect(flattenActiveSessions([exit(0)], [])).toHaveLength(0);
     expect(flattenActiveSessions([exit(129)], [])).toHaveLength(0);
   });
