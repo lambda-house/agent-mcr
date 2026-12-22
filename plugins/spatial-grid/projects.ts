@@ -81,8 +81,9 @@ function statePriority(h: Hosted): number {
  */
 export function flattenActiveSessions(hosted: Hosted[], pinned: string[], keep?: ReadonlySet<string>): FlatSession[] {
   // `keep`: ended sessions whose close has not finished stay until it has
-  // What failed stays until it is closed, or it would vanish unnoticed
-  const failed = (h: Hosted) => hostedState(h) === 'failed';
+  // An agent that failed stays until it is closed, or it would vanish unnoticed. A terminal goes
+  // whatever its code: a shell passes on its last command's, so `exit` after a failed grep is no failure
+  const failed = (h: Hosted) => hostedState(h) === 'failed' && (h.harness?.profile || h.meta.profile || 'shell') !== 'shell';
   const visible = hosted.filter((h) => !h.meta.install && (!h.exit || !!keep?.has(h.id) || failed(h)));
   const supervisorFolders = sectionFolders(visible);
 
