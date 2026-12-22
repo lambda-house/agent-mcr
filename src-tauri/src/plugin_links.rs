@@ -71,9 +71,12 @@ const WALK_REST: u32 = 50;
 const MAX_SOURCE_FILES: usize = if cfg!(test) { 200 } else { 20_000 };
 /// The most bytes read to compare contents; past them size and time decide.
 const MAX_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
-/// A file whose content was another after each of so many builds in a row is
-/// written by the build itself, and starts no more of them.
-const OWN_OUTPUT_BUILDS: u32 = 5;
+/// So many builds in a row follow each other at once when the folder changed
+/// during each. Then the next one waits, twice as long each time: the changes
+/// can be the build's own, but also a save that must still be built.
+const BUILDS_IN_A_ROW: u32 = 5;
+const FIRST_WAIT: Duration = Duration::from_secs(10);
+const LAST_WAIT: Duration = Duration::from_secs(300);
 #[cfg(unix)]
 const ENV_CACHE_TTL: Duration = Duration::from_secs(60);
 #[cfg(unix)]
@@ -120,6 +123,10 @@ pub struct LinkBuildStatus {
     /// a busy Mac, and what is edited meanwhile is built after it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub watch_pending: bool,
+    /// The source changed during the last build, and the next one waits until
+    /// then (ms since 1970). The state is not `Ok` meanwhile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_build_at: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1249,47 +1256,72 @@ struct PluginRuntime {
     settling: bool,
     /// What a walk that began before this found is out of date.
     looked_from: Instant,
-    /// The files that builds changed, and in how many builds in a row.
-    own_output: BTreeMap<PathBuf, u32>,
+    /// How many builds in a row the folder changed during.
+    changed_builds: u32,
+    /// When to build what changed during the last one, if not at once.
+    rebuild_at: Option<Instant>,
 }
 
 impl PluginRuntime {
     /// Queue a build if the source folder is not as the last build found it.
     /// Returns whether it is not, but still changes: `rested` is false.
     fn look(&mut self, print: &SourcePrint, rested: bool) -> bool {
-        // For the folder itself, or all of it when there is nothing to compare
-        let whole = || BTreeSet::from([PathBuf::new()]);
-        let changed = match (&self.base, print) {
+        let due = match (&self.base, print) {
             (Some(Some(base)), Some(now)) => {
-                let files = now.changes(base, self.settling);
-                let replaced = self.edited && !self.settling && base.folder != now.folder;
-                if files.is_empty() && replaced { whole() } else { files }
+                // After a build by content: one that writes the same again is
+                // no reason for the next
+                now.differs(base, self.settling) || (self.edited && !self.settling && base.folder != now.folder)
             }
-            _ if self.edited => whole(),
-            _ => BTreeSet::new(),
+            // Nothing to compare: the event is all there is
+            _ => self.edited,
         };
-        let mut due = !changed.is_empty();
         if due && !rested {
             return true;
         }
-        if self.settling {
-            // By content: a build that writes the same again must not start
-            // the next one, and one that always writes something else must stop
-            let before = std::mem::take(&mut self.own_output);
-            let builds = |file: &PathBuf| before.get(file).map_or(1, |n| n + 1);
-            self.own_output = changed.into_iter().map(|file| (builds(&file), file)).map(|(n, file)| (file, n)).collect();
-            due = self.own_output.values().any(|n| *n < OWN_OUTPUT_BUILDS);
+        // Where only events count, one soon after a build can be a late one of it
+        let ended = self.status.last_build_at.map(|at| crate::runner::now_ms().saturating_sub(at));
+        let late = print.is_none() && ended.is_some_and(|ms| u128::from(ms) < FIRST_WAIT.as_millis());
+        let mut wait = None;
+        if due && late && self.rebuild_at.is_some() {
+            // The build that waits has it too
+            self.edited = false;
+            self.settling = false;
+            return false;
+        } else if due && (self.settling || late) {
+            // Saved during the build, or written by it: that cannot be told,
+            // so the next build comes in any case, but later and later
+            self.changed_builds = self.changed_builds.saturating_add(1);
+            wait = rebuild_wait(self.changed_builds);
+        } else if due {
+            // No build ran, so this is a save: built at once, and what is
+            // saved during that build waits the shortest time
+            self.changed_builds = self.changed_builds.min(BUILDS_IN_A_ROW - 1);
+        } else if self.settling && print.is_some() {
+            self.changed_builds = 0;
         }
-        if due {
+        if due && wait.is_none() {
             self.queued = true;
             self.status.state = BuildState::Building;
-        } else if self.base.is_none() || self.settling || self.edited {
-            self.base = Some(print.clone());
+        } else {
+            if let Some(wait) = wait {
+                self.rebuild_at = Some(Instant::now() + wait);
+            }
+            // While a build waits, what differs from here is a new edit
+            if self.base.is_none() || self.settling || self.edited {
+                self.base = Some(print.clone());
+            }
         }
         self.settling = false;
         self.edited = false;
         false
     }
+}
+
+/// How long the next build waits after so many in a row during which the
+/// folder changed.
+fn rebuild_wait(changed_builds: u32) -> Option<Duration> {
+    let over = changed_builds.checked_sub(BUILDS_IN_A_ROW)?;
+    Some((FIRST_WAIT * 2u32.pow(over.min(8))).min(LAST_WAIT))
 }
 
 /// A file of a source folder. Links are not followed: a link is its target's path.
@@ -1315,17 +1347,16 @@ struct SourceTree {
 type SourcePrint = Option<Arc<SourceTree>>;
 
 impl SourceTree {
-    /// The files that are new, gone or changed since `before`; a file written
-    /// again with the same content only unless `by_content`.
-    fn changes(&self, before: &Self, by_content: bool) -> BTreeSet<PathBuf> {
+    /// Whether a file is new, gone or changed since `before`; one written again
+    /// with the same content counts only unless `by_content`.
+    fn differs(&self, before: &Self, by_content: bool) -> bool {
         let same = |a: &FileMark, b: &FileMark| {
-            let content = a.content.is_some().then_some(a.content == b.content).filter(|_| b.content.is_some());
+            let content = a.content.zip(b.content).map(|(a, b)| a == b);
             let times = a.size == b.size && a.modified == b.modified;
             if by_content { content.unwrap_or(times) } else { times && content.unwrap_or(true) }
         };
-        let gone = before.files.keys().filter(|f| !self.files.contains_key(*f));
-        let other = self.files.iter().filter(|(f, now)| !before.files.get(*f).is_some_and(|b| same(now, b)));
-        gone.chain(other.map(|(f, _)| f)).cloned().collect()
+        self.files.len() != before.files.len()
+            || self.files.iter().any(|(f, now)| !before.files.get(f).is_some_and(|b| same(now, b)))
     }
 }
 
@@ -1635,9 +1666,10 @@ impl PluginLinkManager {
                         if existing.link.source_dir != link.source_dir {
                             existing.base = None;
                             existing.edited = false;
+                            existing.rebuild_at = None;
                         }
                         existing.settling = false;
-                        existing.own_output.clear();
+                        existing.changed_builds = 0;
                         existing.link = link;
                         existing.since = Instant::now();
                         existing.looked_from = existing.since;
@@ -1840,7 +1872,7 @@ impl SourceChecker {
                 continue;
             }
             if !contents {
-                look_again |= matches!((&rt.base, &print), (Some(Some(base)), Some(now)) if !now.changes(base, false).is_empty());
+                look_again |= matches!((&rt.base, &print), (Some(Some(base)), Some(now)) if now.differs(base, false));
                 continue;
             }
             rt.looked_from = started;
@@ -2234,7 +2266,8 @@ fn new_runtime(link: PluginLink, generation: u64) -> PluginRuntime {
         edited: false,
         settling: false,
         looked_from: Instant::now(),
-        own_output: BTreeMap::new(),
+        changed_builds: 0,
+        rebuild_at: None,
     }
 }
 
@@ -2264,6 +2297,13 @@ fn snapshot_from(state: &ManagerState) -> PluginLinksSnapshot {
                 // Said here and not stored: the link's own status is back as
                 // soon as the folder answers.
                 let source = &rt.link.source_dir;
+                let waits = rt.rebuild_at.filter(|_| !rt.missing && !rt.queued && !rt.building);
+                status.next_build_at = waits.map(|at| {
+                    crate::runner::now_ms() + at.saturating_duration_since(Instant::now()).as_millis() as u64
+                });
+                if waits.is_some() && status.state == BuildState::Ok {
+                    status.state = BuildState::Idle;
+                }
                 let problem = if state.is_late(source) {
                     Some(format!("Source folder is not answering: {source}"))
                 } else if state.is_unwatched(source) {
@@ -2276,7 +2316,8 @@ fn snapshot_from(state: &ManagerState) -> PluginLinksSnapshot {
                 if shown {
                     status.state = BuildState::Error;
                     status.error = problem;
-                }                LinkSnapshot { link: rt.link.clone(), status }
+                }
+                LinkSnapshot { link: rt.link.clone(), status }
             })
             .collect(),
         error: state.load_error.clone().or_else(|| state.watcher_error.clone()),
@@ -2319,7 +2360,9 @@ fn spawn_dispatcher(checker: SourceChecker, runner: Arc<dyn BuildRunner>) -> Joi
                     for source in rested {
                         checker.request_walk(&mut state, &source, true);
                     }
-                    let next_look = state.sources.values().filter_map(|s| s.look_at).filter(|at| *at > now).min();
+                    let looks = state.sources.values().filter_map(|s| s.look_at);
+                    let rebuilds = state.entries.values().filter_map(|rt| rt.rebuild_at);
+                    let next_due = looks.chain(rebuilds).filter(|at| *at > now).min();
 
                     let active_ids: BTreeSet<String> =
                         state.active_builds.keys().cloned().collect();
@@ -2335,6 +2378,11 @@ fn spawn_dispatcher(checker: SourceChecker, runner: Arc<dyn BuildRunner>) -> Joi
                     for (id, rt) in state.entries.iter_mut() {
                         let active = active_ids.contains(id);
                         let held = held.contains(id);
+                        // A folder that is not there has its build when it is back
+                        if !rt.missing && rt.rebuild_at.is_some_and(|at| at <= now) {
+                            rt.queued = true;
+                            rt.status.state = BuildState::Building;
+                        }
                         if !active && !held && !rt.building && rt.queued {
                             rt.queued = false;
                             if rt.missing {
@@ -2346,6 +2394,7 @@ fn spawn_dispatcher(checker: SourceChecker, runner: Arc<dyn BuildRunner>) -> Joi
                             // What the events so far named, this build finds
                             rt.edited = false;
                             rt.settling = false;
+                            rt.rebuild_at = None;
                             rt.status.state = BuildState::Building;
                             ready.push((
                                 id.clone(),
@@ -2363,7 +2412,7 @@ fn spawn_dispatcher(checker: SourceChecker, runner: Arc<dyn BuildRunner>) -> Joi
                         break ready;
                     }
 
-                    let wait_for = match next_look {
+                    let wait_for = match next_due {
                         None if state.entries.is_empty() => None,
                         None => Some(
                             RECONCILE_INTERVAL.saturating_sub(last_reconcile.elapsed()),
@@ -2436,6 +2485,7 @@ fn spawn_dispatcher(checker: SourceChecker, runner: Arc<dyn BuildRunner>) -> Joi
                                 error: outcome.error,
                                 output: outcome.output,
                                 watch_pending: false,
+                                next_build_at: None,
                             };
                             // Edits made during the build, or its own output?
                             checker.request_walk(&mut state, &link.source_dir, true);
@@ -4180,21 +4230,89 @@ mod tests {
         assert_eq!(runner.1.load(Ordering::SeqCst), 2);
     }
 
-    /// The build writes into its own source folder, or puts another in its
-    /// place, with the same content each time or with other content.
+    impl Unwatched {
+        /// How long the next build still waits.
+        fn waits(&self) -> Option<Duration> {
+            assert!(self.at_rest());
+            let at = lock_or_recover(&self.mgr.state.0).entries["local"].rebuild_at;
+            let status = status(&snapshot_of(&self.mgr), "local");
+            assert_eq!(status.next_build_at.is_some(), at.is_some());
+            // Never OK with a change that is not built
+            assert_eq!(status.state, if at.is_some() { BuildState::Idle } else { BuildState::Ok });
+            at.map(|at| at.saturating_duration_since(Instant::now()))
+        }
+
+        /// The wait is over.
+        fn end_wait(&self) {
+            lock_or_recover(&self.mgr.state.0).entries.get_mut("local").unwrap().rebuild_at = Some(Instant::now());
+            self.mgr.state.1.notify_all();
+            assert!(wait_until(Duration::from_secs(10), || {
+                lock_or_recover(&self.mgr.state.0).entries["local"].rebuild_at.is_none_or(|at| at > Instant::now())
+            }));
+        }
+    }
+
+    /// Whether a build waits about `secs`.
+    fn about(wait: Option<Duration>, secs: u64) -> bool {
+        wait.is_some_and(|wait| wait <= Duration::from_secs(secs) && wait > Duration::from_secs(secs / 2))
+    }
+
     #[test]
-    fn a_build_that_replaces_its_own_source_does_not_loop() {
-        for (whole, same) in [(false, true), (false, false), (true, true), (true, false)] {
+    fn builds_during_which_the_source_changes_come_slower_and_slower() {
+        let waits: Vec<u64> = (0..14).map(|n| rebuild_wait(n).map_or(0, |wait| wait.as_secs())).collect();
+        assert_eq!(waits, [0, 0, 0, 0, 0, 10, 20, 40, 80, 160, 300, 300, 300, 300]);
+        assert_eq!(rebuild_wait(u32::MAX), Some(LAST_WAIT));
+    }
+
+    /// An agent saves the same file during each of many builds, and stops.
+    #[test]
+    fn the_last_save_is_built_however_many_builds_came_before() {
+        for saves in [5, 7] {
+            // What each build read of the file, before the save that comes during it
+            let read = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&read);
             let runner = Arc::new(WorkRunner(
                 move |source: &Path, n: usize| {
-                    let output = if same { "out".to_string() } else { format!("out {n}") };
+                    let file = source.join("index.ts");
+                    lock_or_recover(&seen).push(fs::read_to_string(&file).unwrap());
+                    if n <= saves {
+                        fs::write(&file, format!("save {n}")).unwrap();
+                    }
+                },
+                AtomicUsize::new(0),
+            ));
+            let local = Unwatched::open(runner.clone(), |source| fs::write(source.join("index.ts"), "v1").unwrap());
+            local.mgr.rebuild("local").unwrap();
+            for (built, wait) in (5..=saves).zip([10, 20, 40]) {
+                assert!(about(local.waits(), wait), "{built}");
+                assert_eq!(runner.1.load(Ordering::SeqCst), built);
+                local.end_wait();
+            }
+            // Built, and the next saves start fresh
+            assert_eq!(local.waits(), None);
+            assert_eq!(lock_or_recover(&read).last().unwrap(), &format!("save {saves}"));
+            assert_eq!(runner.1.load(Ordering::SeqCst), saves + 1);
+            assert_eq!(lock_or_recover(&local.mgr.state.0).entries["local"].changed_builds, 0);
+        }
+    }
+
+    /// The build writes into its own source folder, or puts another in its
+    /// place, with the same content each time, with other content, or under
+    /// another name.
+    #[test]
+    fn a_build_that_replaces_its_own_source_does_not_loop() {
+        for (whole, output) in [(false, "same"), (false, "content"), (false, "name"), (true, "same"), (true, "content"), (true, "name")] {
+            let runner = Arc::new(WorkRunner(
+                move |source: &Path, n: usize| {
+                    let name = if output == "name" { format!("index-{n}.js") } else { "index.js".to_string() };
+                    let text = if output == "content" { format!("out {n}") } else { "out".to_string() };
                     if !whole {
-                        return fs::write(source.join("index.js"), output).unwrap();
+                        return fs::write(source.join(name), text).unwrap();
                     }
                     let (next, old) = (source.with_extension("next"), source.with_extension("old"));
                     fs::create_dir_all(&next).unwrap();
                     fs::copy(source.join("index.ts"), next.join("index.ts")).unwrap();
-                    fs::write(next.join("index.js"), output).unwrap();
+                    fs::write(next.join(name), text).unwrap();
                     fs::rename(source, &old).unwrap();
                     fs::rename(&next, source).unwrap();
                     fs::remove_dir_all(&old).unwrap();
@@ -4212,13 +4330,23 @@ mod tests {
                 runner.1.load(Ordering::SeqCst)
             };
             local.mgr.rebuild("local").unwrap();
-            // The first output is new; the same again is not
-            assert_eq!(builds(), if same { 2 } else { OWN_OUTPUT_BUILDS as usize }, "{whole} {same}");
+            // The first output is new; the same again is not. Else the builds slow down
+            let same = output == "same";
+            assert_eq!(builds(), if same { 2 } else { BUILDS_IN_A_ROW as usize }, "{whole} {output}");
+            if same {
+                assert_eq!(local.waits(), None);
+            } else {
+                assert!(about(local.waits(), 10), "{whole} {output}");
+                local.end_wait();
+                assert_eq!(builds(), BUILDS_IN_A_ROW as usize + 1);
+                assert!(about(local.waits(), 20), "{whole} {output}");
+            }
+            // An edit is built at once, also while a build waits
             let before = builds();
-            // An edit builds as ever
             fs::write(local.source.join("index.ts"), "edited").unwrap();
             local.send(WRITTEN, &local.source.join("index.ts"));
-            assert_eq!(builds(), before + 1, "{whole} {same}");
+            assert_eq!(builds(), before + 1, "{whole} {output}");
+            assert!(if same { local.waits().is_none() } else { about(local.waits(), 10) }, "{whole} {output}");
         }
     }
 
@@ -4238,6 +4366,22 @@ mod tests {
             assert!(local.at_rest());
             assert_eq!(runner.runs("local"), runs);
         }
+
+        // Its build writes there, and the events come after each build
+        let (first, touch) = (runner.runs("local"), || local.send(WRITTEN, &local.source.join("0.ts")));
+        while local.waits().is_none() {
+            assert!(runner.runs("local") < first + BUILDS_IN_A_ROW as usize);
+            touch();
+        }
+        let runs = runner.runs("local");
+        touch();
+        assert!(about(local.waits(), 10));
+        assert_eq!(runner.runs("local"), runs);
+        local.end_wait();
+        assert_eq!(local.waits(), None);
+        assert_eq!(runner.runs("local"), runs + 1);
+        touch();
+        assert!(about(local.waits(), 20));
     }
 
     #[cfg(unix)]

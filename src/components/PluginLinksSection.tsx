@@ -36,7 +36,7 @@ function toLinks(items: LinkSnapshot[]): PluginLink[] {
   }));
 }
 
-function statusBadge({ state, watchPending }: LinkSnapshot['status']): {
+function statusBadge({ state, watchPending, nextBuildAt }: LinkSnapshot['status']): {
   tone: 'neutral' | 'ok' | 'warn' | 'danger';
   label: string;
 } {
@@ -49,17 +49,18 @@ function statusBadge({ state, watchPending }: LinkSnapshot['status']): {
       return { tone: 'danger', label: 'Error' };
     case 'idle':
     default:
+      if (nextBuildAt) return { tone: 'warn', label: 'Waiting to build' };
       return { tone: 'neutral', label: watchPending ? 'Starting…' : 'Watching' };
   }
 }
 
+function clockTime(ts: number): string {
+  return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
 function formatBuildTime(ts?: number, durationMs?: number): string {
   if (!ts) return 'Not built yet';
-  const time = new Date(ts).toLocaleTimeString([], {
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-  });
+  const time = clockTime(ts);
   return typeof durationMs === 'number' ? `Last built ${time} (${durationMs} ms)` : `Last built ${time}`;
 }
 
@@ -395,6 +396,8 @@ export const PluginLinksSection: React.FC<{ api?: PluginLinksApi }> = ({ api = p
                 <span className="settings-plugin-link-time">
                   {formatBuildTime(item.status.lastBuildAt, item.status.durationMs)}
                   {item.status.watchPending && ' · Edits are not watched yet'}
+                  {item.status.nextBuildAt &&
+                    ` · Source changed during the build, next build at ${clockTime(item.status.nextBuildAt)}`}
                 </span>
               </div>
               <div className="hs-local-actions">

@@ -17,6 +17,8 @@ export interface LinkBuildStatus {
   output: string;
   /** The folder is not watched yet; absent once it is, and from an older service */
   watchPending?: boolean;
+  /** The source changed during the last build and is built again then (ms since 1970) */
+  nextBuildAt?: number;
 }
 
 export interface LinkSnapshot extends PluginLink {

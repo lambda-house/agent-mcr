@@ -197,6 +197,28 @@ describe('PluginLinksSection', () => {
     expect(host.textContent).not.toContain('Edits are not watched yet');
   });
 
+  it('says that a change waits to be built, and lets it be built now', async () => {
+    const api = makeApi({
+      links: [
+        {
+          id: 'rex-mode',
+          sourceDir: '/repo/rex',
+          buildCommand: 'npm run build',
+          buildCwd: '/repo',
+          status: { state: 'idle', output: '', lastBuildAt: 1000, durationMs: 5, nextBuildAt: 61_000 },
+        },
+      ],
+    });
+    await act(async () => root.render(<PluginLinksSection api={api} />));
+    await flush();
+    expect(host.textContent).toContain('Waiting to build');
+    expect(host.textContent).toContain('Source changed during the build, next build at');
+    expect(host.textContent).not.toContain('Watching');
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+    await act(async () => buttonByText('Rebuild now').click());
+    expect(api.rebuildSpy).toHaveBeenCalledWith('rex-mode');
+  });
+
   it('supports inline editing, Rebuild now, Unlink, and polling without wiping edit draft', async () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
     const api = makeApi({
