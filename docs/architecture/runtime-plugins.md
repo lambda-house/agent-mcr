@@ -1,6 +1,6 @@
 # Runtime UI Plugins & Hot Reload (`MCR-596`)
 
-External UI plugins load from `<config_dir>/plugins/<id>/` (`~/Library/Application Support/agent-mcr/plugins/<id>/` on macOS, `~/.config/agent-mcr/plugins/<id>/` on Linux, `%LOCALAPPDATA%\agent-mcr\plugins\<id>\` on Windows) without rebuilding the app.
+External UI plugins load from `<config_dir>/plugins/<id>/` (macOS: `~/Library/Application Support/agent-mcr/`) without rebuilding the app.
 
 ## Consent
 
@@ -33,14 +33,12 @@ Each plugin folder `<plugins>/<id>/` (`id`: 1–64 chars `[a-z0-9][a-z0-9_-]*`) 
 - **Path containment (`src-tauri/src/ui_plugins.rs`)**: rejects invalid IDs, `manifest.id` mismatches, files >10 MiB, and symlinks resolving outside the plugin's dir or `<config_dir>/plugins`.
 - **Hot reload (`UiPluginWatcher`)**: watches `<config_dir>/plugins`, debounces 300 ms per id and emits `ui-plugin-changed`. `RuntimePluginManager` reads the plugin again and swaps once its files are approved; `dev` is only a label.
 - **Cleanup & errors**: `setup(api)` may return a cleanup function for disable/swap/`unregister`. Load/setup errors remove `<style>`, roll back partial registrations, surface in Settings → Plugins, and leave other plugins running. Collisions with built-in (`src/plugins/*/`) or `required` IDs are refused.
+- **A crash while drawing** stays with its plugin (`src/plugins/contain.ts`): the plugin is unloaded, the window goes on without it (an app wrapper's leaves the full UI), and the error shows as a load error does. The same files run again only on "Try again" or in a new window. Not contained: an endless loop, or styles.
 - **No React Fast Refresh**: Swaps remount the plugin tree. Keep view state in `usePluginState(pluginId, key, initial)` (cleared on disable/removal; guard first-mount actions there). `useHostedSessions()` is the shared live-session poll (`null` before first read, kept across swaps; prune only when non-null).
 
-## Authoring & Dev Workflow
+## Authoring
 
-1. Create `plugins/<name>/` with `manifest.json`, `index.ts(x)`, and optional CSS.
-2. `npm run plugin:build <name>` (or `plugin:dev` to watch) writes it atomically into `<config_dir>/plugins/<id>/`; or link the source in Settings → Plugins.
-3. Turn the feature on and approve the build in Settings → Plugins, again after each rebuild.
-4. Agents: guide `plugins`, `ui_plugins`.
+`PLUGIN_GUIDE` in `harness.rs` (guide topic `plugins`) says how. `npm run plugin:build <name>` builds `plugins/<name>/` atomically into the plugins folder, or into `MCR_PLUGINS_DIR`.
 
 ## Linked Plugin Sources (`MCR-610`)
 

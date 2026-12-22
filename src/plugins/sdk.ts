@@ -3,6 +3,7 @@ import { createElement } from 'react';
 import { Puzzle } from 'lucide-react';
 import { PluginRegistry, useSurfaceShown, type LayoutNode, type PaletteProvider, type PluginApi as WorkbenchPluginApi, type WorkbenchView, type WorkbenchWindowTool } from '@lambda-house/workbench';
 import { SESSIONS_VIEWS } from '../sessionsView';
+import { Contained } from './contain';
 import type { LayoutPreset, PaneItem } from '../utils/paneLayout';
 import type { HarnessStatus, Hosted, Resumable } from '../utils/harness';
 import type { Session } from '../utils/sessions';
@@ -239,27 +240,36 @@ function TopTabView({ tab }: { tab: TopTabPlugin }) {
   return tab.render({ active: useSurfaceShown() });
 }
 
-/** Agent MCR's plugin API on the workbench's: each register* contributes to its point. */
-function mcrApi(api: WorkbenchPluginApi): PluginApi {
+/** Agent MCR's plugin API on the workbench's: each register* contributes to its point. What draws is contained, so a crash is the plugin's alone. */
+function mcrApi(api: WorkbenchPluginApi, onCrash: (error: unknown) => void): PluginApi {
+  const contained = (owner: unknown, draw: () => React.ReactNode, fallback?: () => React.ReactNode) =>
+    createElement(Contained, { owner, draw, fallback, onCrash });
   return {
     registerTopTab: tab => api.contribute('workbench:view', {
       surface: 'sessions', id: tab.id, label: tab.label, title: tab.title, icon: tab.icon, order: tab.order,
-      render: () => createElement(TopTabView, { tab }),
+      render: () => contained(tab, () => createElement(TopTabView, { tab })),
     }),
     registerPaletteProvider: provider => api.contribute('workbench:palette-provider', provider),
-    registerPaneType: pane => api.contribute('live:pane-type', pane),
-    registerSidebarSection: section => api.contribute('live:sidebar-section', section),
+    registerPaneType: pane => api.contribute('live:pane-type', {
+      ...pane, renderTitle: ctx => contained(pane, () => pane.renderTitle(ctx)), renderBody: ctx => contained(pane, () => pane.renderBody(ctx)),
+    }),
+    registerSidebarSection: section => api.contribute('live:sidebar-section', { ...section, render: ctx => contained(section, () => section.render(ctx)) }),
     registerEmptyAction: action => api.contribute('live:empty-action', action),
     registerSessionEnricher: enricher => api.contribute('live:session-enricher', enricher),
-    registerAppWrapper: wrapper => api.contribute('workbench:wrapper', wrapper),
-    registerWindowTool: tool => api.contribute('workbench:window-tool', tool),
-    registerGlobalOverlay: overlay => api.contribute('sessions:overlay', overlay),
+    // Without its wrapper the window is the full UI
+    registerAppWrapper: wrapper => api.contribute('workbench:wrapper', { ...wrapper, wrap: children => contained(wrapper, () => wrapper.wrap(children), () => children) }),
+    registerWindowTool: tool => api.contribute('workbench:window-tool', { ...tool, render: () => contained(tool, tool.render) }),
+    registerGlobalOverlay: overlay => api.contribute('sessions:overlay', { ...overlay, render: ctx => contained(overlay, () => overlay.render(ctx)) }),
     // A plugin's tab without a group or icon goes under Workspace & Agent, with the puzzle
     registerSettingsTab: tab => api.contribute('workbench:settings-tab', {
       id: tab.id, label: tab.label, group: tab.group ?? 'Workspace & Agent', order: tab.order ?? 100,
-      icon: tab.icon ?? createElement(Puzzle, { size: 15 }), render: tab.render,
+      icon: tab.icon ?? createElement(Puzzle, { size: 15 }), render: () => contained(tab, tab.render),
     }),
-    overrideComponent: (slot, render) => api.overrideSlot(slot, render),
+    overrideComponent: (slot, render) => {
+      const draw = render as (ctx: { defaultRender?: () => React.ReactNode }) => React.ReactNode;
+      const drawn: typeof draw = ctx => contained(render, () => draw(ctx), ctx.defaultRender);
+      api.overrideSlot(slot, drawn as typeof render);
+    },
     onEvent: (event, handler) => api.onEvent(event, handler),
     emitEvent: (event, payload) => api.emitEvent(event, payload),
   };
@@ -268,11 +278,18 @@ function mcrApi(api: WorkbenchPluginApi): PluginApi {
 /** The registry under the names Agent MCR's code reads it by. Which plugins are off stays under agent-mcr:* in localStorage. */
 class McrPluginRegistry {
   readonly workbench = new PluginRegistry(typeof localStorage === 'undefined' ? null : localStorage, 'agent-mcr');
+  private crashHandlers = new Set<(pluginId: string, error: unknown) => void>();
+
+  /** Something a plugin drew threw. It is no longer drawn, whoever listens. */
+  onCrash = (handler: (pluginId: string, error: unknown) => void): (() => void) => {
+    this.crashHandlers.add(handler);
+    return () => { this.crashHandlers.delete(handler); };
+  };
 
   subscribe = (fn: () => void): (() => void) => this.workbench.subscribe(fn);
 
   register(plugin: McrPlugin): void {
-    this.workbench.register({ ...plugin, setup: api => plugin.setup(mcrApi(api)) });
+    this.workbench.register({ ...plugin, setup: api => plugin.setup(mcrApi(api, error => this.crashHandlers.forEach(fn => fn(plugin.id, error)))) });
   }
 
   unregister(pluginId: string): void { this.workbench.unregister(pluginId); }

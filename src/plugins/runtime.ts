@@ -65,6 +65,7 @@ export interface RuntimePluginDeps {
   importBlob?: (code: string, id: string) => Promise<{ plugin?: McrPlugin; default?: McrPlugin }>;
   onChanged?: (handler: (id: string) => void) => Promise<() => void>;
   onPolicy?: (handler: () => void) => Promise<() => void>;
+  onCrash?: (handler: (id: string, error: unknown) => void) => () => void;
   registry?: Pick<typeof pluginRegistry, 'register' | 'unregister' | 'setEnabled'>;
   isReservedId?: (id: string) => boolean;
 }
@@ -101,6 +102,7 @@ export class RuntimePluginManager {
   private readonly importBlob: (code: string, id: string) => Promise<{ plugin?: McrPlugin; default?: McrPlugin }>;
   private readonly onChanged: (handler: (id: string) => void) => Promise<() => void>;
   private readonly onPolicy: (handler: () => void) => Promise<() => void>;
+  private readonly onCrash: (handler: (id: string, error: unknown) => void) => () => void;
   private readonly registry: Pick<typeof pluginRegistry, 'register' | 'unregister' | 'setEnabled'>;
   private readonly isReservedId: (id: string) => boolean;
 
@@ -108,6 +110,8 @@ export class RuntimePluginManager {
   private known = new Map<string, KnownRuntimePlugin>();
   private loaded = new Map<string, LoadedRuntimePlugin>();
   private errors = new Map<string, string>();
+  /** Files that threw while they drew, and what: not run again until they change or the person asks */
+  private crashes = new Map<string, { digest: string; message: string }>();
   private snapshot: RuntimePluginState = { dir: '', known: this.known, loaded: this.loaded, errors: this.errors };
   private listeners = new Set<() => void>();
   private queues = new Map<string, Promise<void>>();
@@ -125,6 +129,7 @@ export class RuntimePluginManager {
         if (event.payload?.id) handler(event.payload.id);
       }));
     this.onPolicy = deps.onPolicy ?? (async (handler) => listen(PLUGINS_POLICY_EVENT, () => handler()));
+    this.onCrash = deps.onCrash ?? pluginRegistry.onCrash;
     this.registry = deps.registry ?? pluginRegistry;
     this.isReservedId = deps.isReservedId ?? isBuiltInOrRequiredPlugin;
   }
@@ -182,6 +187,24 @@ export class RuntimePluginManager {
     if (!this.loaded.has(id)) return;
     this.registry.unregister(id);
     this.loaded.delete(id);
+  }
+
+  /** What a plugin drew threw: the window goes on without it, and Settings → Plugins says why */
+  private crashed(id: string, error: unknown): void {
+    const digest = this.loaded.get(id)?.digest;
+    // A built-in, or unloaded since
+    if (digest === undefined) return;
+    const message = `crashed while drawing: ${errorText(error)}`;
+    this.crashes.set(id, { digest, message });
+    this.unload(id);
+    this.failPlugin(id, message, error);
+    this.notify();
+  }
+
+  /** The person's "Try again" after a failed load or a crash */
+  retry(id: string): Promise<void> {
+    this.crashes.delete(id);
+    return this.handleChanged(id);
   }
 
   /** Runs the plugin's code: only `processChanged` calls it, with code the backend gave for the approved files */
@@ -345,6 +368,14 @@ export class RuntimePluginManager {
       return;
     }
 
+    const crash = this.crashes.get(id);
+    if (crash?.digest === digest) {
+      this.errors.set(id, crash.message);
+      this.notify();
+      return;
+    }
+    this.crashes.delete(id);
+
     // `dev` decides nothing here: files run only after the person approved exactly them
     if (this.loaded.get(id)?.digest !== digest && !(await this.loadBundle({ ...bundle, code }))) {
       this.unload(id);
@@ -356,6 +387,7 @@ export class RuntimePluginManager {
     if (this.startPromise) return this.startPromise;
     this.startPromise = (async () => {
       // Listening first: what changes during the load is read after it
+      this.unlisten.push(this.onCrash((id, error) => this.crashed(id, error)));
       this.unlisten.push(await this.onChanged((id) => void this.handleChanged(id)));
       this.unlisten.push(await this.onPolicy(() => {
         this.policyVersion++;
@@ -385,6 +417,7 @@ export class RuntimePluginManager {
     this.loaded.clear();
     this.known.clear();
     this.errors.clear();
+    this.crashes.clear();
     this.startPromise = null;
     this.notify();
   }
