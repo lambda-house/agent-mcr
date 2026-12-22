@@ -8,11 +8,11 @@ import {
   useStore,
   useTitleBar,
 } from '@agent-mcr/host';
-import SimpleWorkspace from './SimpleWorkspace';
+import GridWorkspace from './GridWorkspace';
 import '@ui-sdk/core/web.css';
-import './rex-mode.css';
+import './spatial-grid.css';
 
-function RexModeShell({ children }: { children: ReactNode }) {
+function SpatialGridShell({ children }: { children: ReactNode }) {
   const titleBar = useTitleBar();
   const settingsOpen = useStore((s) => s.settingsOpen);
   const setSettingsOpen = useStore((s) => s.setSettingsOpen);
@@ -44,7 +44,7 @@ function RexModeShell({ children }: { children: ReactNode }) {
 
   return (
     <>
-      <SimpleWorkspace titleBar={titleBar} />
+      <GridWorkspace titleBar={titleBar} />
       <SettingsDialog open={settingsOpen} onClose={() => setSettingsOpen(false)} tabs={settingsTabs} />
       {overlays.map((overlay) => (
         <Fragment key={overlay.id}>{overlay.render()}</Fragment>
@@ -54,7 +54,7 @@ function RexModeShell({ children }: { children: ReactNode }) {
 }
 
 export const plugin = createPlugin({
-  id: 'rex-mode',
+  id: 'spatial-grid',
   name: 'Spatial Grid Mode',
   version: '1.1.0',
   description:
@@ -62,11 +62,11 @@ export const plugin = createPlugin({
   defaultDisabled: true,
   setup(api) {
     api.registerAppWrapper({
-      id: 'rex-mode',
+      id: 'spatial-grid',
       // After the reader (10) and journal (20) providers: the shell replaces the Workbench window,
       // and the host's Memory & Documents pane needs the reader's context above it.
       order: 30,
-      wrap: (children) => <RexModeShell>{children}</RexModeShell>,
+      wrap: (children) => <SpatialGridShell>{children}</SpatialGridShell>,
     });
   },
 });

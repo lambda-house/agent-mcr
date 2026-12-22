@@ -85,7 +85,7 @@ import {
   type Resumable,
   type TitleBar,
 } from '@agent-mcr/host';
-import RexCanvas, { WindowBoundary, type CanvasWindowChrome } from './RexCanvas';
+import GridCanvas, { WindowBoundary, type CanvasWindowChrome } from './GridCanvas';
 import EmptyGrid from './EmptyGrid';
 import SpatialGrid, { type GridSession } from './SpatialGrid';
 import {
@@ -106,15 +106,15 @@ import {
   type CanvasView,
   type CanvasWindow,
 } from './canvasModel';
-import './rex-mode.css';
+import './spatial-grid.css';
 import { flattenActiveSessions } from './projects';
 import { HeaderFigures, asksOperator, canMarkSeen, sessionMetrics, stateMark } from './liveRow';
 
-const PINNED_KEY = 'agent-mcr-simple-folders';
-const PLUGIN_ID = 'rex-mode';
-/** How long a window's closing transition runs before it is removed (matches rex-mode.css) */
+const PINNED_KEY = 'spatial-grid.pinned-folders';
+const PLUGIN_ID = 'spatial-grid';
+/** How long a window's closing transition runs before it is removed (matches spatial-grid.css) */
 const WINDOW_CLOSE_MS = 120;
-/** The agent panel's grow from its card and shrink back to it (matches rex-mode.css) */
+/** The agent panel's grow from its card and shrink back to it (matches spatial-grid.css) */
 const EXPAND_ENTER_MS = 200;
 const EXPAND_LEAVE_MS = 160;
 
@@ -182,11 +182,11 @@ interface ControlItem {
   run: () => void;
 }
 
-export interface SimpleWorkspaceProps {
+export interface GridWorkspaceProps {
   titleBar: TitleBar;
 }
 
-export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
+export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
   const theme = useStore((s) => s.theme);
   const setTheme = useStore((s) => s.setTheme);
   const settingsOpen = useStore((s) => s.settingsOpen);
@@ -430,7 +430,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
   const [expandSide, setExpandSide] = useState<{ id: string; view: CanvasView } | null>(null);
   const cardRect = (id: string) => {
     const shell = shellRef.current;
-    const card = shell?.querySelector(`.rex-grid-card[data-session-id="${CSS.escape(id)}"]`);
+    const card = shell?.querySelector(`.sg-grid-card[data-session-id="${CSS.escape(id)}"]`);
     if (!shell || !card) return null;
     const s = shell.getBoundingClientRect();
     const c = card.getBoundingClientRect();
@@ -452,7 +452,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         setTimeout(() => setCanvas((prev) => finishClose(prev, id)), WINDOW_CLOSE_MS);
       }
       requestAnimationFrame(() =>
-        shellRef.current?.querySelector<HTMLElement>('.rex-canvas-base .rex-grid')?.focus({ preventScroll: true }),
+        shellRef.current?.querySelector<HTMLElement>('.sg-canvas-base .sg-grid')?.focus({ preventScroll: true }),
       );
     },
     [setCanvas],
@@ -981,7 +981,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         label: 'Turn off Spatial Grid Mode',
         meta: 'Return to the full workspace',
         icon: <PowerOff size={13} />,
-        run: () => pluginRegistry.setEnabled('rex-mode', false),
+        run: () => pluginRegistry.setEnabled('spatial-grid', false),
       },
     );
 
@@ -1110,8 +1110,8 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
           e.stopPropagation();
           setPaletteOpen(false);
         } else if (
-          document.querySelector('.rex-expand') &&
-          !(e.target as Element | null)?.closest?.('.rex-expand .rex-window-body')
+          document.querySelector('.sg-expand') &&
+          !(e.target as Element | null)?.closest?.('.sg-expand .sg-window-body')
         ) {
           // Esc inside the terminal stays the agent's (it interrupts a turn); elsewhere it closes the panel
           e.preventDefault();
@@ -1178,8 +1178,8 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || e.defaultPrevented || paletteOpen || expandedId) return;
       const target = e.target as Element | null;
-      const win = target?.closest?.('.rex-window');
-      if (!win || target!.closest('.rex-window-terminal, input, textarea, select, [contenteditable="true"], [role="dialog"], [role="menu"]')) return;
+      const win = target?.closest?.('.sg-window');
+      if (!win || target!.closest('.sg-window-terminal, input, textarea, select, [contenteditable="true"], [role="dialog"], [role="menu"]')) return;
       const id = win.getAttribute('data-window-id');
       if (!id) return;
       e.preventDefault();
@@ -1192,7 +1192,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
   const renderOverlayBody = (view: Exclude<CanvasView, 'changes' | 'documents' | 'profile'>) => {
     if (view === 'history') {
       return (
-        <div className="session-cockpit rex-sheet-fill">
+        <div className="session-cockpit sg-sheet-fill">
           <JournalProvider journal={journalWithResume}>
             <JournalView active={true} />
           </JournalProvider>
@@ -1201,7 +1201,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     }
     if (view === 'slack') {
       return (
-        <div className="session-cockpit rex-sheet-fill">
+        <div className="session-cockpit sg-sheet-fill">
           <FeatureGate id={FEATURE.slack}>
             <PanesView view="slack" />
           </FeatureGate>
@@ -1210,7 +1210,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     }
     if (view === 'stats') {
       return (
-        <div className="hs-stats rex-sheet-stats">
+        <div className="hs-stats sg-sheet-stats">
           <AppCountersList active={true} />
         </div>
       );
@@ -1218,7 +1218,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     const boardPane = boardPanes.find((p) => p.type === view);
     if (boardPane) {
       return (
-        <div className="session-cockpit rex-sheet-fill">
+        <div className="session-cockpit sg-sheet-fill">
           {boardPane.render({
             leaf: null,
             pane: { type: boardPane.type, key: view },
@@ -1236,7 +1236,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     if (view === 'changes' || view === 'documents' || view === 'profile') {
       const session = sessionId ? hostedById.get(sessionId) : undefined;
       if (!session) {
-        return <div className="rex-window-missing">The session for this panel is no longer available.</div>;
+        return <div className="sg-window-missing">The session for this panel is no longer available.</div>;
       }
       if (view === 'changes') return <ChangesPane session={session} active={true} />;
       if (view === 'documents') return <DocumentsPane folder={session.cwd} active={true} />;
@@ -1249,11 +1249,11 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
     if (win.content.kind === 'session') {
       const h = hostedById.get(win.content.sessionId);
       if (!h) {
-        return <div className="rex-window-missing">This session is no longer running.</div>;
+        return <div className="sg-window-missing">This session is no longer running.</div>;
       }
       const label = liveSessionLabel(h, sessionTitles);
       return (
-        <div className="rex-window-terminal">
+        <div className="sg-window-terminal">
           <TerminalPane
             id={h.id}
             name={label}
@@ -1277,7 +1277,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
       if (!h) {
         return {
           title: 'Session',
-          heading: <span className="rex-window-title-text">Session</span>,
+          heading: <span className="sg-window-title-text">Session</span>,
         };
       }
       const label = liveSessionLabel(h, sessionTitles);
@@ -1306,7 +1306,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
               </span>
             )}
             <AgentMark profile={profile} size={12} />
-            <span className="rex-window-title-text">{label}</span>
+            <span className="sg-window-title-text">{label}</span>
             {executors > 0 && (
               <span
                 className="hs-rel supervisor"
@@ -1318,17 +1318,17 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
               </span>
             )}
             {projectName && (
-              <span className="hs-rel subdir rex-window-tag" title={flat?.projectRoot}>
+              <span className="hs-rel subdir sg-window-tag" title={flat?.projectRoot}>
                 {projectName}
               </span>
             )}
             {flat?.branchTag && (
-              <span className="hs-rel subdir rex-window-tag" title={`Worktree / branch: ${flat.branchTag}`}>
+              <span className="hs-rel subdir sg-window-tag" title={`Worktree / branch: ${flat.branchTag}`}>
                 <GitBranch size={9} aria-hidden="true" />
                 {flat.branchTag}
               </span>
             )}
-            <span className={`hs-state ${mark.kind} rex-window-state`}>
+            <span className={`hs-state ${mark.kind} sg-window-state`}>
               {mark.kind === 'done' ? (
                 <Check size={10} strokeWidth={3} aria-label={STATE_LABEL[state]} />
               ) : (
@@ -1343,7 +1343,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
           <>
             <button
               type="button"
-              className="rex-window-btn"
+              className="sg-window-btn"
               aria-label={`Changes for ${label}`}
               title={side ? (side.view === 'changes' ? 'Hide Changes' : 'Show Changes beside the terminal') : 'Open Changes'}
               aria-pressed={side ? side.view === 'changes' : undefined}
@@ -1358,7 +1358,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
             </button>
             <button
               type="button"
-              className="rex-window-btn"
+              className="sg-window-btn"
               aria-label={`Documents for ${label}`}
               title={side ? (side.view === 'documents' ? 'Hide Memory & Documents' : 'Show Memory & Documents beside the terminal') : 'Open Memory & Documents'}
               aria-pressed={side ? side.view === 'documents' : undefined}
@@ -1373,7 +1373,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
             </button>
             <button
               type="button"
-              className="rex-window-btn"
+              className="sg-window-btn"
               aria-label={`Profile for ${label}`}
               title={side ? (side.view === 'profile' ? 'Hide Profile & Usage' : 'Show Profile & Usage beside the terminal') : 'Open Profile & Usage'}
               aria-pressed={side ? side.view === 'profile' : undefined}
@@ -1388,7 +1388,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
             </button>
             <button
               type="button"
-              className="rex-window-btn"
+              className="sg-window-btn"
               aria-label={`Close session ${label}`}
               title="Close session: ends it and removes the agent"
               onClick={(e) => {
@@ -1411,7 +1411,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
       heading: (
         <>
           <ViewIcon view={view} size={12} />
-          <span className="rex-window-title-text">{title}</span>
+          <span className="sg-window-title-text">{title}</span>
         </>
       ),
     };
@@ -1448,8 +1448,8 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
   );
 
   return (
-    <div className="rex-shell" data-ui-mode="simple" ref={shellRef}>
-      <RexCanvas
+    <div className="sg-shell" data-ui-mode="simple" ref={shellRef}>
+      <GridCanvas
         state={canvas}
         onState={setCanvas}
         chrome={windowChrome}
@@ -1482,17 +1482,17 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
         return (
           <>
             <div
-              className={`rex-expand-backdrop${expandPhase === 'leave' ? ' away' : ''}`}
+              className={`sg-expand-backdrop${expandPhase === 'leave' ? ' away' : ''}`}
               aria-hidden="true"
               onPointerDown={() => collapseSession()}
             />
-            <div key={expandedId} ref={panelRef} className={`rex-expand ${expandPhase}${side ? ' with-side' : ''}`} role="dialog" aria-label={label}>
-              <div className="rex-window-strip rex-expand-strip">
-                <span className="rex-window-title">{chrome.heading}</span>
-                <span className="rex-window-actions">
+            <div key={expandedId} ref={panelRef} className={`sg-expand ${expandPhase}${side ? ' with-side' : ''}`} role="dialog" aria-label={label}>
+              <div className="sg-window-strip sg-expand-strip">
+                <span className="sg-window-title">{chrome.heading}</span>
+                <span className="sg-window-actions">
                   {/* Its views show inside the panel; Stop acts on the canvas, and the panel steps aside for it */}
                   <span
-                    className="rex-window-actions"
+                    className="sg-window-actions"
                     onClickCapture={(e) => {
                       if (!(e.target as Element).closest('[data-side]')) collapseSession(false);
                     }}
@@ -1502,7 +1502,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
                   {canMarkSeen(expandedHosted) && (
                     <button
                       type="button"
-                      className="rex-window-btn"
+                      className="sg-window-btn"
                       aria-label="Mark seen"
                       title="Mark seen: it ended with this ask open, nothing is left to answer in its terminal"
                       onClick={() =>
@@ -1516,7 +1516,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
                   )}
                   <button
                     type="button"
-                    className="rex-window-btn"
+                    className="sg-window-btn"
                     aria-label="Close (Esc)"
                     title="Close (Esc)"
                     onClick={() => collapseSession()}
@@ -1525,10 +1525,10 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
                   </button>
                 </span>
               </div>
-              <div className="rex-window-body rex-expand-body">
-                <div className="rex-expand-main">{renderWindowBody(win, true)}</div>
+              <div className="sg-window-body sg-expand-body">
+                <div className="sg-expand-main">{renderWindowBody(win, true)}</div>
                 {side && (
-                  <section className="rex-expand-side" aria-label={`${viewTitle(side)} for ${label}`}>
+                  <section className="sg-expand-side" aria-label={`${viewTitle(side)} for ${label}`}>
                     <WindowBoundary key={side}>{renderViewBody(side, expandedId)}</WindowBoundary>
                   </section>
                 )}
@@ -1539,25 +1539,25 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
       })()}
 
       {/* Top bar: floating over the full-window canvas */}
-      <header className="rex-topbar" {...topRowProps(titleBar)}>
-        <div className="rex-topbar-spacer" />
+      <header className="sg-topbar" {...topRowProps(titleBar)}>
+        <div className="sg-topbar-spacer" />
         {waitingCount > 0 && (
           <button
             type="button"
-            className="rex-attention-btn"
+            className="sg-attention-btn"
             aria-label="Focus next waiting session"
             title="Focus next waiting session"
             {...NO_DRAG}
             onClick={focusNextWaiting}
           >
-            <span className="rex-dot waiting" />
+            <span className="sg-dot waiting" />
             <span>{waitingCount} need you</span>
           </button>
         )}
-        <div className="rex-topbar-tools" {...NO_DRAG}>
+        <div className="sg-topbar-tools" {...NO_DRAG}>
           <button
             type="button"
-            className="rex-icon-btn"
+            className="sg-icon-btn"
             aria-label="Control panel"
             title={`Control panel (${modSymbol}K)`}
             onClick={() => {
@@ -1568,7 +1568,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
           </button>
           <button
             type="button"
-            className="rex-icon-btn"
+            className="sg-icon-btn"
             aria-label="Settings"
             title={`Settings (${modSymbol},)`}
             onClick={() => setSettingsOpen(true)}
@@ -1579,14 +1579,14 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
       </header>
 
       {(error || (consentNeeded && gridSessions.length > 0)) && (
-        <div className="rex-notices">
+        <div className="sg-notices">
           {error && (
-            <div className="rex-error" role="alert">
+            <div className="sg-error" role="alert">
               {error}
             </div>
           )}
           {consentNeeded && gridSessions.length > 0 && (
-            <div className="rex-consent">
+            <div className="sg-consent">
               <strong>Background service required</strong>
               <span>Allow Agent MCR's background runner to host persistent terminal and agent sessions.</span>
               <Button variant="primary" size="sm" onClick={() => void allowBackground()}>
@@ -1605,9 +1605,9 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
           if (!open) setNewStep(null);
         }}
       >
-        <DialogBackdrop className="rex-palette-backdrop" />
-        <DialogContent className="rex-palette">
-          <DialogTitle className="rex-sr-only">Control panel</DialogTitle>
+        <DialogBackdrop className="sg-palette-backdrop" />
+        <DialogContent className="sg-palette">
+          <DialogTitle className="sg-sr-only">Control panel</DialogTitle>
           <Command
             key={newStep ? JSON.stringify(newStep) : 'root'}
             onAction={(value) => {
@@ -1617,10 +1617,10 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
               chosen?.run();
             }}
           >
-            <div className="rex-palette-input-wrap">
+            <div className="sg-palette-input-wrap">
               <Search size={15} aria-hidden="true" />
               <CommandInput
-                className="rex-palette-input"
+                className="sg-palette-input"
                 aria-label="Search control panel"
                 placeholder={
                   !newStep
@@ -1631,24 +1631,24 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
                 }
               />
             </div>
-            <CommandEmpty className="rex-palette-empty">
+            <CommandEmpty className="sg-palette-empty">
               No matching sessions, views, or commands.
             </CommandEmpty>
-            <CommandList className="rex-palette-list">
+            <CommandList className="sg-palette-list">
               {controlGroups.map((group) => (
-                <CommandGroup key={group.name} className="rex-palette-group-wrap">
-                  <CommandGroupLabel className="rex-palette-group">{group.name}</CommandGroupLabel>
+                <CommandGroup key={group.name} className="sg-palette-group-wrap">
+                  <CommandGroupLabel className="sg-palette-group">{group.name}</CommandGroupLabel>
                   {group.items.map((item) => (
                     <CommandItem
                       key={item.id}
                       value={item.id}
                       label={item.label}
                       keywords={item.meta ? [item.group, item.meta] : [item.group]}
-                      className="rex-palette-item"
+                      className="sg-palette-item"
                     >
-                      <CommandItemIcon className="rex-palette-item-icon">{item.icon}</CommandItemIcon>
-                      <CommandItemText className="rex-palette-item-title">{item.label}</CommandItemText>
-                      {item.meta && <span className="rex-palette-item-meta">{item.meta}</span>}
+                      <CommandItemIcon className="sg-palette-item-icon">{item.icon}</CommandItemIcon>
+                      <CommandItemText className="sg-palette-item-title">{item.label}</CommandItemText>
+                      {item.meta && <span className="sg-palette-item-meta">{item.meta}</span>}
                     </CommandItem>
                   ))}
                 </CommandGroup>

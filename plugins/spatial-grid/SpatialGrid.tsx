@@ -79,10 +79,10 @@ import {
 
 export type { GridSession } from './gridParts';
 
-const PLUGIN_ID = 'rex-mode';
+const PLUGIN_ID = 'spatial-grid';
 const HOVER_REST_MS = 120;
-const LAYOUT_KEY = 'rex-mode.grid-layout';
-const PAN_KEY = 'rex-mode.grid-pan';
+const LAYOUT_KEY = 'spatial-grid.grid-layout';
+const PAN_KEY = 'spatial-grid.grid-pan';
 
 function readStored(key: string): string | null {
   try {
@@ -203,7 +203,7 @@ export interface SpatialGridProps {
 export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGridProps) {
   const reducedMotion = useReducedMotion();
   const rootRef = useRef<HTMLDivElement>(null);
-  const patternId = `rex-grid-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
+  const patternId = `sg-grid-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
 
   // Places, sizes, collapsed projects and the pan outlive a hot swap (host state) and a restart of
   // the app (local storage)
@@ -336,7 +336,7 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
     const el = rootRef.current;
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
-      if ((e.target as Element | null)?.closest?.('.rex-grid-command')) return;
+      if ((e.target as Element | null)?.closest?.('.sg-grid-command')) return;
       e.preventDefault();
       cancelAnimationFrame(panAnim.current);
       const unit = e.deltaMode === 1 ? 16 : 1;
@@ -849,7 +849,7 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
 
   const onRootPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     const target = e.target as Element;
-    if (target.closest('.rex-grid-card, .rex-grid-tile, .rex-grid-frame, .rex-grid-selbar, .rex-grid-selection, .rex-grid-command')) return;
+    if (target.closest('.sg-grid-card, .sg-grid-tile, .sg-grid-frame, .sg-grid-selbar, .sg-grid-selection, .sg-grid-command')) return;
     rootRef.current?.focus({ preventScroll: true });
     if (commandOpen) setCommandOpen(false);
     setPeek(null);
@@ -979,7 +979,7 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
   return (
     <div
       ref={rootRef}
-      className={`rex-grid${space ? ' space' : ''}${interaction?.type === 'pan' ? ' panning' : ''}`}
+      className={`sg-grid${space ? ' space' : ''}${interaction?.type === 'pan' ? ' panning' : ''}`}
       tabIndex={-1}
       aria-label="Spatial grid of agent sessions"
       onPointerDown={onRootPointerDown}
@@ -989,7 +989,7 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
       }}
       onBlur={() => setSpace(false)}
     >
-      <svg className="rex-grid-bg" aria-hidden="true">
+      <svg className="sg-grid-bg" aria-hidden="true">
         <defs>
           <pattern
             id={patternId}
@@ -1005,7 +1005,7 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
         <rect width="100%" height="100%" fill={`url(#${patternId})`} />
       </svg>
 
-      <div className="rex-grid-world" style={{ transform: `translate(${pan.x}px, ${pan.y}px)` }}>
+      <div className="sg-grid-world" style={{ transform: `translate(${pan.x}px, ${pan.y}px)` }}>
         {frames.map((f) => (
           <ProjectFrame
             key={f.id}
@@ -1050,7 +1050,7 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
             return (
               <div
                 key={`ghost-${r.id}`}
-                className={`rex-grid-ghost${interaction.valid ? '' : ' invalid'}`}
+                className={`sg-grid-ghost${interaction.valid ? '' : ' invalid'}`}
                 style={{ width: px.width, height: px.height, transform: `translate(${px.left}px, ${px.top}px)` }}
               />
             );
@@ -1139,7 +1139,7 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
 
       {interaction?.type === 'marquee' && (
         <div
-          className="rex-grid-marquee"
+          className="sg-grid-marquee"
           style={{
             left: interaction.rect.left,
             top: interaction.rect.top,
@@ -1151,7 +1151,7 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
 
       {commandOpen && (
         <div
-          className="rex-grid-command"
+          className="sg-grid-command"
           onPointerDown={stop}
           onKeyDown={(e) => {
             if (e.key !== 'Escape') return;
@@ -1167,54 +1167,54 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
               runCommand(value);
             }}
           >
-            <div className="rex-palette-input-wrap">
+            <div className="sg-palette-input-wrap">
               <Search size={14} aria-hidden="true" />
-              <CommandInput className="rex-palette-input" aria-label="Find on the grid" placeholder="Find a session or project…" autoFocus />
+              <CommandInput className="sg-palette-input" aria-label="Find on the grid" placeholder="Find a session or project…" autoFocus />
             </div>
-            <CommandEmpty className="rex-palette-empty">No matching sessions or projects.</CommandEmpty>
-            <CommandList className="rex-palette-list">
+            <CommandEmpty className="sg-palette-empty">No matching sessions or projects.</CommandEmpty>
+            <CommandList className="sg-palette-list">
               {waiting.length > 0 && (
-                <CommandGroup className="rex-palette-group-wrap">
-                  <CommandGroupLabel className="rex-palette-group">Needs you</CommandGroupLabel>
+                <CommandGroup className="sg-palette-group-wrap">
+                  <CommandGroupLabel className="sg-palette-group">Needs you</CommandGroupLabel>
                   {waiting.map((s) => (
-                    <CommandItem key={s.hosted.id} value={`need:${s.hosted.id}`} label={s.label} keywords={[s.projectName, 'needs you']} className="rex-palette-item">
-                      <CommandItemIcon className="rex-palette-item-icon">
+                    <CommandItem key={s.hosted.id} value={`need:${s.hosted.id}`} label={s.label} keywords={[s.projectName, 'needs you']} className="sg-palette-item">
+                      <CommandItemIcon className="sg-palette-item-icon">
                         <AgentMark profile={s.hosted.harness?.profile || s.hosted.meta.profile || ''} size={13} />
                       </CommandItemIcon>
-                      <CommandItemText className="rex-palette-item-title">{s.label}</CommandItemText>
-                      <span className="rex-palette-item-meta">{s.hosted.harness?.attention?.text}</span>
+                      <CommandItemText className="sg-palette-item-title">{s.label}</CommandItemText>
+                      <span className="sg-palette-item-meta">{s.hosted.harness?.attention?.text}</span>
                     </CommandItem>
                   ))}
                 </CommandGroup>
               )}
-              <CommandGroup className="rex-palette-group-wrap">
-                <CommandGroupLabel className="rex-palette-group">Sessions</CommandGroupLabel>
+              <CommandGroup className="sg-palette-group-wrap">
+                <CommandGroupLabel className="sg-palette-group">Sessions</CommandGroupLabel>
                 {sessions.map((s) => (
                   <CommandItem
                     key={s.hosted.id}
                     value={`session:${s.hosted.id}`}
                     label={s.label}
                     keywords={[s.projectName, s.branch ?? '']}
-                    className="rex-palette-item"
+                    className="sg-palette-item"
                   >
-                    <CommandItemIcon className="rex-palette-item-icon">
+                    <CommandItemIcon className="sg-palette-item-icon">
                       <AgentMark profile={s.hosted.harness?.profile || s.hosted.meta.profile || ''} size={13} />
                     </CommandItemIcon>
-                    <CommandItemText className="rex-palette-item-title">{s.label}</CommandItemText>
-                    <span className="rex-palette-item-meta">{[s.projectName, s.branch].filter(Boolean).join(' · ')}</span>
+                    <CommandItemText className="sg-palette-item-title">{s.label}</CommandItemText>
+                    <span className="sg-palette-item-meta">{[s.projectName, s.branch].filter(Boolean).join(' · ')}</span>
                   </CommandItem>
                 ))}
               </CommandGroup>
-              <CommandGroup className="rex-palette-group-wrap">
-                <CommandGroupLabel className="rex-palette-group">Projects</CommandGroupLabel>
+              <CommandGroup className="sg-palette-group-wrap">
+                <CommandGroupLabel className="sg-palette-group">Projects</CommandGroupLabel>
                 {[...projects].map(([id, p]) => (
                   <React.Fragment key={id}>
-                    <CommandItem value={`project:${id}`} label={`Go to ${p.name}`} keywords={[id]} className="rex-palette-item">
-                      <CommandItemIcon className="rex-palette-item-icon">
+                    <CommandItem value={`project:${id}`} label={`Go to ${p.name}`} keywords={[id]} className="sg-palette-item">
+                      <CommandItemIcon className="sg-palette-item-icon">
                         <Folder size={13} />
                       </CommandItemIcon>
-                      <CommandItemText className="rex-palette-item-title">{`Go to ${p.name}`}</CommandItemText>
-                      <span className="rex-palette-item-meta">
+                      <CommandItemText className="sg-palette-item-title">{`Go to ${p.name}`}</CommandItemText>
+                      <span className="sg-palette-item-meta">
                         {p.members.length} {p.members.length === 1 ? 'session' : 'sessions'}
                       </span>
                     </CommandItem>
@@ -1222,12 +1222,12 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
                       value={`toggle:${id}`}
                       label={`${collapsed.has(id) ? 'Expand' : 'Collapse'} ${p.name}`}
                       keywords={[id]}
-                      className="rex-palette-item"
+                      className="sg-palette-item"
                     >
-                      <CommandItemIcon className="rex-palette-item-icon">
+                      <CommandItemIcon className="sg-palette-item-icon">
                         <Folder size={13} />
                       </CommandItemIcon>
-                      <CommandItemText className="rex-palette-item-title">{`${collapsed.has(id) ? 'Expand' : 'Collapse'} ${p.name}`}</CommandItemText>
+                      <CommandItemText className="sg-palette-item-title">{`${collapsed.has(id) ? 'Expand' : 'Collapse'} ${p.name}`}</CommandItemText>
                     </CommandItem>
                   </React.Fragment>
                 ))}

@@ -1182,7 +1182,7 @@ mod tests {
 
     #[test]
     fn validates_plugin_ids_strictly() {
-        assert!(is_valid_plugin_id("rex-mode"));
+        assert!(is_valid_plugin_id("spatial-grid"));
         assert!(is_valid_plugin_id("my_plugin_2"));
         assert!(is_valid_plugin_id("0abc"));
 
@@ -1828,27 +1828,27 @@ mod tests {
         let raw = Path::new("/tmp/plugins");
 
         assert_eq!(
-            extract_changed_plugin_id(canon, raw, Path::new("/private/tmp/plugins/rex-mode/index.js")),
-            Some("rex-mode".to_string())
+            extract_changed_plugin_id(canon, raw, Path::new("/private/tmp/plugins/spatial-grid/index.js")),
+            Some("spatial-grid".to_string())
         );
         assert_eq!(
-            extract_changed_plugin_id(canon, raw, Path::new("/tmp/plugins/rex-mode/style.css")),
-            Some("rex-mode".to_string())
+            extract_changed_plugin_id(canon, raw, Path::new("/tmp/plugins/spatial-grid/style.css")),
+            Some("spatial-grid".to_string())
         );
         assert_eq!(
-            extract_changed_plugin_id(canon, raw, Path::new("/tmp/plugins/rex-mode/manifest.json")),
-            Some("rex-mode".to_string())
+            extract_changed_plugin_id(canon, raw, Path::new("/tmp/plugins/spatial-grid/manifest.json")),
+            Some("spatial-grid".to_string())
         );
         assert_eq!(
-            extract_changed_plugin_id(canon, raw, Path::new("/tmp/plugins/rex-mode")),
-            Some("rex-mode".to_string())
+            extract_changed_plugin_id(canon, raw, Path::new("/tmp/plugins/spatial-grid")),
+            Some("spatial-grid".to_string())
         );
         assert_eq!(
-            extract_changed_plugin_id(canon, raw, Path::new("/tmp/plugins/rex-mode/.index.js.tmp")),
+            extract_changed_plugin_id(canon, raw, Path::new("/tmp/plugins/spatial-grid/.index.js.tmp")),
             None
         );
         assert_eq!(
-            extract_changed_plugin_id(canon, raw, Path::new("/tmp/plugins/rex-mode/notes.txt")),
+            extract_changed_plugin_id(canon, raw, Path::new("/tmp/plugins/spatial-grid/notes.txt")),
             None
         );
         assert_eq!(
@@ -1856,11 +1856,11 @@ mod tests {
             None
         );
         assert_eq!(
-            extract_changed_plugin_id(canon, raw, Path::new("/tmp/plugins/rex-mode/sub/foo.txt")),
+            extract_changed_plugin_id(canon, raw, Path::new("/tmp/plugins/spatial-grid/sub/foo.txt")),
             None
         );
         assert_eq!(
-            extract_changed_plugin_id(canon, raw, Path::new("/tmp/plugins/rex-mode/sub/index.js")),
+            extract_changed_plugin_id(canon, raw, Path::new("/tmp/plugins/spatial-grid/sub/index.js")),
             None
         );
     }
@@ -1896,7 +1896,7 @@ mod tests {
             // pending ids between pushes if the scheduler pauses the test.
             |deb| {
                 for _ in 0..5 {
-                    deb.push("rex-mode".to_string());
+                    deb.push("spatial-grid".to_string());
                 }
             },
         );
@@ -1904,7 +1904,7 @@ mod tests {
         let first = rx.recv_timeout(Duration::from_secs(5));
         debouncer.stop();
         handle.join().unwrap();
-        assert_eq!(first.unwrap(), "rex-mode");
+        assert_eq!(first.unwrap(), "spatial-grid");
         assert!(rx.try_recv().is_err(), "one burst must emit only once");
     }
 

@@ -6,7 +6,7 @@ import type { ReactNode } from 'react';
  * only, so nothing in the text is ever read as HTML. The host gives plugins no markdown renderer.
  */
 export function Markdown({ text }: { text: string }) {
-  return <div className="rex-md">{blocks(text)}</div>;
+  return <div className="sg-md">{blocks(text)}</div>;
 }
 
 function blocks(text: string): ReactNode[] {
@@ -94,7 +94,7 @@ function inline(text: string): ReactNode[] {
       const label = t.slice(1, t.indexOf(']('));
       const href = t.slice(t.indexOf('](') + 2, -1);
       out.push(
-        <span key={k} className="rex-md-link" title={href}>
+        <span key={k} className="sg-md-link" title={href}>
           {inline(label)}
         </span>,
       );

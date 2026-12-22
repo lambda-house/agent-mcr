@@ -25,7 +25,7 @@ A plugin runs in the window with **full app and Tauri IPC access**: no sandbox, 
 
 - `initPluginHost()` (`src/plugins/host.ts`) sets `globalThis.__MCR_HOST__` before plugins load.
 - The import map in `index.html` maps the 9 allowed specifiers to `public/plugin-shims/`; modules load from Blob URLs. WebView2: untested.
-- `@agent-mcr/host` (`HOST_API_VERSION = "0"`) is **unstable** and holds only what `rex-mode` imports.
+- `@agent-mcr/host` (`HOST_API_VERSION = "0"`) is **unstable** and holds only what `spatial-grid` imports.
 
 ## Loader, Watcher & Failure Rules
 

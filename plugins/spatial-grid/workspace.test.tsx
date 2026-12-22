@@ -7,7 +7,7 @@ import { LaunchPermissionsBadge } from './liveRow';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PLATFORM, pickDirectory, pluginRegistry, harnessApi, usePluginState, useStore, type HarnessStatus, type Hosted } from '@agent-mcr/host';
 import { addWindow, initialCanvas, type CanvasState } from './canvasModel';
-import SimpleWorkspace from './SimpleWorkspace';
+import GridWorkspace from './GridWorkspace';
 import { plugin } from './index';
 import { flattenActiveSessions, usualAgent, usualFolder, type PastSession } from './projects';
 
@@ -115,16 +115,16 @@ const flush = async () => {
   });
 };
 
-const windowOf = (pane: Element | null) => pane?.closest<HTMLElement>('.rex-window') ?? null;
-const windowIds = () => [...host.querySelectorAll<HTMLElement>('.rex-window')].map((w) => w.getAttribute('data-window-id'));
+const windowOf = (pane: Element | null) => pane?.closest<HTMLElement>('.sg-window') ?? null;
+const windowIds = () => [...host.querySelectorAll<HTMLElement>('.sg-window')].map((w) => w.getAttribute('data-window-id'));
 const terminalIds = () =>
   [...host.querySelectorAll<HTMLElement>('[data-testid="terminal-pane"]')].map((e) => e.getAttribute('data-session-id'));
-const focusedWindow = () => host.querySelector<HTMLElement>('.rex-window.focused');
+const focusedWindow = () => host.querySelector<HTMLElement>('.sg-window.focused');
 const openPalette = async () => {
   await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Control panel"]')!.click());
   await flush();
 };
-const palette = () => document.querySelector<HTMLElement>('[role="dialog"]:not(.rex-expand)');
+const palette = () => document.querySelector<HTMLElement>('[role="dialog"]:not(.sg-expand)');
 const paletteText = () => palette()?.textContent ?? '';
 const chooseFromPalette = async (label: string) => {
   const item = [...(palette()?.querySelectorAll<HTMLElement>('[data-slot="command-item"]') ?? [])].find((el) =>
@@ -134,14 +134,14 @@ const chooseFromPalette = async (label: string) => {
   await act(async () => item.click());
   await flush();
 };
-const gridCards = () => [...host.querySelectorAll<HTMLElement>('.rex-canvas-base .rex-grid-card')];
+const gridCards = () => [...host.querySelectorAll<HTMLElement>('.sg-canvas-base .sg-grid-card')];
 const openFromGrid = async (label: string) => {
   const card = gridCards().find((c) => c.getAttribute('aria-label')?.startsWith(`${label},`));
   if (!card) throw new Error(`Grid card not found: ${label}`);
   await act(async () => card.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })));
   await flush();
 };
-const expanded = () => host.querySelector<HTMLElement>('.rex-expand');
+const expanded = () => host.querySelector<HTMLElement>('.sg-expand');
 const openWindow = async (label: string) => {
   await openPalette();
   await chooseFromPalette(label);
@@ -217,12 +217,12 @@ afterEach(async () => {
 
 describe('Spatial Grid Mode plugin', () => {
   it('goes by one name, also where it is turned off', async () => {
-    const manifest = JSON.parse(readFileSync(`${process.cwd()}/plugins/rex-mode/manifest.json`, 'utf8'));
+    const manifest = JSON.parse(readFileSync(`${process.cwd()}/plugins/spatial-grid/manifest.json`, 'utf8'));
     expect(manifest.name).toBe('Spatial Grid Mode');
     expect([plugin.id, plugin.name, plugin.description]).toEqual([manifest.id, manifest.name, manifest.description]);
 
     pluginRegistry.setEnabled(plugin.id, true);
-    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await act(async () => root.render(<GridWorkspace titleBar="native" />));
     await flush();
     await openPalette();
     expect(`${manifest.description} ${document.body.textContent}`).not.toMatch(/\brex\b|simple mode/i);
@@ -232,12 +232,12 @@ describe('Spatial Grid Mode plugin', () => {
 
   it('is off by default and shows or hides the grid solely via plugin enablement', async () => {
     expect(pluginRegistry.isEnabled(plugin.id)).toBe(false);
-    expect(pluginRegistry.getAppWrappers().some((w) => w.id === 'rex-mode')).toBe(false);
-    expect(pluginRegistry.workbench.items('workbench:window-tool').some((t) => t.id === 'rex-mode-switch')).toBe(false);
+    expect(pluginRegistry.getAppWrappers().some((w) => w.id === 'spatial-grid')).toBe(false);
+    expect(pluginRegistry.workbench.items('workbench:window-tool').some((t) => t.id === 'spatial-grid-switch')).toBe(false);
 
     pluginRegistry.setEnabled(plugin.id, true);
     expect(pluginRegistry.isEnabled(plugin.id)).toBe(true);
-    const wrapper = pluginRegistry.getAppWrappers().find((w) => w.id === 'rex-mode');
+    const wrapper = pluginRegistry.getAppWrappers().find((w) => w.id === 'spatial-grid');
     expect(wrapper).toBeDefined();
 
     await act(async () => {
@@ -250,33 +250,33 @@ describe('Spatial Grid Mode plugin', () => {
     expect(host.querySelector('button[aria-label="Switch to Full UI"]')).toBeNull();
 
     pluginRegistry.setEnabled(plugin.id, false);
-    expect(pluginRegistry.getAppWrappers().some((w) => w.id === 'rex-mode')).toBe(false);
+    expect(pluginRegistry.getAppWrappers().some((w) => w.id === 'spatial-grid')).toBe(false);
   });
 
   it('shows the Spatial Grid as the base surface and opens a session from a card as a panel over it', async () => {
     pluginRegistry.setEnabled(plugin.id, true);
-    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await act(async () => root.render(<GridWorkspace titleBar="native" />));
     await flush();
 
-    expect(host.querySelector('.rex-canvas')).not.toBeNull();
-    expect(host.querySelector('.rex-shell > .rex-topbar')).not.toBeNull();
-    expect(host.querySelector('.rex-sidebar')).toBeNull();
-    expect(host.querySelector('.rex-stage')).toBeNull();
+    expect(host.querySelector('.sg-canvas')).not.toBeNull();
+    expect(host.querySelector('.sg-shell > .sg-topbar')).not.toBeNull();
+    expect(host.querySelector('.sg-sidebar')).toBeNull();
+    expect(host.querySelector('.sg-stage')).toBeNull();
 
     // The grid is there first, outside any window, with a card per running agent and no window open
-    const base = host.querySelector('.rex-canvas > .rex-canvas-base > .rex-grid');
+    const base = host.querySelector('.sg-canvas > .sg-canvas-base > .sg-grid');
     expect(base).not.toBeNull();
-    expect(base!.closest('.rex-window')).toBeNull();
+    expect(base!.closest('.sg-window')).toBeNull();
     expect(gridCards().map((c) => c.getAttribute('data-session-id')).sort()).toEqual(['sess-1', 'sess-2']);
-    expect(host.querySelectorAll('.rex-window')).toHaveLength(0);
-    expect(host.querySelector('.rex-canvas-empty')).toBeNull();
+    expect(host.querySelectorAll('.sg-window')).toHaveLength(0);
+    expect(host.querySelector('.sg-canvas-empty')).toBeNull();
 
     // A card opens its session as the Spatial Grid did: one large panel over the grid, not a canvas window
     await openFromGrid('Fix auth');
     const panel = expanded()!;
     expect(panel).not.toBeNull();
     expect(panel.getAttribute('role')).toBe('dialog');
-    expect(host.querySelectorAll('.rex-window')).toHaveLength(0);
+    expect(host.querySelectorAll('.sg-window')).toHaveLength(0);
     expect(terminalIds()).toEqual(['sess-1']);
     expect(gridCards()).toHaveLength(2);
     expect(panel.textContent).toContain('Fix auth');
@@ -294,10 +294,10 @@ describe('Spatial Grid Mode plugin', () => {
     expect(terminalIds()).toEqual([]);
 
     // The card is the only way in from the grid: no open-in-window button, on the card or the panel
-    expect(host.querySelector('.rex-canvas-base .rex-grid-card button[aria-label^="Open "]')).toBeNull();
+    expect(host.querySelector('.sg-canvas-base .sg-grid-card button[aria-label^="Open "]')).toBeNull();
     await openFromGrid('Fix auth');
     expect(expanded()!.querySelector('button[aria-label$="as a window"]')).toBeNull();
-    await clickButton('.rex-expand button[aria-label="Close (Esc)"]');
+    await clickButton('.sg-expand button[aria-label="Close (Esc)"]');
     await settle(320);
 
     // A session that has a window (one a start, resume or the Supervisor opened) is focused there instead of a second view
@@ -312,7 +312,7 @@ describe('Spatial Grid Mode plugin', () => {
 
   it('opens an agent from the Control Panel Sessions list as its card panel, never as a window', async () => {
     pluginRegistry.setEnabled(plugin.id, true);
-    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await act(async () => root.render(<GridWorkspace titleBar="native" />));
     await flush();
 
     await openPalette();
@@ -322,19 +322,19 @@ describe('Spatial Grid Mode plugin', () => {
     expect(panel).not.toBeNull();
     expect(panel.textContent).toContain('Add tests');
     expect(terminalIds()).toEqual(['sess-2']);
-    expect(host.querySelectorAll('.rex-window')).toHaveLength(0);
+    expect(host.querySelectorAll('.sg-window')).toHaveLength(0);
 
     // Another agent from the list takes the panel over; still no window
     await openPalette();
     await chooseFromPalette('Fix auth');
     expect(expanded()!.textContent).toContain('Fix auth');
     expect(terminalIds()).toEqual(['sess-1']);
-    expect(host.querySelectorAll('.rex-window')).toHaveLength(0);
+    expect(host.querySelectorAll('.sg-window')).toHaveLength(0);
   });
 
   it('Control Panel lists sessions, panels and workspace views and opens views as canvas windows', async () => {
     pluginRegistry.setEnabled(plugin.id, true);
-    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await act(async () => root.render(<GridWorkspace titleBar="native" />));
     await flush();
     await openSessionWindow('sess-1');
 
@@ -391,8 +391,8 @@ describe('Spatial Grid Mode plugin', () => {
     // child to border height (a 4px strip), so the palette must not rely on
     // that combination. Verified in WKWebView: dialog height 558px with items
     // visible and clickable.
-    const css = readFileSync(`${process.cwd()}/plugins/rex-mode/rex-mode.css`, 'utf8');
-    const rule = css.match(/\.rex-palette\s*\{([^}]*)\}/)?.[1] ?? '';
+    const css = readFileSync(`${process.cwd()}/plugins/spatial-grid/spatial-grid.css`, 'utf8');
+    const rule = css.match(/\.sg-palette\s*\{([^}]*)\}/)?.[1] ?? '';
     expect(rule).not.toBe('');
     const declarations = Object.fromEntries(
       rule
@@ -417,8 +417,8 @@ describe('Spatial Grid Mode plugin', () => {
       title: 'Old task',
       ...over,
     });
-    const card = () => host.querySelector<HTMLElement>('.rex-canvas-empty .rex-empty-card');
-    const main = () => card()!.querySelector<HTMLButtonElement>('.rex-primary-btn')!;
+    const card = () => host.querySelector<HTMLElement>('.sg-canvas-empty .sg-empty-card');
+    const main = () => card()!.querySelector<HTMLButtonElement>('.sg-primary-btn')!;
     const folder = () => card()!.querySelector<HTMLSelectElement>('select[aria-label="Folder"]')!;
     const chooseFolder = async (value: string) => {
       await act(async () => {
@@ -428,12 +428,12 @@ describe('Spatial Grid Mode plugin', () => {
       await flush();
     };
     const show = async (pinned: string[], sessions: PastSession[] = []) => {
-      localStorage.setItem('agent-mcr-simple-folders', JSON.stringify(pinned));
+      localStorage.setItem('spatial-grid.pinned-folders', JSON.stringify(pinned));
       vi.mocked(harnessApi.listSince).mockResolvedValue({ stamp: '1', sessions: [] });
       vi.mocked(harnessApi.resumable).mockResolvedValue(sessions);
       vi.mocked(harnessApi.spawn).mockResolvedValue(makeSession({ id: 'sess-new', cwd: '/Users/dev/app' }));
       pluginRegistry.setEnabled(plugin.id, true);
-      await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+      await act(async () => root.render(<GridWorkspace titleBar="native" />));
       await flush();
     };
 
@@ -447,7 +447,7 @@ describe('Spatial Grid Mode plugin', () => {
       await flush();
       expect(harnessApi.spawn).toHaveBeenCalledWith('codex', '/Users/dev/site', 120, 32, undefined);
       // It opens as its card does: the panel over the grid, no window
-      expect(host.querySelectorAll('.rex-window')).toHaveLength(0);
+      expect(host.querySelectorAll('.sg-window')).toHaveLength(0);
       expect(expanded()?.querySelector('[data-testid="terminal-pane"]')?.getAttribute('data-session-id')).toBe('sess-new');
     });
 
@@ -481,7 +481,7 @@ describe('Spatial Grid Mode plugin', () => {
       vi.mocked(harnessApi.installedAgents).mockResolvedValue(['codex']);
       await show(['/Users/dev/app'], [past({ title: 'Of Claude' }), past({ id: 'c2', agent: 'codex', title: 'Of Codex' })]);
       expect(main().textContent).toBe('Start Codex');
-      expect([...card()!.querySelectorAll('.rex-empty-past-row strong')].map((t) => t.textContent)).toEqual(['Of Codex']);
+      expect([...card()!.querySelectorAll('.sg-empty-past-row strong')].map((t) => t.textContent)).toEqual(['Of Codex']);
       expect(await others()).toEqual(['Terminal']);
       await act(async () => main().click());
       expect(harnessApi.spawn).toHaveBeenCalledWith('codex', '/Users/dev/app', 120, 32, undefined);
@@ -552,14 +552,14 @@ describe('Spatial Grid Mode plugin', () => {
       vi.mocked(pickDirectory).mockResolvedValue('/Users/dev/new');
       await chooseFolder([...folder().options].find((o) => o.textContent === 'Choose another folder…')!.value);
       expect(folder().value).toBe('/Users/dev/new');
-      expect(JSON.parse(localStorage.getItem('agent-mcr-simple-folders')!)).toEqual(['/Users/dev/new', '/Users/dev/app']);
+      expect(JSON.parse(localStorage.getItem('spatial-grid.pinned-folders')!)).toEqual(['/Users/dev/new', '/Users/dev/app']);
       await act(async () => main().click());
       expect(harnessApi.spawn).toHaveBeenCalledWith('claude', '/Users/dev/new', 120, 32, undefined);
     });
 
     it('resumes one of the last three past sessions that still have their folder', async () => {
       await show(['/Users/dev/app'], [past({ id: 'lost', title: 'Lost', gone: true }), past(), past({ id: 'c2' }), past({ id: 'c3' }), past({ id: 'c4' })]);
-      const rows = [...card()!.querySelectorAll<HTMLButtonElement>('.rex-empty-past-row')];
+      const rows = [...card()!.querySelectorAll<HTMLButtonElement>('.sg-empty-past-row')];
       expect(rows).toHaveLength(3);
       expect(rows[0].getAttribute('aria-label')).toBe('Resume Old task, ~/app, 1 h ago');
       await act(async () => rows[0].click());
@@ -568,14 +568,14 @@ describe('Spatial Grid Mode plugin', () => {
 
     it('opens all past sessions', async () => {
       await show(['/Users/dev/app'], [past()]);
-      await clickButton('.rex-empty-link');
-      expect(host.querySelector('.rex-window [data-testid="journal-view"]')).not.toBeNull();
+      await clickButton('.sg-empty-link');
+      expect(host.querySelector('.sg-window [data-testid="journal-view"]')).not.toBeNull();
     });
 
     it('leaves the Control Panel, New session and Settings to the top bar and their keys', async () => {
       await show(['/Users/dev/app']);
       expect(card()!.textContent).not.toContain('Settings');
-      expect(host.querySelector('.rex-topbar button[aria-label="Control panel"]')).not.toBeNull();
+      expect(host.querySelector('.sg-topbar button[aria-label="Control panel"]')).not.toBeNull();
       await openPalette();
       expect(paletteText()).toContain('New Claude Code');
       await act(async () => document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
@@ -588,7 +588,7 @@ describe('Spatial Grid Mode plugin', () => {
       await flush();
       expect(paletteText()).toContain('Start Claude Code in');
 
-      await clickButton('.rex-topbar button[aria-label="Settings"]');
+      await clickButton('.sg-topbar button[aria-label="Settings"]');
       expect(useStore.getState().settingsOpen).toBe(true);
       useStore.getState().setSettingsOpen(false);
     });
@@ -615,7 +615,7 @@ describe('Spatial Grid Mode plugin', () => {
       vi.mocked(harnessApi.listSince).mockResolvedValue({ stamp: '1', sessions: [] });
       vi.mocked(harnessApi.resumable).mockReturnValue(new Promise((resolve) => (answer = resolve)));
       pluginRegistry.setEnabled(plugin.id, true);
-      await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+      await act(async () => root.render(<GridWorkspace titleBar="native" />));
       await flush();
       expect(card()).toBeNull();
       await act(async () => answer([]));
@@ -637,7 +637,7 @@ describe('Spatial Grid Mode plugin', () => {
       expect([...card()!.querySelectorAll('button')].map((b) => b.textContent)).toEqual(['Allow background service']);
       expect(document.activeElement).not.toBe(main());
       // Said once: not also in the notice strip
-      expect(host.querySelector('.rex-consent')).toBeNull();
+      expect(host.querySelector('.sg-consent')).toBeNull();
 
       vi.mocked(harnessApi.allowBackground).mockResolvedValue(true);
       vi.mocked(harnessApi.status).mockResolvedValue(makeStatus());
@@ -664,12 +664,12 @@ describe('Spatial Grid Mode plugin', () => {
     });
 
     it('stays while an agent starts, though neither the status nor the session list could be read', async () => {
-      localStorage.setItem('agent-mcr-simple-folders', JSON.stringify(['/Users/dev/app']));
+      localStorage.setItem('spatial-grid.pinned-folders', JSON.stringify(['/Users/dev/app']));
       vi.mocked(harnessApi.status).mockRejectedValue(new Error('no answer'));
       vi.mocked(harnessApi.listSince).mockReturnValue(new Promise(() => {}));
       vi.mocked(harnessApi.spawn).mockReturnValue(new Promise(() => {}));
       pluginRegistry.setEnabled(plugin.id, true);
-      await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+      await act(async () => root.render(<GridWorkspace titleBar="native" />));
       await flush();
       await act(async () => main().click());
       expect(card()).not.toBeNull();
@@ -707,7 +707,7 @@ describe('Spatial Grid Mode plugin', () => {
 
   it('shows Changes, Memory & Documents and Profile beside the terminal inside the agent panel', async () => {
     pluginRegistry.setEnabled(plugin.id, true);
-    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await act(async () => root.render(<GridWorkspace titleBar="native" />));
     await flush();
     await openFromGrid('Fix auth');
 
@@ -716,34 +716,34 @@ describe('Spatial Grid Mode plugin', () => {
       ['Documents for Fix auth', 'documents-pane'],
       ['Profile for Fix auth', 'profile-pane'],
     ] as const) {
-      await clickButton(`.rex-expand button[aria-label="${button}"]`);
+      await clickButton(`.sg-expand button[aria-label="${button}"]`);
       const panel = expanded()!;
       expect(panel).not.toBeNull();
       expect(panel.classList.contains('with-side')).toBe(true);
       // Beside the agent's own terminal, in the panel: no canvas window, the terminal stays
-      expect(panel.querySelector(`.rex-expand-side [data-testid="${pane}"]`)).not.toBeNull();
-      expect(panel.querySelectorAll('.rex-expand-side > *')).toHaveLength(1);
-      expect(panel.querySelector('.rex-expand-main [data-testid="terminal-pane"]')?.getAttribute('data-session-id')).toBe('sess-1');
+      expect(panel.querySelector(`.sg-expand-side [data-testid="${pane}"]`)).not.toBeNull();
+      expect(panel.querySelectorAll('.sg-expand-side > *')).toHaveLength(1);
+      expect(panel.querySelector('.sg-expand-main [data-testid="terminal-pane"]')?.getAttribute('data-session-id')).toBe('sess-1');
       expect(panel.querySelector(`button[aria-label="${button}"]`)?.getAttribute('aria-pressed')).toBe('true');
-      expect(host.querySelectorAll('.rex-window')).toHaveLength(0);
+      expect(host.querySelectorAll('.sg-window')).toHaveLength(0);
     }
 
     // The same button again hides it
-    await clickButton('.rex-expand button[aria-label="Profile for Fix auth"]');
-    expect(expanded()!.querySelector('.rex-expand-side')).toBeNull();
+    await clickButton('.sg-expand button[aria-label="Profile for Fix auth"]');
+    expect(expanded()!.querySelector('.sg-expand-side')).toBeNull();
     expect(expanded()!.classList.contains('with-side')).toBe(false);
 
     // Another agent's panel starts without the view
-    await clickButton('.rex-expand button[aria-label="Changes for Fix auth"]');
-    await clickButton('.rex-expand button[aria-label="Close (Esc)"]');
+    await clickButton('.sg-expand button[aria-label="Changes for Fix auth"]');
+    await clickButton('.sg-expand button[aria-label="Close (Esc)"]');
     await settle(320);
     await openFromGrid('Add tests');
-    expect(expanded()!.querySelector('.rex-expand-side')).toBeNull();
+    expect(expanded()!.querySelector('.sg-expand-side')).toBeNull();
   });
 
   it('opens session panels from the window toolbar and closes windows back to the grid', async () => {
     pluginRegistry.setEnabled(plugin.id, true);
-    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await act(async () => root.render(<GridWorkspace titleBar="native" />));
     await flush();
     await openSessionWindow('sess-1');
 
@@ -765,18 +765,18 @@ describe('Spatial Grid Mode plugin', () => {
     expect(windowIds()).toHaveLength(3);
 
     // Closing every window leaves the grid, with every running agent still on it
-    for (const win of [...host.querySelectorAll<HTMLElement>('.rex-window')]) {
+    for (const win of [...host.querySelectorAll<HTMLElement>('.sg-window')]) {
       await act(async () => win.querySelector<HTMLButtonElement>('button[aria-label^="Close "]:not([aria-label^="Close session"])')!.click());
       await flush();
     }
     expect(windowIds()).toHaveLength(0);
     expect(gridCards()).toHaveLength(2);
-    expect(host.querySelector('.rex-canvas-world .rex-agent-card')).toBeNull();
+    expect(host.querySelector('.sg-canvas-world .sg-agent-card')).toBeNull();
   });
 
   it('mounts after the reader and journal providers so host panels like Memory & Documents have their context', () => {
     pluginRegistry.setEnabled(plugin.id, true);
-    const wrapper = pluginRegistry.getAppWrappers().find((w) => w.id === 'rex-mode');
+    const wrapper = pluginRegistry.getAppWrappers().find((w) => w.id === 'spatial-grid');
     expect(wrapper?.order).toBeGreaterThan(20); // reader: 10, journal: 20 (Workbench: first order is outermost)
   });
 
@@ -791,28 +791,28 @@ describe('Spatial Grid Mode plugin', () => {
       ],
     });
     pluginRegistry.setEnabled(plugin.id, true);
-    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await act(async () => root.render(<GridWorkspace titleBar="native" />));
     await flush();
 
-    const button = host.querySelector<HTMLButtonElement>('.rex-attention-btn')!;
+    const button = host.querySelector<HTMLButtonElement>('.sg-attention-btn')!;
     expect(button.textContent).toContain('1 need you');
-    await clickButton('.rex-attention-btn');
+    await clickButton('.sg-attention-btn');
 
     const panel = expanded()!;
     expect(panel).not.toBeNull();
     expect(panel.textContent).toContain('Fix auth');
     expect(terminalIds()).toEqual(['sess-1']);
-    expect(host.querySelectorAll('.rex-window')).toHaveLength(0);
+    expect(host.querySelectorAll('.sg-window')).toHaveLength(0);
     // Opened is not answered: the live prompt keeps it in "need you", and nothing was acknowledged
     expect(harnessApi.ack).not.toHaveBeenCalled();
-    expect(host.querySelector('.rex-attention-btn')?.textContent).toContain('1 need you');
+    expect(host.querySelector('.sg-attention-btn')?.textContent).toContain('1 need you');
     expect(panel.querySelector('button[aria-label="Mark seen"]')).toBeNull();
 
     // A second press while it is open stays on the one asking agent, still as the panel
-    await clickButton('.rex-attention-btn');
+    await clickButton('.sg-attention-btn');
     expect(expanded()).not.toBeNull();
     expect(terminalIds()).toEqual(['sess-1']);
-    expect(host.querySelectorAll('.rex-window')).toHaveLength(0);
+    expect(host.querySelectorAll('.sg-window')).toHaveLength(0);
   });
 
   it('opening an agent takes only a notification as seen', async () => {
@@ -820,9 +820,9 @@ describe('Spatial Grid Mode plugin', () => {
     (told.harness as { attention?: unknown }).attention = { kind: 'notification', text: 'Turn ended', since: 5 };
     vi.mocked(harnessApi.listSince).mockResolvedValue({ stamp: '1', sessions: [told] });
     pluginRegistry.setEnabled(plugin.id, true);
-    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await act(async () => root.render(<GridWorkspace titleBar="native" />));
     await flush();
-    expect(host.querySelector('.rex-attention-btn')).toBeNull();
+    expect(host.querySelector('.sg-attention-btn')).toBeNull();
     await openFromGrid('Fix auth');
     expect(harnessApi.ack).toHaveBeenCalledWith('sess-1', 5);
   });
@@ -833,14 +833,14 @@ describe('Spatial Grid Mode plugin', () => {
     (ended.harness as { attention?: unknown }).attention = { kind: 'assessment', report: 'needs_human', text: 'Pick one', since: 42 };
     vi.mocked(harnessApi.listSince).mockResolvedValue({ stamp: '1', sessions: [ended] });
     pluginRegistry.setEnabled(plugin.id, true);
-    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await act(async () => root.render(<GridWorkspace titleBar="native" />));
     await flush();
 
-    await clickButton('.rex-attention-btn');
+    await clickButton('.sg-attention-btn');
     expect(expanded()).not.toBeNull();
-    expect(host.querySelectorAll('.rex-window')).toHaveLength(0);
+    expect(host.querySelectorAll('.sg-window')).toHaveLength(0);
     expect(harnessApi.ack).not.toHaveBeenCalled();
-    await clickButton('.rex-expand button[aria-label="Mark seen"]');
+    await clickButton('.sg-expand button[aria-label="Mark seen"]');
     expect(harnessApi.ack).toHaveBeenCalledTimes(1);
     expect(harnessApi.ack).toHaveBeenCalledWith('sess-9', 42);
   });
@@ -854,21 +854,21 @@ describe('Spatial Grid Mode plugin', () => {
     (movedOn.harness as { attention?: unknown }).attention = { kind: 'assessment', report: 'needs_human', text: 'Pick one', since: 1 };
     vi.mocked(harnessApi.listSince).mockResolvedValue({ stamp: '1', sessions: [messaged, done, movedOn] });
     pluginRegistry.setEnabled(plugin.id, true);
-    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await act(async () => root.render(<GridWorkspace titleBar="native" />));
     await flush();
     expect(gridCards()).toHaveLength(3);
-    expect(host.querySelector('.rex-attention-btn')).toBeNull();
+    expect(host.querySelector('.sg-attention-btn')).toBeNull();
   });
 
   it('Close session ends the agent and then removes it, from its window or its panel', async () => {
     vi.mocked(harnessApi.signal).mockResolvedValue(undefined);
     vi.mocked(harnessApi.forget).mockResolvedValue(null);
     pluginRegistry.setEnabled(plugin.id, true);
-    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await act(async () => root.render(<GridWorkspace titleBar="native" />));
     await flush();
 
     await openFromGrid('Fix auth');
-    await clickButton('.rex-expand button[aria-label="Close session Fix auth"]');
+    await clickButton('.sg-expand button[aria-label="Close session Fix auth"]');
     expect(harnessApi.signal).toHaveBeenCalledWith('sess-1', 'HUP');
     expect(harnessApi.forget).not.toHaveBeenCalled();
     expect(expanded()).toBeNull();
@@ -888,7 +888,7 @@ describe('Spatial Grid Mode plugin', () => {
     const created = makeSession({ id: 'sess-new', cwd: '/Users/dev/project-b' });
     vi.mocked(harnessApi.spawn).mockResolvedValue(created);
     pluginRegistry.setEnabled(plugin.id, true);
-    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await act(async () => root.render(<GridWorkspace titleBar="native" />));
     await flush();
 
     // New Claude Code no longer starts at once in a guessed folder: it asks for the folder
@@ -904,7 +904,7 @@ describe('Spatial Grid Mode plugin', () => {
 
     // + Agent on a group: the profile is chosen, the folder is the group's
     vi.mocked(harnessApi.spawn).mockClear();
-    const add = host.querySelector<HTMLButtonElement>('.rex-canvas-base .rex-grid-frame button[aria-label^="New agent in"][aria-label$="project-a"]')!;
+    const add = host.querySelector<HTMLButtonElement>('.sg-canvas-base .sg-grid-frame button[aria-label^="New agent in"][aria-label$="project-a"]')!;
     await act(async () => add.click());
     await flush();
     expect(paletteText()).toContain('New agent in');
@@ -969,7 +969,7 @@ describe('Spatial Grid Mode plugin', () => {
 
   it('opens, focuses, arranges and fits canvas windows through the Control Panel', async () => {
     pluginRegistry.setEnabled(plugin.id, true);
-    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await act(async () => root.render(<GridWorkspace titleBar="native" />));
     await flush();
 
     await openSessionWindow('sess-1');
@@ -988,15 +988,15 @@ describe('Spatial Grid Mode plugin', () => {
     expect(session2.classList.contains('focused')).toBe(false);
 
     // No zoom buttons in the corner any more: zoom and fit go by gesture, the keyboard and the Control Panel
-    const world = host.querySelector<HTMLElement>('.rex-canvas-world')!;
-    expect(host.querySelector('.rex-canvas-hud')).toBeNull();
+    const world = host.querySelector<HTMLElement>('.sg-canvas-world')!;
+    expect(host.querySelector('.sg-canvas-hud')).toBeNull();
     for (const label of ['Zoom in', 'Zoom out', 'Reset zoom', 'Fit windows']) {
       expect(host.querySelector(`button[aria-label="${label}"]`)).toBeNull();
     }
 
     await openPalette();
     await chooseFromPalette('Arrange Windows on Canvas');
-    const [first, second] = [...host.querySelectorAll<HTMLElement>('.rex-window')];
+    const [first, second] = [...host.querySelectorAll<HTMLElement>('.sg-window')];
     expect(first.style.left).not.toBe(second.style.left);
     expect(second.style.left).not.toBe('28px');
     await openPalette();
@@ -1006,7 +1006,7 @@ describe('Spatial Grid Mode plugin', () => {
 
   it('opens Changes, Profile & Usage and Memory & Documents beside the agent they belong to', async () => {
     pluginRegistry.setEnabled(plugin.id, true);
-    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await act(async () => root.render(<GridWorkspace titleBar="native" />));
     await flush();
     const box = (el: HTMLElement) => ({
       x: parseFloat(el.style.left),
@@ -1059,10 +1059,10 @@ describe('Spatial Grid Mode plugin', () => {
 
   it('opens every app view in its own window and closes each by its button, Esc or the Control Panel', async () => {
     pluginRegistry.setEnabled(plugin.id, true);
-    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await act(async () => root.render(<GridWorkspace titleBar="native" />));
     await flush();
     await openSessionWindow('sess-1');
-    const grid = host.querySelector<HTMLElement>('.rex-canvas-base .rex-grid')!;
+    const grid = host.querySelector<HTMLElement>('.sg-canvas-base .sg-grid')!;
 
     const views: Array<[string, string]> = [
       ['Changes (Git diff)', 'changes-pane'],
@@ -1083,13 +1083,13 @@ describe('Spatial Grid Mode plugin', () => {
         const win = windowOf(host.querySelector(`[data-testid="${pane}"]`));
         expect(win, `${label} opens in a window`).not.toBeNull();
         expect(win!.getAttribute('data-window-kind')).toBe('view');
-        expect(win!.querySelector('.rex-window-body')!.firstElementChild).not.toBeNull();
+        expect(win!.querySelector('.sg-window-body')!.firstElementChild).not.toBeNull();
         const how = closers[(i + round) % closers.length];
         if (how === 'button') {
           await act(async () => win!.querySelector<HTMLButtonElement>('button[aria-label^="Close "]')!.click());
         } else if (how === 'escape') {
           await act(async () =>
-            win!.querySelector('.rex-window-body')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })),
+            win!.querySelector('.sg-window-body')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })),
           );
         } else {
           const title = win!.getAttribute('aria-label')!;
@@ -1113,7 +1113,7 @@ describe('Spatial Grid Mode plugin', () => {
   it('grows the agent panel from its card by a transform only, and shrinks it back the same way', async () => {
     setReducedMotion(false);
     pluginRegistry.setEnabled(plugin.id, true);
-    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await act(async () => root.render(<GridWorkspace titleBar="native" />));
     await flush();
 
     await openFromGrid('Fix auth');
@@ -1127,7 +1127,7 @@ describe('Spatial Grid Mode plugin', () => {
     expect(panel.style.transform).toBe('');
     expect(terminalIds()).toEqual(['sess-1']);
 
-    await clickButton('.rex-expand button[aria-label="Close (Esc)"]');
+    await clickButton('.sg-expand button[aria-label="Close (Esc)"]');
     expect(expanded()!.classList.contains('leave')).toBe(true);
     // Opened again while it shrinks: it turns back, the same panel and terminal
     await openFromGrid('Fix auth');
@@ -1143,7 +1143,7 @@ describe('Spatial Grid Mode plugin', () => {
       seen.push(p ? p.className : 'gone');
     });
     watch.observe(host, { subtree: true, childList: true, attributes: true, attributeFilter: ['class'] });
-    await clickButton('.rex-expand button[aria-label="Close (Esc)"]');
+    await clickButton('.sg-expand button[aria-label="Close (Esc)"]');
     await settle(200);
     watch.disconnect();
     expect(expanded()).toBeNull();
@@ -1155,11 +1155,11 @@ describe('Spatial Grid Mode plugin', () => {
   it('plays a short close transition, and a window opened again while closing stays', async () => {
     setReducedMotion(false);
     pluginRegistry.setEnabled(plugin.id, true);
-    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await act(async () => root.render(<GridWorkspace titleBar="native" />));
     await flush();
     await openWindow('All Session Stats');
     const win = windowOf(host.querySelector('[data-testid="all-stats-view"]'))!;
-    expect(win.classList.contains('rex-window-new')).toBe(true);
+    expect(win.classList.contains('sg-window-new')).toBe(true);
 
     await act(async () => win.querySelector<HTMLButtonElement>('button[aria-label^="Close "]')!.click());
     expect(win.classList.contains('closing')).toBe(true);
@@ -1178,12 +1178,12 @@ describe('Spatial Grid Mode plugin', () => {
 
   it('keeps canvas windows, focus, window bounds, viewport and the grid across a hot swap', async () => {
     pluginRegistry.setEnabled(plugin.id, true);
-    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await act(async () => root.render(<GridWorkspace titleBar="native" />));
     await flush();
     expect(windowIds()).toHaveLength(0);
 
     // Collapse a project on the grid: that, its cards' places and its pan must survive the swap
-    await clickButton('.rex-canvas-base button[aria-label^="Collapse "]');
+    await clickButton('.sg-canvas-base button[aria-label^="Collapse "]');
     await openSessionWindow('sess-1');
     await openSessionWindow('sess-2');
     await openPalette();
@@ -1195,7 +1195,7 @@ describe('Spatial Grid Mode plugin', () => {
 
     const snapshot = () => ({
       ids: windowIds(),
-      geometry: [...host.querySelectorAll<HTMLElement>('.rex-window')].map((w) => [
+      geometry: [...host.querySelectorAll<HTMLElement>('.sg-window')].map((w) => [
         w.style.left,
         w.style.top,
         w.style.width,
@@ -1203,21 +1203,21 @@ describe('Spatial Grid Mode plugin', () => {
       ]),
       focused: focusedWindow()?.getAttribute('data-window-id') ?? null,
       terminals: terminalIds(),
-      transform: host.querySelector<HTMLElement>('.rex-canvas-world')!.style.transform,
-      grid: [...host.querySelectorAll<HTMLElement>('.rex-grid-world, .rex-grid-card, .rex-grid-tile')].map(
+      transform: host.querySelector<HTMLElement>('.sg-canvas-world')!.style.transform,
+      grid: [...host.querySelectorAll<HTMLElement>('.sg-grid-world, .sg-grid-card, .sg-grid-tile')].map(
         (el) => `${el.className}|${el.style.transform}`,
       ),
     });
     const before = snapshot();
     expect(before.ids).toHaveLength(3);
-    expect(host.querySelectorAll('.rex-grid-tile')).toHaveLength(1);
+    expect(host.querySelectorAll('.sg-grid-tile')).toHaveLength(1);
     expect(before.terminals.sort()).toEqual(['sess-1', 'sess-2']);
     expect(host.querySelector('[data-testid="changes-pane"]')).not.toBeNull();
 
     // A swap unmounts the tree and mounts the new one while the plugin stays enabled
     await act(async () => root.unmount());
     root = createRoot(host);
-    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await act(async () => root.render(<GridWorkspace titleBar="native" />));
     await flush();
 
     expect(snapshot()).toEqual(before);
@@ -1234,21 +1234,21 @@ describe('Spatial Grid Mode plugin', () => {
       ],
     });
     pluginRegistry.setEnabled(plugin.id, true);
-    await act(async () => root.render(<SimpleWorkspace titleBar="native" />));
+    await act(async () => root.render(<GridWorkspace titleBar="native" />));
     await flush();
 
     const card = gridCards().find((c) => c.getAttribute('data-session-id') === 'sess-1')!;
     expect(card.textContent).toContain('Fix auth');
-    expect(card.querySelector('.rex-agent-card-item .hs-item-text')).not.toBeNull();
-    expect(card.querySelector('.rex-agent-card-item .hs-meters .hs-state')).not.toBeNull();
-    expect(card.querySelector('.rex-branch-row .rex-branch-tag')?.textContent).toBe('feature-x');
+    expect(card.querySelector('.sg-agent-card-item .hs-item-text')).not.toBeNull();
+    expect(card.querySelector('.sg-agent-card-item .hs-meters .hs-state')).not.toBeNull();
+    expect(card.querySelector('.sg-branch-row .sg-branch-tag')?.textContent).toBe('feature-x');
 
     await act(async () => card.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
     await flush();
     expect(terminalIds()).toEqual(['sess-1']);
     expect(expanded()).not.toBeNull();
 
-    await clickButton('.rex-expand button[aria-label="Close (Esc)"]');
+    await clickButton('.sg-expand button[aria-label="Close (Esc)"]');
     await settle(320);
     expect(expanded()).toBeNull();
     expect(windowIds()).toHaveLength(0);

@@ -59,16 +59,16 @@ describe('@agent-mcr/host and plugin shims', () => {
     expect(Object.keys(map)).toHaveLength(9);
   });
 
-  it('scopes @agent-mcr/host v0 exports strictly to what plugins/rex-mode imports', () => {
+  it('scopes @agent-mcr/host v0 exports strictly to what plugins/spatial-grid imports', () => {
     const globals = initPluginHost();
-    const rexDir = join(process.cwd(), 'plugins', 'rex-mode');
-    const rexSources = readdirSync(rexDir)
+    const gridDir = join(process.cwd(), 'plugins', 'spatial-grid');
+    const gridSources = readdirSync(gridDir)
       .filter((f) => /\.tsx?$/.test(f) && !/\.test\.tsx?$/.test(f))
-      .map((f) => readFileSync(join(rexDir, f), 'utf8'))
+      .map((f) => readFileSync(join(gridDir, f), 'utf8'))
       .join('\n');
 
     const imported = new Set<string>();
-    for (const match of rexSources.matchAll(/import\s*\{([^}]*)\}\s*from\s*['"]@agent-mcr\/host['"]/g)) {
+    for (const match of gridSources.matchAll(/import\s*\{([^}]*)\}\s*from\s*['"]@agent-mcr\/host['"]/g)) {
       for (const part of match[1].split(',')) {
         const cleaned = part.trim().replace(/^type\s+/, '').split(/\s+as\s+/)[0].trim();
         if (cleaned) imported.add(cleaned);

@@ -18,27 +18,27 @@ const ALLOWED_SPECIFIERS = new Set([
 ]);
 
 describe('scripts/build-plugin.mjs', () => {
-  it('builds rex-mode with only allowed bare external imports for dev and --prod', () => {
+  it('builds spatial-grid with only allowed bare external imports for dev and --prod', () => {
     const devOut = mkdtempSync(join(tmpdir(), 'mcr-plugin-test-dev-'));
     const prodOut = mkdtempSync(join(tmpdir(), 'mcr-plugin-test-prod-'));
     try {
-      const devRun = spawnSync('node', [SCRIPT, 'build', 'rex-mode', '--out', devOut], { encoding: 'utf8' });
+      const devRun = spawnSync('node', [SCRIPT, 'build', 'spatial-grid', '--out', devOut], { encoding: 'utf8' });
       expect(devRun.status, devRun.stderr).toBe(0);
 
-      const devManifest = JSON.parse(readFileSync(join(devOut, 'rex-mode', 'manifest.json'), 'utf8'));
+      const devManifest = JSON.parse(readFileSync(join(devOut, 'spatial-grid', 'manifest.json'), 'utf8'));
       expect(devManifest.dev).toBe(true);
-      expect(readFileSync(join(devOut, 'rex-mode', 'style.css'), 'utf8').length).toBeGreaterThan(0);
+      expect(readFileSync(join(devOut, 'spatial-grid', 'style.css'), 'utf8').length).toBeGreaterThan(0);
 
-      const js = readFileSync(join(devOut, 'rex-mode', 'index.js'), 'utf8');
+      const js = readFileSync(join(devOut, 'spatial-grid', 'index.js'), 'utf8');
       const specifiers = [...js.matchAll(/^import\s+[^'"]*?from\s+['"]([^'"]+)['"];?/gm)].map((m) => m[1]);
       expect(specifiers.length).toBeGreaterThan(0);
       for (const spec of specifiers) {
         expect(ALLOWED_SPECIFIERS.has(spec), `unexpected specifier ${spec}`).toBe(true);
       }
 
-      const prodRun = spawnSync('node', [SCRIPT, 'build', 'rex-mode', '--out', prodOut, '--prod'], { encoding: 'utf8' });
+      const prodRun = spawnSync('node', [SCRIPT, 'build', 'spatial-grid', '--out', prodOut, '--prod'], { encoding: 'utf8' });
       expect(prodRun.status, prodRun.stderr).toBe(0);
-      const prodManifest = JSON.parse(readFileSync(join(prodOut, 'rex-mode', 'manifest.json'), 'utf8'));
+      const prodManifest = JSON.parse(readFileSync(join(prodOut, 'spatial-grid', 'manifest.json'), 'utf8'));
       expect(prodManifest.dev).toBe(false);
     } finally {
       rmSync(devOut, { recursive: true, force: true });

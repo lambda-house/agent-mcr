@@ -65,29 +65,29 @@ const sub = (id: string, description: string, idleFor = 0) => ({
   started: Date.now() - 10 * MIN,
   lastActivity: Date.now() - idleFor * MIN,
 });
-const lead = () => host.querySelector('.rex-grid-lead-text')!;
-const line = () => host.querySelector('.rex-grid-compact-line')!;
+const lead = () => host.querySelector('.sg-grid-lead-text')!;
+const line = () => host.querySelector('.sg-grid-compact-line')!;
 const rows = (label: string) => [...host.querySelectorAll(`ul[aria-label="${label} of Builder"] > li`)];
 
 describe('what a grid card says its agent does now', () => {
   it('leads with the status of a working agent, its latest action quieter under it', () => {
     draw({ status: 'Reading plugin_links.rs' }, {}, { actions: ACTIONS });
-    const status = lead().querySelector('.rex-grid-status')!;
+    const status = lead().querySelector('.sg-grid-status')!;
     expect(lead().firstElementChild).toBe(status);
     expect(status.textContent).toBe('Reading plugin_links.rs');
-    expect([...lead().querySelectorAll('.rex-grid-actions li')].map((li) => [li.textContent, li.className])).toEqual([['Bash npm test', '']]);
+    expect([...lead().querySelectorAll('.sg-grid-actions li')].map((li) => [li.textContent, li.className])).toEqual([['Bash npm test', '']]);
   });
 
   it('keeps a long status whole in the tooltip, and draws it as text', () => {
     const status = `<b>${'long '.repeat(100)}</b>`.trim();
     draw({ status });
-    expect(host.querySelector('.rex-grid-lead')!.getAttribute('title')).toBe(status);
+    expect(host.querySelector('.sg-grid-lead')!.getAttribute('title')).toBe(status);
     expect(lead().querySelector('b')).toBeNull();
   });
 
   it('leads with the latest action when there is no status, and is never blank while it works', () => {
     draw({}, {}, { actions: ACTIONS });
-    expect(lead().querySelector('.rex-grid-status')).toBeNull();
+    expect(lead().querySelector('.sg-grid-status')).toBeNull();
     expect([...lead().querySelectorAll('li')].map((li) => li.textContent)).toEqual(ACTIONS);
     expect(lead().querySelector('li.now')?.textContent).toBe('Bash npm test');
     draw({});
@@ -135,7 +135,7 @@ describe('what a grid card says its agent does now', () => {
   it('counts them by the branch on a card held at its lowest', () => {
     draw({ status: 'Busy' }, { shells: [shell(1, 'a'), shell(2, 'b', quiet)] }, { maxRows: 2 });
     expect(host.querySelector('.hs-subs')).toBeNull();
-    expect(host.querySelector('.rex-branch-row [role="img"]')?.getAttribute('aria-label')).toBe('2 running shells: 1 active, 1 quiet');
+    expect(host.querySelector('.sg-branch-row [role="img"]')?.getAttribute('aria-label')).toBe('2 running shells: 1 active, 1 quiet');
   });
 
   it('has one line on a short card: the status, else the latest action, with small counts', () => {
@@ -143,13 +143,13 @@ describe('what a grid card says its agent does now', () => {
     draw({ status: 'Reading plugin_links.rs' }, running, { compact: true, actions: ACTIONS });
     expect(line().textContent).toBe('Reading plugin_links.rs');
     expect(line().className).not.toContain('mono');
-    expect([...host.querySelectorAll('.rex-grid-compact-row [role="img"]')].map((e) => [e.textContent, e.getAttribute('aria-label')])).toEqual([
+    expect([...host.querySelectorAll('.sg-grid-compact-row [role="img"]')].map((e) => [e.textContent, e.getAttribute('aria-label')])).toEqual([
       ['2', '2 running shells: 2 active'],
       ['1', '1 subagent: 1 active'],
     ]);
     draw({}, {}, { compact: true, actions: ACTIONS });
     expect(line().textContent).toBe('Bash npm test');
     expect(line().className).toContain('mono');
-    expect(host.querySelector('.rex-grid-compact-row [role="img"]')).toBeNull();
+    expect(host.querySelector('.sg-grid-compact-row [role="img"]')).toBeNull();
   });
 });

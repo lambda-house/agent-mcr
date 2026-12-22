@@ -3,11 +3,11 @@ import { BookOpen, Check, Copy, CornerDownRight, Plus, ExternalLink, Folder, Git
 import { Markdown } from './markdown';
 import { AgentMark, STATE_LABEL, hostedState, sessionSummary, type Hosted } from '@agent-mcr/host';
 import type { Session } from '@lambda-house/journal';
-import { CardMetrics, RexHostedRow, RunningCounts, RunningLists, ShortFigures, asksOperator, rowIdle, runningOf, sessionMetrics, stateMark } from './liveRow';
+import { CardMetrics, GridHostedRow, RunningCounts, RunningLists, ShortFigures, asksOperator, rowIdle, runningOf, sessionMetrics, stateMark } from './liveRow';
 import { samplePolyline, type Point, type PxRect, type RoutedEdge } from './gridGeometry';
 import { MIN_FULL_ROWS, type LinkKind, type MessageKind } from './gridModel';
 
-/** A session as the grid shows it: its live record and how the rest of rex-mode names it. */
+/** A session as the grid shows it: its live record and how the rest of spatial-grid names it. */
 export interface GridSession {
   hosted: Hosted;
   /** The project root it works in */
@@ -63,19 +63,19 @@ export function ProjectFrame({
 }) {
   return (
     <div
-      className={`rex-grid-frame${selected ? ' selected' : ''}${flash ? ' flash' : ''}${dragging ? ' dragging' : ''}`}
+      className={`sg-grid-frame${selected ? ' selected' : ''}${flash ? ' flash' : ''}${dragging ? ' dragging' : ''}`}
       style={{ width: rect.width + 16, height: rect.height + 16, transform: `translate(${rect.left - 8}px, ${rect.top - 8}px)` }}
       // The whole group moves by its frame (the space round its cards) as well as by its name
       onPointerDown={onLabelPointerDown}
       title={`${name}: drag to move the group`}
     >
-      <div className="rex-grid-frame-label" title={name}>
+      <div className="sg-grid-frame-label" title={name}>
         <Folder size={12} aria-hidden="true" />
-        <span className="rex-grid-frame-name">{name}</span>
+        <span className="sg-grid-frame-name">{name}</span>
         {onAdd && <AddAgentButton name={name} onAdd={onAdd} />}
         <button
           type="button"
-          className="rex-window-btn"
+          className="sg-window-btn"
           aria-label={`Collapse ${name}`}
           title="Collapse project"
           onPointerDown={stop}
@@ -93,7 +93,7 @@ function AddAgentButton({ name, onAdd }: { name: string; onAdd: () => void }) {
   return (
     <button
       type="button"
-      className="rex-grid-add"
+      className="sg-grid-add"
       aria-label={`New agent in ${name}`}
       title="New agent in this project"
       onPointerDown={stop}
@@ -137,19 +137,19 @@ export function ProjectTile({
   const cost = costs.some((c) => c !== null) ? costs.reduce<number>((sum, c) => sum + (c ?? 0), 0) : null;
   return (
     <div
-      className={`rex-grid-tile${selected ? ' selected' : ''}${dimmed ? ' dimmed' : ''}${dragging ? ' dragging' : ''}${waiting ? ' needs-you' : ''}`}
+      className={`sg-grid-tile${selected ? ' selected' : ''}${dimmed ? ' dimmed' : ''}${dragging ? ' dragging' : ''}${waiting ? ' needs-you' : ''}`}
       style={{ width: rect.width, height: rect.height, transform: `translate(${rect.left}px, ${rect.top}px)` }}
       title={name}
       onPointerDown={onPointerDown}
       onDoubleClick={onExpand}
     >
-      <span className="rex-grid-tile-head">
+      <span className="sg-grid-tile-head">
         <Folder size={12} aria-hidden="true" />
-        <span className="rex-grid-tile-name">{name}</span>
+        <span className="sg-grid-tile-name">{name}</span>
         {onAdd && <AddAgentButton name={name} onAdd={onAdd} />}
         <button
           type="button"
-          className="rex-window-btn"
+          className="sg-window-btn"
           aria-label={`Expand ${name}`}
           title="Expand project"
           onPointerDown={stop}
@@ -158,8 +158,8 @@ export function ProjectTile({
           <Maximize2 size={11} />
         </button>
       </span>
-      <span className="rex-grid-tile-facts">
-        <span className="rex-grid-tile-marks" aria-hidden="true">
+      <span className="sg-grid-tile-facts">
+        <span className="sg-grid-tile-marks" aria-hidden="true">
           {members.slice(0, 6).map((m) => (
             <AgentMark key={m.hosted.id} profile={m.hosted.harness?.profile || m.hosted.meta.profile || ''} size={11} />
           ))}
@@ -168,19 +168,19 @@ export function ProjectTile({
           {members.length} agent{members.length === 1 ? '' : 's'}
         </span>
         {working > 0 && (
-          <span className="rex-grid-tile-working">
+          <span className="sg-grid-tile-working">
             <span className="hs-dot working" aria-hidden="true" />
             {working} working
           </span>
         )}
-        <span className="rex-grid-tile-spacer" />
+        <span className="sg-grid-tile-spacer" />
         {waiting > 0 ? (
-          <span className="rex-grid-tile-needs">
+          <span className="sg-grid-tile-needs">
             <span className="hs-dot waiting" aria-hidden="true" />
             {waiting} need you
           </span>
         ) : (
-          cost !== null && <span className="rex-grid-tile-cost">${cost.toFixed(2)}</span>
+          cost !== null && <span className="sg-grid-tile-cost">${cost.toFixed(2)}</span>
         )}
       </span>
     </div>
@@ -197,13 +197,13 @@ export function LinksLayer({
   highlighted: ReadonlySet<string> | null;
 }) {
   return (
-    <svg className="rex-grid-links" width="1" height="1" aria-hidden="true">
+    <svg className="sg-grid-links" width="1" height="1" aria-hidden="true">
       {links.map((link) => {
         const r = routes[link.id];
         if (!r) return null;
         const state = highlighted ? (highlighted.has(link.id) ? ' hi' : ' dim') : '';
         return (
-          <g key={link.id} className={`rex-grid-link ${link.kind}${state}`}>
+          <g key={link.id} className={`sg-grid-link ${link.kind}${state}`}>
             <path d={r.d} />
             <circle cx={r.start.x} cy={r.start.y} r="2.5" />
             <circle cx={r.end.x} cy={r.end.y} r="2.5" />
@@ -225,13 +225,13 @@ export function MessagesLayer({
 }) {
   return (
     <>
-      <svg className="rex-grid-links rex-grid-messages" width="1" height="1" aria-hidden="true">
+      <svg className="sg-grid-links sg-grid-messages" width="1" height="1" aria-hidden="true">
         {messages.map((m) => {
           if (!m.route) return null;
           const t = reducedMotion ? 1 : Math.min(1, Math.max(0, (clock - m.at) / TRAVEL_MS));
           const p: Point = samplePolyline(m.route.points, t, m.route.metrics);
           return (
-            <g key={m.id} className={`rex-grid-msg ${m.kind}`}>
+            <g key={m.id} className={`sg-grid-msg ${m.kind}`}>
               <path d={m.route.d} className="trail" />
               <path d={m.route.d} className="flow" />
               <polygon points="-6,-3 0,0 -6,3" transform={`translate(${m.route.end.x}, ${m.route.end.y}) rotate(${m.route.angle})`} />
@@ -249,12 +249,12 @@ export function MessagesLayer({
         m.pill ? (
           <div
             key={`pill-${m.id}`}
-            className={`rex-grid-pill ${m.kind}`}
+            className={`sg-grid-pill ${m.kind}`}
             style={{ transform: `translate(${m.pill.x}px, ${m.pill.y}px) translate(-50%, -50%)` }}
           >
-            <span className="rex-grid-pill-dot" />
-            <span className="rex-grid-pill-tag">{MESSAGE_TAG[m.kind]}</span>
-            {m.text !== m.kind && <span className="rex-grid-pill-text">{m.text}</span>}
+            <span className="sg-grid-pill-dot" />
+            <span className="sg-grid-pill-tag">{MESSAGE_TAG[m.kind]}</span>
+            {m.text !== m.kind && <span className="sg-grid-pill-text">{m.text}</span>}
           </div>
         ) : null,
       )}
@@ -294,9 +294,9 @@ export function peekText(h: Hosted, now: number): string {
   return full.length > 140 ? full : '';
 }
 
-/** A card's border and padding around its content (rex-mode.css) */
+/** A card's border and padding around its content (spatial-grid.css) */
 export const CARD_CHROME_PX = 11;
-/** How tall the fade at the bottom of the current-work area is (rex-mode.css) */
+/** How tall the fade at the bottom of the current-work area is (spatial-grid.css) */
 const LEAD_FADE_PX = 10;
 
 export function GridCard({
@@ -363,8 +363,8 @@ export function GridCard({
   const low = !compact && maxRows === MIN_FULL_ROWS;
   const counted = low && running.shells.length + running.subs.length > 0;
   const classes = [
-    'rex-agent-card',
-    'rex-grid-card',
+    'sg-agent-card',
+    'sg-grid-card',
     'hs-list',
     'hs-row',
     compact ? 'compact' : '',
@@ -411,11 +411,11 @@ export function GridCard({
       onPointerLeave={() => onHover(null)}
     >
       {compact ? (
-        <div className="rex-grid-compact">
-          <span className="rex-grid-compact-top">
+        <div className="sg-grid-compact">
+          <span className="sg-grid-compact-top">
             {before}
             <AgentMark profile={h.harness?.profile || h.meta.profile || ''} size={12} />
-            <strong className="rex-grid-name">{s.label}</strong>
+            <strong className="sg-grid-name">{s.label}</strong>
             {after}
             <span className={`hs-state ${mark.kind}`}>
               {mark.kind === 'done' ? (
@@ -426,9 +426,9 @@ export function GridCard({
               <span className="hs-state-text">{mark.label}</span>
             </span>
           </span>
-          <span className="rex-grid-compact-row">
+          <span className="sg-grid-compact-row">
             <span
-              className={`rex-grid-compact-line${lead ? '' : ' mono'}${asks ? ' asks' : working && said ? ' status' : ''}`}
+              className={`sg-grid-compact-line${lead ? '' : ' mono'}${asks ? ' asks' : working && said ? ' status' : ''}`}
               title={result ? undefined : lead || doing[0]}
             >
               {lead || doing[0]}
@@ -439,9 +439,9 @@ export function GridCard({
           <ShortFigures m={sessionMetrics(h, s.indexed, now)} branch={s.branch} />
         </div>
       ) : (
-        <div ref={innerRef} className="rex-grid-card-inner">
-          <div className="rex-agent-card-item">
-            <RexHostedRow
+        <div ref={innerRef} className="sg-grid-card-inner">
+          <div className="sg-agent-card-item">
+            <GridHostedRow
               hosted={h}
               label={s.label}
               session={undefined}
@@ -451,16 +451,16 @@ export function GridCard({
               under={
                 <>
                 {/* A result has its button for the whole; anything else cut here has it in the tooltip */}
-                <span ref={growRef} className="rex-grid-lead" title={(!result && said) || undefined}>
-                  <span ref={leadRef} className="rex-grid-lead-text">
-                    {result && <span className="rex-grid-result-tag">Result</span>}
+                <span ref={growRef} className="sg-grid-lead" title={(!result && said) || undefined}>
+                  <span ref={leadRef} className="sg-grid-lead-text">
+                    {result && <span className="sg-grid-result-tag">Result</span>}
                     {working && lead ? (
-                      <span className={`rex-grid-status${said ? '' : ' none'}`}>{lead}</span>
+                      <span className={`sg-grid-status${said ? '' : ' none'}`}>{lead}</span>
                     ) : (
                       lead
                     )}
                     {doing.length > 0 && (
-                      <ul className="rex-grid-actions" aria-label="Latest actions">
+                      <ul className="sg-grid-actions" aria-label="Latest actions">
                         {doing.map((a, i) => (
                           <li key={`${i}:${a}`} className={!said && i === 0 ? 'now' : undefined} title={a}>
                             {a}
@@ -478,19 +478,19 @@ export function GridCard({
           </div>
           {!low && <RunningLists hosted={h} label={s.label} limit={limit} now={now} />}
           {(s.branch || counted) && (
-            <span className="rex-branch-row" title={s.branch && `Worktree / branch: ${s.branch}`}>
+            <span className="sg-branch-row" title={s.branch && `Worktree / branch: ${s.branch}`}>
               {s.branch && (
                 <>
                   <GitBranch size={10} aria-hidden="true" />
-                  <span className="rex-branch-tag">{s.branch}</span>
+                  <span className="sg-branch-tag">{s.branch}</span>
                 </>
               )}
               {counted && <RunningCounts hosted={h} now={now} />}
             </span>
           )}
           {asks && (
-            <span className="rex-grid-hitl" onPointerDown={stop}>
-              <button type="button" className="rex-grid-hitl-btn primary" onClick={() => onOpen(h.id)}>
+            <span className="sg-grid-hitl" onPointerDown={stop}>
+              <button type="button" className="sg-grid-hitl-btn primary" onClick={() => onOpen(h.id)}>
                 <ExternalLink size={11} aria-hidden="true" />
                 Open to answer
               </button>
@@ -500,7 +500,7 @@ export function GridCard({
         </div>
       )}
       <span
-        className="rex-grid-resize"
+        className="sg-grid-resize"
         aria-hidden="true"
         title="Drag to resize: width, and a full card's height from two rows to four"
         onPointerDown={(e) => onResizePointerDown(e, h.id)}
@@ -525,16 +525,16 @@ export function SelectionBar({
   return (
     <>
       <div
-        className="rex-grid-selection"
+        className="sg-grid-selection"
         style={{ width: rect.width, height: rect.height, transform: `translate(${rect.left}px, ${rect.top}px)` }}
         onPointerDown={onPointerDown}
       />
       <div
-        className="rex-grid-selbar"
+        className="sg-grid-selbar"
         style={{ transform: `translate(${rect.left + rect.width / 2}px, ${rect.top - 8}px) translate(-50%, -100%)` }}
         onPointerDown={stop}
       >
-        <span className="rex-grid-selbar-count">{count} selected</span>
+        <span className="sg-grid-selbar-count">{count} selected</span>
         <button type="button" title="Short cards (S)" onClick={() => onPack('compact')}>
           Short
         </button>
@@ -557,7 +557,7 @@ function PeekButton({ label, open, onClick }: { label: string; open: boolean; on
   return (
     <button
       type="button"
-      className={`rex-peek-btn${open ? ' open' : ''}`}
+      className={`sg-peek-btn${open ? ' open' : ''}`}
       aria-label={`${open ? 'Close' : 'Read'} the full result of ${label}`}
       aria-expanded={open}
       onPointerDown={stop}
@@ -594,7 +594,7 @@ export function ResultPeek({
   const x = side === 'right' ? rect.left + rect.width + 12 : rect.left - 12 - PEEK_WIDTH;
   return (
     <div
-      className={`rex-peek ${side}`}
+      className={`sg-peek ${side}`}
       role="dialog"
       aria-label={`${s.label}: ${result ? 'result' : 'status'}`}
       // Placed by left/top, not a transform: its grow-in scale then works round its own corner
@@ -602,12 +602,12 @@ export function ResultPeek({
       onPointerDown={stop}
       onWheel={stop}
     >
-      <div className="rex-peek-head">
+      <div className="sg-peek-head">
         <AgentMark profile={h.harness?.profile || h.meta.profile || ''} size={13} />
         <strong>{s.label}</strong>
-        <span className="rex-peek-tag">{result ? 'Result' : 'Status'}</span>
-        <span className="rex-peek-when">{stateMark(h, now).label}</span>
-        <span className="rex-peek-spacer" />
+        <span className="sg-peek-tag">{result ? 'Result' : 'Status'}</span>
+        <span className="sg-peek-when">{stateMark(h, now).label}</span>
+        <span className="sg-peek-spacer" />
         <button type="button" onClick={() => void navigator.clipboard?.writeText(text).catch(() => {})}>
           <Copy size={11} aria-hidden="true" />
           Copy
@@ -616,11 +616,11 @@ export function ResultPeek({
           <SquareArrowOutUpRight size={11} aria-hidden="true" />
           Open agent
         </button>
-        <button type="button" className="rex-peek-close" aria-label="Close (Esc)" title="Close (Esc)" onClick={onClose}>
+        <button type="button" className="sg-peek-close" aria-label="Close (Esc)" title="Close (Esc)" onClick={onClose}>
           <X size={12} aria-hidden="true" />
         </button>
       </div>
-      <div className="rex-peek-body">
+      <div className="sg-peek-body">
         <Markdown text={text} />
       </div>
     </div>

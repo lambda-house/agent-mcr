@@ -12,7 +12,7 @@ describe('Markdown (an agent result)', () => {
     expect(out).toContain('<ol><li>one</li><li>two</li></ol>');
     expect(out).toContain('<pre><code>const a = 1;</code></pre>');
     expect(out).toContain('<blockquote>said</blockquote>');
-    expect(out).toContain('<span class="rex-md-link" title="https://x.dev">docs</span>');
+    expect(out).toContain('<span class="sg-md-link" title="https://x.dev">docs</span>');
     expect(out).toContain('<em>this</em>');
   });
 
