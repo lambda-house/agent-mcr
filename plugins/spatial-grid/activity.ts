@@ -22,7 +22,8 @@ const SHELL = /^(bash|shell|exec_command|local_shell|shell_command|unified_exec)
 const TESTS = /\b(vitest|jest|pytest|playwright test|(npm|pnpm|yarn|bun)( run)? test|(cargo|go|make)( \S+)* test)\b/;
 const BUILD = /\b(tsc|vite build|xcodebuild|(npm|pnpm|yarn|bun)( run)? build\S*|cargo( \S+)* (build|clippy|check)|go build|make)\b/;
 /** The tools of Agent MCR by which one agent works with others */
-const AGENTS = /^(mcr|agent-mcr(-supervisor)?)$/;
+const AGENTS = /^(mcr|supervisor|agent-mcr(-supervisor)?)$/;
+const MEMORY = /^(mcr|teob)-memory$/;
 
 /** "claude_ai_Atlassian_MCP" is Atlassian, "plugin_design_figma" is Figma */
 function serverName(server: string): string {
@@ -38,7 +39,7 @@ export function describeAction(e: Pick<SessionEvent, 'kind' | 'text' | 'tool'>):
   if (e.kind !== 'tool' || !e.tool) return null;
   const tool = e.tool;
   const mcp = /^mcp__(.+?)__(.+)$/.exec(tool);
-  if (mcp) return AGENTS.test(mcp[1]) ? 'Working with an agent' : `Using ${serverName(mcp[1])}`;
+  if (mcp) return AGENTS.test(mcp[1]) ? 'Working with an agent' : MEMORY.test(mcp[1]) ? 'Using its memory' : `Using ${serverName(mcp[1])}`;
   const input = parse(e.text);
   const path = str(input.file_path) || str(input.notebook_path) || str(input.path);
   const file = path ? base(path) : '';
