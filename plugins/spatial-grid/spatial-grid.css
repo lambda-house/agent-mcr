@@ -1767,8 +1767,6 @@
 }
 
 .sg-shell .hs-state.terminal {
-  border-radius: 5px;
-  background: var(--canvas);
   font-family: var(--font-mono, monospace);
   font-weight: 500;
 }
@@ -2663,17 +2661,7 @@ ul.sg-grid-actions li {
   margin-left: 0;
 }
 
-/* A terminal: a screen with a prompt, not an agent's card */
-.sg-grid .sg-grid-card.terminal {
-  border-color: var(--line-strong);
-  border-radius: 6px;
-  background: var(--canvas);
-}
-
-.sg-grid .sg-grid-card.terminal.selected {
-  border-color: var(--accent-line);
-}
-
+/* A terminal's card is an agent's: the prompt icon, the monospace lines and the word tell it apart */
 .sg-term-top {
   display: flex;
   align-items: center;
@@ -2698,7 +2686,7 @@ ul.sg-grid-actions li {
 .terminal .sg-grid-compact-line {
   font-family: var(--font-mono, monospace);
   font-size: 11px;
-  color: var(--text-muted);
+  color: color-mix(in srgb, var(--text) 75%, var(--text-muted));
   overflow-wrap: anywhere;
 }
 
