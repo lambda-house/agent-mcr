@@ -6,7 +6,6 @@ import type { Session } from '@lambda-house/journal';
 import { CardMetrics, GridHostedRow, RunningCounts, RunningLists, ShortFigures, asksOperator, runningOf, sessionMetrics, stateMark } from './liveRow';
 import { samplePolyline, type Point, type PxRect, type RoutedEdge } from './gridGeometry';
 import { MIN_FULL_ROWS, type LinkKind, type MessageKind } from './gridModel';
-import { stakes, type Closing } from './closing';
 import { Results, resultLines, type Result } from './result';
 
 /** A session as the grid shows it: its live record and how the rest of spatial-grid names it. */
@@ -315,13 +314,13 @@ function BadgeSlot({
   compact,
   now,
   onResize,
-  close,
+  onCloseSession,
 }: {
   s: GridSession;
   compact: boolean;
   now: number;
   onResize?: (id: string) => void;
-  close?: CloseActions;
+  onCloseSession?: (id: string) => void;
 }) {
   const id = s.hosted.id;
   const button = (className: string, label: string, title: string, icon: React.ReactNode, run: () => void) => (
@@ -354,13 +353,13 @@ function BadgeSlot({
             compact ? <Maximize2 size={12} aria-hidden="true" /> : <Minimize2 size={12} aria-hidden="true" />,
             () => onResize(id),
           )}
-        {close &&
+        {onCloseSession &&
           button(
             'sg-window-btn sg-card-close',
             `Close session ${s.label}`,
             'Close session: ends it and removes the card',
             <PowerOff size={12} aria-hidden="true" />,
-            () => close.close(id),
+            () => onCloseSession(id),
           )}
       </span>
     </span>
@@ -388,84 +387,9 @@ export interface GridCardProps {
   onPeek?: (id: string) => void;
   /** Its result card is open */
   peeking?: boolean;
-  /** Where its close stands, while it is being closed */
-  closing?: Closing;
-  close?: CloseActions;
+  onCloseSession?: (id: string) => void;
   /** Makes this card short, or full again */
   onResize?: (id: string) => void;
-}
-
-/** What a card can do about closing its session */
-export interface CloseActions {
-  close: (id: string) => void;
-  confirm: (id: string, force?: boolean) => void;
-  seenAndClose: (id: string) => void;
-  cancel: (id: string) => void;
-}
-
-/** The question, the wait or the refusal of a close, over the card it is about. */
-function CloseSheet({ s, executors, closing, actions }: { s: GridSession; executors: number; closing: Closing; actions: CloseActions }) {
-  const id = s.hosted.id;
-  const { step, why, unseen } = closing;
-  const ended = !!closing.h.exit || !!s.hosted.exit;
-  const terminal = isTerminal(s.hosted);
-  const said =
-    step === 'ask'
-      ? terminal
-        ? 'Close this terminal? What runs in it stops.'
-        : // Read from the session as it is now: what is at stake may have changed since the press
-          (stakes(s.hosted, executors)[0]?.concat(' End it now?') ?? 'Close this session?')
-      : step === 'stuck'
-        ? 'Still running: it did not end when asked.'
-        : step === 'refused'
-          ? unseen
-            ? 'Not closed: it left a report you have not seen.'
-            : `Not closed: ${why}`
-          : 'Closing…';
-  const button = (label: string, run: () => void, kind = '', focus = false) => (
-    <button type="button" className={`sg-close-btn${kind}`} autoFocus={focus} onClick={run}>
-      {label}
-    </button>
-  );
-  return (
-    <span
-      className={`sg-close-sheet ${step}`}
-      role={step === 'ask' ? 'alertdialog' : step === 'closing' || step === 'leaving' ? 'status' : 'alert'}
-      aria-label={step === 'ask' ? `Close ${s.label}?` : undefined}
-      onPointerDown={stop}
-      onDoubleClick={stop}
-      onClick={stop}
-      onKeyDown={(e) => {
-        e.stopPropagation();
-        if (e.key === 'Escape' && step !== 'closing') actions.cancel(id);
-      }}
-    >
-      <span className="sg-close-said" title={why}>
-        {said}
-      </span>
-      <span className="sg-close-actions">
-        {step === 'ask' && (
-          <>
-            {button(terminal ? 'Close terminal' : 'End session', () => actions.confirm(id), ' danger')}
-            {button('Keep', () => actions.cancel(id), '', true)}
-          </>
-        )}
-        {step === 'stuck' && (
-          <>
-            {button('Force close', () => actions.confirm(id, true), ' danger')}
-            {button('Keep', () => actions.cancel(id))}
-          </>
-        )}
-        {step === 'refused' && (
-          <>
-            {unseen ? button('Mark seen and close', () => actions.seenAndClose(id), ' danger') : button('Try again', () => actions.confirm(id))}
-            {/* An ended session has no card without this: it stays listed in Live */}
-            {button(ended ? 'Hide' : 'Keep', () => actions.cancel(id))}
-          </>
-        )}
-      </span>
-    </span>
-  );
 }
 
 /** What the result card on hover shows: the last turn's words, or a long status; nothing while it asks or works. */
@@ -498,8 +422,7 @@ export function GridCard({
   maxRows,
   onPeek,
   peeking,
-  closing,
-  close,
+  onCloseSession,
   onResize,
 }: GridCardProps) {
   const innerRef = useRef<HTMLDivElement>(null);
@@ -554,7 +477,7 @@ export function GridCard({
   // A card the person holds at its lowest has no room for the lists: their counts stand by the branch
   const low = !compact && maxRows === MIN_FULL_ROWS;
   const counted = low && running.shells.length + running.subs.length > 0;
-  const badge = <BadgeSlot s={s} compact={compact} now={now} onResize={onResize} close={close} />;
+  const badge = <BadgeSlot s={s} compact={compact} now={now} onResize={onResize} onCloseSession={onCloseSession} />;
   const classes = [
     'sg-agent-card',
     'sg-grid-card',
@@ -563,7 +486,6 @@ export function GridCard({
     compact ? 'compact' : '',
     terminal ? 'terminal' : '',
     finished?.outcome === 'done' ? 'reported' : '',
-    closing ? `closing-${closing.step}` : '',
     low ? 'low' : '',
     asks ? 'needs-you' : '',
     state === 'waiting' ? 'is-waiting' : '',
@@ -714,7 +636,6 @@ export function GridCard({
           <CardMetrics m={sessionMetrics(h, s.indexed, now)} />
         </div>
       )}
-      {close && closing && <CloseSheet s={s} executors={executors} closing={closing} actions={close} />}
       <span
         className="sg-grid-resize"
         aria-hidden="true"

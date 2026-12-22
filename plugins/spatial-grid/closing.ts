@@ -1,21 +1,38 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { toast } from 'sonner';
 import { harnessApi, hostedState, type Hosted } from '@agent-mcr/host';
 
-/** Where a session's close stands; its card shows it. */
+/** Where a session's close stands */
 export interface Closing {
   h: Hosted;
-  /** `ask`: waits for the person's yes; `stuck`: the hangup was ignored; `refused`: the service said no */
-  step: 'ask' | 'closing' | 'leaving' | 'stuck' | 'refused';
-  why?: string;
-  /** Refused for a report nobody has seen: it can be marked seen from the card */
-  unseen?: boolean;
+  /**
+   * `leaving`: its card goes; `pending`: it can still be undone, nothing was sent; `closing`: it is
+   * being ended; `gone`: forgotten, still listed; `stuck`: the hangup was ignored; `refused`: the
+   * service said no. The card is back for the last two.
+   */
+  step: 'leaving' | 'pending' | 'closing' | 'gone' | 'stuck' | 'refused';
+  label: string;
+  /** The attempt: what an older toast says is not heard */
+  n: number;
+  toast?: string;
+  /** Brings back what covered it: its windows and panel */
+  restore: () => void;
 }
 
-/** How long a hung-up program has to end, and the service to answer, before the card says so */
+/** Off the grid: not drawn, not counted */
+export const isHidden = (c: Closing) => c.step === 'pending' || c.step === 'closing' || c.step === 'gone';
+const undoable = (c?: Closing) => c?.step === 'leaving' || c?.step === 'pending';
+
+/** How long Undo stays; longer when something is at stake */
+export const UNDO_MS = 6000;
+export const UNDO_AT_STAKE_MS = 10_000;
+/** How long a hung-up program has to end, and the service to answer, before a toast says so */
 export const HUP_WAIT_MS = 8000;
 export const FORGET_WAIT_MS = 30_000;
 /** The card's way out (spatial-grid.css) */
 export const LEAVE_MS = 180;
+
+let attempts = 0;
 
 const count = (n: number, one: string, many: string) => (n === 1 ? `1 ${one}` : `${n} ${many}`);
 
@@ -43,16 +60,13 @@ export function stakes(h: Hosted, executors: number): string[] {
   ].filter((x): x is string => !!x);
 }
 
-/**
- * Whether closing may end real work. Only an idle or ended session with nothing in flight closes at
- * once. A terminal asks: what runs in it is not known.
- */
-export const asksFirst = (h: Hosted, executors = 0): boolean => stakes(h, executors).length > 0;
-
-const unseenReport = (why: string) => why.includes('report as seen');
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-/** Close session: hang the program up and, once it has ended, have the service forget it. */
+/**
+ * Close session: the card goes and a toast offers Undo. Only when that toast closes, by its time or
+ * by the person, is the program hung up and, once it has ended, forgotten by the service. Nothing is
+ * ever ended because the grid went away.
+ */
 export function useCloseSessions(
   hostedById: ReadonlyMap<string, Hosted>,
   {
@@ -63,12 +77,23 @@ export function useCloseSessions(
 ) {
   const [closing, setClosing] = useState<Record<string, Closing>>({});
   const current = useRef(closing);
-  current.current = closing;
   const byId = useRef(hostedById);
   byId.current = hostedById;
   const forgetting = useRef(new Set<string>());
   const timers = useRef(new Set<ReturnType<typeof setTimeout>>());
-  useEffect(() => () => timers.current.forEach(clearTimeout), []);
+  useEffect(
+    () => () => {
+      timers.current.forEach(clearTimeout);
+      const left = Object.values(current.current);
+      // Emptied first: a toast that closes now ends nothing
+      current.current = {};
+      for (const c of left) {
+        if (c.toast) toast.dismiss(c.toast);
+        if (undoable(c)) c.restore();
+      }
+    },
+    [],
+  );
   const later = useCallback((ms: number, run: () => void) => {
     const timer = setTimeout(() => {
       timers.current.delete(timer);
@@ -78,29 +103,53 @@ export function useCloseSessions(
   }, []);
 
   const put = useCallback((id: string, next: Closing | null) => {
+    const old = current.current[id]?.toast;
     const all = { ...current.current };
     if (next) all[id] = next;
     else delete all[id];
     current.current = all;
     setClosing(all);
+    if (old && old !== next?.toast) toast.dismiss(old);
   }, []);
+  const to = (id: string, step: Closing['step']) => {
+    const c = current.current[id];
+    if (c) put(id, { ...c, step, toast: undefined });
+  };
   const latest = (id: string) => byId.current.get(id) ?? current.current[id]?.h;
-  const refuse = (id: string, why: string) => {
-    const h = latest(id);
-    if (h && current.current[id]) put(id, { h, step: 'refused', why, unseen: unseenReport(why) });
-    refresh();
+
+  /** The card comes back, and a toast that stays says why, with the one thing to do about it */
+  const comeBack = (id: string, step: 'stuck' | 'refused', title: string, why: string, label: string, run: () => void) => {
+    const c = current.current[id];
+    if (!c) return;
+    const n = ++attempts;
+    const toastId = `sg-close-${n}`;
+    put(id, { ...c, step, n, toast: toastId });
+    toast(title, {
+      id: toastId,
+      description: why,
+      duration: Infinity,
+      closeButton: true,
+      action: { label, onClick: run },
+      // Put away: keep it
+      onDismiss: () => {
+        if (current.current[id]?.n === n) put(id, null);
+      },
+    });
   };
 
-  const leave = (id: string, note: string) => {
-    const entry = current.current[id];
-    if (!entry || entry.step === 'leaving') return;
-    put(id, { h: entry.h, step: 'leaving' });
-    const still = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-    later(still ? 0 : LEAVE_MS, () => {
-      put(id, null);
-      onClosed(id, note);
-      refresh();
-    });
+  const refuse = (id: string, why: string) => {
+    const c = current.current[id];
+    if (!c) return;
+    const unseen = why.includes('report as seen');
+    comeBack(
+      id,
+      'refused',
+      `${c.label} was not closed`,
+      unseen ? 'It left a report you have not seen.' : why,
+      unseen ? 'Mark as seen and close' : 'Try again',
+      () => (unseen ? seenAndClose(id) : end(id, 'HUP')),
+    );
+    refresh();
   };
 
   const forget = async (id: string) => {
@@ -114,7 +163,11 @@ export function useCloseSessions(
       // `close`: a managed worktree is checked first, as by Live's Close session
       const done = await harnessApi.forget(id, true);
       const tree = done ? done.worktree : undefined;
-      leave(id, tree?.status === 'kept' ? `The session is closed. Its worktree ${tree.path} is kept: ${tree.reason || 'it could not be checked'}.` : '');
+      if (current.current[id]) {
+        to(id, 'gone');
+        onClosed(id, tree?.status === 'kept' ? `The session is closed. Its worktree ${tree.path} is kept: ${tree.reason || 'it could not be checked'}.` : '');
+      }
+      refresh();
     } catch (e) {
       refuse(id, errText(e));
     } finally {
@@ -123,66 +176,92 @@ export function useCloseSessions(
     }
   };
 
-  const hangUp = (h: Hosted, signal: 'HUP' | 'KILL') => {
-    const entry: Closing = { h, step: 'closing' };
-    put(h.id, entry);
+  const end = (id: string, signal: 'HUP' | 'KILL') => {
+    const h = latest(id);
+    if (!h || !current.current[id]) return;
+    to(id, 'closing');
+    const entry = current.current[id];
     if (h.exit) {
-      void forget(h.id);
+      void forget(id);
       return;
     }
     later(HUP_WAIT_MS, () => {
       // This attempt only, and only while the program still runs
-      if (current.current[h.id] === entry && !latest(h.id)?.exit) put(h.id, { h: latest(h.id)!, step: 'stuck' });
+      if (current.current[id] === entry && !latest(id)?.exit) {
+        comeBack(id, 'stuck', `${entry.label} is still running`, 'It did not end when asked.', 'Force close', () => end(id, 'KILL'));
+      }
     });
     void harnessApi
-      .signal(h.id, signal)
+      .signal(id, signal)
       .then(refresh)
       .catch(async (e) => {
         // It may have ended between the list and the signal: then the close goes on
         const row = await harnessApi.list().then(
-          (rows) => rows.find((r) => r.id === h.id),
+          (rows) => rows.find((r) => r.id === id),
           () => undefined,
         );
-        if (row?.exit) void forget(h.id);
-        else refuse(h.id, errText(e));
+        if (row?.exit) void forget(id);
+        else refuse(id, errText(e));
       });
+  };
+
+  /** Refused for an unread report: mark it seen, then close */
+  const seenAndClose = (id: string) => {
+    const h = latest(id);
+    if (!h) return;
+    to(id, 'closing');
+    harnessApi.ack(id, h.harness?.attention?.since).then(
+      () => void forget(id),
+      (e) => refuse(id, errText(e)),
+    );
   };
 
   // A session being closed that has ended is forgotten; one gone from the list goes from the grid
   useEffect(() => {
-    for (const [id, entry] of Object.entries(current.current)) {
+    for (const [id, c] of Object.entries(current.current)) {
       const h = hostedById.get(id);
-      if (entry.step === 'closing' || entry.step === 'stuck') {
-        if (!h) leave(id, '');
-        else if (h.exit) void forget(id);
-      } else if (!h && entry.step !== 'leaving') put(id, null);
+      if (!h) put(id, null);
+      else if (h.exit && (c.step === 'closing' || c.step === 'stuck')) {
+        if (c.step === 'stuck') to(id, 'closing');
+        void forget(id);
+      }
     }
   });
 
   return {
     closing,
-    /** Asks first where work may be lost, or when told to, else closes at once */
-    close: (h: Hosted, ask = false) => {
+    close: (h: Hosted, label: string, restore: () => void) => {
       const step = current.current[h.id]?.step;
-      if (step === 'closing' || step === 'leaving') return;
-      if (ask || asksFirst(h, executorsOf(h.id))) put(h.id, { h, step: 'ask' });
-      else hangUp(h, 'HUP');
+      if (step && step !== 'stuck' && step !== 'refused') return;
+      const n = ++attempts;
+      const toastId = `sg-close-${n}`;
+      put(h.id, { h, step: 'leaving', label, n, toast: toastId, restore });
+      const still = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+      later(still ? 0 : LEAVE_MS, () => {
+        const c = current.current[h.id];
+        if (c?.n === n && c.step === 'leaving') put(h.id, { ...c, step: 'pending' });
+      });
+      const over = () => {
+        const c = current.current[h.id];
+        if (c?.n === n && undoable(c)) end(h.id, 'HUP');
+      };
+      const atStake = stakes(h, executorsOf(h.id))[0];
+      toast(`Closed ${label}`, {
+        id: toastId,
+        description: atStake,
+        duration: atStake ? UNDO_AT_STAKE_MS : UNDO_MS,
+        action: {
+          label: 'Undo',
+          onClick: () => {
+            const c = current.current[h.id];
+            if (c?.n !== n || !undoable(c)) return;
+            put(h.id, null);
+            c.restore();
+          },
+        },
+        onAutoClose: over,
+        onDismiss: over,
+      });
     },
-    /** The card's yes: end it (`force`: it ignored the hangup) */
-    confirm: (id: string, force = false) => {
-      const h = latest(id);
-      if (h) hangUp(h, force ? 'KILL' : 'HUP');
-    },
-    /** Refused for an unread report: mark it seen, then close */
-    seenAndClose: (id: string) => {
-      const h = latest(id);
-      if (!h) return;
-      put(id, { h, step: 'closing' });
-      harnessApi.ack(id, h.harness?.attention?.since).then(
-        () => void forget(id),
-        (e) => refuse(id, errText(e)),
-      );
-    },
-    cancel: (id: string) => put(id, null),
   };
 }

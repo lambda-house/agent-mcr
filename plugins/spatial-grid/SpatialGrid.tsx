@@ -74,11 +74,9 @@ import {
   SHOWN_MS,
   SelectionBar,
   TRAVEL_MS,
-  type CloseActions,
   type FlyingMessage,
   type GridSession,
 } from './gridParts';
-import type { Closing } from './closing';
 import { Results } from './result';
 
 export type { GridSession } from './gridParts';
@@ -198,18 +196,23 @@ export interface SpatialGridProps {
   onOpen: (id: string) => void;
   /** + Agent on a group: start a new agent in that project */
   onNewAgent?: (project: string) => void;
-  /** Sessions being closed, and what their cards can do about it */
-  closing?: Record<string, Closing>;
-  closeActions?: CloseActions;
+  /** Cards on their way out: closed, and about to leave the grid */
+  leaving?: ReadonlySet<string>;
+  /** Sessions off the grid while their close can be undone: each keeps its place */
+  held?: GridNode[];
+  onCloseSession?: (id: string) => void;
   /** The person opened a session's result here */
   onSeen?: (id: string) => void;
 }
+
+const NONE: ReadonlySet<string> = new Set();
+const NOBODY: GridNode[] = [];
 
 /**
  * Agents as cards on a grid, grouped in project frames, with links between supervisors and their
  * executors and between sessions that talk, and what passes between them drawn along those links.
  */
-export default function SpatialGrid({ sessions, onOpen, onNewAgent, closing, closeActions, onSeen }: SpatialGridProps) {
+export default function SpatialGrid({ sessions, onOpen, onNewAgent, leaving = NONE, held = NOBODY, onCloseSession, onSeen }: SpatialGridProps) {
   const reducedMotion = useReducedMotion();
   const rootRef = useRef<HTMLDivElement>(null);
   const patternId = `sg-grid-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
@@ -218,21 +221,23 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent, closing, clo
   // the app (local storage)
   const [stored, setStored] = usePluginState<GridLayout>(PLUGIN_ID, 'gridLayout', () => parseLayout(readStored(LAYOUT_KEY)) ?? emptyLayout());
   const nodes = useMemo<GridNode[]>(() => sessions.map((s) => ({ id: s.hosted.id, project: s.project })), [sessions]);
+  // With the held ones: a new card takes no place that an undo gives back
+  const placed = useMemo(() => [...nodes, ...held], [nodes, held]);
   const layout = useMemo(
     () =>
       placeNewCards(
         carryLayout(stored, sessions.map((s) => ({ id: s.hosted.id, former: s.hosted.harness?.formerIds }))),
-        nodes,
+        placed,
       ),
-    [stored, sessions, nodes],
+    [stored, sessions, placed],
   );
   useEffect(() => {
     if (layout !== stored) setStored(layout);
   }, [layout, stored, setStored]);
   useEffect(() => {
     // Nothing is written before the first list of sessions: an empty grid would drop every card
-    if (nodes.length) writeStored(LAYOUT_KEY, JSON.stringify(savedLayout(layout, nodes.map((n) => n.id))));
-  }, [layout, nodes]);
+    if (placed.length) writeStored(LAYOUT_KEY, JSON.stringify(savedLayout(layout, placed.map((n) => n.id))));
+  }, [layout, placed]);
 
   const [view, setView] = useState({ w: 800, h: 500 });
   // Pan, like the layout, lives in the host so a hot swap keeps it
@@ -864,24 +869,6 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent, closing, clo
   };
 
   const waiting = sessions.filter((s) => asksOperator(s.hosted));
-  const leaving = useMemo(
-    () => new Set(Object.entries(closing ?? {}).flatMap(([id, c]) => (c.step === 'leaving' ? [id] : []))),
-    [closing],
-  );
-  // A question asked from elsewhere (the Control Panel) must be seen: its card comes into view
-  const asked = Object.entries(closing ?? {}).find(([, c]) => c.step === 'ask')?.[0];
-  useEffect(() => {
-    if (!asked) return;
-    const { byId: all, layout: l, pan: p, view: v, obstacles: obs } = live.current;
-    const card = obs.find((o) => o.id === asked);
-    const r = card && gridToPx(card);
-    const shown = r && r.left + p.x >= 0 && r.top + p.y >= 0 && r.left + r.width + p.x <= v.w && r.top + r.height + p.y <= v.h;
-    const s = all.get(asked);
-    // focusSession also opens a folded project
-    if (s && (!shown || l.projects[s.project]?.collapsed)) focusSession(asked);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [asked]);
-
   /* ---- background: marquee selection or panning ---- */
 
   const onRootPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -1136,6 +1123,7 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent, closing, clo
             moving?.has(o.id) || (interaction?.type === 'resize' && interaction.id === o.id) ? 'dragging' : '',
             flash === o.id ? 'flash' : '',
             receiving.has(o.id) ? 'msg-in' : sending.has(o.id) ? 'msg-out' : '',
+            leaving.has(o.id) ? 'closing-leaving' : '',
           ];
           return (
             <GridCard
@@ -1155,8 +1143,7 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent, closing, clo
               maxRows={layout.cards[o.id]?.maxRows}
               onPeek={onPeek}
               peeking={peek?.id === o.id}
-              closing={closing?.[o.id]}
-              close={closeActions}
+              onCloseSession={onCloseSession}
               onResize={(id) => pack(isCompact(live.current.layout.cards[id]) ? 'expand' : 'compact', new Set([id]))}
             />
           );

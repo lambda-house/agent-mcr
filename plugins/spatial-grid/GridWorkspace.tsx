@@ -104,7 +104,8 @@ import {
   type CanvasView,
   type CanvasWindow,
 } from './canvasModel';
-import { useCloseSessions } from './closing';
+import { Toaster, toast } from 'sonner';
+import { isHidden, useCloseSessions } from './closing';
 import { Results, useResults } from './result';
 import { flattenActiveSessions } from './projects';
 import { HeaderFigures, asksOperator, canMarkSeen, sessionMetrics } from './liveRow';
@@ -597,7 +598,6 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
     }
   }, [expandSession]);
 
-  const [note, setNote] = useState('');
   const openIds = [
     ...(expandedId ? [expandedId] : []),
     ...canvas.windows.flatMap((w) => (w.content.kind === 'session' ? [w.content.sessionId] : [])),
@@ -608,17 +608,39 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
     refresh: () => void refresh(),
     onClosed: (id, kept) => {
       setCanvas((prev) => closeWindowsForSession(prev, id));
-      if (kept) setNote(kept);
+      if (kept) toast(kept, { duration: 12_000 });
     },
   });
   const { closing } = closeSessions;
-  // From a card, the panel, a window or the Control Panel: the card shows the rest, so what covers it goes
-  const closeSession = (id: string, ask = false) => {
+  // Off the grid while their close can be undone, or is under way
+  const hidden = useMemo(() => new Set(Object.keys(closing).filter((id) => isHidden(closing[id]))), [closing]);
+  const leaving = useMemo(() => new Set(Object.keys(closing).filter((id) => closing[id].step === 'leaving')), [closing]);
+  const shownHosted = useMemo(() => hosted.filter((h) => !hidden.has(h.id)), [hosted, hidden]);
+  // From a card, the panel, a window or the Control Panel: what covers the card goes with it, and
+  // comes back with an undo
+  const closeSession = (id: string) => {
     const h = hostedById.get(id);
-    if (!h) return;
-    if (expandedId === id) collapseSession(false);
+    if (!h || hidden.has(id) || leaving.has(id)) return;
+    const covering = canvas.windows.filter((w) => !w.closing && w.content.sessionId === id);
+    const focusedId = canvas.focusedId;
+    const panel = expandedId === id;
+    if (panel) collapseSession(false);
     setCanvas((prev) => closeWindowsForSession(prev, id));
-    closeSessions.close(h, ask);
+    closeSessions.close(h, liveSessionLabel(h, sessionTitles), () => {
+      setCanvas((prev) => {
+        const back = covering.filter((w) => !prev.windows.some((x) => x.id === w.id));
+        if (!back.length) return prev;
+        return {
+          ...prev,
+          windows: [...prev.windows, ...back],
+          focusedId: back.some((w) => w.id === focusedId) ? focusedId : prev.focusedId,
+        };
+      });
+      if (!panel) return;
+      // Also into the host's store: an undo by unmounting has no later render to write it
+      setStoredExpanded(id);
+      setExpand((e) => (e.id ? e : { id, phase: 'open', from: null }));
+    });
   };
   const closeRef = useRef(closeSession);
   closeRef.current = closeSession;
@@ -692,9 +714,15 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
     [expandSession],
   );
 
-  const activeSessions = useMemo(
+  // Sorted into projects with the hidden ones, so nothing else changes its project meanwhile
+  const allActive = useMemo(
     () => flattenActiveSessions(hosted, pinned, new Set(Object.keys(closing))),
     [hosted, pinned, closing],
+  );
+  const activeSessions = useMemo(() => allActive.filter((f) => !hidden.has(f.session.id)), [allActive, hidden]);
+  const held = useMemo(
+    () => allActive.filter((f) => hidden.has(f.session.id)).map((f) => ({ id: f.session.id, project: f.projectRoot })),
+    [allActive, hidden],
   );
   const flatById = useMemo(
     () => new Map(activeSessions.map((f) => [f.session.id, f])),
@@ -749,18 +777,18 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
     [setCanvas],
   );
   const waitingCount = useMemo(
-    () => hosted.filter((h) => !h.meta.install && asksOperator(h)).length,
-    [hosted],
+    () => shownHosted.filter((h) => !h.meta.install && asksOperator(h)).length,
+    [shownHosted],
   );
 
   // "need you" opens the next asking agent the way its grid card does: the panel over the grid
   const focusNextWaiting = useCallback(() => {
-    const waiting = hosted.filter((h) => !h.meta.install && asksOperator(h));
+    const waiting = shownHosted.filter((h) => !h.meta.install && asksOperator(h));
     if (waiting.length === 0) return;
     const current = expandedId ?? contextSessionId;
     const next = waiting.find((h) => h.id !== current) ?? waiting[0];
     expandSession(next.id);
-  }, [hosted, expandedId, contextSessionId, expandSession]);
+  }, [shownHosted, expandedId, contextSessionId, expandSession]);
 
   const allControlItems = useMemo<ControlItem[]>(() => {
     const items: ControlItem[] = [];
@@ -769,7 +797,7 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
     const activeIds = new Set(active.map((entry) => entry.session.id));
     const ordered = [
       ...active,
-      ...hosted
+      ...shownHosted
         .filter((h) => !h.meta.install && !activeIds.has(h.id))
         .map((h) => ({ session: h, branchTag: undefined as string | undefined })),
     ];
@@ -922,8 +950,7 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
         group: 'Close Session',
         label: `Close session ${liveSessionLabel(h, sessionTitles)}`,
         icon: <PowerOff size={13} />,
-        // Typed and entered without a look at the card: always asked (review)
-        run: () => closeRef.current(h.id, true),
+        run: () => closeRef.current(h.id),
       });
     }
 
@@ -985,7 +1012,7 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
     canvas.windows,
     closeWin,
     hostedById,
-    hosted,
+    shownHosted,
     activeSessions,
     sessionTitles,
     status,
@@ -1436,6 +1463,9 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
   return (
     <Results.Provider value={results}>
     <div className="sg-shell" data-ui-mode="simple" ref={shellRef}>
+      {/* The closes that can still be undone, above windows and the panel, clear of a terminal's left edge.
+          All stay counted as shown: a toast Sonner hid would run out unseen */}
+      <Toaster className="sg-toaster" position="bottom-right" theme={theme} visibleToasts={100} />
       <GridCanvas
         state={canvas}
         onState={setCanvas}
@@ -1448,14 +1478,10 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
         base={
           <SpatialGrid
             sessions={gridSessions}
-            closing={closing}
+            leaving={leaving}
+            held={held}
             onSeen={see}
-            closeActions={{
-              close: (id) => closeRef.current(id),
-              confirm: closeSessions.confirm,
-              seenAndClose: closeSessions.seenAndClose,
-              cancel: closeSessions.cancel,
-            }}
+            onCloseSession={(id) => closeRef.current(id)}
             onOpen={expandSession}
             onNewAgent={(folder) => {
               setNewStep({ folder });
@@ -1567,16 +1593,8 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
         </div>
       </header>
 
-      {(error || note || (consentNeeded && gridSessions.length > 0)) && (
+      {(error || (consentNeeded && gridSessions.length > 0)) && (
         <div className="sg-notices">
-          {note && (
-            <div className="sg-consent" role="status">
-              <span>{note}</span>
-              <Button size="sm" onClick={() => setNote('')}>
-                Dismiss
-              </Button>
-            </div>
-          )}
           {error && (
             <div className="sg-error" role="alert">
               {error}

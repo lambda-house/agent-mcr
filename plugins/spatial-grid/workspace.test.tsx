@@ -4,6 +4,7 @@ import React, { act, useEffect, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { LaunchPermissionsBadge } from './liveRow';
+import { toast } from 'sonner';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PLATFORM, pickDirectory, pluginRegistry, harnessApi, usePluginState, useStore, type HarnessStatus, type Hosted } from '@agent-mcr/host';
 import { addWindow, initialCanvas, type CanvasState } from './canvasModel';
@@ -870,27 +871,170 @@ describe('Spatial Grid Mode plugin', () => {
     expect(host.querySelector('.sg-attention-btn')).toBeNull();
   });
 
-  // The operator changed this (MCR-686): ending a working session is asked once, at its card
-  it('Close session ends a working agent after one question and then removes it, from its panel', async () => {
-    vi.mocked(harnessApi.signal).mockResolvedValue(undefined);
-    vi.mocked(harnessApi.forget).mockResolvedValue(null);
-    await showGrid();
+  describe('closing a session, with an undo (MCR-686)', () => {
+    beforeEach(() => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      vi.mocked(harnessApi.signal).mockResolvedValue(undefined);
+      vi.mocked(harnessApi.forget).mockResolvedValue(null);
+    });
+    afterEach(async () => {
+      await act(async () => void toast.dismiss());
+      await tick(1000);
+      vi.useRealTimers();
+    });
+    const tick = async (ms: number) => {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+      });
+    };
+    const toasts = () => [...host.querySelectorAll<HTMLElement>('[data-sonner-toast]:not([data-removed="true"])')];
+    const toastSaying = (text: string) => toasts().find((el) => el.textContent?.includes(text))!;
+    const press = async (title: string, label: string) => {
+      const button = [...toastSaying(title).querySelectorAll('button')].find((b) => b.textContent === label)!;
+      await act(async () => button.click());
+      await tick(500);
+    };
+    const close = async (name: string) => {
+      await clickButton(`.sg-card-close[aria-label="Close session ${name}"]`);
+      await tick(100);
+    };
+    const ids = () => gridCards().map((c) => c.dataset.sessionId);
 
-    await openFromGrid('Fix auth');
-    await clickButton('.sg-expand button[aria-label="Close session Fix auth"]');
-    expect(expanded()).toBeNull();
-    expect(cardOf('sess-1').textContent).toContain('It is working. End it now?');
-    expect(harnessApi.signal).not.toHaveBeenCalled();
-    await clickButton('.sg-close-btn.danger');
-    expect(harnessApi.signal).toHaveBeenCalledWith('sess-1', 'HUP');
-    expect(harnessApi.forget).not.toHaveBeenCalled();
-    expect(cardOf('sess-1').textContent).toContain('Closing…');
+    it('takes the card away at once, and hangs the session up only when the time to undo is over', async () => {
+      await showGrid();
+      await close('Add tests');
+      expect(ids()).toEqual(['sess-1']);
+      expect(toastSaying('Closed Add tests').textContent).toContain('Undo');
+      expect(toastSaying('Closed Add tests').querySelector('[data-description]')).toBeNull();
+      await tick(5000);
+      expect(harnessApi.signal).not.toHaveBeenCalled();
+      await tick(1500);
+      expect(harnessApi.signal).toHaveBeenCalledTimes(1);
+      expect(harnessApi.signal).toHaveBeenCalledWith('sess-2', 'HUP');
+      // It ended: it is forgotten, with the worktree check of a close
+      listed('2', [makeSession(), ended('sess-2')]);
+      await tick(1000);
+      expect(harnessApi.forget).toHaveBeenCalledWith('sess-2', true);
+      expect(ids()).toEqual(['sess-1']);
+    });
 
-    // It ended: it is removed (with the worktree check of a close), not left listed
-    listed('2', [ended('sess-1'), idle2()]);
-    await settle(700);
-    expect(harnessApi.forget).toHaveBeenCalledWith('sess-1', true);
-    expect(gridCards().map((c) => c.dataset.sessionId)).toEqual(['sess-2']);
+    it('says what is at stake and gives that longer', async () => {
+      await showGrid();
+      await close('Fix auth');
+      expect(toastSaying('Closed Fix auth').querySelector('[data-description]')!.textContent).toBe('It is working.');
+      await tick(8000);
+      expect(harnessApi.signal).not.toHaveBeenCalled();
+      await tick(2500);
+      expect(harnessApi.signal).toHaveBeenCalledWith('sess-1', 'HUP');
+    });
+
+    it('undo sends nothing and brings back the card in its place, its window and the panel', async () => {
+      await showGrid();
+      const place = cardOf('sess-2').getAttribute('style');
+      await openSessionWindow('sess-2');
+      const windows = windowIds();
+      await clickButton('.sg-window button[aria-label="Close session Add tests"]');
+      await tick(100);
+      expect(windowIds()).toEqual([]);
+      expect(ids()).toEqual(['sess-1']);
+      await press('Closed Add tests', 'Undo');
+      expect(windowIds()).toEqual(windows);
+      expect(cardOf('sess-2').getAttribute('style')).toBe(place);
+
+      await openFromGrid('Fix auth');
+      await clickButton('.sg-expand button[aria-label="Close session Fix auth"]');
+      await tick(100);
+      expect(expanded()).toBeNull();
+      await press('Closed Fix auth', 'Undo');
+      expect(expanded()!.getAttribute('aria-label')).toBe('Fix auth');
+      await tick(20_000);
+      expect(harnessApi.signal).not.toHaveBeenCalled();
+    });
+
+    it('ends nothing when the grid goes away, and the session and its window are there again', async () => {
+      await showGrid();
+      await openSessionWindow('sess-2');
+      await clickButton('.sg-window button[aria-label="Close session Add tests"]');
+      await tick(100);
+      await act(async () => root.unmount());
+      await tick(20_000);
+      expect(harnessApi.signal).not.toHaveBeenCalled();
+      root = createRoot(host);
+      await showGrid();
+      await tick(500);
+      expect(ids()).toContain('sess-2');
+      expect(windowIds()).toHaveLength(1);
+      expect(toasts()).toEqual([]);
+    });
+
+    it('ends it when the person puts the toast away', async () => {
+      await showGrid();
+      await close('Add tests');
+      await act(async () => void toast.dismiss());
+      await tick(500);
+      expect(harnessApi.signal).toHaveBeenCalledWith('sess-2', 'HUP');
+      expect(harnessApi.signal).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps a toast and an undo for each, also from the Control Panel, and counts neither as needing you', async () => {
+      const asking = makeSession();
+      Object.assign(asking.harness!, { attention: { kind: 'permission', since: 1, text: 'Run it?' } });
+      listed('1', [asking, idle2()]);
+      await showGrid();
+      expect(host.querySelector('.sg-attention-btn')).not.toBeNull();
+      await openPalette();
+      await chooseFromPalette('Close session Fix auth');
+      await tick(100);
+      expect(host.querySelector('.sg-attention-btn')).toBeNull();
+      await close('Add tests');
+      expect(toasts()).toHaveLength(2);
+      await press('Closed Fix auth', 'Undo');
+      expect(ids()).toEqual(['sess-1']);
+      expect(host.querySelector('.sg-attention-btn')).not.toBeNull();
+      await tick(12_000);
+      expect(harnessApi.signal).toHaveBeenCalledTimes(1);
+      expect(harnessApi.signal).toHaveBeenCalledWith('sess-2', 'HUP');
+    });
+
+    it('brings the card back when the service refuses to forget it, with one thing to do', async () => {
+      vi.mocked(harnessApi.forget).mockRejectedValue("Mark the session's report as seen before forgetting it");
+      await showGrid();
+      await close('Add tests');
+      await tick(6500);
+      listed('2', [makeSession(), ended('sess-2')]);
+      await tick(1000);
+      expect(ids()).toContain('sess-2');
+      expect(toastSaying('Add tests was not closed').textContent).toContain('a report you have not seen');
+      vi.mocked(harnessApi.forget).mockResolvedValue(null);
+      await press('Add tests was not closed', 'Mark as seen and close');
+      expect(harnessApi.ack).toHaveBeenCalledWith('sess-2', undefined);
+      expect(ids()).toEqual(['sess-1']);
+      expect(toasts()).toEqual([]);
+    });
+
+    it('brings the card back when the hangup is ignored, and can force it', async () => {
+      await showGrid();
+      await close('Add tests');
+      await tick(6500);
+      expect(ids()).toEqual(['sess-1']);
+      await tick(8500);
+      expect(ids()).toContain('sess-2');
+      await tick(60_000);
+      await press('Add tests is still running', 'Force close');
+      expect(harnessApi.signal).toHaveBeenLastCalledWith('sess-2', 'KILL');
+      expect(ids()).toEqual(['sess-1']);
+    });
+
+    it('tells of a kept worktree in a plain toast', async () => {
+      vi.mocked(harnessApi.forget).mockResolvedValue({ worktree: { status: 'kept', path: '/w', reason: 'it has changes' } } as never);
+      await showGrid();
+      await close('Add tests');
+      await tick(6500);
+      listed('2', [makeSession(), ended('sess-2')]);
+      await tick(1000);
+      await tick(500);
+      expect(toastSaying('Its worktree /w is kept: it has changes').querySelector('button')).toBeNull();
+    });
   });
 
   it('shows a result as new until it is opened, and opening answers nothing that asks', async () => {
@@ -904,18 +1048,6 @@ describe('Spatial Grid Mode plugin', () => {
     expect(cardOf('sess-2').querySelector('.sg-new')).toBeNull();
     expect(harnessApi.ack).not.toHaveBeenCalled();
     expect(cardOf('sess-2').querySelector('.hs-state')!.textContent).toContain('Stopped');
-  });
-
-  it('always asks when the Control Panel closes a session, listed after the windows', async () => {
-    await showGrid();
-    await openSessionWindow('sess-1');
-    await openPalette();
-    const text = paletteText();
-    expect(text.indexOf('Close Fix auth')).toBeGreaterThan(-1);
-    expect(text.indexOf('Close Fix auth')).toBeLessThan(text.indexOf('Close session '));
-    await chooseFromPalette('Close session Add tests');
-    expect(harnessApi.signal).not.toHaveBeenCalled();
-    expect(cardOf('sess-2').textContent).toContain('Close this session?');
   });
 
   it('says in a window what the card says, with the same badge', async () => {
@@ -946,32 +1078,7 @@ describe('Spatial Grid Mode plugin', () => {
     expect(expanded()).toBeNull();
   });
 
-  it('Close session on an idle agent closes it at once, from its card', async () => {
-    vi.mocked(harnessApi.signal).mockResolvedValue(undefined);
-    await showGrid();
-    await clickButton('.sg-card-close[aria-label="Close session Add tests"]');
-    expect(harnessApi.signal).toHaveBeenCalledWith('sess-2', 'HUP');
-  });
-
-  it('keeps the card and says why when the service refuses to forget it', async () => {
-    vi.mocked(harnessApi.signal).mockResolvedValue(undefined);
-    vi.mocked(harnessApi.forget).mockRejectedValue("Mark the session's report as seen before forgetting it");
-    await showGrid();
-    await openPalette();
-    await chooseFromPalette('Close session Add tests');
-    await clickButton('.sg-close-btn.danger');
-    listed('2', [ended('sess-2')]);
-    await settle(500);
-    expect(cardOf('sess-2').querySelector('[role="alert"]')!.textContent).toContain('a report you have not seen');
-
-    vi.mocked(harnessApi.forget).mockResolvedValue(null);
-    await clickButton('.sg-close-btn.danger');
-    await settle(400);
-    expect(harnessApi.ack).toHaveBeenCalledWith('sess-2', undefined);
-    expect(gridCards()).toHaveLength(0);
-  });
-
-  it('shows a terminal on the grid without an agent state, and asks before closing it', async () => {
+  it('shows a terminal on the grid without an agent state, and closes it like any other', async () => {
     const terminal = makeSession({ id: 'term', profile: 'shell', name: 'npm run dev' });
     delete (terminal as { harness?: unknown }).harness;
     listed('1', [terminal]);
@@ -986,7 +1093,7 @@ describe('Spatial Grid Mode plugin', () => {
     await openFromGrid('npm run dev');
     expect(terminalIds()).toEqual(['term']);
     await clickButton('.sg-expand button[aria-label^="Close session"]');
-    expect(cardOf('term').textContent).toContain('What runs in it stops.');
+    expect(cardOf('term')).toBeUndefined();
     expect(harnessApi.signal).not.toHaveBeenCalled();
   });
 
