@@ -870,7 +870,7 @@ describe('Spatial Grid Mode plugin', () => {
     expect(host.querySelector('.sg-attention-btn')).toBeNull();
   });
 
-  // The operator changed this (MCR-687): ending a working session is asked once, at its card
+  // The operator changed this (MCR-686): ending a working session is asked once, at its card
   it('Close session ends a working agent after one question and then removes it, from its panel', async () => {
     vi.mocked(harnessApi.signal).mockResolvedValue(undefined);
     vi.mocked(harnessApi.forget).mockResolvedValue(null);
@@ -891,6 +891,21 @@ describe('Spatial Grid Mode plugin', () => {
     await settle(700);
     expect(harnessApi.forget).toHaveBeenCalledWith('sess-1', true);
     expect(gridCards().map((c) => c.dataset.sessionId)).toEqual(['sess-2']);
+  });
+
+  it('has Minimize/Expand and Close session where the badge is, and neither opens the card', async () => {
+    await showGrid();
+    const slot = () => cardOf('sess-2').querySelector('.sg-badge-slot')!;
+    expect([...slot().querySelectorAll('button')].map((b) => b.getAttribute('aria-label'))).toEqual([
+      'Minimize card Add tests',
+      'Close session Add tests',
+    ]);
+    await clickButton('button[aria-label="Minimize card Add tests"]');
+    expect(cardOf('sess-2').classList.contains('compact')).toBe(true);
+    expect(cardOf('sess-1').classList.contains('compact')).toBe(false);
+    await clickButton('button[aria-label="Expand card Add tests"]');
+    expect(cardOf('sess-2').classList.contains('compact')).toBe(false);
+    expect(expanded()).toBeNull();
   });
 
   it('Close session on an idle agent closes it at once, from its card', async () => {

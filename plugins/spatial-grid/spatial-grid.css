@@ -1128,7 +1128,7 @@
   position: absolute;
   left: 4px;
   bottom: 100%;
-  max-width: calc(100% - 8px);
+  max-width: calc(100% - 34px);
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -1155,9 +1155,13 @@
   white-space: nowrap;
 }
 
-.sg-grid-frame-label .sg-window-btn {
+.sg-grid-frame-collapse {
+  position: absolute;
+  right: 4px;
+  bottom: 100%;
   width: 18px;
   height: 18px;
+  margin-bottom: 4px;
 }
 
 /* A collapsed project, its short version: name on top; its agents' marks, counts and either who needs
@@ -1234,25 +1238,8 @@
   flex-shrink: 0;
 }
 
-.sg-grid-tile-working,
-.sg-grid-tile-needs {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex-shrink: 0;
-  white-space: nowrap;
-}
-
 .sg-grid-tile-spacer {
   flex: 1;
-}
-
-.sg-grid-tile-needs {
-  padding: 1px 7px;
-  border: 1px solid color-mix(in srgb, var(--warn) 70%, transparent);
-  border-radius: 9px;
-  color: var(--warn);
-  font-weight: 600;
 }
 
 .sg-grid-tile-cost {
@@ -1352,9 +1339,8 @@
   font-weight: 600;
 }
 
-.sg-grid-compact-top .hs-state {
+.sg-grid-compact-top .sg-badge-slot {
   margin-left: auto;
-  flex-shrink: 0;
 }
 
 /* One line of what it does now: its question, its status, its latest action when it set none, or its result */
@@ -1744,7 +1730,7 @@
 }
 
 /* State badges on cards and window headers: each state has its own background, so a full grid is read
-   at a glance (the operator, MCR-687; this replaces the no-fill rule of 21 Dec). One width, so badges
+   at a glance (the operator, MCR-686; this replaces the no-fill rule of 21 Dec). One width, so badges
    line up and a card does not shift when its state changes. The words and the dot, tick or icon stay:
    colour never stands alone. Needs you is the only solid warm one. */
 .sg-shell .hs-state,
@@ -1983,16 +1969,29 @@
   min-height: 1.4em;
   display: flex;
   flex-direction: column;
-  gap: 4px;
   margin-top: 2px;
   overflow: hidden;
-  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 10px), transparent);
-  mask-image: linear-gradient(to bottom, #000 calc(100% - 10px), transparent);
   color: var(--text);
   font-size: var(--fs-12);
   line-height: 1.4;
   white-space: normal;
   overflow-wrap: anywhere;
+}
+
+/* The text, cut and faded where the card ends; "Full result" stands right under it */
+.sg-grid-lead-clip {
+  flex: 0 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding-bottom: 10px;
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 10px), transparent);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 10px), transparent);
+}
+
+.sg-grid-lead > .sg-peek-btn {
+  margin-top: -4px;
 }
 
 .sg-grid-lead-text {
@@ -2735,7 +2734,7 @@ ul.sg-grid-actions li {
   flex: none;
 }
 
-.sg-term-top .hs-state {
+.sg-term-top .sg-badge-slot {
   margin-left: auto;
 }
 
@@ -2751,35 +2750,74 @@ ul.sg-grid-actions li {
   overflow-wrap: anywhere;
 }
 
-/* Close session, on the card: out of sight until the card is pointed at or has the keyboard */
-.sg-card-close {
+/* The badge's place: pointed at, or with the keyboard in it, the card's two buttons stand there */
+.sg-badge-slot {
+  position: relative;
+  display: flex;
+  flex: none;
+  width: 128px;
+  height: 20px;
+}
+
+.sg-badge-slot > .hs-state {
+  transition: opacity 120ms ease;
+}
+
+.sg-badge-actions {
   position: absolute;
-  right: 14px;
-  bottom: 4px;
+  inset: -2px 0;
   z-index: 2;
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 20px;
+  gap: 8px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease;
+}
+
+.sg-badge-actions > button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 24px;
   padding: 0;
   border: 1px solid var(--line-strong);
-  border-radius: 6px;
+  border-radius: 7px;
   background: var(--surface-2);
-  color: var(--text-muted);
+  color: var(--text);
   cursor: pointer;
+}
+
+.sg-badge-actions > button:hover {
+  background: var(--surface-3);
+}
+
+.sg-badge-actions > .sg-card-close:hover {
+  border-color: var(--danger);
+}
+
+.sg-badge-actions > button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+/* `:has(:focus-visible)`, not `:focus-within`: after a mouse press the badge comes back */
+.sg-grid-card:is(:hover, :focus-visible, :has(:focus-visible)) .sg-badge-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.sg-grid-card:is(:hover, :focus-visible, :has(:focus-visible)) .sg-badge-slot > .hs-state {
   opacity: 0;
 }
 
-.sg-grid-card:hover > .sg-card-close,
-.sg-grid-card:focus-within > .sg-card-close {
-  opacity: 1;
-}
-
-.sg-card-close:hover,
-.sg-card-close:focus-visible {
-  border-color: var(--danger);
-  color: var(--text);
+@media (prefers-reduced-motion: reduce) {
+  .sg-badge-actions,
+  .sg-badge-slot > .hs-state {
+    transition: none;
+  }
 }
 
 .sg-close-sheet {
@@ -2877,4 +2915,34 @@ ul.sg-grid-actions li {
   .sg-grid-link {
     transition: none;
   }
+}
+
+/* A folded group says working and needs you as its cards do, sized to their counts */
+.sg-shell .hs-state.sg-tile-state {
+  width: auto;
+  height: 18px;
+  gap: 6px;
+  padding: 0 9px;
+}
+
+/* The app's list rows push every dot 5 px down; here it stands on the middle of its line */
+.sg-grid-tile .hs-dot {
+  margin-top: 0;
+}
+
+.sg-grid-compact-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.sg-grid-compact-foot > .sg-short-figures {
+  flex: 1 1 auto;
+}
+
+.sg-grid-compact-foot > .sg-peek-btn {
+  height: 16px;
+  padding: 0 5px;
+  font-size: 10px;
 }

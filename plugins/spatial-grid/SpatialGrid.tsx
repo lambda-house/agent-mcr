@@ -772,8 +772,9 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent, closing, clo
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [heights, nodes, byId]);
 
-  const pack = (mode: 'compact' | 'expand' | 'arrange') => {
-    const { layout: l, obstacles: obs, selected: sel } = live.current;
+  const pack = (mode: 'compact' | 'expand' | 'arrange', ids?: ReadonlySet<string>) => {
+    const { layout: l, obstacles: obs, selected } = live.current;
+    const sel = ids ?? selected;
     const chosen = obs.filter((o) => sel.has(o.id) && l.cards[o.id]).sort((a, b) => a.row - b.row || a.col - b.col);
     if (!chosen.length) return;
     const sizeOf = (o: Obstacle) => {
@@ -1135,6 +1136,7 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent, closing, clo
               peeking={peek?.id === o.id}
               closing={closing?.[o.id]}
               close={closeActions}
+              onResize={(id) => pack(isCompact(live.current.layout.cards[id]) ? 'expand' : 'compact', new Set([id]))}
             />
           );
         })}

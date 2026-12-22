@@ -661,6 +661,7 @@ export function GridHostedRow({
   before,
   after,
   under,
+  badge,
 }: {
   hosted: Hosted;
   label: string;
@@ -670,6 +671,8 @@ export function GridHostedRow({
   before?: ReactNode;
   after?: ReactNode;
   under?: ReactNode;
+  /** Stands where the state badge does (a card's badge and buttons) */
+  badge?: ReactNode;
 }) {
   const now = Date.now();
   const state = hostedState(h);
@@ -745,14 +748,16 @@ export function GridHostedRow({
         )}
       </span>
       <span className="hs-meters">
-        <span className={`hs-state ${mark.kind}`}>
-          {mark.kind === 'done' ? (
-            <Check size={10} strokeWidth={3} aria-label={STATE_LABEL[state]} />
-          ) : (
-            <span className={`hs-dot ${state}`} aria-label={STATE_LABEL[state]} />
-          )}
-          <span className="hs-state-text">{mark.label}</span>
-        </span>
+        {badge ?? (
+          <span className={`hs-state ${mark.kind}`}>
+            {mark.kind === 'done' ? (
+              <Check size={10} strokeWidth={3} aria-label={STATE_LABEL[state]} />
+            ) : (
+              <span className={`hs-dot ${state}`} aria-label={STATE_LABEL[state]} />
+            )}
+            <span className="hs-state-text">{mark.label}</span>
+          </span>
+        )}
         {session && <SessionFigures session={session} cache={!h.exit} />}
         {mode && <LaunchPermissionsBadge mode={mode} />}
       </span>

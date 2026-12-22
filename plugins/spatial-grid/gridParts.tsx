@@ -74,17 +74,18 @@ export function ProjectFrame({
         <Folder size={12} aria-hidden="true" />
         <span className="sg-grid-frame-name">{name}</span>
         {onAdd && <AddAgentButton name={name} onAdd={onAdd} />}
-        <button
-          type="button"
-          className="sg-window-btn"
-          aria-label={`Collapse ${name}`}
-          title="Collapse project"
-          onPointerDown={stop}
-          onClick={onCollapse}
-        >
-          <Minimize2 size={11} />
-        </button>
       </div>
+      {/* At the group's top right, on the label's line */}
+      <button
+        type="button"
+        className="sg-window-btn sg-grid-frame-collapse"
+        aria-label={`Collapse ${name}`}
+        title="Collapse project"
+        onPointerDown={stop}
+        onClick={onCollapse}
+      >
+        <Minimize2 size={11} />
+      </button>
     </div>
   );
 }
@@ -187,6 +188,7 @@ export function ProjectTile({
           {members.slice(0, 6).map((m) => (
             <AgentMark key={m.hosted.id} profile={m.hosted.harness?.profile || m.hosted.meta.profile || ''} size={11} />
           ))}
+          {members.length > 6 && <span>+{members.length - 6}</span>}
         </span>
         <span>
           {[agents && `${agents} agent${agents === 1 ? '' : 's'}`, terminals && `${terminals} terminal${terminals === 1 ? '' : 's'}`]
@@ -194,14 +196,14 @@ export function ProjectTile({
             .join(' · ')}
         </span>
         {working > 0 && (
-          <span className="sg-grid-tile-working">
+          <span className="hs-state working sg-tile-state sg-grid-tile-working">
             <span className="hs-dot working" aria-hidden="true" />
             {working} working
           </span>
         )}
         <span className="sg-grid-tile-spacer" />
         {waiting > 0 ? (
-          <span className="sg-grid-tile-needs">
+          <span className="hs-state waiting sg-tile-state sg-grid-tile-needs">
             <span className="hs-dot waiting" aria-hidden="true" />
             {waiting} need you
           </span>
@@ -291,6 +293,67 @@ export function MessagesLayer({
   );
 }
 
+/**
+ * The badge's place on a card. While the card is pointed at, or one of the two has the keyboard, the
+ * card's buttons stand there instead: same place and size, so nothing on the card moves.
+ */
+function BadgeSlot({
+  s,
+  compact,
+  now,
+  onResize,
+  close,
+}: {
+  s: GridSession;
+  compact: boolean;
+  now: number;
+  onResize?: (id: string) => void;
+  close?: CloseActions;
+}) {
+  const id = s.hosted.id;
+  const button = (className: string, label: string, title: string, icon: React.ReactNode, run: () => void) => (
+    <button
+      type="button"
+      className={className}
+      aria-label={label}
+      title={title}
+      onPointerDown={stop}
+      onDoubleClick={stop}
+      onKeyDown={stop}
+      onClick={(e) => {
+        e.stopPropagation();
+        run();
+      }}
+    >
+      {icon}
+    </button>
+  );
+  const size = compact ? 'Expand card' : 'Minimize card';
+  return (
+    <span className="sg-badge-slot">
+      <StateBadge h={s.hosted} now={now} />
+      <span className="sg-badge-actions">
+        {onResize &&
+          button(
+            'sg-card-size',
+            `${size} ${s.label}`,
+            size,
+            compact ? <Maximize2 size={12} aria-hidden="true" /> : <Minimize2 size={12} aria-hidden="true" />,
+            () => onResize(id),
+          )}
+        {close &&
+          button(
+            'sg-card-close',
+            `Close session ${s.label}`,
+            'Close session: ends it and removes the card',
+            <PowerOff size={12} aria-hidden="true" />,
+            () => close.close(id),
+          )}
+      </span>
+    </span>
+  );
+}
+
 export interface GridCardProps {
   s: GridSession;
   rect: PxRect;
@@ -315,6 +378,8 @@ export interface GridCardProps {
   /** Where its close stands, while it is being closed */
   closing?: Closing;
   close?: CloseActions;
+  /** Makes this card short, or full again */
+  onResize?: (id: string) => void;
 }
 
 /** What a card can do about closing its session */
@@ -423,6 +488,7 @@ export function GridCard({
   peeking,
   closing,
   close,
+  onResize,
 }: GridCardProps) {
   const innerRef = useRef<HTMLDivElement>(null);
   const growRef = useRef<HTMLSpanElement>(null);
@@ -438,7 +504,9 @@ export function GridCard({
       const grow = growRef.current;
       const lead = leadRef.current;
       // Plus the fade's height, so text that fits is never under the fade
-      onMeasure(id, grow && lead ? el.offsetHeight - grow.offsetHeight + lead.offsetHeight + LEAD_FADE_PX : el.offsetHeight);
+      // The "Full result" button stands under the text, inside the same area
+      const button = grow?.querySelector<HTMLElement>('.sg-peek-btn')?.offsetHeight ?? 0;
+      onMeasure(id, grow && lead ? el.offsetHeight - grow.offsetHeight + lead.offsetHeight + LEAD_FADE_PX + button : el.offsetHeight);
     };
     const observer = new ResizeObserver(report);
     observer.observe(el);
@@ -471,6 +539,7 @@ export function GridCard({
   // A card the person holds at its lowest has no room for the lists: their counts stand by the branch
   const low = !compact && maxRows === MIN_FULL_ROWS;
   const counted = low && running.shells.length + running.subs.length > 0;
+  const badge = <BadgeSlot s={s} compact={compact} now={now} onResize={onResize} close={close} />;
   const classes = [
     'sg-agent-card',
     'sg-grid-card',
@@ -526,7 +595,7 @@ export function GridCard({
           <span className="sg-term-top">
             <AgentMark profile="shell" size={12} />
             <strong className="sg-grid-name">{s.label}</strong>
-            <StateBadge h={h} now={now} />
+            {badge}
           </span>
           <span ref={growRef} className="sg-grid-lead">
             <span ref={leadRef} className="sg-grid-lead-text sg-term-screen">
@@ -548,7 +617,7 @@ export function GridCard({
             <AgentMark profile={h.harness?.profile || h.meta.profile || ''} size={12} />
             <strong className="sg-grid-name">{s.label}</strong>
             {after}
-            <StateBadge h={h} now={now} />
+            {badge}
           </span>
           <span className="sg-grid-compact-row">
             <span
@@ -558,9 +627,12 @@ export function GridCard({
               {terminal ? `$ ${h.cwd}` : lead || doing[0]}
             </span>
             <RunningCounts hosted={h} now={now} />
-            {peekable && <PeekButton label={s.label} open={!!peeking} onClick={() => onPeek?.(h.id)} />}
           </span>
-          <ShortFigures m={sessionMetrics(h, s.indexed, now)} branch={s.branch} />
+          {/* Under the text, on the figures' line: a short card has no line to spare for it */}
+          <span className="sg-grid-compact-foot">
+            {peekable && <PeekButton label={s.label} open={!!peeking} onClick={() => onPeek?.(h.id)} />}
+            <ShortFigures m={sessionMetrics(h, s.indexed, now)} branch={s.branch} />
+          </span>
         </div>
       ) : (
         <div ref={innerRef} className="sg-grid-card-inner">
@@ -572,10 +644,12 @@ export function GridCard({
               summary={null}
               before={before}
               after={after}
+              badge={badge}
               under={
                 <>
                 {/* A result has its button for the whole; anything else cut here has it in the tooltip */}
                 <span ref={growRef} className="sg-grid-lead" title={(!result && said) || undefined}>
+                  <span className="sg-grid-lead-clip">
                   <span ref={leadRef} className="sg-grid-lead-text">
                     {result && <span className="sg-grid-result-tag">Result</span>}
                     {working && lead ? (
@@ -593,9 +667,10 @@ export function GridCard({
                       </ul>
                     )}
                   </span>
+                  </span>
+                  {/* Right under the result's text, outside its fade */}
+                  {peekable && <PeekButton label={s.label} open={!!peeking} onClick={() => onPeek?.(h.id)} />}
                 </span>
-                {/* At the end of the result, outside its fade */}
-                {peekable && <PeekButton label={s.label} open={!!peeking} onClick={() => onPeek?.(h.id)} />}
                 </>
               }
             />
@@ -622,23 +697,6 @@ export function GridCard({
           )}
           <CardMetrics m={sessionMetrics(h, s.indexed, now)} />
         </div>
-      )}
-      {close && !closing && (
-        <button
-          type="button"
-          className="sg-card-close"
-          aria-label={`Close session ${s.label}`}
-          title="Close session: ends it and removes the card"
-          onPointerDown={stop}
-          onDoubleClick={stop}
-          onKeyDown={stop}
-          onClick={(e) => {
-            e.stopPropagation();
-            close.close(h.id);
-          }}
-        >
-          <PowerOff size={11} aria-hidden="true" />
-        </button>
       )}
       {close && closing && <CloseSheet s={s} closing={closing} actions={close} />}
       <span
