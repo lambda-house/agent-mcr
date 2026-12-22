@@ -2793,14 +2793,14 @@
 }
 
 .sg-grid-compact-foot > .sg-peek-btn {
-  height: 16px;
+  height: 15px;
   padding: 0 5px;
   font-size: 10px;
 }
 
 .sg-new {
   display: inline-block;
-  margin-right: 6px;
+  margin-right: 4px;
   padding: 0 5px;
   border: 1px solid var(--line-strong);
   border-radius: 6px;
@@ -2824,13 +2824,31 @@
   display: none;
 }
 
-/* The short card's room under its header: 4px, taken from the card's own padding, not from the text */
+/* A short card is one row high: 4px under its header and 8px under its last line, as much as stands
+   above the first. The room comes from the line heights and gaps inside, not from the text */
 .sg-grid .sg-grid-card.compact {
-  padding: 4px 0 3px;
+  padding: 4px 0 0;
+}
+
+.sg-grid-compact {
+  gap: 1px;
 }
 
 .sg-grid-compact-top {
-  margin-bottom: 2px;
+  margin-bottom: 3px;
+}
+
+.sg-grid-compact-row,
+.sg-grid-compact-foot {
+  height: 15px;
+}
+
+.sg-grid-compact-line {
+  line-height: 15px;
+}
+
+.sg-grid-compact-line .sg-new {
+  line-height: 13px;
 }
 
 /* Links go round a group's name and buttons. Where no way exists they pass behind: the two stand above
