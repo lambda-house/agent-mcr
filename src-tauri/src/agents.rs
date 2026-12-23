@@ -1275,21 +1275,22 @@ pub(crate) fn claude_frame_in_use(plain: &str, styled: &str) -> bool {
     styled.get(at - 1).is_some_and(|l| claude_named_rule(l)) && styled.get(at).is_some_and(|l| l.starts_with('\u{276f}')) && styled.get(low) == Some(&lines[low])
 }
 
-/// Whether the screen shows that no permission request is open (MCR-684), by
-/// screens recorded on 2.1.357. An open one stands above the operator's unsent
-/// line, undimmed: a rule, the title, the command between dashed rules, the
-/// question, the choices, a hint, then the box. All but the rules are
-/// indented, by one space or more; one too tall is cut at either end. In the
-/// fullscreen renderer it can also stand below the visible part of a scrolled
-/// transcript. So a yes needs all of these, and a mark that stays too long is
-/// the lesser fault:
+/// Whether the screen has the signs recorded on 2.1.357 with no permission
+/// request open (MCR-684). They are signs, no proof: in doubt the answer is no
+/// and the mark stays, the lesser fault. An open one stands above the
+/// operator's unsent line, undimmed: a rule, the title, the command between
+/// dashed rules, the question, the choices, a hint, then the box. All but the
+/// rules are indented, by one space or more; one too tall is cut at either
+/// end. In the fullscreen renderer it can also stand below the visible part of
+/// a scrolled transcript, which a subagent's view does not label. So a yes
+/// needs all of these:
 /// - `cursor`, the terminal's cursor row, is in the box, where each finished
 ///   frame leaves it: a frame drawn in part can lack the scroll label.
 /// - No sign of a scrolled view (`claude_scrolled`), and no list right above
 ///   the box: an open `@` or `/` list hides the label.
 /// - Upward from the box, before anything of a request, comes the line that
-///   ends the transcript: the spinner, the line it leaves, or an interruption.
-///   An answer or a tool's output is no proof: a scrolled view ends with one.
+///   ends the transcript: the spinner or the line it leaves. An answer or a
+///   tool's output, interrupted or not, is none: a scrolled view ends with one.
 /// - Below the box stands the mode line, so no question. A box of several rows
 ///   could be a list of choices: it needs the cursor drawn in it.
 pub(crate) fn claude_no_request(plain: &str, styled: &str, cursor: usize) -> bool {
@@ -1318,7 +1319,6 @@ pub(crate) fn claude_no_request(plain: &str, styled: &str, cursor: usize) -> boo
         match line.len() - text.len() {
             0 => return text.starts_with(['\u{273b}', '\u{273d}', '\u{2736}', '\u{2733}', '\u{2722}', '\u{b7}']),
             1 => return false,
-            _ if text.strip_prefix('\u{23bf}').is_some_and(|t| t.trim_start().starts_with("Interrupted")) => return true,
             _ => {}
         }
         let words = claude_words(text);

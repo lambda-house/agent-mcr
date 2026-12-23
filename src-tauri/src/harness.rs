@@ -23804,6 +23804,12 @@ Esc to cancel";
                 assert!(!line(&format!("{transcript}{}\n", rows[from..].join("\n"))), "the last {n}");
             }
         }
+        // Above the transcript's end too, where Claude Code draws no rule from the first column
+        for row in ["─".repeat(100), "╌".repeat(100)] {
+            assert!(!line(&format!("{row}\n{transcript}")), "{row}");
+        }
+        // The chosen row of a menu without numbers
+        assert!(!line(&format!("{transcript}  ❯ Yes, set auto mode as my default permission mode\n\n")));
         let bare = |above: &str| line(above) || answered_line(&claude_line_under(above).replacen("❯ do the probe\n\n", "", 1));
         let rule = "─".repeat(100);
         for (what, above) in [
@@ -23867,6 +23873,36 @@ Esc to cancel";
         }
     }
 
+    /// MCR-684 review 3: a subagent's view has no label when it is scrolled.
+    /// Up at an old interruption in a low window, with a request open below:
+    /// the mark stays, and with it D6, until the spinner is back
+    #[cfg(unix)]
+    #[test]
+    fn a_request_scrolled_off_a_subagents_view_keeps_claudes_prompt_mark() {
+        // Recorded on 2026-12-23, 13 rows of 100 columns
+        let view = |transcript: &str| {
+            let (named, rule) = (format!("{} Probe A ─", "─".repeat(90)), "─".repeat(100));
+            format!("{transcript}\n{named}\n❯ and then check the logs\x1b[7m \x1b[27m\n{rule}\n  ⏸ manual mode on · esc to stop\n")
+        };
+        let scrolled = view("❯ SUBPROBE-A\n  Sub text 5\n\n  No result recorded for 1 call\n  ⎿  $ sleep 40\n  ⎿  Interrupted · What should Claude do instead?\n\n");
+        let runs = view("\n\n❯ go on please\n\n✽ Razzle-dazzling… (3s · ↑ 15 tokens)\n  ⎿  Tip: Use plan mode to prepare for a complex request before making changes · shift+tab to cycle\n     to plan mode\n");
+        for known in [true, false] {
+            let what = format!("line known: {known}");
+            let (dir, runner, h) = prompted_rig("claude");
+            h.hook("p", "UserPromptSubmit", &json!({"session_id": PROMPTED}));
+            Opens::Own.ask(&h);
+            if known {
+                h.control(&json!({"op": "operator_draft", "id": "p", "draft": true, "one": false})).unwrap();
+            }
+            assert!(look_at(&h, &scrolled), "{what}");
+            assert_prompt_refuses(&h, &runner, known, &what);
+            assert!(!look_at(&h, &runs), "{what}");
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     /// MCR-684 review 2: each sign of a view that does not show its end is
     /// enough, over a transcript that proves the end without it
     #[cfg(unix)]
@@ -23879,6 +23915,8 @@ Esc to cancel";
         for label in [
             "Waiting for your answer (click) ↓", "Waiting for your answer · pagedown to scroll", "Waiting for your answer ↓", "Waiting for your a…",
             "Jump to bottom (click) ↓", "Jump to bottom · fn+↓ to scroll", "1 new message ↓", "2 new messages (click) ↓", "Another label ↓",
+            // Drawn in part over the row before it, each with one sign left
+            "Jump to bottom", "1 new message · fn+↓ to scro scroll /proj/one", "1 new messaganswer (click) ↓  for you", "ting for your answer · fn+↓ to scroll",
         ] {
             assert!(!read(&done.replace(" 12:10 PM", &format!(" {label}"))), "{label}");
             // Not on the last row: a notice stands under it
@@ -23905,13 +23943,18 @@ Esc to cancel";
         for (what, above) in [
             ("a numbered list, then the tool that was allowed", format!("{list}  Probing step · 3s\n  ⎿  $ touch /w/proj/one; sleep 6 (4s)\n     (ctrl+b to run in background)\n\n✢ Determining… (4s · ↓ 5 tokens)\n\n")),
             ("a numbered list at the turn's end", format!("{list}✻ Cooked for 6s · done 11:39 AM\n\n\n")),
-            ("a request declined", "  Ran 1 shell command, did not run 1 other call\n  ⎿  $ touch /w/proj/two\n  ⎿  Interrupted · What should Claude do instead?\n\n\n".into()),
             ("a hint at the right", format!("✽ Germinating…\n{}ctrl+g to edit in editor\n", " ".repeat(76))),
         ] {
             assert!(read(&claude_line_under(&above)), "{what}");
         }
-        // The one that stays too long: a list with nothing of Claude Code's between it and the box
+        // Two that stay too long: a list with nothing of Claude Code's between it and the box
         assert!(!read(&claude_line_under(list)));
+        // and a request declined, until the next spinner or the turn's end
+        let declined = "  Ran 1 shell command, did not run 1 other call\n  ⎿  $ touch /w/proj/two\n  ⎿  Interrupted · What should Claude do instead?\n\n";
+        assert!(!read(&claude_line_under(&format!("{declined}\n"))));
+        for next in ["✽ Razzle-dazzling… (3s · ↑ 15 tokens)", "✻ Cooked for 6s · done 11:39 AM"] {
+            assert!(read(&claude_line_under(&format!("{declined}❯ go on please\n\n{next}\n\n"))), "{next}");
+        }
         let free = claude_line_under("✻ Cooked for 6s\n\n");
         let several = |rows: &str| free.replace("and then check the logs\x1b[7m \x1b[27m", rows);
         assert!(read(&several("and then check\n  the logs\x1b[7m \x1b[27m")));
