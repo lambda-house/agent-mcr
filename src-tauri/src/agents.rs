@@ -1275,18 +1275,28 @@ pub(crate) fn claude_frame_in_use(plain: &str, styled: &str) -> bool {
     styled.get(at - 1).is_some_and(|l| claude_named_rule(l)) && styled.get(at).is_some_and(|l| l.starts_with('\u{276f}')) && styled.get(low) == Some(&lines[low])
 }
 
-/// Whether no permission request stands on the screen around the box (MCR-684).
-/// Claude Code keeps an open one above the operator's unsent line, undimmed.
-/// Recorded on 2.1.357: a rule, the title, the command between dashed rules,
-/// the question, the choices, a hint, then the box. All but the rules are
-/// indented, by one space or more; one too tall is cut at either end. So
-/// upward from the box a mark of the transcript has to come before anything
-/// of a request, and any one sign of a request, or a row that is neither, is
-/// a no: a mark that stays too long is the lesser fault. Below the box only
-/// the mode line proves that no question stands there. A box of several rows
-/// could be a list of choices: it needs the cursor in it.
-pub(crate) fn claude_no_request(plain: &str, styled: &str) -> bool {
+/// Whether the screen shows that no permission request is open (MCR-684), by
+/// screens recorded on 2.1.357. An open one stands above the operator's unsent
+/// line, undimmed: a rule, the title, the command between dashed rules, the
+/// question, the choices, a hint, then the box. All but the rules are
+/// indented, by one space or more; one too tall is cut at either end. In the
+/// fullscreen renderer it can also stand below the visible part of a scrolled
+/// transcript. So a yes needs all of these, and a mark that stays too long is
+/// the lesser fault:
+/// - `cursor`, the terminal's cursor row, is in the box, where each finished
+///   frame leaves it: a frame drawn in part can lack the scroll label.
+/// - No sign of a scrolled view (`claude_scrolled`), and no list right above
+///   the box: an open `@` or `/` list hides the label.
+/// - Upward from the box, before anything of a request, comes the line that
+///   ends the transcript: the spinner, the line it leaves, or an interruption.
+///   An answer or a tool's output is no proof: a scrolled view ends with one.
+/// - Below the box stands the mode line, so no question. A box of several rows
+///   could be a list of choices: it needs the cursor drawn in it.
+pub(crate) fn claude_no_request(plain: &str, styled: &str, cursor: usize) -> bool {
     let Some((lines, at, low)) = claude_frame_at(plain) else { return false };
+    if !(at..low).contains(&cursor) {
+        return false;
+    }
     let below: Vec<&str> = lines[low + 1..].iter().map(|l| l.trim_start()).filter(|l| !l.is_empty()).collect();
     if !below.is_empty() && !below.iter().any(|l| l.starts_with(['\u{23f8}', '\u{23f5}'])) {
         return false;
@@ -1296,26 +1306,42 @@ pub(crate) fn claude_no_request(plain: &str, styled: &str) -> bool {
     }
     let above = &lines[..at - 1];
     // Not only next to the box: the transcript draws no rule from the first column
-    if above.iter().any(|l| l.starts_with(&"\u{2500}".repeat(10)) || l.starts_with(&"\u{254c}".repeat(10))) {
+    if above.iter().any(|l| l.starts_with(&"\u{2500}".repeat(10)) || l.starts_with(&"\u{254c}".repeat(10)) || claude_scrolled(l)) {
+        return false;
+    }
+    // Only the hint for the editor ("ctrl+g to edit in Vim") stands there without a list
+    if above.last().is_some_and(|l| l.starts_with(' ') && !l.trim_start().starts_with("ctrl+")) {
         return false;
     }
     for line in above.iter().rev().filter(|l| !l.is_empty()) {
         let text = line.trim_start();
         match line.len() - text.len() {
-            // An answer, a spinner or the line it leaves
-            0 => return text.starts_with(['\u{23fa}', '\u{25cf}', '\u{273b}', '\u{273d}', '\u{2736}', '\u{2733}', '\u{2722}', '\u{b7}']),
+            0 => return text.starts_with(['\u{273b}', '\u{273d}', '\u{2736}', '\u{2733}', '\u{2722}', '\u{b7}']),
             1 => return false,
-            // A tool's output
-            _ if text.starts_with('\u{23bf}') => return true,
+            _ if text.strip_prefix('\u{23bf}').is_some_and(|t| t.trim_start().starts_with("Interrupted")) => return true,
             _ => {}
         }
-        let words: String = text.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect();
+        let words = claude_words(text);
         let hint = ["sendorclear", "toanswer", "tostash"].iter().any(|h| words.contains(h));
         if text.starts_with('\u{276f}') || claude_choice(text) || hint {
             return false;
         }
     }
     false
+}
+
+/// A row with the label Claude Code draws over the last row of a scrolled
+/// transcript, beside that row's own text: "Waiting for your answer (click) ↓",
+/// "Jump to bottom · fn+↓ to scroll", "2 new messages ↓". Cut short in a narrow
+/// window ("Waiting for your a…"), and only its first words are sure
+fn claude_scrolled(line: &str) -> bool {
+    let words = claude_words(line);
+    line.ends_with('\u{2193}') || ["waitingforyour", "jumptobottom", "newmessage", "(click)", "toscroll"].iter().any(|w| words.contains(w))
+}
+
+/// The text without its spaces, in lower case: a narrow window wraps anywhere
+fn claude_words(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect()
 }
 
 /// Text that starts like a menu's choice: "1. Yes"

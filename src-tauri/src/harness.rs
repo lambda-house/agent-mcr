@@ -1286,18 +1286,20 @@ fn claude_rows(screen: &mut vt100::Screen, rows: u16, cols: u16) -> [String; 2] 
     [screen.rows(0, cols).collect::<Vec<_>>().join("\n"), (0..rows.max(1)).map(styled).collect::<Vec<_>>().join("\n")]
 }
 
-/// Claude Code's screen from one snapshot: `screen_now`'s two views, and the
-/// visible rows plain and styled (`claude_rows`)
+/// Claude Code's screen from one snapshot: `screen_now`'s two views, the
+/// visible rows plain and styled (`claude_rows`), and the cursor's row
 struct ClaudeScreen {
     views: [String; 2],
     rows: [String; 2],
+    cursor: usize,
 }
 
 impl ClaudeScreen {
     fn read(bytes: &[u8], rows: u16, cols: u16) -> Self {
         let mut parser = terminal(bytes, rows, cols);
         let views = [true, false].map(|history| text_of(parser.screen_mut(), rows, cols, LOOK_LINES, false, history));
-        Self { views, rows: claude_rows(parser.screen_mut(), rows, cols) }
+        let cursor = parser.screen().cursor_position().0.into();
+        Self { views, rows: claude_rows(parser.screen_mut(), rows, cols), cursor }
     }
 
     /// Its input box is there with nothing in it
@@ -1323,7 +1325,7 @@ impl ClaudeScreen {
     /// no request held behind it (`claude_no_request`)
     fn operators_line(&self) -> bool {
         let [plain, styled] = &self.rows;
-        self.with_text() && crate::agents::claude_frame_in_use(plain, styled) && !crate::agents::claude_only_faint(plain, styled) && crate::agents::claude_no_request(plain, styled)
+        self.with_text() && crate::agents::claude_frame_in_use(plain, styled) && !crate::agents::claude_only_faint(plain, styled) && crate::agents::claude_no_request(plain, styled, self.cursor)
     }
 }
 
@@ -23383,7 +23385,7 @@ Esc to cancel";
         let mut cleared = Vec::new();
         for (what, screen) in cases {
             let (dir, runner, h) = prompted_rig("claude");
-            let show = || drop(lock(&h.shown).insert("p".into(), screen.clone()));
+            let show = || drop(lock(&h.shown).insert("p".into(), parked(&screen)));
             show();
             assert_eq!(h.composer_ready("p"), Some(false), "{what}");
             h.update(|s| s.add_task_for_test("p", "later"));
@@ -23404,7 +23406,7 @@ Esc to cancel";
             }
             let held = screen.replacen("\u{273b} Worked for 29s\n", &format!("\u{273b} Worked for 29s\n{}", claude_request("Bash command", CLAUDE_HELD_HINT)), 1);
             assert_ne!(held, screen);
-            lock(&h.shown).insert("p".into(), held);
+            lock(&h.shown).insert("p".into(), parked(&held));
             lock(&h.look_tried).clear();
             h.look("p", "", Some(now_ms()));
             assert!(prompt_mark(&lock(&h.store).sessions["p"]).is_some(), "{what}, under a request");
@@ -23687,16 +23689,51 @@ Esc to cancel";
         format!("❯ do the probe\n\n{above}{rule}\n❯ and then check the logs\x1b[7m \x1b[27m\n{rule}\n  ⏸ manual mode on\n")
     }
 
+    /// `screen` with the terminal's cursor on the last row that starts with the
+    /// prompt mark, where Claude Code 2.1.357 leaves it after each frame
+    #[cfg(unix)]
+    fn parked(screen: &str) -> String {
+        let below = screen.rfind("\n\u{276f}").map_or(0, |at| screen[at + 1..].matches('\n').count());
+        if below == 0 { screen.into() } else { format!("{screen}\x1b[{below}A") }
+    }
+
+    /// Whether that screen shows a line of the operator's and no request
+    #[cfg(unix)]
+    fn answered_line(screen: &str) -> bool {
+        ClaudeScreen::read(parked(screen).replace('\n', "\r\n").as_bytes(), 40, 120).operators_line()
+    }
+
     /// The list Claude Code draws below its box while a subagent runs
     #[cfg(unix)]
     const CLAUDE_AGENT_LIST: &str = "\n  ⏺ main\n  ◯ general-purpose  Probe sub      20s · ↓ 15 tokens\n";
 
     #[cfg(unix)]
     fn look_at(h: &Harness, screen: &str) -> bool {
-        lock(&h.shown).insert("p".into(), screen.into());
+        lock(&h.shown).insert("p".into(), parked(screen));
         lock(&h.look_tried).clear();
         h.look("p", "", Some(now_ms()));
         prompt_mark(&lock(&h.store).sessions["p"]).is_some()
+    }
+
+    /// D6 at `p`'s open request: no Esc, which declines it, no task and no
+    /// letter, and nothing was sent. `known`: the service knows of the line
+    #[cfg(unix)]
+    fn assert_prompt_refuses(h: &Harness, runner: &HeldRunner, known: bool, what: &str) {
+        assert_eq!(lock(&h.store).sessions["p"].state, "waiting", "{what}");
+        for (tool, args) in [
+            ("session_interrupt", json!({"session": "p"})),
+            ("task_assign", json!({"session": "p", "text": "Next"})),
+            ("terminal_write", json!({"session": "p", "input": "x"})),
+            ("terminal_write", json!({"session": "p", "input": "x", "submit": true})),
+        ] {
+            let why = h.tool(tool, &args).unwrap_err();
+            // A known line is named first; without one only the prompt refuses the letter
+            assert!(why.contains("waiting for the operator") || known && tool == "terminal_write", "{what}: {tool} {args}: {why}");
+        }
+        assert_eq!(h.composer_ready("p"), Some(false), "{what}");
+        h.pump("p");
+        h.nudge("p");
+        assert!(lock(&h.typed).as_ref().unwrap().is_empty() && runner.wrote.lock().unwrap().is_empty(), "{what}");
     }
 
     /// MCR-684: a request Claude Code holds behind the operator's unsent line
@@ -23734,21 +23771,7 @@ Esc to cancel";
                     h.control(&json!({"op": "operator_draft", "id": "p", "draft": true, "one": false})).unwrap();
                 }
                 assert!(look_at(&h, &held), "{what}");
-                assert_eq!(lock(&h.store).sessions["p"].state, "waiting", "{what}");
-                for (tool, args) in [
-                    ("session_interrupt", json!({"session": "p"})),
-                    ("task_assign", json!({"session": "p", "text": "Next"})),
-                    ("terminal_write", json!({"session": "p", "input": "x"})),
-                    ("terminal_write", json!({"session": "p", "input": "x", "submit": true})),
-                ] {
-                    let why = h.tool(tool, &args).unwrap_err();
-                    // A known line is named first; without one only the prompt refuses the letter
-                    assert!(why.contains("waiting for the operator") || known && tool == "terminal_write", "{what}: {tool} {args}: {why}");
-                }
-                assert_eq!(h.composer_ready("p"), Some(false), "{what}");
-                h.pump("p");
-                h.nudge("p");
-                assert!(lock(&h.typed).as_ref().unwrap().is_empty() && runner.wrote.lock().unwrap().is_empty(), "{what}");
+                assert_prompt_refuses(&h, &runner, known, &what);
                 // Answered: the tool runs, the line still stands there
                 assert!(!look_at(&h, &claude_line_under(first_runs)), "{what}");
                 drop(h);
@@ -23764,7 +23787,7 @@ Esc to cancel";
     #[cfg(unix)]
     #[test]
     fn any_part_of_a_held_request_is_enough() {
-        let line = |above: &str| ClaudeScreen::read(claude_line_under(above).replace('\n', "\r\n").as_bytes(), 40, 120).operators_line();
+        let line = |above: &str| answered_line(&claude_line_under(above));
         let transcript = "⏺ Probing step\n\n✻ Waiting…\n\n";
         assert!(line(transcript));
         let request = claude_request("Bash command", CLAUDE_HELD_HINT);
@@ -23781,7 +23804,7 @@ Esc to cancel";
                 assert!(!line(&format!("{transcript}{}\n", rows[from..].join("\n"))), "the last {n}");
             }
         }
-        let bare = |above: &str| line(above) || ClaudeScreen::read(claude_line_under(above).replacen("❯ do the probe\n\n", "", 1).replace('\n', "\r\n").as_bytes(), 40, 120).operators_line();
+        let bare = |above: &str| line(above) || answered_line(&claude_line_under(above).replacen("❯ do the probe\n\n", "", 1));
         let rule = "─".repeat(100);
         for (what, above) in [
             ("a narrow window cuts the hint", "  Send or clear your message to answer · ct…\n\n".to_string()),
@@ -23798,12 +23821,86 @@ Esc to cancel";
         }
     }
 
+    /// The fullscreen renderer (`"tui": "fullscreen"`) of Claude Code 2.1.357
+    /// with the operator's line, `cols` wide: its last rows, recorded on 2026-12-23
+    #[cfg(unix)]
+    fn claude_fullscreen(cols: usize, transcript: &str) -> String {
+        let rule = "─".repeat(cols);
+        format!("{transcript}\n{rule}\n❯ and then check the logs\x1b[7m \x1b[27m\n{rule}\n  ⏸ manual mode on\n")
+    }
+
+    /// MCR-684 review 2: in the fullscreen renderer the operator scrolls the
+    /// open request off the screen. A label over the transcript's last row is
+    /// all that is left of it, and an open list hides that too: the mark stays,
+    /// and with it D6. Answered, with the view at its end, the mark goes
+    #[cfg(unix)]
+    #[test]
+    fn a_request_scrolled_off_the_screen_keeps_claudes_prompt_mark() {
+        let list = "\n    + seed.txt\n    * general-purpose (agent)    General-purpose agent for researching complex questions, se…";
+        let held = [
+            ("a Bash request, by the wheel", 100, "  Read 1 file\n\n⏺ Step 5 is done, now the next.   Waiting for your answer (click) ↓\n".to_string()),
+            ("a Bash request, by the page key", 100, "  Read 1 file\n\n⏺ Step 7 is done, now the nex Waiting for your answer · fn+↓ to scroll\n".into()),
+            ("a Bash request, up to its tool", 100, "  Probing step\n  ⎿  $ touch /private/tmp/cla Waiting for your answer · fn+↓ to scroll /proj/one\n".into()),
+            ("a Bash request, 30 columns", 30, "⏺ Step 4 is done, now the\n  next.\n\n  Read 1 file\n   Waiting for your answer ↓\n".into()),
+            ("a question", 100, format!("⏺ Step 8 is done, now the next.\n\n  Read 1 file\n{}Waiting for your answer · fn+↓ to scroll\n", " ".repeat(30))),
+            ("a question, 30 columns", 30, "⏺ Step 8 is done, now the\n  next.\n\n  Read 1 file\n   Waiting for your answer ↓\n".into()),
+            ("up to an earlier turn's end", 100, format!("  History 2 paragraph 2.\n\n✻ Crunched for 0s · done 12:45 PM\n{}Waiting for your answer (click) ↓\n", " ".repeat(34))),
+            ("under an open list, no label", 100, format!("  History 3 paragraph 2.\n\n✻ Cooked for 0s · done 12:27 PM\n\n{list}")),
+        ];
+        for (what, cols, transcript) in held {
+            for known in [true, false] {
+                let what = format!("{what}, line known: {known}");
+                let (dir, runner, h) = prompted_rig("claude");
+                h.hook("p", "UserPromptSubmit", &json!({"session_id": PROMPTED}));
+                Opens::Own.ask(&h);
+                if known {
+                    h.control(&json!({"op": "operator_draft", "id": "p", "draft": true, "one": false})).unwrap();
+                }
+                assert!(look_at(&h, &claude_fullscreen(cols, &transcript)), "{what}");
+                assert_prompt_refuses(&h, &runner, known, &what);
+                let runs = format!("  Probing step · 3s\n  ⎿  $ touch /w/proj/one; sleep 5 (3s)\n{}✳ Architecting… (3s · ↓ 5 tokens)\n", "\n".repeat(8));
+                assert!(!look_at(&h, &claude_fullscreen(cols, &runs)), "{what}");
+                drop(h);
+                drop(runner);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    /// MCR-684 review 2: each sign of a view that does not show its end is
+    /// enough, over a transcript that proves the end without it
+    #[cfg(unix)]
+    #[test]
+    fn a_view_that_may_not_show_its_end_proves_no_answer() {
+        let done = "⏺ All done.\n\n✻ Worked for 5s · done 12:10 PM\n";
+        let read = |transcript: &str| answered_line(&claude_fullscreen(100, transcript));
+        assert!(read(&format!("{done}\n\n\n")));
+        assert!(read(&format!("{done}{}ctrl+g to edit in Vim", " ".repeat(77))));
+        for label in [
+            "Waiting for your answer (click) ↓", "Waiting for your answer · pagedown to scroll", "Waiting for your answer ↓", "Waiting for your a…",
+            "Jump to bottom (click) ↓", "Jump to bottom · fn+↓ to scroll", "1 new message ↓", "2 new messages (click) ↓", "Another label ↓",
+        ] {
+            assert!(!read(&done.replace(" 12:10 PM", &format!(" {label}"))), "{label}");
+            // Not on the last row: a notice stands under it
+            assert!(!read(&done.replace("All done.", &format!("All do {label}"))), "{label}");
+        }
+        // No label at all, but no end of a turn either
+        assert!(!read("⏺ Step 5 is done, now the next.\n"));
+        assert!(!read("⏺ Bash(ls)\n  ⎿  one\n"));
+        // A frame drawn in part, before its label: the cursor is not back in the box
+        let screen = claude_fullscreen(100, done);
+        for up in 0..8 {
+            let drawn = ClaudeScreen::read(format!("{screen}\x1b[{up}A").replace('\n', "\r\n").as_bytes(), 40, 120);
+            assert_eq!(drawn.operators_line(), up == 3, "{up} rows above the end");
+        }
+    }
+
     /// MCR-684: Claude Code's own output above the box is no request, and two
     /// screens nothing recorded shows are none of the operator's either
     #[cfg(unix)]
     #[test]
     fn ordinary_output_above_the_line_is_no_held_request() {
-        let read = |screen: &str| ClaudeScreen::read(screen.replace('\n', "\r\n").as_bytes(), 40, 120).operators_line();
+        let read = answered_line;
         let list = "⏺ Here is the plan:\n\n  1. Read the file\n  2. Fix the test\n  3. Run it\n\n";
         for (what, above) in [
             ("a numbered list, then the tool that was allowed", format!("{list}  Probing step · 3s\n  ⎿  $ touch /w/proj/one; sleep 6 (4s)\n     (ctrl+b to run in background)\n\n✢ Determining… (4s · ↓ 5 tokens)\n\n")),
