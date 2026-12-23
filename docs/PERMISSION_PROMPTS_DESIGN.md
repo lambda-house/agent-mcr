@@ -1,8 +1,8 @@
 # Fewer permission prompts, same guarantees
 
-**Status:** proposal, 23 Dec 2026. Nothing here is built. Three points need the owner's decision ([Decisions](#decisions-for-the-owner)); two of them amend signed ones.
+**Status:** proposal, 23 Dec 2026. Built so far: the operator is told of a blocked input box behind an open report ([#209](https://github.com/lambda-house/agent-mcr/pull/209), [section 10](#10-a-blocked-input-box-is-always-told)), and Claude Code's folder trust under a root. Three points need the owner's decision ([Decisions](#decisions-for-the-owner)): 1 amends D6's exception, 2 is a new grant, 3 amends a rule in `CLAUDE.md`.
 
-**In short:** most prompts in a supervised round come from how sessions are launched, not from risky work. People answer them by removing the sandbox, so the prompts end up lowering safety. Launch sessions so that routine work doesn't ask, show the mode a session is really in, and send the operator only what is theirs to decide. The same round also showed executors left open after their work, and leads that were blocked without anyone being told; both are covered here.
+**In short:** most prompts in a supervised round come from how sessions are launched, not from risky work. In the round measured, most Codex validators ended up without a sandbox, so the prompts did not make it safer. Launch sessions so that routine work doesn't ask, show the mode a session is really in, and send the operator only what is theirs to decide. The same round also showed executors left open after their work, and leads that were blocked without anyone being told; both are covered here.
 
 ## What one round showed
 
@@ -44,21 +44,21 @@ At the end of the day, 17 of the 20 executors were still open. Fifteen of them h
 ## Why it happened
 
 1. **Nobody was told that no root was set.** [Auto mode](architecture/auto-mode.md) already covers Claude Code's mode and folder trust, and the build caches for Codex. Without the file, each launch falls back silently and the operator pays per session.
-2. **A Codex executor below a delivering lead never gets automatic review**, even under a root. The reason given is that Codex can't enforce the delivery denies. Validators of a delivering lead are the usual case, so the main user of Codex is excluded. The operator then chose full access, which enforces nothing at all.
+2. **A Codex executor below a delivering lead never gets automatic review**, even under a root. The reason given is that Codex can't enforce the delivery denies. Validators of a delivering lead are the usual case, so the main user of Codex is excluded. The sessions then ended up in full access, which enforces nothing at all.
 3. **The harness shows the launch, not the present.** `effectiveMode` describes the launch. A validator with full access looks sandboxed, to its lead and in the record of its verdict.
 4. **Folder trust is asked in the terminal, after the start.** A task can't be delivered meanwhile. After the dialog, the input box can stay held.
 5. **Leads hand over paths instead of content.** The approved plan is in Claude's own folder, outside every executor's folder.
 6. **A prompt is announced twice.** The harness marks the session as waiting, and the lead also reports it.
-7. **Nothing says when to end an executor.** The lead guide has one line, "End idle executors with `executor_end`". It names no moment, the Supervisor guide has no rule, and nothing reminds either of them.
-8. **An open question hides a blocked input box.** `raise_own_mark` and `overdue_holds` mark a session only when it has no other mark (`mark_free`). `tell_behind_done` covers a session with an open `done` report, not one with an open `needs_human`. Both blocked leads had one.
+7. **The guides hardly say when to end an executor.** The peers guide says "once it is idle and you no longer need it", the lead guide only "End idle executors with `executor_end`". Neither ties it to a result, the Supervisor guide has no rule, and nothing reminds either of them.
+8. **An open report hid a blocked input box.** Until #209, `raise_own_mark` and `overdue_holds` marked a session only when it had no other mark (`mark_free`). `tell_behind_done` covered only an open `done` report, and only where Claude Code's input box wasn't seen, not a held line in it. Both blocked leads had an open `needs_human` report.
 
 ## What must hold
 
 - D6 stands: the harness, a Supervisor and a peer answer no prompt.
 - No profile gets the Auto rung, `never` or `danger-full-access`. Only a root promotes.
-- Only the operator edits `auto-mode.json`.
+- No agent changes `auto-mode.json`. Today only the operator edits it; [decision 3](#decisions-for-the-owner) would let the app write it on their click.
 - Implementers on Codex keep asking the operator.
-- No command text, path or plan goes into a store, report or log.
+- Nothing here puts new command text, paths or plans into a store, report or log.
 
 ## Design
 
@@ -74,22 +74,22 @@ At the end of the day, 17 of the 20 executors were still open. Fifteen of them h
 | `sandbox_plain` | The socket and cache profile was refused, with its fixed message |
 | `mcp_auth` | A server in the profile's `mcp` list is not signed in, where the agent can say so |
 
-The first `no_root` launch of a Supervisor raises one attention item: "Sessions in this folder will ask for each command. Add it as a root?" Its button opens the setting. The operator confirms in the app, which writes the file. No agent tool can.
+The first `no_root` launch of a Supervisor raises one attention item: "Sessions in this folder will ask for each command. Add it as a root? Claude Code sessions below it then start in auto mode with their folders trusted, and Codex's own reviewer answers for eligible sessions." Its button opens a new setting. If decision 3 is yes, the operator confirms there and the app writes the file. No agent tool can.
 
 ### 2. Show the mode a session is in now
 
 - Add `modeNow` beside `effectiveMode`, from the agent's own report: `permission_mode` in Claude Code's hooks (already read for plan mode) and the approval and sandbox policy in Codex's turn context. Label it as reported by the agent, never as verified.
-- A session in a mode of `envelope::NEVER` gets an **Unrestricted** badge. Its lead and the Supervisor see it in `overview`.
+- A Codex session without a sandbox (`danger-full-access`) or a Claude Code session that skips its prompts (`bypassPermissions`) gets an **Unrestricted** badge. Approvals `never` inside a sandbox don't count. Its lead and the Supervisor see it in `overview`.
 - A `done` with a verdict records `modeNow`. A verdict from an unrestricted validator still counts, but says so.
 
 ### 3. Let validators below a delivering lead use automatic review
 
-Under a root, a Codex **validator** becomes eligible for `auto_review` below a delivering lead too. Implementers and everything below them stay excluded.
+Under a root, a Codex **validator** becomes eligible for `auto_review` below a delivering lead too (decision 1). Today a delivering lead can't pass automatic review on; that rule changes for validators only. Implementers and everything below them stay excluded.
 
 The original objection no longer fully holds. Checked with codex-cli 0.177.4 (`codex execpolicy check`): when one rule file says `forbidden` and another says `allow` for `git push`, the result is `forbidden`. So the harness can give Codex the delivery denies as rules, and they win over an allow the person saved earlier.
 
 - Rules: `git push`, `gh pr merge` and the version tag forms, all `forbidden`.
-- They are best-effort, like Claude Code's: `git -C <dir> push` isn't matched (checked). Branch protection stays the boundary.
+- They are best-effort, like Claude Code's: `git -C <dir> push` and a merge through `gh api` match no rule (checked with 0.179.0). For such a form Codex's reviewer decides instead of the operator. Main's protection requires green CI but no approval, so it doesn't stop a merge.
 - If the rules can't be loaded for a session, it isn't eligible and `willAsk` says `operator_reviews`.
 
 Of the 22 requests above, the caches of a root should remove the 11 for sbt. Review would take 10 more. The sign-in stays the operator's.
@@ -97,19 +97,19 @@ Of the 22 requests above, the caches of a root should remove the 11 for sbt. Rev
 ### 4. Settle folder trust before the start
 
 - **Claude Code:** built. A root writes the trust record.
-- **Codex:** under a root, a worktree that the harness made from a repository Codex already trusts starts trusted, by a setting on the command line for that launch only.
-- **A repository Codex doesn't trust yet:** the app asks once per repository, before the launch, and names what trust loads (the project's config, hooks and rules). Rejected: writing Codex's config file, which is the person's.
+- **Codex, a worktree of a repository it already trusts:** nothing to build. Codex takes the trust of the main repository (read in its source, 0.177.4). So the config and rules of the commit in that worktree load too, also in a validator's checkout of an unreviewed commit. Hooks come from the main checkout.
+- **A repository Codex doesn't trust yet (decision 2):** the app would ask once per repository, before the launch, name what trust loads (the project's config, hooks and rules), and pass the trust on each launch's command line. Open: where the answer is kept, since any process of the user can write a state file. Rejected: writing Codex's config file, which is the person's.
 
 ### 5. Give executors what they need inside their folder
 
 - Lead guide: put the plan's relevant part in the task. Never send an executor to a path outside its folder.
 - `task_assign` and `executor_create` return a warning when the text names an absolute path outside the target's folder and temporary folders. A warning, not a refusal: the path may be context.
-- An executor that works in several worktrees starts in the folder that holds them, or is split.
+- Work in several worktrees is split: one executor per worktree. Not one executor in the folder that holds them, which would make other sessions' checkouts writable to it.
 
 ### 6. One need, one item
 
 - Guides for leads and the Supervisor: never report another session's permission prompt. The harness already shows it.
-- `report` with `needs_human` takes `replaces: <report id>`. The item keeps its place and first time, and counts its repeats. A second open need with the same refs and no `replaces` is accepted with a hint.
+- `report` with `needs_human` takes `replaces: <report id>`. A repeated `need.id` already replaces the earlier need, but a report without a `need` has nothing to match a repeat by. The item keeps its place and first time, and counts its repeats. A second open need with the same refs and no `replaces` is accepted with a hint.
 - Attention groups items by what the operator does: **answer a prompt**, **decide**, **get someone's approval**.
 
 ### 7. A prompt ledger
@@ -128,7 +128,7 @@ Show prompts and minutes waited per session in Profile, and per round in All ses
 
 ### 9. End an executor when its result is accepted
 
-**Lead guide**, in place of the one line:
+**Lead guide**, in place of "End idle executors with `executor_end`". The sentence after it, on reading the worktree result, stays.
 
 - End an executor as soon as you have accepted its result: a validator after its verdict is recorded, an implementer after its commit is pushed or otherwise kept. A later round gets a fresh executor.
 - Before that, read its last report and check that no work exists only in its folder: no uncommitted change, and each local commit on a named branch.
@@ -143,9 +143,9 @@ Show prompts and minutes waited per session in Profile, and per round in All ses
 
 ### 10. A blocked input box is always told
 
-- When a message or task waits for a session whose input box isn't free, tell the operator once, also behind an open `needs_human` report. Extend `tell_behind_done` to every report; the report stays the mark.
-- Show it on the card and in Attention as a second line: "Messages wait: text stands in its input box", with the number and age of the messages.
-- Tell the session's supervisor too, and return it from `ask`, `send_message` and `task_assign` as `blocked: input_box`. Today they answer that the peer is told when it is idle.
+- Built (#209): when a message or task waits for a session whose input box isn't free, the operator is told once, also behind the session's own open report. The report stays the mark.
+- Built (#209): the session's row says under the report, in fixed words, that work waits. Still to build: the same line on the Spatial Grid card and in Attention, and the number and age of the messages.
+- Built (#209): the session's supervisor gets one inbox notice. Still to build: `blocked: input_box` in the answers of `ask`, `send_message` and `task_assign`. Today the first two say that the peer is told when it is idle, and `task_assign` returns the queued task.
 - Nothing is typed over the text (MCR-85). A suggestion the agent drew itself is already known by its faint drawing and blocks nothing (MCR-539); any other text does, whoever typed it.
 
 ## What still asks
@@ -156,18 +156,18 @@ Owner words, sign-ins, plan approval, a new repository's trust, anything the rev
 
 | # | Question | Recommendation |
 |---|---|---|
-| 1 | May a Codex validator below a delivering lead use automatic review? Amends D6's exception (MCR-518) | Yes, with the `forbidden` rules loaded. The alternative in practice was full access |
-| 2 | May a launch under a root mark a harness-made worktree as trusted for Codex, if its repository already is? | Yes, for that launch only |
-| 3 | May the app write `auto-mode.json` on the operator's click? Today only the operator edits it | Yes, with a native dialog. No agent tool |
+| 1 | May a Codex validator below a delivering lead use automatic review? Amends D6's exception (MCR-518) | Yes, with the `forbidden` rules loaded. In the round measured, 11 of 12 Codex validators ended up in full access. Risk: a push or merge in a form no rule matches is then decided by a model, with the owner's credentials |
+| 2 | May the app ask once whether Codex may trust a repository it doesn't know yet, and pass that trust on each launch's command line? | Not yet. First settle where the answer is kept, since any process of the user can write a state file. Until then Codex asks in the terminal, as today |
+| 3 | May the app write `auto-mode.json` on the operator's click? Amends the rule in `CLAUDE.md` and [auto-mode.md](architecture/auto-mode.md) that only the operator edits it | Yes, with a native dialog that names the folder and what a root grants, and says that folder trust stays after the root is removed. No agent tool |
 
 ## Order and acceptance
 
 | Step | Contents | Needs a decision |
 |---|---|---|
-| A | Guides (5, 6, 8, 9) and the blocked input box (10) | No |
-| B | Prompt ledger, `modeNow` and **Can be ended** (7, 2, 9) | No |
+| A | Guides (5, 6, 8, 9) and the rest of the blocked input box (10) | No |
+| B | Prompt ledger (7), `modeNow` (2), **Can be ended** and the `done` hint (9), the path warning (5), `replaces` and the grouping (6) | No |
 | C | `willAsk` and the root question (1) | 3 |
-| D | Codex trust (4) | 2 |
+| D | Codex trust for a new repository (4) | 2 |
 | E | Validator review (3), after a security review | 1 |
 
 A comparable round under a root passes when:
@@ -184,7 +184,8 @@ A comparable round under a root passes when:
 
 - That a root's cache profile clears the sbt lock on the machine measured. It is the documented purpose (MCR-205), and the round ran without a root.
 - How to load `forbidden` rules for one Codex session without touching the person's config folder. Step E depends on it.
-- That Codex accepts project trust from the command line, and that its automatic reviewer respects a `forbidden` rule in a live session.
+- That Codex accepts project trust from the command line. Step D depends on it.
+- That a live Codex session trusts a worktree through its main repository, and that its automatic reviewer respects a `forbidden` rule.
 - Whether each agent can report a missing MCP sign-in without starting a turn.
-- That the open `needs_human` report is what kept the two leads silent. The code reads that way, and no test reproduces it yet.
+- That the open `needs_human` report is what kept the two leads silent that day. Tests in #209 cover the case in the code; it was not tried in a running app.
 - Who switched the 18 sessions. Transcripts show the change of mode, not the hand; the operator at the terminal is assumed.
