@@ -146,3 +146,15 @@ it('keeps permission icons clear of folder names without inferring access from t
   await render('read-only (profile)', true);
   expect(hints()).toEqual([]);
 });
+
+it('says under the session\'s own report that work is stuck behind its input box', async () => {
+  const report = (over: object) => hosted({ harness: { ...hosted().harness!, state: 'idle', attention: { kind: 'assessment', report: 'needs_human', text: 'Needs you: Which key?', since: now, ...over } } });
+  const lines = () => [...host.querySelectorAll('.hs-needs')].map(l => l.textContent);
+  await act(async () => root.render(<HostedRow hosted={report({})} label="build"/>));
+  expect(lines()).toEqual(['Needs you: Which key?']);
+  await act(async () => root.render(<HostedRow hosted={report({ waitingWork: 'A message waits' })} label="build"/>));
+  expect(lines()).toEqual(['Needs you: Which key?', 'A message waits']);
+  // Behind a done report as well
+  await act(async () => root.render(<HostedRow hosted={report({ kind: 'notification', report: 'done', text: 'Done: built', waitingWork: 'A message waits' })} label="build"/>));
+  expect(lines()).toEqual(['Done: built', 'A message waits']);
+});

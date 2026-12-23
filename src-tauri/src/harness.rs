@@ -1336,7 +1336,6 @@ struct OwnText {
 struct BoxMissing {
     since: u64,
     last: u64,
-    told: bool,
 }
 
 /// The visible screen as `screen_text` reads it, with every faint (SGR 2)
@@ -1715,6 +1714,11 @@ pub struct Attention {
     /// The agent raised it itself with `report`: `needs_human` or `done`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<String>,
+    /// On the session's own report only: a task or a message waits behind it
+    /// because of what stands in the input box, in the harness's fixed words.
+    /// The report stays the mark; this says what else is stuck there
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_work: Option<String>,
     /// Read from the terminal (its title, its screen), not reported by the
     /// agent: the prompt may have another form than the text says (MCR-71)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -3111,6 +3115,7 @@ impl Store {
         }
         let pending = t.pending_report.take().and_then(|id| self.reports.iter().find(|r| r.id == id));
         t.attention = t.attention.take().filter(|a| a.report.is_some()).or_else(|| pending.map(|r| report_mark(&r.kind, &r.text, r.created)));
+        end_wait_behind_report(&mut t.attention);
         t.draft = false;
         t.draft_generation = None;
         t.placed = None;
@@ -3307,8 +3312,10 @@ impl Store {
 
     /// Sessions where a message or a task has waited `HELD_TELL_MS` for the
     /// operator's unsent line and nothing else stands in the way: each gets
-    /// the mark, once per draft. Returns id, label and supervisor of each, and
-    /// whether the harness's own text is what stands there (`Tracked::unsent`).
+    /// the mark, once per draft. Its own open report says so instead, and the
+    /// draft gets its mark once that report is gone. Returns id, label and
+    /// supervisor of each, and whether the harness's own text is what stands
+    /// there (`Tracked::unsent`).
     fn overdue_holds(&mut self, now: u64) -> Vec<(String, String, Option<String>, bool)> {
         let old = |at: u64| now.saturating_sub(at) >= HELD_TELL_MS;
         let waiting: BTreeSet<&str> = self
@@ -3321,14 +3328,28 @@ impl Store {
         let mut found = Vec::new();
         for (id, t) in self.sessions.iter_mut().filter(|(id, _)| waiting.contains(id.as_str())) {
             // Only where the draft is what holds it: a working session takes nothing anyway
-            if !(t.draft && !t.held_told && old(t.typed) && t.state == "idle" && mark_free(&t.attention)) {
+            if !(t.draft && !t.held_told && old(t.typed) && t.state == "idle") {
                 continue;
             }
-            t.held_told = true;
-            t.attention = Some(Attention { kind: "assessment".into(), text: held_mark(t).into(), since: now, ..Attention::default() });
+            let mark = held_mark(t);
+            if mark_free(&t.attention) {
+                t.held_told = true;
+                t.attention = Some(Attention { kind: "assessment".into(), text: mark.into(), since: now, ..Attention::default() });
+            } else if !wait_behind_report(&mut t.attention, mark) {
+                continue;
+            }
             found.push((id.clone(), label(t), listener(t), t.unsent.is_some()));
         }
         found
+    }
+
+    /// Sessions whose report still says that work waits behind it, although
+    /// none does: it was read or taken another way.
+    fn waits_over(&self) -> Vec<String> {
+        let waits = |id: &str| {
+            self.messages.values().any(|m| m.to == id && m.read == 0 && !m.notified) || self.tasks.values().any(|t| t.session == id && t.state == "queued")
+        };
+        self.sessions.iter().filter(|(id, t)| t.attention.as_ref().is_some_and(|a| a.waiting_work.is_some()) && !waits(id)).map(|(id, _)| id.clone()).collect()
     }
 
     /// Levels of executors below a session.
@@ -4033,7 +4054,9 @@ impl Store {
                 // the report is open at once, and its mark is raised when the prompt goes
                 tracked.pending_report = Some(report.id.clone());
             } else {
-                tracked.attention = Some(report_mark(kind, text, now));
+                // What waits behind the report before it waits behind this one
+                let waiting_work = tracked.attention.take().and_then(|a| a.waiting_work);
+                tracked.attention = Some(Attention { waiting_work, ..report_mark(kind, text, now) });
                 tracked.pending_report = None;
             }
         }
@@ -4712,6 +4735,21 @@ fn mark_free(attention: &Option<Attention>) -> bool {
     attention.as_ref().is_none_or(untaken_mark)
 }
 
+/// Say on the session's own report, once, that work waits behind it. False
+/// without a report, or when it says so already.
+fn wait_behind_report(attention: &mut Option<Attention>, text: &str) -> bool {
+    let Some(report) = attention.as_mut().filter(|a| a.report.is_some() && a.waiting_work.is_none()) else { return false };
+    report.waiting_work = Some(text.into());
+    true
+}
+
+/// Nothing waits behind the session's report any more.
+fn end_wait_behind_report(attention: &mut Option<Attention>) {
+    if let Some(a) = attention {
+        a.waiting_work = None;
+    }
+}
+
 /// Whether a sign can tell that the session took a typed notice or task
 /// (MCR-292). Where its hooks report each turn start (Claude, a Codex with
 /// its own hooks), its turn start takes either. A Codex that only notifies
@@ -5371,6 +5409,7 @@ fn clear_draft(tracked: &mut Tracked, now: u64) {
     if tracked.attention.as_ref().is_some_and(|a| is_held_mark(&a.text)) {
         tracked.attention = None;
     }
+    end_wait_behind_report(&mut tracked.attention);
 }
 
 /// The text of a prompt that was seen but could not be read.
@@ -9418,6 +9457,7 @@ impl Harness {
         let ready = self.composer_ready(session);
         if ready == Some(true) {
             lock(&self.box_missing).remove(session);
+            self.end_waits(&[session.to_string()]);
         }
         if ready != Some(false) {
             return ready == Some(true);
@@ -9425,50 +9465,60 @@ impl Harness {
         let now = now_ms();
         let long = {
             let mut missing = lock(&self.box_missing);
-            let seen = missing.entry(session.to_string()).or_insert(BoxMissing { since: now, last: now, told: false });
+            let seen = missing.entry(session.to_string()).or_insert(BoxMissing { since: now, last: now });
             if now.saturating_sub(seen.last) > BOX_LOOK_GAP_MS {
-                *seen = BoxMissing { since: now, last: now, told: false };
+                *seen = BoxMissing { since: now, last: now };
             }
             seen.last = now;
             now.saturating_sub(seen.since) > BOX_TELL_MS
         };
         if long {
             self.raise_own_mark(session, NO_COMPOSER_TASK);
-            self.tell_behind_done(session);
         }
         false
     }
 
-    /// A session's own done report stays its mark, so a wait behind it is told
-    /// once, as a notification and to its supervisor (MCR-539)
-    fn tell_behind_done(&self, session: &str) {
+    /// Take "work waits" off the reports of these sessions, where it stands.
+    fn end_waits(&self, ids: &[String]) {
+        let stands = |s: &Store, id: &String| s.sessions.get(id).and_then(|t| t.attention.as_ref()).is_some_and(|a| a.waiting_work.is_some());
+        if !ids.iter().any(|id| stands(&lock(&self.store), id)) {
+            return;
+        }
+        self.update(|s| ids.iter().for_each(|id| if let Some(t) = s.sessions.get_mut(id) { end_wait_behind_report(&mut t.attention) }));
+    }
+
+    /// A session's own report stays its mark, `needs_human` as well as `done`,
+    /// so a wait behind it is told once, as a notification and to its
+    /// supervisor (MCR-539), and shown on the report (`waiting_work`)
+    fn tell_behind_report(&self, session: &str, text: &str) {
         let Some(t) = lock(&self.store).sessions.get(session).cloned() else { return };
-        if t.attention.as_ref().and_then(|a| a.report.as_deref()) != Some("done") {
-            return;
-        }
-        let told = lock(&self.box_missing).get_mut(session).is_none_or(|seen| std::mem::replace(&mut seen.told, true));
-        if told {
-            return;
-        }
         let who = label(&t);
-        notify_user(&format!("Agent MCR: {who} is waiting for you"), NO_COMPOSER_TASK, Some(session));
+        notify_user(&format!("Agent MCR: {who} is waiting for you"), text, Some(session));
         if let Some(supervisor) = &listener(&t) {
-            self.notice(supervisor, format!("Something waits for your executor {who:?} (mcr:{session}), which reported done, and the harness could not see its input box ready. The operator is told to look at its terminal. Nothing is typed there until the box is seen."));
+            let report = if t.attention.as_ref().and_then(|a| a.report.as_deref()) == Some("done") { "reported done" } else { "has an open report for the operator" };
+            self.notice(supervisor, format!("Something waits for your executor {who:?} (mcr:{session}), which {report}, and the harness could not see its input box ready. The operator is told to look at its terminal. Nothing is typed there until the box is seen."));
         }
     }
 
     /// Mark a session whose input box was not seen while a task or a notice
     /// waits for it. D6 holds from here on, but nothing is known to ask: keys
-    /// there are a line (`Attention::own`, MCR-375)
+    /// there are a line (`Attention::own`, MCR-375). Its own open report
+    /// stays the mark and says that work waits behind it
     fn raise_own_mark(&self, session: &str, text: &str) {
-        let raised = self.update(|s| {
-            let Some(tracked) = s.sessions.get_mut(session).filter(|t| mark_free(&t.attention)) else { return false };
+        let (raised, behind) = self.update(|s| {
+            let Some(tracked) = s.sessions.get_mut(session) else { return (false, false) };
+            if !mark_free(&tracked.attention) {
+                return (false, wait_behind_report(&mut tracked.attention, text));
+            }
             tracked.attention = Some(Attention { kind: "permission".into(), text: text.into(), since: now_ms(), ahead: true, own: true, ..Attention::default() });
             tracked.tags.mark = Some(seq::Source::Harness);
-            true
+            (true, false)
         });
         if raised {
             self.tell_waiting(session);
+        }
+        if behind {
+            self.tell_behind_report(session, text);
         }
     }
 
@@ -9863,7 +9913,10 @@ impl Harness {
     /// idle executor takes nothing. Nothing is typed into the session.
     fn tell_held(&self) {
         let now = now_ms();
-        if !lock(&self.store).sessions.values().any(|t| t.draft && !t.held_told) {
+        let over = lock(&self.store).waits_over();
+        self.end_waits(&over);
+        let said = |t: &Tracked| t.held_told || t.attention.as_ref().is_some_and(|a| a.waiting_work.is_some());
+        if !lock(&self.store).sessions.values().any(|t| t.draft && !said(t)) {
             return;
         }
         for (id, who, supervisor, unsent) in self.update(|s| s.overdue_holds(now)) {
@@ -13319,7 +13372,7 @@ fn supervisor_tools() -> Value {
         tool("session_end", "End a session by sending HUP. A managed worktree is checked after exit, with estimated bytes freed or the reason it was kept. Terminal output stays until session_forget.", json!({"session": session}), &["session"]),
         tool("session_forget", "Drop an ended session and its terminal output.", json!({"session": session}), &["session"]),
         tool("messages_list", "Messages, newest last. Full objects for small lists; brief returns compact rows with columns and a session-name dictionary; source is set for a message no session sent (from Slack, or a notice of the harness). Text is cut at Unicode characters; truncated is explicit. Filters apply before limit.", json!({"session": {"type": "string"}, "pair": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 2, "description": "Both directions between exactly these two session ids"}, "since": {"type": ["number", "string"], "description": "Last N minutes (number), or strictly after a message id (string); unknown ids are errors"}, "brief": {"type": ["boolean", "integer"], "description": "First N characters (1..500), true = 48, false = full text. Defaults to 48 above 20 returned messages"}, "limit": {"type": "integer", "description": "Default 50, at most 500"}}), &[]),
-        tool("attention_list", "Sessions with something for the human operator: a prompt they wait on (kind permission), or their own report (`report` is needs_human or done).", json!({}), &[]),
+        tool("attention_list", "Sessions with something for the human operator: a prompt they wait on (kind permission), or their own report (`report` is needs_human or done; `waitingWork` on it says that a task or a message is stuck behind the session's input box).", json!({}), &[]),
         tool("attention_wait", "Wait until some session has something for the operator (a prompt, or a report that it needs them or finished a piece of work) or the time is up.", json!({"timeout_seconds": wait}), &[]),
         tool("reports_list", "Reports (needs_human, done or status, and plan: that a session asked the operator to approve a plan, recorded by the harness, its latest only and without the plan's text, which only the operator is shown), newest last, filtered before limit. Status entries remain in history; the Reports pane shows the latest. Open means the latest report matching the session's current report attention mark (the same rule as the Reports pane); cleared or superseded marks are not open. A plan is open while its session stands at the plan dialog and the agent has not reported that its plan tool went through.", json!({"session": {"type": "string"}, "since": {"type": ["number", "string"], "description": "Last N minutes (number), or strictly after a report id (string)"}, "kind": {"type": "string", "enum": ["needs_human", "done", "status", "plan"]}, "open": {"type": "boolean", "description": "true: only open; false: only closed; omitted: all"}, "limit": {"type": "integer", "description": "Default 50, at most 500"}}), &[]),
         tool("bulletin_list", "Every live note on the bulletin board: who left it, for which folder, when it expires.", json!({}), &[]),
@@ -23631,11 +23684,18 @@ Esc to cancel";
     }
 
     /// MCR-539 review 2, P3: one half-drawn frame alerts nobody, however old
-    /// the work is, and a wait behind a done report is told once while the
-    /// report stays
+    /// the work is, and a wait behind the session's own report, also one that
+    /// asks the operator something, is told once while the report stays
     #[cfg(unix)]
     #[test]
-    fn claude_wait_counts_from_the_first_look_and_is_told_behind_a_done_report() {
+    fn claude_wait_counts_from_the_first_look_and_is_told_behind_its_own_report() {
+        for kind in ["done", "needs_human"] {
+            wait_behind_own_report(kind);
+        }
+    }
+
+    #[cfg(unix)]
+    fn wait_behind_own_report(kind: &str) {
         let (dir, runner, h) = prompted_rig("claude");
         let half = claude_idle_screen().replace("\u{276f}\n", "");
         h.update(|s| {
@@ -23650,19 +23710,38 @@ Esc to cancel";
         lock(&h.box_missing).get_mut("p").unwrap().last -= 100_000;
         h.pump("p");
         assert!(lock(&h.store).sessions["p"].attention.is_none());
-        let done = Attention { kind: "notification".into(), text: "built".into(), since: 1, report: Some("done".into()), ..Attention::default() };
-        h.update(|s| s.sessions.get_mut("p").unwrap().attention = Some(done.clone()));
+        h.update(|s| {
+            let up = Tracked { profile: "claude".into(), state: "working".into(), ..Tracked::default() };
+            s.sessions.insert("up".into(), up);
+            let t = s.sessions.get_mut("p").unwrap();
+            (t.attention, t.supervisor) = (Some(report_mark(kind, "built", 1)), Some("up".into()));
+        });
         box_missing_for(&h, 20_000);
         NOTIFIED.with(|n| n.borrow_mut().clear());
         for _ in 0..3 {
             h.pump("p");
         }
-        assert_eq!(NOTIFIED.with(|n| n.borrow().clone()), [NO_COMPOSER_TASK]);
-        let mark = lock(&h.store).sessions["p"].attention.clone().unwrap();
-        assert_eq!((mark.report.as_deref(), mark.text.as_str()), (Some("done"), "built"));
+        assert_eq!(NOTIFIED.with(|n| n.borrow().clone()), [NO_COMPOSER_TASK], "{kind}");
+        // The supervisor hears of it once too
+        let heard = lock(&h.store).messages.values().filter(|m| m.to == "up" && m.text.contains("mcr:p")).count();
+        assert_eq!(heard, 1, "{kind}");
+        // The report stays the mark and says what is stuck behind it; it refuses nothing a report did not
+        let mark = || lock(&h.store).sessions["p"].attention.clone().unwrap();
+        assert_eq!(mark(), Attention { waiting_work: Some(NO_COMPOSER_TASK.into()), ..report_mark(kind, "built", 1) });
         // Seen once, a later wait is a new one
         lock(&h.shown).insert("p".into(), claude_idle_screen());
         assert!(h.composer_takes("p") && lock(&h.box_missing).is_empty());
+        assert_eq!(mark(), report_mark(kind, "built", 1));
+        // Work that went another way leaves nothing said, and an ended session neither
+        for end in [false, true] {
+            h.update(|s| s.sessions.get_mut("p").unwrap().attention.as_mut().unwrap().waiting_work = Some(NO_COMPOSER_TASK.into()));
+            h.tell_held();
+            assert!(mark().waiting_work.is_some(), "{kind}: the task still waits");
+            h.update(|s| if end { assert!(s.end("p")) } else { s.tasks.clear() });
+            h.tell_held();
+            assert_eq!(mark(), report_mark(kind, "built", 1), "{kind} {end}");
+            h.update(|s| s.add_task_for_test("p", "later"));
+        }
         drop(h);
         drop(runner);
         let _ = std::fs::remove_dir_all(&dir);
@@ -28168,6 +28247,32 @@ Esc to cancel";
         // Enter takes the mark back as any other
         assert_eq!(word("operator_input", "notice", false), 1);
         assert!(tracked("notice").attention.is_none());
+        // Behind the session's own report it is told once as well; the report stays
+        for kind in ["needs_human", "done"] {
+            harness.update(|s| {
+                let t = s.sessions.get_mut("notice").unwrap();
+                (t.draft, t.typed, t.held_told) = (true, 1, false);
+                t.attention = Some(report_mark(kind, "Which key?", 1));
+            });
+            assert_eq!(told(later), ["notice"], "{kind}");
+            assert_eq!(tracked("notice").attention, Some(Attention { waiting_work: Some(HELD_MARK.into()), ..report_mark(kind, "Which key?", 1) }));
+            assert!(told(later + HELD_TELL_MS).is_empty(), "{kind}");
+            // A newer report says it too, without another word to the operator
+            harness.agent_tool("notice", "report", &json!({"kind": kind, "text": "Which host?"})).unwrap();
+            assert_eq!(tracked("notice").attention.unwrap().waiting_work.as_deref(), Some(HELD_MARK), "{kind}");
+            assert!(told(later + 2 * HELD_TELL_MS).is_empty(), "{kind}");
+            // With the report gone the line still holds the message, and gets its own mark
+            harness.update(|s| s.sessions.get_mut("notice").unwrap().attention = None);
+            assert_eq!(told(later), ["notice"], "{kind}");
+            assert_eq!(tracked("notice").attention.unwrap().text, HELD_MARK, "{kind}");
+            harness.update(|s| {
+                let t = s.sessions.get_mut("notice").unwrap();
+                t.attention = Some(Attention { waiting_work: Some(HELD_MARK.into()), ..report_mark(kind, "Which key?", 1) });
+            });
+            harness.update(|s| clear_draft(s.sessions.get_mut("notice").unwrap(), now_ms()));
+            assert_eq!(tracked("notice").attention, Some(report_mark(kind, "Which key?", 1)));
+        }
+        harness.update(|s| s.sessions.get_mut("notice").unwrap().attention = None);
 
         // An ended session has no line
         harness.update(|s| {

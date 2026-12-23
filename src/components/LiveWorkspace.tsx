@@ -1701,6 +1701,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
             {!supervisor && status?.supervisorAgent === 'claude' && !liveList.supervisorStarted && <small className="hs-supervisor-note">Claude asks whether you trust Agent MCR's own folder. It holds nothing of yours.</small>}
             {supervisor && referenced === supervisor.id && <small>reference copied</small>}
             {supervisor && needsYou(supervisor) && <small className="hs-needs">{supervisor.harness?.attention?.text}</small>}
+            {supervisor?.harness?.attention?.waitingWork && <small className="hs-needs">{supervisor.harness.attention.waitingWork}</small>}
             {supervisorSummary && <small className="hs-status" title={supervisorSummary.full || undefined}>{supervisorSummary.lead && <span className="hs-lead">{supervisorSummary.lead}</span>}{supervisorSummary.text && <span>{supervisorSummary.text}</span>}</small>}
           </span>
         </button>
