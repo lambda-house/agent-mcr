@@ -608,6 +608,12 @@ describe('Spatial Grid Mode plugin', () => {
       expect(main().textContent).toBe('Start Claude Code');
       expect(main().disabled).toBe(false);
       expect(host.querySelector('[role="alert"]')?.textContent).toContain('no such command');
+
+      // The next action starts clean, also when the choice is cancelled
+      vi.mocked(pickDirectory).mockResolvedValue(null);
+      await chooseFolder([...folder().options].find((o) => o.textContent === 'Choose another folder…')!.value);
+      expect(pickDirectory).toHaveBeenCalled();
+      expect(host.querySelector('[role="alert"]')).toBeNull();
     });
 
     it('asks only for a folder on the first run, once it knows that it is one', async () => {

@@ -294,6 +294,25 @@ it('says a revoked source is not trusted, and keeps why an approval was refused,
   expect(alerts()).toEqual(both.slice(0, 1));
 });
 
+it('says once that background processes are not allowed, and keeps another reason why an action failed', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  const alerts = () => [...host.querySelectorAll('.settings-plugin-errors')].map((a) => a.textContent);
+  const refused = 'Background processes are not allowed';
+  plugins = [plugin('rex', 'a', 'a')]; links = { links: [linked()] };
+  await show();
+  for (const [why, kept] of [[refused, []], ['no such build', ['no such build']]] as const) {
+    delete answers.harness_plugin_links;
+    await act(async () => { window.dispatchEvent(new Event(HARNESS_PREFERENCES_CHANGED)); });
+    answers.harness_plugin_links_rebuild = () => Promise.reject(why);
+    await click(button('Rebuild now', card('rex')));
+    expect(alerts()).toEqual([why]);
+    answers.harness_plugin_links = () => Promise.reject(refused);
+    await poll();
+    expect(host.textContent).toContain('Background processes are stopped or not allowed');
+    expect(alerts()).toEqual(kept);
+  }
+});
+
 it('fills an open form again when another folder is picked', async () => {
   answers.plugin_links_pick_source = async () => ({ ...LINK });
   links = { links: [linked({ id: 'other' })] };

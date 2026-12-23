@@ -96,6 +96,9 @@ function inline(text: string): ReactNode[] {
   // `at`: up to where the text is out; `look`: from where the next mark is looked for
   let at = 0;
   let look = 0;
+  // Where a mark that was no emphasis ended after a word: it opens nothing (`2**n**k and x**n**2`),
+  // while one elsewhere may (`x*y (*z*)`)
+  const ended = new Set<number>();
   while (at < text.length) {
     INLINE.lastIndex = look;
     const m = INLINE.exec(text);
@@ -104,11 +107,15 @@ function inline(text: string): ReactNode[] {
       break;
     }
     const end = m.index + m[0].length;
-    if ((m[2] || m[3]) && insideWord(text, m.index, end)) {
-      // Its end mark opens nothing after a word (`2**n**k and x**n**2`), and may elsewhere (`x*y (*z*)`)
+    if (m[2] || m[3]) {
       const mark = m[2] ? 2 : 1;
-      look = wordAt(text, end - mark - 1) ? end : m.index + mark;
-      continue;
+      const closes = ended.has(m.index);
+      if (closes || insideWord(text, m.index, end)) {
+        if (!closes && wordAt(text, end - mark - 1)) for (let i = end - mark; i < end; i += 1) ended.add(i);
+        // Right after the opening mark: the text up to the end may hold code, a link or bold
+        look = m.index + mark;
+        continue;
+      }
     }
     if (m.index > at) out.push(text.slice(at, m.index));
     const t = m[0];
