@@ -230,6 +230,10 @@ export function useCloseSessions(
 
   return {
     closing,
+    /** The person opened it again: a close that can be undone is */
+    keep: (id: string) => {
+      if (undoable(current.current[id])) put(id, null);
+    },
     close: (h: Hosted, label: string, restore: () => void) => {
       const step = current.current[h.id]?.step;
       if (step && step !== 'stuck' && step !== 'refused') return;

@@ -603,6 +603,7 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
     [defaultCwd, pickAndAddFolder, expandSession],
   );
 
+  const keepRef = useRef<(id: string) => void>(() => {});
   const openSupervisor = useCallback(async () => {
     setStarting(true);
     setError('');
@@ -610,6 +611,8 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
       const sup = await harnessApi.supervisor(120, 32);
       if (!mounted.current) return;
       setHosted((prev) => (prev.some((x) => x.id === sup.id) ? prev : [sup, ...prev]));
+      // The one that runs is given, also while its close can be undone
+      keepRef.current(sup.id);
       // It opens as its card does: the panel over the grid, where its card appears
       expandSession(sup.id);
     } catch (e) {
@@ -633,6 +636,7 @@ export default function GridWorkspace({ titleBar }: GridWorkspaceProps) {
     },
   });
   const { closing } = closeSessions;
+  keepRef.current = closeSessions.keep;
   // Off the grid while their close can be undone, or is under way
   const hidden = useMemo(() => new Set(Object.keys(closing).filter((id) => isHidden(closing[id]))), [closing]);
   const leaving = useMemo(() => new Set(Object.keys(closing).filter((id) => closing[id].step === 'leaving')), [closing]);

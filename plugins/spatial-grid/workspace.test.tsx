@@ -1047,6 +1047,20 @@ describe('Spatial Grid Mode plugin', () => {
       expect(harnessApi.forget).toHaveBeenCalledWith('sess-2', true);
     });
 
+    it('does not end the Supervisor that was opened again while its close could be undone', async () => {
+      vi.mocked(harnessApi.supervisor).mockResolvedValue(idle2());
+      await showGrid();
+      await close('Add tests');
+      await openPalette();
+      await chooseFromPalette('Open Supervisor');
+      await tick(500);
+      expect(expanded()!.getAttribute('aria-label')).toBe('Add tests');
+      expect(toasts()).toEqual([]);
+      await tick(12_000);
+      expect(harnessApi.signal).not.toHaveBeenCalled();
+      expect(ids()).toEqual(['sess-1', 'sess-2']);
+    });
+
     it('keeps why a session could not be closed when the next status read works', async () => {
       vi.mocked(harnessApi.signal).mockRejectedValue(new Error('no such process'));
       vi.mocked(harnessApi.list).mockResolvedValue([makeSession(), idle2()]);
