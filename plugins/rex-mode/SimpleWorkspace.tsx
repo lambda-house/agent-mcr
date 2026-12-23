@@ -562,6 +562,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
   }, []);
 
   const pickAndAddFolder = useCallback(async () => {
+    setError('');
     try {
       const dir = await pickDirectory();
       if (dir) {
@@ -659,6 +660,7 @@ export default function SimpleWorkspace({ titleBar }: SimpleWorkspaceProps) {
   }, [hostedById, removeSession]);
 
   const allowBackground = useCallback(async () => {
+    setError('');
     try {
       const ok = await harnessApi.allowBackground();
       if (ok) void refresh();

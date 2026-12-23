@@ -608,6 +608,12 @@ describe('Spatial Grid Mode plugin', () => {
       expect(main().textContent).toBe('Start Claude Code');
       expect(main().disabled).toBe(false);
       expect(host.querySelector('[role="alert"]')?.textContent).toContain('no such command');
+
+      // The next action starts clean, also when the choice is cancelled
+      vi.mocked(pickDirectory).mockResolvedValue(null);
+      await chooseFolder([...folder().options].find((o) => o.textContent === 'Choose another folder…')!.value);
+      expect(pickDirectory).toHaveBeenCalled();
+      expect(host.querySelector('[role="alert"]')).toBeNull();
     });
 
     it('asks only for a folder on the first run, once it knows that it is one', async () => {
@@ -639,12 +645,17 @@ describe('Spatial Grid Mode plugin', () => {
       // Said once: not also in the notice strip
       expect(host.querySelector('.rex-consent')).toBeNull();
 
+      vi.mocked(harnessApi.allowBackground).mockRejectedValueOnce(new Error('launchd said no'));
+      await act(async () => main().click());
+      expect(host.textContent).toContain('launchd said no');
+
       vi.mocked(harnessApi.allowBackground).mockResolvedValue(true);
       vi.mocked(harnessApi.status).mockResolvedValue(makeStatus());
       vi.mocked(harnessApi.resumable).mockResolvedValue([past({ agent: 'codex' })]);
       await act(async () => main().click());
       await flush();
-      expect(harnessApi.allowBackground).toHaveBeenCalled();
+      expect(harnessApi.allowBackground).toHaveBeenCalledTimes(2);
+      expect(host.textContent).not.toContain('launchd said no');
       expect(main().textContent).toBe('Start Codex');
     });
 

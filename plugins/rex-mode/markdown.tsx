@@ -76,7 +76,7 @@ function blocks(text: string): ReactNode[] {
 }
 
 const INLINE =
-  /(`[^`]+`)|(\*\*[^*]+\*\*|__[^_]+__)|(\*[^*\s](?:[^*]*[^*\s])?\*|_[^_\s](?:[^_]*[^_\s])?_)|(\[[^\]]+\]\([^)]*\))/g;
+  /(`[^`]+`)|(\*\*[^*\s](?:[^*]*[^*\s])?\*\*|__[^_\s](?:[^_]*[^_\s])?__)|(\*[^*\s](?:[^*]*[^*\s])?\*|_[^_\s](?:[^_]*[^_\s])?_)|(\[[^\]]+\]\([^)]*\))/g;
 
 const wordAt = (text: string, i: number) => i >= 0 && i < text.length && /[\p{L}\p{N}_]/u.test(text[i]);
 
@@ -84,8 +84,11 @@ const wordAt = (text: string, i: number) => i >= 0 && i < text.length && /[\p{L}
 function insideWord(text: string, from: number, to: number): boolean {
   const before = wordAt(text, from - 1);
   const after = wordAt(text, to);
-  // Bold may end within a word (`**Note**s`), as people write it
-  return text.startsWith('**', from) ? before && after : before || after;
+  // Bold may be part of a word (`**Note**s`, `foo**bar**baz`), and scripts without spaces have no
+  // other place for it: only a digit beside it makes it a power (`2**n**k`)
+  const digitAt = (i: number) => /\p{N}/u.test(text.charAt(i));
+  if (text.startsWith('**', from)) return before && after && (digitAt(from - 1) || digitAt(to));
+  return before || after;
 }
 
 function inline(text: string): ReactNode[] {
@@ -93,6 +96,9 @@ function inline(text: string): ReactNode[] {
   // `at`: up to where the text is out; `look`: from where the next mark is looked for
   let at = 0;
   let look = 0;
+  // Where a mark that was no emphasis ended after a word: it opens nothing (`2**n**k and x**n**2`),
+  // while one elsewhere may (`x*y (*z*)`)
+  const ended = new Set<number>();
   while (at < text.length) {
     INLINE.lastIndex = look;
     const m = INLINE.exec(text);
@@ -101,9 +107,15 @@ function inline(text: string): ReactNode[] {
       break;
     }
     const end = m.index + m[0].length;
-    if ((m[2] || m[3]) && insideWord(text, m.index, end)) {
-      look = m.index + (m[2] ? 2 : 1);
-      continue;
+    if (m[2] || m[3]) {
+      const mark = m[2] ? 2 : 1;
+      const closes = ended.has(m.index);
+      if (closes || insideWord(text, m.index, end)) {
+        if (!closes && wordAt(text, end - mark - 1)) for (let i = end - mark; i < end; i += 1) ended.add(i);
+        // Right after the opening mark: the text up to the end may hold code, a link or bold
+        look = m.index + mark;
+        continue;
+      }
     }
     if (m.index > at) out.push(text.slice(at, m.index));
     const t = m[0];

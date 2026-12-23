@@ -38,6 +38,24 @@ describe('Markdown (an agent result)', () => {
     plain('2*3*4 is 2**3**1 and *.ts or *.tsx');
     plain('größe_über_alles');
     expect(html('_a_ (*b*), **c**s, __d__')).toBe('<div class="rex-md"><p><em>a</em> (<em>b</em>), <strong>c</strong>s, <strong>d</strong></p></div>');
+    expect(html('foo**bar**baz')).toBe('<div class="rex-md"><p>foo<strong>bar</strong>baz</p></div>');
+    expect(html('これは**太字**です')).toBe('<div class="rex-md"><p>これは<strong>太字</strong>です</p></div>');
+    plain('2**n**k and x**n**2');
+    expect(html('x*y (*z*) and 2**y (**z**)')).toBe('<div class="rex-md"><p>x*y (<em>z</em>) and 2**y (<strong>z</strong>)</p></div>');
+    expect(html('2** and **bold** or ** and _x_')).toBe('<div class="rex-md"><p>2** and <strong>bold</strong> or ** and <em>x</em></p></div>');
     expect(html('snake_case then _this_')).toBe('<div class="rex-md"><p>snake_case then <em>this</em></p></div>');
+    plain('a ** b ** c and a __ b __ c');
+    plain('2**n**k*');
+    // Another name within it: the end mark of the outer one still opens nothing
+    plain('2**n__b__c**k and x**');
+  });
+
+  it('reads code, links and bold between two names', () => {
+    const inner = (text: string) => html(text).replace(/^<div class="rex-md"><p>|<\/p><\/div>$/g, '');
+    expect(inner('Renamed snake_case to `other_name` and ran `npm test`.')).toBe('Renamed snake_case to <code>other_name</code> and ran <code>npm test</code>.');
+    expect(inner('Set MAX_SIZE in `my_config` first.')).toBe('Set MAX_SIZE in <code>my_config</code> first.');
+    expect(inner('my_var is in [foo_bar](x)')).toBe('my_var is in <span class="rex-md-link" title="x">foo_bar</span>');
+    expect(inner('my_var then **bold** then other_var')).toBe('my_var then <strong>bold</strong> then other_var');
+    expect(inner('2**n**k is foo**bar**')).toBe('2**n**k is foo<strong>bar</strong>');
   });
 });
