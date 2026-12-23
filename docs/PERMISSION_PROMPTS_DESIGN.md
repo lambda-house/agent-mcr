@@ -146,7 +146,7 @@ Show prompts and minutes waited per session in Profile, and per round in All ses
 - When a message or task waits for a session whose input box isn't free, tell the operator once, also behind an open `needs_human` report. Extend `tell_behind_done` to every report; the report stays the mark.
 - Show it on the card and in Attention as a second line: "Messages wait: text stands in its input box", with the number and age of the messages.
 - Tell the session's supervisor too, and return it from `ask`, `send_message` and `task_assign` as `blocked: input_box`. Today they answer that the peer is told when it is idle.
-- Nothing is typed over the text (MCR-85), and the harness doesn't guess whether a person typed it or the agent suggested it.
+- Nothing is typed over the text (MCR-85). A suggestion the agent drew itself is already known by its faint drawing and blocks nothing (MCR-539); any other text does, whoever typed it.
 
 ## What still asks
 
