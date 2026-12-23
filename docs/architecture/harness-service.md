@@ -19,7 +19,7 @@ Related [Feature Delivery runs](units.md), [typing holds](typing-holds.md), [seq
 **Reading the terminal (`look`, MCR-71)**
 - Codex's notify hook misses approval requests, and the first turn until its end.
 - Removing a mark restores `Attention.was`, so idle sessions drain their queues. A Codex title clears a reported mark only if it asked at the last look under it.
-- Claude (MCR-539): only the composer clears a mark, empty or with the operator's next line; look for an empty one before claim and paste, for the sent words before Enter. A suggestion is empty only by its drawing (`claude_faint_text`); an Enter could send it: a raw one goes alone or after plain text.
+- Claude (MCR-539): only the composer clears a mark: empty, or with the operator's line and no sign of a request above it, since an open request stays there behind an unsent line (`claude_no_request`; in doubt the mark stays, MCR-684). Look for an empty one before claim and paste, for the sent words before Enter. A suggestion is empty only by its drawing (`claude_faint_text`); an Enter could send it: a raw one goes alone or after plain text.
 - Rejected: `tui.notification_condition` always: Codex announces every turn end too.
 
 **Codex's own hooks (MCR-74)**

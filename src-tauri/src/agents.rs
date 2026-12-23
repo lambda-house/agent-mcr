@@ -1275,6 +1275,49 @@ pub(crate) fn claude_frame_in_use(plain: &str, styled: &str) -> bool {
     styled.get(at - 1).is_some_and(|l| claude_named_rule(l)) && styled.get(at).is_some_and(|l| l.starts_with('\u{276f}')) && styled.get(low) == Some(&lines[low])
 }
 
+/// Whether no permission request stands on the screen around the box (MCR-684).
+/// Claude Code keeps an open one above the operator's unsent line, undimmed.
+/// Recorded on 2.1.357: a rule, the title, the command between dashed rules,
+/// the question, the choices, a hint, then the box. All but the rules are
+/// indented, by one space or more; one too tall is cut at either end. So
+/// upward from the box a mark of the transcript has to come before anything
+/// of a request, and any one sign of a request, or a row that is neither, is
+/// a no: a mark that stays too long is the lesser fault. Below the box only
+/// the mode line proves that no question stands there. A box of several rows
+/// could be a list of choices: it needs the cursor in it.
+pub(crate) fn claude_no_request(plain: &str, styled: &str) -> bool {
+    let Some((lines, at, low)) = claude_frame_at(plain) else { return false };
+    let below: Vec<&str> = lines[low + 1..].iter().map(|l| l.trim_start()).filter(|l| !l.is_empty()).collect();
+    if !below.is_empty() && !below.iter().any(|l| l.starts_with(['\u{23f8}', '\u{23f5}'])) {
+        return false;
+    }
+    if low - at > 1 && !styled.lines().take(low).skip(at).any(|l| l.contains(crate::harness::CURSOR_CELL)) {
+        return false;
+    }
+    let above = &lines[..at - 1];
+    // Not only next to the box: the transcript draws no rule from the first column
+    if above.iter().any(|l| l.starts_with(&"\u{2500}".repeat(10)) || l.starts_with(&"\u{254c}".repeat(10))) {
+        return false;
+    }
+    for line in above.iter().rev().filter(|l| !l.is_empty()) {
+        let text = line.trim_start();
+        match line.len() - text.len() {
+            // An answer, a spinner or the line it leaves
+            0 => return text.starts_with(['\u{23fa}', '\u{25cf}', '\u{273b}', '\u{273d}', '\u{2736}', '\u{2733}', '\u{2722}', '\u{b7}']),
+            1 => return false,
+            // A tool's output
+            _ if text.starts_with('\u{23bf}') => return true,
+            _ => {}
+        }
+        let words: String = text.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect();
+        let hint = ["sendorclear", "toanswer", "tostash"].iter().any(|h| words.contains(h));
+        if text.starts_with('\u{276f}') || claude_choice(text) || hint {
+            return false;
+        }
+    }
+    false
+}
+
 /// Text that starts like a menu's choice: "1. Yes"
 fn claude_choice(text: &str) -> bool {
     text.split_once(". ").is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
