@@ -59,8 +59,8 @@ export default function EmptyGrid(props: EmptyGridProps) {
 
   // The menu stands beside the card: inside, the card's entrance transform would misplace it
   const card = (title: string, children: ReactNode, menu?: ReactNode) => (
-    <div className="rex-empty-grid">
-      <section className="rex-empty-card" aria-label={title}>
+    <div className="sg-empty-grid">
+      <section className="sg-empty-card" aria-label={title}>
         <h2>{title}</h2>
         {children}
       </section>
@@ -73,7 +73,7 @@ export default function EmptyGrid(props: EmptyGridProps) {
       'Allow the background service',
       <>
         <p>Agents run in a background service so they keep working when this window closes. Nothing starts until you allow it.</p>
-        <button type="button" className="rex-primary-btn" onClick={props.onAllow}>
+        <button type="button" className="sg-primary-btn" onClick={props.onAllow}>
           Allow background service
         </button>
       </>,
@@ -85,7 +85,7 @@ export default function EmptyGrid(props: EmptyGridProps) {
       'No project folder yet',
       <>
         <p>An agent works inside one folder. Choose the folder of your project.</p>
-        <button ref={mainRef} type="button" className="rex-primary-btn" onClick={props.onPickFolder}>
+        <button ref={mainRef} type="button" className="sg-primary-btn" onClick={props.onPickFolder}>
           Choose folder…
         </button>
       </>,
@@ -105,8 +105,8 @@ export default function EmptyGrid(props: EmptyGridProps) {
       {!looking && usual.id === 'shell' && (
         <p>No agent was found on your PATH. Settings → Agents shows what it found, and the install guides.</p>
       )}
-      <div className="rex-empty-start">
-        <label className="rex-empty-folder" title={fullFolder(cwd)}>
+      <div className="sg-empty-start">
+        <label className="sg-empty-folder" title={fullFolder(cwd)}>
           <Folder size={14} aria-hidden="true" />
           <span>{shortFolder(cwd)}</span>
           <ChevronsUpDown size={12} aria-hidden="true" />
@@ -124,11 +124,11 @@ export default function EmptyGrid(props: EmptyGridProps) {
             <option value={PICK}>Choose another folder…</option>
           </select>
         </label>
-        <div className="rex-empty-split">
+        <div className="sg-empty-split">
           <button
             ref={mainRef}
             type="button"
-            className="rex-primary-btn"
+            className="sg-primary-btn"
             disabled={busy || looking}
             onClick={() => props.onStart(usual.id, cwd)}
           >
@@ -138,7 +138,7 @@ export default function EmptyGrid(props: EmptyGridProps) {
             <button
               ref={othersRef}
               type="button"
-              className="rex-primary-btn rex-empty-others"
+              className="sg-primary-btn sg-empty-others"
               aria-label="Start another agent"
               title="Start another agent"
               aria-haspopup="menu"
@@ -156,10 +156,10 @@ export default function EmptyGrid(props: EmptyGridProps) {
       </div>
 
       {past.length > 0 && (
-        <div className="rex-empty-past">
-          <div className="rex-empty-past-head">
+        <div className="sg-empty-past">
+          <div className="sg-empty-past-head">
             <h3>Resume</h3>
-            <button type="button" className="rex-empty-link" onClick={props.onAllPast}>
+            <button type="button" className="sg-empty-link" onClick={props.onAllPast}>
               All past sessions
             </button>
           </div>
@@ -170,7 +170,7 @@ export default function EmptyGrid(props: EmptyGridProps) {
               <button
                 key={r.id}
                 type="button"
-                className="rex-empty-past-row"
+                className="sg-empty-past-row"
                 aria-label={`Resume ${title}, ${shortFolder(r.cwd)}, ${age}`}
                 title={`${title}\n${fullFolder(r.cwd)}`}
                 disabled={busy || looking}

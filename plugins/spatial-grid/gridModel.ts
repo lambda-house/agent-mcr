@@ -84,6 +84,10 @@ export const emptyLayout = (): GridLayout => ({ cards: {}, projects: {} });
 
 export const tileId = (project: string) => `proj:${project}`;
 
+/** The Supervisor's card belongs to no project: its `project` is a key of its own, with no frame, name or tile. */
+export const aloneKey = (id: string) => `alone:${id}`;
+export const isAlone = (project: string) => project.startsWith('alone:');
+
 /** Cards of open projects and the tiles of collapsed ones: what the grid draws and routes around. */
 export function visibleObstacles(nodes: GridNode[], layout: GridLayout): Obstacle[] {
   const out: Obstacle[] = [];
@@ -125,12 +129,22 @@ export function savedLayout(layout: GridLayout, liveIds: string[]): GridLayout {
   return { cards, projects: layout.projects };
 }
 
-/** A stored layout read back, or null when it is not one. */
+/** Beyond so many cells no one put a card, and a search for a free place would take for ever */
+const FARTHEST = 1000;
+const onGrid = (n: unknown, least = -FARTHEST) => Number.isInteger(n) && (n as number) >= least && (n as number) <= FARTHEST;
+
+/**
+ * A stored layout read back, or null when it is not one. Another version of the plugin may have
+ * written it: a place this one cannot use is left out, and its card gets a new place.
+ */
 export function parseLayout(raw: string | null): GridLayout | null {
   if (!raw) return null;
   try {
     const v = JSON.parse(raw) as GridLayout;
-    return v && typeof v.cards === 'object' && v.cards && typeof v.projects === 'object' && v.projects ? v : null;
+    if (!v || typeof v.cards !== 'object' || !v.cards || typeof v.projects !== 'object' || !v.projects) return null;
+    const kept = <T extends Cell>(places: Record<string, T>, usable: (p: T) => boolean) =>
+      Object.fromEntries(Object.entries(places).filter(([, p]) => p && onGrid(p.col) && onGrid(p.row) && usable(p)));
+    return { cards: kept(v.cards, (c) => onGrid(c.colSpan, 1) && onGrid(c.rowSpan, 1)), projects: kept(v.projects, () => true) };
   } catch {
     return null;
   }
@@ -141,12 +155,20 @@ export function parseLayout(raw: string | null): GridLayout | null {
  * does not cross another project's, or in a new band below everything for a new project.
  */
 export function placeNewCards(layout: GridLayout, nodes: GridNode[]): GridLayout {
-  if (nodes.every((n) => layout.cards[n.id])) return layout;
+  // A card alone has no group to hold its kept place free: one that now lies on another is placed again
+  const covered = nodes.filter((n) => {
+    const card = isAlone(n.project) && layout.cards[n.id];
+    return !!card && hasCollision(card, visibleObstacles(nodes, layout), new Set([n.id]));
+  });
+  if (!covered.length && nodes.every((n) => layout.cards[n.id])) return layout;
   const cards = { ...layout.cards };
+  for (const n of covered) delete cards[n.id];
   // A project's cards are placed together, so a project that arrives later does not split another's band
   const order = new Map<string, number>();
   for (const n of nodes) if (!order.has(n.project)) order.set(n.project, order.size);
-  const queue = [...nodes].sort((a, b) => order.get(a.project)! - order.get(b.project)!);
+  // A card alone goes first
+  const rank = (n: GridNode) => (isAlone(n.project) ? -1 : order.get(n.project)!);
+  const queue = [...nodes].sort((a, b) => rank(a) - rank(b));
   for (const n of queue) {
     if (cards[n.id]) continue;
     const placed = nodes.filter((m) => cards[m.id]);
@@ -197,7 +219,8 @@ export function framesClash(nodes: GridNode[], rects: Obstacle[], projects: Read
   const boxes: Array<{ project: string; box: GridRect }> = [];
   for (const [project, rs] of members) {
     const b = boundsOf(rs);
-    if (b) boxes.push({ project, box: { col: b.minCol, row: b.minRow - 1, colSpan: b.maxCol - b.minCol, rowSpan: b.maxRow - b.minRow + 1 } });
+    const head = isAlone(project) ? 0 : 1;
+    if (b) boxes.push({ project, box: { col: b.minCol, row: b.minRow - head, colSpan: b.maxCol - b.minCol, rowSpan: b.maxRow - b.minRow + head } });
   }
   for (const r of rects) if (r.id.startsWith('proj:')) boxes.push({ project: r.id.slice(5), box: r });
   return boxes.some(
@@ -216,11 +239,12 @@ function projectBoxes(nodes: GridNode[], layout: GridLayout): Map<string, GridRe
     const project = nodes.find((n) => n.id === r.id)?.project;
     if (!project) continue;
     const b = boxes.get(project);
+    const head = isAlone(project) ? 0 : 1;
     const minCol = Math.min(b?.col ?? r.col, r.col);
-    const minRow = Math.min(b ? b.row + 1 : r.row, r.row);
+    const minRow = Math.min(b ? b.row + head : r.row, r.row);
     const maxCol = Math.max(b ? b.col + b.colSpan : r.col + r.colSpan, r.col + r.colSpan);
     const maxRow = Math.max(b ? b.row + b.rowSpan : r.row + r.rowSpan, r.row + r.rowSpan);
-    boxes.set(project, { col: minCol, row: minRow - 1, colSpan: maxCol - minCol, rowSpan: maxRow - minRow + 1 });
+    boxes.set(project, { col: minCol, row: minRow - head, colSpan: maxCol - minCol, rowSpan: maxRow - minRow + head });
   }
   return boxes;
 }

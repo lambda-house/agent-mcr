@@ -12,16 +12,17 @@ describe('reportPluginStatus', () => {
     vi.useFakeTimers();
     let state: RuntimePluginState = {
       dir: '/p',
-      known: new Map([['rex', { manifest: manifest('rex', '1.1.0'), digest: 'd' }], ['broken', { manifest: manifest('broken', '0.1.0'), digest: 'e' }]]),
-      loaded: new Map([['rex', { manifest: manifest('rex', '1.1.0'), digest: 'd' }]]),
+      known: new Map([['demo', { manifest: manifest('demo', '1.1.0'), digest: 'd' }], ['broken', { manifest: manifest('broken', '0.1.0'), digest: 'e' }]]),
+      loaded: new Map([['demo', { manifest: manifest('demo', '1.1.0'), digest: 'd' }]]),
       errors: new Map([['broken', 'plugin setup failed: boom']]),
+      shippedErrors: new Map(),
     };
     const listeners: (() => void)[] = [];
     const sent: ReportedPlugin[][] = [];
     let clock = 1000;
     const stop = reportPluginStatus({
       send: async (rows) => { sent.push(rows); },
-      registry: { subscribe: (fn) => { listeners.push(fn); return () => {}; }, listPlugins: () => [{ id: 'layouts', name: 'Layouts', enabled: true }, { id: 'rex', name: 'Rex', version: '1.1.0', enabled: true }] },
+      registry: { subscribe: (fn) => { listeners.push(fn); return () => {}; }, listPlugins: () => [{ id: 'layouts', name: 'Layouts', enabled: true }, { id: 'demo', name: 'Demo', version: '1.1.0', enabled: true }] },
       runtime: { subscribe: (fn) => { listeners.push(fn); return () => {}; }, getSnapshot: () => state },
       now: () => clock,
       delayMs: 10,
@@ -30,7 +31,7 @@ describe('reportPluginStatus', () => {
     await vi.advanceTimersByTimeAsync(10);
     expect(sent).toEqual([[
       { id: 'layouts', version: undefined, source: 'built-in', enabled: true, loaded: true },
-      { id: 'rex', version: '1.1.0', source: 'external', enabled: true, loaded: true },
+      { id: 'demo', version: '1.1.0', source: 'external', enabled: true, loaded: true },
       { id: 'broken', version: '0.1.0', source: 'external', enabled: false, loaded: false, error: 'plugin setup failed: boom', errorAt: 1000 },
     ]]);
 
@@ -56,6 +57,7 @@ describe('reportPluginStatus', () => {
       known: new Map([['layouts', { manifest: manifest('layouts', '9'), digest: 'x' }]]),
       loaded: new Map(),
       errors: new Map([['layouts', 'id is taken by a built-in plugin']]),
+      shippedErrors: new Map(),
     };
     const sent: ReportedPlugin[][] = [];
     let fail = true;

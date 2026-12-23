@@ -1,10 +1,11 @@
 import { useSyncExternalStore } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { pluginRegistry, type McrPlugin } from './sdk';
+import { pluginRegistry, type CrashHandler, type McrPlugin } from './sdk';
 import { isBuiltInOrRequiredPlugin } from './index';
 import { isolatedPalette } from './isolatedPalette';
 import { clearPluginState } from './pluginState';
+import { FORMER_IDS, SHIPPED_PLUGINS, type ShippedPlugin } from './shipped';
 
 export const SUPPORTED_HOST_API = '0';
 export const PLUGIN_CHANGED_EVENT = 'ui-plugin-changed';
@@ -60,6 +61,8 @@ export interface RuntimePluginState {
   known: ReadonlyMap<string, KnownRuntimePlugin>;
   loaded: ReadonlyMap<string, LoadedRuntimePlugin>;
   errors: ReadonlyMap<string, string>;
+  /** Why the app's own copy of a shipped plugin did not load, or crashed; tried again when it is switched on */
+  shippedErrors: ReadonlyMap<string, string>;
 }
 
 export interface RuntimePluginDeps {
@@ -68,9 +71,10 @@ export interface RuntimePluginDeps {
   importBlob?: (code: string, id: string) => Promise<{ plugin?: McrPlugin; default?: McrPlugin }>;
   onChanged?: (handler: (id: string) => void) => Promise<() => void>;
   onPolicy?: (handler: () => void) => Promise<() => void>;
-  onCrash?: (handler: (id: string, error: unknown) => void) => () => void;
+  onCrash?: (handler: CrashHandler) => () => void;
   registry?: Pick<typeof pluginRegistry, 'register' | 'unregister' | 'setEnabled'>;
   isReservedId?: (id: string) => boolean;
+  shipped?: readonly ShippedPlugin[];
 }
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
@@ -105,9 +109,10 @@ export class RuntimePluginManager {
   private readonly importBlob: (code: string, id: string) => Promise<{ plugin?: McrPlugin; default?: McrPlugin }>;
   private readonly onChanged: (handler: (id: string) => void) => Promise<() => void>;
   private readonly onPolicy: (handler: () => void) => Promise<() => void>;
-  private readonly onCrash: (handler: (id: string, error: unknown) => void) => () => void;
+  private readonly onCrash: (handler: CrashHandler) => () => void;
   private readonly registry: Pick<typeof pluginRegistry, 'register' | 'unregister' | 'setEnabled'>;
   private readonly isReservedId: (id: string) => boolean;
+  private readonly shipped: ReadonlyMap<string, ShippedPlugin>;
 
   private dir = '';
   private known = new Map<string, KnownRuntimePlugin>();
@@ -115,7 +120,14 @@ export class RuntimePluginManager {
   private errors = new Map<string, string>();
   /** Files that threw while they drew, and what: not run again until they change or the person asks */
   private crashes = new Map<string, { digest: string; message: string }>();
-  private snapshot: RuntimePluginState = { dir: '', known: this.known, loaded: this.loaded, errors: this.errors };
+  private shippedCode = new Map<string, Awaited<ReturnType<ShippedPlugin['load']>>>();
+  private shippedErrors = new Map<string, string>();
+  /** What stands in the registry for each shipped plugin while no copy of the person's does */
+  private offered = new Map<string, McrPlugin>();
+  /** Until it is known whether the person's own copy takes its place, no shipped plugin is loaded */
+  private looked!: () => void;
+  private readonly firstLook = new Promise<void>((resolve) => { this.looked = resolve; });
+  private snapshot: RuntimePluginState = { dir: '', known: this.known, loaded: this.loaded, errors: this.errors, shippedErrors: this.shippedErrors };
   private listeners = new Set<() => void>();
   private queues = new Map<string, Promise<void>>();
   private policyVersion = 0;
@@ -135,6 +147,7 @@ export class RuntimePluginManager {
     this.onCrash = deps.onCrash ?? pluginRegistry.onCrash;
     this.registry = deps.registry ?? pluginRegistry;
     this.isReservedId = deps.isReservedId ?? isBuiltInOrRequiredPlugin;
+    this.shipped = new Map((deps.shipped ?? SHIPPED_PLUGINS).map((plugin) => [plugin.id, plugin]));
   }
 
   subscribe = (listener: () => void): (() => void) => {
@@ -152,6 +165,7 @@ export class RuntimePluginManager {
       known: new Map(this.known),
       loaded: new Map(this.loaded),
       errors: new Map(this.errors),
+      shippedErrors: new Map(this.shippedErrors),
     };
     this.listeners.forEach((fn) => fn());
   }
@@ -176,10 +190,11 @@ export class RuntimePluginManager {
         this.failPlugin(err.id, err.message);
       }
       // What runs here but is no longer listed is read as well, and unloaded by the answer
-      const ids = new Set([...res.plugins.map((p) => p.manifest.id), ...this.known.keys(), ...this.loaded.keys()]);
-      for (const id of ids) {
-        await this.handleChanged(id);
-      }
+      const ids = [...new Set([...res.plugins.map((p) => p.manifest.id), ...this.known.keys(), ...this.loaded.keys()])];
+      // The copies of shipped plugins first: those wait for no other plugin
+      for (const id of ids.filter((id) => this.shipped.has(id))) await this.handleChanged(id);
+      this.looked();
+      for (const id of ids.filter((id) => !this.shipped.has(id))) await this.handleChanged(id);
       this.notify();
     });
     this.syncing = next;
@@ -187,17 +202,98 @@ export class RuntimePluginManager {
   }
 
   private unload(id: string): void {
-    if (!this.loaded.has(id)) return;
+    if (this.loaded.has(id)) this.takeOut(id);
+  }
+
+  /** The person's copy goes; the shipped one of its id comes back */
+  private takeOut(id: string): void {
     this.registry.unregister(id);
     this.loaded.delete(id);
+    if (!this.shipped.has(id)) return;
+    // The two may be different versions
+    clearPluginState(id);
+    this.offerShipped(id);
+  }
+
+  /** The files are gone or may not run: what they kept is forgotten, but not what the shipped copy of the id keeps */
+  private forget(id: string): void {
+    if (!this.shipped.has(id)) clearPluginState(id);
+  }
+
+  private failShipped(id: string, message: string, error: unknown): void {
+    console.error(`[plugin:${id}] ${message}`, error);
+    this.shippedErrors.set(id, message);
+    this.notify();
+  }
+
+  /**
+   * Registers the app's own copy of a shipped plugin: a switch, off until the
+   * person turns it on, and its code is imported only then. `crashed`: it
+   * just did, so it runs again only once it is switched off and on.
+   */
+  private offerShipped(id: string, crashed = false): void {
+    const shipped = this.shipped.get(id);
+    if (!shipped) return;
+    const { load, ...about } = shipped;
+    const entry: McrPlugin = {
+      ...about,
+      defaultDisabled: true,
+      setup: (api) => {
+        if (crashed) {
+          crashed = false;
+          return;
+        }
+        if (this.shippedErrors.delete(id)) this.notify();
+        const code = this.shippedCode.get(id);
+        if (code) {
+          injectPluginStyle(id, code.css);
+          try {
+            const cleanup = code.plugin.setup(api);
+            return () => {
+              try {
+                cleanup?.();
+              } finally {
+                removePluginStyle(id);
+              }
+            };
+          } catch (error) {
+            removePluginStyle(id);
+            this.failShipped(id, `plugin setup failed: ${errorText(error)}`, error);
+            throw error;
+          }
+        }
+        let wanted = true;
+        this.firstLook
+          .then(async () => {
+            if (!wanted) return;
+            this.shippedCode.set(id, await load());
+            // Runs this setup again, now with the code
+            if (wanted) this.registry.register(entry);
+          })
+          .catch((error) => {
+            if (wanted) this.failShipped(id, `failed to load: ${errorText(error)}`, error);
+          });
+        return () => {
+          wanted = false;
+        };
+      },
+    };
+    this.offered.set(id, entry);
+    this.registry.register(entry);
   }
 
   /** What a plugin drew threw: the window goes on without it, and Settings → Plugins says why */
-  private crashed(id: string, error: unknown): void {
+  private crashed(id: string, error: unknown, plugin?: McrPlugin): void {
     const digest = this.loaded.get(id)?.digest;
+    const message = `crashed while drawing: ${errorText(error)}`;
+    if (plugin && plugin === this.offered.get(id)) {
+      if (digest !== undefined) return;
+      this.offerShipped(id, true);
+      this.failShipped(id, message, error);
+      return;
+    }
     // A built-in, or unloaded since
     if (digest === undefined) return;
-    const message = `crashed while drawing: ${errorText(error)}`;
     this.crashes.set(id, { digest, message });
     this.unload(id);
     this.failPlugin(id, message, error);
@@ -268,9 +364,9 @@ export class RuntimePluginManager {
           if (!registering) {
             // Setup threw during a later enable (e.g. defaultDisabled toggled ON):
             // revert enabled persistence and take the broken plugin back.
-            this.registry.setEnabled(id, false);
-            this.registry.unregister(id);
-            this.loaded.delete(id);
+            // A shipped one stays on: the app's own copy runs instead.
+            if (!this.shipped.has(id)) this.registry.setEnabled(id, false);
+            this.takeOut(id);
           }
           this.notify();
           throw error;
@@ -299,8 +395,7 @@ export class RuntimePluginManager {
     }
 
     if (setupError !== null) {
-      this.registry.unregister(id);
-      this.loaded.delete(id);
+      this.takeOut(id);
       this.notify();
       return false;
     }
@@ -343,8 +438,11 @@ export class RuntimePluginManager {
       return;
     }
 
-    if (bundle && this.isReservedId(id)) {
-      this.failPlugin(id, `plugin id "${id}" collides with a built-in plugin`);
+    const now = FORMER_IDS.get(id);
+    if (bundle && (now || this.isReservedId(id))) {
+      this.failPlugin(id, now
+        ? `this plugin comes with Agent MCR now, as "${now}", so this copy never runs; delete the folder ${id} in ${this.dir}`
+        : `plugin id "${id}" collides with a built-in plugin`);
       this.notify();
       return;
     }
@@ -353,7 +451,7 @@ export class RuntimePluginManager {
     if (!bundle) {
       this.unload(id);
       this.known.delete(id);
-      if (!this.isReservedId(id)) clearPluginState(id);
+      if (!this.isReservedId(id)) this.forget(id);
       this.errors.delete(id);
       this.notify();
       return;
@@ -366,7 +464,7 @@ export class RuntimePluginManager {
       // Not approved as it is now. The version that runs stays only while it is the approved one, or
       // while builds of a trusted source follow each other: the approval may be one build ahead of this window
       if (approvedDigest === undefined || (!bundle.trusted && this.loaded.get(id)?.digest !== approvedDigest)) this.unload(id);
-      if (approvedDigest === undefined) clearPluginState(id);
+      if (approvedDigest === undefined) this.forget(id);
       this.errors.delete(id);
       this.notify();
       return;
@@ -396,9 +494,11 @@ export class RuntimePluginManager {
 
   start(): Promise<void> {
     if (this.startPromise) return this.startPromise;
+    // At once: they are the app's own, whatever the folder and the feature say
+    for (const id of this.shipped.keys()) if (!this.loaded.has(id)) this.offerShipped(id);
     this.startPromise = (async () => {
       // Listening first: what changes during the load is read after it
-      this.unlisten.push(this.onCrash((id, error) => this.crashed(id, error)));
+      this.unlisten.push(this.onCrash((id, error, plugin) => this.crashed(id, error, plugin)));
       this.unlisten.push(await this.onChanged((id) => void this.handleChanged(id)));
       this.unlisten.push(await this.onPolicy(() => {
         this.policyVersion++;
@@ -409,6 +509,7 @@ export class RuntimePluginManager {
       console.error('[runtime-plugin] failed to start runtime plugin loader', error);
       this.stopListening();
       this.startPromise = null;
+      this.looked();
     });
     return this.startPromise;
   }
@@ -425,6 +526,8 @@ export class RuntimePluginManager {
       removePluginStyle(id);
       clearPluginState(id);
     }
+    for (const id of this.shipped.keys()) this.registry.unregister(id);
+    this.shippedErrors.clear();
     this.loaded.clear();
     this.known.clear();
     this.errors.clear();

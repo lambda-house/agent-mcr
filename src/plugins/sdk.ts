@@ -3,6 +3,7 @@ import { createElement } from 'react';
 import { Puzzle } from 'lucide-react';
 import { PluginRegistry, useSurfaceShown, type LayoutNode, type PaletteProvider, type PluginApi as WorkbenchPluginApi, type WorkbenchView, type WorkbenchWindowTool } from '@lambda-house/workbench';
 import { SESSIONS_VIEWS } from '../sessionsView';
+import { carryOver } from './carryOver';
 import { appDrawn, Contained } from './contain';
 import type { LayoutPreset, PaneItem } from '../utils/paneLayout';
 import type { HarnessStatus, Hosted, Resumable } from '../utils/harness';
@@ -296,13 +297,16 @@ function mcrApi(api: WorkbenchPluginApi, onCrash: (error: unknown) => void): Plu
   };
 }
 
+/** `plugin`: the one registered then, for another may have its id since */
+export type CrashHandler = (pluginId: string, error: unknown, plugin: McrPlugin) => void;
+
 /** The registry under the names Agent MCR's code reads it by. Which plugins are off stays under agent-mcr:* in localStorage. */
 class McrPluginRegistry {
   readonly workbench = new PluginRegistry(typeof localStorage === 'undefined' ? null : localStorage, 'agent-mcr');
-  private crashHandlers = new Set<(pluginId: string, error: unknown) => void>();
+  private crashHandlers = new Set<CrashHandler>();
 
   /** Something a plugin drew threw. It is no longer drawn, whoever listens. */
-  onCrash = (handler: (pluginId: string, error: unknown) => void): (() => void) => {
+  onCrash = (handler: CrashHandler): (() => void) => {
     this.crashHandlers.add(handler);
     return () => { this.crashHandlers.delete(handler); };
   };
@@ -310,7 +314,7 @@ class McrPluginRegistry {
   subscribe = (fn: () => void): (() => void) => this.workbench.subscribe(fn);
 
   register(plugin: McrPlugin): void {
-    this.workbench.register({ ...plugin, setup: api => plugin.setup(mcrApi(api, error => this.crashHandlers.forEach(fn => fn(plugin.id, error)))) });
+    this.workbench.register({ ...plugin, setup: api => plugin.setup(mcrApi(api, error => this.crashHandlers.forEach(fn => fn(plugin.id, error, plugin)))) });
   }
 
   unregister(pluginId: string): void { this.workbench.unregister(pluginId); }
@@ -335,6 +339,7 @@ class McrPluginRegistry {
   emitEvent<E extends PluginEventName>(event: E, payload: PluginEventMap[E]): void { this.workbench.emitEvent(event, payload); }
 }
 
+if (typeof localStorage !== 'undefined') carryOver(localStorage);
 export const pluginRegistry = new McrPluginRegistry();
 
 export function createPlugin(plugin: McrPlugin): McrPlugin {

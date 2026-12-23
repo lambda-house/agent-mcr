@@ -1,27 +1,17 @@
 import type { ReactNode } from 'react';
 import {
-  Cable,
-  Check,
   Coins,
   Flame,
-  FolderLock,
-  FolderPen,
   GitBranch,
   Hourglass,
-  Network,
   RefreshCw,
-  ShieldAlert,
-  ShieldCheck,
-  ShieldQuestion,
   Terminal,
   Timer,
-  UserRound,
   Users,
-  type LucideIcon,
 } from 'lucide-react';
 import { formatAge } from '@lambda-house/ui';
 import { cacheState, compact, contextWindow, type Session } from '@lambda-house/journal';
-import { AgentMark, STATE_LABEL, hostedState, runningFor, subagentActive, type Hosted } from '@agent-mcr/host';
+import { STATE_LABEL, hostedState, runningFor, subagentActive, type Hosted } from '@agent-mcr/host';
 
 type HostedShell = NonNullable<Hosted['shells']>[number];
 type HostedSubagent = NonNullable<Hosted['subagents']>[number];
@@ -91,10 +81,6 @@ export function noticeText(h: Hosted): string {
   const mark = h.harness?.attention;
   return mark && !asksOperator(h) && !h.exit ? mark.text : '';
 }
-
-/** Rows that are dimmed: idle or ended, unless something asks for the person. */
-export const rowIdle = (h: Hosted): boolean =>
-  !asksOperator(h) && (hostedState(h) === 'idle' || !!h.exit) && !(!h.exit && h.shells?.length);
 
 /** Alive, quiet or suspended shell command state. */
 export function shellHealth(sh: HostedShell, now: number): 'active' | 'quiet' | 'stopped' {
@@ -176,7 +162,7 @@ export function RunningLists({ hosted, label, limit, now }: { hosted: Hosted; la
             );
           })}
           {moreShells.length > 0 && (
-            <li className="rex-more" title={moreShells.map((sh) => sh.command).join('\n')}>
+            <li className="sg-more" title={moreShells.map((sh) => sh.command).join('\n')}>
               +{moreShells.length} more: {shellStates(moreShells, now)}
             </li>
           )}
@@ -210,7 +196,7 @@ export function RunningLists({ hosted, label, limit, now }: { hosted: Hosted; la
             );
           })}
           {moreSubs.length > 0 && (
-            <li className="rex-more" title={moreSubs.map((a) => a.description || a.id.slice(0, 8)).join('\n')}>
+            <li className="sg-more" title={moreSubs.map((a) => a.description || a.id.slice(0, 8)).join('\n')}>
               +{moreSubs.length} more: {subStates(moreSubs, now)}
             </li>
           )}
@@ -228,13 +214,13 @@ export function RunningCounts({ hosted, now }: { hosted: Hosted; now: number }) 
   return (
     <>
       {shells.length > 0 && (
-        <span className="rex-figure" role="img" aria-label={shellWords} title={`${shellWords}\n${shells.map((sh) => sh.command).join('\n')}`}>
+        <span className="sg-figure" role="img" aria-label={shellWords} title={`${shellWords}\n${shells.map((sh) => sh.command).join('\n')}`}>
           <Terminal size={10} aria-hidden="true" />
           {shells.length}
         </span>
       )}
       {subs.length > 0 && (
-        <span className="rex-figure" role="img" aria-label={subWords} title={`${subWords}\n${subs.map((a) => a.description || a.id.slice(0, 8)).join('\n')}`}>
+        <span className="sg-figure" role="img" aria-label={subWords} title={`${subWords}\n${subs.map((a) => a.description || a.id.slice(0, 8)).join('\n')}`}>
           <Users size={10} aria-hidden="true" />
           {subs.length}
         </span>
@@ -488,28 +474,28 @@ export function sessionMetrics(h: Hosted, s: Session | undefined, now: number): 
 /** The grid card's strip: context on one line, time, cost, cache and compactions on the next, model and tokens at its end. */
 export function CardMetrics({ m }: { m: SessionMetrics }) {
   return (
-    <span className="rex-metrics" title={m.tooltip || undefined}>
+    <span className="sg-metrics" title={m.tooltip || undefined}>
       {m.used !== null && (
-        <span className="rex-metrics-context">
-          <span className="rex-metrics-label">Context</span>
-          <span className={`rex-metrics-bar${m.pct !== null && m.pct >= 80 ? ' high' : ''}`}>
+        <span className="sg-metrics-context">
+          <span className="sg-metrics-label">Context</span>
+          <span className={`sg-metrics-bar${m.pct !== null && m.pct >= 80 ? ' high' : ''}`}>
             <span style={{ width: `${m.pct ?? 0}%` }} />
           </span>
-          <span className={`rex-metrics-value${m.pct !== null && m.pct >= 80 ? ' high' : ''}`}>
+          <span className={`sg-metrics-value${m.pct !== null && m.pct >= 80 ? ' high' : ''}`}>
             {compact(m.used)}
             {m.limit ? ` / ${compact(m.limit)}` : ''}
             {m.pct !== null ? ` · ${m.pct}%` : ''}
           </span>
         </span>
       )}
-      <span className="rex-metrics-figures">
+      <span className="sg-metrics-figures">
         <Figure icon={<Timer size={10} />} value={m.time} title="Running for" />
         {m.cost !== null && <Figure icon={<Coins size={10} />} value={`$${m.cost.toFixed(2)}`} title="Estimated cost" />}
         {m.cache && <Figure icon={<Flame size={10} />} value={m.cache.text} tone={m.cache.warm ? 'ember' : 'faint'} title="Prompt cache" />}
         {m.compactions > 0 && <Figure icon={<RefreshCw size={10} />} value={String(m.compactions)} title="Compactions" />}
-        <span className="rex-metrics-spacer" />
+        <span className="sg-metrics-spacer" />
         {(m.model || m.tokensIn !== null) && (
-          <span className="rex-metrics-model">
+          <span className="sg-metrics-model">
             {[m.model, m.tokensIn !== null ? `${compact(m.tokensIn)} in` : '', m.tokensOut !== null ? `${compact(m.tokensOut)} out` : '']
               .filter(Boolean)
               .join(' · ')}
@@ -524,19 +510,19 @@ export function CardMetrics({ m }: { m: SessionMetrics }) {
 export function ShortFigures({ m, branch }: { m: SessionMetrics; branch?: string }) {
   const high = m.pct !== null && m.pct >= 80;
   return (
-    <span className="rex-short-figures" title={m.tooltip || undefined}>
+    <span className="sg-short-figures" title={m.tooltip || undefined}>
       {m.pct !== null && (
-        <span className="rex-short-context" title="Context">
-          <span className={`rex-metrics-bar${high ? ' high' : ''}`}>
+        <span className="sg-short-context" title="Context">
+          <span className={`sg-metrics-bar${high ? ' high' : ''}`}>
             <span style={{ width: `${m.pct}%` }} />
           </span>
-          <span className={`rex-metrics-value${high ? ' high' : ''}`}>{m.pct}%</span>
+          <span className={`sg-metrics-value${high ? ' high' : ''}`}>{m.pct}%</span>
         </span>
       )}
       {m.cost !== null && <Figure icon={<Coins size={10} />} value={`$${m.cost.toFixed(2)}`} title="Estimated cost" />}
       <Figure icon={<Timer size={10} />} value={m.time} title="Running for" />
       {branch && (
-        <span className="rex-short-branch" title={`Worktree / branch: ${branch}`}>
+        <span className="sg-short-branch" title={`Worktree / branch: ${branch}`}>
           <GitBranch size={10} aria-hidden="true" />
           {branch}
         </span>
@@ -547,7 +533,7 @@ export function ShortFigures({ m, branch }: { m: SessionMetrics; branch?: string
 
 function Figure({ icon, value, title, tone }: { icon: ReactNode; value: string; title: string; tone?: 'ember' | 'faint' }) {
   return (
-    <span className={`rex-figure${tone ? ` ${tone}` : ''}`} title={title}>
+    <span className={`sg-figure${tone ? ` ${tone}` : ''}`} title={title}>
       {icon}
       {value}
     </span>
@@ -559,25 +545,25 @@ export function HeaderFigures({ m }: { m: SessionMetrics }) {
   const parts: ReactNode[] = [];
   if (m.used !== null) {
     parts.push(
-      <span key="ctx" className="rex-chip-part ctx">
-        <span className="rex-chip-label">ctx</span>
-        <span className={`rex-chip-bar${m.pct !== null && m.pct >= 80 ? ' high' : ''}`}>
+      <span key="ctx" className="sg-chip-part ctx">
+        <span className="sg-chip-label">ctx</span>
+        <span className={`sg-chip-bar${m.pct !== null && m.pct >= 80 ? ' high' : ''}`}>
           <span style={{ width: `${m.pct ?? 0}%` }} />
         </span>
         <strong>{compact(m.used)}</strong>
-        {m.limit ? <span className="rex-chip-faint">/ {compact(m.limit)}</span> : null}
+        {m.limit ? <span className="sg-chip-faint">/ {compact(m.limit)}</span> : null}
       </span>,
     );
   }
   parts.push(
-    <span key="time" className="rex-chip-part time" title="Running for">
+    <span key="time" className="sg-chip-part time" title="Running for">
       <Timer size={11} />
       <strong>{m.time}</strong>
     </span>,
   );
   if (m.cost !== null) {
     parts.push(
-      <span key="cost" className="rex-chip-part cost" title="Estimated cost">
+      <span key="cost" className="sg-chip-part cost" title="Estimated cost">
         <Coins size={11} />
         <strong>${m.cost.toFixed(2)}</strong>
       </span>,
@@ -585,16 +571,16 @@ export function HeaderFigures({ m }: { m: SessionMetrics }) {
   }
   if (m.cache) {
     parts.push(
-      <span key="cache" className={`rex-chip-part cache${m.cache.warm ? ' ember' : ''}`} title="Prompt cache">
+      <span key="cache" className={`sg-chip-part cache${m.cache.warm ? ' ember' : ''}`} title="Prompt cache">
         <Flame size={11} />
         <strong>{m.cache.text}</strong>
-        {m.cache.warm && <span className="rex-chip-faint">cache</span>}
+        {m.cache.warm && <span className="sg-chip-faint">cache</span>}
       </span>,
     );
   }
   if (m.compactions > 0) {
     parts.push(
-      <span key="compact" className="rex-chip-part compactions" title="Compactions">
+      <span key="compact" className="sg-chip-part compactions" title="Compactions">
         <RefreshCw size={11} />
         <strong>{m.compactions}</strong>
       </span>,
@@ -604,46 +590,8 @@ export function HeaderFigures({ m }: { m: SessionMetrics }) {
     .filter(Boolean)
     .join('\n');
   return (
-    <span className="rex-chip" title={tip || undefined}>
+    <span className="sg-chip" title={tip || undefined}>
       {parts}
-    </span>
-  );
-}
-
-const LAUNCH_ACCESS = new Map<string, [LucideIcon, string]>([
-  ['workspace-write', [FolderPen, 'Workspace write access']],
-  ['read-only', [FolderLock, 'Read-only access']],
-  ['unix sockets', [Cable, 'Unix sockets enabled']],
-  ['ports', [Network, 'Listening on TCP ports enabled at launch']],
-]);
-
-/** The launch permissions badge, as `LaunchPermissions` draws it in a Live row's meter column. */
-export function LaunchPermissionsBadge({ mode }: { mode: string }) {
-  const full = `Permissions at launch · ${mode}`;
-  const [rights, review] = mode.split(' (', 1)[0].split(' · ');
-  const icons: [LucideIcon, string][] = rights
-    .split(' + ')
-    .map((part) => LAUNCH_ACCESS.get(part) ?? [ShieldQuestion, part]);
-  if (review === 'automatic approval review') icons.push([ShieldCheck, 'Automatic approval review']);
-  else if (review === 'operator review requested') icons.push([UserRound, 'Operator review requested']);
-  else if (review) icons.push([ShieldQuestion, review]);
-  const routine = mode.endsWith(
-    ", implementers always ask the operator). Codex's managed policy can override this",
-  );
-  if (
-    (review === 'operator review requested' && !routine) ||
-    mode.includes('unix sockets refused:') ||
-    mode.includes('auto-mode roots not used:')
-  ) {
-    icons.push([ShieldAlert, 'Launch restriction']);
-  }
-  return (
-    <span className="hs-permissions" role="img" aria-label={full} title={full}>
-      {icons.map(([Icon, hint], i) => (
-        <span key={i} className={Icon === ShieldAlert ? 'warning' : undefined} title={`${hint}\n${full}`}>
-          <Icon size={13} aria-hidden="true" />
-        </span>
-      ))}
     </span>
   );
 }
@@ -652,48 +600,15 @@ export function LaunchPermissionsBadge({ mode }: { mode: string }) {
  * Mirrors `HostedRow` (`src/components/SessionRow.tsx`) using only exports available
  * in `@agent-mcr/host` v0, so updated plugin bundles run in the installed app without a host rebuild.
  */
-export function RexHostedRow({
-  hosted: h,
-  label,
-  tooltip = label,
-  session,
-  summary,
-  before,
-  after,
-  under,
-}: {
-  hosted: Hosted;
-  label: string;
-  tooltip?: string;
-  session?: Session;
-  summary?: { lead: string; text: string; full: string } | null;
-  before?: ReactNode;
-  after?: ReactNode;
-  under?: ReactNode;
-}) {
+export function GridHostedRow({ hosted: h, under }: { hosted: Hosted; under?: ReactNode }) {
   const now = Date.now();
-  const state = hostedState(h);
-  const mark = stateMark(h, now);
   const detail = hostedDetail(h);
   const refs = h.harness?.refs ?? [];
   const hint = programHint(h, now);
-  // Codex is the agent the host puts behind a sandbox launch guard; its row carries the permissions badge.
-  const profile = h.harness?.profile || h.meta.profile || '';
-  const mode = !h.exit && profile === 'codex' ? h.harness?.effectiveMode : undefined;
   return (
     <>
       <span className="hs-item-text">
-        <strong title={tooltip}>
-          {before}
-          <AgentMark profile={h.harness?.profile || h.meta.profile || ''} /> {label}
-          {after}
-        </strong>
         {under}
-        {mode && (
-          <small className="hs-permission-detail" aria-hidden="true">
-            Permissions at launch · {mode}
-          </small>
-        )}
         {detail && <small>{detail}</small>}
         {asksOperator(h) && h.harness?.attention && <small className="hs-needs">{h.harness.attention.text}</small>}
         {noticeText(h) && <small className="hs-notice">{noticeText(h)}</small>}
@@ -719,11 +634,6 @@ export function RexHostedRow({
             on {refs.join(', ')}
           </small>
         )}
-        {summary?.text && (
-          <small className="hs-status" title={summary.full || undefined}>
-            {summary.text}
-          </small>
-        )}
         {hint && (
           <small className={`hs-program${hint.disagrees ? ' disagrees' : ''}`} title={hint.full}>
             <span className="hs-program-lead">{hint.lead}</span>
@@ -743,18 +653,6 @@ export function RexHostedRow({
             <span className="hs-program-text">{hint.text}</span>
           </small>
         )}
-      </span>
-      <span className="hs-meters">
-        <span className={`hs-state ${mark.kind}`}>
-          {mark.kind === 'done' ? (
-            <Check size={10} strokeWidth={3} aria-label={STATE_LABEL[state]} />
-          ) : (
-            <span className={`hs-dot ${state}`} aria-label={STATE_LABEL[state]} />
-          )}
-          <span className="hs-state-text">{mark.label}</span>
-        </span>
-        {session && <SessionFigures session={session} cache={!h.exit} />}
-        {mode && <LaunchPermissionsBadge mode={mode} />}
       </span>
     </>
   );

@@ -36,6 +36,7 @@ const LIMITS: Record<string, number> = {
   'sequence-numbers.md': 13_568,
   'session-analysis.md': 3_840,
   'sessions-workspace.md': 9_472,
+  'shipped-plugins.md': 1_792,
   'slack.md': 2_560,
   'supervisors.md': 12_544,
   'terminal-font.md': 2_816,

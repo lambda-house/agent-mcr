@@ -506,7 +506,7 @@ pub fn for_agents(config_dir: &Path, now_ms: u64, links: &[LinkSnapshot]) -> Val
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         .unwrap_or(Value::Null);
     let page: Vec<Value> = status["plugins"].as_array().into_iter().flatten().filter_map(reported).collect();
-    // A built-in with the same id is another plugin: the runtime refuses the external one
+    // A built-in with the same id is another plugin: the page refuses the external one, or runs its own until this one is approved (MCR-686)
     let in_page = |id: &str| page.iter().find(|p| p["id"] == id && p["source"] == "external");
     // Where the service builds it from; null: nobody linked a source
     let link = |id: &str| {
@@ -1184,7 +1184,7 @@ mod tests {
 
     #[test]
     fn validates_plugin_ids_strictly() {
-        assert!(is_valid_plugin_id("rex-mode"));
+        assert!(is_valid_plugin_id("spatial-grid"));
         assert!(is_valid_plugin_id("my_plugin_2"));
         assert!(is_valid_plugin_id("0abc"));
 
@@ -1603,6 +1603,27 @@ mod tests {
     }
 
     #[test]
+    fn a_link_at_a_new_id_has_nothing_of_the_trust_and_approval_of_the_old_one() {
+        // As rex-mode became spatial-grid (MCR-686): the same source, also when only the links file is edited
+        let (tmp, root) = config_with_alpha();
+        let dir = tmp.path();
+        let old = link_alpha(dir);
+        approve(dir, "alpha", |_| true).unwrap();
+        trust(dir, "alpha", |_| true).unwrap();
+        let moved = PluginLink { id: "beta".into(), ..old };
+        PluginLinksFile { links: vec![moved.clone()] }.save(dir).unwrap();
+        assert!(!trusted_links(dir).contains(&moved));
+
+        let built = TempDir::new().unwrap();
+        write_plugin(built.path(), "beta", &valid_manifest("beta", true), Some("export {}"), None);
+        publish_trusted(dir, &moved, built.path()).unwrap();
+        assert!(root.join("beta/index.js").exists());
+        assert_eq!(read_for_page(dir, "beta").unwrap().unwrap().code, None);
+        keep_trust_of(dir, &lock_approvals(dir).unwrap(), &[moved]).unwrap();
+        assert!(trusted_links(dir).is_empty());
+    }
+
+    #[test]
     fn a_command_cannot_hide_its_end_in_the_question() {
         let link = PluginLink { id: "a".into(), source_dir: "/s".into(), build_command: "make \u{202e}x\u{200b} && y  z".into(), build_cwd: "/".into() };
         assert!(trust_question(&link).contains("Command: make \\u{202e}x\\u{200b} && y  z\n"), "{}", trust_question(&link));
@@ -1852,27 +1873,27 @@ mod tests {
         let raw = Path::new("/tmp/plugins");
 
         assert_eq!(
-            extract_changed_plugin_id(canon, raw, Path::new("/private/tmp/plugins/rex-mode/index.js")),
-            Some("rex-mode".to_string())
+            extract_changed_plugin_id(canon, raw, Path::new("/private/tmp/plugins/spatial-grid/index.js")),
+            Some("spatial-grid".to_string())
         );
         assert_eq!(
-            extract_changed_plugin_id(canon, raw, Path::new("/tmp/plugins/rex-mode/style.css")),
-            Some("rex-mode".to_string())
+            extract_changed_plugin_id(canon, raw, Path::new("/tmp/plugins/spatial-grid/style.css")),
+            Some("spatial-grid".to_string())
         );
         assert_eq!(
-            extract_changed_plugin_id(canon, raw, Path::new("/tmp/plugins/rex-mode/manifest.json")),
-            Some("rex-mode".to_string())
+            extract_changed_plugin_id(canon, raw, Path::new("/tmp/plugins/spatial-grid/manifest.json")),
+            Some("spatial-grid".to_string())
         );
         assert_eq!(
-            extract_changed_plugin_id(canon, raw, Path::new("/tmp/plugins/rex-mode")),
-            Some("rex-mode".to_string())
+            extract_changed_plugin_id(canon, raw, Path::new("/tmp/plugins/spatial-grid")),
+            Some("spatial-grid".to_string())
         );
         assert_eq!(
-            extract_changed_plugin_id(canon, raw, Path::new("/tmp/plugins/rex-mode/.index.js.tmp")),
+            extract_changed_plugin_id(canon, raw, Path::new("/tmp/plugins/spatial-grid/.index.js.tmp")),
             None
         );
         assert_eq!(
-            extract_changed_plugin_id(canon, raw, Path::new("/tmp/plugins/rex-mode/notes.txt")),
+            extract_changed_plugin_id(canon, raw, Path::new("/tmp/plugins/spatial-grid/notes.txt")),
             None
         );
         assert_eq!(
@@ -1880,11 +1901,11 @@ mod tests {
             None
         );
         assert_eq!(
-            extract_changed_plugin_id(canon, raw, Path::new("/tmp/plugins/rex-mode/sub/foo.txt")),
+            extract_changed_plugin_id(canon, raw, Path::new("/tmp/plugins/spatial-grid/sub/foo.txt")),
             None
         );
         assert_eq!(
-            extract_changed_plugin_id(canon, raw, Path::new("/tmp/plugins/rex-mode/sub/index.js")),
+            extract_changed_plugin_id(canon, raw, Path::new("/tmp/plugins/spatial-grid/sub/index.js")),
             None
         );
     }
@@ -1920,7 +1941,7 @@ mod tests {
             // pending ids between pushes if the scheduler pauses the test.
             |deb| {
                 for _ in 0..5 {
-                    deb.push("rex-mode".to_string());
+                    deb.push("spatial-grid".to_string());
                 }
             },
         );
@@ -1928,7 +1949,7 @@ mod tests {
         let first = rx.recv_timeout(Duration::from_secs(5));
         debouncer.stop();
         handle.join().unwrap();
-        assert_eq!(first.unwrap(), "rex-mode");
+        assert_eq!(first.unwrap(), "spatial-grid");
         assert!(rx.try_recv().is_err(), "one burst must emit only once");
     }
 

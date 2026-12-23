@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import React, { useCallback, useContext, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Folder, Search } from 'lucide-react';
 import {
   Command,
@@ -24,6 +24,7 @@ import {
   focusPan,
   gridToPx,
   hasCollision,
+  headerRects,
   packRects,
   rectsOverlap,
   routeEdges,
@@ -45,6 +46,7 @@ import {
   fitRows,
   settleRows,
   framesClash,
+  isAlone,
   isCompact,
   makeRoom,
   moveItems,
@@ -78,13 +80,14 @@ import {
   type FlyingMessage,
   type GridSession,
 } from './gridParts';
+import { Results } from './result';
 
 export type { GridSession } from './gridParts';
 
-const PLUGIN_ID = 'rex-mode';
+const PLUGIN_ID = 'spatial-grid';
 const HOVER_REST_MS = 120;
-const LAYOUT_KEY = 'rex-mode.grid-layout';
-const PAN_KEY = 'rex-mode.grid-pan';
+const LAYOUT_KEY = 'spatial-grid.grid-layout';
+const PAN_KEY = 'spatial-grid.grid-pan';
 
 function readStored(key: string): string | null {
   try {
@@ -196,36 +199,48 @@ export interface SpatialGridProps {
   onOpen: (id: string) => void;
   /** + Agent on a group: start a new agent in that project */
   onNewAgent?: (project: string) => void;
+  /** Cards on their way out: closed, and about to leave the grid */
+  leaving?: ReadonlySet<string>;
+  /** Sessions off the grid while their close can be undone: each keeps its place */
+  held?: GridNode[];
+  onCloseSession?: (id: string) => void;
+  /** The person opened a session's result here */
+  onSeen?: (id: string) => void;
 }
+
+const NONE: ReadonlySet<string> = new Set();
+const NOBODY: GridNode[] = [];
 
 /**
  * Agents as cards on a grid, grouped in project frames, with links between supervisors and their
  * executors and between sessions that talk, and what passes between them drawn along those links.
  */
-export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGridProps) {
+export default function SpatialGrid({ sessions, onOpen, onNewAgent, leaving = NONE, held = NOBODY, onCloseSession, onSeen }: SpatialGridProps) {
   const reducedMotion = useReducedMotion();
   const rootRef = useRef<HTMLDivElement>(null);
-  const patternId = `rex-grid-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
+  const patternId = `sg-grid-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
 
   // Places, sizes, collapsed projects and the pan outlive a hot swap (host state) and a restart of
   // the app (local storage)
   const [stored, setStored] = usePluginState<GridLayout>(PLUGIN_ID, 'gridLayout', () => parseLayout(readStored(LAYOUT_KEY)) ?? emptyLayout());
   const nodes = useMemo<GridNode[]>(() => sessions.map((s) => ({ id: s.hosted.id, project: s.project })), [sessions]);
+  // With the held ones: a new card takes no place that an undo gives back
+  const placed = useMemo(() => [...nodes, ...held], [nodes, held]);
   const layout = useMemo(
     () =>
       placeNewCards(
         carryLayout(stored, sessions.map((s) => ({ id: s.hosted.id, former: s.hosted.harness?.formerIds }))),
-        nodes,
+        placed,
       ),
-    [stored, sessions, nodes],
+    [stored, sessions, placed],
   );
   useEffect(() => {
     if (layout !== stored) setStored(layout);
   }, [layout, stored, setStored]);
   useEffect(() => {
     // Nothing is written before the first list of sessions: an empty grid would drop every card
-    if (nodes.length) writeStored(LAYOUT_KEY, JSON.stringify(savedLayout(layout, nodes.map((n) => n.id))));
-  }, [layout, nodes]);
+    if (placed.length) writeStored(LAYOUT_KEY, JSON.stringify(savedLayout(layout, placed.map((n) => n.id))));
+  }, [layout, placed]);
 
   const [view, setView] = useState({ w: 800, h: 500 });
   // Pan, like the layout, lives in the host so a hot swap keeps it
@@ -338,7 +353,15 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
     const el = rootRef.current;
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
-      if ((e.target as Element | null)?.closest?.('.rex-grid-command, .rex-peek')) return;
+      const target = e.target as Element | null;
+      if (target?.closest?.('.sg-grid-command')) return;
+      // Over the result the wheel is its text's, never the grid's. Nothing else there takes it: no pinch
+      // or Cmd+wheel zooms the page, and over the header nothing moves. At an end of the text it stops
+      // there (spatial-grid.css)
+      if (target?.closest?.('.sg-peek')) {
+        if (e.ctrlKey || e.metaKey || !target.closest('.sg-peek-body')) e.preventDefault();
+        return;
+      }
       e.preventDefault();
       cancelAnimationFrame(panAnim.current);
       const unit = e.deltaMode === 1 ? 16 : 1;
@@ -505,7 +528,17 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
     }
     return out;
   }, [links, visual]);
-  const routes = useMemo(() => routeEdges(edges, rects, obstacles), [edges, rects, obstacles]);
+  // The groups' names and Collapse buttons: no line runs over them
+  const headers = useMemo(
+    () =>
+      [...projects].flatMap(([id, p]) => {
+        if (collapsed.has(id) || isAlone(id)) return [];
+        const box = unionPx(p.members.flatMap((m) => (rects[m.hosted.id] ? [rects[m.hosted.id]] : [])));
+        return box ? headerRects(box, p.name) : [];
+      }),
+    [projects, collapsed, rects],
+  );
+  const routes = useMemo(() => routeEdges(edges, rects, obstacles, headers), [edges, rects, obstacles, headers]);
 
   const flying = useMemo(
     () =>
@@ -516,7 +549,7 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
           const to = visual(m.to);
           if (!from || !to || from === to) return { ...m, route: null, pill: null };
           const own = edges.find((e) => e.from === from && e.to === to);
-          const route = (own && routes[own.id]) || routeEdges([{ id: m.id, from, to }], rects, obstacles)[m.id] || null;
+          const route = (own && routes[own.id]) || routeEdges([{ id: m.id, from, to }], rects, obstacles, headers)[m.id] || null;
           // A short link between neighbours runs in an 18px gutter: its label goes in the gap above the receiver instead
           const target = rects[to];
           const pill =
@@ -555,7 +588,7 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
   const executors = useMemo(() => {
     const counts = new Map<string, number>();
     for (const h of hostedList) {
-      const sup = h.harness?.supervisor;
+      const sup = h.exit ? '' : h.harness?.supervisor;
       if (sup) counts.set(sup, (counts.get(sup) ?? 0) + 1);
     }
     return counts;
@@ -588,7 +621,7 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
     const [first] = ids;
     if (ids.size === 1 && first?.startsWith('proj:')) return first.slice(5);
     const project = first ? live.current.byId.get(first)?.project : undefined;
-    if (!project) return null;
+    if (!project || isAlone(project)) return null;
     const members = live.current.nodes.filter((n) => n.project === project).map((n) => n.id);
     return members.length === ids.size && members.every((id) => ids.has(id)) ? project : null;
   };
@@ -756,8 +789,9 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [heights, nodes, byId]);
 
-  const pack = (mode: 'compact' | 'expand' | 'arrange') => {
-    const { layout: l, obstacles: obs, selected: sel } = live.current;
+  const pack = (mode: 'compact' | 'expand' | 'arrange', ids?: ReadonlySet<string>) => {
+    const { layout: l, obstacles: obs, selected } = live.current;
+    const sel = ids ?? selected;
     const chosen = obs.filter((o) => sel.has(o.id) && l.cards[o.id]).sort((a, b) => a.row - b.row || a.col - b.col);
     if (!chosen.length) return;
     const sizeOf = (o: Obstacle) => {
@@ -833,12 +867,11 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
   };
 
   const waiting = sessions.filter((s) => asksOperator(s.hosted));
-
   /* ---- background: marquee selection or panning ---- */
 
   const onRootPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     const target = e.target as Element;
-    if (target.closest('.rex-grid-card, .rex-grid-tile, .rex-grid-frame, .rex-grid-selbar, .rex-grid-selection, .rex-grid-command')) return;
+    if (target.closest('.sg-grid-card, .sg-grid-tile, .sg-grid-frame, .sg-grid-selbar, .sg-grid-selection, .sg-grid-command')) return;
     rootRef.current?.focus({ preventScroll: true });
     if (commandOpen) setCommandOpen(false);
     setPeek(null);
@@ -909,18 +942,38 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
   // An agent's result in full, opened by the button at the end of its card's result; it stays until
   // closed (its X, Esc, the button again, or a press on the grid)
   const [peek, setPeek] = useState<{ id: string } | null>(null);
-  const onPeek = useCallback((id: string) => setPeek((cur) => (cur?.id === id ? null : { id })), []);
+  const results = useContext(Results);
+  /** Closing the result gives the focus back to the button that opened it */
+  const closePeek = () => {
+    if (peek) rootRef.current?.querySelector<HTMLElement>(`[data-session-id="${CSS.escape(peek.id)}"] .sg-peek-btn`)?.focus({ preventScroll: true });
+    setPeek(null);
+  };
+  // Opening it gives its text the focus. Not on a redraw of the same one, as after a drag of the grid
+  useEffect(() => {
+    if (peek) rootRef.current?.querySelector<HTMLElement>('.sg-peek-body')?.focus({ preventScroll: true });
+  }, [peek]);
+  const onPeek = useCallback(
+    (id: string) => {
+      onSeen?.(id);
+      setPeek((cur) => (cur?.id === id ? null : { id }));
+    },
+    [onSeen],
+  );
   // Nothing to show any more (it started working or asking, or went away): the card goes
   useEffect(() => {
-    if (peek && (!byId.get(peek.id) || !peekText(byId.get(peek.id)!.hosted, Date.now()))) setPeek(null);
-  }, [peek, byId]);
+    if (peek && (!byId.get(peek.id) || !(results[peek.id] || peekText(byId.get(peek.id)!.hosted, Date.now())))) setPeek(null);
+  }, [peek, byId, results]);
 
   const onKeyDown = (e: React.KeyboardEvent) => {
-    if ((e.target as Element).closest('input, textarea, button')) return;
+    // Before the rule for buttons: the focus is on one of the result's, or on the one that opened it
     if (e.key === 'Escape' && peek) {
       e.stopPropagation();
-      setPeek(null);
-    } else if (e.key === 'Escape') {
+      closePeek();
+      return;
+    }
+    // The keys of the result's text scroll it (arrows, Space, Home), not the grid
+    if ((e.target as Element).closest('input, textarea, button, .sg-peek')) return;
+    if (e.key === 'Escape') {
       if (selected.size || selectedProject) {
         e.stopPropagation();
         setSelected(new Set());
@@ -955,7 +1008,7 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
   /* ---- render ---- */
 
   const frames = [...projects].flatMap(([id, p]) => {
-    if (collapsed.has(id)) return [];
+    if (collapsed.has(id) || isAlone(id)) return [];
     const rect = unionPx(p.members.flatMap((m) => (rects[m.hosted.id] ? [rects[m.hosted.id]] : [])));
     return rect ? [{ id, name: p.name, members: p.members, rect }] : [];
   });
@@ -968,7 +1021,7 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
   return (
     <div
       ref={rootRef}
-      className={`rex-grid${space ? ' space' : ''}${interaction?.type === 'pan' ? ' panning' : ''}`}
+      className={`sg-grid${space ? ' space' : ''}${interaction?.type === 'pan' ? ' panning' : ''}`}
       tabIndex={-1}
       aria-label="Spatial grid of agent sessions"
       onPointerDown={onRootPointerDown}
@@ -978,7 +1031,7 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
       }}
       onBlur={() => setSpace(false)}
     >
-      <svg className="rex-grid-bg" aria-hidden="true">
+      <svg className="sg-grid-bg" aria-hidden="true">
         <defs>
           <pattern
             id={patternId}
@@ -994,7 +1047,7 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
         <rect width="100%" height="100%" fill={`url(#${patternId})`} />
       </svg>
 
-      <div className="rex-grid-world" style={{ transform: `translate(${pan.x}px, ${pan.y}px)` }}>
+      <div className="sg-grid-world" style={{ transform: `translate(${pan.x}px, ${pan.y}px)` }}>
         {frames.map((f) => (
           <ProjectFrame
             key={f.id}
@@ -1031,7 +1084,7 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
           />
         )}
 
-        <LinksLayer links={edges} routes={routes} highlighted={highlighted} />
+        <LinksLayer links={edges} routes={routes} highlighted={highlighted} leaving={leaving} />
 
         {interaction && 'preview' in interaction &&
           interaction.preview.map((r) => {
@@ -1039,7 +1092,7 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
             return (
               <div
                 key={`ghost-${r.id}`}
-                className={`rex-grid-ghost${interaction.valid ? '' : ' invalid'}`}
+                className={`sg-grid-ghost${interaction.valid ? '' : ' invalid'}`}
                 style={{ width: px.width, height: px.height, transform: `translate(${px.left}px, ${px.top}px)` }}
               />
             );
@@ -1081,6 +1134,7 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
             moving?.has(o.id) || (interaction?.type === 'resize' && interaction.id === o.id) ? 'dragging' : '',
             flash === o.id ? 'flash' : '',
             receiving.has(o.id) ? 'msg-in' : sending.has(o.id) ? 'msg-out' : '',
+            leaving.has(o.id) ? 'closing-leaving' : '',
           ];
           return (
             <GridCard
@@ -1100,6 +1154,8 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
               maxRows={layout.cards[o.id]?.maxRows}
               onPeek={onPeek}
               peeking={peek?.id === o.id}
+              onCloseSession={onCloseSession}
+              onResize={(id) => pack(isCompact(live.current.layout.cards[id]) ? 'expand' : 'compact', new Set([id]))}
             />
           );
         })}
@@ -1114,11 +1170,7 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
               s={byId.get(peek.id)!}
               rect={r}
               side={side}
-              onClose={() => setPeek(null)}
-              onOpen={(id) => {
-                setPeek(null);
-                onOpen(id);
-              }}
+              onClose={closePeek}
             />
           );
         })()}
@@ -1128,7 +1180,7 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
 
       {interaction?.type === 'marquee' && (
         <div
-          className="rex-grid-marquee"
+          className="sg-grid-marquee"
           style={{
             left: interaction.rect.left,
             top: interaction.rect.top,
@@ -1140,7 +1192,7 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
 
       {commandOpen && (
         <div
-          className="rex-grid-command"
+          className="sg-grid-command"
           onPointerDown={stop}
           onKeyDown={(e) => {
             if (e.key !== 'Escape') return;
@@ -1156,54 +1208,54 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
               runCommand(value);
             }}
           >
-            <div className="rex-palette-input-wrap">
+            <div className="sg-palette-input-wrap">
               <Search size={14} aria-hidden="true" />
-              <CommandInput className="rex-palette-input" aria-label="Find on the grid" placeholder="Find a session or project…" autoFocus />
+              <CommandInput className="sg-palette-input" aria-label="Find on the grid" placeholder="Find a session or project…" autoFocus />
             </div>
-            <CommandEmpty className="rex-palette-empty">No matching sessions or projects.</CommandEmpty>
-            <CommandList className="rex-palette-list">
+            <CommandEmpty className="sg-palette-empty">No matching sessions or projects.</CommandEmpty>
+            <CommandList className="sg-palette-list">
               {waiting.length > 0 && (
-                <CommandGroup className="rex-palette-group-wrap">
-                  <CommandGroupLabel className="rex-palette-group">Needs you</CommandGroupLabel>
+                <CommandGroup className="sg-palette-group-wrap">
+                  <CommandGroupLabel className="sg-palette-group">Needs you</CommandGroupLabel>
                   {waiting.map((s) => (
-                    <CommandItem key={s.hosted.id} value={`need:${s.hosted.id}`} label={s.label} keywords={[s.projectName, 'needs you']} className="rex-palette-item">
-                      <CommandItemIcon className="rex-palette-item-icon">
+                    <CommandItem key={s.hosted.id} value={`need:${s.hosted.id}`} label={s.label} keywords={[s.projectName, 'needs you']} className="sg-palette-item">
+                      <CommandItemIcon className="sg-palette-item-icon">
                         <AgentMark profile={s.hosted.harness?.profile || s.hosted.meta.profile || ''} size={13} />
                       </CommandItemIcon>
-                      <CommandItemText className="rex-palette-item-title">{s.label}</CommandItemText>
-                      <span className="rex-palette-item-meta">{s.hosted.harness?.attention?.text}</span>
+                      <CommandItemText className="sg-palette-item-title">{s.label}</CommandItemText>
+                      <span className="sg-palette-item-meta">{s.hosted.harness?.attention?.text}</span>
                     </CommandItem>
                   ))}
                 </CommandGroup>
               )}
-              <CommandGroup className="rex-palette-group-wrap">
-                <CommandGroupLabel className="rex-palette-group">Sessions</CommandGroupLabel>
+              <CommandGroup className="sg-palette-group-wrap">
+                <CommandGroupLabel className="sg-palette-group">Sessions</CommandGroupLabel>
                 {sessions.map((s) => (
                   <CommandItem
                     key={s.hosted.id}
                     value={`session:${s.hosted.id}`}
                     label={s.label}
                     keywords={[s.projectName, s.branch ?? '']}
-                    className="rex-palette-item"
+                    className="sg-palette-item"
                   >
-                    <CommandItemIcon className="rex-palette-item-icon">
+                    <CommandItemIcon className="sg-palette-item-icon">
                       <AgentMark profile={s.hosted.harness?.profile || s.hosted.meta.profile || ''} size={13} />
                     </CommandItemIcon>
-                    <CommandItemText className="rex-palette-item-title">{s.label}</CommandItemText>
-                    <span className="rex-palette-item-meta">{[s.projectName, s.branch].filter(Boolean).join(' · ')}</span>
+                    <CommandItemText className="sg-palette-item-title">{s.label}</CommandItemText>
+                    <span className="sg-palette-item-meta">{[s.projectName, s.branch].filter(Boolean).join(' · ')}</span>
                   </CommandItem>
                 ))}
               </CommandGroup>
-              <CommandGroup className="rex-palette-group-wrap">
-                <CommandGroupLabel className="rex-palette-group">Projects</CommandGroupLabel>
-                {[...projects].map(([id, p]) => (
+              <CommandGroup className="sg-palette-group-wrap">
+                <CommandGroupLabel className="sg-palette-group">Projects</CommandGroupLabel>
+                {[...projects].filter(([id]) => !isAlone(id)).map(([id, p]) => (
                   <React.Fragment key={id}>
-                    <CommandItem value={`project:${id}`} label={`Go to ${p.name}`} keywords={[id]} className="rex-palette-item">
-                      <CommandItemIcon className="rex-palette-item-icon">
+                    <CommandItem value={`project:${id}`} label={`Go to ${p.name}`} keywords={[id]} className="sg-palette-item">
+                      <CommandItemIcon className="sg-palette-item-icon">
                         <Folder size={13} />
                       </CommandItemIcon>
-                      <CommandItemText className="rex-palette-item-title">{`Go to ${p.name}`}</CommandItemText>
-                      <span className="rex-palette-item-meta">
+                      <CommandItemText className="sg-palette-item-title">{`Go to ${p.name}`}</CommandItemText>
+                      <span className="sg-palette-item-meta">
                         {p.members.length} {p.members.length === 1 ? 'session' : 'sessions'}
                       </span>
                     </CommandItem>
@@ -1211,12 +1263,12 @@ export default function SpatialGrid({ sessions, onOpen, onNewAgent }: SpatialGri
                       value={`toggle:${id}`}
                       label={`${collapsed.has(id) ? 'Expand' : 'Collapse'} ${p.name}`}
                       keywords={[id]}
-                      className="rex-palette-item"
+                      className="sg-palette-item"
                     >
-                      <CommandItemIcon className="rex-palette-item-icon">
+                      <CommandItemIcon className="sg-palette-item-icon">
                         <Folder size={13} />
                       </CommandItemIcon>
-                      <CommandItemText className="rex-palette-item-title">{`${collapsed.has(id) ? 'Expand' : 'Collapse'} ${p.name}`}</CommandItemText>
+                      <CommandItemText className="sg-palette-item-title">{`${collapsed.has(id) ? 'Expand' : 'Collapse'} ${p.name}`}</CommandItemText>
                     </CommandItem>
                   </React.Fragment>
                 ))}

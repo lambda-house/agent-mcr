@@ -23,7 +23,7 @@ export interface CanvasWindowChrome {
   actions?: React.ReactNode;
 }
 
-export interface RexCanvasProps {
+export interface GridCanvasProps {
   state: CanvasState;
   onState: (update: (prev: CanvasState) => CanvasState) => void;
   chrome: (win: CanvasWindow) => CanvasWindowChrome;
@@ -51,14 +51,14 @@ export class WindowBoundary extends React.Component<{ children: React.ReactNode 
     return { error };
   }
   componentDidCatch(error: Error) {
-    console.error('[rex-mode] a window failed to render', error);
+    console.error('[spatial-grid] a window failed to render', error);
   }
   render() {
     if (!this.state.error) return this.props.children;
     return (
-      <div className="rex-window-missing" role="alert">
+      <div className="sg-window-missing" role="alert">
         <p>This view failed to show: {this.state.error.message || String(this.state.error)}</p>
-        <button type="button" className="rex-launch-btn" onClick={() => this.setState({ error: null })}>
+        <button type="button" className="sg-launch-btn" onClick={() => this.setState({ error: null })}>
           Try again
         </button>
       </div>
@@ -123,7 +123,7 @@ function CanvasWindowFrame({ win, fresh, onClose, focused, zoom, chrome, renderB
     e.preventDefault();
     e.stopPropagation();
     // The frame takes focus, so Esc and Cmd+W act on this window
-    (e.currentTarget.closest('.rex-window') as HTMLElement | null)?.focus({ preventScroll: true });
+    (e.currentTarget.closest('.sg-window') as HTMLElement | null)?.focus({ preventScroll: true });
     drag.current = {
       pointerId: e.pointerId,
       startX: e.clientX,
@@ -187,7 +187,7 @@ function CanvasWindowFrame({ win, fresh, onClose, focused, zoom, chrome, renderB
 
   return (
     <div
-      className={`rex-window${focused ? ' focused' : ''}${win.content.kind === 'session' ? ' rex-window-session' : ' rex-window-view'}${fresh ? ' rex-window-new' : ''}${win.closing ? ' closing' : ''}`}
+      className={`sg-window${focused ? ' focused' : ''}${win.content.kind === 'session' ? ' sg-window-session' : ' sg-window-view'}${fresh ? ' sg-window-new' : ''}${win.closing ? ' closing' : ''}`}
       tabIndex={-1}
       role="group"
       aria-label={chrome.title}
@@ -197,18 +197,18 @@ function CanvasWindowFrame({ win, fresh, onClose, focused, zoom, chrome, renderB
       onPointerDownCapture={raise}
     >
       <div
-        className="rex-window-strip"
+        className="sg-window-strip"
         onPointerDown={onStripPointerDown}
         onPointerMove={onStripPointerMove}
         onPointerUp={endDrag}
         onPointerCancel={endDrag}
       >
-        <span className="rex-window-title">{chrome.heading}</span>
-        <span className="rex-window-actions">
+        <span className="sg-window-title">{chrome.heading}</span>
+        <span className="sg-window-actions">
           {chrome.actions}
           <button
             type="button"
-            className="rex-window-btn"
+            className="sg-window-btn"
             aria-label={`Close ${chrome.title}`}
             title="Close window"
             onClick={(e) => {
@@ -220,11 +220,11 @@ function CanvasWindowFrame({ win, fresh, onClose, focused, zoom, chrome, renderB
           </button>
         </span>
       </div>
-      <div className="rex-window-body">
+      <div className="sg-window-body">
         <WindowBoundary>{renderBody(win, focused)}</WindowBoundary>
       </div>
       <div
-        className="rex-window-resize"
+        className="sg-window-resize"
         title="Resize window"
         aria-hidden="true"
         onPointerDown={onResizePointerDown}
@@ -236,7 +236,7 @@ function CanvasWindowFrame({ win, fresh, onClose, focused, zoom, chrome, renderB
   );
 }
 
-export default function RexCanvas({
+export default function GridCanvas({
   state,
   onState,
   chrome,
@@ -248,7 +248,7 @@ export default function RexCanvas({
   onSize,
   base,
   onClose,
-}: RexCanvasProps) {
+}: GridCanvasProps) {
   // Windows already there at mount (a hot swap) do not play the opening transition again
   const initialIds = useRef(new Set(state.windows.map((w) => w.id)));
   const close = useCallback(
@@ -313,7 +313,7 @@ export default function RexCanvas({
     if (!el) return;
     const onWheel = (event: WheelEvent) => {
       const target = event.target as Element | null;
-      if (target?.closest?.('.rex-window, .rex-agent-card, .rex-canvas-empty, .rex-canvas-base')) return;
+      if (target?.closest?.('.sg-window, .sg-agent-card, .sg-canvas-empty, .sg-canvas-base')) return;
       event.preventDefault();
       const unit =
         event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? el.clientHeight || 800 : 1;
@@ -342,7 +342,7 @@ export default function RexCanvas({
   const onSurfacePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 && e.button !== 1) return;
     const target = e.target as Element;
-    if (target.closest('.rex-window, .rex-canvas-empty, .rex-canvas-base')) return;
+    if (target.closest('.sg-window, .sg-canvas-empty, .sg-canvas-base')) return;
     e.preventDefault();
     pan.current = {
       pointerId: e.pointerId,
@@ -377,7 +377,7 @@ export default function RexCanvas({
   return (
     <div
       ref={surfaceRef}
-      className={`rex-canvas${panning ? ' panning' : ''}`}
+      className={`sg-canvas${panning ? ' panning' : ''}`}
       data-panning={panning ? '' : undefined}
       onPointerDown={onSurfacePointerDown}
       onPointerMove={onSurfacePointerMove}
@@ -385,10 +385,10 @@ export default function RexCanvas({
       onPointerCancel={endSurfacePan}
     >
       {base ? (
-        <div className="rex-canvas-base">{base}</div>
+        <div className="sg-canvas-base">{base}</div>
       ) : (
         <div
-          className="rex-canvas-grid"
+          className="sg-canvas-grid"
           aria-hidden="true"
           style={{
             backgroundSize: `${28 * zoom}px ${28 * zoom}px`,
@@ -397,7 +397,7 @@ export default function RexCanvas({
         />
       )}
       <div
-        className="rex-canvas-world"
+        className="sg-canvas-world"
         style={{ transform: `translate(${x}px, ${y}px) scale(${zoom})` }}
       >
         {state.windows.map((win) => {
@@ -418,7 +418,7 @@ export default function RexCanvas({
         })}
         {extras}
       </div>
-      {state.windows.length === 0 && empty ? <div className="rex-canvas-empty">{empty}</div> : null}
+      {state.windows.length === 0 && empty ? <div className="sg-canvas-empty">{empty}</div> : null}
     </div>
   );
 }

@@ -1,4 +1,4 @@
-import { pathBelow, sectionFolders, subfolderTag, type Hosted, type Resumable } from '@agent-mcr/host';
+import { hostedState, pathBelow, sectionFolders, subfolderTag, type Hosted, type Resumable } from '@agent-mcr/host';
 import { asksOperator } from './liveRow';
 
 /** A past session to pick up (`Resumable` of the harness), newest first in every list here. */
@@ -79,8 +79,12 @@ function statePriority(h: Hosted): number {
  * waiting -> working -> idle -> shell terminals.
  * Worktrees and subfolders resolve to their parent `projectRoot` with a `branchTag`.
  */
-export function flattenActiveSessions(hosted: Hosted[], pinned: string[]): FlatSession[] {
-  const visible = hosted.filter((h) => !h.meta.install && !h.exit);
+export function flattenActiveSessions(hosted: Hosted[], pinned: string[], keep?: ReadonlySet<string>): FlatSession[] {
+  // `keep`: ended sessions whose close has not finished stay until it has
+  // An agent that failed stays until it is closed, or it would vanish unnoticed. A terminal goes
+  // whatever its code: a shell passes on its last command's, so `exit` after a failed grep is no failure
+  const failed = (h: Hosted) => hostedState(h) === 'failed' && (h.harness?.profile || h.meta.profile || 'shell') !== 'shell';
+  const visible = hosted.filter((h) => !h.meta.install && (!h.exit || !!keep?.has(h.id) || failed(h)));
   const supervisorFolders = sectionFolders(visible);
 
   const rootSet = new Set<string>(pinned);

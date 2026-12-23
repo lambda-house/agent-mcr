@@ -2,7 +2,11 @@ import { describe, expect, it } from 'vitest';
 import type { Hosted } from '@agent-mcr/host';
 import {
   GRID,
+  headerRects,
   PAN_KEEP,
+  PORT_INSET,
+  BUNDLE_GAP,
+  tracks,
   clampPan,
   findFreeCell,
   gridToPx,
@@ -18,6 +22,11 @@ import {
 } from './gridGeometry';
 import { MAX_CARD_ROWS, expandProject, fitRows, makeRoom, moveItems, settleRows, framesClash, isCompact, placeNewCards, reportTraffic, sessionLinks, sessionTraffic, trafficSnapshot, visibleObstacles } from './gridModel';
 
+const runsOver = (a: Array<{ x: number; y: number }>, b: Array<{ x: number; y: number }>) => {
+  const drawn = tracks();
+  drawn.add(a);
+  return !drawn.free(b);
+};
 const card = (id: string, col: number, row: number, colSpan = 3, rowSpan = 2): Obstacle => ({ id, col, row, colSpan, rowSpan });
 const inside = (p: { x: number; y: number }, r: PxRect) =>
   p.x > r.left + 0.5 && p.x < r.left + r.width - 0.5 && p.y > r.top + 0.5 && p.y < r.top + r.height - 0.5;
@@ -89,6 +98,114 @@ describe('grid geometry', () => {
     );
     expect(routes['s>x'].start).not.toEqual(routes['s>y'].start);
   });
+
+  const link = (from: string, to: string) => ({ id: `${from}>${to}`, from, to });
+  const lay = (obstacles: Obstacle[]) => Object.fromEntries(obstacles.map((o) => [o.id, gridToPx(o)]));
+  const through = (points: Array<{ x: number; y: number }>, r: PxRect) =>
+    points.slice(1).some((q, i) => {
+      const p = points[i];
+      return Array.from({ length: 40 }, (_, k) => (k + 0.5) / 40).some((t) => inside({ x: p.x + (q.x - p.x) * t, y: p.y + (q.y - p.y) * t }, r));
+    });
+
+  it('draws a straight line at the closest points where the cards overlap along a side', () => {
+    // A tall card and a compact one beside its lower end: not middle to middle
+    const obstacles = [card('a', 0, 0, 3, 4), card('b', 5, 3, 3, 1)];
+    const rects = lay(obstacles);
+    const r = routeEdges([link('a', 'b')], rects, obstacles)['a>b'];
+    expect(r.points).toHaveLength(2);
+    expect(r.start.x).toBe(rects.a.left + rects.a.width);
+    expect(r.end.x).toBe(rects.b.left);
+    expect(r.start.y).toBe(rects.b.top + rects.b.height / 2);
+
+    // A wide card over a narrow one near its end: top to bottom, straight down
+    const wide = [card('w', 0, 0, 8, 1), card('n', 6, 3, 2, 1)];
+    const down = routeEdges([link('w', 'n')], lay(wide), wide)['w>n'];
+    expect(down.points).toHaveLength(2);
+    expect(down.start.x).toBe(lay(wide).n.left + lay(wide).n.width / 2);
+  });
+
+  it('leaves a diagonal neighbour from the point nearest to it, clear of the rounded corner', () => {
+    const obstacles = [card('a', 0, 0), card('b', 6, 3)];
+    const rects = lay(obstacles);
+    const r = routeEdges([link('a', 'b')], rects, obstacles)['a>b'];
+    expect(r.start).toEqual({ x: rects.a.left + rects.a.width, y: rects.a.top + rects.a.height - PORT_INSET });
+    expect(r.end).toEqual({ x: rects.b.left, y: rects.b.top + PORT_INSET });
+  });
+
+  it('leaves a supervisor in one bundle for six executors, in their order, on top of nothing and through no card', () => {
+    const at = [[0, 4], [3, 4], [6, 4], [0, 7], [3, 7], [6, 7]];
+    const obstacles = [card('s', 3, 0), ...at.map(([c, row], i) => card(`e${i}`, c, row))];
+    const rects = lay(obstacles);
+    const routes = routeEdges(at.map((_, i) => link('s', `e${i}`)), rects, obstacles);
+    const starts = at.map((_, i) => routes[`s>e${i}`].start);
+    expect(new Set(starts.map((p) => `${p.x},${p.y}`)).size).toBe(6);
+    expect(Math.max(starts[0].x, starts[3].x)).toBeLessThan(Math.min(starts[2].x, starts[5].x));
+    // One side, one bundle about its middle, 6px apart
+    const xs = starts.map((p) => p.x).sort((a, c) => a - c);
+    expect(new Set(starts.map((p) => p.y))).toEqual(new Set([rects.s.top + rects.s.height]));
+    expect(xs.slice(1).map((x, i) => x - xs[i])).toEqual(Array(5).fill(BUNDLE_GAP));
+    expect((xs[0] + xs[5]) / 2).toBe(rects.s.left + rects.s.width / 2);
+    const all = at.map((_, i) => routes[`s>e${i}`].points);
+    all.forEach((a, i) => all.slice(i + 1).forEach((c, j) => expect(runsOver(a, c), `e${i} on e${i + 1 + j}`).toBe(false)));
+    for (const [i] of at.entries()) {
+      for (const o of obstacles) expect(through(routes[`s>e${i}`].points, rects[o.id]), `e${i} through ${o.id}`).toBe(false);
+    }
+  });
+
+  it('moves a bundle towards targets that all lie to one side, and keeps a side link for one beside', () => {
+    const obstacles = [card('s', 8, 0), card('a', 0, 4), card('b', 3, 4), card('beside', 13, 0)];
+    const rects = lay(obstacles);
+    const routes = routeEdges([link('s', 'a'), link('s', 'b'), link('s', 'beside')], rects, obstacles);
+    const [a, b] = [routes['s>a'].start, routes['s>b'].start];
+    expect([a.y, b.y]).toEqual([rects.s.top + rects.s.height, rects.s.top + rects.s.height]);
+    expect(b.x - a.x).toBe(BUNDLE_GAP);
+    expect(a.x).toBe(rects.s.left + PORT_INSET);
+    expect(routes['s>beside'].start.x).toBe(rects.s.left + rects.s.width);
+  });
+
+  it('brings the links of one card in as a bundle too', () => {
+    const obstacles = [card('a', 0, 0), card('b', 4, 0), card('t', 2, 5)];
+    const routes = routeEdges([link('a', 't'), link('b', 't')], lay(obstacles), obstacles);
+    expect(routes['b>t'].end.y).toBe(routes['a>t'].end.y);
+    expect(routes['b>t'].end.x - routes['a>t'].end.x).toBe(BUNDLE_GAP);
+  });
+
+  it('runs over no group name, + Agent or Collapse button, its own group or another', () => {
+    // A supervisor in one group, executors in two others below; one-card groups with long names
+    const obstacles = [
+      card('s', 3, 0), card('s2', 7, 0),
+      card('long', 4, 4, 2, 2),
+      card('e1', 0, 8), card('e2', 4, 8), card('e3', 4, 11),
+    ];
+    const groups = [
+      { name: '~/shop', ids: ['s', 's2'] },
+      { name: '~/a-very-long-project-name-that-fills-its-group', ids: ['long'] },
+      { name: '~/blog', ids: ['e1', 'e2', 'e3'] },
+    ];
+    const rects = lay(obstacles);
+    const headers = groups.flatMap((g) => {
+      const members = g.ids.map((id) => rects[id]);
+      const left = Math.min(...members.map((r) => r.left));
+      const top = Math.min(...members.map((r) => r.top));
+      const width = Math.max(...members.map((r) => r.left + r.width)) - left;
+      return headerRects({ left, top, width, height: 0 }, g.name);
+    });
+    const edges = ['long', 'e1', 'e2', 'e3'].flatMap((to) => [link('s', to), ...(to === 'e3' ? [link('s2', to)] : [])]);
+    const routes = routeEdges(edges, rects, obstacles, headers);
+    for (const e of edges) {
+      const points = routes[e.id].points;
+      for (const [i, h] of headers.entries()) expect(through(points, h), `${e.id} over header ${i}`).toBe(false);
+      for (const o of obstacles) expect(through(points, rects[o.id]), `${e.id} through ${o.id}`).toBe(false);
+    }
+  });
+
+  it('links a folded project tile and a compact card through no card', () => {
+    const obstacles = [card('proj:/p', 0, 0, 4, 1), card('wall', 0, 2, 4, 1), card('c', 1, 4, 3, 1)];
+    const rects = lay(obstacles);
+    const r = routeEdges([link('proj:/p', 'c')], rects, obstacles)['proj:/p>c'];
+    expect(through(r.points, rects.wall)).toBe(false);
+    expect(r.start.y).toBe(rects['proj:/p'].top + rects['proj:/p'].height);
+  });
 });
 
 const hosted = (id: string, extra: Partial<Hosted> & { supervisor?: string } = {}): Hosted =>
@@ -125,11 +242,11 @@ describe('grid model', () => {
   });
 
   it('sizes a full card to whole rows of its content, up to a maximum', () => {
-    // One row holds 68px: 57px of content plus 11px of border and padding
+    // One row holds 72px: 61px of content plus 11px of border and padding
     // A full card never drops to one row, the short card's height
     expect(fitRows(10, 11, GRID.PITCH_Y, GRID.GAP)).toBe(2);
     expect(fitRows(57, 11, GRID.PITCH_Y, GRID.GAP)).toBe(2);
-    expect(fitRows(58 + GRID.PITCH_Y, 11, GRID.PITCH_Y, GRID.GAP)).toBe(3);
+    expect(fitRows(62 + GRID.PITCH_Y, 11, GRID.PITCH_Y, GRID.GAP)).toBe(3);
     expect(fitRows(2000, 11, GRID.PITCH_Y, GRID.GAP)).toBe(MAX_CARD_ROWS);
     // A working card only grows; a stopped one fits its content again
     expect(settleRows(2, 3, true)).toBe(3);

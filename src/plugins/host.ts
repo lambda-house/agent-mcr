@@ -3,7 +3,7 @@
  *
  * Host surface exposed to external runtime plugins via the static import map in
  * `index.html` and `globalThis.__MCR_HOST__`. Intentionally scoped to what
- * `rex-mode` uses; do not treat this surface as stable across host releases.
+ * `spatial-grid` uses; do not treat this surface as stable across host releases.
  */
 import React from 'react';
 import * as reactJsxRuntime from 'react/jsx-runtime';

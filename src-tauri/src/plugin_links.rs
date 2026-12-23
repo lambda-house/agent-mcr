@@ -65,7 +65,7 @@ const SOURCE_WAIT: Duration = Duration::from_secs(2);
 /// a stream on a folder that answers at once.
 const WATCH_WAIT: Duration = Duration::from_secs(10);
 /// How often a folder is walked without an event: macOS can deliver one late or
-/// never. By time and size only, 0.1 ms for `rex-mode` and 160 ms for 18,000
+/// never. By time and size only, 0.1 ms for `spatial-grid` and 160 ms for 18,000
 /// files (a debug build on an SSD, 22 Dec 2026).
 const WALK_INTERVAL: Duration = Duration::from_secs(10);
 /// A slow folder waits so many times as long as its walk took, if that is more.
@@ -2769,7 +2769,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path();
         let repo = dir.join("repo");
-        let src = repo.join("plugins").join("rex-mode");
+        let src = repo.join("plugins").join("spatial-grid");
         let repo_str = repo.display().to_string();
         let src_str = src.display().to_string();
 
@@ -2777,9 +2777,9 @@ mod tests {
 
         let file = PluginLinksFile {
             links: vec![PluginLink {
-                id: "rex-mode".into(),
+                id: "spatial-grid".into(),
                 source_dir: src_str.clone(),
-                build_command: "npm run plugin:build rex-mode".into(),
+                build_command: "npm run plugin:build spatial-grid".into(),
                 build_cwd: repo_str.clone(),
             }],
         };
@@ -2803,7 +2803,7 @@ mod tests {
         // Rejects invalid plugin id / relative paths / multiline commands
         let bad_cmd = PluginLinksFile {
             links: vec![PluginLink {
-                id: "rex-mode".into(),
+                id: "spatial-grid".into(),
                 source_dir: src_str,
                 build_command: "echo hi\necho bye".into(),
                 build_cwd: repo_str.clone(),
@@ -2813,9 +2813,9 @@ mod tests {
 
         let bad_rel = PluginLinksFile {
             links: vec![PluginLink {
-                id: "rex-mode".into(),
+                id: "spatial-grid".into(),
                 source_dir: "relative/path".into(),
-                build_command: "npm run plugin:build rex-mode".into(),
+                build_command: "npm run plugin:build spatial-grid".into(),
                 build_cwd: repo_str,
             }],
         };
@@ -2950,8 +2950,8 @@ mod tests {
 
     #[test]
     fn ignores_generated_and_temp_paths_and_tails_ansi_output() {
-        let canon_src = Path::new("/private/tmp/repo/plugins/rex-mode");
-        let raw_src = Path::new("/tmp/repo/plugins/rex-mode");
+        let canon_src = Path::new("/private/tmp/repo/plugins/spatial-grid");
+        let raw_src = Path::new("/tmp/repo/plugins/spatial-grid");
         let canon_out = Path::new("/private/tmp/cfg/plugins");
         let raw_out = Path::new("/tmp/cfg/plugins");
 
@@ -2960,42 +2960,42 @@ mod tests {
             raw_src,
             Some(canon_out),
             raw_out,
-            Path::new("/tmp/repo/plugins/rex-mode/node_modules/pkg/index.js")
+            Path::new("/tmp/repo/plugins/spatial-grid/node_modules/pkg/index.js")
         ));
         assert!(should_ignore_event_path(
             canon_src,
             raw_src,
             Some(canon_out),
             raw_out,
-            Path::new("/tmp/repo/plugins/rex-mode/dist/index.js")
+            Path::new("/tmp/repo/plugins/spatial-grid/dist/index.js")
         ));
         assert!(should_ignore_event_path(
             canon_src,
             raw_src,
             Some(canon_out),
             raw_out,
-            Path::new("/tmp/repo/plugins/rex-mode/.git/index")
+            Path::new("/tmp/repo/plugins/spatial-grid/.git/index")
         ));
         assert!(should_ignore_event_path(
             canon_src,
             raw_src,
             Some(canon_out),
             raw_out,
-            Path::new("/tmp/repo/plugins/rex-mode/.index.css.tmp")
+            Path::new("/tmp/repo/plugins/spatial-grid/.index.css.tmp")
         ));
         assert!(should_ignore_event_path(
             canon_src,
             raw_src,
             Some(canon_out),
             raw_out,
-            Path::new("/tmp/cfg/plugins/rex-mode/index.js")
+            Path::new("/tmp/cfg/plugins/spatial-grid/index.js")
         ));
         assert!(!should_ignore_event_path(
             canon_src,
             raw_src,
             Some(canon_out),
             raw_out,
-            Path::new("/tmp/repo/plugins/rex-mode/rex-mode.css")
+            Path::new("/tmp/repo/plugins/spatial-grid/spatial-grid.css")
         ));
 
         let raw_log: String = (1..=50)
