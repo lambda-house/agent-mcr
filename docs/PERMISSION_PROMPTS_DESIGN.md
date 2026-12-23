@@ -2,7 +2,7 @@
 
 **Status:** proposal, 23 Dec 2026. Nothing here is built. Three points need the owner's decision ([Decisions](#decisions-for-the-owner)); two of them amend signed ones.
 
-**In short:** most prompts in a supervised round come from how sessions are launched, not from risky work. People answer them by removing the sandbox, so the prompts end up lowering safety. Launch sessions so that routine work doesn't ask, show the mode a session is really in, and send the operator only what is theirs to decide.
+**In short:** most prompts in a supervised round come from how sessions are launched, not from risky work. People answer them by removing the sandbox, so the prompts end up lowering safety. Launch sessions so that routine work doesn't ask, show the mode a session is really in, and send the operator only what is theirs to decide. The same round also showed executors left open after their work, and leads that were blocked without anyone being told; both are covered here.
 
 ## What one round showed
 
@@ -39,6 +39,8 @@ While they were still sandboxed, the Codex validators asked to leave it 22 times
 | Git's index lock, which a worktree keeps in the main repository | 1 |
 | `ps` | 1 |
 
+At the end of the day, 17 of the 20 executors were still open. Fifteen of them had handed in their work and had been idle for 1.7 to 8.5 hours. Two leads had missed 9 messages, some for almost three hours: text stood in their input box, so the harness typed no notice.
+
 ## Why it happened
 
 1. **Nobody was told that no root was set.** [Auto mode](architecture/auto-mode.md) already covers Claude Code's mode and folder trust, and the build caches for Codex. Without the file, each launch falls back silently and the operator pays per session.
@@ -47,6 +49,8 @@ While they were still sandboxed, the Codex validators asked to leave it 22 times
 4. **Folder trust is asked in the terminal, after the start.** A task can't be delivered meanwhile. After the dialog, the input box can stay held.
 5. **Leads hand over paths instead of content.** The approved plan is in Claude's own folder, outside every executor's folder.
 6. **A prompt is announced twice.** The harness marks the session as waiting, and the lead also reports it.
+7. **Nothing says when to end an executor.** The lead guide has one line, "End idle executors with `executor_end`". It names no moment, the Supervisor guide has no rule, and nothing reminds either of them.
+8. **An open question hides a blocked input box.** `raise_own_mark` and `overdue_holds` mark a session only when it has no other mark (`mark_free`). `tell_behind_done` covers a session with an open `done` report, not one with an open `needs_human`. Both blocked leads had one.
 
 ## What must hold
 
@@ -120,6 +124,29 @@ Show prompts and minutes waited per session in Profile, and per round in All ses
 2. Put every operator step (root, sign-ins, trust) in **one** need, and wait for it.
 3. Start one lead and one validator. Start the rest when both have finished a turn without a prompt.
 4. During the round, relay decisions only. Give each with its recommendation and what happens without an answer.
+5. After each round, compare open executors with open work, and ask each lead to end the ones it no longer needs.
+
+### 9. End an executor when its result is accepted
+
+**Lead guide**, in place of the one line:
+
+- End an executor as soon as you have accepted its result: a validator after its verdict is recorded, an implementer after its commit is pushed or otherwise kept. A later round gets a fresh executor.
+- Before that, read its last report and check that no work exists only in its folder: no uncommitted change, and each local commit on a named branch.
+- Keep one open only for a round that starts now.
+- Before your own `done`, end all of them, or name each one you keep and why.
+
+**Harness:**
+
+- An executor that is idle, has no open task, and whose last task or `done` report its lead has read for 30 minutes gets the mark **Can be ended** in `overview` and on its card. Its lead gets one inbox notice.
+- `report` with `done` from a lead returns its open executors as a hint. It isn't refused.
+- Nothing is ended automatically. Rejected: a time limit that ends sessions. An idle executor may hold the only copy of its work, or wait for a build.
+
+### 10. A blocked input box is always told
+
+- When a message or task waits for a session whose input box isn't free, tell the operator once, also behind an open `needs_human` report. Extend `tell_behind_done` to every report; the report stays the mark.
+- Show it on the card and in Attention as a second line: "Messages wait: text stands in its input box", with the number and age of the messages.
+- Tell the session's supervisor too, and return it from `ask`, `send_message` and `task_assign` as `blocked: input_box`. Today they answer that the peer is told when it is idle.
+- Nothing is typed over the text (MCR-85), and the harness doesn't guess whether a person typed it or the agent suggested it.
 
 ## What still asks
 
@@ -137,8 +164,8 @@ Owner words, sign-ins, plan approval, a new repository's trust, anything the rev
 
 | Step | Contents | Needs a decision |
 |---|---|---|
-| A | Guides (5, 6, 8) | No |
-| B | Prompt ledger and `modeNow` (7, 2) | No |
+| A | Guides (5, 6, 8, 9) and the blocked input box (10) | No |
+| B | Prompt ledger, `modeNow` and **Can be ended** (7, 2, 9) | No |
 | C | `willAsk` and the root question (1) | 3 |
 | D | Codex trust (4) | 2 |
 | E | Validator review (3), after a security review | 1 |
@@ -149,6 +176,8 @@ A comparable round under a root passes when:
 - no `needs_human` report asks the operator to answer another session's prompt;
 - no session runs unrestricted without the badge;
 - no validator had to be switched to full access to finish;
+- no executor is open an hour after its lead read its result, unless the lead named a reason;
+- no session has a message waiting behind its input box without the operator having been told;
 - every prompt left is in the list under [What still asks](#what-still-asks).
 
 ## Not verified
@@ -157,4 +186,5 @@ A comparable round under a root passes when:
 - How to load `forbidden` rules for one Codex session without touching the person's config folder. Step E depends on it.
 - That Codex accepts project trust from the command line, and that its automatic reviewer respects a `forbidden` rule in a live session.
 - Whether each agent can report a missing MCP sign-in without starting a turn.
+- That the open `needs_human` report is what kept the two leads silent. The code reads that way, and no test reproduces it yet.
 - Who switched the 18 sessions. Transcripts show the change of mode, not the hand; the operator at the terminal is assumed.
