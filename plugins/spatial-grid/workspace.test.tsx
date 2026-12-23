@@ -884,6 +884,7 @@ describe('Spatial Grid Mode plugin', () => {
   });
 
   describe('closing a session, with an undo (MCR-686)', () => {
+    const FRAME_MS = 16;
     beforeEach(() => {
       vi.useFakeTimers({ shouldAdvanceTime: true });
       vi.mocked(harnessApi.signal).mockResolvedValue(undefined);
@@ -894,10 +895,14 @@ describe('Spatial Grid Mode plugin', () => {
       await tick(1000);
       vi.useRealTimers();
     });
+    // A frame at a time, as a window draws: one long `act` would draw only its end, and the toasts would
+    // skip the render in which they say that they were dismissed
     const tick = async (ms: number) => {
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(ms);
-      });
+      for (let left = ms; left > 0; left -= FRAME_MS) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(Math.min(left, FRAME_MS));
+        });
+      }
     };
     const toasts = () => [...host.querySelectorAll<HTMLElement>('[data-sonner-toast]:not([data-removed="true"])')];
     const toastSaying = (text: string) => toasts().find((el) => el.textContent?.includes(text))!;
@@ -1036,6 +1041,10 @@ describe('Spatial Grid Mode plugin', () => {
       await press('Add tests is still running', 'Force close');
       expect(harnessApi.signal).toHaveBeenLastCalledWith('sess-2', 'KILL');
       expect(ids()).toEqual(['sess-1']);
+      // The toast that offered it is gone, and the close goes on to its end
+      listed('2', [makeSession(), ended('sess-2')]);
+      await tick(1000);
+      expect(harnessApi.forget).toHaveBeenCalledWith('sess-2', true);
     });
 
     it('keeps why a session could not be closed when the next status read works', async () => {

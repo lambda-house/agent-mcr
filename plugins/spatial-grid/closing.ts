@@ -130,9 +130,9 @@ export function useCloseSessions(
       duration: Infinity,
       closeButton: true,
       action: { label, onClick: run },
-      // Put away: keep it
+      // Put away: keep it. Its action dismisses it too, and then the close goes on without it
       onDismiss: () => {
-        if (current.current[id]?.n === n) put(id, null);
+        if (current.current[id]?.toast === toastId) put(id, null);
       },
     });
   };
