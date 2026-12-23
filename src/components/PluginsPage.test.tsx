@@ -308,3 +308,74 @@ it('moves the link of the former id only as the person confirms it, without its 
   expect(called('ui_plugin_trust')).toEqual([]);
   expect(card('rex-mode')).toBeNull();
 });
+
+it('ends an approval or a trust also while the links cannot be read, and changes no link then', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  plugins = [plugin('demo', 'a', 'a'), plugin('fresh', 'b')]; links = { links: [linked({ trusted: true })] };
+  await show();
+  answers.harness_plugin_links = () => Promise.reject('plugin-links.json is a link');
+  await poll();
+  for (const text of ['Rebuild now', 'Edit link', 'Unlink']) expect(button(text, card('demo')).disabled, text).toBe(true);
+  await click(toggle('Trust the source of Name of demo'));
+  expect(called('ui_plugin_trust')).toEqual([{ id: 'demo', on: false }]);
+  await poll();
+  expect(card('demo').textContent).not.toContain('Trusted source');
+  expect(card('demo').textContent).not.toContain('On: whatever is written');
+  await click(button('Revoke approval', card('demo')));
+  expect(called('ui_plugin_revoke')).toEqual([{ id: 'demo' }]);
+  await click(button('Review and approve…', card('fresh')));
+  expect(called('ui_plugin_approve')).toEqual([{ id: 'fresh' }]);
+  expect(called('harness_plugin_links_rebuild')).toEqual([]);
+});
+
+it('says a revoked source is not trusted, and keeps why an approval was refused, while the links cannot be read', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  plugins = [plugin('demo', 'a', 'a'), plugin('fresh', 'b')]; links = { links: [linked({ trusted: true })] };
+  await show();
+  answers.harness_plugin_links = () => Promise.reject('plugin-links.json is a link');
+  await poll();
+  await click(button('Revoke approval', card('demo')));
+  expect(card('demo').textContent).not.toContain('Trusted source');
+  answers.ui_plugin_approve = () => Promise.reject('its files changed while you were asked');
+  await click(button('Review and approve…', card('fresh')));
+  const alerts = () => [...host.querySelectorAll('.settings-plugin-errors')].map((a) => a.textContent);
+  const both = ['its files changed while you were asked', expect.stringContaining('nothing can be saved over them')];
+  expect(alerts()).toEqual(both);
+  await poll();
+  expect(alerts()).toEqual(both);
+  delete answers.harness_plugin_links;
+  await poll();
+  expect(alerts()).toEqual(both.slice(0, 1));
+});
+
+it('says once that background processes are not allowed, and keeps another reason why an action failed', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  const alerts = () => [...host.querySelectorAll('.settings-plugin-errors')].map((a) => a.textContent);
+  const refused = 'Background processes are not allowed';
+  plugins = [plugin('demo', 'a', 'a')]; links = { links: [linked()] };
+  await show();
+  for (const [why, kept] of [[refused, []], ['no such build', ['no such build']]] as const) {
+    delete answers.harness_plugin_links;
+    await act(async () => { window.dispatchEvent(new Event(HARNESS_PREFERENCES_CHANGED)); });
+    answers.harness_plugin_links_rebuild = () => Promise.reject(why);
+    await click(button('Rebuild now', card('demo')));
+    expect(alerts()).toEqual([why]);
+    answers.harness_plugin_links = () => Promise.reject(refused);
+    await poll();
+    expect(host.textContent).toContain('Background processes are stopped or not allowed');
+    expect(alerts()).toEqual(kept);
+  }
+});
+
+it('fills an open form again when another folder is picked', async () => {
+  answers.plugin_links_pick_source = async () => ({ ...LINK });
+  links = { links: [linked({ id: 'other' })] };
+  await show();
+  await click(button('Link plugin source…'));
+  await type('New plugin ID', 'mine');
+  answers.plugin_links_pick_source = async () => ({ ...LINK, id: 'two', sourceDir: '/repo/plugins/two' });
+  await click(button('Link plugin source…'));
+  const form = host.querySelector('[aria-label="New plugin source link"]')!;
+  expect(form.querySelector<HTMLInputElement>('input[aria-label="New plugin ID"]')!.value).toBe('two');
+  expect(form.textContent).toContain('/repo/plugins/two');
+});

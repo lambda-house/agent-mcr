@@ -171,3 +171,51 @@ it('does not run the crashed files again on every notice, only when asked to', a
   await act(async () => { await mgr.retry('ext-mode'); });
   expect(host.textContent).toBe('Works now');
 });
+
+it('draws a new version afresh, though it calls other hooks than the one before', async () => {
+  await read('2', (api) => api.registerAppWrapper({ id: 'mode', wrap: () => { useState(0); return <p>One hook</p>; } }));
+  expect(host.textContent).toBe('One hook');
+  await read('3', (api) => api.registerAppWrapper({ id: 'mode', wrap: () => { useState(0); const [n] = useState('Two'); return <p>{n} hooks</p>; } }));
+  expect(host.textContent).toBe('Two hooks');
+  expect(mgr.getSnapshot().errors.size).toBe(0);
+});
+
+it('blames no plugin for an error of the app drawn inside it', async () => {
+  const own = new Error('the app is broken');
+  let fail!: (always?: boolean) => void;
+  let always = false;
+  const Flaky = () => {
+    const [bad, setBad] = useState(false);
+    fail = (still = false) => { always = still; setBad(true); };
+    if (bad || always) throw own;
+    return <b>app</b>;
+  };
+  await read('2', (api) => {
+    api.registerAppWrapper({ id: 'mode', wrap: (app) => <section>{app}</section> });
+    api.overrideComponent('live:sidebar', (ctx) => <section>{ctx.defaultRender()}</section>);
+  });
+  const inPlugin = [
+    () => pluginRegistry.getAppWrappers().filter((w) => w.id === 'mode').reduce<ReactNode>((app, w) => w.wrap(app), <Flaky />),
+    () => pluginRegistry.getOverride('live:sidebar')!({ controller: {} as never, defaultRender: () => <Flaky /> }),
+  ];
+  for (const [i, draw] of inPlugin.entries()) {
+    for (const still of [false, true]) {
+      always = false;
+      const box = document.createElement('div');
+      const other = createRoot(box, { onCaughtError: () => {} });
+      act(() => other.render(draw()));
+      const error = (now?: boolean) => { try { act(() => fail(now)); } catch (e) { return e; } return null; };
+      // Gone when drawn afresh: the plugin's UI stays, and the window
+      if (!still) {
+        expect(error(), `${i}`).toBeNull();
+        expect(box.innerHTML).toBe('<section><b>app</b></section>');
+      }
+      // Still there, or there again: out as it was thrown, as without the plugin
+      expect(error(still), `${i} ${still}`).toBe(own);
+      act(() => other.unmount());
+    }
+  }
+  await settle();
+  expect(mgr.getSnapshot().errors.size).toBe(0);
+  expect(mgr.getSnapshot().loaded.has('ext-mode')).toBe(true);
+});

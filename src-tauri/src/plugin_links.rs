@@ -1294,6 +1294,9 @@ struct PluginRuntime {
     missing: bool,
     building: bool,
     queued: bool,
+    /// The last build that ended failed. Not read from `status`: an error of
+    /// the folder may have replaced the build's.
+    failed: bool,
     generation: u64,
     status: LinkBuildStatus,
     /// The source folder as the last build found it, or as it was first seen.
@@ -1510,6 +1513,8 @@ struct Registration {
     watcher: Option<RecommendedWatcher>,
     start_error: Option<String>,
     watch_error: Option<String>,
+    /// The folder was not there any more, though its check had found it.
+    gone: bool,
 }
 
 #[derive(Default)]
@@ -1745,6 +1750,7 @@ impl PluginLinkManager {
                         existing.missing = false;
                         existing.generation = state.next_generation;
                         existing.queued = false;
+                        existing.failed = false;
                         // Keep `building` true if an old worker is still unwinding; cancel it now.
                         let still_building = if let Some(cancel) = state.active_builds.get(&id) {
                             to_cancel.push(Arc::clone(cancel));
@@ -1985,86 +1991,91 @@ impl SourceChecker {
     /// they may have been edited or unlinked since it began. Returns whether
     /// to check once more.
     fn publish_facts(&self, source: &str, facts: SourceFacts) -> bool {
-        let mut to_cancel: Vec<Arc<BuildCancel>> = Vec::new();
-        let again = {
-            let (lock, cvar) = &*self.state;
-            let mut guard = lock_or_recover(lock);
-            let state = &mut *guard;
-            let again = match (state.checks.get_mut(source), state.sources.get_mut(source)) {
-                (Some(check), Some(current)) if !state.stopped => {
-                    current.checked_from = Some(check.started);
-                    let mut unseen = false;
-                    // Not where only events count
-                    let mut comparable = false;
-                    for (id, rt) in state.entries.iter_mut().filter(|(_, rt)| rt.link.source_dir == source) {
-                        // Older than the link: a folder made just before "Link &
-                        // build" would be called missing, and the build dropped.
-                        // `request` asked for one more check when it was linked.
-                        if !rt.checked && check.started < rt.since {
-                            continue;
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock_or_recover(lock);
+        let state = &mut *guard;
+        let again = match (state.checks.get_mut(source), state.sources.get_mut(source)) {
+            (Some(check), Some(current)) if !state.stopped => {
+                current.checked_from = Some(check.started);
+                let mut unseen = false;
+                // Not where only events count
+                let mut comparable = false;
+                for (id, rt) in state.entries.iter_mut().filter(|(_, rt)| rt.link.source_dir == source) {
+                    // Older than the link: a folder made just before "Link &
+                    // build" would be called missing, and the build dropped.
+                    // `request` asked for one more check when it was linked.
+                    if !rt.checked && check.started < rt.since {
+                        continue;
+                    }
+                    let active = state.active_builds.get(id);
+                    rt.checked = true;
+                    if !facts.exists {
+                        if !rt.missing {
+                            rt.missing = true;
+                            // What was queued, was about to run or failed, maybe as
+                            // the folder went, is not built: due when it is back,
+                            // even unchanged
+                            if rt.queued || rt.status.state == BuildState::Building || rt.failed {
+                                rt.base = None;
+                                rt.edited = true;
+                            }
+                            rt.queued = false;
+                            // Before the state is let go of: who finds the folder
+                            // gone, or back, finds the build cancelled too
+                            if let Some(active) = active {
+                                active.cancel();
+                            }
+                            rt.status.state = BuildState::Error;
+                            rt.status.error = Some(not_found(source));
+                        } else if rt.status.state == BuildState::Building && active.is_none() {
+                            rt.queued = false;
+                            rt.status.state = BuildState::Error;
+                            rt.status.error = Some(not_found(source));
                         }
-                        let active = state.active_builds.get(id);
-                        rt.checked = true;
-                        if !facts.exists {
-                            if !rt.missing {
-                                rt.missing = true;
-                                rt.queued = false;
-                                to_cancel.extend(active.cloned());
-                                rt.status.state = BuildState::Error;
-                                rt.status.error = Some(not_found(source));
-                            } else if rt.status.state == BuildState::Building && active.is_none() {
-                                rt.queued = false;
-                                rt.status.state = BuildState::Error;
-                                rt.status.error = Some(not_found(source));
-                            }
-                        } else {
-                            unseen |= rt.base.is_none();
-                            comparable |= matches!(rt.base, Some(Some(_)));
-                            if std::mem::replace(&mut rt.missing, false) {
-                                clear_source_error(&mut rt.status);
-                                // It may come back as another
-                                unseen = true;
-                            }
+                    } else {
+                        unseen |= rt.base.is_none();
+                        comparable |= matches!(rt.base, Some(Some(_)));
+                        if std::mem::replace(&mut rt.missing, false) {
+                            clear_source_error(&mut rt.status);
+                            // It may come back as another
+                            unseen = true;
                         }
                     }
-                    let again = std::mem::replace(&mut check.again, false);
-                    if again {
-                        check.started = Instant::now();
-                    }
-                    // A registration in flight asks for a check when it ends
-                    if current.watched.as_ref() != Some(&facts) && !state.registering.contains_key(source) {
-                        let (checker, name) = (self.clone(), source.to_owned());
-                        if spawn_on_source(state, move || {
-                            // Before anything is watched: what changes from
-                            // here on differs from it, with or without an event
-                            if facts.exists {
-                                checker.look(&name, true);
-                            }
-                            let registration = checker.register(&name, &facts);
-                            checker.publish_watch(&name, facts, registration);
-                        }) {
-                            state.registering.insert(source.to_owned(), Instant::now());
-                        }
-                    } else if !state.registering.contains_key(source) {
-                        let overdue = comparable && current.walk_at.is_some_and(|at| at <= Instant::now());
-                        if unseen || (overdue && !state.walks.contains_key(source)) {
-                            self.request_walk(state, source, unseen);
-                        }
-                    }
-                    again
                 }
-                _ => false,
-            };
-            if !again {
-                state.checks.remove(source);
+                let again = std::mem::replace(&mut check.again, false);
+                if again {
+                    check.started = Instant::now();
+                }
+                // A registration in flight asks for a check when it ends
+                if current.watched.as_ref() != Some(&facts) && !state.registering.contains_key(source) {
+                    let (checker, name) = (self.clone(), source.to_owned());
+                    if spawn_on_source(state, move || {
+                        // Before anything is watched: what changes from
+                        // here on differs from it, with or without an event
+                        if facts.exists {
+                            checker.look(&name, true);
+                        }
+                        let registration = checker.register(&name, &facts);
+                        #[cfg(test)]
+                        stall::pass(&name, stall::Step::Watched);
+                        checker.publish_watch(&name, facts, registration);
+                    }) {
+                        state.registering.insert(source.to_owned(), Instant::now());
+                    }
+                } else if !state.registering.contains_key(source) {
+                    let overdue = comparable && current.walk_at.is_some_and(|at| at <= Instant::now());
+                    if unseen || (overdue && !state.walks.contains_key(source)) {
+                        self.request_walk(state, source, unseen);
+                    }
+                }
+                again
             }
-            cvar.notify_all();
-            again
+            _ => false,
         };
-        for cancel in to_cancel {
-            cancel.cancel();
+        if !again {
+            state.checks.remove(source);
         }
-        self.state.1.notify_all();
+        cvar.notify_all();
         again
     }
 
@@ -2079,7 +2090,8 @@ impl SourceChecker {
         match state.sources.get_mut(source) {
             Some(current) if !state.stopped => {
                 _retired = std::mem::replace(&mut current.watcher, new.watcher);
-                current.watched = Some(facts);
+                // It went between its check and this: the check below registers anew
+                current.watched = (!new.gone).then_some(facts);
                 current.failed = new.start_error.is_some() || new.watch_error.is_some();
                 // A folder that went meanwhile cannot be watched either: a check
                 // has said so already, and says when it is back
@@ -2148,17 +2160,25 @@ impl SourceChecker {
                     watcher: None,
                     start_error: Some(format!("Cannot start plugin source watcher: {err}")),
                     watch_error: None,
+                    gone: false,
                 }
             }
         };
-        let watch_error = watcher
-            .watch(&target, mode)
-            .err()
-            .map(|err| format!("Cannot watch source folder {source}: {err}"));
+        let mut error = watcher.watch(&target, mode).err();
+        #[cfg(test)]
+        if error.is_some() {
+            stall::pass(source, stall::Step::Refused);
+        }
+        // Not there though a check found it: checked anew, or back by now
+        let gone = facts.exists && error.is_some() && !target.is_dir();
+        if error.is_some() && !gone {
+            error = watcher.watch(&target, mode).err();
+        }
+        let watch_error = error.filter(|_| !gone).map(|err| format!("Cannot watch source folder {source}: {err}"));
         if let Some(parent) = parent {
             let _ = watcher.watch(&parent, RecursiveMode::NonRecursive);
         }
-        Registration { watcher: Some(watcher), start_error: None, watch_error }
+        Registration { watcher: Some(watcher), start_error: None, watch_error, gone }
     }
 }
 
@@ -2266,7 +2286,7 @@ fn check_source(source: &str) -> SourceFacts {
     }
 }
 
-/// The folder is there and watched again: its errors no longer hold.
+/// The folder is there and watched again: its errors, unlike a build's, no longer hold.
 fn clear_source_error(status: &mut LinkBuildStatus) {
     let of_source = |e: &str| e.starts_with("Source folder not found:") || e.starts_with("Cannot watch source folder");
     if status.state == BuildState::Error && status.error.as_deref().is_some_and(of_source) {
@@ -2354,6 +2374,7 @@ fn new_runtime(link: PluginLink, generation: u64) -> PluginRuntime {
         missing: false,
         building: false,
         queued: false,
+        failed: false,
         generation,
         status: LinkBuildStatus::default(),
         base: None,
@@ -2548,11 +2569,14 @@ fn spawn_dispatcher(checker: SourceChecker, runner: Arc<dyn BuildRunner>) -> Joi
                     {
                         let mut state = lock_or_recover(lock);
                         let rt = state.entries.get_mut(&id).filter(|rt| rt.generation == generation);
+                        // A folder that went cancelled it, and is due when it is back: `base` stays as it is
                         if let Some(rt) = rt.filter(|_| !cancel.is_cancelled()) {
                             rt.base = Some(base);
                             rt.looked_from = Instant::now();
                         }
                     }
+                    #[cfg(test)]
+                    stall::pass(&link.source_dir, stall::Step::Ready);
                     let outcome = cancel.may_run().then(|| checker.build(&*runner, &link, &cancel));
                     let mut state = lock_or_recover(lock);
                     if !state.active_builds.get(&id).is_some_and(|active| Arc::ptr_eq(active, &cancel)) {
@@ -2564,9 +2588,11 @@ fn spawn_dispatcher(checker: SourceChecker, runner: Arc<dyn BuildRunner>) -> Joi
                         // Also after an edit of the link cancelled it: the build of
                         // the new command can start now
                         rt.building = false;
-                        let outcome = outcome.filter(|_| rt.generation == generation && !cancel.is_cancelled() && !rt.missing);
+                        let current = rt.generation == generation;
+                        let outcome = outcome.filter(|_| current && !cancel.is_cancelled());
                         if let Some(outcome) = outcome {
                             rt.settling = true;
+                            rt.failed = !outcome.ok;
                             rt.looked_from = Instant::now();
                             rt.status = LinkBuildStatus {
                                 state: if outcome.ok {
@@ -2583,6 +2609,15 @@ fn spawn_dispatcher(checker: SourceChecker, runner: Arc<dyn BuildRunner>) -> Joi
                             };
                             // Edits made during the build, or its own output?
                             checker.request_walk(&mut state, &link.source_dir, true);
+                        } else if current {
+                            // The folder went away during it. What it was to build is
+                            // not built: due when the folder is back, even unchanged
+                            rt.base = None;
+                            rt.edited = true;
+                            if !rt.missing {
+                                // Back already, and the look at it may be over
+                                checker.request_walk(&mut state, &link.source_dir, true);
+                            }
                         }
                     }
                     cvar.notify_all();
@@ -2605,11 +2640,17 @@ fn lock_or_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub(crate) mod stall {
     use super::*;
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
     pub(crate) enum Step {
         Check,
         Watch,
+        /// The folder could not be watched.
+        Refused,
+        /// A registration ended, and what it says is not known yet.
+        Watched,
         Walk,
+        /// A build has looked at the folder, and runs nothing yet.
+        Ready,
         /// By working folder: a build looks at its folders.
         Build,
         /// By working folder: the shell is there, and nothing runs in it yet.
@@ -2620,28 +2661,28 @@ pub(crate) mod stall {
         Ended,
     }
 
-    /// By folder: the step that hangs, and how many threads reached it.
-    static HELD: Mutex<BTreeMap<String, (Step, usize)>> = Mutex::new(BTreeMap::new());
+    /// The steps that hang, by folder, and how many threads reached each.
+    static HELD: Mutex<BTreeMap<(String, Step), usize>> = Mutex::new(BTreeMap::new());
     static CHANGED: Condvar = Condvar::new();
 
-    pub(crate) struct Stall(String);
+    pub(crate) struct Stall((String, Step));
 
     impl Stall {
         pub(crate) fn hold(source: &Path, step: Step) -> Self {
-            let source = source.display().to_string();
-            lock_or_recover(&HELD).insert(source.clone(), (step, 0));
-            Self(source)
+            let at = (source.display().to_string(), step);
+            lock_or_recover(&HELD).insert(at.clone(), 0);
+            Self(at)
         }
 
         pub(crate) fn reached(&self) -> usize {
-            lock_or_recover(&HELD)[&self.0].1
+            lock_or_recover(&HELD)[&self.0]
         }
 
         pub(crate) fn wait_reached(&self) {
             let (held, _) = CHANGED
-                .wait_timeout_while(lock_or_recover(&HELD), Duration::from_secs(10), |h| h[&self.0].1 == 0)
+                .wait_timeout_while(lock_or_recover(&HELD), Duration::from_secs(10), |h| h[&self.0] == 0)
                 .unwrap();
-            assert!(held[&self.0].1 > 0, "no check reached {}", self.0);
+            assert!(held[&self.0] > 0, "no check reached {:?}", self.0);
         }
     }
 
@@ -2653,13 +2694,12 @@ pub(crate) mod stall {
     }
 
     pub(super) fn pass(source: &str, step: Step) {
+        let at = (source.to_owned(), step);
         let mut held = lock_or_recover(&HELD);
-        match held.get_mut(source) {
-            Some((at, reached)) if *at == step => *reached += 1,
-            _ => return,
-        }
+        let Some(reached) = held.get_mut(&at) else { return };
+        *reached += 1;
         CHANGED.notify_all();
-        while held.contains_key(source) {
+        while held.contains_key(&at) {
             held = CHANGED.wait(held).unwrap_or_else(|p| p.into_inner());
         }
     }
@@ -4152,6 +4192,8 @@ mod tests {
             fill(&source);
             let stall = stall::Stall::hold(&source, stall::Step::Watch);
             let mgr = PluginLinkManager::open_with_runner(&cfg, Duration::from_millis(20), runner);
+            // Its registration hangs on purpose: it is never late
+            lock_or_recover(&mgr.state.0).watch_wait = Duration::from_secs(3600);
             stall.wait_reached();
             Self { source, cfg, mgr, stall: Some(stall), _tmp: tmp }
         }
@@ -4870,6 +4912,280 @@ mod tests {
             status(&snapshot_of(&mgr), "share").state == BuildState::Ok
         }));
         assert_eq!(runner.runs("share"), 1);
+    }
+
+    /// The folder goes away while an edit is built and comes back as it was:
+    /// after the build has ended, or before.
+    #[cfg(unix)]
+    #[test]
+    fn an_edit_whose_build_the_folder_left_is_built_when_it_is_back() {
+        for back_first in [false, true] {
+            let (release, wait) = mpsc::channel::<()>();
+            let wait = Mutex::new(wait);
+            let runner = Arc::new(WorkRunner(move |_: &Path, n: usize| {
+                if n == 1 {
+                    let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(20));
+                }
+            }, AtomicUsize::new(0)));
+            let local = Unwatched::open(runner.clone(), |source| fs::write(source.join("index.ts"), "v1").unwrap());
+            assert!(local.at_rest());
+            fs::write(local.source.join("index.ts"), "v2, longer").unwrap();
+            local.send(WRITTEN, &local.source.join("index.ts"));
+            assert!(wait_until(Duration::from_secs(10), || runner.1.load(Ordering::SeqCst) == 1));
+
+            let missing = || lock_or_recover(&local.mgr.state.0).entries["local"].missing;
+            let seen = |gone: bool| wait_until(Duration::from_secs(10), || {
+                let _ = local.mgr.snapshot();
+                missing() == gone
+            });
+            let source = local.source.display().to_string();
+            let away = local.source.with_extension("away");
+            let ended = || wait_until(Duration::from_secs(10), || lock_or_recover(&local.mgr.state.0).active_builds.is_empty());
+            fs::rename(&local.source, &away).unwrap();
+            assert!(seen(true));
+            if !back_first {
+                release.send(()).unwrap();
+                assert!(ended());
+            }
+            fs::rename(&away, &local.source).unwrap();
+            assert!(seen(false));
+            if back_first {
+                // Its registration hangs, so only the end of the build has it looked at
+                release.send(()).unwrap();
+            } else {
+                // As the end of its registration does, which hangs in this test
+                local.mgr.checker.request_walk(&mut lock_or_recover(&local.mgr.state.0), &source, true);
+            }
+            assert!(wait_until(Duration::from_secs(10), || {
+                status(&snapshot_of(&local.mgr), "local").state == BuildState::Ok
+            }), "back first: {back_first}");
+            assert!(local.at_rest());
+            assert_eq!(runner.1.load(Ordering::SeqCst), 2, "back first: {back_first}");
+        }
+    }
+
+    /// The same when the folder goes before the build runs anything, or when
+    /// the build fails for it and ends before a check finds it gone.
+    #[cfg(unix)]
+    #[test]
+    fn an_edit_whose_build_did_not_run_or_failed_as_the_folder_went_is_built_when_it_is_back() {
+        struct Failing(PathBuf, bool, AtomicUsize);
+        impl BuildRunner for Failing {
+            fn run(&self, link: &PluginLink, _plugins_dir: &Path, _tmp: Option<&Path>, _cancel: &BuildCancel) -> BuildOutcome {
+                let ok = self.2.fetch_add(1, Ordering::SeqCst) > 0 || !self.1;
+                if !ok {
+                    fs::rename(&link.source_dir, &self.0).unwrap();
+                }
+                BuildOutcome { ok, error: (!ok).then(|| "no such file".into()), output: String::new(), duration_ms: 1 }
+            }
+        }
+        for fails in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let away = tmp.path().join("away");
+            let runner = Arc::new(Failing(away.clone(), fails, AtomicUsize::new(0)));
+            let local = Unwatched::open(runner.clone(), |source| fs::write(source.join("index.ts"), "v1").unwrap());
+            assert!(local.at_rest());
+            let missing = |gone: bool| wait_until(Duration::from_secs(10), || {
+                let _ = local.mgr.snapshot();
+                lock_or_recover(&local.mgr.state.0).entries["local"].missing == gone
+            });
+            let stall = (!fails).then(|| stall::Stall::hold(&local.source, stall::Step::Ready));
+            fs::write(local.source.join("index.ts"), "v2, longer").unwrap();
+            local.send(WRITTEN, &local.source.join("index.ts"));
+            if let Some(stall) = &stall {
+                stall.wait_reached();
+                fs::rename(&local.source, &away).unwrap();
+            }
+            assert!(missing(true), "fails: {fails}");
+            drop(stall);
+            assert!(wait_until(Duration::from_secs(10), || lock_or_recover(&local.mgr.state.0).active_builds.is_empty()));
+            assert_eq!(status(&snapshot_of(&local.mgr), "local").state, BuildState::Error);
+
+            fs::rename(&away, &local.source).unwrap();
+            assert!(missing(false), "fails: {fails}");
+            // As the end of its registration does
+            let source = local.source.display().to_string();
+            local.mgr.checker.request_walk(&mut lock_or_recover(&local.mgr.state.0), &source, true);
+            assert!(wait_until(Duration::from_secs(10), || {
+                status(&snapshot_of(&local.mgr), "local").state == BuildState::Ok
+            }), "fails: {fails}");
+            assert!(local.at_rest());
+            assert_eq!(runner.2.load(Ordering::SeqCst), 1 + usize::from(fails), "fails: {fails}");
+        }
+    }
+
+    /// The build fails as the folder goes, and before a check finds that, a
+    /// failed registration has replaced what the status says of the build.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_build_runs_once_each_time_its_folder_is_back_whatever_the_status_says() {
+        struct Failing(PathBuf, AtomicUsize, Mutex<Option<stall::Stall>>);
+        impl BuildRunner for Failing {
+            fn run(&self, link: &PluginLink, _plugins_dir: &Path, _tmp: Option<&Path>, _cancel: &BuildCancel) -> BuildOutcome {
+                if self.1.fetch_add(1, Ordering::SeqCst) == 0 {
+                    // From here on no check finds anything
+                    let stall = stall::Stall::hold(Path::new(&link.source_dir), stall::Step::Check);
+                    stall.wait_reached();
+                    fs::rename(&link.source_dir, &self.0).unwrap();
+                    *lock_or_recover(&self.2) = Some(stall);
+                }
+                BuildOutcome { ok: false, error: Some("no such file".into()), output: String::new(), duration_ms: 1 }
+            }
+        }
+        let tmp = TempDir::new().unwrap();
+        let away = tmp.path().join("away");
+        let runner = Arc::new(Failing(away.clone(), AtomicUsize::new(0), Mutex::new(None)));
+        let local = Unwatched::open(runner.clone(), |source| fs::write(source.join("index.ts"), "v1").unwrap());
+        assert!(local.at_rest());
+        let source = local.source.display().to_string();
+        let facts = check_source(&source);
+        let error = || lock_or_recover(&local.mgr.state.0).entries["local"].status.error.clone().unwrap_or_default();
+        let missing = |gone: bool| assert!(wait_until(Duration::from_secs(10), || {
+            let _ = local.mgr.snapshot();
+            lock_or_recover(&local.mgr.state.0).entries["local"].missing == gone
+        }));
+        let runs = |n: usize| {
+            // As the end of its registration does, which hangs in this test
+            local.mgr.checker.request_walk(&mut lock_or_recover(&local.mgr.state.0), &source, true);
+            assert!(local.at_rest());
+            assert_eq!((runner.1.load(Ordering::SeqCst), error().as_str()), (n, "no such file"));
+        };
+
+        fs::write(local.source.join("index.ts"), "v2, longer").unwrap();
+        local.send(WRITTEN, &local.source.join("index.ts"));
+        assert!(wait_until(Duration::from_secs(10), || error() == "no such file"));
+        let refused = Registration { watcher: None, start_error: None, watch_error: Some(format!("Cannot watch source folder {source}")), gone: false };
+        local.mgr.checker.publish_watch(&source, facts, refused);
+        assert!(error().starts_with("Cannot watch source folder"));
+        drop(lock_or_recover(&runner.2).take());
+        missing(true);
+
+        fs::rename(&away, &local.source).unwrap();
+        missing(false);
+        runs(2);
+        // It is there: no reason for another
+        let _ = local.mgr.snapshot();
+        runs(2);
+        fs::rename(&local.source, &away).unwrap();
+        missing(true);
+        fs::rename(&away, &local.source).unwrap();
+        missing(false);
+        runs(3);
+
+        // Of the link as it was: once edited, it has no build that failed
+        let edited = PluginLink { build_command: "echo again".into(), ..snapshot_of(&local.mgr).links[0].link.clone() };
+        local.mgr.save_links(vec![edited], None).unwrap();
+        fs::rename(&local.source, &away).unwrap();
+        missing(true);
+        fs::rename(&away, &local.source).unwrap();
+        missing(false);
+        local.mgr.checker.request_walk(&mut lock_or_recover(&local.mgr.state.0), &source, true);
+        assert!(local.at_rest());
+        assert_eq!(runner.1.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn a_folder_that_was_away_as_its_watcher_registered_keeps_its_build_and_is_watched() {
+        for step in [stall::Step::Refused, stall::Step::Watched] {
+            let runner = Arc::new(CountingRunner::default());
+            let mut local = Unwatched::open(runner.clone(), |_| ());
+            let source = local.source.display().to_string();
+            let away = local.source.with_extension("away");
+            let registering = stall::Stall::hold(&local.source, step);
+            fs::rename(&local.source, &away).unwrap();
+            assert_eq!(status(&snapshot_of(&local.mgr), "local").state, BuildState::Error);
+            local.stall = None;
+            registering.wait_reached();
+
+            // It is back and built before the failed registration is known
+            fs::rename(&away, &local.source).unwrap();
+            assert_eq!(status(&snapshot_of(&local.mgr), "local").state, BuildState::Idle);
+            local.mgr.rebuild("local").unwrap();
+            assert!(local.at_rest());
+            assert_eq!(status(&snapshot_of(&local.mgr), "local").state, BuildState::Ok);
+            drop(registering);
+            wait_source_watched(&local.mgr, &source);
+            let built = status(&snapshot_of(&local.mgr), "local");
+            assert_eq!((built.state, built.error), (BuildState::Ok, None), "{step:?}");
+
+            // By an event: no periodic walk finds the edit
+            assert!(local.at_rest());
+            lock_or_recover(&local.mgr.state.0).sources.get_mut(&source).unwrap().walk_at = None;
+            let before = runner.runs("local");
+            fs::write(local.source.join("index.ts"), "v2").unwrap();
+            assert!(wait_until(native_event_timeout(10), || runner.runs("local") > before), "{step:?}");
+        }
+    }
+
+    /// The folder goes before the build ran anything and is back before the
+    /// dispatcher let go of the build: without a dispatcher, step by step.
+    #[test]
+    fn a_folder_that_goes_cancels_its_build_in_one_step_and_a_check_finds_the_edit_again() {
+        let (_tmp, cfg, links) = linked(&["local"]);
+        let source = links[0].source_dir.clone();
+        let there = check_source(&source);
+        let gone = SourceFacts { exists: false, ..there.clone() };
+        #[cfg(unix)]
+        let gone = SourceFacts { id: None, ..gone };
+        let checker = SourceChecker {
+            state: Default::default(),
+            dir: cfg.clone(),
+            plugins_dir: plugins_dir(&cfg),
+            debounce: Duration::from_millis(20),
+        };
+        let build = BuildCancel::new();
+        build.prepare();
+        {
+            let mut state = lock_or_recover(&checker.state.0);
+            let mut rt = new_runtime(links[0].clone(), 1);
+            rt.building = true;
+            rt.status.state = BuildState::Building;
+            state.entries.insert("local".into(), rt);
+            state.active_builds.insert("local".into(), Arc::clone(&build));
+        }
+        let check = |facts: &SourceFacts| {
+            {
+                let mut state = lock_or_recover(&checker.state.0);
+                state.checks.insert(source.clone(), SourceCheck { started: Instant::now(), again: false });
+                // No registration: its watcher is there
+                state.sources.entry(source.clone()).or_default().watched = Some(facts.clone());
+            }
+            checker.publish_facts(&source, facts.clone());
+        };
+
+        // A cancel that takes its time: nobody sees the folder gone before it
+        let preparing = lock_or_recover(&build.preparing);
+        thread::scope(|scope| {
+            let finds = scope.spawn(|| check(&gone));
+            let mut busy = 0;
+            while busy < 20 {
+                match checker.state.0.try_lock() {
+                    Ok(state) if state.entries["local"].missing => break,
+                    Ok(_) => busy = 0,
+                    Err(_) => busy += 1,
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            let cancelled = build.is_cancelled();
+            drop(preparing);
+            finds.join().unwrap();
+            assert!(busy == 20 || cancelled, "missing, and its build may still run");
+        });
+        assert!(build.is_cancelled());
+
+        // A look while the build still counts as busy finds nothing, and the
+        // next check has the folder looked at once more
+        lock_or_recover(&checker.state.0).sources.get_mut(&source).unwrap().look_at = Some(Instant::now());
+        checker.look(&source, true);
+        lock_or_recover(&checker.state.0).forget_unstarted();
+        check(&there);
+        assert!(wait_until(Duration::from_secs(10), || {
+            let state = lock_or_recover(&checker.state.0);
+            state.walks.is_empty() && state.sources[&source].look_at.is_some()
+        }));
+        thread::sleep(Duration::from_millis(30));
+        checker.look(&source, true);
+        assert!(lock_or_recover(&checker.state.0).entries["local"].queued);
     }
 
     #[test]

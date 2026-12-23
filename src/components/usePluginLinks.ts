@@ -13,28 +13,30 @@ export const toLinks = (items: LinkSnapshot[]): PluginLink[] =>
 
 /**
  * The linked plugin sources, read from the service while the page is shown.
- * The page shows what goes wrong: `setInvalid` for the links file,
- * `setFailed` for a read or an action.
+ * The page shows what goes wrong: `setInvalid` for the links file, `setUnreadable`
+ * for a read of it, `setFailed` for an action, which stays until the next action.
  */
-export function usePluginLinks(api: PluginLinksApi, setInvalid: (message: string) => void, setFailed: (message: string) => void) {
+export function usePluginLinks(
+  api: PluginLinksApi, setInvalid: (message: string) => void, setUnreadable: (message: string) => void, setFailed: (message: string) => void,
+) {
   const [links, setLinks] = useState<LinkSnapshot[]>([]);
   const [read, setRead] = useState(false);
   const [unread, setUnread] = useState(false);
   const [stopped, setStopped] = useState(false);
   const [busy, setBusy] = useState(false);
   const mounted = useRef(true);
-  const unreadRef = useRef(false);
   const stoppedRef = useRef(false);
+  /** The last action failed for the same reason as `stopped`, which the page says by itself */
+  const failedStopped = useRef(false);
 
   const apply = useCallback((snap: PluginLinksSnapshot) => {
     setLinks(snap.links);
     setInvalid(snap.error ?? '');
-    if (unreadRef.current) setFailed('');
-    unreadRef.current = false;
+    setUnreadable('');
     stoppedRef.current = false;
     setUnread(false);
     setStopped(false);
-  }, [setInvalid, setFailed]);
+  }, [setInvalid, setUnreadable]);
 
   const refresh = useCallback(async () => {
     try {
@@ -43,13 +45,13 @@ export function usePluginLinks(api: PluginLinksApi, setInvalid: (message: string
     } catch (e) {
       if (!mounted.current) return;
       stoppedRef.current = notAllowed(e);
-      unreadRef.current = !stoppedRef.current;
       setStopped(stoppedRef.current);
-      setUnread(unreadRef.current);
-      setFailed(stoppedRef.current ? '' : `The saved plugin links could not be read, so nothing can be saved over them: ${errorText(e)}`);
+      setUnread(!stoppedRef.current);
+      if (stoppedRef.current && failedStopped.current) setFailed('');
+      setUnreadable(stoppedRef.current ? '' : `The saved plugin links could not be read, so nothing can be saved over them: ${errorText(e)}`);
     }
     if (mounted.current) setRead(true);
-  }, [api, apply, setFailed]);
+  }, [api, apply, setUnreadable, setFailed]);
 
   useEffect(() => {
     mounted.current = true;
@@ -70,10 +72,12 @@ export function usePluginLinks(api: PluginLinksApi, setInvalid: (message: string
   const run = useCallback(async (act: () => Promise<unknown>): Promise<boolean> => {
     setBusy(true);
     setFailed('');
+    failedStopped.current = false;
     try {
       await act();
       return true;
     } catch (e) {
+      failedStopped.current = notAllowed(e);
       if (mounted.current) setFailed(errorText(e));
       return false;
     } finally {
@@ -82,8 +86,10 @@ export function usePluginLinks(api: PluginLinksApi, setInvalid: (message: string
   }, [setFailed]);
 
   const answered = (snap: PluginLinksSnapshot) => { if (mounted.current) apply(snap); };
+  /** Its trust has ended, also while the links cannot be read again to say so */
+  const untrusted = (id: string) => { if (mounted.current) setLinks((all) => all.map((l) => (l.id === id ? { ...l, trusted: false } : l))); };
   return {
-    links, read, unread, stopped, busy, refresh, run,
+    untrusted, links, read, unread, stopped, busy, refresh, run,
     save: (next: PluginLink[], rebuildId?: string) => run(async () => answered(await api.save(next, rebuildId))),
     rebuild: (id: string) => run(async () => answered(await api.rebuild(id))),
   };

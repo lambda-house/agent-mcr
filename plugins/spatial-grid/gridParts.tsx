@@ -543,7 +543,8 @@ export function GridCard({
       onPointerDown={(e) => onPointerDown(e, h.id)}
       onDoubleClick={() => onOpen(h.id)}
       onKeyDown={(e) => {
-        if (e.key === 'Enter') onOpen(h.id);
+        // Not an Enter on a button inside the card: that is the button's
+        if (e.key === 'Enter' && e.target === e.currentTarget) onOpen(h.id);
       }}
       onPointerEnter={() => onHover(h.id)}
       onPointerLeave={() => onHover(null)}

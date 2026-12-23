@@ -627,10 +627,12 @@ pub fn approve(config_dir: &Path, id: &str, ask: impl FnOnce(String) -> bool) ->
     if !ask(approval_question(&before, &plugins_dir(config_dir).join(id), changed)) {
         return Ok(false);
     }
+    // Read again under the lock a trusted build publishes under: what is approved is what is there
+    let lock = lock_approvals(config_dir)?;
     if load()?.digest != before.digest {
         return Err(format!("The plugin {id} changed while you were asked, so nothing was approved: look at it and approve it again"));
     }
-    update_approvals(config_dir, &lock_approvals(config_dir)?, |kept| set_approved(kept, &before))?;
+    update_approvals(config_dir, &lock, |kept| set_approved(kept, &before))?;
     Ok(true)
 }
 
@@ -1499,6 +1501,28 @@ mod tests {
         assert!(approve(dir, "missing", |_| true).is_err());
         assert!(approve(dir, "../alpha", |_| true).is_err());
         assert!(revoke(dir, "../alpha").is_err());
+    }
+
+    /// A trusted build publishes under the approvals lock: what it wrote while
+    /// the answer waited for that lock was not shown, so it is not approved.
+    #[test]
+    fn an_answer_that_waited_for_a_build_to_publish_approves_nothing() {
+        let (tmp, root) = config_with_alpha();
+        let dir = tmp.path().to_path_buf();
+        let lock = lock_approvals(&dir).unwrap();
+        let (asked_tx, asked) = std::sync::mpsc::channel();
+        let approving = {
+            let dir = dir.clone();
+            std::thread::spawn(move || approve(&dir, "alpha", |_| { asked_tx.send(()).unwrap(); true }))
+        };
+        asked.recv_timeout(Duration::from_secs(10)).unwrap();
+        // Time to come to the lock; too short, and this passes for another reason
+        std::thread::sleep(Duration::from_millis(200));
+        fs::write(root.join("alpha").join("index.js"), "other()").unwrap();
+        drop(lock);
+        let err = approving.join().unwrap().unwrap_err();
+        assert!(err.contains("changed while you were asked"), "{err}");
+        assert_eq!(code(&dir), None);
     }
 
     #[test]

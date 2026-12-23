@@ -37,6 +37,7 @@
   "settings.links.invalid",
   "settings.plugins.failed",
   "settings.plugins.invalid",
+  "settings.plugins.unread",
   "settings.preset.failed",
   "settings.runner.failed",
   "slack.open.failed",

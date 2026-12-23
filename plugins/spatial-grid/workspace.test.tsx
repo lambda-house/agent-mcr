@@ -66,6 +66,7 @@ vi.mock('@agent-mcr/host', async (importOriginal) => ({
   harnessApi: {
     status: vi.fn(),
     listSince: vi.fn(),
+    list: vi.fn(),
     resumable: vi.fn(),
     installedAgents: vi.fn(),
     spawn: vi.fn(),
@@ -619,6 +620,12 @@ describe('Spatial Grid Mode plugin', () => {
       expect(main().textContent).toBe('Start Claude Code');
       expect(main().disabled).toBe(false);
       expect(host.querySelector('[role="alert"]')?.textContent).toContain('no such command');
+
+      // The next action starts clean, also when the choice is cancelled
+      vi.mocked(pickDirectory).mockResolvedValue(null);
+      await chooseFolder([...folder().options].find((o) => o.textContent === 'Choose another folder…')!.value);
+      expect(pickDirectory).toHaveBeenCalled();
+      expect(host.querySelector('[role="alert"]')).toBeNull();
     });
 
     it('asks only for a folder on the first run, once it knows that it is one', async () => {
@@ -650,12 +657,17 @@ describe('Spatial Grid Mode plugin', () => {
       // Said once: not also in the notice strip
       expect(host.querySelector('.sg-consent')).toBeNull();
 
+      vi.mocked(harnessApi.allowBackground).mockRejectedValueOnce(new Error('launchd said no'));
+      await act(async () => main().click());
+      expect(host.textContent).toContain('launchd said no');
+
       vi.mocked(harnessApi.allowBackground).mockResolvedValue(true);
       vi.mocked(harnessApi.status).mockResolvedValue(makeStatus());
       vi.mocked(harnessApi.resumable).mockResolvedValue([past({ agent: 'codex' })]);
       await act(async () => main().click());
       await flush();
-      expect(harnessApi.allowBackground).toHaveBeenCalled();
+      expect(harnessApi.allowBackground).toHaveBeenCalledTimes(2);
+      expect(host.textContent).not.toContain('launchd said no');
       expect(main().textContent).toBe('Start Codex');
     });
 
@@ -1024,6 +1036,19 @@ describe('Spatial Grid Mode plugin', () => {
       await press('Add tests is still running', 'Force close');
       expect(harnessApi.signal).toHaveBeenLastCalledWith('sess-2', 'KILL');
       expect(ids()).toEqual(['sess-1']);
+    });
+
+    it('keeps why a session could not be closed when the next status read works', async () => {
+      vi.mocked(harnessApi.signal).mockRejectedValue(new Error('no such process'));
+      vi.mocked(harnessApi.list).mockResolvedValue([makeSession(), idle2()]);
+      await showGrid();
+      await close('Add tests');
+      const reads = vi.mocked(harnessApi.status).mock.calls.length;
+      await tick(6500);
+      await tick(500);
+      expect(vi.mocked(harnessApi.status).mock.calls.length).toBeGreaterThan(reads);
+      expect(ids()).toContain('sess-2');
+      expect(toastSaying('Add tests was not closed').textContent).toContain('no such process');
     });
 
     it('tells of a kept worktree in a plain toast', async () => {
@@ -1497,5 +1522,103 @@ describe('Spatial Grid Mode plugin', () => {
     expect(expanded()).toBeNull();
     expect(windowIds()).toHaveLength(0);
     expect(gridCards()).toHaveLength(2);
+  });
+
+  const press = async (key: string, more: KeyboardEventInit = {}) => {
+    const mod = key === 'Escape' ? {} : PLATFORM === 'macos' ? { metaKey: true } : { ctrlKey: true };
+    const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...mod, ...more });
+    await act(async () => void document.body.dispatchEvent(event));
+    await flush();
+    return event;
+  };
+  const show = async () => {
+    pluginRegistry.setEnabled(plugin.id, true);
+    await act(async () => root.render(<GridWorkspace titleBar="native" />));
+    await flush();
+  };
+
+  it('the keys and the Control Panel act on the agent in the panel', async () => {
+    await show();
+    await openFromGrid('Add tests');
+    await press('g', { shiftKey: true });
+    expect(expanded()!.querySelector('[data-testid="changes-pane"]')?.getAttribute('data-session-id')).toBe('sess-2');
+    await openPalette();
+    await chooseFromPalette('Profile & Usage');
+    expect(expanded()!.querySelector('[data-testid="profile-pane"]')?.textContent).toBe('sess-2');
+    expect(windowIds()).toEqual([]);
+
+    // Close is the panel's, not the window's (or the app's) behind it
+    expect((await press('w')).defaultPrevented).toBe(true);
+    await settle(320);
+    expect(expanded()).toBeNull();
+    expect((await press('w')).defaultPrevented).toBe(false);
+  });
+
+  it('Esc closes a dialog over the panel first', async () => {
+    await show();
+    await openFromGrid('Fix auth');
+    const settings = document.createElement('div');
+    settings.setAttribute('role', 'dialog');
+    document.body.append(settings);
+    expect((await press('Escape')).defaultPrevented).toBe(false);
+    await settle(320);
+    expect(expanded()).not.toBeNull();
+    settings.remove();
+    await press('Escape');
+    await settle(320);
+    expect(expanded()).toBeNull();
+  });
+
+  it('forgets a half-made new session however the Control Panel is closed', async () => {
+    await show();
+    for (const close of [() => press('Escape'), () => press('k')]) {
+      await press('t');
+      expect(paletteText()).toContain('Start Claude Code in');
+      await close();
+      await press('k');
+      expect(paletteText()).toContain('New Claude Code');
+      expect(paletteText()).not.toContain('Start Claude Code in');
+      await press('Escape');
+    }
+  });
+
+  it('"need you" goes round all that ask', async () => {
+    const asking = ['a', 'b', 'c'].map((id) => {
+      const h = makeSession({ id, name: `Agent ${id}`, state: 'idle' });
+      (h.harness as { attention?: unknown }).attention = { kind: 'permission', text: 'Allow?', since: 1 };
+      return h;
+    });
+    vi.mocked(harnessApi.listSince).mockResolvedValue({ stamp: '1', sessions: asking });
+    await show();
+    const seen: string[] = [];
+    for (let i = 0; i < 4; i += 1) {
+      await clickButton('.sg-attention-btn');
+      seen.push(terminalIds().join());
+    }
+    expect(seen).toEqual(['a', 'b', 'c', 'a']);
+  });
+
+  it('keeps why an action failed when the next status read works', async () => {
+    vi.mocked(harnessApi.supervisor).mockRejectedValue(new Error('no such process'));
+    await show();
+    await openPalette();
+    await chooseFromPalette('Open Supervisor');
+    const reads = vi.mocked(harnessApi.status).mock.calls.length;
+    await openPalette();
+    await chooseFromPalette('Refresh Sessions');
+    expect(vi.mocked(harnessApi.status).mock.calls.length).toBeGreaterThan(reads);
+    expect(host.querySelector('.sg-error')?.textContent).toContain('no such process');
+
+    // The next action starts clean; what a status read said goes with the next one that works
+    await openFromGrid('Fix auth');
+    await clickButton('.sg-expand button[aria-label^="Close session"]');
+    expect(host.querySelector('.sg-error')).toBeNull();
+    vi.mocked(harnessApi.status).mockRejectedValueOnce(new Error('service is busy'));
+    await openPalette();
+    await chooseFromPalette('Refresh Sessions');
+    expect(host.querySelector('.sg-error')?.textContent).toContain('service is busy');
+    await openPalette();
+    await chooseFromPalette('Refresh Sessions');
+    expect(host.querySelector('.sg-error')).toBeNull();
   });
 });

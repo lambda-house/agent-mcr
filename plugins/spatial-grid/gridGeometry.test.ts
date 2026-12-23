@@ -13,13 +13,14 @@ import {
   hasCollision,
   packRects,
   pxToGrid,
+  rectsOverlap,
   routeEdges,
   samplePolyline,
   simplifyOrthogonal,
   type Obstacle,
   type PxRect,
 } from './gridGeometry';
-import { MAX_CARD_ROWS, fitRows, makeRoom, settleRows, framesClash, isCompact, placeNewCards, reportTraffic, sessionLinks, sessionTraffic, trafficSnapshot, visibleObstacles } from './gridModel';
+import { MAX_CARD_ROWS, expandProject, fitRows, makeRoom, moveItems, settleRows, framesClash, isCompact, placeNewCards, reportTraffic, sessionLinks, sessionTraffic, trafficSnapshot, visibleObstacles } from './gridModel';
 
 const runsOver = (a: Array<{ x: number; y: number }>, b: Array<{ x: number; y: number }>) => {
   const drawn = tracks();
@@ -331,5 +332,42 @@ describe('grid model', () => {
     expect(next.cards.c.row).toBe(7);
     // Nothing to move: the same layout back
     expect(makeRoom(next, nodes, '/a')).toBe(next);
+  });
+
+  const at = (col: number, row: number, more = {}) => ({ col, row, colSpan: 3, rowSpan: 2, ...more });
+  const abc = ['a', 'b', 'c'].map((id) => ({ id, project: `/${id}` }));
+  const clash = (layout: Parameters<typeof makeRoom>[0], nodes = abc) =>
+    framesClash(nodes, visibleObstacles(nodes, layout), new Set(nodes.map((n) => n.project)));
+
+  it('makeRoom keeps two groups it pushes down off each other', () => {
+    // /a, tall, dropped over /b and /c, which are one under the other
+    const layout = { cards: { a: at(0, 1, { rowSpan: 12 }), b: at(0, 4), c: at(0, 8) }, projects: {} };
+    const next = makeRoom(layout, abc, '/a');
+    expect(next.cards.a).toEqual(layout.cards.a);
+    expect(clash(next)).toBe(false);
+    expect(next.cards.c.row).toBeGreaterThan(next.cards.b.row);
+  });
+
+  it('a collapsed project moves with the cards it hides, by hand and when it makes room', () => {
+    const layout = { cards: { a: at(0, 1), b: at(0, 9) }, projects: { '/b': { col: 0, row: 9, collapsed: true } } };
+    const moved = moveItems(layout, abc, new Set(['proj:/b']), 4, -2);
+    expect([moved.projects['/b'], moved.cards.b]).toMatchObject([{ col: 4, row: 7 }, { col: 4, row: 7 }]);
+    expect(moved.cards.a).toEqual(layout.cards.a);
+
+    const under = { ...layout, projects: { '/b': { col: 0, row: 2, collapsed: true } } };
+    const next = makeRoom(under, abc, '/a');
+    expect([next.projects['/b'].row, next.cards.b.row]).toEqual([3, 10]);
+  });
+
+  it('a project opens as one block where it is, and what is there now makes room', () => {
+    const nodes = [...abc, { id: 'b2', project: '/b' }];
+    // /a was moved to where /b's cards are; b2 came while /b was closed and lies on b
+    const layout = { cards: { a: at(1, 5), b: at(0, 5), b2: at(1, 5), c: at(0, 20) }, projects: { '/b': { col: 0, row: 5, collapsed: true } } };
+    const next = expandProject(layout, nodes, '/b');
+    expect(next.projects['/b'].collapsed).toBe(false);
+    expect(next.cards.b).toEqual(layout.cards.b);
+    expect(rectsOverlap(next.cards.b, next.cards.b2)).toBe(false);
+    expect(clash(next, nodes)).toBe(false);
+    expect(next.cards.c).toEqual(layout.cards.c);
   });
 });
