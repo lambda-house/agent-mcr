@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- A Claude Code session is idle again a few seconds after you press Esc, or after an API error stops its turn; before, it stayed "working" until its next turn ended. An open task of that turn is shown as failed, and the session that gave it is told that the work stopped (MCR-695, MCR-173).
+- A Claude Code session is idle again a few seconds after you press Esc, or after an API error stops its turn; before, it stayed "working" until its next turn ended. An open task of that turn is shown as failed, and the session that gave it is told that no end was reported and to check the work (MCR-695, MCR-173).
 
 - When a message or a task can't be typed into a session, its row now says so under an open report too: an unsent line stands in the input box, or Agent MCR can't see an empty input box, or can't tell that the conversation in the terminal is the session's own. You and its supervisor are told once. If you close the report and the work still waits, the row keeps showing it, without a second notification. Before, a session that had asked you something stayed silently blocked.
 

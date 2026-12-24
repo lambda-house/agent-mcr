@@ -10,7 +10,7 @@ Related [Feature Delivery runs](units.md), [typing holds](typing-holds.md), [seq
 
 **Rules**
 - Claude's `mcr` server is allowed on the command line too (`Claude::harness_rules`), as the settings file's rules are not enough (facts below). Never name the Supervisor's server there: `terminal_write` must ask at each call (MCR-76).
-- Codex's turn end counts only for the session's own thread. `hook` asks `top_level_thread` which thread is the person's: a subagent's or the title writer's turn end taken for the session's left it `working` for good, with no notice typed.
+- Codex's turn end counts only for the session's own thread. `hook` asks `top_level_thread` which thread is the person's: a subagent's or the title writer's, taken for the session's, left it `working` for good.
 - A hook with an `agent_id` (a subagent's) never moves the conversation, clears a mark or changes the state; a request for approval is kept from any thread, because the terminal waits whichever asks.
 - A session that asks a question before its first hook (`stalled`, Claude's questions at start) gets a mark. A Codex that has ended no turn gets a task only when `Adapter::at_prompt` sees the input box: typed text would answer whatever is on the screen.
 - What a session wants to run stays in memory (owner, 18 Nov 2026): a mark whose text may hold a command line has `Attention.unsaved`, `saved` writes `UNSAVED_PROMPT` in its place, and `waiting_notice` points to `session_status` instead of quoting. Set it on every new mark of that kind.
@@ -19,8 +19,8 @@ Related [Feature Delivery runs](units.md), [typing holds](typing-holds.md), [seq
 **Reading the terminal (`look`, MCR-71)**
 - Codex's notify hook misses approval requests, and the first turn until its end.
 - Removing a mark restores `Attention.was`, so idle sessions drain their queues. A Codex title clears a reported mark only if it asked at the last look under it.
-- Claude (MCR-539): only an empty composer clears a mark; look for it before claim and paste, for the sent words before Enter. A suggestion is empty only by its drawing (`claude_faint_text`); an Enter could send it: a raw one goes alone or after plain text.
-- Claude sends no hook for an interrupted turn (MCR-695): only its resting title (`✳`) with its input box ends one, as the title rests at a prompt too. With titles off it stays `working`.
+- Claude (MCR-539): look for an empty composer before claim and paste, for the sent words before Enter. A suggestion is empty only by its drawing (`claude_faint_text`); an Enter could send it: a raw one goes alone or after plain text.
+- Claude sends no hook for an interrupted turn (MCR-695). Its title (`✳`) rests at an open prompt too, which a panel can hide over an empty box: only its own end line right above the box ends a turn, or a mark at rest. Titles off or a menu there: still `working`. A lost `Stop` fails its task too.
 - Rejected: `tui.notification_condition` always: Codex announces every turn end too.
 
 **Codex's own hooks (MCR-74)**
@@ -31,14 +31,14 @@ Related [Feature Delivery runs](units.md), [typing holds](typing-holds.md), [seq
 
 ## A session's conversation (MCR-179)
 
-Codex's folder question offers "Back to Agent Command Center", a list of every Codex task on the machine. On 26 Nov a validator opened another session's task there; its hook bound that thread to the wrong session.
+Codex's folder question offers a list of every Codex task on the machine. On 26 Nov a validator opened another session's task there; its hook bound it to the wrong session.
 
 **Rules**
 - `takes_conversation` alone decides whether a session takes a conversation: the one it was launched with (`Tracked.launch_conversation`), or one proved to have begun after `Tracked.launched`. Never one another session holds, one this session rejected, or a start called `resume` (except for a fork that has no conversation yet).
 - A Codex thread id dates itself (UUIDv7, `uuid7_ms`), compared with no slack, and its rollout must name the session's folder. Without one only a `startup` start binds a thread.
 - Anything else is `Tracked.foreign`: its prompts, tools and turn ends change no state and end no task, but a request for approval is still marked (D6). `FOREIGN_MARK` comes back whenever no other mark stands, so an Enter doesn't take it away.
 - Before a Codex session named its conversation, and later for an idle one without hooks of its own (`conversation_unwatched`), text is typed only on proof (`own_conversation_shown`): a fresh screen in its own folder, or its own rollout open in its process and no other but its subagents'. The proof is read again under the writer lock just before the text.
-- The harness doesn't trust folders for Codex (MCR-181, the owner's decision).
+- The harness doesn't trust folders for Codex (owner, MCR-181).
 
 **Known limits**: only Claude's box is proved again between text and Enter. Raw input trusts the last frame and knows no rebound submit key. An unknown Claude screen delays work; a paste not drawn in 3 s holds it (more blocks the timer). `open_files`: macOS and Linux only.
 
@@ -53,7 +53,7 @@ Codex's folder question offers "Back to Agent Command Center", a list of every C
 
 **Known limits**
 - A state file changed or deleted from outside is not noticed until the store changes.
-- Not built: adopting or ending a session that runs without a record (MCR-322); a cheaper `saved` while an unsaved mark exists (after MCR-335).
+- Not built: adopting or ending a running session without a record (MCR-322); a cheaper `saved` while an unsaved mark exists (after MCR-335).
 
 ## What others may read
 

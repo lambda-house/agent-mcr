@@ -969,14 +969,14 @@ pub trait Adapter: Sync {
         None
     }
     /// Whether the terminal title says that nothing runs, for an agent that
-    /// sends no hook for a turn that was interrupted (MCR-695). It may say so
-    /// at a prompt as well: `turn_over` must hold too. Default: it never says
+    /// sends no hook for a turn that was interrupted (MCR-695). It says so at
+    /// an open prompt as well: `turn_over` must hold too. Default: it never says
     fn title_rests(&self, _title: &str) -> bool {
         false
     }
-    /// Positive proof from the screen that the agent waits for a new message:
-    /// its input box is the last thing there, empty or not, with no question
-    /// and no word that a turn runs. False when unsure
+    /// Positive proof from the screen that the last turn ended: the agent's
+    /// own line about that end stands right above its input box. A box alone
+    /// proves nothing: it can stand below an open prompt. False when unsure
     fn turn_over(&self, _screen: &str) -> bool {
         false
     }
@@ -1308,16 +1308,40 @@ fn claude_input_box_with_text(screen: &str) -> bool {
     !text.is_empty() && !claude_choice(text) && body.len() <= 8 && !body[1..].iter().any(|l| claude_named_rule(l)) && claude_below(text, &below)
 }
 
-/// Claude Code's input box as the last thing on screen, whatever is in it:
-/// after an Esc before any answer it puts the prompt back there (MCR-695). A
-/// text that starts like a menu's choice counts for none, as in
+/// Whether Claude Code's turn ended (MCR-695): `claude_end_line` right above
+/// its input box, whatever is in the box: after an Esc before any answer the
+/// prompt is back there. The box itself proves nothing. With text in it an
+/// approval is drawn above it, and a panel such as /status hides an approval
+/// and leaves the box empty; both stand between the box and any such line. A
+/// text that starts like a menu's choice counts for no box, as in
 /// `claude_input_box_with_text`. The footer's "esc to interrupt" says that a
 /// turn runs, but it goes as soon as the box has text: its absence proves nothing.
 fn claude_turn_over(screen: &str) -> bool {
-    let Some((body, below)) = claude_frame(screen) else { return false };
+    let (Some((body, below)), Some((lines, at, _))) = (claude_frame(screen), claude_frame_at(screen)) else { return false };
     let body = body.join("\n");
     let text = body.trim();
-    !claude_choice(text) && !text.lines().any(claude_named_rule) && claude_below(text, &below) && !below.iter().any(|l| l.contains("esc to interrupt"))
+    claude_end_line(&lines[..at - 1])
+        && !claude_choice(text)
+        && !text.lines().any(claude_named_rule)
+        && claude_below(text, &below)
+        && !below.iter().any(|l| l.contains("esc to interrupt"))
+}
+
+/// Whether `above` ends in what Claude Code 2.1.358 writes last for a turn
+/// that is over, as recorded: an interrupt, a turn's own end ("... for 7s
+/// \u{b7} done 11:02 AM", also after 0 s), an API error or declined questions
+/// (either may take more rows), or the start banner, below which nothing has
+/// run yet. A turn that runs has its prompt or its output there. Anything
+/// else is no proof: another version's words, a slash command's output, a menu
+fn claude_end_line(above: &[&str]) -> bool {
+    let Some(last) = above.iter().rposition(|l| !l.trim().is_empty()) else { return false };
+    let first = above[..last].iter().rposition(|l| l.trim().is_empty()).map_or(0, |blank| blank + 1);
+    let (head, more, last) = (above[first], &above[first + 1..=last], above[last]);
+    let interrupted = last.strip_prefix('\u{2237}').or_else(|| last.trim_start().strip_prefix('\u{23bf}')).is_some_and(|l| l.trim() == "Interrupted \u{b7} What should Claude do instead?");
+    let done = last.starts_with("\u{273b} ") && last.split_once(" for ").is_some_and(|(_, time)| time.contains(" \u{b7} done "));
+    let banner = last.trim_start().starts_with("\u{259d}\u{259d}   \u{259d}\u{259d} ");
+    let block = head.starts_with("\u{2237} API Error: ") || head.starts_with("\u{23fa} Declined to answer Claude's questions:");
+    interrupted || done || banner || (block && more.iter().all(|l| l.starts_with("  ")))
 }
 
 /// After a paste into an empty box, whether Claude Code shows it there: the
@@ -1482,8 +1506,9 @@ impl Adapter for Claude {
     /// Recorded from 2.1.358 (MCR-695): `\u{2733}` at rest, and `\u{25d0}` or
     /// `\u{25d1}` while a turn, a compaction or a background subagent runs, by
     /// a timer that needs no output (with reduced motion the first alone). It
-    /// rests after the Stop hooks have ended, and also at a permission prompt
-    /// or a question, about 6 s before the hook that tells of one
+    /// rests after the Stop hooks have ended, and also while a permission
+    /// prompt or a question is open, on screen or behind a panel, about 6 s
+    /// before the hook that tells of one
     fn title_rests(&self, title: &str) -> bool {
         title.starts_with("\u{2733} ")
     }

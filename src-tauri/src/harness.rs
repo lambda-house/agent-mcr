@@ -4669,9 +4669,10 @@ const LOOK_QUIET_MS: u64 = 2_000;
 /// (MCR-695): a turn end's hook that is still under way comes first.
 const REST_MS: u64 = 4_000;
 
-/// The result of a task whose turn stopped without a turn end (MCR-695). It
-/// goes to the assigner, and an API error stops a turn the same way.
-const TURN_STOPPED: &str = "Agent MCR: the turn stopped before its end. It was interrupted in the terminal, or an error stopped it. The work may be unfinished; the session is idle.";
+/// The result of a task whose turn is over with no turn end heard (MCR-695).
+/// It goes to the assigner. It must be true of a finished turn as well: a Stop
+/// is lost when the service is away for longer than `HOOK_RETRY`.
+const TURN_STOPPED: &str = "Agent MCR: the session is idle, but no end of the turn was reported. The turn was interrupted in the terminal, an error stopped it, or its report was lost. The work may be finished or not: check it.";
 
 /// What `submit` answers when the operator has an unsent line in the box, or
 /// pressed a key there so lately that they may be at one (`keys_so_far`).
@@ -6246,8 +6247,8 @@ fn turn_unended(t: &Tracked) -> bool {
     t.state == "working" && t.hooked && t.claimed.is_none() && t.awaits.is_empty() && t.foreign.is_none() && prompt_mark(t).is_none()
 }
 
-/// The turn stopped with no turn end: the session is idle and its open task
-/// failed, so that nobody takes it for done. A task that waits for a peer's
+/// The turn is over with no turn end heard: the session is idle and its open
+/// task failed, so that nobody takes it for done unchecked. A task that waits for a peer's
 /// reply stays open, as at a Stop. False where a hook came after `heard`.
 fn end_turn_without_hook(s: &mut Store, id: &str, heard: u64) -> bool {
     let Some(t) = s.sessions.get_mut(id).filter(|t| t.heard == heard && turn_unended(t)) else { return false };
@@ -11889,7 +11890,14 @@ impl Harness {
                     }
                     tries.insert(id.into(), now);
                 }
-                if self.composer_ready(id) == Some(true) {
+                // With its title at rest the prompt may still be open: behind a
+                // panel the box is empty too. The hook that told of it stands
+                // until the screen proves the turn's end (MCR-695)
+                let gone = match rest {
+                    Some(_) => self.turn_over(id, agent),
+                    None => self.composer_ready(id) == Some(true),
+                };
+                if gone {
                     let idle = self.update(|s| finish_claude_prompt(s, id, mark));
                     if idle {
                         self.pump(id);
@@ -12084,9 +12092,15 @@ impl Harness {
         Some(*rest)
     }
 
+    /// Whether the session's screen proves now that its turn ended (`Adapter::turn_over`)
+    fn turn_over(&self, id: &str, agent: &dyn crate::agents::Adapter) -> bool {
+        self.screen_now(id, LOOK_LINES).is_ok_and(|views| views.iter().all(|view| agent.turn_over(view)))
+    }
+
     /// The end of a turn no hook tells of (MCR-695): Claude Code sends no Stop
     /// for one the operator interrupted or an API error stopped. `rest` is its
-    /// title's word; the screen must prove it, at most once every
+    /// title's word, which it gives at an open prompt too; the screen must
+    /// prove the end (`turn_over`), read at most once every
     /// `LOOK_AGAIN_MS`. A hook or another title that came meanwhile, or
     /// anything `turn_unended` refuses, leaves the session as it is.
     fn end_stopped_turn(&self, id: &str, agent: &dyn crate::agents::Adapter, rest: (u64, u64)) {
@@ -12098,7 +12112,7 @@ impl Harness {
             }
             tried.insert(id.into(), now);
         }
-        if !self.screen_now(id, LOOK_LINES).is_ok_and(|views| views.iter().all(|view| agent.turn_over(view))) {
+        if !self.turn_over(id, agent) {
             return;
         }
         let ended = self.update(|s| {
@@ -23310,6 +23324,36 @@ Esc to cancel";
     #[cfg(unix)]
     const FOOT_RUNS: &str = "  \u{23f5}\u{23f5} auto mode on (shift+tab to cycle) \u{b7} esc to interrupt \u{b7} \u{2190} 4 agents";
 
+    /// What stands right above the box after a turn's own end, and before a conversation's first turn
+    #[cfg(unix)]
+    const DONE: &str = "\u{23fa} ok\n\n\u{273b} Saut\u{e9}ed for 0s \u{b7} done 11:39 AM\n";
+    #[cfg(unix)]
+    const BANNER: &str = " \u{2590}\u{259b}\u{2588}\u{2588}\u{2588}\u{259b}\u{2588}   Claude Code v2.1.358\n\u{259d}\u{259c}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2580}  Haiku 5.5 with medium effort\n \u{259d}\u{259d}   \u{259d}\u{259d}   ~/work\n\n";
+    #[cfg(unix)]
+    const STOPPED: &str = "\u{23fa} Bash(touch x.txt)\n  \u{23bf} \u{a0}Interrupted \u{b7} What should Claude do instead?\n";
+    /// The mode line while an approval is open with the box still there
+    #[cfg(unix)]
+    const FOOT_ASKS: &str = "  \u{23f8} manual mode on";
+
+    /// Screens of 2.1.358 with its title at rest, its input box at the bottom
+    /// and an approval open (MCR-695, review of round 1): above the box while
+    /// the operator has text there, behind the /status panel with the box
+    /// empty. The first two are recorded, the others vary the second
+    #[cfg(unix)]
+    fn hidden_prompts() -> [(&'static str, String); 4] {
+        let rule = "\u{2500}".repeat(120);
+        let dots = "\u{254c}".repeat(120);
+        let tool = format!("{DONE}\n\u{276f} Run touch x.txt\n\n\u{23fa} Bash(touch x.txt)\n  \u{23bf} \u{a0}Waiting\u{2026}\n\n{rule}\n");
+        let asks = format!("{tool} Bash command\n Create x.txt\n\n{dots}\n touch x.txt\n{dots}\n\n Do you want to proceed?\n   1. Yes\n   2. Yes, and switch to auto mode\n   3. No\n\n  Send or clear your message to answer \u{b7} ctrl+s to stash\n");
+        let panel = |rows: usize| format!("  Settings  Status   Config   Usage\n\n  Version:           2.1.358\n{}\n  \u{2190}/\u{2192} to switch \u{b7} esc to close\n{}", "  Setting sources:   Project local settings\n".repeat(rows), "\n".repeat(11));
+        [
+            ("an approval above the operator's text", claude_shot(&asks, "xx", FOOT_ASKS)),
+            ("an approval behind a panel", claude_shot(&format!("{tool}{}", panel(3)), "", FOOT_ASKS)),
+            ("the same, with text in the box", claude_shot(&format!("{tool}{}", panel(3)), "xx", FOOT_ASKS)),
+            ("an approval behind a panel that fills the screen", claude_shot(&format!("{tool}{}", panel(60)), "", FOOT_ASKS)),
+        ]
+    }
+
     /// `p` in a turn with the open task `lead` gave it; the hook of the turn's start came
     #[cfg(unix)]
     fn turn_rig(profile: &str) -> (PathBuf, HeldRunner, Harness) {
@@ -23354,14 +23398,19 @@ Esc to cancel";
     #[cfg(unix)]
     #[test]
     fn a_claude_turn_stopped_without_a_hook_ends() {
-        let menu = format!("{}\n  Teach auto mode about your environment?\n\n  \u{276f} 1. Yes\n    2. Not now\n\n  enter to confirm \u{b7} esc to cancel", "\u{2500}".repeat(120));
         let cases = [
-            ("Esc before an answer", claude_shot("", "Write a story about a lighthouse.", "  \u{23f5}\u{23f5} auto mode on (shift+tab to cycle)"), false),
-            ("the same, with a menu above the box", claude_shot(&menu, "Write a story about a lighthouse.", "  \u{23f5}\u{23f5} auto mode on (shift+tab to cycle)"), false),
-            ("the same, with a long prompt", claude_shot("", &["Write a story about a lighthouse"; 12].join("\n  "), FOOT), false),
+            ("Esc before an answer", claude_shot(BANNER, "Write a story about a lighthouse.", "  \u{23f5}\u{23f5} auto mode on (shift+tab to cycle)"), false),
+            ("the same, after an earlier turn", claude_shot(DONE, "[Pasted text #2 +15 lines]", FOOT), false),
+            ("the same, after a stopped turn", claude_shot(STOPPED, "Write a story about a lighthouse.", FOOT), false),
+            ("the same, with a long prompt", claude_shot(BANNER, &["Write a story about a lighthouse"; 12].join("\n  "), FOOT), false),
             ("Esc during an answer", claude_shot("  shrubs, their leaves coated in a crust of salt\n  a surv\n\u{2237} Interrupted \u{b7} What should Claude do instead?\n", "", FOOT), true),
             ("Esc during a tool call", claude_shot("\u{23fa} Bash(sleep 40)\n  \u{23bf}  Interrupted \u{b7} What should Claude do instead?\n", "", FOOT), true),
             ("an API error", claude_shot("\u{276f} Answer ok\n\n\u{2237} API Error: Connection refused (ECONNREFUSED)\n", "Send a message to try again", FOOT), false),
+            ("a longer API error", claude_shot("\u{276f} Answer ok\n\n\u{2237} API Error: 529 The service is overloaded, and this\n  goes on in a second row\n", "Send a message to try again", FOOT), false),
+            ("Esc at a permission prompt, text in the box", claude_shot(STOPPED, "operator words", FOOT_ASKS), false),
+            ("Esc at a question", claude_shot("\u{23fa} Declined to answer Claude's questions:\n  \u{23bf} \u{a0}\u{b7} Tea or coffee? (Tea / Coffee)\n", "", FOOT), true),
+            // The service was away for longer than `HOOK_RETRY`: finished, and nobody heard of it
+            ("a finished turn whose Stop was lost", claude_shot(DONE, "", FOOT), true),
         ];
         for (what, screen, empty) in cases {
             let (dir, runner, h) = turn_rig("claude");
@@ -23377,7 +23426,7 @@ Esc to cancel";
             assert_eq!((task.state.as_str(), task.result.as_deref()), ("failed", Some(TURN_STOPPED)), "{what}");
             h.tell_assigners();
             let told: Vec<String> = lock(&h.store).messages.values().filter(|m| m.to == "lead").map(|m| m.text.clone()).collect();
-            assert!(told.len() == 1 && told[0].contains("is failed") && told[0].contains(TURN_STOPPED), "{what}: {told:?}");
+            assert!(told.len() == 1 && told[0].contains("is failed") && told[0].contains(TURN_STOPPED) && told[0].contains("may be finished or not"), "{what}: {told:?}");
             // What waited goes in now, but never over text in the box (MCR-85)
             h.tool("task_assign", &json!({"session": "p", "text": "Next"})).unwrap();
             assert_eq!(typed_lines(&h, "p"), if empty { vec!["Next"] } else { vec![] }, "{what}");
@@ -23398,7 +23447,7 @@ Esc to cancel";
         h.record_wait = Some(crate::memory::tests::HEARD);
         *lock(&h.typed) = Some(Vec::new());
         assert_eq!(state_of(&h), "working");
-        lock(&h.shown).insert("p".into(), claude_shot("", "Build it", FOOT));
+        lock(&h.shown).insert("p".into(), claude_shot(BANNER, "Build it", FOOT));
         let row = json!({"title": RESTS, "lastOutput": 1});
         runner.spawned.lock().unwrap()[0].as_object_mut().unwrap().extend(row.as_object().unwrap().clone());
         h.stalled();
@@ -23412,11 +23461,12 @@ Esc to cancel";
     }
 
     /// A turn that runs is never ended by a look, however long it says
-    /// nothing: only the title at rest and the box on screen together end it
+    /// nothing: only the title at rest and the end line above the box together end it
     #[cfg(unix)]
     #[test]
     fn a_claude_turn_that_runs_is_not_ended_by_a_look() {
-        let idle = claude_shot("(text)", "", FOOT);
+        let idle = claude_shot(DONE, "", FOOT);
+        let menu = format!("{BANNER}{}\n  Teach auto mode about your environment?\n\n  \u{276f} 1. Yes\n    2. Not now\n\n  enter to confirm \u{b7} esc to cancel", "\u{2500}".repeat(120));
         let typed = claude_shot("\u{23fa} Bash(sleep 25)\n  \u{23bf}  Running\u{2026} (10s)\n     (ctrl+b to run in background)\n\n\u{2733} Nesting\u{2026} (11s \u{b7} \u{2193} 81 tokens)\n", "operator words", "  \u{23f5}\u{23f5} auto mode on (shift+tab to cycle)");
         let agents = claude_shot("\u{273b} Waiting for 1 background agent to finish\n", "", "  \u{23f5}\u{23f5} auto mode on (shift+tab to cycle) \u{b7} \u{2193} to manage\n  \u{23fa} main\n  \u{25ef} general-purpose  Sleep 12 seconds");
         let asks = "\u{276f} Run the shell command: touch x.txt\n\u{2500}\u{2500}\n Bash command\n\n touch x.txt\n\n Do you want to proceed?\n \u{276f} 1. Yes\n   2. No\n\n esc to cancel";
@@ -23431,8 +23481,13 @@ Esc to cancel";
             ("no title", "", Some(idle.clone())),
             ("a permission prompt before its hook", RESTS, Some(asks.into())),
             ("a question before its hook", RESTS, Some(question)),
-            ("a screen that says a turn runs", RESTS, Some(claude_shot("", "", FOOT_RUNS))),
-            ("a menu in the box's place", RESTS, Some(claude_shot("", "1. Yes", FOOT))),
+            ("a screen that says a turn runs", RESTS, Some(claude_shot(DONE, "", FOOT_RUNS))),
+            ("a menu in the box's place", RESTS, Some(claude_shot(DONE, "1. Yes", FOOT))),
+            ("a menu above the box", RESTS, Some(claude_shot(&menu, "Build it", FOOT))),
+            ("nothing above the box", RESTS, Some(claude_shot("", "", FOOT))),
+            ("a tool call above the box", RESTS, Some(claude_shot("\u{23fa} Bash(sleep 25)\n  \u{23bf} \u{a0}Waiting\u{2026}\n", "", FOOT))),
+            ("a dialog right below an API error", RESTS, Some(claude_shot("\u{2237} API Error: 500\n\u{2500}\u{2500}\u{2500}\n Do you want to proceed?\n   1. Yes\n  Send or clear your message to answer\n", "xx", FOOT_ASKS))),
+            ("an interrupt before what runs now", RESTS, Some(claude_shot(&format!("{STOPPED}\n\u{276f} Go on\n"), "", FOOT))),
             ("a partial screen", RESTS, Some(cut)),
             ("an empty screen", RESTS, Some(String::new())),
             ("a failed read", RESTS, None),
@@ -23455,6 +23510,56 @@ Esc to cancel";
             drop(runner);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// Review of round 1 (P1): the title rests at an open approval and the
+    /// input box stands below it, and the hook that tells of it comes some 6 s
+    /// later. Nothing ends the turn, and nothing is typed at the approval (D6)
+    #[cfg(unix)]
+    #[test]
+    fn an_approval_that_is_open_or_hidden_does_not_end_a_claude_turn() {
+        for (what, screen) in hidden_prompts() {
+            let (dir, runner, h) = turn_rig("claude");
+            h.update(|s| s.add_task_for_test("p", "later"));
+            lock(&h.shown).insert("p".into(), screen);
+            let holds = |when: &str, state: &str| {
+                for _ in 0..3 {
+                    looks(&h, RESTS);
+                    h.pump("p");
+                    h.nudge("p");
+                }
+                let tasks: Vec<(String, String)> = lock(&h.store).tasks.values().map(|t| (t.text.clone(), t.state.clone())).collect();
+                assert_eq!(state_of(&h), state, "{what}, {when}");
+                assert!(tasks.contains(&("Build it".into(), "working".into())) && tasks.contains(&("later".into(), "queued".into())), "{what}, {when}: {tasks:?}");
+                assert!(lock(&h.typed).as_ref().unwrap().is_empty(), "{what}, {when}: nothing typed");
+            };
+            holds("before its hook", "working");
+            Opens::Own.ask(&h);
+            holds("after its hook", "waiting");
+            assert!(prompt_mark(&lock(&h.store).sessions["p"]).is_some(), "{what}: its mark stands");
+            // Also where something else took the mark away
+            let mark = prompt_mark(&lock(&h.store).sessions["p"]).cloned().unwrap();
+            h.update(|s| finish_claude_prompt(s, "p", &mark));
+            holds("with its mark gone", "working");
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// An approval the operator gave: the title moves again, the box is back
+    /// and the mark goes, as before. The turn goes on
+    #[cfg(unix)]
+    #[test]
+    fn a_claude_approval_that_was_given_clears_its_mark_while_the_tool_runs() {
+        let (dir, runner, h) = turn_rig("claude");
+        Opens::Own.ask(&h);
+        lock(&h.shown).insert("p".into(), claude_shot("\u{23fa} Bash(sleep 25)\n  \u{23bf} \u{a0}Running\u{2026} (10s)\n", "", FOOT));
+        looks(&h, SPINS[0]);
+        assert_eq!((state_of(&h), only_task(&h).0), ("working".into(), "working".into()));
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A turn that has just begun, by the harness's own typing or before its
@@ -23558,7 +23663,7 @@ Esc to cancel";
     fn a_stopped_turn_leaves_an_awaited_task_and_other_agents() {
         let (dir, runner, h) = turn_rig("claude");
         h.update(|s| s.post(Message { from: "p".into(), to: "lead".into(), text: "Which one?".into(), expects_reply: true, ..Message::default() }));
-        lock(&h.shown).insert("p".into(), claude_shot("(text)", "", FOOT));
+        lock(&h.shown).insert("p".into(), claude_shot(DONE, "", FOOT));
         looks(&h, RESTS);
         assert_eq!((state_of(&h), only_task(&h).0), ("idle".into(), "working".into()));
         drop(h);
@@ -23571,7 +23676,7 @@ Esc to cancel";
                 s.add_task_for_test("p", "Build it");
                 s.tasks.values_mut().for_each(|t| t.state = "working".into());
             });
-            lock(&h.shown).insert("p".into(), claude_shot("(text)", "", FOOT));
+            lock(&h.shown).insert("p".into(), claude_shot(DONE, "", FOOT));
             looks(&h, RESTS);
             assert_eq!((state_of(&h), only_task(&h).0), ("working".into(), "working".into()), "{profile}");
             assert!(lock(&h.rested).is_empty(), "{profile}");
