@@ -2,8 +2,6 @@
 
 ## Unreleased
 
-- Agent MCR has a new logo and app icon. Settings → About and the welcome card show the logo too.
-
 ## Agent MCR 202612.24.1 (2026-12-24)
 
 - A Claude Code session is idle again a few seconds after you press Esc, or after an API error stops its turn; before, it stayed "working" until its next turn ended. An open task of that turn is shown as failed, and the session that gave it is told that no end was reported and to check the work. Some cases still stay "working", such as Esc at a plan or while a background subagent runs, and a turn that was already running when this update was installed (MCR-695, MCR-173).
@@ -15,6 +13,7 @@
 - Settings → Plugins shows each of your plugins once, on a card that says in plain words where it stands. Plugins that need you come first, and paths and the build log are under **Details** (MCR-685).
 - **Trust this source** on a linked plugin lets its new builds run without asking you each time, also with code an agent wrote. It is off by default and asks you to confirm. It ends when you change the link, unlink it or revoke the approval (MCR-685).
 - A plugin that crashes while it draws no longer takes the whole window with it. It is stopped, the usual window comes back, and Settings → Plugins shows the error (MCR-685).
+- Agent MCR has a new logo and app icon. Settings → About and the welcome card show the logo too (MCR-701).
 
 ## Agent MCR 202612.21.1 (2026-12-21)
 
