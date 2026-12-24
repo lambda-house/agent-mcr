@@ -2555,6 +2555,8 @@ fn unix_parts(path: &str) -> Vec<&str> {
     parts
 }
 
+const PATH_READ: usize = 4096;
+
 /// The first absolute path a task's text names outside the folder of the
 /// session it is for and outside the temporary folders (MCR-702). By the text
 /// alone: no file system is asked. A missed path is better than a false one,
@@ -2562,6 +2564,7 @@ fn unix_parts(path: &str) -> Vec<&str> {
 /// `/home` for a session that is in one itself, `/Volumes`, `/mnt`, `/etc` or
 /// `/var`. An address, an API route, a slash command, a pattern, a `~` path,
 /// a tool's own path (`/usr`, `/opt`) and any Windows path are none.
+/// A path is read to its first `PATH_READ` bytes: a text can be all starts.
 fn path_outside(text: &str, folder: &str) -> Option<String> {
     if !folder.starts_with('/') {
         return None;
@@ -2582,15 +2585,27 @@ fn path_outside(text: &str, folder: &str) -> Option<String> {
         let rest = &text[at..];
         // The folder itself may have a space in its name, where a word ends: the path's end is looked for behind it
         let from = if rest.get(..folder.len()).is_some_and(|r| r.eq_ignore_ascii_case(folder)) { folder.len() } else { 0 };
+        // It is the folder itself, whatever follows, unless its name goes on
+        if from > 0 && !rest[from..].starts_with(|c: char| c.is_alphanumeric() || "/-_.".contains(c)) {
+            continue;
+        }
+        let read = (0..=rest.len().min(PATH_READ.max(from))).rev().find(|&end| rest.is_char_boundary(end)).unwrap_or(0);
+        let (rest, unread) = rest.split_at(read);
+        // Most starts go no further: with no `..` the first part alone says that no place below is meant
+        let first = rest.split('/').find(|p| !p.is_empty() && *p != ".");
+        if !first.is_some_and(|p| ["Users", "home", "Volumes", "mnt", "etc", "var", "private"].contains(&p)) && !rest.contains("/..") {
+            continue;
+        }
         let end = rest[from..].find(|c: char| c.is_whitespace() || c.is_control() || "\"'`()[]{}<>|;,:*?$^\\+!\u{201d}\u{2019}\u{2026}".contains(c)).map_or(rest.len(), |end| from + end);
         let (path, after) = rest.split_at(end);
         // Cut off by a pattern or a placeholder: not a path as it stands
-        let mut after = after.chars();
+        let mut after = after.chars().chain(unread.chars());
         let cut = after.next();
         if cut.is_some_and(|c| "*[{<$^\\+|(\u{2026}".contains(c)) || cut == Some('?') && after.next().is_some_and(|c| !c.is_whitespace()) {
             continue;
         }
-        let path = path.trim_end_matches('.');
+        // A full stop, but never a dot of the folder's own name
+        let path = &path[..from + path[from..].trim_end_matches('.').len()];
         if path.starts_with("//") || path.contains("/...") {
             continue;
         }
@@ -25291,6 +25306,43 @@ Esc to cancel";
         }
         assert_eq!(path_outside("/tmp/mcr/one/x", "/private/tmp/mcr/one"), None);
         assert_eq!(path_outside("/home/ann/other/x", "/home/ann/app").as_deref(), Some("/home/ann/other/x"));
+    }
+
+    /// MCR-708, 1: the folder with something else right behind it is the
+    /// folder, unless its name goes on there
+    #[test]
+    fn the_folder_itself_is_no_path_outside_whatever_follows_it() {
+        let folder = "/Users/ann/app";
+        for text in ["cd /Users/ann/app&&cargo test", "/Users/ann/app@0cd9247e", "/Users/ann/app#215", "/Users/ann/app\u{2014}the main one", "/Users/ann/app\u{2013}now", "/Users/ann/app=x", "/Users/ann/app"] {
+            assert_eq!(path_outside(text, folder), None, "{text}");
+        }
+        for (text, want) in [("/Users/ann/app-two/x", "/Users/ann/app-two/x"), ("/Users/ann/app_two", "/Users/ann/app_two"), ("/Users/ann/app.old", "/Users/ann/app.old"), ("/Users/ann/app2", "/Users/ann/app2"), ("/Users/ann/app\u{e9}", "/Users/ann/app\u{e9}"), ("/Users/ann/app/../b", "/Users/ann/app/../b"), ("cd /Users/ann/app&&cat /etc/hosts", "/etc/hosts")] {
+            assert_eq!(path_outside(text, folder).as_deref(), Some(want), "{text}");
+        }
+    }
+
+    /// MCR-708, 2: a dot that ends the folder's own name is no full stop
+    #[test]
+    fn a_folder_whose_name_ends_with_a_dot_is_itself() {
+        let folder = "/Users/ann/Acme Inc.";
+        for text in ["Work in /Users/ann/Acme Inc. now", "Work in /Users/ann/Acme Inc..", "Work in /Users/ann/Acme Inc.", "Read /Users/ann/Acme Inc./a.rs."] {
+            assert_eq!(path_outside(text, folder), None, "{text}");
+        }
+        assert_eq!(path_outside("Read /Users/ann/Acme Inc./../b.", folder).as_deref(), Some("/Users/ann/Acme Inc./../b"));
+    }
+
+    /// MCR-708, 4: a path's end is looked for in its first bytes only
+    #[test]
+    fn a_long_text_of_path_starts_is_read_quickly() {
+        let begun = Instant::now();
+        assert_eq!(path_outside(&"=/=/".repeat(50_000), "/Users/ann/app"), None);
+        assert!(begun.elapsed() < Duration::from_secs(5), "{:?}", begun.elapsed());
+        // The cut is at a character, never inside one
+        for pad in 0..3 {
+            let long = format!("/etc/{}{}", "x".repeat(pad), "\u{2020}".repeat(3_000));
+            let found = path_outside(&long, "/Users/ann/app").unwrap();
+            assert!(found.len() <= 4_096 && found.len() > 4_092 && long.starts_with(&found), "{pad}: {}", found.len());
+        }
     }
 
     /// MCR-702: the warning comes with the task given, to an agent and to the
