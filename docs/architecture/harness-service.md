@@ -14,7 +14,7 @@ Related [Feature Delivery runs](units.md), [typing holds](typing-holds.md), [seq
 - A hook with an `agent_id` (a subagent's) never moves the conversation, clears a mark or changes the state; a request for approval is kept from any thread, because the terminal waits whichever asks.
 - A session that asks a question before its first hook (`stalled`, Claude's questions at start) gets a mark. A Codex that has ended no turn gets a task only when `Adapter::at_prompt` sees the input box: typed text would answer whatever is on the screen.
 - What a session wants to run stays in memory (owner, 18 Nov 2026): a mark whose text may hold a command line has `Attention.unsaved`, `saved` writes `UNSAVED_PROMPT` in its place, and `waiting_notice` points to `session_status` instead of quoting. Set it on every new mark of that kind.
-- `tell_waiting` tells the operator and the session's supervisor that it waits, also when no input box was seen for a task or notice. That mark (`Attention::own`) keeps D6 but asks nothing: a key there starts a line ([typing-holds.md](typing-holds.md)).
+- `tell_waiting` tells the operator and the session's supervisor that it waits, also when no input box was seen for a task or notice. That mark (`Attention::own`) keeps D6 but asks nothing: a key there starts a line ([typing-holds.md](typing-holds.md)). The session's own open report stays the mark instead and says what waits behind it (`waiting_work`). That outlives the report: one wait is told once, and its mark then follows silently.
 
 **Reading the terminal (`look`, MCR-71)**
 - Codex's notify hook misses approval requests, and the first turn until its end.
