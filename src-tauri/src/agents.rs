@@ -986,6 +986,12 @@ pub trait Adapter: Sync {
     fn question(&self, _screen: &str) -> Option<String> {
         None
     }
+    /// Whether a text of `question` is this agent's own question at its start
+    /// whether to trust the folder, or the hooks, it was started with. For
+    /// the prompt ledger only (MCR-702): false where it is not known for sure
+    fn trust_question(&self, _question: &str) -> bool {
+        false
+    }
     /// Whether a notification the agent sent to its terminal says that it
     /// waits for an approval (for agents that report no prompts through hooks)
     fn announces_approval(&self, body: &str) -> bool {
@@ -1051,6 +1057,9 @@ pub const OPENCODE_HOOK: &str = "opencode-session";
 /// The Codex hooks the harness asks for (Unix launches only, like `own_hooks`).
 #[cfg_attr(windows, allow(dead_code))]
 pub const CODEX_HOOKS: [&str; 4] = ["SessionStart", "UserPromptSubmit", "PermissionRequest", "PostToolUse"];
+
+/// Claude Code's question at its start whether to trust the folder, in its newer words
+const CLAUDE_TRUST: &str = "Is this a project you created or one you trust?";
 
 /// Said with Codex's folder question when its second answer is "Back to Agent
 /// Command Center" (codex-cli 0.172, MCR-179).
@@ -1571,11 +1580,13 @@ impl Adapter for Claude {
         p.delivers()
     }
     fn question(&self, screen: &str) -> Option<String> {
-        const TRUST: &str = "Is this a project you created or one you trust?";
-        asked(screen, |l| l.starts_with("Do you want to") || l.starts_with("Do you trust") || l.contains(TRUST)).or_else(|| {
+        asked(screen, |l| l.starts_with("Do you want to") || l.starts_with("Do you trust") || l.contains(CLAUDE_TRUST)).or_else(|| {
             // The folder question at start, whose answers are not numbered in every version
-            (screen.contains(TRUST) && screen.contains("Yes, I trust this folder")).then(|| TRUST.to_string())
+            (screen.contains(CLAUDE_TRUST) && screen.contains("Yes, I trust this folder")).then(|| CLAUDE_TRUST.to_string())
         })
+    }
+    fn trust_question(&self, question: &str) -> bool {
+        question.starts_with("Do you trust") || question.contains(CLAUDE_TRUST)
     }
     fn file_names(&self, supervisor: bool, memory: bool) -> (&'static str, &'static str) {
         claude_file_names(supervisor, memory)
@@ -2075,6 +2086,10 @@ impl Adapter for Codex {
             true => format!("{COMMAND_CENTER_NOTE} {question}"),
             false => question,
         })
+    }
+    fn trust_question(&self, question: &str) -> bool {
+        let question = question.strip_prefix(COMMAND_CENTER_NOTE).unwrap_or(question).trim_start();
+        ["Do you trust", "Trust this folder?", "Hooks need review"].iter().any(|words| question.starts_with(words))
     }
     /// `CODEX_HOME` must be there when Codex starts
     fn home_dirs(&self) -> &'static [&'static str] {

@@ -37,6 +37,8 @@ pub(crate) mod unit_runtime;
 
 #[path = "harness_seq.rs"]
 mod seq;
+#[path = "harness_prompts.rs"]
+mod prompts;
 #[cfg(test)]
 #[path = "harness_baseline.rs"]
 mod baseline;
@@ -1779,6 +1781,14 @@ pub struct Attention {
     /// question until it goes
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub own: bool,
+    /// For the prompt ledger, which reads a mark once, when it is new
+    /// (MCR-702), so in memory only: the tool the agent's hook named
+    /// (`prompts::tool_name`), and whether the mark is from the agent's
+    /// notification to its terminal
+    #[serde(skip)]
+    pub tool: Option<String>,
+    #[serde(skip)]
+    pub notice: bool,
 }
 
 impl Attention {
@@ -2803,6 +2813,11 @@ struct Store {
     /// Deny resume even after /clear or expiry of the ordinary Past record.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     unit_conversations: BTreeSet<String>,
+    /// The prompt ledger (MCR-702), by session. What a forgotten session
+    /// waited at stays until the bound takes it. An earlier build drops the
+    /// part and nothing else reads it, so it raised no `STORE_SCHEMA`
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    prompts: BTreeMap<String, prompts::Log>,
     /// What sessions published for the operator (MCR-95). A
     /// store from before it has none, and loads with an empty one; so does
     /// one whose cockpit this build cannot read, without losing the rest
@@ -5299,6 +5314,7 @@ fn read_store(bytes: &[u8]) -> Result<(Store, Vec<String>), String> {
     readable_entries::<Wait>(all, "waits", &mut lost);
     readable_entries::<Note>(all, "notes", &mut lost);
     readable_entries::<Ended>(all, "ended", &mut lost);
+    readable_entries::<prompts::Log>(all, "prompts", &mut lost);
     match all.get_mut("reports") {
         None => {}
         Some(Value::Array(reports)) => reports.retain(|r| {
@@ -5697,6 +5713,9 @@ fn end_held_wait(tracked: &mut Tracked) {
 
 /// The text of a prompt that was seen but could not be read.
 const UNREAD_PROMPT: &str = "It asks for your answer in its terminal";
+
+/// How the text of a mark read from the screen starts: the words are the terminal's.
+const LOOKED: &str = "Seen in its terminal: ";
 
 /// What a look at a session's terminal found.
 enum Seen {
@@ -6210,7 +6229,7 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
                 let ahead = payload["title-asks"] == true && prompt_mark(tracked).is_none_or(|a| a.ahead);
                 tracked.precise = true;
                 keep_behind_prompt(tracked, &open);
-                tracked.attention = Some(Attention { kind: "permission".into(), text: asks, since: now_ms(), was, unsaved: true, ahead, ..Attention::default() });
+                tracked.attention = Some(Attention { kind: "permission".into(), text: asks, since: now_ms(), was, unsaved: true, ahead, tool: payload["tool_name"].as_str().and_then(prompts::tool_name), ..Attention::default() });
                 tracked.tags.mark = Some(seq::Source::Dialog);
                 store.set_state_as(session, "waiting", seq::Source::Dialog);
                 return false;
@@ -6455,12 +6474,13 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
                 let plan = tracked.attention.as_ref().is_some_and(|a| a.kind == "permission" && a.plan) && payload["message"].as_str().is_some_and(names_plan);
                 let message = if plan { PLAN_ASKS.into() } else { said.unwrap_or_else(|| "The agent is waiting for your answer".into()) };
                 keep_behind_prompt(tracked, &open);
+                let tool = payload["message"].as_str().filter(|_| !plan).and_then(prompts::noticed_tool);
                 let was = if adapter(&tracked.profile).id() == "claude" {
                     prompt_mark(tracked).map_or_else(|| tracked.state.clone(), |a| a.was.clone())
                 } else {
                     String::new()
                 };
-                tracked.attention = Some(Attention { kind: "permission".into(), text: message, since: now_ms(), plan, was, ..Attention::default() });
+                tracked.attention = Some(Attention { kind: "permission".into(), text: message, since: now_ms(), plan, was, tool, ..Attention::default() });
                 tracked.tags.mark = Some(seq::Source::Dialog);
                 store.set_state_as(session, "waiting", seq::Source::Dialog);
             }
@@ -7129,6 +7149,7 @@ impl Harness {
         let before = store.before();
         let out = f(&mut store);
         store.trim();
+        store.note_prompts(now_ms());
         // The numbering pass, after `trim` and before `write` (MCR-293 §2)
         store.number(&before);
         #[cfg(test)]
@@ -7597,6 +7618,9 @@ impl Harness {
                 if let Some(agent) = missing {
                     out["missingAgent"] = json!(agent);
                 }
+                if let Some(prompts) = store.prompts_view(id, info["exit"].is_null()) {
+                    out["prompts"] = prompts;
+                }
                 out["openTasks"] = json!(open);
                 out["unread"] = json!(store.unread(id));
                 out["waits"] = json!(store.open_waits(id).iter().map(|w| w.shown()).collect::<Vec<_>>());
@@ -7864,6 +7888,7 @@ impl Harness {
             }
             // Its reports too: the next status report replaces the one from before the restart
             s.move_reports(id, &new_id);
+            s.move_prompts(id, &new_id, now_ms());
             s.cockpit.moved(id, &new_id);
             let (status, status_since, role, above, quiet) = s.sessions.get(id).map(|t| (t.status.clone(), t.status_since, t.role.clone(), t.supervisor.clone(), t.quiet)).unwrap_or_default();
             let former = s.sessions.get(id).map(|t| t.former_ids.clone()).unwrap_or_default();
@@ -12018,7 +12043,7 @@ impl Harness {
                     if approval {
                         keep_behind_prompt(tracked, &open);
                     }
-                    tracked.attention = Some(Attention { kind: if approval { "permission" } else { "notification" }.into(), text: body.clone(), since: now_ms(), was, unsaved: approval, ahead: approval && tracked.own_hooks, ..Attention::default() });
+                    tracked.attention = Some(Attention { kind: if approval { "permission" } else { "notification" }.into(), text: body.clone(), since: now_ms(), was, unsaved: approval, ahead: approval && tracked.own_hooks, notice: true, ..Attention::default() });
                     if approval {
                         tracked.tags.mark = Some(seq::Source::Dialog);
                         s.set_state_as(id, "waiting", seq::Source::Dialog);
@@ -12365,7 +12390,7 @@ impl Harness {
             }
             drop(tried);
             Some((
-                agent.question(&screen).map(|q| format!("Seen in its terminal: {q}")),
+                agent.question(&screen).map(|q| format!("{LOOKED}{q}")),
                 agent.at_prompt(&screen),
             ))
         };
@@ -15002,6 +15027,29 @@ mod tests {
         std::fs::remove_file(&repo).unwrap();
         std::fs::rename(&original, &repo).unwrap();
         t.h.control(&req).unwrap();
+        t.stop();
+    }
+
+    /// The prompt ledger over the operator's restart of a session, and what
+    /// the session's row shows of it (MCR-702).
+    #[cfg(unix)]
+    #[test]
+    fn a_restarted_session_keeps_its_prompts_in_its_row() {
+        let t = UnderRoot::new("mcr-702-");
+        let old = t.start("implementer@builder", json!({}));
+        assert!(t.h.session(&old).unwrap().get("prompts").is_none(), "nothing to show without a prompt");
+        t.h.update(|s| s.sessions.get_mut(&old).unwrap().attention = Some(Attention { kind: "permission".into(), text: "git push hunter2".into(), since: now_ms(), ..Attention::default() }));
+        let row = t.h.session(&old).unwrap();
+        assert_eq!((row["prompts"]["open"][0]["kind"].as_str(), &row["prompts"]["ended"]), (Some("tool"), &json!({})));
+        assert!(!row["prompts"].to_string().contains("hunter2"));
+        let new = t.restart(&old);
+        let row = t.h.session(&new).unwrap();
+        assert_eq!((&row["prompts"]["open"], &row["prompts"]["ended"]["tool"]["count"]), (&json!([]), &json!(1)));
+        let store = lock(&t.h.store);
+        assert!(store.prompts.contains_key(&new) && !store.prompts.contains_key(&old));
+        let kept = serde_json::to_value(&store.prompts[&new]).unwrap();
+        assert_eq!((kept["ended"][0]["agent"].as_str(), kept["ended"][0]["profile"].as_str()), (Some("codex"), Some("implementer@builder")));
+        drop(store);
         t.stop();
     }
 
