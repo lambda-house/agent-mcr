@@ -41,6 +41,7 @@ Some features change what the service does: memory, Slack, Codex hooks, program 
 | Unsent-line hold, Shift+Enter | Nothing is typed over your unsent line | 0.2.0, 0.3.0 | |
 | `mcr:` links, Copy as task, tile colours | | 0.2.0, 0.3.0, 0.3.2 | |
 | `mcr` peer tools, Reports, Bulletin | Messages, ask with wait, reports, notes | 0.2.0, 0.2.3 | |
+| Spatial Grid Mode | All agents and terminals as cards on one grid, grouped by project, in place of the full window (MCR-683, MCR-686) | 202612.24.1 | Built in, off by default, with no flag: switched on in Settings → Plugins. The person's own approved copy replaces it only while Runtime plugins is on. Its live check in the installed app is owed (MCR-417). |
 | Security fixes | Codex private `TMPDIR` (MCR-243), Git config hooks off around worktrees (MCR-204) | 0.3.0 | |
 
 ## Agents (badge only)
