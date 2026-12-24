@@ -968,6 +968,18 @@ pub trait Adapter: Sync {
     fn title_asks(&self, _title: &str) -> Option<bool> {
         None
     }
+    /// Whether the terminal title says that nothing runs, for an agent that
+    /// sends no hook for a turn that was interrupted (MCR-695). It may say so
+    /// at a prompt as well: `turn_over` must hold too. Default: it never says
+    fn title_rests(&self, _title: &str) -> bool {
+        false
+    }
+    /// Positive proof from the screen that the agent waits for a new message:
+    /// its input box is the last thing there, empty or not, with no question
+    /// and no word that a turn runs. False when unsure
+    fn turn_over(&self, _screen: &str) -> bool {
+        false
+    }
     /// The question on screen, when the screen ends in one of the agent's own
     /// prompts with numbered answers. Read from the terminal, so a guess: the
     /// wording depends on the agent's version
@@ -1296,6 +1308,18 @@ fn claude_input_box_with_text(screen: &str) -> bool {
     !text.is_empty() && !claude_choice(text) && body.len() <= 8 && !body[1..].iter().any(|l| claude_named_rule(l)) && claude_below(text, &below)
 }
 
+/// Claude Code's input box as the last thing on screen, whatever is in it:
+/// after an Esc before any answer it puts the prompt back there (MCR-695). A
+/// text that starts like a menu's choice counts for none, as in
+/// `claude_input_box_with_text`. The footer's "esc to interrupt" says that a
+/// turn runs, but it goes as soon as the box has text: its absence proves nothing.
+fn claude_turn_over(screen: &str) -> bool {
+    let Some((body, below)) = claude_frame(screen) else { return false };
+    let body = body.join("\n");
+    let text = body.trim();
+    !claude_choice(text) && !text.lines().any(claude_named_rule) && claude_below(text, &below) && !below.iter().any(|l| l.contains("esc to interrupt"))
+}
+
 /// After a paste into an empty box, whether Claude Code shows it there: the
 /// very words sent, however the terminal wrapped them, or the label of a
 /// collapsed paste. The words are compared first and prove the box by
@@ -1454,6 +1478,17 @@ impl Adapter for Claude {
     }
     fn input_box_with_text(&self, screen: &str) -> bool {
         claude_input_box_with_text(screen)
+    }
+    /// Recorded from 2.1.358 (MCR-695): `\u{2733}` at rest, and `\u{25d0}` or
+    /// `\u{25d1}` while a turn, a compaction or a background subagent runs, by
+    /// a timer that needs no output (with reduced motion the first alone). It
+    /// rests after the Stop hooks have ended, and also at a permission prompt
+    /// or a question, about 6 s before the hook that tells of one
+    fn title_rests(&self, title: &str) -> bool {
+        title.starts_with("\u{2733} ")
+    }
+    fn turn_over(&self, screen: &str) -> bool {
+        claude_turn_over(screen)
     }
     #[cfg(any(unix, test))]
     fn command_line(&self, base: &str, l: &Launch) -> Result<String, String> {
