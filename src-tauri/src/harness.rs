@@ -173,7 +173,7 @@ A peer in your folder may be changing the same files. Take its role into account
 - `executor_create` starts a new session that works for you. Give `worktree: {repo, branch, base}` for branch work, or `worktree: {repo, commit}` with a scratch profile for a detached review. The harness creates the checkout in the track's `wt` directory. Name the ignored build output the repository generates beyond `target`, `node_modules` and `dist` in `disposable` (for agent-mcr `["src-tauri/gen"]`), or the harness keeps the checkout when the executor ends. The operator sees the executor under you and answers its permission prompts.
 - In a managed worktree Git's smudge filters are off: a Git LFS or git-crypt repository shows pointer files or encrypted files there, not their contents.
 - As an executor, do the tasks your supervisor gives you and `report` as usual: your reports reach your supervisor and the operator.
-- `executor_end` ends an executor you started yourself, once it is idle and you no longer need it. Its conversation is kept. After the runner accepts HUP and sees the exit, the harness checks its managed worktree. The result and end report give the estimated bytes freed or the reason it kept the worktree.
+- `executor_end` ends an idle executor you started yourself. Call it as soon as you have accepted the executor's result and no work exists only in its folder; a later round gets a fresh one. Its conversation is kept. After the runner accepts HUP and sees the exit, the harness checks its managed worktree. The result and end report give the estimated bytes freed or the reason it kept the worktree.
 
 ## Waiting for something outside
 - When you depend on something you cannot move yourself (a CI run, a deploy, an integration someone must set up, a person's approval, a peer's result) and will go quiet until it is over, call `wait_register` with what it is, a reference and when you expect it to be over. Otherwise you look idle and nobody knows.
@@ -3331,9 +3331,9 @@ impl Store {
                 || self.tasks.values().any(|t| t.session == id && t.state == "queued" && old(t.created))
         };
         // A mark that the agent's next turn took away does not come back for the same draft
-        let unsaid = |t: &Tracked| if mark_free(&t.attention) { !t.held_told || t.waiting_work.is_some() } else { may_wait_behind_report(t) };
+        let unsaid = |t: &Tracked| if mark_free(&t.attention) { !t.held_told || t.waiting_work.is_some() } else { t.waiting_work.is_none() };
         // Only where the draft is what holds it: a working session takes nothing anyway
-        self.sessions.iter().filter(|(id, t)| t.draft && old(t.typed) && t.state == "idle" && unsaid(t) && waits(id)).map(|(id, _)| id.clone()).collect()
+        self.sessions.iter().filter(|(id, t)| t.draft && old(t.typed) && t.state == "idle" && says_wait(t) && unsaid(t) && waits(id)).map(|(id, _)| id.clone()).collect()
     }
 
     /// Say so on each of them (`held_waits`): on its own open report, else as
@@ -4758,9 +4758,12 @@ fn mark_free(attention: &Option<Attention>) -> bool {
     attention.as_ref().is_none_or(untaken_mark)
 }
 
-/// The session's own report is its mark, and does not say yet that work waits behind it.
-fn may_wait_behind_report(t: &Tracked) -> bool {
-    t.waiting_work.is_none() && t.attention.as_ref().is_some_and(|a| a.report.is_some())
+/// Whether the harness can say on a session that work waits at its input box:
+/// as its mark, or on its own report. Behind any other mark the operator is not
+/// told. The one judgement of `held_waits`, `raise_own_mark` and the answer to
+/// a sender (`Blocked`)
+fn says_wait(t: &Tracked) -> bool {
+    mark_free(&t.attention) || t.attention.as_ref().is_some_and(|a| a.report.is_some())
 }
 
 /// Why work waits, for the supervisor, by the harness's own mark (`raise_own_mark`)
@@ -5272,6 +5275,54 @@ fn held_mark(tracked: &Tracked) -> &'static str {
 fn is_held_mark(text: &str) -> bool {
     // The saved state may hold `UNSENT_MARK` in the words of an earlier build, which gave one reason
     text == HELD_MARK || text.starts_with("A message or a task waits for this session. The harness typed text into its input box and did not send it, because ")
+}
+
+/// `blocked` in the answer of `send_message`, `ask`, `reply` and `task_assign`
+const BLOCKED_BOX: &str = "input_box";
+
+/// Why `pump` or `nudge` left work waiting at a session's input box, for the
+/// answer to who sent it (MCR-700): fixed words, never what stands in the box.
+/// The value says whether the operator hears of it from the harness if it lasts
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Blocked {
+    /// `tell_held`, or a mark of the harness's own (`raise_own_mark`)
+    Told,
+    /// Another mark stands in front, or `held_waits` passes the session over
+    Untold,
+}
+
+impl Blocked {
+    /// An unsent line holds what waits. A key a moment ago (`held`) is no
+    /// block: it is over in seconds. Nor is a line in a shell, where nothing
+    /// would be typed without it either
+    fn by_line(t: &Tracked) -> Option<Self> {
+        let agent = adapter(&t.profile);
+        if !t.draft || !(agent.is_agent() || agent.sees_prompt()) {
+            return None;
+        }
+        Some(match t.state.as_str() {
+            "idle" if t.held_told => Self::Told,
+            "idle" => Self::by_mark(t),
+            // Its turn's end takes the mark there is now. A Codex announces
+            // that end itself, and its notification stands in front
+            "working" | "waiting" if agent.reports_from_start() && t.foreign.is_none() => Self::Told,
+            // `held_waits` looks at idle sessions only
+            _ => Self::Untold,
+        })
+    }
+
+    /// The harness does not see the box, or not that the conversation is the session's own
+    fn by_mark(t: &Tracked) -> Self {
+        let said = t.waiting_work.is_some() || t.attention.as_ref().is_some_and(|a| a.own);
+        if said || says_wait(t) { Self::Told } else { Self::Untold }
+    }
+
+    fn note(self) -> &'static str {
+        match self {
+            Self::Told => "The session's input box is blocked: this waits until the harness can type there. If that lasts, the harness tells the operator, so don't report it yourself.",
+            Self::Untold => "The session's input box is blocked: this waits until the harness can type there. The harness can't promise that the operator hears of it, so report it if you can't go on without it.",
+        }
+    }
 }
 
 /// The mark a `needs_human` or `done` report puts on its session.
@@ -9427,8 +9478,9 @@ impl Harness {
         self.screen_now(session, 14).ok().map(|now| now.iter().all(|text| adapter(&profile).at_prompt(text)))
     }
 
-    /// Deliver the next queued task if the session is ready for one.
-    fn pump(&self, session: &str) {
+    /// Deliver the next queued task if the session is ready for one. Returns
+    /// what blocks its input box, where that is why the task waits.
+    fn pump(&self, session: &str) -> Option<Blocked> {
         let (queued, unsure, unproven) = {
             let store = lock(&self.store);
             let queued = store.tasks.values().filter(|t| t.session == session && t.state == "queued").map(|t| t.created).min();
@@ -9437,11 +9489,12 @@ impl Harness {
             let unwatched = t.is_some_and(|t| conversation_unwatched(t) && t.state == "idle");
             (queued, t.is_some_and(|t| adapter(&t.profile).detects_prompt() && t.state == "unknown"), t.is_some_and(conversation_unknown) || unwatched)
         };
-        let Some(queued) = queued else { return };
+        let queued = queued?;
         // The operator is writing there, or its agent is in a conversation that
         // is not the session's (MCR-179): the task stays queued, the timer comes back
-        if lock(&self.store).sessions.get(session).is_some_and(|t| held(t, now_ms()) || t.foreign.is_some()) {
-            return;
+        let stopped = lock(&self.store).sessions.get(session).filter(|t| held(t, now_ms()) || t.foreign.is_some()).map(Blocked::by_line);
+        if let Some(blocked) = stopped {
+            return blocked;
         }
         // Before its agent said which conversation it is in, only one the
         // screen proves new and the session's own takes a task (review 17342, 1)
@@ -9453,12 +9506,15 @@ impl Harness {
         // The screen could not be read: nothing is decided on this tick, no
         // task claimed or typed, no mark, no notice; the timer comes back
         // (MCR-362). The operator is not told (MCR-376)
-        let Some(at_prompt) = at_prompt else { return };
+        let at_prompt = at_prompt?;
         // Before the claim, or the task would go to `working` and back at every
         // tick while the operator types (MCR-170). Asked again before the text
         let takes = (!unproven || at_prompt) && lock(&self.store).takes(session, at_prompt);
-        if takes && (self.keys_so_far(session).is_err() || !self.composer_takes(session)) {
-            return;
+        if takes {
+            self.keys_so_far(session).ok()?;
+            if !self.composer_takes(session)? {
+                return self.unseen_box(session);
+            }
         }
         // The claim, the state and the old mark's end are one step: between
         // two, the mark of a prompt that opened would be lost (MCR-339)
@@ -9478,10 +9534,11 @@ impl Harness {
         };
         let claimed = if unproven && !at_prompt { None } else { self.update(claim) };
         let Some((task, turn_end)) = claimed else {
-            if (unsure || unproven) && !at_prompt && now_ms().saturating_sub(queued) > BOX_TELL_MS {
+            let unseen = (unsure || unproven) && !at_prompt;
+            if unseen && now_ms().saturating_sub(queued) > BOX_TELL_MS {
                 self.raise_own_mark(session, if unproven { UNPROVEN_TASK } else { NO_BOX_TASK });
             }
-            return;
+            return if unseen { self.unseen_box(session) } else { None };
         };
         // From just before its Enter, a session whose hooks report turn starts is awaited (MCR-292)
         match self.deliver_awaiting(session, &task.text, turn_end.then_some("task"), None) {
@@ -9491,7 +9548,12 @@ impl Harness {
             // The operator got a line there in the moment between the look and
             // the typing, or a prompt opened (MCR-339): the task goes back to
             // the queue, as if `held` had said so
-            Err(e) if [HELD_LINE, UNREAD_LINE, UNSENT_LINE, FOREIGN_LINE, UNPROVEN_LINE, PROMPT_LINE, NO_COMPOSER_LINE].contains(&e.as_str()) => self.update(|s| s.requeue(session)),
+            Err(e) if [HELD_LINE, UNREAD_LINE, UNSENT_LINE, FOREIGN_LINE, UNPROVEN_LINE, PROMPT_LINE, NO_COMPOSER_LINE].contains(&e.as_str()) => {
+                return self.update(|s| {
+                    s.requeue(session);
+                    s.sessions.get(session).and_then(Blocked::by_line)
+                });
+            }
             // Its text stands in the box: never queued again, and no turn of the
             // session's completes it. The claim ends as for a task not typed (MCR-339)
             Err(e) if e == NOT_SENT => self.update(|s| {
@@ -9507,21 +9569,28 @@ impl Harness {
                 }
             }),
         }
+        None
+    }
+
+    /// What blocks a session whose input box was looked for and not seen
+    fn unseen_box(&self, session: &str) -> Option<Blocked> {
+        lock(&self.store).sessions.get(session).map(Blocked::by_mark)
     }
 
     /// Whether work that waits may be claimed, by Claude Code's input box
     /// (`composer_ready`). Where looks over a while do not see it the operator
     /// is told: a wait is never silent (MCR-539). That time counts from the
     /// first such look, not from the work, or one half-drawn frame would
-    /// alert. The claim or the next turn takes the mark away.
-    fn composer_takes(&self, session: &str) -> bool {
+    /// alert. The claim or the next turn takes the mark away. None: not read,
+    /// which decides nothing.
+    fn composer_takes(&self, session: &str) -> Option<bool> {
         let ready = self.composer_ready(session);
         if ready == Some(true) {
             lock(&self.box_missing).remove(session);
             self.end_waits(&[session.to_string()]);
         }
         if ready != Some(false) {
-            return ready == Some(true);
+            return ready;
         }
         let now = now_ms();
         let long = {
@@ -9536,7 +9605,7 @@ impl Harness {
         if long {
             self.raise_own_mark(session, NO_COMPOSER_TASK);
         }
-        false
+        Some(false)
     }
 
     /// End what was told behind a report of these sessions, where it stands.
@@ -9570,7 +9639,7 @@ impl Harness {
         let (raised, behind) = self.update(|s| {
             let Some(tracked) = s.sessions.get_mut(session) else { return (false, false) };
             if !mark_free(&tracked.attention) {
-                let behind = may_wait_behind_report(tracked);
+                let behind = says_wait(tracked) && tracked.waiting_work.is_none();
                 if behind {
                     tracked.waiting_work = Some(text.into());
                 }
@@ -9592,19 +9661,22 @@ impl Harness {
     /// its terminal is fixed and carries no message body: what a peer wrote is
     /// read with `read_inbox`, as data. Never typed into a session that waits
     /// on a prompt (D6) or into a shell, where it would run as a command.
-    fn nudge(&self, session: &str) {
+    /// Returns what blocks its input box, where the operator hears of that or
+    /// a line stands there. Silent for a resumed Codex before its first turn:
+    /// no box on its screen may as well be that turn at work (MCR-693).
+    fn nudge(&self, session: &str) -> Option<Blocked> {
         let pending = |s: &Store| s.messages.values().any(|m| m.to == session && m.read == 0 && !m.notified);
         let (untracked, unsure, sees, unproven) = {
             let store = lock(&self.store);
             if !pending(&store) {
-                return;
+                return None;
             }
-            let Some(t) = store.sessions.get(session) else { return };
+            let t = store.sessions.get(session)?;
             // Into a line the operator is writing the notice would be sent with
             // it (MCR-85): the message stays not notified, the timer comes back.
             // Nor into a conversation that is not the session's (MCR-179)
             if held(t, now_ms()) || t.foreign.is_some() {
-                return;
+                return Blocked::by_line(t);
             }
             // An agent without state tracking (no turn-end hooks) is only seen
             // through its screen; a shell has no input box (`at_prompt` is false)
@@ -9624,19 +9696,23 @@ impl Harness {
         // The screen could not be read: nothing is decided on this tick, no
         // notice claimed or typed, no mark, no notice; the timer comes back
         // (MCR-362). The operator is not told (MCR-376)
-        let Some(at_prompt) = at_prompt else { return };
+        let at_prompt = at_prompt?;
         let since = lock(&self.store).messages.values().filter(|m| m.to == session && m.read == 0 && !m.notified).map(|m| m.created).min().unwrap_or(u64::MAX);
         if unproven && !at_prompt {
             // A message that waits so says on the session, as a task does (review 17361, 5)
             if now_ms().saturating_sub(since) > BOX_TELL_MS {
                 self.raise_own_mark(session, UNPROVEN_TASK);
             }
-            return;
+            return self.unseen_box(session);
         }
         // Before the claim, as for a task (`pump`)
         let ready = lock(&self.store).sessions.get(session).is_some_and(|t| notice_ready(untracked, unsure, at_prompt, &t.state));
-        if !ready || self.keys_so_far(session).is_err() || !self.composer_takes(session) {
-            return;
+        if !ready {
+            return None;
+        }
+        self.keys_so_far(session).ok()?;
+        if !self.composer_takes(session)? {
+            return self.unseen_box(session);
         }
         let from = self.update(|s| {
             let t = s.sessions.get(session)?;
@@ -9663,7 +9739,7 @@ impl Harness {
             }
             Some((from, tools, marked, standing))
         });
-        let Some((from, tools, marked, standing)) = from else { return };
+        let (from, tools, marked, standing) = from?;
         // No sender names: a session titles itself, and this text is typed into another agent's prompt
         let count = if from.len() > 1 { format!("New messages in your inbox from {} sessions", from.len()) } else { "New message in your inbox".to_string() };
         // A session without the MCP tools (started before they existed, or an
@@ -9684,20 +9760,21 @@ impl Harness {
         // Awaited from just before its Enter where a sign can tell it was
         // taken (`awaits_sign`, MCR-292): not for a Codex that only notifies
         let delivered = self.deliver_awaiting(session, &notice, Some("notice"), standing.as_ref());
-        if let Err(e) = delivered {
-            self.update(|s| {
-                // A notice delivered by an earlier call stays delivered (MCR-362 review 18543, 5),
-                // and one that stands unsent in the box is not typed a second time (MCR-339)
-                for id in marked.iter().filter(|_| e != NOT_SENT) {
-                    if let Some(m) = s.messages.get_mut(id).filter(|m| m.read == 0) {
-                        m.notified = false;
-                    }
+        let Err(e) = delivered else { return None };
+        self.update(|s| {
+            // A notice delivered by an earlier call stays delivered (MCR-362 review 18543, 5),
+            // and one that stands unsent in the box is not typed a second time (MCR-339)
+            for id in marked.iter().filter(|_| e != NOT_SENT) {
+                if let Some(m) = s.messages.get_mut(id).filter(|m| m.read == 0) {
+                    m.notified = false;
                 }
-                if !untracked {
-                    s.unclaim(session);
-                }
-            });
-        }
+            }
+            if !untracked {
+                s.unclaim(session);
+            }
+            // A notice that stands unsent in the box waits for nothing more
+            s.sessions.get(session).filter(|_| e != NOT_SENT).and_then(Blocked::by_line)
+        })
     }
 
     /// A note from the harness in a session's inbox.
@@ -10216,7 +10293,8 @@ impl Harness {
     /// a message that answers none, else one more than the message it
     /// answers. Refused, with nothing stored, past `MAX_SENT` for the
     /// session, `MAX_PAIR` for the two sessions or `MAX_HOPS` for the chain.
-    fn send(&self, me: &str, to: &str, text: &str, expects_reply: bool, in_reply_to: Option<String>, hops: u32) -> Result<Value, String> {
+    /// With the answer for the sender: what blocks the peer's input box, if anything.
+    fn send(&self, me: &str, to: &str, text: &str, expects_reply: bool, in_reply_to: Option<String>, hops: u32) -> Result<(Value, Option<Blocked>), String> {
         let text = text.trim();
         if text.is_empty() || text.len() > MAX_MESSAGE_TEXT {
             return Err(format!("The message is empty or longer than {MAX_MESSAGE_TEXT} bytes"));
@@ -10251,15 +10329,24 @@ impl Harness {
                 return Err(why);
             }
         };
-        self.nudge(&to);
-        Ok(json!({
+        let blocked = self.nudge(&to);
+        #[cfg(test)]
+        self.pause("nudged");
+        // The timer may have told the peer of it since
+        let blocked = blocked.filter(|_| lock(&self.store).messages.get(&message.id).is_some_and(|m| m.read == 0 && !m.notified));
+        let told = blocked.map_or("The peer is told when it is idle.", Blocked::note);
+        let mut out = json!({
             "message": message.id, "to": { "id": to, "name": message.to_name },
             "note": if expects_reply {
-                "Stored. The peer is told when it is idle. Its reply arrives in your inbox: end your turn and you are told. To get it in one call, ask with wait: true, or call listen with reply_to set to this message id."
+                format!("Stored. {told} Its reply arrives in your inbox: end your turn and you are told. To get it in one call, ask with wait: true, or call listen with reply_to set to this message id.")
             } else {
-                "Stored. The peer is told when it is idle."
+                format!("Stored. {told}")
             },
-        }))
+        });
+        if blocked.is_some() {
+            out["blocked"] = BLOCKED_BOX.into();
+        }
+        Ok((out, blocked))
     }
 
     /// Tell the operator that a message `me` sent to `to` was refused as a
@@ -10847,7 +10934,7 @@ impl Harness {
                 })?;
                 json!({ "removed": id })
             }
-            "send_message" => self.send(me, text("to")?, text("text")?, false, None, 0)?,
+            "send_message" => self.send(me, text("to")?, text("text")?, false, None, 0)?.0,
             "ask" => {
                 // With wait, the answer comes back in this call (MCR-291)
                 let wait = match &args["wait"] {
@@ -10858,11 +10945,17 @@ impl Harness {
                 if !wait && !args["timeout_seconds"].is_null() {
                     return Err("timeout_seconds goes with wait: true; nothing was sent".into());
                 }
-                let sent = self.send(me, text("to")?, text("question")?, true, None, 0)?;
+                let (sent, blocked) = self.send(me, text("to")?, text("question")?, true, None, 0)?;
                 if wait {
                     let asked = sent["message"].as_str().unwrap_or_default();
                     let mut out = self.await_reply(me, asked, Self::wait_seconds(args), taken)?;
                     out["to"] = sent["to"].clone();
+                    // Only while the peer was not told of the question yet
+                    let waits = lock(&self.store).messages.get(asked).is_some_and(|m| m.read == 0 && !m.notified);
+                    if let Some(blocked) = blocked.filter(|_| waits && out["outcome"] == "timeout") {
+                        let note = format!("When you asked: {} {}", blocked.note(), out["note"].as_str().unwrap_or_default());
+                        (out["blocked"], out["note"]) = (BLOCKED_BOX.into(), note.into());
+                    }
                     out
                 } else {
                     sent
@@ -10879,7 +10972,7 @@ impl Harness {
                 }
                 // One more than the message it answers (MCR-296); a report or a finished task counts as 0
                 let hops = asked.hops.unwrap_or(0).saturating_add(1);
-                self.send(me, &asked.from, text("text")?, false, Some(asked.id), hops)?
+                self.send(me, &asked.from, text("text")?, false, Some(asked.id), hops)?.0
             }
             "read_inbox" => {
                 if args["all"].as_bool().unwrap_or(false) {
@@ -11357,7 +11450,12 @@ impl Harness {
             self.recorded(session)?;
             Self::may_take_task(&self.session(session)?)?;
         }
-        self.assign(session, text, by, declared).map(|t| json!(t))
+        let (task, blocked) = self.assign(session, text, by, declared)?;
+        let mut out = json!(task);
+        if let Some(blocked) = blocked {
+            (out["blocked"], out["note"]) = (BLOCKED_BOX.into(), format!("Queued. {}", blocked.note()).into());
+        }
+        Ok(out)
     }
 
     /// Whether a session, as the list shows it, may be given a task
@@ -11414,7 +11512,7 @@ impl Harness {
         }
     }
 
-    fn assign(&self, session: &str, text: &str, by: &str, declared: crate::refs::Declared) -> Result<Task, String> {
+    fn assign(&self, session: &str, text: &str, by: &str, declared: crate::refs::Declared) -> Result<(Task, Option<Blocked>), String> {
         let text = text.trim();
         if text.is_empty() || text.len() > MAX_TEXT {
             return Err("The task text is empty or too long".into());
@@ -11455,8 +11553,13 @@ impl Harness {
             s.tasks.insert(id.clone(), task);
             Ok(())
         })?;
-        self.pump(session);
-        lock(&self.store).tasks.get(&id).cloned().ok_or_else(|| "The task was dropped".into())
+        let blocked = self.pump(session);
+        #[cfg(test)]
+        self.pause("pumped");
+        let task = lock(&self.store).tasks.get(&id).cloned().ok_or("The task was dropped")?;
+        // The timer may have delivered it since: `blocked` goes with the state that is returned
+        let blocked = blocked.filter(|_| task.state == "queued");
+        Ok((task, blocked))
     }
 
     fn hook(&self, session: &str, event: &str, payload: &Value) {
@@ -11585,7 +11688,9 @@ impl Harness {
                 if restarting { Vec::new() } else { s.abandon(id) }
             })
             .iter()
-            .for_each(|asker| self.nudge(asker)),
+            .for_each(|asker| {
+                self.nudge(asker);
+            }),
             Some("notify") => {
                 let body = event["body"].as_str().or(event["title"].as_str()).unwrap_or("").to_string();
                 let raised = self.update(|s| {
@@ -13488,7 +13593,7 @@ fn supervisor_tools() -> Value {
         }), &[]),
         tool("session_resumable", "Earlier top-level Claude Code, Codex and Qwen Code sessions that can be resumed here: agent, id, folder, last change. A session changed in the last minutes may still be open in another terminal; ask the operator to close it there first.", json!({"days": {"type": "integer", "description": "How far back to look (default 3)"}}), &[]),
         tool("session_result", "The last message the agent ended a turn with.", json!({"session": session}), &["session"]),
-        tool("task_assign", "Give a session a task. It is typed in when the session is idle; until then it is queued. Returns the task; follow it with task_wait.", json!({"session": session, "text": {"type": "string", "description": "The prompt"}, "refs": crate::refs::schema()}), &["session", "text"]),
+        tool("task_assign", "Give a session a task. It is typed in when the session is idle; until then it is queued. Returns the task; follow it with task_wait. `blocked` in it: the input box is blocked; read `note`.", json!({"session": session, "text": {"type": "string", "description": "The prompt"}, "refs": crate::refs::schema()}), &["session", "text"]),
         tool("task_status", "A task's state: queued, working, completed (with the agent's last message as result), delivered (the session reports no turn end) or failed.", json!({"task": {"type": "string"}}), &["task"]),
         tool("task_wait", "Wait until a task ends or the time is up, then return it.", json!({"task": {"type": "string"}, "timeout_seconds": wait}), &["task"]),
         tool("terminal_read", "The session's terminal as text (last lines).", json!({"session": session, "lines": {"type": "integer", "description": "Default 60, at most 2000"}}), &["session"]),
@@ -13545,9 +13650,9 @@ fn agent_tools() -> Value {
         tool("overview", "Your session and its executor tree only: state and status ages in seconds, open tasks, unread messages, waits, latest open report and attention. Unknown ages are null. Each session's context: its context size in tokens, seconds since its last model turn and whether the prompt cache is likely still warm, its rounds (tasks) and the turns of the latest, its input-equivalent tokens so far, and for executors freshRecommended (reasons to start a fresh one instead of reusing it).", json!({}), &[], true),
         tool("whoami", "This session as the harness knows it: id, name, agent kind, folder, state, and its context (as in overview).", json!({}), &[], true),
         tool("list_peers", "The other running agent sessions on this machine: id, name, agent kind (claude, codex, qwen, shell), folder, state, role and what they say they are doing; `formerIds`: the ids a session had before a restart or a resume, so an older `mcr:<id>` still names it. Sessions in your folder come first: `folder` is same, below (a subfolder of yours) or above (it contains yours). Call it when you start and before you change shared files.", json!({"same_folder": {"type": "boolean", "description": "Only the sessions in your folder, below it or above it"}, "verbose": {"type": "boolean", "description": "Every field of every peer. Without it an entry leaves out what is null, false or empty, and a peer elsewhere shows less"}}), &[], true),
-        tool("send_message", "Leave a message in a peer's inbox. The peer is told when it is idle. No reply is expected; use ask for a question.", json!({"to": to, "text": {"type": "string"}}), &["to", "text"], false),
-        tool("ask", "Ask a peer a question. Without wait, its reply arrives in your inbox: end your turn and you are told. With wait: true, the call returns the reply to this question (outcome replied), the harness's word that nobody will answer (closed), or, when the time is up, outcome timeout: the question stays open and its reply still reaches your inbox; listen with reply_to waits for it again. Another message does not end the wait.", json!({"to": to, "question": {"type": "string"}, "wait": {"type": "boolean", "description": "Wait in this call for the reply to this question"}, "timeout_seconds": {"type": "integer", "description": "With wait: default 50, at most 600; keep it below your client's own limit for one tool call"}}), &["to", "question"], false),
-        tool("reply", "Answer a message from your inbox. The sender is told.", json!({"message": {"type": "string", "description": "The id of the message you answer"}, "text": {"type": "string"}}), &["message", "text"], false),
+        tool("send_message", "Leave a message in a peer's inbox. The peer is told when it is idle. No reply is expected; use ask for a question. `blocked` in the answer: the peer's input box is blocked; read `note`.", json!({"to": to, "text": {"type": "string"}}), &["to", "text"], false),
+        tool("ask", "Ask a peer a question. Without wait, its reply arrives in your inbox: end your turn and you are told. With wait: true, the call returns the reply to this question (outcome replied), the harness's word that nobody will answer (closed), or, when the time is up, outcome timeout: the question stays open and its reply still reaches your inbox; listen with reply_to waits for it again. Another message does not end the wait. `blocked` in the answer: the peer's input box is blocked; read `note`.", json!({"to": to, "question": {"type": "string"}, "wait": {"type": "boolean", "description": "Wait in this call for the reply to this question"}, "timeout_seconds": {"type": "integer", "description": "With wait: default 50, at most 600; keep it below your client's own limit for one tool call"}}), &["to", "question"], false),
+        tool("reply", "Answer a message from your inbox. The sender is told. `blocked` in the answer: the sender's input box is blocked; read `note`.", json!({"message": {"type": "string", "description": "The id of the message you answer"}, "text": {"type": "string"}}), &["message", "text"], false),
         tool("read_inbox", "Your unread messages, oldest first; they are then marked read. With all=true: the last 40 messages you sent or received.", json!({"all": {"type": "boolean"}}), &[], false),
         tool("listen", "Wait inside this turn until a message arrives or the time is up, then return it. With reply_to, wait only for the reply to that question of yours, as ask with wait does: a reply already there, even one you read, comes back at once, and another message does not end the wait. Usually you don't need it: an idle session is told about new messages.", json!({"timeout_seconds": {"type": "integer", "description": "Default 50, at most 600"}, "reply_to": {"type": "string", "description": "The message id that ask returned"}}), &[], false),
         tool("link_work", "When starting work or opening a PR or MR, add the actual refs to your own session. Never link mentions or backlog reads. No claim or memory write. Up to eight self-links in total.", json!({"refs": crate::refs::schema()}), &["refs"], false),
@@ -13573,7 +13678,7 @@ fn agent_tools() -> Value {
             "task": {"type": "string", "description": "First prompt for it"},
             "refs": crate::refs::schema(),
         }), &[], false),
-        tool("task_assign", "Give one of your executors a task. It is typed in when the executor is idle. You are told in your inbox when it ends, or wait with task_wait.", json!({"session": to, "text": {"type": "string", "description": "The prompt"}, "refs": crate::refs::schema()}), &["session", "text"], false),
+        tool("task_assign", "Give one of your executors a task. It is typed in when the executor is idle. You are told in your inbox when it ends, or wait with task_wait. `blocked` in the answer: its input box is blocked; read `note`.", json!({"session": to, "text": {"type": "string", "description": "The prompt"}, "refs": crate::refs::schema()}), &["session", "text"], false),
         tool("task_status", "The state of a task you gave an executor: queued, working, completed (with its last message), delivered or failed.", json!({"task": {"type": "string"}}), &["task"], true),
         tool("task_wait", "Wait inside this turn until a task you gave an executor ends or the time is up.", json!({"task": {"type": "string"}, "timeout_seconds": {"type": "integer", "description": "Default 50, at most 600"}}), &["task"], true),
         tool("session_status", "One of your executors: state, what it waits for, its tasks, its last message and its context (as in overview): check it before you give the executor another round.", json!({"session": to}), &["session"], true),
@@ -23933,10 +24038,10 @@ Esc to cancel";
             box_missing_for(&h, 20_000);
             lock(&h.shown).remove("p");
             *runner.fails.lock().unwrap() = "snapshot";
-            assert_eq!((h.composer_ready("p"), h.composer_takes("p")), (None, false), "{notice}");
+            assert_eq!((h.composer_ready("p"), h.composer_takes("p")), (None, None), "{notice}");
             assert!(lock(&h.store).sessions["p"].attention.is_none(), "{notice}: not read");
             *runner.fails.lock().unwrap() = "";
-            assert_eq!((h.composer_ready("gone"), h.composer_takes("gone")), (None, false), "{notice}: no record");
+            assert_eq!((h.composer_ready("gone"), h.composer_takes("gone")), (None, None), "{notice}: no record");
             lock(&h.shown).insert("p".into(), menu.into());
             for _ in 0..2 {
                 assert_eq!(tick(), ("idle".into(), Some(("permission".into(), true))), "{notice}");
@@ -24326,7 +24431,7 @@ Esc to cancel";
         assert_eq!(h.session("p").unwrap()["harness"]["attention"]["waitingWork"], NO_COMPOSER_TASK, "{kind}");
         // Seen once, a later wait is a new one
         lock(&h.shown).insert("p".into(), claude_idle_screen());
-        assert!(h.composer_takes("p") && lock(&h.box_missing).is_empty());
+        assert!(h.composer_takes("p") == Some(true) && lock(&h.box_missing).is_empty());
         assert_eq!((mark(), behind()), (report_mark(kind, "built", 1), None));
         // Work that went another way leaves nothing said, and an ended session neither
         for end in [false, true] {
@@ -24362,6 +24467,233 @@ Esc to cancel";
             lock(&h.shown).insert("p".into(), claude_idle_screen().replace("\u{276f}\n", ""));
         }
         (dir, runner, h)
+    }
+
+    /// MCR-700: what `call` answers for `p` with a free box, with an unsent
+    /// line in it, with no box on its screen, with a screen nobody can read,
+    /// and with a key a moment ago. Only the second and the third are a block
+    /// the harness tells the operator of
+    #[cfg(unix)]
+    fn answers_at_the_box(call: impl Fn(&Harness) -> Value) -> [Value; 5] {
+        ["free", "line", "no box", "unread", "key"].map(|case| {
+            let (dir, runner, h) = prompted_rig("claude");
+            runner.spawned.lock().unwrap().push(json!({"id": "up", "cwd": dir, "meta": {"profile": "claude"}}));
+            h.update(|s| {
+                s.sessions.insert("up".into(), Tracked { name: "Up".into(), profile: "claude".into(), state: "working".into(), ..Tracked::default() });
+                let p = s.sessions.get_mut("p").unwrap();
+                (p.name, p.supervisor) = ("Pat".into(), Some("up".into()));
+                (p.draft, p.typed) = (case == "line", if case == "key" { now_ms() } else { 1 });
+            });
+            match case {
+                "no box" => drop(lock(&h.shown).insert("p".into(), claude_idle_screen().replace("\u{276f}\n", "SECRET words\n"))),
+                "unread" => {
+                    lock(&h.shown).remove("p");
+                    *runner.fails.lock().unwrap() = "snapshot";
+                }
+                _ => {}
+            }
+            let out = call(&h);
+            assert_eq!(typed_lines(&h, "p").len(), usize::from(case == "free"), "{case}: {out}");
+            assert!(!out.to_string().contains("SECRET"), "{out}");
+            if ["line", "no box"].contains(&case) {
+                // What the note promises: the operator is told, by the harness
+                NOTIFIED.with(|n| n.borrow_mut().clear());
+                the_wait_lasts(&h);
+                assert_eq!(banners().len(), 1, "{case}");
+            }
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+            out
+        })
+    }
+
+    /// What waits for `p` waits a while, and the timer comes by
+    #[cfg(unix)]
+    fn the_wait_lasts(h: &Harness) {
+        h.update(|s| {
+            s.messages.values_mut().filter(|m| m.to == "p").for_each(|m| m.created = 1);
+            s.tasks.values_mut().for_each(|t| t.created = 1);
+        });
+        if let Some(seen) = lock(&h.box_missing).get_mut("p") {
+            seen.since -= 20_000;
+        }
+        h.nudge("p");
+        h.pump("p");
+        h.tell_held();
+    }
+
+    /// `p` below the lead `up`, both hosted, with an unsent line in `p`'s box or not
+    #[cfg(unix)]
+    fn led_rig(profile: &str, line: bool) -> (PathBuf, HeldRunner, Harness) {
+        let (dir, runner, h) = prompted_rig(profile);
+        runner.spawned.lock().unwrap().push(json!({"id": "up", "cwd": dir, "meta": {"profile": "claude"}}));
+        h.update(|s| {
+            s.sessions.insert("up".into(), Tracked { profile: "claude".into(), state: "working".into(), ..Tracked::default() });
+            let p = s.sessions.get_mut("p").unwrap();
+            (p.supervisor, p.draft, p.typed) = (Some("up".into()), line, 1);
+        });
+        (dir, runner, h)
+    }
+
+    /// Without its id and time, which differ at each call, and the counts
+    /// `agent_tool` adds to every answer
+    #[cfg(unix)]
+    fn plain_answer(mut out: Value) -> Value {
+        for key in ["message", "waitedSeconds", "unread", "bulletin"] {
+            out.as_object_mut().unwrap().remove(key);
+        }
+        out
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn send_message_says_that_the_input_box_is_blocked() {
+        let [free, line, no_box, unread, key] = answers_at_the_box(|h| plain_answer(h.agent_tool("up", "send_message", &json!({"to": "p", "text": "hello"})).unwrap()));
+        assert_eq!(free, json!({"to": {"id": "p", "name": "Pat"}, "note": "Stored. The peer is told when it is idle."}));
+        assert_eq!((&unread, &key), (&free, &free));
+        assert_eq!(line, json!({"to": {"id": "p", "name": "Pat"}, "blocked": "input_box", "note": format!("Stored. {}", Blocked::Told.note())}));
+        assert_eq!(no_box, line);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ask_says_that_the_input_box_is_blocked() {
+        let ask = |wait: bool| move |h: &Harness| plain_answer(h.agent_tool("up", "ask", &if wait { json!({"to": "p", "question": "Which key?", "wait": true, "timeout_seconds": 1}) } else { json!({"to": "p", "question": "Which key?"}) }).unwrap());
+        let [free, line, no_box, unread, key] = answers_at_the_box(ask(false));
+        let rest = "Its reply arrives in your inbox: end your turn and you are told. To get it in one call, ask with wait: true, or call listen with reply_to set to this message id.";
+        assert_eq!(free, json!({"to": {"id": "p", "name": "Pat"}, "note": format!("Stored. The peer is told when it is idle. {rest}")}));
+        assert_eq!((&unread, &key), (&free, &free));
+        assert_eq!(line, json!({"to": {"id": "p", "name": "Pat"}, "blocked": "input_box", "note": format!("Stored. {} {rest}", Blocked::Told.note())}));
+        assert_eq!(no_box, line);
+        // The answer after a wait that brought nothing says it as well
+        let [free, line, no_box, ..] = answers_at_the_box(ask(true));
+        assert_eq!((&free["outcome"], &free["blocked"]), (&json!("timeout"), &Value::Null));
+        let note = format!("When you asked: {} {}", Blocked::Told.note(), free["note"].as_str().unwrap());
+        assert_eq!((&line["outcome"], &line["blocked"], &line["note"]), (&json!("timeout"), &json!("input_box"), &json!(note)));
+        assert_eq!(no_box, line);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn task_assign_says_that_the_input_box_is_blocked() {
+        let args = json!({"session": "p", "text": "Next"});
+        let as_lead = answers_at_the_box(|h| plain_answer(h.agent_tool("up", "task_assign", &args).unwrap()));
+        let as_root = answers_at_the_box(|h| h.tool("task_assign", &args).unwrap());
+        for [free, line, no_box, unread, key] in [as_lead, as_root] {
+            // The stored task and nothing else
+            for out in [&free, &unread, &key] {
+                assert_eq!(&json!(serde_json::from_value::<Task>(out.clone()).unwrap()), out);
+            }
+            assert_eq!((&free["state"], &unread["state"], &key["state"]), (&json!("working"), &json!("queued"), &json!("queued")));
+            for mut out in [line, no_box] {
+                let fields = out.as_object_mut().unwrap();
+                assert_eq!((fields.remove("blocked").unwrap(), fields.remove("note").unwrap()), (json!("input_box"), json!(format!("Queued. {}", Blocked::Told.note()))));
+                assert_eq!((&json!(serde_json::from_value::<Task>(out.clone()).unwrap()), &out["state"]), (&out, &json!("queued")));
+            }
+        }
+    }
+
+    /// MCR-700: the sender is promised that the operator hears of it exactly
+    /// where the harness then tells them, whatever stands on the session
+    #[cfg(unix)]
+    #[test]
+    fn the_note_promises_what_the_harness_then_tells() {
+        let calls = [("send_message", json!({"to": "p", "text": "hello"})), ("task_assign", json!({"session": "p", "text": "Next"}))];
+        let cases = [
+            ("claude", true, "nothing", Blocked::Told), ("claude", true, "report", Blocked::Told), ("claude", true, "late wait", Blocked::Untold),
+            ("claude", true, "foreign", Blocked::Untold), ("claude", true, "starting", Blocked::Untold), ("claude", false, "nothing", Blocked::Told),
+            ("claude", false, "report", Blocked::Told), ("claude", false, "late wait", Blocked::Untold), ("codex", true, "nothing", Blocked::Told),
+            ("codex", true, "notification", Blocked::Untold),
+        ];
+        for (profile, line, stands, promised) in cases {
+            for (tool, args) in &calls {
+                let what = format!("{tool}, {profile}, line {line}, {stands}");
+                let (dir, runner, h) = led_rig(profile, line);
+                if !line {
+                    lock(&h.shown).insert("p".into(), claude_idle_screen().replace("\u{276f}\n", ""));
+                }
+                match stands {
+                    "report" => drop(h.agent_tool("p", "report", &json!({"kind": "needs_human", "text": "Which key?"})).unwrap()),
+                    // As `escalate_waits` leaves it
+                    "late wait" => h.update(|s| s.sessions.get_mut("p").unwrap().attention = Some(Attention { kind: "assessment".into(), text: format!("{LATE_WAIT}. Its words: \"CI\""), since: 1, ..Attention::default() })),
+                    "foreign" => h.update(|s| mark_foreign(s.sessions.get_mut("p").unwrap(), "another")),
+                    "starting" => h.update(|s| s.sessions.get_mut("p").unwrap().state = "starting".into()),
+                    "notification" => h.runner_event(&json!({"event": "notify", "id": "p", "title": "", "body": "Agent turn complete"})),
+                    _ => {}
+                }
+                NOTIFIED.with(|n| n.borrow_mut().clear());
+                let out = h.agent_tool("up", tool, args).unwrap();
+                assert_eq!(out["blocked"], "input_box", "{what}: {out}");
+                assert!(out["note"].as_str().unwrap().contains(promised.note()), "{what}: {out}");
+                the_wait_lasts(&h);
+                assert_eq!(banners().len(), usize::from(promised == Blocked::Told), "{what}");
+                drop(h);
+                drop(runner);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    /// MCR-700: the timer delivers it between the look at the box and the
+    /// answer: the answer says what is so by then, not both
+    #[cfg(unix)]
+    #[test]
+    fn what_was_delivered_meanwhile_is_not_called_blocked() {
+        for (at, tool, args) in [("nudged", "send_message", json!({"to": "p", "text": "hello"})), ("pumped", "task_assign", json!({"session": "p", "text": "Next"}))] {
+            let (dir, runner, h) = led_rig("claude", true);
+            let (came, heard) = std::sync::mpsc::channel();
+            let (go, wait) = std::sync::mpsc::channel::<()>();
+            lock(&h.pauses).insert(at, Box::new(move || {
+                came.send(()).unwrap();
+                let _ = wait.recv();
+            }));
+            let out = std::thread::scope(|scope| {
+                // Moved in: a failure here drops it, so the paused thread ends and the test fails instead of hanging
+                let go = go;
+                let asked = scope.spawn(|| h.agent_tool("up", tool, &args).unwrap());
+                heard.recv_timeout(crate::memory::tests::HEARD).unwrap();
+                h.update(|s| {
+                    let p = s.sessions.get_mut("p").unwrap();
+                    (p.draft, p.typed) = (false, 1);
+                });
+                h.nudge("p");
+                h.pump("p");
+                assert_eq!(typed_lines(&h, "p").len(), 1, "{tool}");
+                go.send(()).unwrap();
+                asked.join().unwrap()
+            });
+            assert_eq!(out["blocked"], Value::Null, "{tool}: {out}");
+            assert!(!out["note"].as_str().unwrap_or("").contains("blocked"), "{tool}: {out}");
+            if tool == "task_assign" {
+                assert_eq!(out["state"], "working");
+            }
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// MCR-700: a line in a shell blocks nothing the harness would type. A
+    /// turn at work ends the mark there is now, but a Codex then announces
+    /// that end, which stands in front
+    #[test]
+    fn a_line_blocks_an_agent_and_a_turn_at_work_promises_by_its_end() {
+        let by = |profile: &str, state: &str, draft: bool| Blocked::by_line(&Tracked { profile: profile.into(), state: state.into(), draft, ..Tracked::default() });
+        assert_eq!((by("claude", "working", true), by("codex", "working", true)), (Some(Blocked::Told), Some(Blocked::Untold)));
+        assert_eq!(by("codex", "unknown", true), Some(Blocked::Untold));
+        assert_eq!((by("shell", "unknown", true), by("claude", "idle", false)), (None, None));
+    }
+
+    /// The tools that answer with `blocked` say so
+    #[test]
+    fn the_tools_that_answer_blocked_name_it() {
+        let named = |tools: &Value, name: &str| tools["tools"].as_array().unwrap().iter().find(|t| t["name"] == name).unwrap()["description"].as_str().unwrap().contains("`blocked`");
+        let agent = agent_tools();
+        for name in ["send_message", "ask", "reply", "task_assign"] {
+            assert!(named(&agent, name), "{name}");
+        }
+        assert!(named(&supervisor_tools(), "task_assign"));
     }
 
     #[cfg(unix)]
@@ -33878,7 +34210,7 @@ Esc to cancel";
             lock(&fake.replies).insert("cx".into(), if short { short_by_two(&question) } else { Reply::Whole(question.clone()) });
             NOTIFIED.with(|n| n.borrow_mut().clear());
             for _ in 0..2 {
-                if task { h.pump("cx") } else { h.nudge("cx") }
+                if task { h.pump("cx") } else { h.nudge("cx") };
             }
             let attention = lock(&h.store).sessions["cx"].attention.clone();
             let told = NOTIFIED.with(|n| n.borrow().clone());
@@ -37169,7 +37501,7 @@ Esc to cancel";
             lock(&h.shown).insert("p".into(), "Loading\n".into());
             NOTIFIED.with(|n| n.borrow_mut().clear());
             for _ in 0..2 {
-                if notice { h.nudge("p") } else { h.pump("p") }
+                if notice { h.nudge("p") } else { h.pump("p") };
             }
             let mark = p(&h).attention.unwrap();
             assert!(mark.text.contains("If its input box is empty, press Enter there or use Clear hold"), "{notice}: {}", mark.text);

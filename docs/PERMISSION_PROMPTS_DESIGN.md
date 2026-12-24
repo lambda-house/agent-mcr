@@ -1,6 +1,6 @@
 # Fewer permission prompts, same guarantees
 
-**Status:** proposal, 23 Dec 2026. Built so far: the operator is told of a blocked input box behind an open report ([#209](https://github.com/lambda-house/agent-mcr/pull/209), [section 10](#10-a-blocked-input-box-is-always-told)), and Claude Code's folder trust under a root. Three points need the owner's decision ([Decisions](#decisions-for-the-owner)): 1 amends D6's exception, 2 is a new grant, 3 amends a rule in `CLAUDE.md`.
+**Status:** accepted; the operator decided its three points on 24 Dec 2026 ([Decisions](#decisions-for-the-owner)). Built so far: the operator is told of a blocked input box behind an open report ([#209](https://github.com/lambda-house/agent-mcr/pull/209), [section 10](#10-a-blocked-input-box-is-always-told)), step A ([MCR-700](https://teob.atlassian.net/browse/MCR-700): the guides and the sender's answer for a blocked input box), and Claude Code's folder trust under a root. The rest is in [the steps](#order-and-acceptance).
 
 **In short:** most prompts in a supervised round come from how sessions are launched, not from risky work. In the round measured, most Codex validators ended up without a sandbox, so the prompts did not make it safer. Launch sessions so that routine work doesn't ask, show the mode a session is really in, and send the operator only what is theirs to decide. The same round also showed executors left open after their work, and leads that were blocked without anyone being told; both are covered here.
 
@@ -49,14 +49,14 @@ At the end of the day, 17 of the 20 executors were still open. Fifteen of them h
 4. **Folder trust is asked in the terminal, after the start.** A task can't be delivered meanwhile. After the dialog, the input box can stay held.
 5. **Leads hand over paths instead of content.** The approved plan is in Claude's own folder, outside every executor's folder.
 6. **A prompt is announced twice.** The harness marks the session as waiting, and the lead also reports it.
-7. **The guides hardly say when to end an executor.** The peers guide says "once it is idle and you no longer need it", the lead guide only "End idle executors with `executor_end`". Neither ties it to a result, the Supervisor guide has no rule, and nothing reminds either of them.
+7. **The guides hardly said when to end an executor.** Until step A, the peers guide said "once it is idle and you no longer need it", the lead guide only "End idle executors with `executor_end`". Neither tied it to a result, and the Supervisor guide had no rule. Still nothing reminds either of them.
 8. **An open report hid a blocked input box.** Until #209, `raise_own_mark` and `overdue_holds` marked a session only when it had no other mark (`mark_free`). `tell_behind_done` covered only an open `done` report, and only where Claude Code's input box wasn't seen, not a held line in it. Both blocked leads had an open `needs_human` report.
 
 ## What must hold
 
 - D6 stands: the harness, a Supervisor and a peer answer no prompt.
 - No profile gets the Auto rung, `never` or `danger-full-access`. Only a root promotes.
-- No agent changes `auto-mode.json`. Today only the operator edits it; [decision 3](#decisions-for-the-owner) would let the app write it on their click.
+- No agent changes `auto-mode.json`. Today only the operator edits it; from step C the app may write it on their click ([decision 3](#decisions-for-the-owner)).
 - Implementers on Codex keep asking the operator.
 - Nothing here puts new command text, paths or plans into a store, report or log.
 
@@ -74,7 +74,7 @@ At the end of the day, 17 of the 20 executors were still open. Fifteen of them h
 | `sandbox_plain` | The socket and cache profile was refused, with its fixed message |
 | `mcp_auth` | A server in the profile's `mcp` list is not signed in, where the agent can say so |
 
-The first `no_root` launch of a Supervisor raises one attention item: "Sessions in this folder will ask for each command. Add it as a root? Claude Code sessions below it then start in auto mode with their folders trusted, and Codex's own reviewer answers for eligible sessions. On macOS, Codex sessions may also use Unix sockets in one folder, listen on network ports if the firewall is on when they start, and write to the shared build caches." Its button opens a new setting. If decision 3 is yes, the operator confirms there and the app writes the file. No agent tool can.
+The first `no_root` launch of a Supervisor raises one attention item: "Sessions in this folder will ask for each command. Add it as a root? Claude Code sessions below it then start in auto mode with their folders trusted, and Codex's own reviewer answers for eligible sessions. On macOS, Codex sessions may also use Unix sockets in one folder, listen on network ports if the firewall is on when they start, and write to the shared build caches." Its button opens a new setting. The operator confirms there in a native dialog and the app writes the file (decision 3). No agent tool can.
 
 ### 2. Show the mode a session is in now
 
@@ -84,7 +84,7 @@ The first `no_root` launch of a Supervisor raises one attention item: "Sessions 
 
 ### 3. Let validators below a delivering lead use automatic review
 
-Under a root, a Codex **validator** becomes eligible for `auto_review` below a delivering lead too (decision 1). Today a delivering lead can't pass automatic review on; that rule changes for validators only. Implementers and everything below them stay excluded.
+Under a root, a Codex **validator** becomes eligible for `auto_review` below a delivering lead too (decision 1), once a security review has passed. Today a delivering lead can't pass automatic review on; that rule changes for validators only. Implementers and everything below them stay excluded.
 
 The original objection no longer fully holds. Checked with codex-cli 0.177.4 (`codex execpolicy check`): when one rule file says `forbidden` and another says `allow` for `git push`, the result is `forbidden`. So the harness can give Codex the delivery denies as rules, and they win over an allow the person saved earlier.
 
@@ -98,17 +98,17 @@ Of the 22 requests above, the caches of a root should remove the 11 for sbt. Rev
 
 - **Claude Code:** built. A root writes the trust record.
 - **Codex, a worktree of a repository it already trusts:** nothing to build. Codex takes the trust of the main repository (read in its source, 0.177.4). So the config and rules of the commit in that worktree load too, also in a validator's checkout of an unreviewed commit. Hooks come from the main checkout.
-- **A repository Codex doesn't trust yet (decision 2):** the app would ask once per repository, before the launch, name what trust loads (the project's config, hooks and rules), and pass the trust on each launch's command line. Open: where the answer is kept, since any process of the user can write a state file. Rejected: writing Codex's config file, which is the person's.
+- **A repository Codex doesn't trust yet (decision 2: not yet):** the app would ask once per repository, before the launch, name what trust loads (the project's config, hooks and rules), and pass the trust on each launch's command line. Open: where the answer is kept, since any process of the user can write a state file. Rejected: writing Codex's config file, which is the person's.
 
 ### 5. Give executors what they need inside their folder
 
-- Lead guide: put the plan's relevant part in the task. Never send an executor to a path outside its folder.
+- Built (step A), lead guide: put the plan's relevant part in the task. Never send an executor to a path outside its folder.
 - `task_assign` and `executor_create` return a warning when the text names an absolute path outside the target's folder and temporary folders. A warning, not a refusal: the path may be context.
-- Work in several worktrees is split: one executor per worktree. Not one executor in the folder that holds them, which would make other sessions' checkouts writable to it.
+- Built (step A), lead guide: an executor works in one worktree, and work in several is split. Not one executor in the folder that holds them, which would make other sessions' checkouts writable to it. An implementer and a validator may still share the one folder of a unit.
 
 ### 6. One need, one item
 
-- Guides for leads and the Supervisor: never report another session's permission prompt. The harness already shows it.
+- Built (step A), guides for leads and the Supervisor: never report another session's permission prompt that `overview` shows as its `attention`. The operator sees it on that session's row.
 - `report` with `needs_human` takes `replaces: <report id>`. A repeated `need.id` already replaces the earlier need, but a report without a `need` has nothing to match a repeat by. The item keeps its place and first time, and counts its repeats. A second open need with the same refs and no `replaces` is accepted with a hint.
 - Attention groups items by what the operator does: **answer a prompt**, **decide**, **get someone's approval**.
 
@@ -120,22 +120,24 @@ Show prompts and minutes waited per session in Profile, and per round in All ses
 
 ### 8. Supervisor guide: before starting a round
 
+Items 2 to 5 are built (step A). Item 1 comes with `willAsk` (step C).
+
 1. Read `willAsk` for each profile and folder you plan to use.
 2. Put every operator step (root, sign-ins, trust) in **one** need, and wait for it.
 3. Start one lead and one validator. Start the rest when both have finished a turn without a prompt.
-4. During the round, relay decisions only. Give each with its recommendation and what happens without an answer.
+4. During the round, relay decisions only. Give each with its recommendation and what happens without an answer. A blocked input box is reported too when the sender's note says so ([section 10](#10-a-blocked-input-box-is-always-told)).
 5. After each round, compare open executors with open work, and ask each lead to end the ones it no longer needs.
 
 ### 9. End an executor when its result is accepted
 
-**Lead guide**, in place of "End idle executors with `executor_end`". The sentence after it, on reading the worktree result, stays.
+**Lead guide** (built, step A; the peers guide agrees), in place of "End idle executors with `executor_end`". The sentence after it, on reading the worktree result, stays.
 
 - End an executor as soon as you have accepted its result: a validator after its verdict is recorded, an implementer after its commit is pushed or otherwise kept. A later round gets a fresh executor.
 - Before that, read its last report and check that no work exists only in its folder: no uncommitted change, and each local commit on a named branch.
 - Keep one open only for a round that starts now.
 - Before your own `done`, end all of them, or name each one you keep and why.
 
-**Harness:**
+**Harness** (still to build):
 
 - An executor that is idle, has no open task, and whose last task or `done` report its lead has read for 30 minutes gets the mark **Can be ended** in `overview` and on its card. Its lead gets one inbox notice.
 - `report` with `done` from a lead returns its open executors as a hint. It isn't refused.
@@ -143,9 +145,13 @@ Show prompts and minutes waited per session in Profile, and per round in All ses
 
 ### 10. A blocked input box is always told
 
-- Built (#209): when a message or task can't be typed into a session, the operator is told, also behind the session's own open report. That is so when an unsent line stands in the input box, or when the harness can't see a free input box or that the conversation is the session's own. The report stays the mark while it is open. One stuck wait is told once, whatever becomes of the report: if it outlives the report, its own mark follows without a second notification.
+- Built (#209): when a message or task can't be typed into a session, the operator is told, also behind the session's own open report. That is so when an unsent line stands in the input box, or when the harness has read the screen and doesn't see a free input box or that the conversation is the session's own. Two cases are still silent: a screen that can't be read (MCR-376), and a message for a resumed Codex session whose input box isn't seen before its first turn. The report stays the mark while it is open. One stuck wait is told once, whatever becomes of the report: if it outlives the report, its own mark follows without a second notification.
 - Built (#209): the session's row says under the report, in fixed words, that work waits. Still to build: the same line on the Spatial Grid card; in the "N need you" list, which already shows an unsent line behind a report, the other cases; and the number and age of the messages.
-- Built (#209): the session's supervisor gets one inbox notice per wait, with the reason. Still to build: `blocked: input_box` in the answers of `ask`, `send_message` and `task_assign`. Today the first two say that the peer is told when it is idle, and `task_assign` returns the queued task.
+- Built (#209): the session's supervisor gets one inbox notice per wait, with the reason.
+- The operator isn't told in these cases either; a follow-up issue covers them:
+  - The wait stands behind another mark: a wait that ran past its time, a conversation that is not the session's own, or a plain notification of the terminal. Codex's own "Agent turn complete" is such a notification, so an unsent line in a Codex session at work isn't told of when the turn ends. Counting a plain notification as no mark was tried and rejected: it repeated banners, and it lost text the operator needs, such as Codex's plan prompt.
+  - An unsent line stands in a session that is still starting, or whose state the harness doesn't know.
+- Built (step A): when the box is blocked at the moment of the call, `ask`, `send_message`, `reply` and `task_assign` answer with `blocked: "input_box"`, unless the work was delivered before the answer. The note says that the message or task waits until the harness can type there. Where the harness tells the operator, it says so and that the sender need not report it. In the cases of the point above it promises nothing and lets the sender report it. One judgement decides both what the operator is told and what the note promises. The answer carries nothing from the screen. The two silent cases above get the usual answer.
 - Nothing is typed over the text (MCR-85). A suggestion the agent drew itself is already known by its faint drawing and blocks nothing (MCR-539); any other text does, whoever typed it.
 
 ## What still asks
@@ -154,21 +160,25 @@ Owner words, sign-ins, plan approval, a new repository's trust, anything the rev
 
 ## Decisions for the owner
 
-| # | Question | Recommendation |
-|---|---|---|
-| 1 | May a Codex validator below a delivering lead use automatic review? Amends D6's exception (MCR-518) | Yes, with the `forbidden` rules loaded. In the round measured, 11 of 12 Codex validators ended up in full access. Risk: a push or merge in a form no rule matches is then decided by a model, with the owner's credentials |
-| 2 | May the app ask once whether Codex may trust a repository it doesn't know yet, and pass that trust on each launch's command line? | Not yet. First settle where the answer is kept, since any process of the user can write a state file. Until then Codex asks in the terminal, as today |
-| 3 | May the app write `auto-mode.json` on the operator's click? Amends the rule in `CLAUDE.md` and [auto-mode.md](architecture/auto-mode.md) that only the operator edits it | Yes, with a native dialog that names the folder and what a root grants, and says that folder trust stays after the root is removed. No agent tool |
+Decided by the operator on 24 Dec 2026.
+
+| # | Question | Decision | Recommendation it followed |
+|---|---|---|---|
+| 1 | May a Codex validator below a delivering lead use automatic review? Amends D6's exception (MCR-518) | **Yes**, after a security review and only with the `forbidden` rules loaded | Yes, with the `forbidden` rules loaded. In the round measured, 11 of 12 Codex validators ended up in full access. Risk: a push or merge in a form no rule matches is then decided by a model, with the owner's credentials |
+| 2 | May the app ask once whether Codex may trust a repository it doesn't know yet, and pass that trust on each launch's command line? | **Not yet** | Not yet. First settle where the answer is kept, since any process of the user can write a state file. Until then Codex asks in the terminal, as today |
+| 3 | May the app write `auto-mode.json` on the operator's click? Amends the rule in `CLAUDE.md` and [auto-mode.md](architecture/auto-mode.md) that only the operator edits it | **Yes**, with the native dialog. The rule changes with step C | Yes, with a native dialog that names the folder and what a root grants, and says that folder trust stays after the root is removed. No agent tool |
 
 ## Order and acceptance
 
-| Step | Contents | Needs a decision |
-|---|---|---|
-| A | Guides (5, 6, 8 without its first item, 9) and the rest of the blocked input box (10) | No |
-| B | Prompt ledger (7), `modeNow` (2), **Can be ended** and the `done` hint (9), the path warning (5), `replaces` and the grouping (6) | No |
-| C | `willAsk`, the root question (1) and the first item of guide 8 | 3 |
-| D | Codex trust for a new repository (4) | 2 |
-| E | Validator review (3), after a security review | 1 |
+| Step | Contents | Issue | Decision |
+|---|---|---|---|
+| A, built | Guides (5, 6, 8 without its first item, 9) and `blocked: "input_box"` in the sender's answer (10) | [MCR-700](https://teob.atlassian.net/browse/MCR-700) | None needed |
+| B | Prompt ledger (7), `modeNow` (2), **Can be ended** and the `done` hint (9), the path warning (5), `replaces` and the grouping (6) | [MCR-692](https://teob.atlassian.net/browse/MCR-692) | None needed |
+| C | `willAsk`, the root question (1) and the first item of guide 8 | [MCR-692](https://teob.atlassian.net/browse/MCR-692) | 3: yes, with the native dialog |
+| D | Codex trust for a new repository (4) | [MCR-692](https://teob.atlassian.net/browse/MCR-692) | 2: not yet |
+| E | Validator review (3) | [MCR-692](https://teob.atlassian.net/browse/MCR-692) | 1: yes, after a security review and only with the `forbidden` rules loaded |
+
+The other views of a blocked input box (10) are [MCR-693](https://teob.atlassian.net/browse/MCR-693).
 
 A comparable round under a root passes when:
 
