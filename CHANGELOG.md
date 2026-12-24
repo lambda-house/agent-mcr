@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Agents are now told to end an executor once its result is accepted. A Supervisor is told to ask for the steps it needs from you in one request before a round, and neither it nor a lead is to report a permission prompt that the session's row already shows. An agent whose message or task waits at a blocked input box is told so (MCR-700).
+- An executor's row and card now say **Can be ended** when its lead read its last result at least 30 minutes ago and it has been idle since, with nothing open. Its lead is told once, in its inbox. It asks nothing of you, and nothing is ended automatically. A lead that reports a piece of work done is shown which of its executors are still open, and an agent that gives a task naming a path outside the other session's folder gets a warning (MCR-702).
 
 ## Agent MCR 202612.24.1 (2026-12-24)
 
