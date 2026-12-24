@@ -1,4 +1,9 @@
-# Agent MCR
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.svg">
+    <img src="docs/images/logo-light.svg" alt="Agent MCR" height="56">
+  </picture>
+</h1>
 
 **Agent Mission Control Room.** A local harness for a group of coding agents on macOS or Windows.
 
