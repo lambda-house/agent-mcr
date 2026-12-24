@@ -1919,11 +1919,21 @@ pub struct Tracked {
     pub injected: u64,
     /// When its last turn ended
     pub turn_ended: u64,
+    /// How many hooks were applied to it. In memory only: what was read
+    /// without the store's lock is about this turn while it stands (MCR-695)
+    #[serde(skip)]
+    heard: u64,
     /// What the harness typed that the session has not taken yet with a sign
     /// of its own (MCR-292, `Store::untaken`): at most one notice and one
     /// task, each with its own time
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub awaits: Vec<Awaited>,
+    /// It started a turn of its own since the harness last typed a task or a
+    /// notice: only then is there a turn that can end without a hook. `awaits`
+    /// does not say so, `untaken` gives up on it (MCR-695). An earlier build
+    /// drops the field, which reads as not heard: the session stays `working`
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub turn_heard: bool,
     /// The operator has a line in its input box that is not sent yet, by the
     /// app's word (`operator_draft`, MCR-85): nothing is typed into it meanwhile
     pub draft: bool,
@@ -4660,6 +4670,16 @@ const LOOK_LINES: usize = 40;
 /// for a prompt: a prompt waits, a turn that runs keeps printing.
 const LOOK_QUIET_MS: u64 = 2_000;
 
+/// How long an agent's title must have said that nothing runs, with no hook
+/// since, before its screen is read for a turn that ended without one
+/// (MCR-695): a turn end's hook that is still under way comes first.
+const REST_MS: u64 = 4_000;
+
+/// The result of a task whose turn is over with no turn end heard (MCR-695).
+/// It goes to the assigner. It must be true of a finished turn as well: a Stop
+/// is lost when the service is away for longer than `HOOK_RETRY`.
+const TURN_STOPPED: &str = "Agent MCR: the session is idle, but no end of the turn was reported. The turn was interrupted in the terminal, an error stopped it, or its report was lost. The work may be finished or not: check it.";
+
 /// What `submit` answers when the operator has an unsent line in the box, or
 /// pressed a key there so lately that they may be at one (`keys_so_far`).
 const HELD_LINE: &str = "Refused: the operator has an unsent line in that session's input box, or pressed a key there a moment ago";
@@ -5748,6 +5768,7 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
     let foreign = reported_conversation(event, payload).filter(|id| !takes_conversation(store, session, event, id, payload)).map(str::to_owned);
     // A hook that arrives after the end changes nothing: no mark, no state, no task typed
     let Some(tracked) = store.sessions.get_mut(session).filter(|t| t.state != ENDED) else { return false };
+    tracked.heard += 1;
     // OpenCode's plugin names the conversation its session started, and
     // that is all it says: it binds the conversation (or marks one that is
     // not the session's) and changes no state, no task and no `hooked`.
@@ -6076,6 +6097,7 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
     let subagent = payload["agent_id"].as_str().is_some_and(|a| !a.is_empty());
     if foreign.is_none() && !subagent && event == "UserPromptSubmit" {
         took(tracked, true);
+        tracked.turn_heard = true;
         if tracked.claimed.is_some() {
             tracked.claimed = Some(Claimed::Turn);
         }
@@ -6223,6 +6245,26 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
         }
         _ => false,
     }
+}
+
+/// Whether the session has a turn of its own that nothing explains but its
+/// running, or its end without a hook (MCR-695). Not while the harness types
+/// or before its text started a turn, nor at any prompt.
+fn turn_unended(t: &Tracked) -> bool {
+    t.state == "working" && t.hooked && t.turn_heard && t.claimed.is_none() && t.awaits.is_empty() && t.foreign.is_none() && prompt_mark(t).is_none()
+}
+
+/// The turn is over with no turn end heard: the session is idle and its open
+/// task failed, so that nobody takes it for done unchecked. A task that waits for a peer's
+/// reply stays open, as at a Stop. False where a hook came after `heard`.
+fn end_turn_without_hook(s: &mut Store, id: &str, heard: u64) -> bool {
+    let Some(t) = s.sessions.get_mut(id).filter(|t| t.heard == heard && turn_unended(t)) else { return false };
+    t.turn_ended = now_ms();
+    s.set_state_as(id, "idle", seq::Source::Screen);
+    if s.awaiting(id).is_empty() {
+        s.finish(id, "failed", Some(TURN_STOPPED.into()));
+    }
+    true
 }
 
 /// A cockpit entry its publisher was told about: its part, whether it is a
@@ -6393,6 +6435,10 @@ pub struct Harness {
     /// whatever is marked: one left from an answered prompt took the next
     /// one's mark back before its dialog was drawn (MCR-187)
     titled: Mutex<BTreeMap<String, bool>>,
+    /// Sessions whose title says that nothing runs (`Adapter::title_rests`):
+    /// since when it was seen so with no hook since, and `Tracked::heard`
+    /// then. Not stored: after a restart the next looks fill it. A leaf lock
+    rested: Mutex<BTreeMap<String, (u64, u64)>>,
     /// Screens for tests, in place of the runner's
     #[cfg(test)]
     shown: Mutex<BTreeMap<String, String>>,
@@ -6729,7 +6775,7 @@ impl Harness {
         // The run's part of the sign-in (MCR-427): made here, so that no
         // bridge thread waits for it at its first work call
         crate::work::identity(0);
-        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] pauses: Mutex::new(BTreeMap::new()), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] after_ancestry: Mutex::new(None), #[cfg(test)] after_spawn: Mutex::new(None), #[cfg(test)] bind_step: Mutex::new(None), #[cfg(test)] bind_connect: Mutex::new(None), #[cfg(test)] folder_probe: Mutex::new(None), #[cfg(test)] resolve_probe: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] record_wait: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] review_check: Ok(()), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), loop_told: Mutex::new(BTreeMap::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), plugin_links: crate::plugin_links::PluginLinkManager::open(dir), observed: Default::default(), roles_known: crate::roles::known_vault(), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), own_text: Mutex::new(BTreeMap::new()), box_missing: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeMap::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), proof_marks: Mutex::new(BTreeMap::new()), #[cfg(test)] shown_stale: Mutex::new(BTreeSet::new()), #[cfg(test)] shown_mark: Mutex::new(BTreeMap::new()), #[cfg(test)] moved_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] timed_out_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
+        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] pauses: Mutex::new(BTreeMap::new()), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] after_ancestry: Mutex::new(None), #[cfg(test)] after_spawn: Mutex::new(None), #[cfg(test)] bind_step: Mutex::new(None), #[cfg(test)] bind_connect: Mutex::new(None), #[cfg(test)] folder_probe: Mutex::new(None), #[cfg(test)] resolve_probe: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] record_wait: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] review_check: Ok(()), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), loop_told: Mutex::new(BTreeMap::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), plugin_links: crate::plugin_links::PluginLinkManager::open(dir), observed: Default::default(), roles_known: crate::roles::known_vault(), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), own_text: Mutex::new(BTreeMap::new()), box_missing: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeMap::new()), rested: Mutex::new(BTreeMap::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), proof_marks: Mutex::new(BTreeMap::new()), #[cfg(test)] shown_stale: Mutex::new(BTreeSet::new()), #[cfg(test)] shown_mark: Mutex::new(BTreeMap::new()), #[cfg(test)] moved_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] timed_out_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
         // What the first update is compared with (MCR-330): the store as read
         // and set up above, serialised as it would be written, so an update
         // that changes nothing after a start is no change. Before anything
@@ -8850,6 +8896,7 @@ impl Harness {
                     // may wait behind it for this lock: that claim stays
                     if own {
                         claimed = t.claimed.take();
+                        t.turn_heard = false;
                     }
                     Ok(awaits.filter(|what| arm(t, what, now)).map(|what| (what, now)))
                 })?;
@@ -11616,6 +11663,7 @@ impl Harness {
         lock(&self.own_text).retain(|id, _| live(id));
         lock(&self.box_missing).retain(|id, _| live(id));
         lock(&self.titled).retain(|id, _| live(id));
+        lock(&self.rested).retain(|id, _| live(id));
         for info in list["sessions"].as_array().into_iter().flatten().filter(|i| i["exit"].is_null()) {
             let Some(id) = info["id"].as_str() else { continue };
             self.look(id, info["title"].as_str().unwrap_or(""), info["lastOutput"].as_u64());
@@ -11827,12 +11875,17 @@ impl Harness {
             }
             true
         }
-        let (profile, hooked, hooks_identify_prompts, prompt, state) = {
+        let (profile, hooked, hooks_identify_prompts, prompt, state, heard, unended) = {
             let store = lock(&self.store);
             let Some(t) = store.sessions.get(id) else { return };
-            (t.profile.clone(), t.hooked, t.own_hooks && !t.codex_auto_review, prompt_mark(t).cloned(), t.state.clone())
+            (t.profile.clone(), t.hooked, t.own_hooks && !t.codex_auto_review, prompt_mark(t).cloned(), t.state.clone(), t.heard, turn_unended(t))
         };
         let agent = adapter(&profile);
+        let rest = self.rest(id, agent.title_rests(title), heard);
+        // Only on the timer: a title's event is not held up by a screen read
+        if let Some(rest) = rest.filter(|(since, _)| unended && output.is_some() && now_ms().saturating_sub(*since) >= REST_MS) {
+            return self.end_stopped_turn(id, agent, rest);
+        }
         if agent.id() == "claude" && state == "waiting" && output.is_some() {
             if let Some(mark) = prompt.as_ref().filter(|a| !a.guess && !a.child && !a.plan) {
                 // A failed or partial read is no answer. Bound snapshot traffic
@@ -11845,11 +11898,16 @@ impl Harness {
                     }
                     tries.insert(id.into(), now);
                 }
+                // An empty box clears the mark, though a panel over an open
+                // prompt shows one too: that ends no turn (`end_stopped_turn`)
                 if self.composer_ready(id) == Some(true) {
                     let idle = self.update(|s| finish_claude_prompt(s, id, mark));
                     if idle {
                         self.pump(id);
                         self.nudge(id);
+                    } else if lock(&self.store).sessions.get(id).is_some_and(|t| t.state == "working") {
+                        // Esc at the prompt ended the turn too: `end_stopped_turn` need not wait for its read
+                        lock(&self.look_tried).remove(id);
                     }
                 }
                 return;
@@ -12017,6 +12075,55 @@ impl Harness {
             self.tell_waiting(id);
         }
         if became_idle {
+            self.pump(id);
+            self.nudge(id);
+        }
+    }
+
+    /// Since when the session's title has said that nothing runs, with no hook
+    /// in between; none while it says anything else.
+    fn rest(&self, id: &str, rests: bool, heard: u64) -> Option<(u64, u64)> {
+        let mut rested = lock(&self.rested);
+        if !rests {
+            rested.remove(id);
+            return None;
+        }
+        let rest = rested.entry(id.into()).or_insert((now_ms(), heard));
+        if rest.1 != heard {
+            *rest = (now_ms(), heard);
+        }
+        Some(*rest)
+    }
+
+    /// Whether the session's screen proves now that its turn ended (`Adapter::turn_over`)
+    fn turn_over(&self, id: &str, agent: &dyn crate::agents::Adapter) -> bool {
+        self.screen_now(id, LOOK_LINES).is_ok_and(|views| views.iter().all(|view| agent.turn_over(view)))
+    }
+
+    /// The end of a turn no hook tells of (MCR-695): Claude Code sends no Stop
+    /// for one the operator interrupted or an API error stopped. `rest` is its
+    /// title's word, which it gives at an open prompt too; the screen must
+    /// prove the end (`turn_over`), read at most once every
+    /// `LOOK_AGAIN_MS`. A hook or another title that came meanwhile, or
+    /// anything `turn_unended` refuses, leaves the session as it is.
+    fn end_stopped_turn(&self, id: &str, agent: &dyn crate::agents::Adapter, rest: (u64, u64)) {
+        let now = now_ms();
+        {
+            let mut tried = lock(&self.look_tried);
+            if tried.get(id).is_some_and(|at| now.saturating_sub(*at) <= LOOK_AGAIN_MS) {
+                return;
+            }
+            tried.insert(id.into(), now);
+        }
+        if !self.turn_over(id, agent) {
+            return;
+        }
+        let ended = self.update(|s| {
+            let same = lock(&self.rested).get(id) == Some(&rest);
+            same && end_turn_without_hook(s, id, rest.1)
+        });
+        if ended {
+            lock(&self.look_tried).remove(id);
             self.pump(id);
             self.nudge(id);
         }
@@ -22293,7 +22400,7 @@ mod tests {
                             let gone = hung_up.lock().unwrap().clone();
                             let mut sessions = vec![json!({"id": "lead", "cwd": folder, "meta": {"profile": "claude"}})];
                             sessions.extend(seen.lock().unwrap().iter().map(|r| {
-                                let mut s = json!({"id": r["id"], "cwd": r["cwd"], "meta": r["meta"], "started": r["started"], "lastOutput": r["lastOutput"]});
+                                let mut s = json!({"id": r["id"], "cwd": r["cwd"], "meta": r["meta"], "started": r["started"], "lastOutput": r["lastOutput"], "title": r["title"]});
                                 if let pid @ 1.. = process.load(Ordering::SeqCst) {
                                     s["pid"] = json!(pid);
                                 }
@@ -23200,6 +23307,474 @@ Esc to cancel";
         drop(h);
         drop(runner);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The end of a Claude Code 2.1.358 screen, as recorded for MCR-695: what
+    /// stands above the input box, the rows in it and those below it
+    #[cfg(unix)]
+    fn claude_shot(above: &str, body: &str, below: &str) -> String {
+        let rule = "\u{2500}".repeat(120);
+        format!("{above}\n{rule}\n\u{276f} {body}\n{rule}\n{below}\n")
+    }
+
+    #[cfg(unix)]
+    const RESTS: &str = "\u{2733} Claude Code";
+    #[cfg(unix)]
+    const SPINS: [&str; 2] = ["\u{25d0} Claude Code", "\u{25d1} Claude Code"];
+    /// The mode line at rest, and while a turn runs with nothing in the box
+    #[cfg(unix)]
+    const FOOT: &str = "  \u{23f5}\u{23f5} auto mode on (shift+tab to cycle) \u{b7} \u{2190} 4 agents";
+    #[cfg(unix)]
+    const FOOT_RUNS: &str = "  \u{23f5}\u{23f5} auto mode on (shift+tab to cycle) \u{b7} esc to interrupt \u{b7} \u{2190} 4 agents";
+
+    /// What stands right above the box after a turn's own end, and before a conversation's first turn
+    #[cfg(unix)]
+    const DONE: &str = "\u{23fa} ok\n\n\u{273b} Saut\u{e9}ed for 0s \u{b7} done 11:39 AM\n";
+    #[cfg(unix)]
+    const BANNER: &str = " \u{2590}\u{259b}\u{2588}\u{2588}\u{2588}\u{259b}\u{2588}   Claude Code v2.1.358\n\u{259d}\u{259c}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2580}  Haiku 5.5 with medium effort\n \u{259d}\u{259d}   \u{259d}\u{259d}   ~/work\n\n";
+    #[cfg(unix)]
+    const STOPPED: &str = "\u{23fa} Bash(touch x.txt)\n  \u{23bf} \u{a0}Interrupted \u{b7} What should Claude do instead?\n";
+    /// The mode line while an approval is open with the box still there
+    #[cfg(unix)]
+    const FOOT_ASKS: &str = "  \u{23f8} manual mode on";
+
+    /// Screens of 2.1.358 with its title at rest, its input box at the bottom
+    /// and an approval open (MCR-695, review of round 1): above the box while
+    /// the operator has text there, behind the /status panel with the box
+    /// empty. The first two are recorded, the others vary the second
+    #[cfg(unix)]
+    fn hidden_prompts() -> [(&'static str, String); 4] {
+        let rule = "\u{2500}".repeat(120);
+        let dots = "\u{254c}".repeat(120);
+        let tool = format!("{DONE}\n\u{276f} Run touch x.txt\n\n\u{23fa} Bash(touch x.txt)\n  \u{23bf} \u{a0}Waiting\u{2026}\n\n{rule}\n");
+        let asks = format!("{tool} Bash command\n Create x.txt\n\n{dots}\n touch x.txt\n{dots}\n\n Do you want to proceed?\n   1. Yes\n   2. Yes, and switch to auto mode\n   3. No\n\n  Send or clear your message to answer \u{b7} ctrl+s to stash\n");
+        let panel = |rows: usize| format!("  Settings  Status   Config   Usage\n\n  Version:           2.1.358\n{}\n  \u{2190}/\u{2192} to switch \u{b7} esc to close\n{}", "  Setting sources:   Project local settings\n".repeat(rows), "\n".repeat(11));
+        [
+            ("an approval above the operator's text", claude_shot(&asks, "xx", FOOT_ASKS)),
+            ("an approval behind a panel", claude_shot(&format!("{tool}{}", panel(3)), "", FOOT_ASKS)),
+            ("the same, with text in the box", claude_shot(&format!("{tool}{}", panel(3)), "xx", FOOT_ASKS)),
+            ("an approval behind a panel that fills the screen", claude_shot(&format!("{tool}{}", panel(60)), "", FOOT_ASKS)),
+        ]
+    }
+
+    /// `p` in a turn with the open task `lead` gave it; the hook of the turn's start came
+    #[cfg(unix)]
+    fn turn_rig(profile: &str) -> (PathBuf, HeldRunner, Harness) {
+        let (dir, runner, h) = prompted_rig(profile);
+        h.update(|s| {
+            s.sessions.insert("lead".into(), Tracked { profile: "claude".into(), state: "working".into(), hooked: true, ..Tracked::default() });
+            s.sessions.get_mut("p").unwrap().supervisor = Some("lead".into());
+            s.add_task_for_test("p", "Build it");
+            let task = s.tasks.values_mut().next().unwrap();
+            (task.state, task.started, task.by) = ("working".into(), now_ms(), "lead".into());
+        });
+        h.hook("p", "UserPromptSubmit", &json!({"session_id": PROMPTED}));
+        assert_eq!((state_of(&h), only_task(&h).0), ("working".into(), "working".into()));
+        (dir, runner, h)
+    }
+
+    #[cfg(unix)]
+    fn state_of(h: &Harness) -> String {
+        lock(&h.store).sessions["p"].state.clone()
+    }
+
+    /// The timer's looks at `p`, whose title says `title` all along: one, and one `REST_MS` later
+    #[cfg(unix)]
+    fn looks(h: &Harness, title: &str) {
+        h.look("p", title, Some(now_ms()));
+        later(h);
+        h.look("p", title, Some(now_ms()));
+    }
+
+    #[cfg(unix)]
+    fn later(h: &Harness) {
+        lock(&h.look_tried).clear();
+        if let Some(rest) = lock(&h.rested).get_mut("p") {
+            rest.0 -= REST_MS;
+        }
+    }
+
+    /// MCR-695: Claude Code sends no Stop for a turn that Esc or an API error
+    /// (MCR-173) stopped. The session is idle all the same, its task is not
+    /// completed, its supervisor learns why, and nothing is typed over a
+    /// prompt that came back into the box
+    #[cfg(unix)]
+    #[test]
+    fn a_claude_turn_stopped_without_a_hook_ends() {
+        let cases = [
+            ("Esc before an answer", claude_shot(BANNER, "Write a story about a lighthouse.", "  \u{23f5}\u{23f5} auto mode on (shift+tab to cycle)"), false),
+            ("the same, after an earlier turn", claude_shot(DONE, "[Pasted text #2 +15 lines]", FOOT), false),
+            ("the same, after a stopped turn", claude_shot(STOPPED, "Write a story about a lighthouse.", FOOT), false),
+            ("the same, with a long prompt", claude_shot(BANNER, &["Write a story about a lighthouse"; 12].join("\n  "), FOOT), false),
+            ("Esc during an answer", claude_shot("  shrubs, their leaves coated in a crust of salt\n  a surv\n\u{2237} Interrupted \u{b7} What should Claude do instead?\n", "", FOOT), true),
+            ("Esc during a tool call", claude_shot("\u{23fa} Bash(sleep 40)\n  \u{23bf}  Interrupted \u{b7} What should Claude do instead?\n", "", FOOT), true),
+            ("an API error", claude_shot("\u{276f} Answer ok\n\n\u{2237} API Error: Connection refused (ECONNREFUSED)\n", "Send a message to try again", FOOT), false),
+            ("a longer API error", claude_shot("\u{276f} Answer ok\n\n\u{2237} API Error: 529 The service is overloaded, and this\n  goes on in a second row\n", "Send a message to try again", FOOT), false),
+            ("Esc at a permission prompt, text in the box", claude_shot(STOPPED, "operator words", FOOT_ASKS), false),
+            ("Esc at a question", claude_shot("\u{23fa} Declined to answer Claude's questions:\n  \u{23bf} \u{a0}\u{b7} Tea or coffee? (Tea / Coffee)\n", "", FOOT), true),
+            // The service was away for longer than `HOOK_RETRY`: finished, and nobody heard of it
+            ("a finished turn whose Stop was lost", claude_shot(DONE, "", FOOT), true),
+        ];
+        for (what, screen, empty) in cases {
+            let (dir, runner, h) = turn_rig("claude");
+            h.update(|s| {
+                let t = s.sessions.get_mut("p").unwrap();
+                (t.last_message, t.last_message_at) = (Some("An earlier turn's words".into()), 1);
+            });
+            lock(&h.shown).insert("p".into(), screen);
+            looks(&h, RESTS);
+            let t = lock(&h.store).sessions["p"].clone();
+            assert_eq!((t.state.as_str(), t.attention.is_none(), t.turn_ended != 0, t.last_message_at), ("idle", true, true, 1), "{what}");
+            let task = lock(&h.store).tasks.values().next().cloned().unwrap();
+            assert_eq!((task.state.as_str(), task.result.as_deref()), ("failed", Some(TURN_STOPPED)), "{what}");
+            h.tell_assigners();
+            let told: Vec<String> = lock(&h.store).messages.values().filter(|m| m.to == "lead").map(|m| m.text.clone()).collect();
+            assert!(told.len() == 1 && told[0].contains("is failed") && told[0].contains(TURN_STOPPED) && told[0].contains("may be finished or not"), "{what}: {told:?}");
+            // What waited goes in now, but never over text in the box (MCR-85)
+            h.tool("task_assign", &json!({"session": "p", "text": "Next"})).unwrap();
+            assert_eq!(typed_lines(&h, "p"), if empty { vec!["Next"] } else { vec![] }, "{what}");
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The service restarted after the Esc: all it has is the state "working"
+    /// in its file and the title in the runner's list
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_claude_turn_ends_after_a_restart_of_the_service() {
+        let (dir, runner, h) = turn_rig("claude");
+        drop(h);
+        let mut h = Harness::open(&dir);
+        h.record_wait = Some(crate::memory::tests::HEARD);
+        *lock(&h.typed) = Some(Vec::new());
+        assert_eq!(state_of(&h), "working");
+        lock(&h.shown).insert("p".into(), claude_shot(BANNER, "Build it", FOOT));
+        let row = json!({"title": RESTS, "lastOutput": 1});
+        runner.spawned.lock().unwrap()[0].as_object_mut().unwrap().extend(row.as_object().unwrap().clone());
+        h.stalled();
+        assert_eq!(state_of(&h), "working", "seen at rest once");
+        later(&h);
+        h.stalled();
+        assert_eq!((state_of(&h), only_task(&h).0), ("idle".into(), "failed".into()));
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A turn that runs is never ended by a look, however long it says
+    /// nothing: only the title at rest and the end line above the box together end it
+    #[cfg(unix)]
+    #[test]
+    fn a_claude_turn_that_runs_is_not_ended_by_a_look() {
+        let idle = claude_shot(DONE, "", FOOT);
+        let menu = format!("{BANNER}{}\n  Teach auto mode about your environment?\n\n  \u{276f} 1. Yes\n    2. Not now\n\n  enter to confirm \u{b7} esc to cancel", "\u{2500}".repeat(120));
+        let typed = claude_shot("\u{23fa} Bash(sleep 25)\n  \u{23bf}  Running\u{2026} (10s)\n     (ctrl+b to run in background)\n\n\u{2733} Nesting\u{2026} (11s \u{b7} \u{2193} 81 tokens)\n", "operator words", "  \u{23f5}\u{23f5} auto mode on (shift+tab to cycle)");
+        let agents = claude_shot("\u{273b} Waiting for 1 background agent to finish\n", "", "  \u{23f5}\u{23f5} auto mode on (shift+tab to cycle) \u{b7} \u{2193} to manage\n  \u{23fa} main\n  \u{25ef} general-purpose  Sleep 12 seconds");
+        let asks = "\u{276f} Run the shell command: touch x.txt\n\u{2500}\u{2500}\n Bash command\n\n touch x.txt\n\n Do you want to proceed?\n \u{276f} 1. Yes\n   2. No\n\n esc to cancel";
+        let question = format!("\u{276f} Use the AskUserQuestion tool to ask me: tea or coffee?\n\n{}\n  Ask \u{b7} Drink\n\n  Tea or coffee?\n\n  \u{276f} 1. Tea\n    2. Coffee\n\n  enter to select \u{b7} esc to cancel", "\u{2500}".repeat(120));
+        let cut = idle.rsplit_once('\u{276f}').unwrap().0.to_string();
+        let cases = [
+            ("silent thinking for minutes", SPINS[0], Some(claude_shot("\u{2722} Bloviating\u{2026} (4m \u{b7} thinking)\n", "", FOOT_RUNS))),
+            ("a long quiet tool call, text typed meanwhile", SPINS[1], Some(typed)),
+            ("a running subagent", SPINS[0], Some(agents)),
+            ("a compaction", SPINS[1], Some(claude_shot("\u{2722} Compacting conversation\u{2026}\n", "", FOOT))),
+            ("another title", "Claude Code", Some(idle.clone())),
+            ("no title", "", Some(idle.clone())),
+            ("a permission prompt before its hook", RESTS, Some(asks.into())),
+            ("a question before its hook", RESTS, Some(question)),
+            ("a screen that says a turn runs", RESTS, Some(claude_shot(DONE, "", FOOT_RUNS))),
+            ("a menu in the box's place", RESTS, Some(claude_shot(DONE, "1. Yes", FOOT))),
+            ("a menu above the box", RESTS, Some(claude_shot(&menu, "Build it", FOOT))),
+            ("nothing above the box", RESTS, Some(claude_shot("", "", FOOT))),
+            ("a tool call above the box", RESTS, Some(claude_shot("\u{23fa} Bash(sleep 25)\n  \u{23bf} \u{a0}Waiting\u{2026}\n", "", FOOT))),
+            ("a dialog right below an API error", RESTS, Some(claude_shot("\u{2237} API Error: 500\n\u{2500}\u{2500}\u{2500}\n Do you want to proceed?\n   1. Yes\n  Send or clear your message to answer\n", "xx", FOOT_ASKS))),
+            ("an interrupt before what runs now", RESTS, Some(claude_shot(&format!("{STOPPED}\n\u{276f} Go on\n"), "", FOOT))),
+            ("a partial screen", RESTS, Some(cut)),
+            ("an empty screen", RESTS, Some(String::new())),
+            ("a failed read", RESTS, None),
+        ];
+        for (what, title, screen) in cases {
+            let (dir, runner, h) = turn_rig("claude");
+            h.update(|s| s.sessions.get_mut("p").unwrap().since -= 600_000);
+            match screen {
+                Some(screen) => drop(lock(&h.shown).insert("p".into(), screen)),
+                None => {
+                    lock(&h.shown).clear();
+                    *runner.fails.lock().unwrap() = "snapshot";
+                }
+            }
+            looks(&h, title);
+            looks(&h, title);
+            assert_eq!((state_of(&h), only_task(&h).0), ("working".into(), "working".into()), "{what}");
+            assert!(lock(&h.typed).as_ref().unwrap().is_empty(), "{what}");
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Review of round 1 (P1): the title rests at an open approval and the
+    /// input box stands below it, and the hook that tells of it comes some 6 s
+    /// later. Nothing ends the turn, and nothing is typed at the approval (D6)
+    #[cfg(unix)]
+    #[test]
+    fn an_approval_that_is_open_or_hidden_does_not_end_a_claude_turn() {
+        for (what, screen) in hidden_prompts() {
+            let (dir, runner, h) = turn_rig("claude");
+            h.update(|s| s.add_task_for_test("p", "later"));
+            let text = screen.contains("\u{276f} xx");
+            lock(&h.shown).insert("p".into(), screen);
+            let holds = |when: &str, state: &str| {
+                for _ in 0..3 {
+                    looks(&h, RESTS);
+                    h.pump("p");
+                    h.nudge("p");
+                }
+                let tasks: Vec<(String, String)> = lock(&h.store).tasks.values().map(|t| (t.text.clone(), t.state.clone())).collect();
+                assert_eq!((state_of(&h).as_str(), lock(&h.store).sessions["p"].turn_ended), (state, 0), "{what}, {when}");
+                assert!(tasks.contains(&("Build it".into(), "working".into())) && tasks.contains(&("later".into(), "queued".into())), "{what}, {when}: {tasks:?}");
+                assert!(lock(&h.typed).as_ref().unwrap().is_empty(), "{what}, {when}: nothing typed");
+            };
+            holds("before its hook", "working");
+            Opens::Own.ask(&h);
+            // An empty box takes the mark, as for an answered prompt (MCR-539)
+            holds("after its hook", if text { "waiting" } else { "working" });
+            let mark = prompt_mark(&lock(&h.store).sessions["p"]).cloned();
+            assert_eq!(mark.is_some(), text, "{what}");
+            if let Some(mark) = mark {
+                h.update(|s| finish_claude_prompt(s, "p", &mark));
+                holds("with its mark gone", "working");
+            }
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// An approval the operator gave: the title moves again, the box is back
+    /// and the mark goes, as before. The turn goes on
+    #[cfg(unix)]
+    #[test]
+    fn a_claude_approval_that_was_given_clears_its_mark_while_the_tool_runs() {
+        let (dir, runner, h) = turn_rig("claude");
+        Opens::Own.ask(&h);
+        lock(&h.shown).insert("p".into(), claude_shot("\u{23fa} Bash(sleep 25)\n  \u{23bf} \u{a0}Running\u{2026} (10s)\n", "", FOOT));
+        looks(&h, SPINS[0]);
+        assert_eq!((state_of(&h), only_task(&h).0), ("working".into(), "working".into()));
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An approval that was given, in a turn that ended before a look saw its
+    /// title move, with Claude's `showTurnDuration` off: no end line stands
+    /// above the box. The empty box takes the mark, and what waited is typed
+    #[cfg(unix)]
+    #[test]
+    fn a_claude_approval_that_was_given_clears_its_mark_after_the_turn() {
+        for queued in [false, true] {
+            let (dir, runner, h) = turn_rig("claude");
+            Opens::Own.ask(&h);
+            h.hook("p", "PostToolUse", &json!({"session_id": PROMPTED, "tool_name": "Bash"}));
+            h.hook("p", "Stop", &json!({"session_id": PROMPTED, "last_assistant_message": "The file is there."}));
+            assert_eq!((state_of(&h), only_task(&h).0), ("waiting".into(), "completed".into()));
+            let answer = |body: &str| claude_shot("\u{23fa} The file is there.\n", body, FOOT);
+            lock(&h.shown).insert("p".into(), answer(""));
+            if queued {
+                h.update(|s| s.add_task_for_test("p", "later"));
+                // Read for the mark, the claim and the paste, then with the paste in the box
+                let pasted = answer("later");
+                at_read(&h, 4, Box::new(move |h| drop(lock(&h.shown).insert("p".into(), pasted))));
+            }
+            looks(&h, RESTS);
+            assert!(prompt_mark(&lock(&h.store).sessions["p"]).is_none(), "the mark is gone");
+            assert_eq!(state_of(&h), if queued { "working" } else { "idle" });
+            assert_eq!((typed_lines(&h, "p"), enters(&h)), if queued { (vec!["later".to_string()], 1) } else { (vec![], 0) });
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Review of round 2 (P2-1): the Enter of a typed task was swallowed, and
+    /// after the wait time only a mark says so (MCR-292). The resting title and
+    /// the end line above the box are from before the task: it stays as it is,
+    /// also after a restart of the service and with another mark in that one's
+    /// place, and ends with the turn the operator's Enter starts
+    #[cfg(unix)]
+    #[test]
+    fn a_task_claude_never_took_is_not_failed_by_a_look() {
+        for (what, above) in [("an earlier turn's end line", DONE), ("the start banner", BANNER)] {
+            for (restart, other) in [(false, false), (true, false), (false, true), (true, true)] {
+                let case = format!("{what}, restart {restart}, another mark {other}");
+                let (dir, runner, mut h) = turn_rig("claude");
+                h.hook("p", "Stop", &json!({"session_id": PROMPTED, "last_assistant_message": "Built"}));
+                h.update(|s| {
+                    s.tasks.clear();
+                    s.messages.clear();
+                    s.add_task_for_test("p", "Check it");
+                    s.tasks.values_mut().for_each(|t| t.by = "lead".into());
+                });
+                h.pump("p");
+                assert_eq!((typed_lines(&h, "p"), enters(&h)), (vec!["Check it".to_string()], 1), "{case}");
+                let wait = lock(&h.store).turn_wait_ms();
+                age_awaited(&h, "p", wait);
+                h.check_notices();
+                assert_eq!(lock(&h.store).sessions["p"].attention.as_ref().and_then(|a| a.untaken.as_deref()), Some("task"), "{case}");
+                if other {
+                    h.update(|s| s.sessions.get_mut("p").unwrap().attention = Some(Attention { kind: "assessment".into(), text: "Look at this".into(), since: now_ms(), report: Some("needs_human".into()), ..Attention::default() }));
+                }
+                if restart {
+                    drop(h);
+                    h = Harness::open(&dir);
+                    h.record_wait = Some(crate::memory::tests::HEARD);
+                    *lock(&h.typed) = Some(Vec::new());
+                }
+                lock(&h.shown).insert("p".into(), claude_shot(above, "Check it", FOOT));
+                for _ in 0..3 {
+                    looks(&h, RESTS);
+                }
+                h.tell_assigners();
+                assert_eq!((state_of(&h), only_task(&h).0), ("working".into(), "working".into()), "{case}");
+                assert!(!lock(&h.store).messages.values().any(|m| m.to == "lead" && m.text.contains("is failed")), "{case}");
+                // The operator presses Enter, as the mark asks
+                h.control(&json!({"op": "operator_input", "id": "p"})).unwrap();
+                looks(&h, RESTS);
+                assert_eq!((state_of(&h), only_task(&h).0), ("working".into(), "working".into()), "{case}, before the turn starts");
+                h.hook("p", "UserPromptSubmit", &json!({"session_id": PROMPTED}));
+                h.hook("p", "Stop", &json!({"session_id": PROMPTED, "last_assistant_message": "Checked"}));
+                assert_eq!((state_of(&h), only_task(&h).0), ("idle".into(), "completed".into()), "{case}");
+                drop(h);
+                drop(runner);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    /// A turn that has just begun, by the harness's own typing or before its
+    /// title moves, and one whose end is still under way: the resting title
+    /// and the empty box are from before it
+    #[cfg(unix)]
+    #[test]
+    fn a_claude_turn_that_just_began_is_not_ended_by_a_look() {
+        type Begins = fn(&Harness);
+        let cases: [(&str, Begins); 6] = [
+            ("the harness types", |h| h.update(|s| s.sessions.get_mut("p").unwrap().claimed = Some(Claimed::Alone))),
+            ("its text is not taken yet", |h| h.update(|s| { arm(s.sessions.get_mut("p").unwrap(), "task", now_ms()); })),
+            ("a hook came", |h| h.hook("p", "UserPromptSubmit", &json!({"session_id": PROMPTED}))),
+            ("the title moved", |h| h.runner_event(&json!({"event": "title", "id": "p", "title": SPINS[0]}))),
+            ("a subagent asks", |h| h.update(|s| { s.sessions.get_mut("p").unwrap().child_asks.insert("sub-1".into()); })),
+            ("it is in another conversation", |h| h.update(|s| s.sessions.get_mut("p").unwrap().foreign = Some("other".into()))),
+        ];
+        for (what, begins) in cases {
+            // Before the screen is read, and while it is
+            for during in [false, true] {
+                let (dir, runner, h) = turn_rig("claude");
+                h.look("p", RESTS, Some(now_ms()));
+                assert_eq!(state_of(&h), "working", "at rest for a moment only");
+                later(&h);
+                if during {
+                    *lock(&h.on_screen) = Some(Box::new(begins));
+                } else {
+                    begins(&h);
+                }
+                h.look("p", RESTS, Some(now_ms()));
+                assert!(lock(&h.on_screen).is_none(), "{what}: the screen was read");
+                assert!(state_of(&h) != "idle" && only_task(&h).0 == "working", "{what}, during the read: {during}");
+                drop(h);
+                drop(runner);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    /// A turn that ended by its Stop meanwhile stays completed, a title's
+    /// event alone reads no screen, and a read that proves nothing is not
+    /// repeated for `LOOK_AGAIN_MS`: a snapshot is up to 4 MB
+    #[cfg(unix)]
+    #[test]
+    fn the_look_for_a_stopped_claude_turn_is_bounded() {
+        let (dir, runner, h) = turn_rig("claude");
+        let read = |h: &Harness| lock(&h.on_screen).is_none();
+        let watch = |h: &Harness| *lock(&h.on_screen) = Some(Box::new(|_: &Harness| {}));
+        lock(&h.shown).insert("p".into(), "Do you want to proceed?".into());
+        watch(&h);
+        h.look("p", RESTS, None);
+        later(&h);
+        h.look("p", RESTS, None);
+        assert!(!read(&h), "on the thread of the runner's events");
+        h.look("p", RESTS, Some(now_ms()));
+        assert!(read(&h));
+        watch(&h);
+        h.look("p", RESTS, Some(now_ms()));
+        assert!(!read(&h), "again at once");
+        later(&h);
+        *lock(&h.on_screen) = Some(Box::new(|h: &Harness| h.hook("p", "Stop", &json!({"session_id": PROMPTED, "last_assistant_message": "Built"}))));
+        lock(&h.shown).insert("p".into(), claude_idle_screen());
+        h.look("p", RESTS, Some(now_ms()));
+        let task = lock(&h.store).tasks.values().next().cloned().unwrap();
+        assert_eq!((state_of(&h).as_str(), task.state.as_str(), task.result.as_deref()), ("idle", "completed", Some("Built")));
+        // Nor is the screen of a session at rest read, whatever its title says
+        watch(&h);
+        looks(&h, RESTS);
+        looks(&h, RESTS);
+        assert!(!read(&h), "of an idle session");
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Esc at a permission prompt: its mark goes with the box's return, and
+    /// the turn it stopped ends at the next look
+    #[cfg(unix)]
+    #[test]
+    fn a_claude_turn_stopped_at_a_prompt_ends() {
+        let (dir, runner, h) = turn_rig("claude");
+        lock(&h.shown).insert("p".into(), "Do you want to proceed?\n\u{276f} 1. Yes\n  2. No".into());
+        Opens::Own.ask(&h);
+        looks(&h, RESTS);
+        assert_eq!((state_of(&h), only_task(&h).0), ("waiting".into(), "working".into()));
+        lock(&h.shown).insert("p".into(), claude_shot("  \u{23bf}  Interrupted \u{b7} What should Claude do instead?\n", "", FOOT));
+        later(&h);
+        h.look("p", RESTS, Some(now_ms()));
+        assert_eq!(state_of(&h), "working", "the prompt is gone");
+        h.look("p", RESTS, Some(now_ms()));
+        assert_eq!((state_of(&h), only_task(&h).0), ("idle".into(), "failed".into()));
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A task that waits for a peer's reply goes on when that comes, as after
+    /// a Stop. And no other agent's turn is ended by Claude's signs
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_turn_leaves_an_awaited_task_and_other_agents() {
+        let (dir, runner, h) = turn_rig("claude");
+        h.update(|s| s.post(Message { from: "p".into(), to: "lead".into(), text: "Which one?".into(), expects_reply: true, ..Message::default() }));
+        lock(&h.shown).insert("p".into(), claude_shot(DONE, "", FOOT));
+        looks(&h, RESTS);
+        assert_eq!((state_of(&h), only_task(&h).0), ("idle".into(), "working".into()));
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+        for profile in ["codex", "qwen", "opencode", "agy"] {
+            let (dir, runner, h) = prompted_rig(profile);
+            h.update(|s| {
+                s.sessions.get_mut("p").unwrap().state = "working".into();
+                s.add_task_for_test("p", "Build it");
+                s.tasks.values_mut().for_each(|t| t.state = "working".into());
+            });
+            lock(&h.shown).insert("p".into(), claude_shot(DONE, "", FOOT));
+            looks(&h, RESTS);
+            assert_eq!((state_of(&h), only_task(&h).0), ("working".into(), "working".into()), "{profile}");
+            assert!(lock(&h.rested).is_empty(), "{profile}");
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[cfg(unix)]
