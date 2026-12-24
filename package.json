@@ -1,6 +1,6 @@
 {
   "name": "agent-mcr",
-  "version": "202612.21.1",
+  "version": "202612.24.1",
   "description": "Markdown Document Viewer",
   "type": "module",
   "workspaces": [
