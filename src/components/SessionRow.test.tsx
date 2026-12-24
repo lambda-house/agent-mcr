@@ -2,7 +2,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { HostedRow, ProgramLine } from './SessionRow';
+import { HostedRow, ProgramLine, needsYou } from './SessionRow';
 import type { Hosted } from '../utils/harness';
 
 let root: Root; let host: HTMLDivElement;
@@ -157,4 +157,19 @@ it('says under the session\'s own report that work is stuck behind its input box
   // Behind a done report as well
   await act(async () => root.render(<HostedRow hosted={report({ kind: 'notification', report: 'done', text: 'Done: built', waitingWork: 'A message waits' })} label="build"/>));
   expect(lines()).toEqual(['Done: built', 'A message waits']);
+});
+
+it('shows that an executor can be ended beside its other marks, as no need of the person (MCR-702)', async () => {
+  const idle = hosted({ canBeEnded: true, openTasks: 0 });
+  idle.harness = { ...idle.harness!, state: 'idle', attention: { kind: 'notification', report: 'done', text: 'Built', since: now } } as Hosted['harness'];
+  await act(async () => root.render(<HostedRow hosted={{ ...idle, canBeEnded: undefined }} label="build"/>));
+  const without = ['.hs-meters', '.hs-needs'].map(c => host.querySelector(c)!.outerHTML);
+  expect(host.querySelector('.hs-can-end')).toBeNull();
+  await act(async () => root.render(<HostedRow hosted={idle} label="build"/>));
+  expect(host.querySelector('.hs-can-end')!.textContent).toBe('Can be ended');
+  // The state mark and the report's line are what they were
+  expect(['.hs-meters', '.hs-needs'].map(c => host.querySelector(c)!.outerHTML)).toEqual(without);
+  expect(needsYou({ ...idle, harness: { ...idle.harness!, attention: null } })).toBe(false);
+  await act(async () => root.render(<HostedRow hosted={{ ...idle, exit: { code: 0, at: now } as Hosted['exit'] }} label="build"/>));
+  expect(host.querySelector('.hs-can-end')).toBeNull();
 });

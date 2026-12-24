@@ -2741,6 +2741,11 @@ ul.sg-grid-actions li {
   flex: 1 1 auto;
 }
 
+.sg-grid-compact-foot > .hs-can-end {
+  flex: none;
+  font-size: 10px;
+}
+
 .sg-grid-compact-foot > .sg-peek-btn {
   height: 14px;
   padding: 0 5px;

@@ -596,6 +596,19 @@ export function HeaderFigures({ m }: { m: SessionMetrics }) {
   );
 }
 
+/** The service's hint on an idle executor whose supervisor read its last hand-in (MCR-702): no need, no notice */
+export function CanBeEnded({ hosted: h }: { hosted: Hosted }) {
+  if (h.exit || !h.canBeEnded) return null;
+  return (
+    <small
+      className="hs-can-end"
+      title="Its supervisor read its last result over 30 minutes ago, and it has been idle since. Nothing ends it automatically."
+    >
+      Can be ended
+    </small>
+  );
+}
+
 /**
  * Mirrors `HostedRow` (`src/components/SessionRow.tsx`) using only exports available
  * in `@agent-mcr/host` v0, so updated plugin bundles run in the installed app without a host rebuild.
@@ -629,6 +642,7 @@ export function GridHostedRow({ hosted: h, under }: { hosted: Hosted; under?: Re
               {w.overdue ? ' · late' : ''}
             </small>
           ))}
+        <CanBeEnded hosted={h} />
         {!h.exit && refs.length > 0 && (
           <small className="hs-work-refs" title={`Work items of this session: ${refs.join(', ')}`}>
             on {refs.join(', ')}

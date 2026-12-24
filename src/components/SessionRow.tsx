@@ -92,6 +92,7 @@ export function HostedRow({ hosted: h, label, tooltip = label, session, detail =
       {!h.exit && (h.waits ?? []).map(w => <small key={w.id} className={`hs-wait${w.overdue ? ' overdue' : ''}`}
         title={`Registered by the session ${formatAge(w.since)}: ${w.kind}${w.ref ? ` · ${w.ref}` : ''}\n${w.overdue ? `Expected to be over ${formatAge(w.expectBy)}${w.escalated ? `; ${w.escalated === 'operator' ? 'you were' : 'its supervisor was'} told` : ''}` : `Expected to be over ${formatUntil(w.expectBy)}`}`}>
         <Hourglass size={10}/> waits for {w.on}{w.overdue ? ' · late' : ''}</small>)}
+      {!h.exit && h.canBeEnded && <small className="hs-can-end" title={CAN_BE_ENDED}>Can be ended</small>}
       {!h.exit && !workOutside && <WorkRefs hosted={h}/>}
       {summary?.text && <small className="hs-status" title={summary.full || undefined}>{summary.text}</small>}
       <ProgramLine hosted={h}/>
@@ -111,6 +112,8 @@ export function HostedRow({ hosted: h, label, tooltip = label, session, detail =
     </span>
   </>;
 }
+
+const CAN_BE_ENDED = 'Its supervisor read its last result over 30 minutes ago, and it has been idle since. Nothing ends it automatically.';
 
 /** Plain text inside the row button. Observed calls stay in Work. */
 export function WorkRefs({ hosted: h }: { hosted: Hosted }) {
