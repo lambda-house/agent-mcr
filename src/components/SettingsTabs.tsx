@@ -13,6 +13,7 @@ import { useStore } from '../store';
 import { useSessionsView } from '../sessionsView';
 import { pluginRegistry } from '../plugins';
 import PluginsPage from './PluginsPage';
+import { CellsLogo } from './CellsLogo';
 import HarnessSettingsSection from './HarnessSettingsSection';
 import InferenceSettingsPage from './InferenceSettings';
 import RolesSettings from './RolesSettings';
@@ -56,6 +57,7 @@ const About: React.FC = () => {
   };
   return (
     <SettingsSection title="About">
+      <div className="mcr-about"><CellsLogo size={40}/><span><strong>Agent MCR</strong><small>Agent Mission Control Room</small></span></div>
       <div className="settings-card">
         <SettingRow
           label="Version"
