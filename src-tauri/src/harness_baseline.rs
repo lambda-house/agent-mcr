@@ -6,7 +6,8 @@
 //! files written. Times are normalised to 0 and generated ids to their order
 //! of appearance, the test binary's path in typed text to `<exe>`; the
 //! layout number is left out (3 at the base, 4 since MCR-293, the one
-//! intended difference), and so is `turnHeard`, a field added since (MCR-695).
+//! intended difference), and so are the fields added since: `turnHeard`
+//! (MCR-695) and `handIn` (MCR-702).
 //! `a pump` and every later step count one write fewer
 //! than the base (MCR-339: a claimed task and the session's state are one
 //! update). The driver uses only what main had before MCR-293, so the
@@ -58,7 +59,9 @@ impl Trace {
         let mut ret = ret;
         image.as_object_mut().unwrap().remove("schema");
         for row in image["sessions"].as_object_mut().unwrap().values_mut() {
-            row.as_object_mut().unwrap().remove("turnHeard");
+            for added in ["turnHeard", "handIn"] {
+                row.as_object_mut().unwrap().remove(added);
+            }
         }
         // As it stands in the JSON text: a Windows path's `\` is escaped there (MCR-397)
         let exe = serde_json::to_string(&crate::peer::current_exe().unwrap().display().to_string()).unwrap();

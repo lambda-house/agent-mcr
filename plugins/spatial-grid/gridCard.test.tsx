@@ -166,3 +166,18 @@ describe('what a grid card says its agent does now', () => {
     expect(host.querySelector('.sg-grid-compact-row [role="img"]')).toBeNull();
   });
 });
+
+describe('the hint that an executor can be ended (MCR-702)', () => {
+  const done = { state: 'idle', attention: { kind: 'notification', report: 'done', text: 'Built', since: Date.now() } };
+  const hint = () => host.querySelector('.hs-can-end')?.textContent;
+
+  it.each([['full', false], ['short', true]])('stands on a %s card and asks nothing of the person', (_, compact) => {
+    draw(done, {}, { compact });
+    expect(hint()).toBeUndefined();
+    const head = host.querySelector('.sg-card-head')!.outerHTML;
+    draw(done, { canBeEnded: true }, { compact });
+    expect(hint()).toBe('Can be ended');
+    expect(host.querySelector('.sg-card-head')!.outerHTML).toBe(head);
+    expect(host.querySelector('.hs-needs, .sg-grid-hitl')).toBeNull();
+  });
+});

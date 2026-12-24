@@ -1,6 +1,6 @@
 # Fewer permission prompts, same guarantees
 
-**Status:** accepted; the operator decided its three points on 24 Dec 2026 ([Decisions](#decisions-for-the-owner)). Built so far: the operator is told of a blocked input box behind an open report ([#209](https://github.com/lambda-house/agent-mcr/pull/209), [section 10](#10-a-blocked-input-box-is-always-told)), step A ([MCR-700](https://teob.atlassian.net/browse/MCR-700): the guides and the sender's answer for a blocked input box), and Claude Code's folder trust under a root. The rest is in [the steps](#order-and-acceptance).
+**Status:** accepted; the operator decided its three points on 24 Dec 2026 ([Decisions](#decisions-for-the-owner)). Built so far: the operator is told of a blocked input box behind an open report ([#209](https://github.com/lambda-house/agent-mcr/pull/209), [section 10](#10-a-blocked-input-box-is-always-told)), step A ([MCR-700](https://teob.atlassian.net/browse/MCR-700): the guides and the sender's answer for a blocked input box), the first part of step B ([MCR-702](https://teob.atlassian.net/browse/MCR-702): **Can be ended**, the `done` hint and the path warning), and Claude Code's folder trust under a root. The rest is in [the steps](#order-and-acceptance).
 
 **In short:** most prompts in a supervised round come from how sessions are launched, not from risky work. In the round measured, most Codex validators ended up without a sandbox, so the prompts did not make it safer. Launch sessions so that routine work doesn't ask, show the mode a session is really in, and send the operator only what is theirs to decide. The same round also showed executors left open after their work, and leads that were blocked without anyone being told; both are covered here.
 
@@ -103,7 +103,7 @@ Of the 22 requests above, the caches of a root should remove the 11 for sbt. Rev
 ### 5. Give executors what they need inside their folder
 
 - Built (step A), lead guide: put the plan's relevant part in the task. Never send an executor to a path outside its folder.
-- `task_assign` and `executor_create` return a warning when the text names an absolute path outside the target's folder and temporary folders. A warning, not a refusal: the path may be context.
+- Built (MCR-702): `task_assign` and `executor_create` return a warning when the text names an absolute path outside the target's folder and temporary folders. A warning, not a refusal: the path may be context. It is decided on the text alone and misses a path rather than warn of something else.
 - Built (step A), lead guide: an executor works in one worktree, and work in several is split. Not one executor in the folder that holds them, which would make other sessions' checkouts writable to it. An implementer and a validator may still share the one folder of a unit.
 
 ### 6. One need, one item
@@ -137,9 +137,9 @@ Items 2 to 5 are built (step A). Item 1 comes with `willAsk` (step C).
 - Keep one open only for a round that starts now.
 - Before your own `done`, end all of them, or name each one you keep and why.
 
-**Harness** (still to build):
+**Harness** (built, MCR-702):
 
-- An executor that is idle, has no open task, and whose last task or `done` report its lead has read for 30 minutes gets the mark **Can be ended** in `overview` and on its card. Its lead gets one inbox notice.
+- An executor that is idle, has no open task, and whose last task or `done` report its lead has read for 30 minutes gets the mark **Can be ended** in `overview` and on its card. One notice per hand-in waits in its lead's inbox for the next read, as a status report does: the lead is not woken for it. A turn since the reading starts the 30 minutes again. "Read" is what the harness knows: the lead got the text from `read_inbox` or `listen`, or, for a task's result, from `task_wait`, `task_status`, `session_status` or `session_result`. On the root Supervisor's channel `task_wait` does not count, because nobody says there that the client gave up on the call. A Unit's sessions get no mark, because the Unit closes them.
 - `report` with `done` from a lead returns its open executors as a hint. It isn't refused.
 - Nothing is ended automatically. Rejected: a time limit that ends sessions. An idle executor may hold the only copy of its work, or wait for a build.
 
@@ -173,10 +173,10 @@ Decided by the operator on 24 Dec 2026.
 | Step | Contents | Issue | Decision |
 |---|---|---|---|
 | A, built | Guides (5, 6, 8 without its first item, 9) and `blocked: "input_box"` in the sender's answer (10) | [MCR-700](https://teob.atlassian.net/browse/MCR-700) | None needed |
-| B | Prompt ledger (7), `modeNow` (2), **Can be ended** and the `done` hint (9), the path warning (5), `replaces` and the grouping (6) | [MCR-692](https://teob.atlassian.net/browse/MCR-692) | None needed |
-| C | `willAsk`, the root question (1) and the first item of guide 8 | [MCR-692](https://teob.atlassian.net/browse/MCR-692) | 3: yes, with the native dialog |
+| B, in part | Built: **Can be ended** and the `done` hint (9), the path warning (5). To build: prompt ledger (7), `modeNow` (2), `replaces` and the grouping (6) | [MCR-702](https://teob.atlassian.net/browse/MCR-702) | None needed |
+| C | `willAsk`, the root question (1) and the first item of guide 8 | [MCR-703](https://teob.atlassian.net/browse/MCR-703) | 3: yes, with the native dialog |
 | D | Codex trust for a new repository (4) | [MCR-692](https://teob.atlassian.net/browse/MCR-692) | 2: not yet |
-| E | Validator review (3) | [MCR-692](https://teob.atlassian.net/browse/MCR-692) | 1: yes, after a security review and only with the `forbidden` rules loaded |
+| E | Validator review (3) | [MCR-704](https://teob.atlassian.net/browse/MCR-704) | 1: yes, after a security review and only with the `forbidden` rules loaded |
 
 The other views of a blocked input box (10) are [MCR-693](https://teob.atlassian.net/browse/MCR-693).
 

@@ -19,6 +19,7 @@ Related: [tools.md](tools.md) (callers, messages), [profiles.md](profiles.md) (w
 - The task tools ask `Harness::mine` / `Store::under` first: a session reaches its executors and theirs, nobody else. It has no `terminal_write`, and D6 holds for it.
 - `Task.by` comes from the caller's process, never from a tool argument: it decides whose inbox gets the outcome.
 - `executor_end` ends only an executor the caller started itself (`created_by`, set by `executor_create` alone), that still works for it and that `may_end` finds idle. The check runs again under the writer's lock, because a cockpit click may have placed a line meanwhile.
+- `canBeEnded` is a hint (MCR-702): never a need, and nothing ends by it.
 - A wait past its time goes to the supervisor, or to the root Supervisor, and after as long again to the operator (`escalate_waits`). `wait_resolve` is for a supervisor above the waiting session; the root Supervisor may end any.
 
 **To know**

@@ -267,6 +267,8 @@ export interface Hosted {
   subagents?: Subagent[];
   /** What it registered that it waits for outside itself, oldest first */
   waits?: SessionWait[];
+  /** From the service: an idle executor whose supervisor read its last hand-in a while ago (MCR-702). A hint: never a need, and it hides no other mark */
+  canBeEnded?: boolean;
 }
 
 /** How long an ended session stays in Live without an open report. */
