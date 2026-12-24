@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Leads and Supervisors are now told to end an executor once its result is accepted, to put the steps they need from you in one request before a round, and not to report another session's permission prompt, which its row already shows. An agent whose message or task waits at a blocked input box is told so, and that you hear of it from Agent MCR (MCR-700).
+
 ## Agent MCR 202612.24.1 (2026-12-24)
 
 - A Claude Code session is idle again a few seconds after you press Esc, or after an API error stops its turn; before, it stayed "working" until its next turn ended. An open task of that turn is shown as failed, and the session that gave it is told that no end was reported and to check the work. Some cases still stay "working", such as Esc at a plan or while a background subagent runs, and a turn that was already running when this update was installed (MCR-695, MCR-173).
