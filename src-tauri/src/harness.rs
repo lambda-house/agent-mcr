@@ -24920,6 +24920,12 @@ Esc to cancel";
         assert!(was_read(&h));
         h.update(|s| s.untake(&ids));
         assert!(!was_read(&h));
+        // A task that fails with the program's end leaves no older hand-in as the last
+        h.update(|s| task(s, "t2", "p", "working", now_ms()));
+        h.runner_event(&json!({"id": "p", "event": "exited"}));
+        let store = lock(&h.store);
+        assert_eq!((store.tasks["t2"].state.as_str(), &store.sessions["p"].hand_in), ("failed", &None));
+        drop(store);
         hint_rig_ends(dir, runner, h);
     }
 
@@ -24951,7 +24957,8 @@ Esc to cancel";
             ("no hooks", p(|t| t.hooked = false)),
             ("an unsent line", p(|t| t.draft = true)),
             ("unsent text", p(|t| t.unsent = lenient_unsent(json!({"at": 1})).unwrap())),
-            ("a later turn", p(|t| t.turn_ended = now_ms())),
+            // Long enough ago that its subagents were looked up since
+            ("a later turn", p(|t| t.turn_ended = now_ms() - 5 * 60_000)),
             ("a subagent asks", p(|t| t.child_asks = [String::from("c")].into())),
             ("no supervisor", p(|t| t.supervisor = None)),
             ("a kept report", Box::new(|s| {
