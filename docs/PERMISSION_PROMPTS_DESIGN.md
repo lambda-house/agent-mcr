@@ -1,6 +1,6 @@
 # Fewer permission prompts, same guarantees
 
-**Status:** accepted; the operator decided its three points on 24 Dec 2026 ([Decisions](#decisions-for-the-owner)). Built so far: the operator is told of a blocked input box behind an open report ([#209](https://github.com/lambda-house/agent-mcr/pull/209), [section 10](#10-a-blocked-input-box-is-always-told)), step A ([MCR-700](https://teob.atlassian.net/browse/MCR-700): the guides and the sender's answer for a blocked input box), the first part of step B ([MCR-702](https://teob.atlassian.net/browse/MCR-702): **Can be ended**, the `done` hint and the path warning), and Claude Code's folder trust under a root. The rest is in [the steps](#order-and-acceptance).
+**Status:** accepted; the operator decided its three points on 24 Dec 2026 ([Decisions](#decisions-for-the-owner)). Built so far: the operator is told of a blocked input box behind an open report ([#209](https://github.com/lambda-house/agent-mcr/pull/209), [section 10](#10-a-blocked-input-box-is-always-told)), step A ([MCR-700](https://teob.atlassian.net/browse/MCR-700): the guides and the sender's answer for a blocked input box), part of step B ([MCR-702](https://teob.atlassian.net/browse/MCR-702): **Can be ended**, the `done` hint, the path warning and the [prompt ledger](#7-a-prompt-ledger)), and Claude Code's folder trust under a root. Step E is stopped ([section 3](#3-validators-below-a-delivering-lead-keep-asking)). The rest is in [the steps](#order-and-acceptance).
 
 **In short:** most prompts in a supervised round come from how sessions are launched, not from risky work. In the round measured, most Codex validators ended up without a sandbox, so the prompts did not make it safer. Launch sessions so that routine work doesn't ask, show the mode a session is really in, and send the operator only what is theirs to decide. The same round also showed executors left open after their work, and leads that were blocked without anyone being told; both are covered here.
 
@@ -82,17 +82,18 @@ The first `no_root` launch of a Supervisor raises one attention item: "Sessions 
 - A Codex session without a sandbox (`danger-full-access`) or a Claude Code session that skips its prompts (`bypassPermissions`) gets an **Unrestricted** badge. Approvals `never` inside a sandbox don't count. Its lead and the Supervisor see it in `overview`.
 - A `done` with a verdict records `modeNow`. A verdict from an unrestricted validator still counts, but says so.
 
-### 3. Let validators below a delivering lead use automatic review
+### 3. Validators below a delivering lead keep asking
 
-Under a root, a Codex **validator** becomes eligible for `auto_review` below a delivering lead too (decision 1), once a security review has passed. Today a delivering lead can't pass automatic review on; that rule changes for validators only. Implementers and everything below them stay excluded.
+Stopped. The plan was to let a Codex validator below a delivering lead use automatic review, with the delivery denies loaded as `forbidden` rules (decision 1). Its security review failed, and the operator stopped the step on 24 Dec 2026 ([MCR-704](https://teob.atlassian.net/browse/MCR-704)). These validators keep asking the operator, as today. Why:
 
-The original objection no longer fully holds. Checked with codex-cli 0.177.4 (`codex execpolicy check`): when one rule file says `forbidden` and another says `allow` for `git push`, the result is `forbidden`. So the harness can give Codex the delivery denies as rules, and they win over an allow the person saved earlier.
+- Codex 0.180.0 can't load rules for one session. Only a Codex home that the harness owns could hold them.
+- The rules match the start of a command. They miss `gh api`, `git -C <dir> push`, `env`, scripts and output redirects.
+- A rules file or an `AGENTS.md` in the commit under review can interfere.
+- Where a saved `allow` rule of the person matches such a form, nobody is asked at all, not even Codex's reviewer ([MCR-707](https://teob.atlassian.net/browse/MCR-707)). An earlier version of this section said the reviewer decides then. That was wrong.
 
-- Rules: `git push`, `gh pr merge` and the version tag forms, all `forbidden`.
-- They are best-effort, like Claude Code's: `git -C <dir> push` and a merge through `gh api` match no rule (checked with 0.179.0). For such a form Codex's reviewer decides instead of the operator. Main's protection requires green CI but no approval, so it doesn't stop a merge.
-- If the rules can't be loaded for a session, it isn't eligible and `willAsk` says `operator_reviews`.
+It comes back only if the [ledger](#7-a-prompt-ledger) shows that too many prompts are left. It is then a redesign with its own Codex home and its own security review.
 
-Of the 22 requests above, the caches of a root should remove the 11 for sbt. Review would take 10 more. The sign-in stays the operator's.
+Of the 22 requests above, the caches of a root should remove the 11 for sbt. The others stay the operator's.
 
 ### 4. Settle folder trust before the start
 
@@ -114,9 +115,27 @@ Of the 22 requests above, the caches of a root should remove the 11 for sbt. Rev
 
 ### 7. A prompt ledger
 
-Record each prompt when its mark ends: session, agent, profile, kind (`trust`, `plan`, `tool`, `sandbox`, `held`), tool name without arguments, start, end. No command, path or justification.
+Built ([MCR-702](https://teob.atlassian.net/browse/MCR-702)). The harness records each prompt when its mark ends: session, agent, profile, kind, tool name without arguments, start, end. Nothing of what was asked: no command, path, justification, question or plan. A tool name that isn't 1 to 64 letters, digits, `_`, `-`, `.` or `:` is left out.
 
-Show prompts and minutes waited per session in Profile, and per round in All session stats. Without this, the next review again needs transcripts, and nobody can tell whether a change helped.
+**Where it shows.** Profile has the session's own prompts and minutes, by kind. All session stats has the sum over the sessions still listed, then one line per supervisor tree with more than one session. A tree stands for a round, because the harness knows no other grouping of one. A closed session takes its figures out of both views. The minutes are the sum of the sessions' waits, so two that waited at once count twice. A prompt that stands shows as open and isn't in the sums.
+
+**The kind** is recorded only where the harness knows it, else it is `tool`:
+
+| Kind | Claude Code | Codex |
+|---|---|---|
+| `plan` | The plan tool's hook | Never: its plan question is a plain notification |
+| `trust` | Its own trust question, read from the screen while the session starts | The same, also for its question about hooks |
+| `held` | An unsent line holds waiting work, once the operator is told | The same |
+| `sandbox` | Never | Never yet: the hook, as the harness reads it, doesn't say that a request leaves the sandbox |
+| `tool` | Every other prompt, a sign-in or an MCP server's question too. The name comes from its notice | Every other prompt. The name comes from its hook |
+
+**One prompt, one entry.** Several signs can tell of one prompt: the title or screen, a notification, a hook. A new mark is the same prompt when it comes from a sign that hasn't told of it yet and the kinds agree. Otherwise the first prompt ends there. A subagent's prompt counts from its first sign until the subagent goes on.
+
+**Not recorded:** requests Codex's own reviewer decided, reports, plain notifications, the harness's own marks (such as an input box it can't see), and which subagent asked. A prompt the harness never marked isn't there either. A second request behind Codex's first may count as one with it.
+
+**Restarts.** An open prompt is in the state file. After a restart of the service it goes on with its first start while its mark stands. If the mark is gone, it ends then, so the time without a service counts as waited. When a session is restarted, its open prompt ends and its entries move to the new session.
+
+**Bounds.** 100 ended prompts are kept per session and 1,000 in all. The oldest go first, those of closed sessions before the others. A listed session's sums still count what went. An earlier build drops the ledger when it writes the state file, and misreads nothing.
 
 ### 8. Supervisor guide: before starting a round
 
@@ -156,7 +175,7 @@ Items 2 to 5 are built (step A). Item 1 comes with `willAsk` (step C).
 
 ## What still asks
 
-Owner words, sign-ins, plan approval, a new repository's trust, anything the reviewer or classifier refuses, each `terminal_write` of the Supervisor, and every escalation of a Codex implementer or of another Codex session that isn't eligible for automatic review.
+Owner words, sign-ins, plan approval, a new repository's trust, anything the reviewer or classifier refuses, each `terminal_write` of the Supervisor, and every escalation of a Codex session that isn't eligible for automatic review: implementers, everything below a delivering lead, and sessions outside a root.
 
 ## Decisions for the owner
 
@@ -164,7 +183,7 @@ Decided by the operator on 24 Dec 2026.
 
 | # | Question | Decision | Recommendation it followed |
 |---|---|---|---|
-| 1 | May a Codex validator below a delivering lead use automatic review? Amends D6's exception (MCR-518) | **Yes**, after a security review and only with the `forbidden` rules loaded | Yes, with the `forbidden` rules loaded. In the round measured, 11 of 12 Codex validators ended up in full access. Risk: a push or merge in a form no rule matches is then decided by a model, with the owner's credentials |
+| 1 | May a Codex validator below a delivering lead use automatic review? Amends D6's exception (MCR-518) | **Stopped** the same day: the security review it depended on failed ([section 3](#3-validators-below-a-delivering-lead-keep-asking)). Before that: yes, after a security review and only with the `forbidden` rules loaded | Yes, with the `forbidden` rules loaded. In the round measured, 11 of 12 Codex validators ended up in full access |
 | 2 | May the app ask once whether Codex may trust a repository it doesn't know yet, and pass that trust on each launch's command line? | **Not yet** | Not yet. First settle where the answer is kept, since any process of the user can write a state file. Until then Codex asks in the terminal, as today |
 | 3 | May the app write `auto-mode.json` on the operator's click? Amends the rule in `CLAUDE.md` and [auto-mode.md](architecture/auto-mode.md) that only the operator edits it | **Yes**, with the native dialog. The rule changes with step C | Yes, with a native dialog that names the folder and what a root grants, and says that folder trust stays after the root is removed. No agent tool |
 
@@ -173,10 +192,10 @@ Decided by the operator on 24 Dec 2026.
 | Step | Contents | Issue | Decision |
 |---|---|---|---|
 | A, built | Guides (5, 6, 8 without its first item, 9) and `blocked: "input_box"` in the sender's answer (10) | [MCR-700](https://teob.atlassian.net/browse/MCR-700) | None needed |
-| B, in part | Built: **Can be ended** and the `done` hint (9), the path warning (5). To build: prompt ledger (7), `modeNow` (2), `replaces` and the grouping (6) | [MCR-702](https://teob.atlassian.net/browse/MCR-702) | None needed |
+| B, in part | Built: **Can be ended** and the `done` hint (9), the path warning (5), the prompt ledger (7). To build: `modeNow` (2), `replaces` and the grouping (6) | [MCR-702](https://teob.atlassian.net/browse/MCR-702) | None needed |
 | C | `willAsk`, the root question (1) and the first item of guide 8 | [MCR-703](https://teob.atlassian.net/browse/MCR-703) | 3: yes, with the native dialog |
 | D | Codex trust for a new repository (4) | [MCR-692](https://teob.atlassian.net/browse/MCR-692) | 2: not yet |
-| E | Validator review (3) | [MCR-704](https://teob.atlassian.net/browse/MCR-704) | 1: yes, after a security review and only with the `forbidden` rules loaded |
+| E, stopped | Validator review (3) | [MCR-704](https://teob.atlassian.net/browse/MCR-704) | 1: stopped after its security review failed. Back only if the ledger shows too many prompts left |
 
 The other views of a blocked input box (10) are [MCR-693](https://teob.atlassian.net/browse/MCR-693).
 
@@ -193,9 +212,9 @@ A comparable round under a root passes when:
 ## Not verified
 
 - That a root's cache profile clears the sbt lock on the machine measured. It is the documented purpose (MCR-205), and the round ran without a root.
-- How to load `forbidden` rules for one Codex session without touching the person's config folder. Step E depends on it.
 - That Codex accepts project trust from the command line. Step D depends on it.
-- That a live Codex session trusts a worktree through its main repository, and that its automatic reviewer respects a `forbidden` rule.
+- That a live Codex session trusts a worktree through its main repository.
+- The prompt ledger against live agents: its tests use the hooks, titles and screens as the harness reads them.
 - Whether each agent can report a missing MCP sign-in without starting a turn.
 - That the open `needs_human` report is what kept the two leads silent that day. Tests in #209 cover the case in the code; it was not tried in a running app.
 - Who switched the 18 sessions. Transcripts show the change of mode, not the hand; the operator at the terminal is assumed.

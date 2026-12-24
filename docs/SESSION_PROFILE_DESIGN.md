@@ -31,7 +31,7 @@ Session toolbar           Changes   Documents   Profile
 
 The chart icon opens an app-wide popover from any view. Use **All session stats** for its tooltip and accessible label.
 
-This proposal interprets **All session stats** as the existing app-wide counters currently displayed under **Terminal attach**. Move full and unchanged Live list polls, bytes sent for full lists, and terminal attaches by outcome (fresh, since, and fell back) to the popover. The selected session’s last attach stays in the Profile pane.
+This proposal interprets **All session stats** as the existing app-wide counters currently displayed under **Terminal attach**. Move full and unchanged Live list polls, bytes sent for full lists, and terminal attaches by outcome (fresh, since, and fell back) to the popover. The selected session’s last attach stays in the Profile pane. Since MCR-702 it also shows the permission prompts of the sessions still listed, as the Profile pane shows the session's own ([section 7 of the prompts design](PERMISSION_PROMPTS_DESIGN.md#7-a-prompt-ledger)).
 
 ## Current UI references
 
