@@ -1332,7 +1332,8 @@ fn claude_turn_over(screen: &str) -> bool {
 /// \u{b7} done 11:02 AM", also after 0 s), an API error or declined questions
 /// (either may take more rows), or the start banner, below which nothing has
 /// run yet. A turn that runs has its prompt or its output there. Anything
-/// else is no proof: another version's words, a slash command's output, a menu
+/// else is no proof: another version's words, a slash command's output, a
+/// menu, an answer with no end line below it (`showTurnDuration` false)
 fn claude_end_line(above: &[&str]) -> bool {
     let Some(last) = above.iter().rposition(|l| !l.trim().is_empty()) else { return false };
     let first = above[..last].iter().rposition(|l| l.trim().is_empty()).map_or(0, |blank| blank + 1);

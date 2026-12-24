@@ -1928,6 +1928,12 @@ pub struct Tracked {
     /// task, each with its own time
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub awaits: Vec<Awaited>,
+    /// It started a turn of its own since the harness last typed a task or a
+    /// notice: only then is there a turn that can end without a hook. `awaits`
+    /// does not say so, `untaken` gives up on it (MCR-695). An earlier build
+    /// drops the field, which reads as not heard: the session stays `working`
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub turn_heard: bool,
     /// The operator has a line in its input box that is not sent yet, by the
     /// app's word (`operator_draft`, MCR-85): nothing is typed into it meanwhile
     pub draft: bool,
@@ -6091,6 +6097,7 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
     let subagent = payload["agent_id"].as_str().is_some_and(|a| !a.is_empty());
     if foreign.is_none() && !subagent && event == "UserPromptSubmit" {
         took(tracked, true);
+        tracked.turn_heard = true;
         if tracked.claimed.is_some() {
             tracked.claimed = Some(Claimed::Turn);
         }
@@ -6242,9 +6249,9 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
 
 /// Whether the session has a turn of its own that nothing explains but its
 /// running, or its end without a hook (MCR-695). Not while the harness types
-/// or waits for the sign that its text was taken, nor at any prompt.
+/// or before its text started a turn, nor at any prompt.
 fn turn_unended(t: &Tracked) -> bool {
-    t.state == "working" && t.hooked && t.claimed.is_none() && t.awaits.is_empty() && t.foreign.is_none() && prompt_mark(t).is_none()
+    t.state == "working" && t.hooked && t.turn_heard && t.claimed.is_none() && t.awaits.is_empty() && t.foreign.is_none() && prompt_mark(t).is_none()
 }
 
 /// The turn is over with no turn end heard: the session is idle and its open
@@ -8889,6 +8896,7 @@ impl Harness {
                     // may wait behind it for this lock: that claim stays
                     if own {
                         claimed = t.claimed.take();
+                        t.turn_heard = false;
                     }
                     Ok(awaits.filter(|what| arm(t, what, now)).map(|what| (what, now)))
                 })?;
@@ -11890,14 +11898,9 @@ impl Harness {
                     }
                     tries.insert(id.into(), now);
                 }
-                // With its title at rest the prompt may still be open: behind a
-                // panel the box is empty too. The hook that told of it stands
-                // until the screen proves the turn's end (MCR-695)
-                let gone = match rest {
-                    Some(_) => self.turn_over(id, agent),
-                    None => self.composer_ready(id) == Some(true),
-                };
-                if gone {
+                // An empty box clears the mark, though a panel over an open
+                // prompt shows one too: that ends no turn (`end_stopped_turn`)
+                if self.composer_ready(id) == Some(true) {
                     let idle = self.update(|s| finish_claude_prompt(s, id, mark));
                     if idle {
                         self.pump(id);
@@ -23521,6 +23524,7 @@ Esc to cancel";
         for (what, screen) in hidden_prompts() {
             let (dir, runner, h) = turn_rig("claude");
             h.update(|s| s.add_task_for_test("p", "later"));
+            let text = screen.contains("\u{276f} xx");
             lock(&h.shown).insert("p".into(), screen);
             let holds = |when: &str, state: &str| {
                 for _ in 0..3 {
@@ -23529,18 +23533,20 @@ Esc to cancel";
                     h.nudge("p");
                 }
                 let tasks: Vec<(String, String)> = lock(&h.store).tasks.values().map(|t| (t.text.clone(), t.state.clone())).collect();
-                assert_eq!(state_of(&h), state, "{what}, {when}");
+                assert_eq!((state_of(&h).as_str(), lock(&h.store).sessions["p"].turn_ended), (state, 0), "{what}, {when}");
                 assert!(tasks.contains(&("Build it".into(), "working".into())) && tasks.contains(&("later".into(), "queued".into())), "{what}, {when}: {tasks:?}");
                 assert!(lock(&h.typed).as_ref().unwrap().is_empty(), "{what}, {when}: nothing typed");
             };
             holds("before its hook", "working");
             Opens::Own.ask(&h);
-            holds("after its hook", "waiting");
-            assert!(prompt_mark(&lock(&h.store).sessions["p"]).is_some(), "{what}: its mark stands");
-            // Also where something else took the mark away
-            let mark = prompt_mark(&lock(&h.store).sessions["p"]).cloned().unwrap();
-            h.update(|s| finish_claude_prompt(s, "p", &mark));
-            holds("with its mark gone", "working");
+            // An empty box takes the mark, as for an answered prompt (MCR-539)
+            holds("after its hook", if text { "waiting" } else { "working" });
+            let mark = prompt_mark(&lock(&h.store).sessions["p"]).cloned();
+            assert_eq!(mark.is_some(), text, "{what}");
+            if let Some(mark) = mark {
+                h.update(|s| finish_claude_prompt(s, "p", &mark));
+                holds("with its mark gone", "working");
+            }
             drop(h);
             drop(runner);
             let _ = std::fs::remove_dir_all(&dir);
@@ -23560,6 +23566,91 @@ Esc to cancel";
         drop(h);
         drop(runner);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An approval that was given, in a turn that ended before a look saw its
+    /// title move, with Claude's `showTurnDuration` off: no end line stands
+    /// above the box. The empty box takes the mark, and what waited is typed
+    #[cfg(unix)]
+    #[test]
+    fn a_claude_approval_that_was_given_clears_its_mark_after_the_turn() {
+        for queued in [false, true] {
+            let (dir, runner, h) = turn_rig("claude");
+            Opens::Own.ask(&h);
+            h.hook("p", "PostToolUse", &json!({"session_id": PROMPTED, "tool_name": "Bash"}));
+            h.hook("p", "Stop", &json!({"session_id": PROMPTED, "last_assistant_message": "The file is there."}));
+            assert_eq!((state_of(&h), only_task(&h).0), ("waiting".into(), "completed".into()));
+            let answer = |body: &str| claude_shot("\u{23fa} The file is there.\n", body, FOOT);
+            lock(&h.shown).insert("p".into(), answer(""));
+            if queued {
+                h.update(|s| s.add_task_for_test("p", "later"));
+                // Read for the mark, the claim and the paste, then with the paste in the box
+                let pasted = answer("later");
+                at_read(&h, 4, Box::new(move |h| drop(lock(&h.shown).insert("p".into(), pasted))));
+            }
+            looks(&h, RESTS);
+            assert!(prompt_mark(&lock(&h.store).sessions["p"]).is_none(), "the mark is gone");
+            assert_eq!(state_of(&h), if queued { "working" } else { "idle" });
+            assert_eq!((typed_lines(&h, "p"), enters(&h)), if queued { (vec!["later".to_string()], 1) } else { (vec![], 0) });
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Review of round 2 (P2-1): the Enter of a typed task was swallowed, and
+    /// after the wait time only a mark says so (MCR-292). The resting title and
+    /// the end line above the box are from before the task: it stays as it is,
+    /// also after a restart of the service and with another mark in that one's
+    /// place, and ends with the turn the operator's Enter starts
+    #[cfg(unix)]
+    #[test]
+    fn a_task_claude_never_took_is_not_failed_by_a_look() {
+        for (what, above) in [("an earlier turn's end line", DONE), ("the start banner", BANNER)] {
+            for (restart, other) in [(false, false), (true, false), (false, true), (true, true)] {
+                let case = format!("{what}, restart {restart}, another mark {other}");
+                let (dir, runner, mut h) = turn_rig("claude");
+                h.hook("p", "Stop", &json!({"session_id": PROMPTED, "last_assistant_message": "Built"}));
+                h.update(|s| {
+                    s.tasks.clear();
+                    s.messages.clear();
+                    s.add_task_for_test("p", "Check it");
+                    s.tasks.values_mut().for_each(|t| t.by = "lead".into());
+                });
+                h.pump("p");
+                assert_eq!((typed_lines(&h, "p"), enters(&h)), (vec!["Check it".to_string()], 1), "{case}");
+                let wait = lock(&h.store).turn_wait_ms();
+                age_awaited(&h, "p", wait);
+                h.check_notices();
+                assert_eq!(lock(&h.store).sessions["p"].attention.as_ref().and_then(|a| a.untaken.as_deref()), Some("task"), "{case}");
+                if other {
+                    h.update(|s| s.sessions.get_mut("p").unwrap().attention = Some(Attention { kind: "assessment".into(), text: "Look at this".into(), since: now_ms(), report: Some("needs_human".into()), ..Attention::default() }));
+                }
+                if restart {
+                    drop(h);
+                    h = Harness::open(&dir);
+                    h.record_wait = Some(crate::memory::tests::HEARD);
+                    *lock(&h.typed) = Some(Vec::new());
+                }
+                lock(&h.shown).insert("p".into(), claude_shot(above, "Check it", FOOT));
+                for _ in 0..3 {
+                    looks(&h, RESTS);
+                }
+                h.tell_assigners();
+                assert_eq!((state_of(&h), only_task(&h).0), ("working".into(), "working".into()), "{case}");
+                assert!(!lock(&h.store).messages.values().any(|m| m.to == "lead" && m.text.contains("is failed")), "{case}");
+                // The operator presses Enter, as the mark asks
+                h.control(&json!({"op": "operator_input", "id": "p"})).unwrap();
+                looks(&h, RESTS);
+                assert_eq!((state_of(&h), only_task(&h).0), ("working".into(), "working".into()), "{case}, before the turn starts");
+                h.hook("p", "UserPromptSubmit", &json!({"session_id": PROMPTED}));
+                h.hook("p", "Stop", &json!({"session_id": PROMPTED, "last_assistant_message": "Checked"}));
+                assert_eq!((state_of(&h), only_task(&h).0), ("idle".into(), "completed".into()), "{case}");
+                drop(h);
+                drop(runner);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
     }
 
     /// A turn that has just begun, by the harness's own typing or before its
