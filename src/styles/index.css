@@ -9,6 +9,12 @@
    Layout Components
    ============================================================ */
 
+/* The logo (CellsLogo.tsx) */
+.mcr-logo { flex: none; color: var(--text); }
+.mcr-about { display: flex; align-items: center; gap: var(--sp-3); margin-bottom: var(--sp-3); }
+.mcr-about strong { display: block; font-size: var(--fs-14); }
+.mcr-about small { color: var(--text-muted); }
+
 .main-content {
   display: flex;
   flex: 1;

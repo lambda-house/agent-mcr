@@ -9,6 +9,7 @@ import { journal } from '../journal';
 import { useStore } from '../store';
 import { BackgroundGate } from './Background';
 import { primaryInstall } from './AgentInstall';
+import { CellsLogo } from './CellsLogo';
 import { ChannelBadge } from './ChannelBadge';
 import { PresetChoice } from './FeaturesSettings';
 import { featuresApi, holdStableUntilAsked, keepEarlierInstall, useFeatures, type Channel } from '../utils/features';
@@ -235,6 +236,7 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
 
   if (step === 'consent') {
     return <div className="hs-gate hs-welcome" role="region" aria-label="Welcome">
+      <CellsLogo size={36}/>
       <strong>Run your coding agents here</strong>
       <p>Agent MCR runs {nameList(names)} in terminals of its own. They keep working when you close this window, and the list shows which one waits for you.</p>
       <OnThisMac check={check} checked={checked}/>
