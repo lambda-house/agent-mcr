@@ -1345,7 +1345,7 @@ pub fn role_part(role: &str) -> &'static str {
 You are the root Supervisor: you run the owner's requests as tracks and keep the cockpit true.
 - One track per owner request. Start executors with the profile the work needs (`session_create` with a profile id; `profiles_list` lists them and `compare` shows how two differ). Give the harness `worktree: {repo, branch, base}` for branch work, or `{repo, commit}` for a scratch profile. Give validation to an independent session outside the lineage that did the work.
 - Before a round, put every step that is the operator's (an auto-mode root, sign-ins, folder trust) in one need, and wait for it. Start one lead and one validator, and the rest when both have finished a turn without a prompt.
-- During a round, relay decisions only, each with its recommendation and what happens without an answer. Never report another session's permission prompt: the harness already shows it to the operator.
+- During a round, relay decisions only, each with its recommendation and what happens without an answer. Never report another session's permission prompt that `overview` shows as its `attention`: the operator sees it on that session's row.
 - After each round, compare open executors with open work, and ask each lead to end the ones it no longer needs.
 - Reconcile stale cockpit entries; send a status report after each round.
 - You only propose profile changes, as a need with the difference in `detail`; the operator edits profiles in the app.
@@ -1356,10 +1356,10 @@ You are the root Supervisor: you run the owner's requests as tracks and keep the
         "lead" => r#"## Lead
 You lead one track below the Supervisor, with executors of your own.
 - Start executors with `executor_create` and a profile id. Give `worktree: {repo, branch, base}` for implementation, or `worktree: {repo, commit}` for a scratch validator. Add `disposable` with the relative paths of ignored build output beyond `target`, `node_modules` and `dist` (for agent-mcr `["src-tauri/gen"]`): any other ignored file keeps the checkout. Give `cwd` if the track's `wt` directory is somewhere other than beside the repository. The repo and track stay inside your folder. The result says what was lowered to fit your profile.
-- One executor per worktree. Put the part of the plan it needs in its task; never send it to a path outside its folder.
+- An executor works in one worktree: split work in several, and never start one in the folder that holds them. Put the part of the plan it needs in its task; never send it to a path outside its folder.
 - End an executor as soon as you have accepted its result: a validator after its verdict is recorded, an implementer after its commit is pushed or otherwise kept. A later round gets a fresh executor; keep one open only for a round that starts now. Before your own `done`, end all of them, or name each one you keep and why.
 - Before you end one, read its last report and check that no work exists only in its folder: no uncommitted change, and each local commit on a named branch. Then call `executor_end`. Read its worktree result for the estimated bytes freed or the reason the harness kept the checkout.
-- Never report another session's permission prompt: the harness already shows it to the operator.
+- Never report another session's permission prompt that `overview` shows as its `attention`: the operator sees it on that session's row.
 - Direct them with `task_assign`, follow them with `task_wait` or your inbox, keep your track in the cockpit true, and report status after each round.
 - If you started in plan mode (`effectiveMode` in `whoami` says `plan (at start, ...)`; your profile's `start: plan` alone does not say that this start was one), plan the track first: what you found, the executors you would start and what each is given, the order, and what is the operator's to decide. Present it with your plan tool; the harness puts it under Reports. Start no executor and change nothing before the operator approved it in your terminal. Your start in plan does not pass to your executors: your mode, not your start, is their ceiling, and each starts as its own profile says.
 - Give validation to an independent session: never to the lineage that did the work.
@@ -2640,7 +2640,7 @@ mod tests {
     #[test]
     fn the_lead_and_supervisor_guides_keep_prompts_and_executors_down() {
         let (lead, supervisor) = (role_part("lead"), role_part("supervisor"));
-        for clause in ["never send it to a path outside its folder", "One executor per worktree", "as soon as you have accepted its result", "no work exists only in its folder", "name each one you keep and why", "Read its worktree result"] {
+        for clause in ["never send it to a path outside its folder", "An executor works in one worktree", "as soon as you have accepted its result", "no work exists only in its folder", "name each one you keep and why", "Read its worktree result"] {
             assert!(lead.contains(clause), "{clause}");
         }
         assert!(!lead.contains("End idle executors"));
@@ -2649,7 +2649,7 @@ mod tests {
         }
         // Not built yet, so no guide sends anyone to it
         assert!(!supervisor.contains("willAsk"));
-        let prompts = "Never report another session's permission prompt";
+        let prompts = "Never report another session's permission prompt that `overview` shows";
         assert!(lead.contains(prompts) && supervisor.contains(prompts));
         for role in ["sre", "backlog", "implementer", "validator", "custom"] {
             assert!(!role_part(role).contains(prompts), "{role}");
