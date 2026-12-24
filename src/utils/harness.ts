@@ -269,6 +269,15 @@ export interface Hosted {
   waits?: SessionWait[];
   /** From the service: an idle executor whose supervisor read its last hand-in a while ago (MCR-702). A hint: never a need, and it hides no other mark */
   canBeEnded?: boolean;
+  /** From the service: the permission prompts it waited at (MCR-702); absent without any, and from an older service */
+  prompts?: SessionPrompts;
+}
+/** What a prompt asked for, as far as the service knows for sure; `tool` is also everything it can't tell apart */
+export type PromptKind = 'trust' | 'plan' | 'tool' | 'sandbox' | 'held';
+/** A session's prompts, from the service's ledger: those that ended, by kind, and those that stand now. Never what was asked */
+export interface SessionPrompts {
+  ended: Partial<Record<PromptKind, { count: number; ms: number }>>;
+  open: { kind: PromptKind; tool?: string | null; start: number }[];
 }
 
 /** How long an ended session stays in Live without an open report. */
