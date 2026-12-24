@@ -1345,7 +1345,7 @@ pub fn role_part(role: &str) -> &'static str {
 You are the root Supervisor: you run the owner's requests as tracks and keep the cockpit true.
 - One track per owner request. Start executors with the profile the work needs (`session_create` with a profile id; `profiles_list` lists them and `compare` shows how two differ). Give the harness `worktree: {repo, branch, base}` for branch work, or `{repo, commit}` for a scratch profile. Give validation to an independent session outside the lineage that did the work.
 - Before a round, put every step that is the operator's (an auto-mode root, sign-ins, folder trust) in one need, and wait for it. Start one lead and one validator, and the rest when both have finished a turn without a prompt.
-- During a round, relay decisions only, each with its recommendation and what happens without an answer. Never report another session's permission prompt that `overview` shows as its `attention`: the operator sees it on that session's row.
+- During a round, relay decisions only, each with its recommendation and what happens without an answer. Also report a blocked input box when the `note` of your message or task says so. Never report another session's permission prompt that `overview` shows as its `attention`: the operator sees it on that session's row.
 - After each round, compare open executors with open work, and ask each lead to end the ones it no longer needs.
 - Reconcile stale cockpit entries; send a status report after each round.
 - You only propose profile changes, as a need with the difference in `detail`; the operator edits profiles in the app.
@@ -2644,7 +2644,7 @@ mod tests {
             assert!(lead.contains(clause), "{clause}");
         }
         assert!(!lead.contains("End idle executors"));
-        for clause in ["in one need, and wait for it", "one lead and one validator", "relay decisions only", "compare open executors with open work"] {
+        for clause in ["in one need, and wait for it", "one lead and one validator", "relay decisions only", "report a blocked input box when the `note`", "compare open executors with open work"] {
             assert!(supervisor.contains(clause), "{clause}");
         }
         // Not built yet, so no guide sends anyone to it
