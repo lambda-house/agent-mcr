@@ -2137,7 +2137,7 @@ pub struct HandIn {
     pub id: String,
     /// When its supervisor got the text (0: not yet, as far as the harness knows)
     pub read: u64,
-    /// The supervisor had the notice that the session can be ended
+    /// The notice that the session can be ended was put in its inbox
     pub told: bool,
 }
 
@@ -10457,8 +10457,9 @@ impl Harness {
     }
 
     /// Tell each supervisor, once per hand-in, of an executor that can be
-    /// ended (MCR-702). A hint in its inbox: no mark, no notification, and
-    /// nothing ends by it. The row decides (`canBeEnded`), so the notice says
+    /// ended (MCR-702). A hint in its inbox for its next read, as a status
+    /// report: it wakes nobody and never counts as waiting work, so it brings
+    /// no mark and no notification, and nothing ends by it. The row decides (`canBeEnded`), so the notice says
     /// no more than `overview` shows; the full list is built only while the
     /// store has somebody to tell, at most every `HINT_LOOK_MS`.
     fn tell_can_be_ended(&self) {
@@ -10474,13 +10475,13 @@ impl Harness {
             }
             *looked = now;
         }
-        let Ok(rows) = self.sessions() else { return };
+        // On the timer's thread: no disk is asked about ended sessions' folders (MCR-447)
+        let Ok(rows) = self.session_rows(false) else { return };
         due.retain(|id| rows.iter().any(|r| r["id"] == id.as_str() && r["canBeEnded"] == true));
         if due.is_empty() {
             return;
         }
-        let told = self.update(|s| {
-            let mut told = Vec::new();
+        self.update(|s| {
             for id in s.untold_hints(now).into_iter().filter(|id| due.contains(id)) {
                 let Some(t) = s.sessions.get_mut(&id) else { continue };
                 let Some(up) = listener(t) else { continue };
@@ -10493,14 +10494,9 @@ impl Harness {
                     "You did not start it with executor_create, so only the operator can end it."
                 };
                 let text = format!("Your executor {:?} (mcr:{id}) can be ended: you read its last result over 30 minutes ago, and it has been idle since with no open task. {how} If you keep it for a reason, do nothing: this is a hint, sent once for this result, and nothing is ended automatically.", label(t));
-                s.post(Message { to: up.clone(), text, ..Message::default() });
-                told.push(up);
+                s.post(Message { to: up, text, notified: true, ..Message::default() });
             }
-            told
         });
-        for up in told {
-            self.nudge(&up);
-        }
     }
 
     /// `me` got this answer of a tool: a completed task's result in it counts
@@ -25048,6 +25044,83 @@ Esc to cancel";
         assert_eq!(hint_notices(&h).len(), 2);
         assert!(!banners().iter().any(|b| b.contains("can be ended")));
         assert_eq!(lock(&h.store).sessions["p"].state, "idle");
+        hint_rig_ends(dir, runner, h);
+    }
+
+    /// MCR-702 review: the hint waits in the inbox as a status report does. An
+    /// idle lead is not woken for it, and one whose input box is blocked, by
+    /// the operator's line or by no box on its screen, gets no mark for it:
+    /// no banner, and no word to the lead's own supervisor
+    #[cfg(unix)]
+    #[test]
+    fn the_hint_wakes_no_idle_lead_and_marks_no_blocked_one() {
+        let mut wrong = Vec::new();
+        for case in ["free", "line", "no box"] {
+            let (dir, runner, h) = hint_rig();
+            runner.spawned.lock().unwrap().push(json!({"id": "top", "cwd": dir, "meta": {"profile": "claude"}}));
+            hands_in(&h, "t1");
+            h.agent_tool("up", "task_status", &json!({"task": "t1"})).unwrap();
+            hint_ages(&h, 31);
+            assert!(hint_shown(&h));
+            lock(&h.shown).insert("up".into(), if case == "no box" { claude_idle_screen().replace("\u{276f}\n", "") } else { claude_idle_screen() });
+            h.update(|s| {
+                s.sessions.insert("top".into(), Tracked { profile: "claude".into(), state: "working".into(), ..Tracked::default() });
+                let up = s.sessions.get_mut("up").unwrap();
+                (up.supervisor, up.state) = (Some("top".into()), "idle".into());
+                (up.agent_session, up.launch_conversation) = (Some("c-up".into()), Some("c-up".into()));
+                (up.draft, up.typed) = (case == "line", 1);
+            });
+            NOTIFIED.with(|n| n.borrow_mut().clear());
+            assert_eq!(hint_notices(&h).len(), 1, "{case}");
+            // The timer goes on, past `BOX_TELL_MS` and `HELD_TELL_MS`
+            for _ in 0..3 {
+                h.update(|s| s.messages.values_mut().filter(|m| m.to == "up").for_each(|m| m.created = 1));
+                if let Some(seen) = lock(&h.box_missing).get_mut("up") {
+                    seen.since -= 20_000;
+                }
+                h.nudge("up");
+                h.pump("up");
+                h.tell_held();
+            }
+            let up = lock(&h.store).sessions["up"].clone();
+            let to_top = lock(&h.store).messages.values().filter(|m| m.to == "top").count();
+            let seen = (up.attention.map(|a| a.text), up.waiting_work, banners(), to_top, typed_lines(&h, "up").len());
+            if seen != (None, None, Vec::new(), 0, 0) {
+                wrong.push(format!("{case}: {seen:?}"));
+            }
+            // It is there at the next read, once
+            let inbox = || h.agent_tool("up", "read_inbox", &json!({})).unwrap()["messages"].to_string().matches("can be ended").count();
+            assert_eq!((inbox(), inbox()), (1, 0), "{case}");
+            hint_rig_ends(dir, runner, h);
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// MCR-702 review: the timer asks no disk about the folders of ended
+    /// sessions (MCR-447): one on a share that went away would hold it
+    #[cfg(unix)]
+    #[test]
+    fn the_hint_asks_about_no_ended_sessions_folder() {
+        let (dir, runner, h) = hint_rig();
+        runner.spawned.lock().unwrap().push(json!({"id": "old", "cwd": dir.join("gone"), "meta": {"profile": "claude"}}));
+        h.runner(json!({"op": "signal", "id": "old", "signal": "HUP"})).unwrap();
+        hands_in(&h, "t1");
+        h.agent_tool("up", "task_status", &json!({"task": "t1"})).unwrap();
+        hint_ages(&h, 31);
+        assert!(hint_shown(&h));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let heard = asked.clone();
+        *lock(&h.folder_probe) = Some(Arc::new(move |cwd: &str| {
+            lock(&heard).push(cwd.to_string());
+            true
+        }));
+        lock(&h.folders).clear();
+        assert_eq!(hint_notices(&h).len(), 1);
+        assert!(lock(&asked).is_empty(), "{:?}", lock(&asked));
+        // The full list does ask, so the probe would have heard it
+        h.sessions().unwrap();
+        assert!(!lock(&asked).is_empty());
+        *lock(&h.folder_probe) = None;
         hint_rig_ends(dir, runner, h);
     }
 
