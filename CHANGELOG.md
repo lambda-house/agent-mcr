@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Leads and Supervisors are now told to end an executor once its result is accepted, to put the steps they need from you in one request before a round, and not to report another session's permission prompt, which its row already shows. An agent whose message or task waits at a blocked input box is told so, and that you hear of it from Agent MCR (MCR-700).
+- Agents are now told to end an executor once its result is accepted. A Supervisor is told to ask for the steps it needs from you in one request before a round, and neither it nor a lead is to report a permission prompt that the session's row already shows. An agent whose message or task waits at a blocked input box is told so (MCR-700).
 
 ## Agent MCR 202612.24.1 (2026-12-24)
 

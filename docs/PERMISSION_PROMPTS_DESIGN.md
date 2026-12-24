@@ -104,11 +104,11 @@ Of the 22 requests above, the caches of a root should remove the 11 for sbt. Rev
 
 - Built (step A), lead guide: put the plan's relevant part in the task. Never send an executor to a path outside its folder.
 - `task_assign` and `executor_create` return a warning when the text names an absolute path outside the target's folder and temporary folders. A warning, not a refusal: the path may be context.
-- Built (step A), lead guide: work in several worktrees is split, one executor per worktree. Not one executor in the folder that holds them, which would make other sessions' checkouts writable to it.
+- Built (step A), lead guide: an executor works in one worktree, and work in several is split. Not one executor in the folder that holds them, which would make other sessions' checkouts writable to it. An implementer and a validator may still share the one folder of a unit.
 
 ### 6. One need, one item
 
-- Built (step A), guides for leads and the Supervisor: never report another session's permission prompt. The harness already shows it.
+- Built (step A), guides for leads and the Supervisor: never report another session's permission prompt that `overview` shows as its `attention`. The operator sees it on that session's row.
 - `report` with `needs_human` takes `replaces: <report id>`. A repeated `need.id` already replaces the earlier need, but a report without a `need` has nothing to match a repeat by. The item keeps its place and first time, and counts its repeats. A second open need with the same refs and no `replaces` is accepted with a hint.
 - Attention groups items by what the operator does: **answer a prompt**, **decide**, **get someone's approval**.
 
@@ -148,7 +148,8 @@ Items 2 to 5 are built (step A). Item 1 comes with `willAsk` (step C).
 - Built (#209): when a message or task can't be typed into a session, the operator is told, also behind the session's own open report. That is so when an unsent line stands in the input box, or when the harness has read the screen and doesn't see a free input box or that the conversation is the session's own. Two cases are still silent: a screen that can't be read (MCR-376), and a message for a resumed Codex session whose input box isn't seen before its first turn. The report stays the mark while it is open. One stuck wait is told once, whatever becomes of the report: if it outlives the report, its own mark follows without a second notification.
 - Built (#209): the session's row says under the report, in fixed words, that work waits. Still to build: the same line on the Spatial Grid card; in the "N need you" list, which already shows an unsent line behind a report, the other cases; and the number and age of the messages.
 - Built (#209): the session's supervisor gets one inbox notice per wait, with the reason.
-- Built (step A): when the box is blocked at the moment of the call, `ask`, `send_message`, `reply` and `task_assign` answer with `blocked: "input_box"`, and their note says that the message or task waits until the harness can type there, that the harness tells the operator, and that the sender need not report it. The judgement is the one that held the message or task back, and the answer carries nothing from the screen. In one case the note says that the operator is not told: an unsent line in a session whose state the harness doesn't know. The two silent cases above get the usual answer.
+- Silent as well, found with step A: a wait behind another mark. Such a mark is a wait that ran past its time, a conversation that is not the session's own, or a plain notification of the terminal, such as Codex's own "Agent turn complete". So is a line in a session that is still starting or whose state the harness doesn't know.
+- Built (step A): when the box is blocked at the moment of the call, `ask`, `send_message`, `reply` and `task_assign` answer with `blocked: "input_box"`, unless the work was delivered before the answer. The note says that the message or task waits until the harness can type there. Where the harness tells the operator, it says so and that the sender need not report it. In the cases of the point above, and for a line in a Codex session at work, whose turn ends with such a notification, it promises nothing and lets the sender report it. One judgement decides both what the operator is told and what the note promises. The answer carries nothing from the screen. The two silent cases above get the usual answer.
 - Nothing is typed over the text (MCR-85). A suggestion the agent drew itself is already known by its faint drawing and blocks nothing (MCR-539); any other text does, whoever typed it.
 
 ## What still asks
