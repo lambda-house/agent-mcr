@@ -1783,6 +1783,13 @@ describe('Live workspace', () => {
     expect(subs[0].querySelector('button')).toBeNull();
   });
 
+  it('says below the supervisor\'s own report that work is stuck behind it', async () => {
+    const attention = { kind: 'assessment' as const, text: 'Needs you: which key?', since: 1, report: 'needs_human' as const, waitingWork: 'A message waits' };
+    vi.mocked(harnessApi.list).mockResolvedValue([{ ...running, id: 'sup1', meta: { profile: 'claude', name: 'Supervisor', role: 'supervisor' }, harness: { profile: 'claude', state: 'idle', name: 'Supervisor', attention } as Hosted['harness'] }]);
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    expect([...host.querySelectorAll('.hs-supervisor .hs-needs')].map(x => x.textContent)).toEqual(['Needs you: which key?', 'A message waits']);
+  });
+
   it('opens the supervisor with one click and keeps it on top', async () => {
     const boss: Hosted = { ...running, id: 'sup1', started: 1, meta: { profile: 'claude', name: 'Supervisor', role: 'supervisor' } };
     vi.mocked(harnessApi.supervisor).mockResolvedValue(boss);

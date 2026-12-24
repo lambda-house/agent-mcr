@@ -162,7 +162,7 @@ export function heldCheckoutsNote(count: number): string {
 export interface Attention { kind: 'permission' | 'assessment' | 'notification'; text: string; since: number; report?: 'needs_human' | 'done';
   /** Read from the terminal by the harness, not reported by the agent */
   guess?: boolean;
-  /** On the session's own report: a task or a message waits behind it because of what stands in the input box */
+  /** On the session's own report: a task or a message waits behind it and cannot be typed into the terminal */
   waitingWork?: string;
   /** A notice or a task the harness typed was not taken in the wait time (MCR-292) */
   untaken?: 'notice' | 'task';

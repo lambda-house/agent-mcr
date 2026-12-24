@@ -1714,11 +1714,6 @@ pub struct Attention {
     /// The agent raised it itself with `report`: `needs_human` or `done`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<String>,
-    /// On the session's own report only: a task or a message waits behind it
-    /// because of what stands in the input box, in the harness's fixed words.
-    /// The report stays the mark; this says what else is stuck there
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub waiting_work: Option<String>,
     /// Read from the terminal (its title, its screen), not reported by the
     /// agent: the prompt may have another form than the text says (MCR-71)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1969,6 +1964,12 @@ pub struct Tracked {
     pub unsent: Option<Unsent>,
     /// The operator was told that something waits for this draft (once per draft)
     pub held_told: bool,
+    /// Told behind the session's own report: a task or a message waits, in
+    /// the harness's fixed words. Shown on the report (`Harness::sessions`).
+    /// It outlives the report, so that the wait's own mark then comes without
+    /// a second notification, and ends with the wait or the agent's next turn
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting_work: Option<String>,
     /// The subagents (`agent_id`) whose permission dialog is open: the
     /// operator sees it, so the session keeps a prompt's mark (D6) until
     /// each of them sent a later hook (its failed tool or its end too:
@@ -3115,7 +3116,7 @@ impl Store {
         }
         let pending = t.pending_report.take().and_then(|id| self.reports.iter().find(|r| r.id == id));
         t.attention = t.attention.take().filter(|a| a.report.is_some()).or_else(|| pending.map(|r| report_mark(&r.kind, &r.text, r.created)));
-        end_wait_behind_report(&mut t.attention);
+        t.waiting_work = None;
         t.draft = false;
         t.draft_generation = None;
         t.placed = None;
@@ -3311,45 +3312,49 @@ impl Store {
     }
 
     /// Sessions where a message or a task has waited `HELD_TELL_MS` for the
-    /// operator's unsent line and nothing else stands in the way: each gets
-    /// the mark, once per draft. Its own open report says so instead, and the
-    /// draft gets its mark once that report is gone. Returns id, label and
-    /// supervisor of each, and whether the harness's own text is what stands
-    /// there (`Tracked::unsent`).
-    fn overdue_holds(&mut self, now: u64) -> Vec<(String, String, Option<String>, bool)> {
+    /// operator's unsent line, nothing else stands in the way, and neither the
+    /// mark nor the session's own report says so yet.
+    fn held_waits(&self, now: u64) -> Vec<String> {
         let old = |at: u64| now.saturating_sub(at) >= HELD_TELL_MS;
-        let waiting: BTreeSet<&str> = self
-            .messages
-            .values()
-            .filter(|m| m.read == 0 && !m.notified && old(m.created))
-            .map(|m| m.to.as_str())
-            .chain(self.tasks.values().filter(|t| t.state == "queued" && old(t.created)).map(|t| t.session.as_str()))
-            .collect();
+        let waits = |id: &str| {
+            self.messages.values().any(|m| m.to == id && m.read == 0 && !m.notified && old(m.created))
+                || self.tasks.values().any(|t| t.session == id && t.state == "queued" && old(t.created))
+        };
+        // A mark that the agent's next turn took away does not come back for the same draft
+        let unsaid = |t: &Tracked| if mark_free(&t.attention) { !t.held_told || t.waiting_work.is_some() } else { may_wait_behind_report(t) };
+        // Only where the draft is what holds it: a working session takes nothing anyway
+        self.sessions.iter().filter(|(id, t)| t.draft && old(t.typed) && t.state == "idle" && unsaid(t) && waits(id)).map(|(id, _)| id.clone()).collect()
+    }
+
+    /// Say so on each of them (`held_waits`): on its own open report, else as
+    /// a mark. Returns those the operator was not told of yet, once per draft
+    /// and not again when the report goes: id, label and supervisor of each,
+    /// and whether the harness's own text is what stands there (`Tracked::unsent`).
+    fn overdue_holds(&mut self, now: u64) -> Vec<(String, String, Option<String>, bool)> {
         let mut found = Vec::new();
-        for (id, t) in self.sessions.iter_mut().filter(|(id, _)| waiting.contains(id.as_str())) {
-            // Only where the draft is what holds it: a working session takes nothing anyway
-            if !(t.draft && !t.held_told && old(t.typed) && t.state == "idle") {
-                continue;
-            }
+        for id in self.held_waits(now) {
+            let Some(t) = self.sessions.get_mut(&id) else { continue };
+            let told = std::mem::replace(&mut t.held_told, true) || t.waiting_work.is_some();
             let mark = held_mark(t);
             if mark_free(&t.attention) {
-                t.held_told = true;
                 t.attention = Some(Attention { kind: "assessment".into(), text: mark.into(), since: now, ..Attention::default() });
-            } else if !wait_behind_report(&mut t.attention, mark) {
-                continue;
+            } else {
+                t.waiting_work = Some(mark.into());
             }
-            found.push((id.clone(), label(t), listener(t), t.unsent.is_some()));
+            if !told {
+                found.push((id, label(t), listener(t), t.unsent.is_some()));
+            }
         }
         found
     }
 
-    /// Sessions whose report still says that work waits behind it, although
-    /// none does: it was read or taken another way.
+    /// Sessions told of behind a report (`Tracked::waiting_work`) for which
+    /// nothing waits any more: it was read or taken another way.
     fn waits_over(&self) -> Vec<String> {
         let waits = |id: &str| {
             self.messages.values().any(|m| m.to == id && m.read == 0 && !m.notified) || self.tasks.values().any(|t| t.session == id && t.state == "queued")
         };
-        self.sessions.iter().filter(|(id, t)| t.attention.as_ref().is_some_and(|a| a.waiting_work.is_some()) && !waits(id)).map(|(id, _)| id.clone()).collect()
+        self.sessions.iter().filter(|(id, t)| t.waiting_work.is_some() && !waits(id)).map(|(id, _)| id.clone()).collect()
     }
 
     /// Levels of executors below a session.
@@ -4054,9 +4059,7 @@ impl Store {
                 // the report is open at once, and its mark is raised when the prompt goes
                 tracked.pending_report = Some(report.id.clone());
             } else {
-                // What waits behind the report before it waits behind this one
-                let waiting_work = tracked.attention.take().and_then(|a| a.waiting_work);
-                tracked.attention = Some(Attention { waiting_work, ..report_mark(kind, text, now) });
+                tracked.attention = Some(report_mark(kind, text, now));
                 tracked.pending_report = None;
             }
         }
@@ -4735,18 +4738,17 @@ fn mark_free(attention: &Option<Attention>) -> bool {
     attention.as_ref().is_none_or(untaken_mark)
 }
 
-/// Say on the session's own report, once, that work waits behind it. False
-/// without a report, or when it says so already.
-fn wait_behind_report(attention: &mut Option<Attention>, text: &str) -> bool {
-    let Some(report) = attention.as_mut().filter(|a| a.report.is_some() && a.waiting_work.is_none()) else { return false };
-    report.waiting_work = Some(text.into());
-    true
+/// The session's own report is its mark, and does not say yet that work waits behind it.
+fn may_wait_behind_report(t: &Tracked) -> bool {
+    t.waiting_work.is_none() && t.attention.as_ref().is_some_and(|a| a.report.is_some())
 }
 
-/// Nothing waits behind the session's report any more.
-fn end_wait_behind_report(attention: &mut Option<Attention>) {
-    if let Some(a) = attention {
-        a.waiting_work = None;
+/// Why work waits, for the supervisor, by the harness's own mark (`raise_own_mark`)
+fn unseen(mark: &str) -> &'static str {
+    match mark {
+        UNPROVEN_TASK => "the harness could not see that the conversation in its terminal is its own",
+        NO_BOX_TASK => "the harness could not see its terminal at the agent's prompt",
+        _ => "the harness could not see its input box ready",
     }
 }
 
@@ -5198,8 +5200,9 @@ fn listener(t: &Tracked) -> Option<String> {
 /// notice is a stored message, so text that is kept in memory only is not in
 /// it: the supervisor reads it from the session's status.
 fn waiting_notice(who: &str, id: &str, attention: Option<&Attention>) -> String {
-    if attention.is_some_and(|a| a.own) {
-        return format!("Something waits for your executor {who:?} (mcr:{id}), and the harness could not see its input box. The operator is told to look at its terminal. Your tasks and input for it are refused until then.");
+    if let Some(own) = attention.filter(|a| a.own) {
+        let why = unseen(&own.text);
+        return format!("Something waits for your executor {who:?} (mcr:{id}), and {why}. The operator is told to look at its terminal. Your tasks and input for it are refused until then.");
     }
     let head = format!("Your executor {who:?} (mcr:{id}) waits for the operator at a prompt in its terminal. Only the operator answers it: your tasks and input for it are refused until then.");
     match attention {
@@ -5269,13 +5272,15 @@ fn held_info(harness: &Value, now: u64) -> Value {
 /// The agent moved on, so what it asked on screen is answered. What it
 /// reported itself (`report`) stays until the operator acts on it, and the
 /// mark of a delivery not taken until its sign (`took`, MCR-292): a
-/// subagent's or an old turn's hook moves nothing on.
+/// subagent's or an old turn's hook moves nothing on. A wait told behind a
+/// report ends as one with a mark of its own does.
 /// `came`: when the hook that says so came, if it was kept (MCR-465).
 fn drop_prompt(tracked: &mut Tracked, came: Option<u64>) {
     // A subagent's dialog stays open whatever the foreground does (MCR-285 review 18022, 3)
     if tracked.attention.as_ref().is_some_and(|a| a.child) && !tracked.child_asks.is_empty() {
         return;
     }
+    tracked.waiting_work = None;
     if tracked.attention.as_ref().is_some_and(|a| a.report.is_none() && !untaken_mark(a)) {
         // A line begun after a kept hook came is not the answer it tells of (MCR-85, MCR-521)
         if came.is_none_or(|came| tracked.typed <= came) {
@@ -5409,7 +5414,12 @@ fn clear_draft(tracked: &mut Tracked, now: u64) {
     if tracked.attention.as_ref().is_some_and(|a| is_held_mark(&a.text)) {
         tracked.attention = None;
     }
-    end_wait_behind_report(&mut tracked.attention);
+    end_held_wait(tracked);
+}
+
+/// The unsent line went. Work that waits for another reason waits still.
+fn end_held_wait(tracked: &mut Tracked) {
+    tracked.waiting_work.take_if(|text| is_held_mark(text));
 }
 
 /// The text of a prompt that was seen but could not be read.
@@ -7277,6 +7287,10 @@ impl Harness {
                     out["cwdGone"] = json!(true);
                 }
                 out["harness"] = json!(tracked);
+                // What waits behind its report is shown on the report
+                if let (true, Some(text), true) = (info["exit"].is_null(), &tracked.waiting_work, tracked.attention.as_ref().is_some_and(|a| a.report.is_some())) {
+                    out["harness"]["attention"]["waitingWork"] = json!(text);
+                }
                 // Its numbers, from the projection only, with the state it shows, under the same guard (MCR-293)
                 out["seq"] = store.seq_view(id, &tracked.state, store.sessions.contains_key(id));
                 if let Some(agent) = missing {
@@ -9478,13 +9492,13 @@ impl Harness {
         false
     }
 
-    /// Take "work waits" off the reports of these sessions, where it stands.
+    /// End what was told behind a report of these sessions, where it stands.
     fn end_waits(&self, ids: &[String]) {
-        let stands = |s: &Store, id: &String| s.sessions.get(id).and_then(|t| t.attention.as_ref()).is_some_and(|a| a.waiting_work.is_some());
+        let stands = |s: &Store, id: &String| s.sessions.get(id).is_some_and(|t| t.waiting_work.is_some());
         if !ids.iter().any(|id| stands(&lock(&self.store), id)) {
             return;
         }
-        self.update(|s| ids.iter().for_each(|id| if let Some(t) = s.sessions.get_mut(id) { end_wait_behind_report(&mut t.attention) }));
+        self.update(|s| ids.iter().for_each(|id| if let Some(t) = s.sessions.get_mut(id) { t.waiting_work = None }));
     }
 
     /// A session's own report stays its mark, `needs_human` as well as `done`,
@@ -9496,23 +9510,28 @@ impl Harness {
         notify_user(&format!("Agent MCR: {who} is waiting for you"), text, Some(session));
         if let Some(supervisor) = &listener(&t) {
             let report = if t.attention.as_ref().and_then(|a| a.report.as_deref()) == Some("done") { "reported done" } else { "has an open report for the operator" };
-            self.notice(supervisor, format!("Something waits for your executor {who:?} (mcr:{session}), which {report}, and the harness could not see its input box ready. The operator is told to look at its terminal. Nothing is typed there until the box is seen."));
+            self.notice(supervisor, format!("Something waits for your executor {who:?} (mcr:{session}), which {report}, and {}. The operator is told to look at its terminal. Nothing is typed there until the harness sees it.", unseen(text)));
         }
     }
 
     /// Mark a session whose input box was not seen while a task or a notice
     /// waits for it. D6 holds from here on, but nothing is known to ask: keys
     /// there are a line (`Attention::own`, MCR-375). Its own open report
-    /// stays the mark and says that work waits behind it
+    /// stays the mark and says that work waits behind it; once told so, the
+    /// mark that follows the report is no news
     fn raise_own_mark(&self, session: &str, text: &str) {
         let (raised, behind) = self.update(|s| {
             let Some(tracked) = s.sessions.get_mut(session) else { return (false, false) };
             if !mark_free(&tracked.attention) {
-                return (false, wait_behind_report(&mut tracked.attention, text));
+                let behind = may_wait_behind_report(tracked);
+                if behind {
+                    tracked.waiting_work = Some(text.into());
+                }
+                return (false, behind);
             }
             tracked.attention = Some(Attention { kind: "permission".into(), text: text.into(), since: now_ms(), ahead: true, own: true, ..Attention::default() });
             tracked.tags.mark = Some(seq::Source::Harness);
-            (true, false)
+            (tracked.waiting_work.is_none(), false)
         });
         if raised {
             self.tell_waiting(session);
@@ -9915,8 +9934,7 @@ impl Harness {
         let now = now_ms();
         let over = lock(&self.store).waits_over();
         self.end_waits(&over);
-        let said = |t: &Tracked| t.held_told || t.attention.as_ref().is_some_and(|a| a.waiting_work.is_some());
-        if !lock(&self.store).sessions.values().any(|t| t.draft && !said(t)) {
+        if lock(&self.store).held_waits(now).is_empty() {
             return;
         }
         for (id, who, supervisor, unsent) in self.update(|s| s.overdue_holds(now)) {
@@ -12334,6 +12352,7 @@ impl Harness {
                                     // worker calls) sent the placed one: that line is gone too
                                     if !t.draft || enter {
                                         (t.placed, t.unsent) = (None, None);
+                                        end_held_wait(t);
                                     }
                                     (t.draft, t.typed, t.held_told) = (true, now_ms(), false);
                                     // The answer came first, even if the new line and the mark
@@ -13372,7 +13391,7 @@ fn supervisor_tools() -> Value {
         tool("session_end", "End a session by sending HUP. A managed worktree is checked after exit, with estimated bytes freed or the reason it was kept. Terminal output stays until session_forget.", json!({"session": session}), &["session"]),
         tool("session_forget", "Drop an ended session and its terminal output.", json!({"session": session}), &["session"]),
         tool("messages_list", "Messages, newest last. Full objects for small lists; brief returns compact rows with columns and a session-name dictionary; source is set for a message no session sent (from Slack, or a notice of the harness). Text is cut at Unicode characters; truncated is explicit. Filters apply before limit.", json!({"session": {"type": "string"}, "pair": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 2, "description": "Both directions between exactly these two session ids"}, "since": {"type": ["number", "string"], "description": "Last N minutes (number), or strictly after a message id (string); unknown ids are errors"}, "brief": {"type": ["boolean", "integer"], "description": "First N characters (1..500), true = 48, false = full text. Defaults to 48 above 20 returned messages"}, "limit": {"type": "integer", "description": "Default 50, at most 500"}}), &[]),
-        tool("attention_list", "Sessions with something for the human operator: a prompt they wait on (kind permission), or their own report (`report` is needs_human or done; `waitingWork` on it says that a task or a message is stuck behind the session's input box).", json!({}), &[]),
+        tool("attention_list", "Sessions with something for the human operator: a prompt they wait on (kind permission), or their own report (`report` is needs_human or done; `waitingWork` on it says that a task or a message waits and cannot be typed into its terminal).", json!({}), &[]),
         tool("attention_wait", "Wait until some session has something for the operator (a prompt, or a report that it needs them or finished a piece of work) or the time is up.", json!({"timeout_seconds": wait}), &[]),
         tool("reports_list", "Reports (needs_human, done or status, and plan: that a session asked the operator to approve a plan, recorded by the harness, its latest only and without the plan's text, which only the operator is shown), newest last, filtered before limit. Status entries remain in history; the Reports pane shows the latest. Open means the latest report matching the session's current report attention mark (the same rule as the Reports pane); cleared or superseded marks are not open. A plan is open while its session stands at the plan dialog and the agent has not reported that its plan tool went through.", json!({"session": {"type": "string"}, "since": {"type": ["number", "string"], "description": "Last N minutes (number), or strictly after a report id (string)"}, "kind": {"type": "string", "enum": ["needs_human", "done", "status", "plan"]}, "open": {"type": "boolean", "description": "true: only open; false: only closed; omitted: all"}, "limit": {"type": "integer", "description": "Default 50, at most 500"}}), &[]),
         tool("bulletin_list", "Every live note on the bulletin board: who left it, for which folder, when it expires.", json!({}), &[]),
@@ -23727,24 +23746,193 @@ Esc to cancel";
         assert_eq!(heard, 1, "{kind}");
         // The report stays the mark and says what is stuck behind it; it refuses nothing a report did not
         let mark = || lock(&h.store).sessions["p"].attention.clone().unwrap();
-        assert_eq!(mark(), Attention { waiting_work: Some(NO_COMPOSER_TASK.into()), ..report_mark(kind, "built", 1) });
+        let behind = || lock(&h.store).sessions["p"].waiting_work.clone();
+        assert_eq!((mark(), behind()), (report_mark(kind, "built", 1), Some(NO_COMPOSER_TASK.into())));
+        assert_eq!(h.session("p").unwrap()["harness"]["attention"]["waitingWork"], NO_COMPOSER_TASK, "{kind}");
         // Seen once, a later wait is a new one
         lock(&h.shown).insert("p".into(), claude_idle_screen());
         assert!(h.composer_takes("p") && lock(&h.box_missing).is_empty());
-        assert_eq!(mark(), report_mark(kind, "built", 1));
+        assert_eq!((mark(), behind()), (report_mark(kind, "built", 1), None));
         // Work that went another way leaves nothing said, and an ended session neither
         for end in [false, true] {
-            h.update(|s| s.sessions.get_mut("p").unwrap().attention.as_mut().unwrap().waiting_work = Some(NO_COMPOSER_TASK.into()));
+            h.update(|s| s.sessions.get_mut("p").unwrap().waiting_work = Some(NO_COMPOSER_TASK.into()));
             h.tell_held();
-            assert!(mark().waiting_work.is_some(), "{kind}: the task still waits");
+            assert!(behind().is_some(), "{kind}: the task still waits");
             h.update(|s| if end { assert!(s.end("p")) } else { s.tasks.clear() });
             h.tell_held();
-            assert_eq!(mark(), report_mark(kind, "built", 1), "{kind} {end}");
+            assert_eq!((mark(), behind()), (report_mark(kind, "built", 1), None), "{kind} {end}");
             h.update(|s| s.add_task_for_test("p", "later"));
         }
         drop(h);
         drop(runner);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `p` with an old message that waits behind its report `kind`, a supervisor
+    /// "up", and what holds it: the operator's unsent line, or no box on the screen
+    #[cfg(unix)]
+    fn stuck_rig(kind: &str, line: bool) -> (PathBuf, HeldRunner, Harness) {
+        let (dir, runner, h) = prompted_rig("claude");
+        runner.spawned.lock().unwrap().push(json!({"id": "up", "cwd": dir, "meta": {"profile": "claude"}}));
+        h.update(|s| {
+            s.sessions.insert("up".into(), Tracked { profile: "claude".into(), state: "working".into(), ..Tracked::default() });
+            s.sessions.get_mut("p").unwrap().supervisor = Some("up".into());
+        });
+        h.agent_tool("p", "report", &json!({"kind": kind, "text": "Which key?"})).unwrap();
+        NOTIFIED.with(|n| n.borrow_mut().clear());
+        old_message(&h);
+        if line {
+            h.update(|s| s.sessions.get_mut("p").unwrap().draft = true);
+        } else {
+            lock(&h.shown).insert("p".into(), claude_idle_screen().replace("\u{276f}\n", ""));
+        }
+        (dir, runner, h)
+    }
+
+    #[cfg(unix)]
+    fn old_message(h: &Harness) {
+        h.update(|s| {
+            s.post(Message { to: "p".into(), text: "hello".into(), ..Message::default() });
+            s.messages.values_mut().filter(|m| m.to == "p").for_each(|m| m.created = 1);
+        });
+    }
+
+    /// The service's timer, long after the last key and the first look for the
+    /// box. Returns how often the operator and the supervisor were told so far,
+    /// and what the session shows: its mark's report, and the stuck work
+    #[cfg(unix)]
+    fn stuck_tick(h: &Harness) -> (usize, usize, Option<String>, Option<String>) {
+        h.update(|s| s.sessions.get_mut("p").unwrap().typed = 1);
+        for _ in 0..2 {
+            h.nudge("p");
+            if let Some(seen) = lock(&h.box_missing).get_mut("p") {
+                seen.since -= 20_000;
+            }
+        }
+        h.tell_held();
+        let heard = lock(&h.store).messages.values().filter(|m| m.to == "up" && (m.text.contains("Something waits for your executor") || m.text.contains("takes no message"))).count();
+        let mark = h.session("p").unwrap()["harness"]["attention"].clone();
+        let report = mark["report"].as_str().map(str::to_owned);
+        let stuck = if report.is_some() { &mark["waitingWork"] } else { &mark["text"] };
+        // Not the banners of the reports themselves
+        let told = NOTIFIED.with(|n| n.borrow().iter().filter(|text| [HELD_MARK, NO_COMPOSER_TASK].contains(&text.as_str())).count());
+        (told, heard, report, stuck.as_str().map(str::to_owned))
+    }
+
+    /// One stuck wait is told once, whatever becomes of the session's report,
+    /// and has a mark of its own once that is gone. A later wait is told again
+    #[cfg(unix)]
+    #[test]
+    fn a_stuck_wait_is_told_once_whatever_becomes_of_the_report() {
+        for (kind, line) in [("done", true), ("needs_human", true), ("done", false), ("needs_human", false)] {
+            let (dir, runner, h) = stuck_rig(kind, line);
+            let what = format!("{kind}, line {line}");
+            let text = Some(if line { HELD_MARK } else { NO_COMPOSER_TASK }.to_string());
+            let behind = |n: usize| (n, n, Some(kind.to_string()), text.clone());
+            assert_eq!(stuck_tick(&h), behind(1), "{what}");
+            // Replaced
+            h.agent_tool("p", "report", &json!({"kind": kind, "text": "Which host?"})).unwrap();
+            assert_eq!(stuck_tick(&h), behind(1), "{what}: a newer report");
+            // Seen, or its need closed
+            if kind == "done" {
+                h.control(&json!({"op": "ack", "id": "p"})).unwrap();
+            } else {
+                h.update(|s| {
+                    let report = s.open_report("p").unwrap().id.clone();
+                    s.answered_reports("p", &[report]);
+                });
+            }
+            assert!(lock(&h.store).sessions["p"].attention.is_none(), "{what}");
+            for _ in 0..2 {
+                assert_eq!(stuck_tick(&h), (1, 1, None, text.clone()), "{what}: the report is gone");
+            }
+            // The wait ends, and another begins
+            h.update(|s| {
+                s.take_unread("p");
+                let t = s.sessions.get_mut("p").unwrap();
+                clear_draft(t, 1);
+                t.attention = None;
+            });
+            assert_eq!(stuck_tick(&h), (1, 1, None, None), "{what}: nothing waits");
+            old_message(&h);
+            h.update(|s| s.sessions.get_mut("p").unwrap().draft = line);
+            assert_eq!(stuck_tick(&h), (2, 2, None, text.clone()), "{what}: a new wait");
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The agent's own turn takes the text off its report, as it takes the
+    /// mark without one. The line is still told once; an unseen box is a new wait
+    #[cfg(unix)]
+    #[test]
+    fn a_turn_of_its_own_ends_the_wait_behind_a_report() {
+        for (line, after) in [(true, 1), (false, 2)] {
+            let (dir, runner, h) = stuck_rig("needs_human", line);
+            let told = stuck_tick(&h);
+            assert_eq!((told.0, told.1), (1, 1), "{line}");
+            h.hook("p", "PostToolUse", &json!({"session_id": PROMPTED, "tool_name": "Read"}));
+            let turn = stuck_tick(&h);
+            assert_eq!(turn, (1, 1, Some("needs_human".into()), None), "{line}: the report stays, the text goes");
+            h.hook("p", "Stop", &json!({"session_id": PROMPTED}));
+            assert_eq!(stuck_tick(&h), (after, after, told.2, told.3), "{line}");
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Lines typed and deleted end no wait for a box that is not seen, and one
+    /// line is told once, however many messages it holds one after the other
+    #[cfg(unix)]
+    #[test]
+    fn lines_and_messages_that_come_and_go_are_told_once() {
+        for kind in ["done", "needs_human"] {
+            let (dir, runner, h) = stuck_rig(kind, false);
+            let first = stuck_tick(&h);
+            assert_eq!(first, (1, 1, Some(kind.into()), Some(NO_COMPOSER_TASK.into())));
+            for _ in 0..3 {
+                for draft in [true, false] {
+                    h.control(&json!({"op": "operator_draft", "id": "p", "draft": draft})).unwrap();
+                    assert_eq!(stuck_tick(&h), first, "{kind}, draft {draft}");
+                }
+            }
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+            let (dir, runner, h) = stuck_rig(kind, true);
+            for n in 1..=3 {
+                assert_eq!(stuck_tick(&h), (1, 1, Some(kind.into()), Some(HELD_MARK.into())), "{kind}, message {n}");
+                h.update(|s| s.take_unread("p"));
+                assert_eq!(stuck_tick(&h), (1, 1, Some(kind.into()), None), "{kind}, message {n} read");
+                old_message(&h);
+            }
+            // Sent with the next line begun: that one is another line
+            h.control(&json!({"op": "operator_input", "id": "p", "draft": true})).unwrap();
+            assert_eq!(stuck_tick(&h), (2, 2, None, Some(HELD_MARK.into())), "{kind}");
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Both are told the reason of the caller, and the supervisor which report stands
+    #[cfg(unix)]
+    #[test]
+    fn a_wait_behind_a_report_is_told_with_its_reason() {
+        for (kind, report) in [("done", "reported done"), ("needs_human", "has an open report for the operator")] {
+            for (text, why) in [(UNPROVEN_TASK, "the conversation in its terminal is its own"), (NO_BOX_TASK, "at the agent's prompt"), (NO_COMPOSER_TASK, "input box ready")] {
+                let (dir, runner, h) = stuck_rig(kind, false);
+                h.raise_own_mark("p", text);
+                assert_eq!(NOTIFIED.with(|n| n.borrow().clone()), [text], "{kind}");
+                let told: Vec<String> = lock(&h.store).messages.values().filter(|m| m.to == "up" && m.text.contains("Something waits")).map(|m| m.text.clone()).collect();
+                assert!(told.len() == 1 && told[0].contains(report) && told[0].contains(why), "{kind}, {why}: {told:?}");
+                drop(h);
+                drop(runner);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
     }
 
     /// MCR-539 review 2, P2: the Enter that `terminal_write` documents, in
@@ -28255,22 +28443,15 @@ Esc to cancel";
                 t.attention = Some(report_mark(kind, "Which key?", 1));
             });
             assert_eq!(told(later), ["notice"], "{kind}");
-            assert_eq!(tracked("notice").attention, Some(Attention { waiting_work: Some(HELD_MARK.into()), ..report_mark(kind, "Which key?", 1) }));
+            let shown = || (tracked("notice").attention, tracked("notice").waiting_work);
+            assert_eq!(shown(), (Some(report_mark(kind, "Which key?", 1)), Some(HELD_MARK.into())));
             assert!(told(later + HELD_TELL_MS).is_empty(), "{kind}");
-            // A newer report says it too, without another word to the operator
-            harness.agent_tool("notice", "report", &json!({"kind": kind, "text": "Which host?"})).unwrap();
-            assert_eq!(tracked("notice").attention.unwrap().waiting_work.as_deref(), Some(HELD_MARK), "{kind}");
-            assert!(told(later + 2 * HELD_TELL_MS).is_empty(), "{kind}");
-            // With the report gone the line still holds the message, and gets its own mark
+            // With the report gone the line still holds the message: its own mark comes, without another word
             harness.update(|s| s.sessions.get_mut("notice").unwrap().attention = None);
-            assert_eq!(told(later), ["notice"], "{kind}");
+            assert!(told(later).is_empty(), "{kind}");
             assert_eq!(tracked("notice").attention.unwrap().text, HELD_MARK, "{kind}");
-            harness.update(|s| {
-                let t = s.sessions.get_mut("notice").unwrap();
-                t.attention = Some(Attention { waiting_work: Some(HELD_MARK.into()), ..report_mark(kind, "Which key?", 1) });
-            });
             harness.update(|s| clear_draft(s.sessions.get_mut("notice").unwrap(), now_ms()));
-            assert_eq!(tracked("notice").attention, Some(report_mark(kind, "Which key?", 1)));
+            assert_eq!(shown(), (None, None), "{kind}");
         }
         harness.update(|s| s.sessions.get_mut("notice").unwrap().attention = None);
 
@@ -36419,7 +36600,8 @@ Esc to cancel";
             assert_eq!(NOTIFIED.with(|n| n.borrow().len()), 1, "{notice}: once");
             let told: Vec<String> = lock(&h.store).messages.values().filter(|m| m.to == "up").map(|m| m.text.clone()).collect();
             assert_eq!(told.len(), 1, "{notice}: {told:?}");
-            assert!(told[0].contains("could not see its input box") && !told[0].contains("waits for the operator at a prompt"), "{notice}: {}", told[0]);
+            let why = if notice { "could not see that the conversation in its terminal is its own" } else { "could not see its terminal at the agent's prompt" };
+            assert!(told[0].contains(why) && !told[0].contains("waits for the operator at a prompt"), "{notice}: {}", told[0]);
             // A key there is a line in both
             assert_eq!(word(&h, "operator_draft", true, Some(true)), (true, false), "{notice}");
             over(dir, runner, h);
