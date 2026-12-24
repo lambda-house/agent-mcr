@@ -2580,11 +2580,9 @@ fn path_outside(text: &str, folder: &str) -> Option<String> {
             continue;
         }
         let rest = &text[at..];
-        // The folder itself may have a space in its name, where a word ends
-        if rest.get(..folder.len()).is_some_and(|r| r.eq_ignore_ascii_case(folder)) && !rest[folder.len()..].starts_with(|c: char| c.is_alphanumeric() || "-_.".contains(c)) && !rest[folder.len()..].contains("..") {
-            continue;
-        }
-        let end = rest.find(|c: char| c.is_whitespace() || c.is_control() || "\"'`()[]{}<>|;,:*?$^\\+!\u{201d}\u{2019}\u{2026}".contains(c)).unwrap_or(rest.len());
+        // The folder itself may have a space in its name, where a word ends: the path's end is looked for behind it
+        let from = if rest.get(..folder.len()).is_some_and(|r| r.eq_ignore_ascii_case(folder)) { folder.len() } else { 0 };
+        let end = rest[from..].find(|c: char| c.is_whitespace() || c.is_control() || "\"'`()[]{}<>|;,:*?$^\\+!\u{201d}\u{2019}\u{2026}".contains(c)).map_or(rest.len(), |end| from + end);
         let (path, after) = rest.split_at(end);
         // Cut off by a pattern or a placeholder: not a path as it stands
         let mut after = after.chars();
@@ -25160,6 +25158,19 @@ Esc to cancel";
         assert_eq!(path_outside("/Users/ann/a/b", "C:\\work"), None);
         assert_eq!(path_outside("/Users/ann/a/b", ""), None);
         assert_eq!(path_outside("cd '/Users/ann/My Work/app/x' or /Users/ann/My\\ Work/app/y", "/Users/ann/My Work/app"), None);
+        // The folder has a space: its end and a `..` are looked for in the path alone
+        for (text, want) in [
+            ("Work in /Users/ann/My Work/app.", None),
+            ("Work in /Users/ann/My Work/app. Then stop.", None),
+            ("Fix /Users/ann/My Work/app/src/a.rs, then review git diff main..HEAD", None),
+            ("Fix /Users/ann/My Work/app/src/../b.rs", None),
+            ("Read /Users/ann/My Work/app/../other", Some("/Users/ann/My Work/app/../other")),
+            ("Read /Users/ann/My Work/app/../other/a.rs, then git diff main..HEAD", Some("/Users/ann/My Work/app/../other/a.rs")),
+            ("Read /Users/ann/My Work/app-more/x", Some("/Users/ann/My Work/app-more/x")),
+            ("Read /Users/ann/My Work/app.old/x", Some("/Users/ann/My Work/app.old/x")),
+        ] {
+            assert_eq!(path_outside(text, "/Users/ann/My Work/app").as_deref(), want, "{text}");
+        }
         assert_eq!(path_outside("/tmp/mcr/one/x", "/private/tmp/mcr/one"), None);
         assert_eq!(path_outside("/home/ann/other/x", "/home/ann/app").as_deref(), Some("/home/ann/other/x"));
     }
