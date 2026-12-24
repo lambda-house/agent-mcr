@@ -24599,9 +24599,7 @@ Esc to cancel";
     #[cfg(unix)]
     #[test]
     fn the_note_promises_what_the_harness_then_tells() {
-        let send = |h: &Harness| h.agent_tool("up", "send_message", &json!({"to": "p", "text": "hello"})).unwrap();
-        let assign = |h: &Harness| h.agent_tool("up", "task_assign", &json!({"session": "p", "text": "Next"})).unwrap();
-        let calls: [(&str, &dyn Fn(&Harness) -> Value); 2] = [("send_message", &send), ("task_assign", &assign)];
+        let calls = [("send_message", json!({"to": "p", "text": "hello"})), ("task_assign", json!({"session": "p", "text": "Next"}))];
         let cases = [
             ("claude", true, "nothing", Blocked::Told), ("claude", true, "report", Blocked::Told), ("claude", true, "late wait", Blocked::Untold),
             ("claude", true, "foreign", Blocked::Untold), ("claude", true, "starting", Blocked::Untold), ("claude", false, "nothing", Blocked::Told),
@@ -24609,7 +24607,7 @@ Esc to cancel";
             ("codex", true, "notification", Blocked::Untold),
         ];
         for (profile, line, stands, promised) in cases {
-            for (tool, call) in calls {
+            for (tool, args) in &calls {
                 let what = format!("{tool}, {profile}, line {line}, {stands}");
                 let (dir, runner, h) = led_rig(profile, line);
                 if !line {
@@ -24625,7 +24623,7 @@ Esc to cancel";
                     _ => {}
                 }
                 NOTIFIED.with(|n| n.borrow_mut().clear());
-                let out = call(&h);
+                let out = h.agent_tool("up", tool, args).unwrap();
                 assert_eq!(out["blocked"], "input_box", "{what}: {out}");
                 assert!(out["note"].as_str().unwrap().contains(promised.note()), "{what}: {out}");
                 the_wait_lasts(&h);
