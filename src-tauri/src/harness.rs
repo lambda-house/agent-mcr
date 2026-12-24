@@ -23908,6 +23908,7 @@ Esc to cancel";
                 assert_eq!(stuck_tick(&h), (1, 1, Some(kind.into()), None), "{kind}, message {n} read");
                 old_message(&h);
             }
+            assert_eq!(stuck_tick(&h), (1, 1, Some(kind.into()), Some(HELD_MARK.into())), "{kind}");
             // Sent with the next line begun: that one is another line
             h.control(&json!({"op": "operator_input", "id": "p", "draft": true})).unwrap();
             assert_eq!(stuck_tick(&h), (2, 2, None, Some(HELD_MARK.into())), "{kind}");
