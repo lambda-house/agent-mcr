@@ -139,7 +139,7 @@ Items 2 to 5 are built (step A). Item 1 comes with `willAsk` (step C).
 
 **Harness** (built, MCR-702):
 
-- An executor that is idle, has no open task, and whose last task or `done` report its lead has read for 30 minutes gets the mark **Can be ended** in `overview` and on its card. One notice per hand-in waits in its lead's inbox for the next read, as a status report does: the lead is not woken for it. A turn since the reading starts the 30 minutes again. "Read" is what the harness knows: the lead got the text from `read_inbox` or `listen`, or, for a task's result, from `task_wait`, `task_status`, `session_status` or `session_result`. A Unit's sessions get no mark, because the Unit closes them.
+- An executor that is idle, has no open task, and whose last task or `done` report its lead has read for 30 minutes gets the mark **Can be ended** in `overview` and on its card. One notice per hand-in waits in its lead's inbox for the next read, as a status report does: the lead is not woken for it. A turn since the reading starts the 30 minutes again. "Read" is what the harness knows: the lead got the text from `read_inbox` or `listen`, or, for a task's result, from `task_wait`, `task_status`, `session_status` or `session_result`. On the root Supervisor's channel `task_wait` does not count, because nobody says there that the client gave up on the call. A Unit's sessions get no mark, because the Unit closes them.
 - `report` with `done` from a lead returns its open executors as a hint. It isn't refused.
 - Nothing is ended automatically. Rejected: a time limit that ends sessions. An idle executor may hold the only copy of its work, or wait for a build.
 

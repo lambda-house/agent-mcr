@@ -13466,8 +13466,11 @@ impl Harness {
                     return self.cockpit_tool(me, name, &args);
                 }
                 let out = self.tool_at(name, &args, &under)?;
-                if let Caller::Session { id, .. } = &who {
-                    self.answered_hand_in(id, name, &out);
+                // Not a wait: nobody says on this channel that the client gave up on one (`agent` hears it)
+                if name != "task_wait" {
+                    if let Caller::Session { id, .. } = &who {
+                        self.answered_hand_in(id, name, &out);
+                    }
                 }
                 Ok(if name == "session_resumable" && !summaries_for(&who) { without_summaries(out) } else { out })
             };
@@ -25121,6 +25124,48 @@ Esc to cancel";
         h.sessions().unwrap();
         assert!(!lock(&asked).is_empty());
         *lock(&h.folder_probe) = None;
+        hint_rig_ends(dir, runner, h);
+    }
+
+    /// MCR-702 review: on the Supervisor's own channel nobody says that a
+    /// client gave up on a call, so a `task_wait` there reads no hand-in; the
+    /// tools that answer at once do
+    #[cfg(unix)]
+    #[test]
+    fn a_wait_on_the_supervisors_channel_reads_no_hand_in() {
+        let (dir, runner, h) = hint_rig();
+        {
+            // The caller is found by this process: the first row with it is the Supervisor
+            let mut rows = runner.spawned.lock().unwrap();
+            rows.reverse();
+            assert_eq!(rows[0]["id"], "up");
+            rows[0]["meta"]["role"] = json!("supervisor");
+        }
+        runner.pid.store(std::process::id() as usize, Ordering::SeqCst);
+        // What the channel answers to these lines, each request in its turn
+        let over = |lines: String| -> Vec<Value> {
+            let (mut client, service) = Stream::pair().unwrap();
+            std::thread::scope(|scope| {
+                let served = scope.spawn(|| h.handle(service, now_ms()));
+                write!(client, "{}\n{}{lines}", json!({"op": "supervise"}), mcp_open()).unwrap();
+                client.shutdown(std::net::Shutdown::Write).unwrap();
+                let answers = BufReader::new(client).lines().map(|l| serde_json::from_str(&l.unwrap()).unwrap()).collect();
+                served.join().unwrap().unwrap();
+                answers
+            })
+        };
+        hands_in(&h, "t1");
+        let wait = mcp_call(2, "task_wait", json!({"task": "t1", "timeout_seconds": 1}));
+        for lines in [format!("{wait}{}", mcp_cancel(json!(2))), wait] {
+            let answers = over(lines);
+            assert!(answers.last().unwrap().to_string().contains("Result of t1"), "{answers:?}");
+            assert!(!was_read(&h));
+        }
+        for (n, (tool, args)) in [("task_status", json!({"task": "t2"})), ("session_status", json!({"session": "p"})), ("session_result", json!({"session": "p"}))].into_iter().enumerate() {
+            hands_in(&h, &format!("t{}", n + 2));
+            let answers = over(mcp_call(2, tool, args));
+            assert!(was_read(&h), "{tool}: {answers:?}");
+        }
         hint_rig_ends(dir, runner, h);
     }
 
