@@ -2537,6 +2537,89 @@ pub fn folder_relation(mine: &str, theirs: &str) -> Option<&'static str> {
     }
 }
 
+/// The parts of an absolute Unix path, with `.` and `..` worked out on the
+/// text and macOS's `/private` left off `/private/tmp`, `/private/var` and
+/// `/private/etc`, which are the same folders as without it.
+fn unix_parts(path: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => drop(parts.pop()),
+            part => parts.push(part),
+        }
+    }
+    if parts.first() == Some(&"private") && parts.get(1).is_some_and(|p| ["tmp", "var", "etc"].contains(p)) {
+        parts.remove(0);
+    }
+    parts
+}
+
+/// The first absolute path a task's text names outside the folder of the
+/// session it is for and outside the temporary folders (MCR-702). By the text
+/// alone: no file system is asked. A missed path is better than a false one,
+/// so only what can hardly be anything else counts: below `/Users`, a Linux
+/// `/home` for a session that is in one itself, `/Volumes`, `/mnt`, `/etc` or
+/// `/var`. An address, an API route, a slash command, a pattern, a `~` path,
+/// a tool's own path (`/usr`, `/opt`) and any Windows path are none.
+fn path_outside(text: &str, folder: &str) -> Option<String> {
+    if !folder.starts_with('/') {
+        return None;
+    }
+    let same = |a: &[&str], b: &[&str]| a.len() >= b.len() && a.iter().zip(b).all(|(a, b)| a.eq_ignore_ascii_case(b));
+    let home = unix_parts(folder);
+    let temp = std::env::var("TMPDIR").unwrap_or_default();
+    let temp = unix_parts(&temp);
+    // A space a shell would need escaped is part of the name
+    let text = text.replace("\\ ", " ");
+    let mut before = None;
+    for (at, c) in text.char_indices() {
+        let starts = c == '/' && before.is_none_or(|b: char| b.is_whitespace() || "\"'`([{<=\u{201c}\u{2018}".contains(b));
+        before = Some(c);
+        if !starts {
+            continue;
+        }
+        let rest = &text[at..];
+        // The folder itself may have a space in its name, where a word ends
+        if rest.get(..folder.len()).is_some_and(|r| r.eq_ignore_ascii_case(folder)) && !rest[folder.len()..].starts_with(|c: char| c.is_alphanumeric() || "-_.".contains(c)) && !rest[folder.len()..].contains("..") {
+            continue;
+        }
+        let end = rest.find(|c: char| c.is_whitespace() || c.is_control() || "\"'`()[]{}<>|;,:*?$^\\+!\u{201d}\u{2019}\u{2026}".contains(c)).unwrap_or(rest.len());
+        let (path, after) = rest.split_at(end);
+        // Cut off by a pattern or a placeholder: not a path as it stands
+        let mut after = after.chars();
+        let cut = after.next();
+        if cut.is_some_and(|c| "*[{<$^\\+|(\u{2026}".contains(c)) || cut == Some('?') && after.next().is_some_and(|c| !c.is_whitespace()) {
+            continue;
+        }
+        let path = path.trim_end_matches('.');
+        if path.starts_with("//") || path.contains("/...") {
+            continue;
+        }
+        let parts = unix_parts(path);
+        let named = match parts.first().copied() {
+            // An API may have `/Users/<id>/…` too: another person's folder is no place for a task
+            Some("Users") => parts.len() > 2 && (home.first() != Some(&"Users") || parts[1] == "Shared" || home.get(1).is_some_and(|me| me.eq_ignore_ascii_case(parts[1]))),
+            Some("home") => parts.len() > 2 && home.first() == Some(&"home"),
+            Some("Volumes" | "mnt" | "etc" | "var") => parts.len() > 1,
+            _ => false,
+        };
+        let temporary = same(&parts, &["var", "folders"]) || same(&parts, &["var", "tmp"]) || !temp.is_empty() && same(&parts, &temp);
+        if named && !temporary && !same(&parts, &home) {
+            return Some(path.to_string());
+        }
+    }
+    None
+}
+
+/// What the caller of a task is told of such a path. It wrote the path
+/// itself; nothing of this is kept.
+fn outside_warning(text: &str, folder: &str) -> Option<Value> {
+    path_outside(text, folder).map(|path| {
+        json!(format!("The task was given. Its text names {path}, which is outside the session's folder ({folder}). Work there can stop at a permission prompt that only the operator answers. If the session is to work there, give the task to one started in that folder; if you named it as background, there is nothing to do."))
+    })
+}
+
 const MAX_REPORTS: usize = 500;
 const MAX_REPORTS_SENT: usize = 6;
 /// Status reports kept per session: the one in Reports and its history for `reports_list`.
@@ -10867,6 +10950,9 @@ impl Harness {
         if !lowered.is_empty() {
             out["lowered"] = json!(lowered);
         }
+        if let Some(warning) = args["task"].as_str().and_then(|task| outside_warning(task, created["cwd"].as_str().unwrap_or(""))) {
+            out["warning"] = warning;
+        }
         out["note"] = json!("Started as your executor; the operator sees it in the session list under yours. Follow its first task with task_wait, or end your turn: you are told in your inbox when the task ends. You cannot answer its permission prompts.");
         Ok(out)
     }
@@ -11647,7 +11733,8 @@ impl Harness {
     /// record is waited for (`recorded`), then checked again from its record:
     /// the same checks as for one that had it all along (MCR-465).
     fn assign_checked(&self, session: &str, text: &str, by: &str, declared: crate::refs::Declared) -> Result<Value, String> {
-        Self::may_take_task(&self.session(session)?)?;
+        let row = self.session(session)?;
+        Self::may_take_task(&row)?;
         plain_prompt(text)?;
         if !lock(&self.store).sessions.get(session).is_some_and(registered) {
             self.recorded(session)?;
@@ -11657,6 +11744,9 @@ impl Harness {
         let mut out = json!(task);
         if let Some(blocked) = blocked {
             (out["blocked"], out["note"]) = (BLOCKED_BOX.into(), format!("Queued. {}", blocked.note()).into());
+        }
+        if let Some(warning) = outside_warning(text, row["cwd"].as_str().unwrap_or("")) {
+            out["warning"] = warning;
         }
         Ok(out)
     }
@@ -25027,6 +25117,63 @@ Esc to cancel";
         hint_rig_ends(dir, runner, h);
     }
 
+    /// MCR-702: which paths in a task are outside the session's folder, by the text alone
+    #[test]
+    fn a_path_outside_is_told_from_what_only_looks_like_one() {
+        let folder = "/Users/ann/work/app/wt/one";
+        for (text, want) in [
+            ("Read /Users/ann/work/app/docs/PLAN.md first", "/Users/ann/work/app/docs/PLAN.md"),
+            ("See `/Users/ann/work/app/a.rs:12`.", "/Users/ann/work/app/a.rs"),
+            ("in (/Volumes/data/set) now", "/Volumes/data/set"),
+            ("/Users/ann/work/app/wt/one/../two/x", "/Users/ann/work/app/wt/one/../two/x"),
+            ("/Users/ann/work/app/wt/one-more/x", "/Users/ann/work/app/wt/one-more/x"),
+            ("out=/etc/hosts.", "/etc/hosts"),
+            ("Go to /Users/Shared/x/y?", "/Users/Shared/x/y"),
+        ] {
+            assert_eq!(path_outside(text, folder).as_deref(), Some(want), "{text}");
+        }
+        for text in [
+            "https://example.com/Users/ann/x and http://h/etc/passwd",
+            "file:///Users/ann/other/x",
+            "/review then /code-review ultra, or /etc",
+            "POST /v1/messages and GET /home/dashboard/items, /users/12/orders, /Users/12/orders/3",
+            "/Users/{id}/orders/3 and /Users/ann/*/x and /Users/ann/<name>/x and /Users/ann/$X/y",
+            r"^/Users/ann/[^/]+/x$ or /Users/ann/x\.rs|b or s/Users/ann/y/ or /\/etc\/hosts/",
+            "~/work/other/x and $HOME/Users/ann/x",
+            r"C:\Users\ann\x, C:/Users/ann/x/y and \\server\Users\ann\x",
+            "/Users/ann/work/app/wt/one/src/a.rs, /users/ANN/work/app/wt/one/b and '/Users/ann/work/app/wt/one'",
+            "/Users/ann/work/app/wt/one/src/../b",
+            "/tmp/a/b /private/tmp/a/b /var/folders/x/y/T/z /private/var/folders/x/y /var/tmp/x",
+            "/usr/bin/env /opt/homebrew/bin/x /dev/null /bin/sh /System/Library/x",
+            "and/or, a/b/c, 1/2, // comment, /Users/ann/... and so on",
+            "",
+        ] {
+            assert_eq!(path_outside(text, folder), None, "{text}");
+        }
+        assert_eq!(path_outside("/Users/ann/a/b", "C:\\work"), None);
+        assert_eq!(path_outside("/Users/ann/a/b", ""), None);
+        assert_eq!(path_outside("cd '/Users/ann/My Work/app/x' or /Users/ann/My\\ Work/app/y", "/Users/ann/My Work/app"), None);
+        assert_eq!(path_outside("/tmp/mcr/one/x", "/private/tmp/mcr/one"), None);
+        assert_eq!(path_outside("/home/ann/other/x", "/home/ann/app").as_deref(), Some("/home/ann/other/x"));
+    }
+
+    /// MCR-702: the warning comes with the task given, to an agent and to the
+    /// Supervisor, and is kept nowhere
+    #[cfg(unix)]
+    #[test]
+    fn a_task_that_names_a_path_outside_is_given_with_a_warning() {
+        let (dir, runner, h) = hint_rig();
+        let text = "Compare with /Volumes/other/repo/a.rs";
+        for out in [h.agent_tool("up", "task_assign", &json!({"session": "p", "text": text})).unwrap(), h.tool("task_assign", &json!({"session": "p", "text": text})).unwrap()] {
+            assert!(out["warning"].as_str().unwrap().contains("/Volumes/other/repo/a.rs"), "{out}");
+        }
+        assert_eq!(lock(&h.store).tasks.len(), 2, "given all the same");
+        assert!(!serde_json::to_string(&*lock(&h.store)).unwrap().contains("outside the session"));
+        let inside = format!("Read {}/a.rs", dir.display());
+        assert!(h.agent_tool("up", "task_assign", &json!({"session": "p", "text": inside})).unwrap().get("warning").is_none());
+        hint_rig_ends(dir, runner, h);
+    }
+
     /// MCR-700: what `call` answers for `p` with a free box, with an unsent
     /// line in it, with no box on its screen, with a screen nobody can read,
     /// and with a key a moment ago. Only the second and the third are a block
@@ -37291,6 +37438,28 @@ Esc to cancel";
             h.launch_os = Some("linux");
             self.h = h;
         }
+    }
+
+    /// MCR-702: a start with a first task warns of a path as `task_assign`
+    /// does, and a restarted session keeps its hand-in under its new id
+    #[test]
+    #[cfg(unix)]
+    fn an_executor_started_with_a_task_warns_and_its_hand_in_survives_a_restart() {
+        let t = UnderRoot::new("mcr-702-");
+        let lead = t.start("claude", json!({}));
+        let start = |task: Option<&str>| t.h.agent_tool(&lead, "executor_create", &json!({"profile": "claude", "task": task})).unwrap();
+        let out = start(Some("Look at /Volumes/other/repo/a.rs"));
+        assert!(out["warning"].as_str().unwrap().contains("/Volumes/other/repo/a.rs") && out["task"].is_string(), "{out}");
+        assert!(start(Some("Look at src/a.rs")).get("warning").is_none());
+        assert!(start(None).get("warning").is_none());
+        let id = out["id"].as_str().unwrap();
+        t.transcript(id);
+        let kept = HandIn { id: "t9".into(), read: 7, told: true };
+        t.h.update(|s| s.sessions.get_mut(id).unwrap().hand_in = Some(kept.clone()));
+        let new = t.restart(id);
+        assert_ne!(new, id);
+        assert_eq!(t.row(&new).hand_in, Some(kept));
+        t.stop();
     }
 
     /// MCR-585, 1, in the issue's steps: a parent that lost the right asks the
