@@ -74,7 +74,7 @@ At the end of the day, 17 of the 20 executors were still open. Fifteen of them h
 | `sandbox_plain` | The socket and cache profile was refused, with its fixed message |
 | `mcp_auth` | A server in the profile's `mcp` list is not signed in, where the agent can say so |
 
-The first `no_root` launch of a Supervisor raises one attention item: "Sessions in this folder will ask for each command. Add it as a root? Claude Code sessions below it then start in auto mode with their folders trusted, and Codex's own reviewer answers for eligible sessions." Its button opens a new setting. If decision 3 is yes, the operator confirms there and the app writes the file. No agent tool can.
+The first `no_root` launch of a Supervisor raises one attention item: "Sessions in this folder will ask for each command. Add it as a root? Claude Code sessions below it then start in auto mode with their folders trusted, and Codex's own reviewer answers for eligible sessions. On macOS, Codex sessions may also use Unix sockets in one folder, listen on network ports if the firewall is on when they start, and write to the shared build caches." Its button opens a new setting. If decision 3 is yes, the operator confirms there and the app writes the file. No agent tool can.
 
 ### 2. Show the mode a session is in now
 
@@ -143,14 +143,14 @@ Show prompts and minutes waited per session in Profile, and per round in All ses
 
 ### 10. A blocked input box is always told
 
-- Built (#209): when a message or task waits for a session whose input box isn't free, the operator is told once, also behind the session's own open report. The report stays the mark.
-- Built (#209): the session's row says under the report, in fixed words, that work waits. Still to build: the same line on the Spatial Grid card and in Attention, and the number and age of the messages.
-- Built (#209): the session's supervisor gets one inbox notice. Still to build: `blocked: input_box` in the answers of `ask`, `send_message` and `task_assign`. Today the first two say that the peer is told when it is idle, and `task_assign` returns the queued task.
+- Built (#209): when a message or task can't be typed into a session, the operator is told, also behind the session's own open report. That is so when an unsent line stands in the input box, or when the harness can't see a free input box or that the conversation is the session's own. The report stays the mark while it is open. One stuck wait is told once, whatever becomes of the report: if it outlives the report, its own mark follows without a second notification.
+- Built (#209): the session's row says under the report, in fixed words, that work waits. Still to build: the same line on the Spatial Grid card; in the "N need you" list, which already shows an unsent line behind a report, the other cases; and the number and age of the messages.
+- Built (#209): the session's supervisor gets one inbox notice per wait, with the reason. Still to build: `blocked: input_box` in the answers of `ask`, `send_message` and `task_assign`. Today the first two say that the peer is told when it is idle, and `task_assign` returns the queued task.
 - Nothing is typed over the text (MCR-85). A suggestion the agent drew itself is already known by its faint drawing and blocks nothing (MCR-539); any other text does, whoever typed it.
 
 ## What still asks
 
-Owner words, sign-ins, plan approval, a new repository's trust, anything the reviewer or classifier refuses, and every Codex implementer's escalation.
+Owner words, sign-ins, plan approval, a new repository's trust, anything the reviewer or classifier refuses, each `terminal_write` of the Supervisor, and every escalation of a Codex implementer or of another Codex session that isn't eligible for automatic review.
 
 ## Decisions for the owner
 
@@ -164,9 +164,9 @@ Owner words, sign-ins, plan approval, a new repository's trust, anything the rev
 
 | Step | Contents | Needs a decision |
 |---|---|---|
-| A | Guides (5, 6, 8, 9) and the rest of the blocked input box (10) | No |
+| A | Guides (5, 6, 8 without its first item, 9) and the rest of the blocked input box (10) | No |
 | B | Prompt ledger (7), `modeNow` (2), **Can be ended** and the `done` hint (9), the path warning (5), `replaces` and the grouping (6) | No |
-| C | `willAsk` and the root question (1) | 3 |
+| C | `willAsk`, the root question (1) and the first item of guide 8 | 3 |
 | D | Codex trust for a new repository (4) | 2 |
 | E | Validator review (3), after a security review | 1 |
 
