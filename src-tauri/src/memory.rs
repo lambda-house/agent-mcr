@@ -269,6 +269,16 @@ impl Fail {
             Fail::Rpc(e) => e["message"].as_str().unwrap_or("The memory service answered with an error").to_string(),
         }
     }
+    /// The same for a session that starts, or asks for its tools: without them
+    /// it gets none once the store can be read, since the bridge announces no
+    /// new list (MCR-203). `text` alone is right for a call: a session that can
+    /// make one has its tools
+    fn at_start(&self) -> String {
+        match self {
+            Fail::Vault(_) => format!("{} If this session has no memory tools now, it does not get them by itself: once the store can be read, the operator reconnects mcr-memory there (/mcp in Claude Code) or restarts the session.", self.text()),
+            _ => self.text(),
+        }
+    }
     fn kind(&self) -> &'static str {
         match self {
             Fail::Off => "off",
@@ -1109,7 +1119,8 @@ impl Link {
 
     /// `write` with `busy` in hand. After `most` rounds a thread writes on, so
     /// a burst of changes keeps no caller (its own copy was in the first
-    /// round); `busy` stays set and is that thread's to clear
+    /// round); `busy` stays set and is that thread's to clear. When no thread
+    /// starts, the caller writes on
     fn write_rounds(&self, need: Option<u64>, most: Option<u32>) -> bool {
         // Before the lock below, so a panic lets go of that first
         let mut writing = Writing { link: self, ended: false };
@@ -1143,12 +1154,17 @@ impl Link {
             self.wrote.notify_all();
             rounds += 1;
             if done && most.is_some_and(|most| rounds >= most) {
-                if let Some(link) = self.me.get().and_then(std::sync::Weak::upgrade) {
-                    let on = std::thread::Builder::new().name("memory-state".into()).spawn(move || link.write_rounds(None, None));
-                    // Without a thread `busy` is cleared here and the next change writes the latest
-                    writing.ended = on.is_ok();
+                let on = match self.me.get().and_then(std::sync::Weak::upgrade) {
+                    Some(link) if !self.tripped("thread") => std::thread::Builder::new().name("memory-state".into()).spawn(move || link.write_rounds(None, None)).is_ok(),
+                    _ => false,
+                };
+                if on {
+                    writing.ended = true;
+                    return done;
                 }
-                return done;
+                // Without a thread the caller writes on, and asks for one again after as many
+                // rounds: whoever left its change to this write waits for no other (MCR-732)
+                rounds = 0;
             }
         }
     }
@@ -1179,10 +1195,22 @@ impl Link {
         (heard, go)
     }
 
-    /// The next thread to come to the point `at` (`gate`) panics there
+    /// The next thread to come to the point `at` (`gate`) panics there; at
+    /// "thread" the writer's thread does not start (`write_rounds`)
     #[cfg(test)]
     fn trip(&self, at: &'static str) {
         *lock(&self.trips) = Some(at);
+    }
+
+    /// Whether a test set `trip` for this point, once; never outside tests
+    fn tripped(&self, at: &'static str) -> bool {
+        #[cfg(test)]
+        return lock(&self.trips).take_if(|trip| *trip == at).is_some();
+        #[cfg(not(test))]
+        {
+            let _ = at;
+            false
+        }
     }
 
     /// A point a test may hold a thread at (`hold`) or have it panic at
@@ -1190,8 +1218,7 @@ impl Link {
     fn gate(&self, at: &'static str) {
         #[cfg(test)]
         {
-            let trips = lock(&self.trips).take_if(|trip| *trip == at).is_some();
-            assert!(!trips, "a test's panic at {at}");
+            assert!(!self.tripped(at), "a test's panic at {at}");
             let held = lock(&self.gates).remove(at);
             if let Some((came, go)) = held {
                 let _ = came.send(());
@@ -2725,7 +2752,7 @@ impl Memory {
                                 Some(theirs) => (ours, Some(format!("\n\nFrom the memory service:\n{theirs}")), " Its own instructions are too long to pass on."),
                                 None => (ours, None, ""),
                             },
-                            Err(fail) => (ours, Some(format!(" It did not answer when this session started: {}", fail.text())), " It did not answer when this session started, and its answer is too long to pass on."),
+                            Err(fail) => (ours, Some(format!(" It did not answer when this session started: {}", fail.at_start())), " It did not answer when this session started, and its answer is too long to pass on."),
                         }
                     }
                 };
@@ -2750,7 +2777,7 @@ impl Memory {
                 Ok(_) => match self.noted(of, self.tool_list()) {
                     Ok(tools) => done(tools),
                     Err(Fail::Rpc(e)) => Some(json!({"jsonrpc": "2.0", "id": id, "error": e})),
-                    Err(fail) => error(-32000, &fail.text()),
+                    Err(fail) => error(-32000, &fail.at_start()),
                 },
             },
             "tools/call" => {
@@ -4332,6 +4359,30 @@ pub(crate) mod tests {
         assert!(rig.memory.status()["problem"].is_null());
     }
 
+    /// MCR-203: a session that starts while the vault is locked gets no tools,
+    /// and none by itself later. Its agent and `/mcp` are told what to do
+    #[test]
+    fn a_session_started_while_the_vault_is_locked_is_told_to_reconnect() {
+        let rig = Rig::signed_in();
+        let locked = Unavailable("the vault is locked");
+        rig.vault.refuse(Some(locked));
+        let late = restarted(&rig);
+        let hello = late.ask("initialize", json!({}));
+        let listed = late.ask("tools/list", json!({}));
+        for told in [&hello["result"]["instructions"], &listed["error"]["message"]] {
+            let told = told.as_str().unwrap();
+            assert!(told.contains(&Fail::Vault(locked).text()), "{told}");
+            assert!(told.contains("the operator reconnects mcr-memory there (/mcp in Claude Code) or restarts the session"), "{told}");
+        }
+        // A session that has its tools needs no reconnect: its calls work again, as its error says
+        assert_eq!(late.call("clock", json!({}))["result"]["content"][0]["text"], Fail::Vault(locked).text());
+        rig.vault.refuse(None);
+        assert_eq!(late.call("clock", json!({}))["result"]["isError"], false);
+        // What a reconnect gets once the vault is open
+        assert!(!late.ask("initialize", json!({}))["result"]["instructions"].as_str().unwrap().contains("reconnects"));
+        assert!(!late.ask("tools/list", json!({}))["result"]["tools"].as_array().unwrap().is_empty());
+    }
+
     /// MCR-257: a vault read that waits for macOS's question. The renewal
     /// beside the calls is started here and held in the vault, so the open
     /// read is there before the short call begins: the clock decides nothing.
@@ -5245,6 +5296,39 @@ pub(crate) mod tests {
         assert!(link.write(Some(last)));
         assert_eq!(file(&rig.dir)["since"], 99 + u64::from(WRITER_ROUNDS));
         writing.join().unwrap();
+    }
+
+    /// MCR-732: the thread that would write on does not start. The caller
+    /// writes on itself, so the last change needs no later one to reach the file
+    #[test]
+    fn a_change_is_written_by_the_caller_when_no_thread_starts() {
+        let rig = Arc::new(Rig::signed_in());
+        let link = &rig.memory.link;
+        link.trip("thread");
+        let (mut came, mut go) = link.hold("disk");
+        let writing = {
+            let rig = rig.clone();
+            std::thread::spawn(move || rig.memory.link.set(|s| s.since = 1))
+        };
+        for round in 0..WRITER_ROUNDS {
+            came.recv_timeout(HEARD).expect("the round never came");
+            link.soon(link.change(Of::sign_in(link.epoch()), |s| {
+                s.since = 100 + u64::from(round);
+                true
+            }));
+            // Only the rounds before the last are held again
+            if round + 1 < WRITER_ROUNDS {
+                let next = link.hold("disk");
+                let _ = go.send(());
+                (came, go) = next;
+            } else {
+                let _ = go.send(());
+            }
+        }
+        writing.join().unwrap();
+        assert!(!link.tripped("thread"), "no thread was asked for");
+        assert_eq!(file(&rig.dir)["since"], 99 + u64::from(WRITER_ROUNDS));
+        assert!(!lock(&link.writer).busy);
     }
 
     /// Review 19316 P2-7: the Work pane's read, answered while a renewal's

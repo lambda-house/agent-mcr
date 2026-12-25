@@ -201,6 +201,16 @@ fn cut(text: &str, max: usize) -> String {
     }
 }
 
+/// At most `max` bytes of `text`, cut before the character that does not fit,
+/// with an ellipsis where it was cut (MCR-433)
+fn cut_bytes(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let at = (0..=max).rev().find(|at| text.is_char_boundary(*at)).unwrap_or(0);
+    format!("{}…", &text[..at])
+}
+
 fn text(value: &Value, max: usize) -> Value {
     value.as_str().map(|t| json!(cut(t, max))).unwrap_or(Value::Null)
 }
@@ -445,6 +455,11 @@ fn asked(memory: &Memory, project: &str, until: Instant, sign_in: u64) -> Result
     // Why each open item is not ready, all of it or nothing: a row whose reason
     // were left out would show as ready
     let blocked = not_ready.iter().map(why_not_ready).collect::<Result<Vec<_>, String>>()?;
+    // The page keeps one entry for an item: of two, a reason would be left out (MCR-433)
+    let mut named = std::collections::HashSet::new();
+    if !blocked.iter().all(|b| named.insert(b["id"].as_str())) {
+        return Err(malformed("work_blocked", "two entries for one item"));
+    }
     let mut bytes: usize = blocked.iter().map(|b| b.to_string().len()).sum();
     if bytes > ANSWER_BYTES {
         return Err(malformed("work_blocked", "more than this version shows"));
@@ -521,7 +536,7 @@ pub fn item(memory: &Memory, req: &Value) -> Result<Value, String> {
     }
     // The row already shows the rest; the issue's "opening a row reads work_show
     // (body, comments, links)": the body, never the close reason
-    let item = json!({"id": raw["id"], "body": text(&raw["body"], BODY_MAX)});
+    let item = json!({"id": raw["id"], "body": raw["body"].as_str().map(|t| cut_bytes(t, BODY_MAX))});
     // The work graph writes both as lists: one that is not there is none; one
     // that is there and is no list, `null` included, is refused, never read as
     // empty (review 19220 P3)
@@ -557,7 +572,7 @@ pub fn item(memory: &Memory, req: &Value) -> Result<Value, String> {
         "waitingFor": ids(&shown["waitingFor"], TOOL)?,
         "links": links,
         // The latest ones; how many earlier ones are not shown
-        "comments": comments[earlier..].iter().map(|c| json!({"at": ms(&c["at"]), "by": text(&c["by"], 200), "text": text(&c["text"], COMMENT_MAX)})).collect::<Vec<_>>(),
+        "comments": comments[earlier..].iter().map(|c| json!({"at": ms(&c["at"]), "by": text(&c["by"], 200), "text": c["text"].as_str().map(|t| cut_bytes(t, COMMENT_MAX))})).collect::<Vec<_>>(),
         "commentsEarlier": earlier,
     }))
 }
@@ -876,10 +891,20 @@ mod tests {
         assert!(shown["comments"][0]["text"].as_str().unwrap().starts_with("comment 20 "));
         assert_eq!(shown["comments"][0]["text"].as_str().unwrap().chars().count(), COMMENT_MAX + 1);
         assert_eq!(shown["links"], json!([{"from": "w-12", "kind": "blocks", "to": "w-21"}]));
+        // The bounds are bytes, cut before the character that does not fit (MCR-433)
+        rig.answer("work_show", ok(json!({
+            "item": {"id": "w-12", "status": "open", "body": format!("x{}", "ü".repeat(BODY_MAX / 2))},
+            "comments": [{"text": "€".repeat(COMMENT_MAX / 3 + 1)}, {"text": "ü".repeat(COMMENT_MAX / 2)}],
+        })));
+        let wide = item(&rig.memory, &opened(&rig, "w-12")).unwrap();
+        assert_eq!(wide["item"]["body"], format!("x{}…", "ü".repeat(BODY_MAX / 2 - 1)));
+        assert_eq!(wide["comments"][0]["text"], format!("{}…", "€".repeat(COMMENT_MAX / 3)));
+        // Exactly at the bound: nothing is cut
+        assert_eq!(wide["comments"][1]["text"], "ü".repeat(COMMENT_MAX / 2));
         assert_eq!((shown["waitingFor"].clone(), shown["claim"].clone()), (json!(["w-32"]), Value::Null));
         // Not kept: a second open asks again
         item(&rig.memory, &opened(&rig, "w-12")).unwrap();
-        assert_eq!(rig.calls("work_show").len(), 2);
+        assert_eq!(rig.calls("work_show").len(), 3);
         // An answer for another item than the one opened
         assert!(item(&rig.memory, &opened(&rig, "w-13")).unwrap_err().contains("another item"));
         // An item memory does not know
@@ -920,6 +945,9 @@ mod tests {
         assert!(refused(json!({"item": open("w-1"), "waitingFor": many(|n| json!(format!("w-{n}")))})).contains("more than"));
         assert!(refused(json!({"item": open("w-1"), "gates": many(|n| json!({"id": format!("g-{n}"), "condition": {"type": "Timer"}}))})).contains("more than"));
         assert!(refused(json!({"item": open("w-1"), "failed": many(|n| json!(format!("g-{n}")))})).contains("more than"));
+        // Two entries for one item: which one says why it waits is not known (MCR-433)
+        rig.answer("work_blocked", ok(json!({"blocked": [{"item": open("w-1"), "waitingFor": ["w-2"]}, {"item": open("w-1"), "failed": ["g-1"]}]})));
+        assert!(read_now(&rig.memory, &json!({"project": "main"})).unwrap_err().contains("work_blocked with two entries for one item"));
         // At the bound, all of it is taken
         rig.answer("work_list", ok(json!({"items": [open("w-1")], "matched": 1, "omitted": 0})));
         rig.answer("work_blocked", ok(json!({"blocked": [{"item": open("w-1"), "failed": (0..LINKS_MAX).map(|n| format!("g-{n}")).collect::<Vec<_>>()}]})));

@@ -60,6 +60,9 @@ beforeEach(() => {
 });
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); links(); });
 
+// What the pane can tell: not that the account changed (MCR-466). A restart of the service drops the project too
+const DROPPED = 'The harness service was started again, or memory was connected again, since the project was chosen. The account may be another one, so the project is no longer read. Type it again to read it.';
+
 describe('Work pane', () => {
   it('shows the project by group, with who holds an item and what one waits for', async () => {
     await act(async () => root.render(<WorkPanel/>)); await flush();
@@ -228,7 +231,7 @@ describe('Work pane', () => {
     await act(async () => { await refreshWork(); }); await flush();
     expect(host.querySelector('[role="group"]')).toBeNull();
     expect(host.textContent).not.toContain('first account');
-    expect(host.textContent).toContain('sign-in changed');
+    expect(host.textContent).toContain(DROPPED);
   });
 
   it('shows nothing of an opened row read under another sign-in, and reads nothing more', async () => {
@@ -266,7 +269,7 @@ describe('Work pane', () => {
     const before = sent().length;
     await act(async () => rowOf('w-1').querySelector('button')!.click()); await flush();
     expect(host.textContent).not.toContain('Ready one');
-    expect(host.textContent).toContain('sign-in changed');
+    expect(host.textContent).toContain(DROPPED);
     // A's project is not listed under B, now or at the next look, and is not kept
     await act(async () => { await refreshWork(); }); await flush();
     expect(sent().length).toBe(before);
@@ -289,7 +292,7 @@ describe('Work pane', () => {
     await act(async () => { await refreshWork(); }); await flush();
     expect(harnessApi.work).toHaveBeenLastCalledWith('a-secret-plan', 'run-a:1');
     expect(host.textContent).not.toContain('Ready one');
-    expect(host.textContent).toContain('sign-in changed');
+    expect(host.textContent).toContain(DROPPED);
     const before = sent().length;
     await act(async () => { await refreshWork(); }); await flush();
     expect(sent().length).toBe(before);
@@ -352,7 +355,7 @@ describe('Work pane', () => {
     expect(harnessApi.work).toHaveBeenLastCalledWith('a-secret-plan', 'run-a:1');
     expect(vi.mocked(harnessApi.work).mock.calls.every(([, signIn]) => typeof signIn === 'string' && signIn !== '')).toBe(true);
     expect(host.textContent).not.toContain('Ready one');
-    expect(host.textContent).toContain('sign-in changed');
+    expect(host.textContent).toContain(DROPPED);
     expect(localStorage.getItem('hs-work-choice') ?? '').not.toContain('a-secret-plan');
   });
 
