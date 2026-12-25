@@ -778,17 +778,18 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
         : status.legacyService ? `The running harness service is from an earlier build and starts no unit with this one. ${LEGACY_SERVICE_HINT}`
           : agent && !lookingForAgents && !startable.some(p => p.id === agent) ? `${agentLabel(agent)} is not installed: the ${agentProgram(agent)} command was not found. Install it, then check the project again. No other agent is started in its place.`
             : '';
+  const rereadRuns = () => setUnit(open => open?.view === 'runs' ? { ...open, fresh: (open.fresh ?? 0) + 1 } : open);
   /** A unit's start, confirmed by the service with the lead's session: no plugin is told of it. `current` is false once Units was turned off meanwhile */
   const unitStarted = (session: string, current: boolean, pane: string) => {
     void refresh();
     loadResumable();
     if (!current) return;
     // Unit runs, opened meanwhile, stays open: it was asked for after the click. It reads the runs again, for this one
-    setUnit(open => open?.view === 'runs' ? { ...open, fresh: (open.fresh ?? 0) + 1 } : open);
+    rereadRuns();
     setLead({ session, pane });
   };
-  /** A start or a launch that failed with nothing left open to say so: said until it is dismissed, and the list is read for what it left */
-  const unitUnconfirmed = (message: string) => { setUnitFailures(all => all.includes(message) ? all : [...all, message]); void refresh(); loadResumable(); };
+  /** A start or a launch that failed with nothing left open to say so: said until it is dismissed, and the lists are read for what it left */
+  const unitUnconfirmed = (message: string) => { setUnitFailures(all => all.includes(message) ? all : [...all, message]); void refresh(); loadResumable(); rereadRuns(); };
   /**
    * One click starts the saved unit's lead in a folder, as a session starts (owner, 20 Dec 2026, MCR-676): no form,
    * no task, no opt-in and nothing asked, in any folder a session starts in. The lead says how the unit works and asks
@@ -2044,7 +2045,8 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
                     {/* The terminal attaches only while its body is on screen with some size (MCR-140) */}
                     <PaneBody watching={opened.includes(h.id) && active && visible} terminal={() => {
                       // Only the selected, focused pane takes the keyboard on mount, or a link's focus;
-                      // never from the "N need you" list while it is open
+                      // never from the "N need you" list, Unit runs or New agent while it is open. Known limit: a plugin that draws
+                      // New agent and never calls its onClose leaves it open here, and no pane takes the keyboard on mount (MCR-681)
                       const selectedPane = selected === h.id && focusedItem?.kind === 'session' && focusedItem.id === h.id;
                       return <LiveSession key={h.id} session={h} granted={sessionAccess} offered={conversationOn}
                         enableConversation={offerBeta ? async () => {

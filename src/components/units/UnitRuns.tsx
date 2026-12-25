@@ -13,7 +13,7 @@ export interface UnitRunsProps {
   run?: string;
   /** The base a start in this folder takes now and the bases it has local runs from, latest first ('' is none: the folder itself). Each has its own runs, and one is shown at a time */
   bases?: string[];
-  /** Counts the starts confirmed elsewhere while this is open: each one has the runs read again */
+  /** Counts the starts confirmed or failed elsewhere while this is open: each one has a shown list read again */
   fresh?: number;
   /**
    * The service's own words for why it said nothing about this folder, as for a history it cannot read. No base is
@@ -37,6 +37,7 @@ export interface UnitRunsProps {
 interface Group { runId: string; runs: Run[]; delivery?: Delivery }
 const seat = (member: string) => member === 'supervisor' ? 'lead' : member;
 const LAUNCHES: Action[] = ['engineer', 'validate', 'replaceLead', 'replaceValidator'];
+const unitChanged = (on: Binding) => on.local ? 'The saved unit changed. Check the project again.' : 'The saved unit changed. Check the project again: a changed charter needs a new approval.';
 /** A Local unit with no base, as a folder with no branch to start from gives it (MCR-676) */
 const NO_BASE = 'None: the members work in this folder itself';
 /** A folder the service said nothing about: "none" is not stated for a base nobody read */
@@ -67,6 +68,9 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
   const epoch = useRef(0);
   const sending = useRef(false);
   const mounted = useRef(true);
+  // The start elsewhere the list was last read for, and the read now under way for one
+  const seen = useRef(fresh);
+  const rereading = useRef<object | undefined>(undefined);
   const fixed = !!asked;
   // Until a repository, a mode or a base is given here, which is the person's own word for what to ask with
   const unknown = !!unread && !fixed && binding.local && binding.repository === given.repository && !binding.base;
@@ -79,6 +83,8 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
     if (sending.current || (!unit && action !== 'revoke' && action !== 'recover')) return;
     const revision = unit?.revision ?? '';
     sending.current = true;
+    // This action's answer is the later one: the read under way is dropped, and asked again once the action has ended
+    if (rereading.current) { rereading.current = undefined; seen.current = -1; }
     const at = epoch.current;
     const here = () => at === epoch.current;
     setPending(true); setNotice(''); setError('');
@@ -88,7 +94,7 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
       if (!here()) return;
       if (next.revision !== revision) {
         forget(); setSaved(undefined);
-        setNotice(on.local ? 'The saved unit changed. Check the project again.' : 'The saved unit changed. Check the project again: a changed charter needs a new approval.');
+        setNotice(unitChanged(on));
         return;
       }
       setStatus(undefined); setRecovery(undefined);
@@ -142,8 +148,33 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
     } else void check();
     return () => { mounted.current = false; epoch.current++; };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
-  // A lead started from Live while this is open is not in the list read before it. An action under way answers with it
-  useEffect(() => { if (fresh && !unknown) void check(); }, [fresh]); // eslint-disable-line react-hooks/exhaustive-deps
+  // The shown list again, for a start elsewhere. The person did not ask for it: it takes no button or notice away, and
+  // no failure they may not have read
+  const reread = async (unit: SavedUnit, digest: string) => {
+    const me = rereading.current = {};
+    const at = epoch.current;
+    const here = () => at === epoch.current && rereading.current === me;
+    try {
+      const next = await unitRuntime({ action: 'status', binding, revision: unit.revision, digest });
+      if (!here()) return;
+      if (next.revision !== unit.revision) {
+        setStatus(undefined); setSaved(undefined);
+        setNotice(unitChanged(binding));
+      } else if ('runs' in next) setStatus(next);
+    } catch (reason) {
+      if (!here()) return;
+      setStatus(undefined);
+      if (!error) setError(String(reason));
+    } finally { if (rereading.current === me) rereading.current = undefined; }
+  };
+  // A lead started from Live while this is open is not in the list read before it. An action under way may answer
+  // without it, or be cancelled: the list is read once it has ended. With no list shown nothing is asked: the binding
+  // may be half typed, or a failure is on show, and the next check reads the start too
+  useEffect(() => {
+    if (pending || seen.current === fresh) return;
+    seen.current = fresh;
+    if (status && saved) void reread(saved, status.digest);
+  }, [fresh, pending]); // eslint-disable-line react-hooks/exhaustive-deps
   const choose = async () => {
     if (sending.current) return;
     const repository = await pickDirectory().catch(() => null);
