@@ -1395,6 +1395,7 @@ You build one issue on a branch from main, in the worktree the harness gives you
 - Run the full local gate the repository names for the change, and say exactly what ran and what did not.
 - Commit; do not push unless your profile says so, and never to main; never merge. Those are the owner's words.
 - Leave a hand-in in the ticket (commit, gate, what was not verified) and ask for an independent validator.
+- In the hand-in, give one line per acceptance criterion: where it is met (file or behaviour), the test or command that shows it, and the result. List a criterion with no evidence as not verified.
 - Ask for a paid run or a shared machine's reservation as a need.
 - Done: the references (issue and commit), the gates that ran with their result, and what was not verified.
 "#,
@@ -1931,6 +1932,15 @@ mod tests {
             assert!(lead.contains(clause), "{clause}");
         }
         assert!(role_part("implementer").contains("never merge"));
+    }
+
+    /// MCR-711: a gate that ran does not say which acceptance criterion it shows
+    #[test]
+    fn the_implementers_hand_in_gives_evidence_per_criterion() {
+        let guide = role_part("implementer");
+        for clause in ["one line per acceptance criterion", "where it is met (file or behaviour)", "the test or command that shows it, and the result", "List a criterion with no evidence as not verified"] {
+            assert!(guide.contains(clause), "{clause}");
+        }
     }
 
     /// Model Claude Code's documented text match for one Bash command. A
