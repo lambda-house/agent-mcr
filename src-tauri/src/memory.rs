@@ -2526,8 +2526,13 @@ impl Memory {
     /// not be done is said: a vault that cannot be read gives nothing to revoke.
     /// All of it is answered within `DISCONNECT`, which the app waits for.
     pub fn disconnect(&self) -> Value {
+        self.disconnect_within(DISCONNECT, VAULT_SHARE)
+    }
+
+    /// `disconnect` with its times; a test that is not about them gives it more
+    fn disconnect_within(&self, all: Duration, vault: Duration) -> Value {
         let link = &self.link;
-        let until = Instant::now() + DISCONNECT;
+        let until = Instant::now() + all;
         // In one step with a sign-in or a renewal that is about to keep its tokens
         // (`keeping`): either it kept them and they are taken here, or it sees that
         // it was called off. Nothing here waits for a call that is under way: the
@@ -2547,7 +2552,7 @@ impl Memory {
             // One read and removal of all of them, in the vault's share of what is left
             // of the time: the wait for `keeping` counts, as a renewal or a sign-out may
             // have held it over a slow vault. Nothing is begun once no time is left
-            let share = until.saturating_duration_since(Instant::now()).min(VAULT_SHARE);
+            let share = until.saturating_duration_since(Instant::now()).min(vault);
             // Both sets of names (MCR-246), this build's first: one `take`, so all of it
             // shares the one deadline (on Linux one keyring job) and what was not removed
             // is said, whichever set it was in. The sign-in's set is the one the vault was
@@ -5074,21 +5079,22 @@ pub(crate) mod tests {
         let (came, go) = rig.hold_token();
         let caller = { let rig = rig.clone(); std::thread::spawn(move || rig.call("clock", json!({}))) };
         came.recv_timeout(HEARD).expect("the renewal never asked for a token");
-        // The app waits ten seconds at most; a renewal may take longer than that
-        assert_eq!(rig.memory.disconnect()["state"], "disconnected");
+        // The app waits ten seconds at most; a renewal may take longer than that. The times a
+        // disconnect has are not this test's: a stall of this Mac takes nothing from it
+        assert_eq!(rig.memory.disconnect_within(HEARD, HEARD)["state"], "disconnected");
         // No clock (MCR-253): the renewal still has its turn and no answer, so the
         // disconnect that returned did not wait for it
         assert!(rig.memory.link.refreshing.try_lock().is_err(), "the disconnect waited for the renewal");
         assert_eq!(lock(&rig.world).issued, 1, "the disconnect waited for the renewal's answer");
         let revokes = || lock(&rig.world).count("POST /oauth/revoke");
-        let before = revokes();
+        assert_eq!(revokes(), 1, "the disconnect itself did not ask to end the grant");
         let _ = go.send(());
         assert_eq!(caller.join().unwrap()["result"]["isError"], true);
         // The renewal came back with a new pair after the disconnect: not kept, and given back
         assert_eq!(lock(&rig.world).issued, 2);
         assert!(rig.vault.0.lock().unwrap().is_empty(), "{:?}", rig.vault.0.lock().unwrap().keys());
         assert_eq!(rig.state(), "disconnected");
-        assert_eq!(revokes(), before + 1);
+        assert_eq!(revokes(), 2);
     }
 
     /// Comment 19238: what reads the state, as every agent frame and Work read
