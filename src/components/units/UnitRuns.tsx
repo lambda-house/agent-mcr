@@ -60,7 +60,7 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
   const [notice, setNotice] = useState('');
   const [heads, setHeads] = useState<Record<string, string>>({});
   const [all, setAll] = useState(!asked);
-  const [error, setError] = useIncidentState('units.project.failed', '');
+  const [error, setError, putError] = useIncidentState('units.project.failed', '');
   // Launches that failed after the view showed something else. Kept apart from `error`: that one is about what is
   // shown, is forgotten with it, and offers the opt-in's withdrawal for it
   const [late, setLate] = useState<string[]>([]);
@@ -74,8 +74,9 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
   const forget = () => { epoch.current++; setStatus(undefined); setRecovery(undefined); setNotice(''); setError(''); };
   const rebind = (patch: Partial<Binding>) => { forget(); setBinding(b => ({ ...b, ...patch })); };
   const perform = async (action: Action, run?: Run, unit = saved, on = binding) => {
-    // Withdrawal needs no saved unit, as in the service: an unreadable preset keeps no project opted in
-    if (sending.current || (!unit && action !== 'revoke')) return;
+    // Withdrawal and the restore after it need no saved unit, as in the service: an unreadable preset keeps no project
+    // opted in, and no history from its backup
+    if (sending.current || (!unit && action !== 'revoke' && action !== 'recover')) return;
     const revision = unit?.revision ?? '';
     sending.current = true;
     const at = epoch.current;
@@ -110,7 +111,8 @@ export default function UnitRuns({ binding: given, run: asked, bases = [], fresh
         } else onUnconfirmed?.(`${String(reason)} Nothing is started twice: open Unit runs for ${where} to check the launch.`);
         return;
       }
-      if (cancelled(reason)) { setNotice('Cancelled. Nothing was changed.'); return; }
+      // What was said before stands, and with it the button it offers. It is no new incident
+      if (cancelled(reason)) { setNotice('Cancelled. Nothing was changed.'); putError(error); return; }
       // A fresh check comes before anything else is tried: no launch is asked for twice
       setStatus(undefined); setError(String(reason));
       // The refusal may be for a preset saved again meanwhile: the next request names the revision saved now

@@ -7,6 +7,7 @@ import { pickDirectory } from '../../utils/tauri';
 import UnitRuns from './UnitRuns';
 import { definition, shipped } from './fixture';
 import { localBinding, type Binding, type Run, type Status } from './runtime';
+import { startIncidentLog } from '../../utils/incidents';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 vi.mock('../../utils/tauri', () => ({ pickDirectory: vi.fn(async () => '/repo') }));
@@ -679,4 +680,82 @@ it('for a folder nobody read a base for shows what the service said, asks nothin
   await click('Check project');
   expect(last()).toEqual(expect.objectContaining({ action: 'status', base: 'main' }));
   expect(onReread).toHaveBeenCalledTimes(2);
+});
+
+// MCR-674: a preset nobody can read keeps no history from its restore, as it keeps no opt-in from its withdrawal
+it.each([
+  ['a Work project', work, 'Revoke opt-in…', 'History restored. Check the project and opt in again before approving the charter.'],
+  ['a Local project', localBinding('/repo', 'main'), 'Block and restore history…', 'History restored. Check the project again.'],
+])('restores the history of %s while the saved unit cannot be read, and keeps the way there after a no', async (_, binding, block, restored) => {
+  const unreadable = 'The preset file is locked';
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command !== 'unit_runtime') throw unreadable;
+    if (typeof result === 'string') throw result;
+    return result;
+  });
+  await show({ binding });
+  expect(alerts()).toEqual([unreadable]);
+  // A no in the app's dialog changes nothing: the reason and the button stay
+  result = 'Cancelled';
+  await click(block);
+  expect(host.textContent).toContain('Cancelled. Nothing was changed.');
+  expect(alerts()).toEqual([unreadable]);
+  result = { revision: '', recovery: { digest: 'receipt', backup: 'unit-test.backup' } };
+  await click(block);
+  expect(host.textContent).toContain('unit-test.backup');
+  result = { revision: '', restored: true };
+  await click('Restore verified history…');
+  expect(asked().map(r => [r.action, r.revision, r.digest])).toEqual([['revoke', '', undefined], ['revoke', '', undefined], ['recover', '', 'receipt']]);
+  expect(host.textContent).toContain(restored);
+  expect(button('Restore verified history…')).toBeUndefined();
+});
+
+it('says of no merged run that it has no lead (MCR-674)', async () => {
+  const closed: Run = { ...lead, digest: status.charter, confirmed: false, closed: true };
+  const delivery = { runId: 'old', pullRequest: 7, head: 'a'.repeat(40), rounds: [], ready: [], open: {}, followUps: {}, checked: null, merged: null as string | null };
+  result = { ...status, optedIn: true, approved: true, runs: [closed], delivery: [delivery] };
+  await show();
+  expect(host.textContent).toContain('This run has no lead');
+  result = { ...status, optedIn: true, approved: true, runs: [closed], delivery: [{ ...delivery, merged: 'c'.repeat(40) }] };
+  await click('Check project');
+  expect(host.textContent).toContain('Merged as cccccccccccc');
+  expect(host.textContent).not.toContain('This run has no lead');
+  expect(host.querySelector<HTMLDetailsElement>('.units-recovery')!.open).toBe(false);
+});
+
+it('takes a commit as built and tested only from the run it is chosen for (MCR-674)', async () => {
+  const none = { pullRequest: null, head: null, rounds: [], open: {}, followUps: {}, checked: null, merged: null };
+  const theirs = { ...none, runId: 'other', ready: [{ branch: 'unit-eng-2', head: 'a'.repeat(40) }] };
+  const runs = [{ ...lead, digest: status.charter }, { ...lead, runId: 'other', session: 'other-lead', digest: status.charter }];
+  result = { ...status, optedIn: true, approved: true, runs, delivery: [theirs, { ...none, runId: 'old', ready: [] }] };
+  await show();
+  const said = async (run: string) => {
+    await type(host.querySelector<HTMLInputElement>(`input[aria-label="Commit to validate in run ${run}"]`)!, 'a'.repeat(40));
+    return host.querySelector(`[aria-label="Run ${run}"] .units-recovery-commit [role=status]`)!.textContent;
+  };
+  expect(await said('old')).toBe('No engineer recorded this commit as built and tested. A validator started here reviews it without that record.');
+  expect(await said('other')).toBe('An engineer recorded this commit as built and tested on unit-eng-2.');
+});
+
+it('counts an incident for a launch that failed after another folder was picked (MCR-674)', async () => {
+  result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, digest: status.charter }] };
+  await show();
+  const stop = startIncidentLog();
+  try {
+    await lateUnder('/other', 'The runner did not answer.');
+    await settle();
+    const counted = vi.mocked(invoke).mock.calls.filter(([command]) => command === 'record_incidents').flatMap(([, args]) => (args as { events: unknown[] }).events);
+    // The site alone: neither the reason nor the folder leaves the page
+    expect(counted).toEqual([{ site: 'units.project.failed', session: undefined, count: 1 }]);
+  } finally { stop(); }
+});
+
+it('sends one request for two clicks before the page is drawn again (MCR-674)', async () => {
+  result = { ...status, optedIn: true, approved: true, runs: [{ ...lead, digest: status.charter }] };
+  await show();
+  await act(async () => { const start = button('Start engineer…')!; start.click(); start.click(); });
+  expect(asked().map(r => r.action)).toEqual(['status', 'engineer']);
+  // And the next click after the answer is taken
+  await click('Start engineer…');
+  expect(asked().map(r => r.action)).toEqual(['status', 'engineer', 'engineer']);
 });
