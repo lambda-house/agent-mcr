@@ -53,7 +53,9 @@ jobs:
 
       - name: Test Rust backend
         if: ${{ !cancelled() }}
-        timeout-minutes: 10
+        # The guard against a hang. Green runs took 6.8 to 9.9 minutes, and one
+        # was cut off at 10 with every test passing (MCR-699).
+        timeout-minutes: 20
         working-directory: src-tauri
         run: cargo test --locked -- --test-threads=1 --nocapture
 
