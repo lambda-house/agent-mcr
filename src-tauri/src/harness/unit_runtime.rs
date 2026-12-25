@@ -3580,6 +3580,14 @@ mod tests {
         assert_eq!((&kept()["keptByShell"], &kept()["shells"]), (&json!(true), &json!([])));
         h.close_units_with(runner::now_ms(), || panic!("sampled again for a shell already seen"));
         assert!(still_live());
+        // Git's file watcher is no command in `shells`, but a shell keeps it, and so the member
+        let watch = "git -c gc.auto=0 fsmonitor--daemon run";
+        let table = vec![process(123456789, 1, "claude"), process(123456790, 123456789, &format!("/bin/sh -c \"$@\" sh {watch}")), process(123456791, 123456790, watch)];
+        lock(&h.processes).1 = Arc::new(table);
+        let row = kept();
+        assert_eq!((&row["keptByShell"], &row["fileWatchers"], &row["shells"]), (&json!(true), &json!(1), &json!([])));
+        h.close_units_with(runner::now_ms(), || panic!("sampled again for a watcher's shell already seen"));
+        assert!(still_live());
         h.hook(validator, "UserPromptSubmit", &json!({}));
         assert!(kept()["keptByShell"].is_null());
         finish();

@@ -29,7 +29,7 @@ import UpdateBar from './UpdateBar';
 import UnitRuns from './units/UnitRuns';
 import { loadSavedUnit, localBinding, repositoryContexts, roleGaps, sessionContext, unitRuntime, whoRuns, type Binding, type SavedUnit } from './units/runtime';
 import { UpdateRun } from './UpdateRun';
-import { isUpdateInstall, sessionResolver, branchRequest, keptWorktreeNote, heldCheckoutNote, agentProfileLabel, agentProfileTitle, canRestart, clearableHold, directorySections, ENDED_ROW_GRACE_MS, endedExecutor, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, AGENTS_CHECKED, harnessApi, LEGACY_SERVICE_HINT, SESSIONS_MOVED, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type AgentCheck, type HarnessStatus, type OnBranch, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
+import { isUpdateInstall, sessionResolver, branchRequest, keptWorktreeNote, heldCheckoutNote, agentProfileLabel, agentProfileTitle, canRestart, clearableHold, directorySections, ENDED_ROW_GRACE_MS, endedExecutor, FILE_WATCHERS_TITLE, fileWatchersText, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, AGENTS_CHECKED, harnessApi, LEGACY_SERVICE_HINT, SESSIONS_MOVED, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type AgentCheck, type HarnessStatus, type OnBranch, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
 import { useStore } from '../store';
 import { adoptColour, colourSession, ownColour, shownColour, TILE_COLOUR_LABEL, TILE_COLOURS, type TileColour } from '../utils/tileColours';
 import { EMPTY_HISTORY, renamed, step, visit } from '../utils/liveHistory';
@@ -217,6 +217,7 @@ const LiveSessionRow = memo(function LiveSessionRow({
   const detail = hostedDetail(h, copied ? 'reference copied' : '');
   const subs = (h.subagents ?? []).filter(a => !a.finished);
   const shells = h.exit ? [] : h.shells ?? [];
+  const watchers = h.exit ? 0 : h.fileWatchers ?? 0;
   return <li key={h.id} style={depth || colour ? { ...(depth ? { ['--level' as string]: Math.min(depth, 4) } : {}), ...tileStyle(colour) } : undefined} data-depth={depth || undefined}
     className={['hs-row', selected ? 'selected' : '', colour ? 'tagged' : '', needsYou(h) ? 'needs-you' : '', !needsYou(h) && (state === 'idle' || h.exit) && !shells.length ? 'idle' : '', cacheClass(h, session, now), role, works, depth ? 'hs-nested' : ''].filter(Boolean).join(' ')}>
     <button className="hs-item" onClick={() => handlers.select(h.id)}
@@ -247,7 +248,7 @@ const LiveSessionRow = memo(function LiveSessionRow({
       <Button variant="secondary" size="xs" onClick={() => handlers.cancelBinding()}>Cancel</Button>
     </form>}
     {colouring && <ColourStrip label={label} value={ownColour ?? 'none'} onPick={c => handlers.colour(h, c)} onClose={() => handlers.stopColouring()}/>}
-    {shells.length > 0 && <ul className="hs-subs hs-shells" aria-label={`Running shells of ${label}`}>
+    {shells.length + watchers > 0 && <ul className="hs-subs hs-shells" aria-label={`Running shells of ${label}`}>
       {shells.map(sh => {
         const health = shellHealth(sh, now);
         const quiet = health === 'quiet' ? runningFor(sh.quietSince ?? now, now) : '';
@@ -260,6 +261,7 @@ const LiveSessionRow = memo(function LiveSessionRow({
           <small>{health === 'stopped' ? 'stopped · ' : quiet ? `quiet ${quiet} · ` : ''}{runningFor(sh.started, now)}</small>
         </li>;
       })}
+      {watchers > 0 && <li className="helpers" title={FILE_WATCHERS_TITLE}>{fileWatchersText(watchers)}</li>}
     </ul>}
     {subs.length > 0 && <ul className="hs-subs" aria-label={`Subagents of ${label}`}>
       {subs.map(a => {

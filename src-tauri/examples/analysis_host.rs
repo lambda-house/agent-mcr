@@ -1,6 +1,9 @@
 //! Validation host: same service, SQLite and stdio bridge, with a socket pair instead of a GUI listener.
 //! Only explicitly supplied transcript HOME and cache paths are read. Not a production daemon.
 #[allow(dead_code)]
+#[path = "../src/secret_shape.rs"]
+mod secret_shape;
+#[allow(dead_code)]
 #[path = "../src/session_analysis.rs"]
 mod session_analysis;
 #[allow(dead_code)]
