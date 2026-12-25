@@ -409,6 +409,9 @@ pub struct AskFacts<'a> {
     pub review_open: bool,
     /// The harness could not record Claude's folder trust for it
     pub trust_failed: bool,
+    /// auto-mode.json could not be used, so whether a root covers the folder
+    /// is not known: the file needs a repair, not another root
+    pub roots_unread: bool,
 }
 
 impl<'a> Launch<'a> {
@@ -795,12 +798,15 @@ impl Launch<'_> {
         // A Unit's approval never brings a root, and the root Supervisor never has one
         let may_have_root = !known.unit && !self.supervisor;
         let no_root = self.auto_root.is_none()
+            && !known.roots_unread
             && may_have_root
             && (self.root_promotes() || self.codex_could_take_sockets(known.os) || self.root_could_review(known));
-        // Codex's approvals come to the operator, and a root is not what is missing for that
+        // Codex's approvals come to the operator, and a root for this folder alone would not change that
         let operator_reviews = self.takes_sockets()
             && !self.codex_uses_auto_review()
             && !(self.auto_root.is_none() && may_have_root && self.root_could_review(known));
+        // `sandbox_plain`: the check refused the profile. Linux and Windows have no
+        // such check and always the plain sandbox, so it is never said there
         let holds = [no_root, known.trust_failed, operator_reviews, self.sockets_refused.is_some()];
         WILL_ASK.into_iter().zip(holds).filter_map(|(code, holds)| holds.then_some(code)).collect()
     }
@@ -4688,7 +4694,7 @@ mod tests {
     /// not change
     #[test]
     fn will_ask_names_only_what_the_launch_knows() {
-        let known = |os| AskFacts { os, unit: false, review_open: true, trust_failed: false };
+        let known = |os| AskFacts { os, unit: false, review_open: true, trust_failed: false, roots_unread: false };
         let mac = known("macos");
         let none: [&str; 0] = [];
         let bare = |id: &str| crate::profiles::bare(id).unwrap().profile;
@@ -4722,6 +4728,9 @@ mod tests {
         for os in ["macos", "linux"] {
             assert_eq!(codex.will_ask(&known(os)), ["no_root"], "{os}");
         }
+        // A file that can't be used is not "no root", and changes nothing else
+        assert_eq!(codex.will_ask(&AskFacts { roots_unread: true, ..known("macos") }), none);
+        assert_eq!(codex.will_ask(&AskFacts { roots_unread: true, review_open: false, ..known("macos") }), ["operator_reviews"]);
         // Where the reviewer is closed to it whatever the root, it says that;
         // on macOS a root would still give it sockets
         let closed = |os| AskFacts { review_open: false, ..known(os) };

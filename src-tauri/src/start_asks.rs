@@ -5,6 +5,7 @@
 //! or the service's socket (security review, condition 3).
 
 use crate::agents::{adapter, known_adapter, AskFacts, Launch, WILL_ASK};
+use crate::auto_mode::RootMatch;
 use serde_json::{json, Map, Value};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -24,10 +25,19 @@ pub const MAX_PROFILES: usize = 128;
 /// `no_root` at most. What only Codex can answer at a launch is a `mayAsk`;
 /// `trust` is never guessed
 pub fn asks(config_dir: &Path, home: &Path, dir: &Path, profiles: &[String], os: &str) -> Value {
-    Value::Object(profiles.iter().map(|id| (id.clone(), ask(config_dir, home, dir, id, os).unwrap_or(Value::Null))).collect::<Map<_, _>>())
+    asks_with(config_dir, dir, profiles, os, &|agent| crate::auto_mode::matching_root(config_dir, home, dir, agent, false).ok())
 }
 
-fn ask(config_dir: &Path, home: &Path, dir: &Path, id: &str, os: &str) -> Option<Value> {
+/// `read` is asked once for all profiles, and only if one of them can have a
+/// root: the answer is the same for each such agent, and every read of a
+/// faulty auto-mode.json writes to the log
+fn asks_with(config_dir: &Path, dir: &Path, profiles: &[String], os: &str, read: &dyn Fn(&str) -> Option<RootMatch>) -> Value {
+    let once = std::cell::OnceCell::new();
+    let root = |agent: &str| once.get_or_init(|| read(agent)).as_ref();
+    Value::Object(profiles.iter().map(|id| (id.clone(), ask(config_dir, dir, id, os, &root).unwrap_or(Value::Null))).collect::<Map<_, _>>())
+}
+
+fn ask<'a>(config_dir: &Path, dir: &Path, id: &str, os: &str, root: &dyn Fn(&str) -> Option<&'a RootMatch>) -> Option<Value> {
     let chosen = match crate::profiles::is_profile_id(id) {
         true => Some(crate::profiles::choose(config_dir, id).ok()?),
         false => None,
@@ -42,17 +52,17 @@ fn ask(config_dir: &Path, home: &Path, dir: &Path, id: &str, os: &str) -> Option
         false => None,
     };
     // An unreadable file is not "no root": the launch says what is wrong with it
-    let root = crate::auto_mode::matching_root(config_dir, home, dir, agent, false).ok()?.root;
+    let root = root(agent)?.root.as_deref();
     let launch = Launch {
         profile: agent,
         agent: chosen.as_ref().map(|c| &c.profile),
-        auto_root: root.as_deref(),
+        auto_root: root,
         inference: inference.as_ref(),
         cwd: dir.to_str(),
         ..Default::default()
     };
     let review_open = chosen.as_ref().is_none_or(|c| c.profile.role != crate::profiles::Role::Implementer && c.reference().allows_auto_review());
-    let known = launch.will_ask(&AskFacts { os, unit: false, review_open, trust_failed: false });
+    let known = launch.will_ask(&AskFacts { os, unit: false, review_open, trust_failed: false, roots_unread: false });
     let may = [("operator_reviews", known.contains(&"operator_reviews")), ("sandbox_plain", root.is_some() && launch.codex_could_take_sockets(os))];
     Some(json!({
         "willAsk": known.into_iter().filter(|code| *code == WILL_ASK[0]).collect::<Vec<_>>(),
@@ -140,6 +150,28 @@ mod tests {
         // Several at once, each under its own id
         let both = asks(&f.config, &f.home, &f.elsewhere, &["claude".into(), "qwen".into()], "macos");
         assert_eq!(both, json!({"claude": says(&["no_root"], &[]), "qwen": says(&[], &[])}));
+    }
+
+    #[test]
+    fn the_roots_are_read_once_for_all_profiles_and_only_if_needed() {
+        let f = folders();
+        let reads = std::cell::Cell::new(0);
+        let asked = |ids: &[&str], found: fn() -> Option<RootMatch>| {
+            reads.set(0);
+            let ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+            let answer = asks_with(&f.config, &f.work, &ids, "macos", &|_| {
+                reads.set(reads.get() + 1);
+                found()
+            });
+            (reads.get(), answer)
+        };
+        let all = ["claude", "codex", "implementer@codex", "qwen", "lead@claude-opus"];
+        let (read, answer) = asked(&all, || Some(RootMatch::default()));
+        assert_eq!((read, &answer["claude"]["willAsk"], &answer["codex"]["willAsk"]), (1, &json!(["no_root"]), &json!(["no_root"])));
+        // A file that can't be used is not read again for each either
+        let (read, answer) = asked(&all, || None);
+        assert_eq!((read, &answer["claude"], &answer["codex"]), (1, &Value::Null, &Value::Null));
+        assert_eq!(asked(&["qwen", "shell"], || None).0, 0);
     }
 
     #[test]

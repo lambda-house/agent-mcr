@@ -8322,6 +8322,8 @@ impl Harness {
         out["replaced"] = json!(id);
         out["resumed"] = json!(resumed);
         out["movedAgent"] = json!(moved_agent);
+        // Of the new launch, as a start says it (MCR-703)
+        out["willAsk"] = new["willAsk"].clone();
         Ok(out)
     }
 
@@ -9056,6 +9058,7 @@ impl Harness {
         // An agent whose root only widens its sandbox (`UnderRoot::Sockets`)
         // keeps its plain line when the roots cannot be read; for the others
         // an unreadable file refuses the start (MCR-418)
+        let mut roots_unread = false;
         let (root, mut rejected, allowed_servers) = match agent.envelope().surface.under_root {
             crate::agents::envelope::UnderRoot::Sockets if !codex_could && !review_candidate => (None, Vec::new(), Vec::new()),
             crate::agents::envelope::UnderRoot::Sockets => match auto_mode::matching_root(&self.dir, &home, &dir, &profile, supervisor) {
@@ -9063,6 +9066,7 @@ impl Harness {
                 Err(e) => {
                     let note = format!("auto-mode roots not used: {e}");
                     eprintln!("harness: {note}");
+                    roots_unread = true;
                     (None, vec![note], Vec::new())
                 }
             },
@@ -9287,6 +9291,7 @@ impl Harness {
                 unit: matches!(origin, Origin::Unit(_)),
                 review_open: review_closed.is_none(),
                 trust_failed,
+                roots_unread,
             }),
         };
         let codex_auto_review = launch.codex_uses_auto_review();
@@ -13934,6 +13939,7 @@ impl Harness {
                 brief["replaced"] = s["replaced"].clone();
                 brief["resumed"] = s["resumed"].clone();
                 brief["movedAgent"] = s["movedAgent"].clone();
+                brief["willAsk"] = s["willAsk"].clone();
                 brief
             }),
             "session_end" => {
@@ -14462,6 +14468,14 @@ fn supervisor_info() -> Value {
     })
 }
 
+/// What `willAsk` in the answer of a start means (MCR-703), the same for every tool that starts a session
+const WILL_ASK_TEXT: &str = "`willAsk` in the result lists what is known to ask the operator in that session: \
+    `no_root` (the launch had no auto-mode root, which would have changed it; not given when auto-mode.json could not be used, and `effectiveMode` then gives the reason), \
+    `trust` (the folder's trust could not be recorded for Claude Code, so it may ask), \
+    `operator_reviews` (Codex's approvals go to the operator, and a root for this folder alone does not change that. If the session above it had no root itself, one for that session can: start that session again after the root was added, then start a new executor), \
+    `sandbox_plain` (the check refused Codex's wider sandbox, so it has the plain one, without Unix sockets and the build caches; on Linux and Windows Codex always has the plain one and this is not given). \
+    An empty list means that nothing known will ask; it does not promise that nothing will. No `willAsk` at all means that it is not known.";
+
 fn supervisor_tools() -> Value {
     let tool = |name: &str, description: &str, props: Value, required: &[&str]| json!({"name": name, "description": description, "inputSchema": {"type": "object", "properties": props, "required": required, "additionalProperties": false}});
     let session = json!({"type": "string", "description": "Session id from session_list"});
@@ -14471,9 +14485,8 @@ fn supervisor_tools() -> Value {
         tool("overview", "All live supervisor/executor trees, then independent sessions: state and status ages in seconds (null when unknown), open tasks, unread messages, waits, latest open report and attention. Each session's context: its context size in tokens, seconds since its last model turn and whether the prompt cache is likely still warm, its rounds (tasks) and the turns of the latest, its input-equivalent tokens so far, and for executors freshRecommended (reasons to start a fresh one instead of reusing it). `modeNow`: the mode the agent last reported for itself (never verified; null when it reported none), with its time, `stale` when it may have changed since, and `unrestricted` (null: a mode the harness doesn't know, so not a no).", json!({}), &[]),
         tool("session_list", "All hosted sessions: state (starting, working, idle, waiting, unknown, exited), what they wait for, open tasks.", json!({}), &[]),
         tool("session_status", "One session with its tasks, its last message and its context (as in overview).", json!({"session": session}), &["session"]),
-        tool("session_create", "Start an agent session in a terminal the operator can watch. Give `profile` with `cwd` or `worktree`, or `resume` with the id of an earlier Claude Code, Codex or Qwen Code session (see session_resumable). `task` is the first prompt; the result then carries its task id for task_wait. \
-            `willAsk` in the result lists what is known to ask the operator in that session: `no_root` (the launch had no auto-mode root, which would have changed it), `trust` (the folder's trust could not be recorded for Claude Code, so it may ask), `operator_reviews` (Codex's approvals go to the operator, and a root does not change that), `sandbox_plain` (Codex got its plain sandbox, without Unix sockets and the build caches). \
-            An empty list means that nothing known will ask; it does not promise that nothing will. No `willAsk` at all means that it is not known.", json!({
+        tool("session_create", &format!("Start an agent session in a terminal the operator can watch. Give `profile` with `cwd` or `worktree`, or `resume` with the id of an earlier Claude Code, Codex or Qwen Code session (see session_resumable). `task` is the first prompt; the result then carries its task id for task_wait. \
+{WILL_ASK_TEXT}"), json!({
             "profile": {"type": "string", "description": "An agent profile id such as implementer@claude-opus (see profiles_list), or an enabled harness id for a session without a profile"},
             "role": {"type": "string", "description": "The part it plays (reviewer, implementer of X): its peers see it in list_peers"},
             "cwd": {"type": "string", "description": "Working folder (absolute path). With worktree, the optional track directory that will contain wt"},
@@ -14491,7 +14504,7 @@ fn supervisor_tools() -> Value {
         tool("terminal_read", "The session's terminal as text (last lines).", json!({"session": session, "lines": {"type": "integer", "description": "Default 60, at most 2000"}}), &["session"]),
         tool("terminal_write", "Type raw input into a session's terminal. Escape sequences in input are not interpreted: to press Enter, set submit to true (a trailing \\r or \\n written out as two characters counts as submit too). Refused while the session waits on a permission prompt, and for Claude Code while its input box is not on the screen (a menu, a question). There an Enter alone goes only onto text this tool typed, with no key of the operator's since, or into an empty box, and an Enter in one input with other keys is refused.", json!({"session": session, "input": {"type": "string"}, "submit": {"type": "boolean", "description": "Press Enter after the text, as a separate key 250 ms later; the text goes in as a paste when the program asked for that"}}), &["session", "input"]),
         tool("session_interrupt", "Stop the current turn (Esc for Claude, Ctrl-C otherwise).", json!({"session": session}), &["session"]),
-        tool("session_restart", "End a session's agent and continue its conversation in a new process, so it loads its settings, MCP servers and the harness tools as they are now. Returns the new session: its id changes, the name, queued tasks and messages move over. Refused in the middle of a turn unless force is true. Without a saved conversation it starts fresh in the same folder (resumed: false).", json!({"session": session, "force": {"type": "boolean", "description": "Restart even while a turn is running; the turn is cut off"}, "refresh_profile": {"type": "boolean", "description": "A session started from an agent profile restarts with the version it ran; true takes the profile as it is now"}}), &["session"]),
+        tool("session_restart", "End a session's agent and continue its conversation in a new process, so it loads its settings, MCP servers and the harness tools as they are now. Returns the new session: its id changes, the name, queued tasks and messages move over. Refused in the middle of a turn unless force is true. Without a saved conversation it starts fresh in the same folder (resumed: false). `willAsk` says what is known to ask the operator in the new session, as in session_create.", json!({"session": session, "force": {"type": "boolean", "description": "Restart even while a turn is running; the turn is cut off"}, "refresh_profile": {"type": "boolean", "description": "A session started from an agent profile restarts with the version it ran; true takes the profile as it is now"}}), &["session"]),
         tool("session_end", "End a session by sending HUP. A managed worktree is checked after exit, with estimated bytes freed or the reason it was kept. Terminal output stays until session_forget.", json!({"session": session}), &["session"]),
         tool("session_forget", "Drop an ended session and its terminal output.", json!({"session": session}), &["session"]),
         tool("messages_list", "Messages, newest last. Full objects for small lists; brief returns compact rows with columns and a session-name dictionary; source is set for a message no session sent (from Slack, or a notice of the harness). Text is cut at Unicode characters; truncated is explicit. Filters apply before limit.", json!({"session": {"type": "string"}, "pair": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 2, "description": "Both directions between exactly these two session ids"}, "since": {"type": ["number", "string"], "description": "Last N minutes (number), or strictly after a message id (string); unknown ids are errors"}, "brief": {"type": ["boolean", "integer"], "description": "First N characters (1..500), true = 48, false = full text. Defaults to 48 above 20 returned messages"}, "limit": {"type": "integer", "description": "Default 50, at most 500"}}), &[]),
@@ -14563,8 +14576,8 @@ fn agent_tools() -> Value {
         tool("bulletin_read", "The bulletin board: notes left for sessions in your folder (and for all sessions) that have not expired. Read it when you start, and when a tool result says bulletin is above zero.", json!({"short": {"type": "boolean", "description": "A note you read before comes back as its first line. Only while your context still holds those notes: not after a /clear, a compaction, or a resume or start of another conversation"}}), &[], false),
         tool("bulletin_post", "Leave a note for the sessions that start after you: a fact they must know and would not find in the code. Not for messages to one peer or for your own progress.", json!({"text": {"type": "string", "description": "The fact, complete without your context"}, "expires_hours": {"type": "integer", "description": "How long it stays true or useful: 1 to 336. A stale note misleads; choose shorter when unsure"}, "until_i_end": {"type": "boolean", "description": "Also remove it when your session ends: for what is about your running work"}, "scope": {"type": "string", "enum": ["folder", "all"], "description": "folder (default): sessions in your folder, below and above it. all: every session"}}), &["text", "expires_hours"], false),
         tool("bulletin_remove", "Take back a note of yours that is no longer true.", json!({"note": {"type": "string", "description": "Note id from bulletin_read"}}), &["note"], false),
-        tool("executor_create", "Start a new agent session that works for you: your executor. The operator sees it under your session. It starts in your folder with your agent kind unless you say otherwise. Give it a first task here or later with task_assign. Use it for work that should run next to yours with its own context; not for a quick question (ask a peer) or a subtask your own subagents can do. \
-            `willAsk` in the result lists what is known to ask the operator in it, as in session_create: `no_root`, `trust`, `operator_reviews`, `sandbox_plain`. An empty list means that nothing known will ask; it does not promise that nothing will.", json!({
+        tool("executor_create", &format!("Start a new agent session that works for you: your executor. The operator sees it under your session. It starts in your folder with your agent kind unless you say otherwise. Give it a first task here or later with task_assign. Use it for work that should run next to yours with its own context; not for a quick question (ask a peer) or a subtask your own subagents can do. \
+{WILL_ASK_TEXT}"), json!({
             "profile": {"type": "string", "description": "An agent profile id such as implementer@claude-opus, or claude, codex or qwen for a session without a profile (default: your own agent kind). It is lowered to your own profile where it would be wider"},
             "cwd": {"type": "string", "description": "Working folder, or the track directory with worktree. Use your folder or an absolute path below it"},
             "worktree": worktree_schema(),
@@ -18930,6 +18943,41 @@ mod tests {
         stop_test_runner(&dir, server);
     }
 
+    /// MCR-703: a restart answers `willAsk` for the launch it made, not for the
+    /// one before: without it nobody sees that the added root took `no_root` away
+    #[test]
+    #[cfg(unix)]
+    fn a_restart_says_anew_what_is_known_to_ask() {
+        let fixture = tempfile::Builder::new().prefix("mcr703-").tempdir_in(crate::ipc::test_socket_base()).unwrap();
+        let dir = dunce::canonicalize(fixture.path()).unwrap();
+        let home = dir.join("home");
+        let work = home.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let (_spawned, server) = codex_root_runner(&dir, Arc::default());
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(home.clone());
+        *lock(&h.sockets_check) = Some(Box::new(|_: &[(String, String)], _: &dyn Fn(Line) -> Vec<String>| Ok((true, None))));
+        let restart = |id: &Value| h.tool("session_restart", &json!({"session": id, "force": true})).unwrap();
+        let config = dir.join("auto-mode.json");
+        for profile in ["claude", "codex"] {
+            let _ = std::fs::remove_file(&config);
+            let first = h.tool("session_create", &json!({"profile": profile, "cwd": work})).unwrap();
+            assert_eq!(first["willAsk"], json!(["no_root"]), "{profile}");
+            let same = restart(&first["id"]);
+            assert_eq!(same["willAsk"], json!(["no_root"]), "{profile}");
+            std::fs::write(&config, br#"{"roots":["~/work"]}"#).unwrap();
+            // The root covers a Codex executor at once, but the session above
+            // it still has none to pass on: that one starts again first
+            let executor = |above: &Value| h.agent_tool(above["id"].as_str().unwrap(), "executor_create", &json!({"profile": "codex"})).unwrap()["willAsk"].clone();
+            assert_eq!(executor(&same), json!(["operator_reviews"]), "{profile}");
+            let covered = restart(&same["id"]);
+            assert_eq!(executor(&covered), json!([]), "{profile}");
+            assert_eq!(covered["willAsk"], json!([]), "{covered}");
+            assert!(covered["effectiveMode"].as_str().unwrap().contains("root ~/work"), "{covered}");
+        }
+        stop_test_runner(&dir, server);
+    }
+
     /// MCR-162 review 17269 P3: an auto-mode.json that cannot be read or
     /// parsed never stops a Codex launch and never changes its line: not
     /// where no socket profile applies (read-only, outside a root, and
@@ -18978,10 +19026,11 @@ mod tests {
                 let mode = bare["effectiveMode"].as_str().unwrap();
                 // Both socket and review permissions need the configured root.
                 assert_eq!(mode, format!("workspace-write (adapter default, auto-mode roots not used: {kind})"));
-                // It has no root, whatever the file would say (MCR-703)
-                assert_eq!(bare["willAsk"], json!(["no_root"]));
+                // The file needs a repair, not another root: `effectiveMode` says so (MCR-703)
+                assert_eq!(bare["willAsk"], json!([]));
                 let profiled = h.tool("session_create", &json!({"profile": "implementer@codex", "cwd": cwd})).unwrap();
                 assert!(profiled["effectiveMode"].as_str().unwrap().starts_with("workspace-write (profile"), "{profiled}");
+                assert_eq!(profiled["willAsk"], json!(["operator_reviews"]));
             }
             let read_only = h.tool("session_create", &json!({"profile": "custom@codex-ro", "cwd": work.join("validate")})).unwrap();
             assert_eq!(read_only["effectiveMode"], "read-only (profile)");
