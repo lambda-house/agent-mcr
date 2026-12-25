@@ -2676,6 +2676,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(path).unwrap(), "{}");
         assert_eq!(std::fs::read(backup).unwrap(), bytes);
     }
+
     #[test]
     fn recovery_restores_history_but_requires_new_opt_in_and_charter_approval() {
         let temp = tempfile::tempdir().unwrap();
@@ -3477,6 +3478,95 @@ mod tests {
         for who in [lead, engineer, last] {
             assert!(unit(who, json!({"action":"status"})).unwrap_err().contains("approval changed"));
         }
+        super::super::tests::stop_test_runner(&dir, server);
+    }
+
+    // MCR-645: the runner took the spawn, and neither its reply nor the session in its list came back. The seat stays
+    // taken until the operator checks the launch or closes it, and a lost validator counts like any other
+    #[cfg(unix)]
+    #[test]
+    fn a_launch_lost_after_dispatch_holds_its_seat_until_it_is_checked_or_closed() {
+        use crate::runner::lock;
+        use std::sync::Arc;
+        let base = crate::ipc::test_socket_dir("unitlost");
+        std::fs::create_dir_all(&base).unwrap();
+        let temp = tempfile::tempdir_in(base).unwrap();
+        let dir = dunce::canonicalize(temp.path()).unwrap();
+        let repo = dir.join("track/repo");
+        let commit = crate::worktrees::tests::init(&repo);
+        runner::set_consent(&dir, true).unwrap();
+        std::fs::write(dir.join("features.json"), r#"{"preset":"alpha"}"#).unwrap();
+        let (spawned, server) = super::super::tests::recording_runner(&dir, Arc::new(Mutex::new(Vec::new())), std::time::Duration::ZERO, false);
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+        let mut req = request(&repo);
+        (req["local"], req["project"]) = (json!(true), json!(""));
+        let ask = |set: Value| {
+            let mut req = req.clone();
+            req.as_object_mut().unwrap().extend(set.as_object().unwrap().clone());
+            h.control(&json!({"op":"unit_runtime","request":req}))
+        };
+        let digest = ask(json!({})).unwrap()["digest"].clone();
+        let ask = |mut set: Value| {
+            set["digest"] = digest.clone();
+            ask(set)
+        };
+        let latest = || ask(json!({})).unwrap()["runs"].as_array().unwrap().last().unwrap().clone();
+        let unchecked = "Check the unconfirmed launch before starting another session";
+        let started = ask(json!({"action":"start","issue":"Correct addition"})).unwrap();
+        let (lead, run) = (started["started"]["session"].as_str().unwrap().to_owned(), started["started"]["runId"].clone());
+        let engineer = json!({"action":"engineer","runId":run});
+
+        // Only the reply is lost: the runner's list shows the session, and that confirms it
+        h.runner(json!({"op":"test-lose-spawn"})).unwrap();
+        ask(engineer.clone()).unwrap();
+        assert_eq!(latest()["confirmed"], true);
+
+        // The session is published later than the list the launch looked at
+        h.runner(json!({"op":"test-lose-spawn","hide":true})).unwrap();
+        let error = ask(engineer.clone()).unwrap_err();
+        let lost = latest();
+        let id = lost["session"].as_str().unwrap();
+        assert!(error.contains(&format!("Unit launch unconfirmed. Check Live for {id}")), "{error}");
+        assert_eq!((&lost["member"], &lost["confirmed"], &lost["closed"]), (&json!("engineer"), &json!(false), &json!(false)));
+        // Nobody starts another session meanwhile: neither the operator nor the lead
+        let refused = || {
+            assert!(ask(json!({})).unwrap()["blockers"].to_string().contains(unchecked));
+            assert!(ask(engineer.clone()).unwrap_err().contains(unchecked));
+            assert!(ask(json!({"action":"start","issue":"Another task"})).unwrap_err().contains(unchecked));
+            assert!(h.agent_tool(&lead, "unit", &json!({"action":"engineer"})).unwrap_err().contains(unchecked));
+            assert_eq!((lock(&spawned).len(), latest()), (3, lost.clone()));
+        };
+        refused();
+        let settle = |action: &str, id: &str| ask(json!({"action":action,"runId":run,"target":id}));
+        assert!(settle("reconcile", id).unwrap_err().contains("The reservation stays blocked"));
+        refused();
+        // Published now, it can no longer be called missing. The harness never recorded it, so it cannot be confirmed either
+        h.runner(json!({"op":"test-show"})).unwrap();
+        assert!(settle("closeMissing", id).unwrap_err().contains("Cannot close a listed session"));
+        assert!(settle("reconcile", id).unwrap_err().contains("End the session before closing the missing launch"));
+        refused();
+        // Ended but listed, it still holds the seat; gone from the list, the operator's word closes it
+        h.runner(json!({"op":"signal","id":id,"signal":"HUP"})).unwrap();
+        assert!(settle("closeMissing", id).unwrap_err().contains("Cannot close a listed session"));
+        refused();
+        h.control(&json!({"op":"forget_ended","id":id})).unwrap();
+        refused();
+        let closed = settle("closeMissing", id).unwrap();
+        assert_eq!((&closed["blockers"], &latest()["closed"]), (&json!([]), &json!(true)));
+
+        // Each validator lost that way counts, though none left a verdict or a session
+        let mut review = json!({"action":"validate","runId":run,"head":commit});
+        for n in 1..=4 {
+            h.runner(json!({"op":"test-lose-spawn","hide":true})).unwrap();
+            assert!(ask(review.clone()).unwrap_err().contains("Unit launch unconfirmed"), "{n}");
+            let id = latest()["session"].as_str().unwrap().to_owned();
+            (review["action"], review["target"]) = (json!("replaceValidator"), json!(id));
+            assert!(ask(review.clone()).unwrap_err().contains(unchecked), "{n}");
+            settle("closeMissing", &id).unwrap();
+        }
+        assert!(ask(review).unwrap_err().contains("Four validators left no verdict"));
+        assert_eq!(lock(&spawned).len(), 7);
         super::super::tests::stop_test_runner(&dir, server);
     }
 

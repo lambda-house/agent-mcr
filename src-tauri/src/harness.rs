@@ -18230,9 +18230,16 @@ mod tests {
         recording_runner(dir, events, late, false)
     }
 
+    /// A test steers it with ops of its own. `test-set` puts fields on a session's row.
+    /// `test-lose-spawn` lets the next spawn run and drops the reply; with `hide` no list shows
+    /// that session until `test-show`. `test-late-exit` has each later signal's exit show only
+    /// once the session was listed `lists` more times, so that no test waits on a clock for it
     #[cfg(unix)]
     pub(super) fn recording_runner(dir: &Path, events: Arc<Mutex<Vec<String>>>, late: Duration, mut lose_spawn: bool) -> (Arc<Mutex<Vec<Value>>>, std::thread::JoinHandle<()>) {
         let mut lose_list = false;
+        let (mut lose_next, mut hidden, mut exit_after) = (None::<bool>, BTreeSet::<String>::new(), 0);
+        let mut closing = BTreeMap::<String, u64>::new();
+        let unit_exit = || json!(runner::Exit { code: 0, signal: None, at: now_ms() });
         let listener = Listener::bind(dir.join("runner.sock")).unwrap();
         let spawned = Arc::new(Mutex::new(Vec::<Value>::new()));
         let seen = spawned.clone();
@@ -18258,12 +18265,48 @@ mod tests {
                         json!({})
                     }
                     "hello" => json!({"protocol": runner::PROTOCOL}),
+                    "test-set" => {
+                        let row = sessions.get_mut(req["id"].as_str().unwrap()).unwrap();
+                        for (key, value) in req["set"].as_object().unwrap() {
+                            row[key] = value.clone();
+                        }
+                        json!({})
+                    }
+                    "test-lose-spawn" => {
+                        lose_next = Some(req["hide"] == true);
+                        json!({})
+                    }
+                    "test-show" => {
+                        hidden.clear();
+                        json!({})
+                    }
+                    "test-late-exit" => {
+                        exit_after = req["lists"].as_u64().unwrap();
+                        json!({})
+                    }
                     "list" if std::mem::take(&mut lose_list) => continue,
-                    "list" => json!({"sessions": sessions.values().collect::<Vec<_>>()}),
+                    "list" => {
+                        closing.retain(|id, left| {
+                            if *left == 0 {
+                                sessions.get_mut(id).unwrap()["exit"] = unit_exit();
+                                return false;
+                            }
+                            *left -= 1;
+                            true
+                        });
+                        json!({"sessions": sessions.values().filter(|row| row["id"].as_str().is_none_or(|id| !hidden.contains(id))).collect::<Vec<_>>()})
+                    }
                     "spawn" => {
                         lock(&events).push(format!("spawn {}", req["id"].as_str().unwrap()));
                         lock(&seen).push(req.clone());
-                        sessions.insert(req["id"].as_str().unwrap().into(), req);
+                        let id = req["id"].as_str().unwrap().to_string();
+                        sessions.insert(id.clone(), req);
+                        if let Some(hide) = lose_next.take() {
+                            if hide {
+                                hidden.insert(id);
+                            }
+                            continue;
+                        }
                         if std::mem::take(&mut lose_spawn) {
                             lose_list = true;
                             continue;
@@ -18274,10 +18317,10 @@ mod tests {
                         lock(&events).push(format!("signal {}", req["id"].as_str().unwrap()));
                         let session = sessions.get_mut(req["id"].as_str().unwrap()).unwrap();
                         if session["exit"].is_null() {
-                            if late.is_zero() {
-                                session["exit"] = if session["meta"]["unitRun"].is_string() {
-                                    json!(runner::Exit { code: 0, signal: None, at: now_ms() })
-                                } else { json!(0) };
+                            if exit_after > 0 {
+                                closing.insert(req["id"].as_str().unwrap().into(), exit_after);
+                            } else if late.is_zero() {
+                                session["exit"] = if session["meta"]["unitRun"].is_string() { unit_exit() } else { json!(0) };
                             } else {
                                 leaving.insert(req["id"].as_str().unwrap().into(), Instant::now());
                             }
