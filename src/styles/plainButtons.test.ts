@@ -59,8 +59,6 @@ for (const file of readdirSync(`${root}/src/components`)) {
 
 /** Known, each with why it may stay: a rule that loses today, or that never meets the Journal's */
 const ALLOWED: Record<string, string> = {
-  '.hs-changes-refresh': 'a box on purpose, larger than meant; Memory shows it too and stays as it is in MCR-557',
-  '.hs-changes-files button': 'the file rows of Memory, which stay as they are in MCR-557; those of Changes have a heavier rule',
   '.hs-conversation button': 'conversation.css comes after the Journal in the built sheet',
   '.hs-composer button': 'conversationComposer.css comes after the Journal in the built sheet',
   '.hs-pill': 'in a dialog, outside .session-cockpit',
@@ -97,5 +95,5 @@ it('gives every plain button a rule that beats the Journal\'s, so none gets its 
   // The list names no rule that is gone or was mended
   expect(Object.keys(ALLOWED).filter(s => !loses.includes(s))).toEqual([]);
   // It sees the buttons it is about
-  for (const s of ['.hs-stats-toggle', '.hs-work-toggle', '.hs-row-ref', '.ck-ref', '.hs-tile-colours button', '.hs-changes-files:where(:not(.hs-docs-list)) button']) expect(buttons.map(b => b.selector)).toContain(`.session-cockpit ${s}`);
+  for (const s of ['.hs-stats-toggle', '.hs-work-toggle', '.hs-row-ref', '.ck-ref', '.hs-tile-colours button', '.hs-changes-files button', '.hs-docs-fold']) expect(buttons.map(b => b.selector)).toContain(`.session-cockpit ${s}`);
 });

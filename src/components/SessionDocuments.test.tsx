@@ -178,14 +178,21 @@ describe('A session’s agent documents', () => {
       agents.store.setState({ entries: [...ENTRIES, ...NOTES] });
     });
     const memory = () => host.querySelector('[role="group"][aria-label="Memory"]')!;
+    const folds = () => [...memory().querySelectorAll<HTMLButtonElement>('.hs-docs-fold')];
+    const fold = (label: string) => act(async () => folds().find(f => f.textContent?.includes(label))!.click());
 
-    it('comes first: the index, then the notes by type, newest first, each with what it is about; the folder’s other documents follow', async () => {
+    it('comes first: the index, then the new and changed notes, then the read ones folded by type; the folder’s other documents follow', async () => {
       await render(<SessionDocuments folder="/work/repo" active/>); await flush();
       expect([...host.querySelectorAll('[role="group"]')].map(g => g.getAttribute('aria-label'))).toEqual(['Memory', 'This folder', 'The agents’ own']);
-      expect(titles('Memory')).toEqual(['Index (MEMORY.md)', 'fresh-validator', 'links-not-hashes', 'one-list']);
-      expect([...memory().querySelectorAll('section h4')].map(h => h.textContent)).toEqual(['Feedback · 1 new · 2', 'Reference · 1']);
-      expect(memory().querySelector('section h4')?.getAttribute('title')).toContain('How you want the agent to work');
-      expect([...memory().querySelectorAll('.hs-docs-description')].map(p => p.textContent)).toEqual(['Given to every session of this project: one line per note.', 'A new validator each round', 'Write keys as links', 'Jira "To Do" often means built']);
+      expect(titles('Memory')).toEqual(['Index (MEMORY.md)', 'links-not-hashes']);
+      expect([...memory().querySelectorAll('section h4')].map(h => h.textContent)).toEqual(['New or changed · 1', 'Read before · 2']);
+      expect(folds().map(f => [f.textContent, f.getAttribute('aria-expanded')])).toEqual([['Feedback1', 'false'], ['Reference1', 'false']]);
+      expect(folds()[0].title).toContain('How you want the agent to work');
+      expect([...memory().querySelectorAll('.hs-docs-description')].map(p => p.textContent)).toEqual(['Given to every session of this project: one line per note.', 'Write keys as links']);
+      // The row cuts it off where it does not fit, so the tooltip has it whole
+      expect([...memory().querySelectorAll<HTMLButtonElement>('.hs-docs-list button')][1].title).toMatch(/^Write keys as links\nChanged · /);
+      // The header names the memory
+      expect(host.querySelector('.hs-docs-whose')?.textContent).toBe('Claude Code · ~/work/repo');
       // One memory folder, the session's own: nothing to say about whose it is
       expect(memory().querySelector('.hs-stats-note')).toBeNull();
       // Memory is not listed a second time among the folder's documents
@@ -193,10 +200,38 @@ describe('A session’s agent documents', () => {
       expect([...host.querySelectorAll('[aria-label="This folder"] section h4')].map(h => h.textContent)).toEqual(['Instructions · 1', 'Plans · 1 new · 1', 'Skills · 1 new · 1']);
     });
 
+    it('lists new and changed notes of every type together, newest first, and says which is which', async () => {
+      agents.store.setState({ entries: [...ENTRIES, ...NOTES, note('just-written', { memoryType: 'project', modified: 8, isNew: true, unread: true })] });
+      await render(<SessionDocuments folder="/work/repo" active/>); await flush();
+      expect(titles('Memory')).toEqual(['Index (MEMORY.md)', 'just-written', 'links-not-hashes']);
+      expect([...memory().querySelectorAll('.hs-docs-status')].map(s => s.textContent)).toEqual(['New', 'Changed']);
+      expect([...memory().querySelectorAll('.hs-docs-list button.unread')].map(b => b.classList.contains('changed'))).toEqual([false, true]);
+    });
+
+    it('unfolds the read notes of a type, and finds them unfolded after one was opened', async () => {
+      await render(<SessionDocuments folder="/work/repo" active/>); await flush();
+      await fold('Reference');
+      expect(titles('Memory')).toEqual(['Index (MEMORY.md)', 'links-not-hashes', 'one-list']);
+      await open('one-list');
+      await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Back to the agent documents"]')!.click()); await flush();
+      expect(titles('Memory')).toEqual(['Index (MEMORY.md)', 'links-not-hashes', 'one-list']);
+      await fold('Reference');
+      expect(titles('Memory')).toEqual(['Index (MEMORY.md)', 'links-not-hashes']);
+    });
+
+    it('with nothing unread has the folds alone, with nothing read no folds', async () => {
+      agents.store.setState({ entries: NOTES.map(n => ({ ...n, unread: false })) });
+      await render(<SessionDocuments folder="/work/repo" active/>); await flush();
+      expect([...memory().querySelectorAll('section h4')].map(h => h.textContent)).toEqual(['Read before · 3']);
+      await act(async () => agents.store.setState({ entries: NOTES.map(n => ({ ...n, unread: true })) })); await flush();
+      expect([...memory().querySelectorAll('section h4')].map(h => h.textContent)).toEqual(['New or changed · 3']);
+    });
+
     it('of the main work tree is listed in a work tree the backend names, and says whose it is', async () => {
       agents.store.setState({ entries: [...ENTRIES, ...NOTES.map(n => ({ ...n, sharedWith: ['/work/repo/wt/fix'] }))] });
       await render(<SessionDocuments folder="/work/repo/wt/fix" active/>); await flush();
-      expect(titles('Memory')).toEqual(['Index (MEMORY.md)', 'fresh-validator', 'links-not-hashes', 'one-list']);
+      expect(titles('Memory')).toEqual(['Index (MEMORY.md)', 'links-not-hashes']);
+      expect(host.querySelector('.hs-docs-whose')).toBeNull();
       expect(memory().querySelector('.hs-stats-note')?.textContent).toBe('Claude Code keeps one memory for a repository: these are the notes of its main work tree, ~/work/repo.');
       expect(titles('This folder')).toEqual([]);
       // A work tree the backend did not name lists none
