@@ -3019,9 +3019,6 @@ pub const ENDPOINT_NOT_ON_WINDOWS: &str = "An inference endpoint is not used on 
 mod tests {
     use super::*;
 
-    /// MCR-408: an endpoint's launch carries no credential. Every variable
-    /// that can hold one is the fixed `KEYLESS`, any key flag is
-    /// `KEYLESS`, and no other line or file names a key. Windows refuses it
     #[test]
     fn a_head_value_is_read_only_as_far_as_it_stands() {
         struct Counted<'a>(&'a [u8], usize);
@@ -3044,6 +3041,9 @@ mod tests {
         assert_eq!(value_from(&mut &b""[..], "cwd"), None);
     }
 
+    /// MCR-408: an endpoint's launch carries no credential. Every variable
+    /// that can hold one is the fixed `KEYLESS`, any key flag is
+    /// `KEYLESS`, and no other line or file names a key. Windows refuses it
     #[test]
     fn no_endpoint_launch_carries_a_credential() {
         let credential = |name: &str| ["KEY", "TOKEN", "HEADERS", "SECRET", "AUTH"].iter().any(|w| name.to_ascii_uppercase().contains(w));
