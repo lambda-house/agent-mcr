@@ -232,9 +232,12 @@ mod tests {
         let mut busy = row.clone();
         busy["shells"] = json!([{}]);
         assert!(!matches(&busy, table));
-        for cmd in ["", "(bash)", "[bash]", "-zsh", "/bin/sh -c build", "cmd.exe /c build", "pwsh.exe"] {
-            assert!(!matches(&row, &[root.clone(), process(11, 10, "helper"), process(12, 11, cmd)]));
+        let unix = ["-ksh", "-tcsh", "-csh", "ksh", "/bin/ksh -c build", "/bin/tcsh -c build", "/bin/csh -fc build"];
+        for cmd in ["", "(bash)", "[bash]", "-zsh", "/bin/sh -c build", "cmd.exe /c build", "pwsh.exe"].into_iter().chain(unix) {
+            assert!(!matches(&row, &[root.clone(), process(11, 10, "helper"), process(12, 11, cmd)]), "{cmd}");
         }
+        // A helper that is no shell keeps nothing
+        assert!(matches(&row, &[root.clone(), process(11, 10, "helper"), process(12, 11, "/opt/kshd serve")]));
     }
 
     fn handoff(s: &mut Store, id: &str, role: &str) {

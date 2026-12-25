@@ -1114,13 +1114,16 @@ fn split_first_arg(command: &str) -> (&str, &str) {
     }
 }
 
+/// The shell a command line starts, by how that shell takes a command on its
+/// line. Nothing is ever typed by it. `posix` says no more than `-c <command>`:
+/// fish, csh and tcsh take that too, and have another syntax (MCR-664).
 fn shell_kind(command: &str) -> Option<&'static str> {
     let (program, _) = split_first_arg(command);
     let base = program.rsplit(['/', '\\']).next().unwrap_or(program);
     let lower = base.to_ascii_lowercase();
     let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
     match stem {
-        "bash" | "zsh" | "sh" | "dash" | "fish" => Some("posix"),
+        "bash" | "zsh" | "sh" | "dash" | "ksh" | "fish" | "csh" | "tcsh" => Some("posix"),
         "cmd" => Some("cmd"),
         "powershell" | "pwsh" => Some("powershell"),
         _ => None,
@@ -28990,6 +28993,11 @@ Esc to cancel";
             p(30, 10, 5, "/bin/zsh -lc sleep 240"),
             p(40, 1, 9, "/bin/zsh -c other session"),
         ];
+        // MCR-664: the other shells of a Unix system, by path or name. One
+        // that runs no command, as a login shell, is not listed as one
+        let others = ["/bin/ksh -c sleep 1", "/bin/tcsh -c sleep 2", "csh -fc sleep 3", "-ksh", "-tcsh", "-csh", "/bin/ksh"];
+        let others: Vec<Process> = std::iter::once(p(10, 1, 3000, "claude")).chain((50..).zip(others).map(|(pid, command)| p(pid, 10, 100 - pid as u64, command))).collect();
+        assert_eq!(shells(&others, 10, 1_000_000).iter().map(|s| s.command.as_str()).collect::<Vec<_>>(), ["sleep 1", "sleep 2", "sleep 3"]);
         let found = shells(&table, 10, 1_000_000);
         // Oldest first; named by what runs inside, never by the MCP servers or the bridge
         assert_eq!(found.iter().map(|s| (s.pid, s.command.as_str(), s.started)).collect::<Vec<_>>(), [(20, "cargo test -p kafka --lib control", 869_000), (30, "sleep 240", 995_000)]);
