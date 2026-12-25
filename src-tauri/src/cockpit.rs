@@ -1583,9 +1583,13 @@ impl Cockpit {
     }
 
     /// Whether the open need `id` of the caller still waits for the operator:
-    /// they did not type where its answer goes since it was asked.
+    /// since it was asked they typed neither where its answer goes nor in the
+    /// caller's own terminal. Unlike `outdated` this counts for the Supervisor
+    /// too: here a line too many costs one notification, not a wrong mark.
     pub fn waits(&self, who: &Who, id: &str, facts: &Facts) -> bool {
-        self.has_need(who, id) && !self.outdated(facts).iter().any(|o| o.need && o.by == who.key() && o.id == id)
+        let Some(n) = self.need(who, id).filter(|n| n.open()) else { return false };
+        let typed = facts.sessions.get(who.id).and_then(|f| f.typed).is_some_and(|at| at > n.updated);
+        !typed && !self.outdated(facts).iter().any(|o| o.need && o.by == who.key() && o.id == id)
     }
 
     /// Another open need of the caller on exactly the references of `id` (MCR-702).
