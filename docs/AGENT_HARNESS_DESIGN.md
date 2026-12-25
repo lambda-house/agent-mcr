@@ -1177,7 +1177,7 @@ No projection is registered: the engine's follower polls the journal every 25 ms
 ### Rules that keep it deterministic
 
 1. **Time enters only in a command.** `decide` reads no clock, file, store or screen. A deadline is an absolute time in the state; the service's loop sends `Tick{now}` to a track whose next deadline is due. The engine's timers are not used: they are not stored and an entity is recovered only by its next command.
-2. **Every command has an id** and runs once: a message id, a report id, the id of the MCP request. The reply is a small acknowledgement with a revision, because the engine keeps each answer in the entity's state; a summary is read by a command of its own.
+2. **Every command that writes has an id** and runs once: a message id, a report id, the id of the MCP request. The engine runs a command that has no id, so the service's own type for a writing command makes the id mandatory; the engine refuses an id that comes again with a different command. The reply is a small acknowledgement with a revision, because the engine keeps each answer in the entity's state; a summary is read by a command of its own, which needs no id.
 3. **A fact born under the store's lock** (a state change, with its source and sequence number) is put into a queue in memory under the lock and sent by one thread in order. The tracker is never called with the store locked and never from `terminal_input`.
 4. **A gap is recorded, not hidden.** A skipped sequence number is an event. At start the service sends each open track what the store holds, and the difference is an event.
 5. **A failed append is an error to the caller**, never a success. A track that cannot be written is a row of the needs list.
@@ -1207,6 +1207,33 @@ A pure function of the track's state and the time of the command. Each rule writ
 | outdated | the owner typed in a session a need points at | a message to its author |
 
 A message to a lead is inbox data with fixed text and ids. The watchdog never interrupts, restarts or ends a session and never answers a prompt.
+
+### Measured on the engine
+
+One run on 2026-12-25 of a throwaway program (not in the repository) on teob-rust `bf878eb`: a release build on this Mac, a SQLite file, a load of about 4.5. The figures give the order of size and are no benchmark.
+
+| What | Result |
+|---|---|
+| One command that writes one event (300 of them) | median 1.0 ms, 95% below 1.6 ms, worst 3.6 ms |
+| The same with a command id | median 1.1 ms, 95% below 1.6 ms, worst 6.9 ms |
+| A read of a resident track | median 0.03 ms |
+| 10,000 events in 100 commands | 0.30 to 0.34 s |
+| Recovery of a track of 10,000 events | 46 ms from the start of its journal, 6 ms with a snapshot every 1,000 events |
+| A page of 200 events of the journal | 5 ms |
+| The first command to each of 50 new tracks | 157 ms in all |
+| The process with 51 resident tracks | 13 MB at its peak |
+| A host with classes only, idle for 30 s | about 10 ms of CPU |
+| The file | 25.6 MB for 30,650 events of about 190 bytes each: about 0.8 KiB an event |
+
+What follows from it:
+
+- A command can be awaited by the caller of a tool; the feeder needs no batching.
+- A track takes a snapshot every 1,000 events. Statistics are read from the resident state, not folded from the journal.
+- Each 1,000 events a day are about 0.8 MB a day and about 75 MB in 90 days. The journal therefore holds top-level facts, not every hook, and the deletion of ended tracks (CORE-1026) is needed, not optional.
+- The engine sets SQLite's `synchronous=FULL` and not `fullfsync`, so on macOS an append survives the end of the service but not certainly a power cut. The state file has the same limit today.
+- The six crates build on Rust 1.97.1; no toolchain change is needed on this Mac.
+
+Not checked: a journal file past the engine's SQL schema baseline, and the crates under the Windows compile gate and on Linux. Both belong to the first slice (MCR-723).
 
 ### Trust
 
