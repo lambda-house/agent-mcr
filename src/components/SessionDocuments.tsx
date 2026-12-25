@@ -1,5 +1,5 @@
 import { incident, useIncidentState, useVisibleIncident } from '../utils/incidents';
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, ArrowLeft, Bot, Brain, ChevronRight, RotateCw } from 'lucide-react';
 import { Button } from '@lambda-house/ui';
 import { enableAgents, refreshAgents, useAgents, type AgentEntry, type AgentKind } from '@lambda-house/agents';
@@ -8,6 +8,7 @@ import { agents, useWatchAgents } from '../agents';
 import { homeFolder } from '../utils/tauri';
 import { formatAge } from '../utils/agent';
 import { MEMORY_TYPES, byKind, documentsOf, isMemoryIndex, memoryOf, memoryTypeLabel, noteLinks, noteSession, placeOf, type MemoryStore, type SessionDoc } from '../utils/sessionDocs';
+import { checkIndex, type IndexCheck } from '../utils/memoryIndex';
 import { AGENT_DOCUMENTS_SETTING } from './AgentDocumentsAccess';
 
 // The memory and the agent documents of a session's folder, in its Memory
@@ -16,10 +17,12 @@ import { AGENT_DOCUMENTS_SETTING } from './AgentDocumentsAccess';
 // session works in, then the agents' own (utils/sessionDocs.ts). Memory comes
 // first (MCR-462): each memory folder's index, then the notes that are new or
 // changed since they were read, newest first, then the read ones folded by
-// type; then the folder's other documents by kind. One document at a time in
-// the reader's rendering (Shiki, Mermaid, "changed since you read it"); a
-// note says its type, what it is about and the session that wrote it, and its
-// `[[name]]` links open the note of that name. Read only: nothing here edits.
+// type; a note no line of the index points to is marked, and a line whose
+// file is not there is named (MCR-471); then the folder's other documents by
+// kind. One document at a time in the reader's rendering (Shiki, Mermaid,
+// "changed since you read it"); a note says its type, what it is about and
+// the session that wrote it, and its `[[name]]` links open the note of that
+// name. Read only: nothing here edits.
 // Reading them is turned off in Settings (AgentDocumentsAccess.tsx).
 
 /** Kinds whose entries show their description (a skill is what it says it does), as in the agents' own list. */
@@ -138,17 +141,17 @@ export default function SessionDocuments({ folder, active }: { folder: string; a
 }
 
 /** One document on one line: its name, what it says it is about as far as it fits (whole in the tooltip), its age. */
-function DocumentRow({ entry, description, folder, open }: { entry: AgentEntry; description?: string | null; folder: string; open: (path: string) => void }) {
+function DocumentRow({ entry, description, unlisted, folder, open }: { entry: AgentEntry; description?: string | null; unlisted?: boolean; folder: string; open: (path: string) => void }) {
   const status = entry.isNew ? 'New' : entry.unread ? 'Changed' : null;
   const place = placeOf(entry.path, folder);
   return <li>
-    <button type="button" onClick={() => open(entry.path)} title={[description, status ? `${status} · ${place}` : place].filter(Boolean).join('\n')}
+    <button type="button" onClick={() => open(entry.path)} title={[description, status ? `${status} · ${place}` : place, unlisted && 'No line of MEMORY.md points to this note: a session is not told of it.'].filter(Boolean).join('\n')}
       className={[status && 'unread', status === 'Changed' && 'changed', !description && 'bare'].filter(Boolean).join(' ') || undefined}>
       <span className="hs-docs-dot" aria-hidden/>
       <span className="hs-stats-name">{titleOf(entry)}</span>
       {status && <span className="hs-docs-status">{status}</span>}
       {description && <span className="hs-docs-description">{description}</span>}
-      <span className="hs-changes-counts">{formatAge(entry.modified)}</span>
+      <span className="hs-changes-counts">{unlisted && <><span className="hs-docs-unlisted">not in the index</span> · </>}{formatAge(entry.modified)}</span>
     </button>
   </li>;
 }
@@ -165,6 +168,30 @@ const DocumentList = memo(function DocumentList({ label, kind, entries, folder, 
   </section>;
 });
 
+/**
+ * A memory's index against its notes, read as any document of the list is.
+ * Null while there is no index, or its text as the scan last saw it is not
+ * read or cannot be (opening it says why): then nothing is marked.
+ */
+function useIndexCheck({ index, files }: MemoryStore): IndexCheck | null {
+  const reader = useReaderContext();
+  const path = index?.path, modified = index?.modified;
+  const [read, setRead] = useState<{ path: string; modified?: number; text: string } | null>(null);
+  useEffect(() => {
+    if (path === undefined) return;
+    let live = true;
+    reader.host.readFile(path).then(text => { if (live) setRead({ path, modified, text }); }).catch(() => {});
+    return () => { live = false; };
+  }, [reader, path, modified]);
+  return useMemo(() => index && read && read.path === index.path && read.modified === index.modified
+    ? checkIndex(read.text, index, files) : null, [index, files, read]);
+}
+
+function MissingNotes({ check }: { check: IndexCheck | null }) {
+  if (!check?.missing.length) return null;
+  return <p className="hs-stats-note hs-docs-missing">In the index, but the file is not there: {check.missing.map(m => `${m.title} (${m.file})`).join(', ')}</p>;
+}
+
 const whoseOf = (store: MemoryStore) => [store.agent, store.about].filter(Boolean).join(' · ');
 
 /**
@@ -177,6 +204,8 @@ const MemoryNotes = memo(function MemoryNotes({ store, named, folder, open, unfo
 }) {
   const unread = store.groups.flatMap(g => g.entries.filter(isUnread)).sort((a, b) => b.modified - a.modified);
   const read = store.groups.map(g => ({ ...g, entries: g.entries.filter(e => !isUnread(e)) })).filter(g => g.entries.length > 0);
+  const check = useIndexCheck(store);
+  const unlisted = (e: AgentEntry) => !!check?.unlisted.has(e.path);
   const whose = store.reads === 'shared'
     ? `${store.agent || 'The agent'} keeps one memory for a repository: these are the notes of its main work tree, ${store.about}.`
     : named || store.reads === 'below' ? whoseOf(store) : '';
@@ -185,10 +214,11 @@ const MemoryNotes = memo(function MemoryNotes({ store, named, folder, open, unfo
     {store.index && <ul className="hs-changes-files hs-docs-list">
       <DocumentRow entry={store.index} description={INDEX_ABOUT} folder={folder} open={open}/>
     </ul>}
+    <MissingNotes check={check}/>
     {unread.length > 0 && <section aria-label="New or changed">
       <h4>New or changed · {unread.length}</h4>
       <ul className="hs-changes-files hs-docs-list">
-        {unread.map(e => <DocumentRow key={e.path} entry={e} description={e.description} folder={folder} open={open}/>)}
+        {unread.map(e => <DocumentRow key={e.path} entry={e} description={e.description} unlisted={unlisted(e)} folder={folder} open={open}/>)}
       </ul>
     </section>}
     {read.length > 0 && <section aria-label="Read before">
@@ -196,14 +226,15 @@ const MemoryNotes = memo(function MemoryNotes({ store, named, folder, open, unfo
       {read.map(group => {
         const key = `${store.dir}\n${group.type}`;
         const shown = unfolded.has(key);
+        const lost = group.entries.filter(unlisted).length;
         return <div key={group.type}>
           <button type="button" className="hs-docs-fold" aria-expanded={shown} title={group.about} onClick={() => toggle(key)}>
             <ChevronRight size={12} aria-hidden/>
             <span>{group.label}</span>
-            <span className="hs-changes-counts">{group.entries.length}</span>
+            <span className="hs-changes-counts">{group.entries.length}{lost > 0 && <> · <span className="hs-docs-unlisted">{lost} not in the index</span></>}</span>
           </button>
           {shown && <ul className="hs-changes-files hs-docs-list">
-            {group.entries.map(e => <DocumentRow key={e.path} entry={e} description={e.description} folder={folder} open={open}/>)}
+            {group.entries.map(e => <DocumentRow key={e.path} entry={e} description={e.description} unlisted={unlisted(e)} folder={folder} open={open}/>)}
           </ul>}
         </div>;
       })}
@@ -212,9 +243,10 @@ const MemoryNotes = memo(function MemoryNotes({ store, named, folder, open, unfo
   </section>;
 });
 
-/** Above a memory's text: for a note its type, what it is about and where it comes from; for the index what it is. */
-function MemoryAbout({ entry, content }: { entry: SessionDoc; content: string | null }) {
-  if (isMemoryIndex(entry)) return <div className="hs-docs-about"><p>{INDEX_ABOUT}</p></div>;
+/** Above a memory's text: for a note its type, what it is about and where it comes from; for the index what it is and which of its lines lead nowhere. */
+function MemoryAbout({ entry, content, listed }: { entry: SessionDoc; content: string | null; listed: AgentEntry[] }) {
+  const check = useMemo(() => isMemoryIndex(entry) && content !== null ? checkIndex(content, entry, listed) : null, [entry, content, listed]);
+  if (isMemoryIndex(entry)) return <div className="hs-docs-about"><p>{INDEX_ABOUT}</p><MissingNotes check={check}/></div>;
   const type = memoryTypeLabel(entry);
   const session = content ? noteSession(content) : '';
   return <div className="hs-docs-about">
@@ -282,9 +314,10 @@ function DocumentView({ entry, folder, listed, open, back }: {
   // The viewer keeps one `changes` host for as long as the same note is open: the reader counts
   // a new host as leaving the document and marks it read, so a host made anew at each store
   // update (a new `entry` or `listed`) marked an open note read over and over and lost its
-  // change marks. The links use the entry and list as they are when the copy is read.
+  // change marks. The links use the entry and list on screen when the copy is
+  // read, set once a render is kept (React may drop one) and before the reader's own effects.
   const latest = useRef({ entry, listed });
-  latest.current = { entry, listed };
+  useLayoutEffect(() => { latest.current = { entry, listed }; }, [entry, listed]);
   const memory = entry.kind === 'memory';
   const viewer = useMemo((): Reader => {
     const changes = reader.host.changes;
@@ -303,7 +336,7 @@ function DocumentView({ entry, folder, listed, open, back }: {
       <strong title={entry.path}>{titleOf(entry)}</strong>
       <span className="hs-docs-place" title={entry.path}>{placeOf(entry.path, folder)}</span>
     </header>
-    {entry.kind === 'memory' && <MemoryAbout entry={entry} content={content}/>}
+    {entry.kind === 'memory' && <MemoryAbout entry={entry} content={content} listed={listed}/>}
     {note && <p className="hs-stats-note" role="status">{note}</p>}
     {error
       ? <p className="hs-stats-note hs-changes-error">{error}</p>

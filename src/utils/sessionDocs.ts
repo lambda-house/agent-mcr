@@ -119,7 +119,7 @@ export const memoryTypeLabel = (e: SessionDoc) => MEMORY_TYPES.find((t) => t.typ
 
 const fileName = (path: string) => path.split(/[\\/]/).pop() ?? '';
 /** The memory folder a note lies in: `…/projects/<project>/memory`; the file's own folder when it is not below one. */
-const memoryFolder = (path: string) => /^(.*[\\/]projects[\\/][^\\/]+[\\/]memory)[\\/]/.exec(path)?.[1] ?? path.replace(/[\\/][^\\/]*$/, '');
+export const memoryFolder = (path: string) => /^(.*[\\/]projects[\\/][^\\/]+[\\/]memory)[\\/]/.exec(path)?.[1] ?? path.replace(/[\\/][^\\/]*$/, '');
 const AGENT_NAMES: Record<string, string> = { claude: 'Claude Code', codex: 'Codex', gemini: 'Gemini CLI', qwen: 'Qwen Code' };
 const agentOf = (path: string) => AGENT_NAMES[AGENT_HOME.exec(norm(path))?.[2] ?? ''] ?? '';
 
@@ -135,7 +135,9 @@ export interface MemoryStore {
   about: string;
   /** How a session in the folder asked for comes to read it: it is about that folder, shared with it, or about a folder below it. */
   reads: 'own' | 'shared' | 'below';
-  /** `MEMORY.md`, when it has one. */
+  /** Every file listed in it, an index of a folder below it included. */
+  files: SessionDoc[];
+  /** Its own `MEMORY.md`, when it has one: not that of a folder below it. */
   index: SessionDoc | null;
   /** The notes by type, each newest first; types with none are left out. */
   groups: { type: string; label: string; about: string; entries: SessionDoc[] }[];
@@ -168,7 +170,8 @@ export function memoryOf(entries: SessionDoc[], folder: string): MemoryStore[] {
       agent: agentOf(first.path),
       about: first.group,
       reads: first.folder != null && norm(first.folder) === norm(folder) ? 'own' : sharedWith(first, folder) ? 'shared' : 'below',
-      index: files.find(isMemoryIndex) ?? null,
+      files,
+      index: files.find((e) => isMemoryIndex(e) && e.path.length === dir.length + '/MEMORY.md'.length) ?? null,
       groups: [...MEMORY_TYPES, UNTYPED].map((t) => ({ ...t, entries: notes.filter((e) => typeOf(e) === t.type) })).filter((g) => g.entries.length > 0),
       count: notes.length,
     };
@@ -181,13 +184,17 @@ export function noteSession(content: string): string {
   return /^[ \t]+originSessionId:[ \t]*["']?([A-Za-z0-9-]+)["']?[ \t]*\r?$/m.exec(header)?.[1] ?? '';
 }
 
-/** The way from one file to another in the same memory folder, as a link writes it. */
+/**
+ * The way from one file to another in the same memory folder, as a link
+ * writes it: `#`, `?` and `%` encoded, or the reader would cut the name there
+ * or decode it into another.
+ */
 function wayTo(from: string, to: string): string {
   const a = norm(from).split('/'), b = norm(to).split('/');
   a.pop();
   let same = 0;
   while (same < a.length && same < b.length - 1 && a[same] === b[same]) same++;
-  return [...a.slice(same).map(() => '..'), ...b.slice(same)].join('/');
+  return [...a.slice(same).map(() => '..'), ...b.slice(same)].join('/').replace(/[%#?]/g, encodeURIComponent);
 }
 
 /**

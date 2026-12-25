@@ -70,6 +70,7 @@ describe('Work pane', () => {
       ['Ready', ['w-1']], ['In work', ['w-2']], ['Held', ['w-3']], ['Parked', ['w-4']], ['Closed in the last 7 days', ['w-5']],
     ]);
     expect(rowOf('w-2').textContent).toContain('held by Claude Code (mcr-426), claim ends in 20 min');
+    expect(rowOf('w-2').textContent).not.toContain('not ready');
     expect(rowOf('w-3').textContent).toContain('waits for w-1 · gate w-3:1 (approval)');
     expect(rowOf('w-1').textContent).toContain('task · P1 · created just now');
     expect(rowOf('w-5').textContent).toContain('closed just now');
@@ -77,6 +78,15 @@ describe('Work pane', () => {
     expect(rowOf('w-5').querySelector('b')).toBeNull();
     expect(rowOf('w-5').textContent).toContain('<b>Closed</b> one');
     expect(host.textContent).toContain('2 more items matched than were read. 14 items closed earlier are not shown.');
+  });
+
+  // MCR-433
+  it('says which gate failed on an item in work, also when it waits for nothing', async () => {
+    const [taken, ...rest] = project.blocked;
+    vi.mocked(harnessApi.work).mockResolvedValue({ ...project, blocked: [{ ...taken, failed: ['w-2:1 timed out'] }, ...rest] });
+    await act(async () => root.render(<WorkPanel/>)); await flush();
+    expect(groups()[1]).toEqual(['In work', ['w-2']]);
+    expect(rowOf('w-2').textContent).toContain('held by Claude Code (mcr-426), claim ends in 20 min · failed gate w-2:1 timed out');
   });
 
   it('links a strict jira key only, to the site Settings → Links names, and opens it in the browser', async () => {
