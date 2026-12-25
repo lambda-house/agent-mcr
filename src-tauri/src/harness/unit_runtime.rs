@@ -3570,6 +3570,199 @@ mod tests {
         super::super::tests::stop_test_runner(&dir, server);
     }
 
+    /// Ticks until one looked at a member. A close defers to a launch, and another test's launch may hold that lock.
+    /// One that asked for the processes was not deferred: its member is ready but for what the test holds back
+    #[cfg(unix)]
+    fn until_looked(looked: &std::cell::Cell<u32>, tick: impl Fn()) {
+        let before = looked.get();
+        for _ in 0..400 {
+            tick();
+            if looked.get() > before {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        panic!("no close looked at a member");
+    }
+
+    // MCR-652: a member that handed off is closed only once its subagents and the operator's keys are quiet, and the
+    // lead only once every other member's exit shows
+    #[cfg(unix)]
+    #[test]
+    fn a_finished_unit_closes_its_members_and_its_lead_last() {
+        use crate::runner::lock;
+        use std::sync::Arc;
+        let base = crate::ipc::test_socket_dir("unitclose");
+        std::fs::create_dir_all(&base).unwrap();
+        let temp = tempfile::tempdir_in(base).unwrap();
+        let dir = dunce::canonicalize(temp.path()).unwrap();
+        let repo = dir.join("track/repo");
+        crate::worktrees::tests::init(&repo);
+        runner::set_consent(&dir, true).unwrap();
+        std::fs::write(dir.join("features.json"), r#"{"preset":"alpha"}"#).unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (_spawned, server) = super::super::tests::recording_runner(&dir, events.clone(), std::time::Duration::ZERO, false);
+        let mut h = Harness::open(&dir);
+        let home = dir.join("home");
+        h.launch_home = Some(home.clone());
+        let mut req = request(&repo);
+        (req["local"], req["project"]) = (json!(true), json!(""));
+        let call = |req: &Value| h.control(&json!({"op":"unit_runtime","request":req}));
+        req["digest"] = call(&req).unwrap()["digest"].clone();
+        (req["action"], req["issue"]) = (json!("start"), json!("Correct addition"));
+        let lead = call(&req).unwrap()["started"]["session"].as_str().unwrap().to_owned();
+        let start = || h.agent_tool(&lead, "unit", &json!({"action":"engineer"})).unwrap()["started"].as_str().unwrap().to_owned();
+        let (first, second) = (start(), start());
+        for (id, pid) in [(&lead, 101), (&first, 102), (&second, 103)] {
+            // Nothing typed, as the runner counts the keys of a session's view
+            h.runner(json!({"op":"test-set","id":id,"set":{"pid":pid,"viewInputs":0,"inputPending":0}})).unwrap();
+        }
+        // One subagent of the first engineer runs, in Claude Code's own files
+        let transcript = home.join(".claude/projects/-example/first.jsonl");
+        let agents = transcript.with_extension("").join("subagents");
+        std::fs::create_dir_all(&agents).unwrap();
+        let subagent = |reason: Value| {
+            let line = json!({"type":"assistant","message":{"stop_reason":reason}});
+            std::fs::write(agents.join("agent-a1.jsonl"), format!("{line}\n")).unwrap();
+        };
+        subagent(json!("tool_use"));
+        h.update(|s| s.sessions.get_mut(&first).unwrap().transcript = Some(transcript.display().to_string()));
+        let finish = |id: &str| {
+            h.agent_tool(id, "set_status", &json!({"role":"member"})).unwrap();
+            h.agent_tool(id, "read_inbox", &json!({})).unwrap();
+            h.agent_tool(id, "report", &json!({"kind":"done","text":format!("Final handoff of {id}")})).unwrap();
+            h.hook(id, "Stop", &json!({"last_assistant_message":"handoff"}));
+        };
+        for id in [&first, &second, &lead] {
+            finish(id);
+        }
+
+        let looked = std::cell::Cell::new(0);
+        let quiet = || {
+            looked.set(looked.get() + 1);
+            [101, 102, 103].map(|pid| super::super::Process { pid, command: "claude".into(), ..Default::default() }).to_vec()
+        };
+        let tick = || h.close_units_with(runner::now_ms() + 6000, &quiet);
+        let look = || until_looked(&looked, tick);
+        let signalled = || lock(&events).iter().filter_map(|e: &String| e.strip_prefix("signal ").map(str::to_owned)).collect::<Vec<_>>();
+        // The list of subagents has its own worker
+        let until = |ids: &[&String]| {
+            for _ in 0..400 {
+                if signalled().len() >= ids.len() {
+                    break;
+                }
+                tick();
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            assert_eq!(signalled().iter().collect::<Vec<_>>(), ids);
+        };
+        // The second engineer closes. The first has a subagent at work, and the lead waits for it
+        until(&[&second]);
+        look();
+        assert_eq!(signalled(), [second.clone()]);
+        let exited = |id: &str| h.runner_sessions().unwrap().iter().any(|row| row["id"] == id && !row["exit"].is_null());
+        assert!(exited(&second) && !exited(&first) && !exited(&lead));
+
+        // A key a moment ago, or one still on its way in, may be the operator's next line
+        subagent(json!("end_turn"));
+        let keys = |set: Value| h.runner(json!({"op":"test-set","id":first,"set":set})).unwrap();
+        // Read past the list's own age, so that only the keys keep it
+        let served = || h.session_rows(false).unwrap().into_iter().find(|row| row["id"] == first).unwrap()["subagents"][0]["finished"] == true;
+        keys(json!({"viewInputs":1,"viewQuiet":100}));
+        for _ in 0..400 {
+            if served() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(served());
+        for set in [json!({"viewQuiet":100}), json!({"viewQuiet":60_000,"inputPending":1}), json!({"viewQuiet":null,"inputPending":0})] {
+            keys(set.clone());
+            look();
+            assert_eq!(signalled(), [second.clone()], "{set}");
+        }
+
+        // Its process takes a while to exit. Only then is its checkout looked at, and only then does the lead close
+        let checkout = lock(&h.store).sessions[&first].worktree.clone().unwrap().path;
+        h.runner(json!({"op":"test-late-exit","lists":3})).unwrap();
+        keys(json!({"viewQuiet":60_000}));
+        until(&[&second, &first]);
+        assert!(exited(&first) && !checkout.exists());
+        let closing = |id: &str| lock(&h.store).reports.iter().rfind(|r| r.session == id).unwrap().text.clone();
+        assert!(closing(&first).contains("closure of its engineer") && closing(&first).contains("Removed worktree"), "{}", closing(&first));
+        until(&[&second, &first, &lead]);
+        // What each handed in stays to be read
+        for id in [&lead, &first, &second] {
+            let handoff = format!("Final handoff of {id}");
+            assert!(lock(&h.store).reports.iter().any(|r| r.session == *id && r.text == handoff));
+        }
+        super::super::tests::stop_test_runner(&dir, server);
+    }
+
+    // MCR-652: in a folder with no checkout nothing waits for a member's exit, so the lead must see it in the list
+    #[cfg(unix)]
+    #[test]
+    fn a_lead_stays_while_a_closed_members_process_still_runs() {
+        use crate::runner::lock;
+        use std::sync::Arc;
+        let base = crate::ipc::test_socket_dir("unitslow");
+        std::fs::create_dir_all(&base).unwrap();
+        let temp = tempfile::tempdir_in(base).unwrap();
+        let dir = dunce::canonicalize(temp.path()).unwrap();
+        let folder = dir.join("track/notes");
+        std::fs::create_dir_all(&folder).unwrap();
+        runner::set_consent(&dir, true).unwrap();
+        std::fs::write(dir.join("features.json"), r#"{"preset":"alpha"}"#).unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (_spawned, server) = super::super::tests::recording_runner(&dir, events.clone(), std::time::Duration::ZERO, false);
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+        let mut req = request(&folder);
+        (req["local"], req["project"], req["base"]) = (json!(true), json!(""), json!(""));
+        let call = |req: &Value| h.control(&json!({"op":"unit_runtime","request":req}));
+        req["digest"] = call(&req).unwrap()["digest"].clone();
+        (req["action"], req["issue"]) = (json!("start"), json!("Tidy the notes"));
+        let lead = call(&req).unwrap()["started"]["session"].as_str().unwrap().to_owned();
+        let engineer = h.agent_tool(&lead, "unit", &json!({"action":"engineer"})).unwrap()["started"].as_str().unwrap().to_owned();
+        for (id, pid) in [(&lead, 101), (&engineer, 102)] {
+            h.runner(json!({"op":"test-set","id":id,"set":{"pid":pid}})).unwrap();
+        }
+        for id in [&engineer, &lead] {
+            h.agent_tool(id, "set_status", &json!({"role":"member"})).unwrap();
+            h.agent_tool(id, "read_inbox", &json!({})).unwrap();
+            h.agent_tool(id, "report", &json!({"kind":"done","text":"Final handoff"})).unwrap();
+            h.hook(id, "Stop", &json!({"last_assistant_message":"handoff"}));
+        }
+        // Until the test says so, no list shows an exit
+        h.runner(json!({"op":"test-late-exit","lists":1_000_000})).unwrap();
+        let looked = std::cell::Cell::new(0);
+        let quiet = || {
+            looked.set(looked.get() + 1);
+            [101, 102].map(|pid| super::super::Process { pid, command: "claude".into(), ..Default::default() }).to_vec()
+        };
+        let tick = || h.close_units_with(runner::now_ms() + 6000, &quiet);
+        let look = || until_looked(&looked, tick);
+        let signalled = |id: &str| lock(&events).iter().any(|e: &String| *e == format!("signal {id}"));
+        let until = |id: &str| {
+            for _ in 0..400 {
+                if signalled(id) {
+                    break;
+                }
+                tick();
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            assert!(signalled(id));
+        };
+        until(&engineer);
+        // Even if the store already took the engineer for ended, the runner's list decides
+        h.update(|s| s.sessions.get_mut(&engineer).unwrap().state = super::super::ENDED.into());
+        look();
+        assert!(!signalled(&lead));
+        h.runner(json!({"op":"test-set","id":engineer,"set":{"exit":{"code":0,"signal":null,"at":1}}})).unwrap();
+        until(&lead);
+        super::super::tests::stop_test_runner(&dir, server);
+    }
+
     #[cfg(unix)]
     #[test]
     fn operator_control_uses_real_worktrees_and_a_recording_runner() {
