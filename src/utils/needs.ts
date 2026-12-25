@@ -23,6 +23,7 @@ export type ActionWord = 'Approve' | 'Decide' | 'Unblock';
 /** What a row asks of the operator, in one word: a go, a choice, or to clear what stands in the way. */
 export function actionWord(a: CockpitAction): ActionWord {
   if (a.kind === 'answer_prompt' || a.live?.prompt || a.kind === 'typed_word') return 'Approve';
+  if (a.answerFrom === 'someone_else') return 'Unblock';
   return a.kind === 'decision' || a.kind === 'question' || a.kind === 'report' ? 'Decide' : 'Unblock';
 }
 
@@ -43,6 +44,31 @@ export interface NeedsList {
   behind: CockpitAction[];
   /** Sessions with a done report or a plain notice, newest first */
   done: Hosted[];
+}
+
+export type NeedGroup = 'prompt' | 'decide' | 'approval' | 'yours';
+const GROUP_TITLE: Record<NeedGroup, string> = { prompt: 'Answer a prompt', decide: 'Decide', approval: "Get someone's approval", yours: 'Do it yourself' };
+
+/**
+ * What the operator does with a row (MCR-702), from its kind and the fixed
+ * words on it, never from an agent's own text. `approval` is only what a
+ * report says of itself with `answerFrom`; one that says nothing is the
+ * operator's to decide.
+ */
+export function needGroup(a: CockpitAction): NeedGroup {
+  if (a.kind === 'answer_prompt' || a.live?.prompt) return 'prompt';
+  if (a.answerFrom === 'someone_else') return 'approval';
+  return ['decision', 'question', 'typed_word', 'report'].includes(a.kind) ? 'decide' : 'yours';
+}
+
+/** The rows by what the operator does with them. Each keeps its order, and the group of the first row comes first, so what is on top stays on top. */
+export function needGroups(needs: Need[]): { key: NeedGroup; title: string; needs: Need[] }[] {
+  const groups = new Map<NeedGroup, Need[]>();
+  for (const n of needs) {
+    const key = needGroup(n.action);
+    groups.set(key, [...groups.get(key) ?? [], n]);
+  }
+  return [...groups].map(([key, rows]) => ({ key, title: GROUP_TITLE[key], needs: rows }));
 }
 
 /** The report's own words: the mark carries "Needs you: " before them, which the list's heading says already. */
@@ -105,8 +131,8 @@ export function needsList(cockpit: Cockpit | null, hosted: Hosted[]): NeedsList 
   const card = new Map<CockpitAction, CockpitAction>();
   const marks: CockpitAction[] = [];
   const row = (h: Hosted, over: Pick<CockpitAction, 'title' | 'kind' | 'derived'>): CockpitAction => {
-    const { since, text } = h.harness!.attention!;
-    return { id: `mark:${h.id}`, where: { session: h.id }, since, detail: markText(text), ...over };
+    const { since, first, repeats, answerFrom, text } = h.harness!.attention!;
+    return { id: `mark:${h.id}`, where: { session: h.id }, since: first ?? since, detail: markText(text), ...(repeats && { repeats }), ...(answerFrom && { answerFrom }), ...over };
   };
   const needsYou = (h: Hosted) => row(h, { title: 'It needs you', kind: 'report', derived: 'report' });
   const open: Hosted[] = [];

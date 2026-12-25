@@ -71,6 +71,24 @@ describe('the number and the rows', () => {
     expect(box().querySelectorAll('[aria-label="Needs you"] [data-action]')).toHaveLength(1);
   });
 
+  it('stand under what the person does with them, and the number stays the number of rows', async () => {
+    const asks = (over = {}) => session('w1', 'Writer', { kind: 'assessment', report: 'needs_human', text: 'Needs you: a review by Ann', since: 9, ...over } as Mark);
+    const all = cockpit(need('q1', 'b1'), need('view', 'r1', { kind: 'live_check', options: undefined }), { id: 'prompt:r1', title: 'Reviewer asks', kind: 'answer_prompt', derived: 'prompt', where: { session: 'r1' }, since: 5 });
+    const groups = () => [...box().querySelectorAll('[aria-label="Needs you"] h4')].map(h => [h.textContent, h.nextElementSibling!.getAttribute('aria-label'), [...h.nextElementSibling!.querySelectorAll('[data-action]')].map(r => r.getAttribute('data-action'))]);
+    await show(all, [builder, reviewer, asks({ answerFrom: 'someone_else' })]);
+    expect(groups()).toEqual([
+      ['Answer a prompt', 'Answer a prompt', ['prompt:r1']],
+      ["Get someone's approval", "Get someone's approval", ['mark:w1']],
+      ['Decide', 'Decide', ['q1']],
+      ['Do it yourself', 'Do it yourself', ['view']],
+    ]);
+    expect([opener().textContent, box().querySelector('h3')!.textContent]).toEqual(['4 need you', 'Needs you · 4']);
+    // A report that does not say whose answer it is, as every one made before: the person's own
+    await show(all, [builder, reviewer, asks()]);
+    expect(groups().map(g => g[2])).toEqual([['prompt:r1'], ['mark:w1', 'q1'], ['view']]);
+    expect(opener().textContent).toBe('4 need you');
+  });
+
   it('are quiet at zero, with a dot while Done holds something', async () => {
     await show(cockpit(), [builder]);
     expect(opener().textContent).toBe('0 need you');

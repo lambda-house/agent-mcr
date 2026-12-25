@@ -320,10 +320,11 @@ export function trackWaits(track: CockpitTrack, name: (id: string) => string): s
   return out.sort((a, b) => Number(b === 'you') - Number(a === 'you'));
 }
 
-/** The line under an action that says whose words it is: "published by X · 12 min ago", or that the harness saw it. */
+/** The line under an action that says whose words it is: "published by X · 12 min ago", or that the harness saw it, and how often it was asked. */
 export function actionSource(a: CockpitAction, by: string, now = Date.now()): string {
-  if (a.derived) return `seen by the harness${actionSince(a) ? ` · ${formatAge(actionSince(a), now)}` : ''}`;
-  return `published by ${by}${a.updated ? ` · ${formatAge(a.updated, now)}` : ''}`;
+  const again = a.repeats ? ` · asked ${a.repeats + 1} times` : '';
+  if (a.derived) return `seen by the harness${actionSince(a) ? ` · ${formatAge(actionSince(a), now)}` : ''}${again}`;
+  return `published by ${by}${a.updated ? ` · ${formatAge(a.updated, now)}` : ''}${again}${again && a.since ? `, first ${formatAge(a.since, now)}` : ''}`;
 }
 
 /**
