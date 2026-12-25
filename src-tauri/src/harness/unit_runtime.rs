@@ -2153,7 +2153,15 @@ mod tests {
         );
         assert_ne!(p.digest, prepare(dir, &r, "second").digest);
         let edited = units::parse_pilot(&with_backlog().replace("Clarify scope", "Clarify new scope")).unwrap();
-        assert_ne!(p.digest, plan(dir, &r, edited, "first").unwrap().digest);
+        assert_ne!(p.digest, plan(dir, &r, edited.clone(), "first").unwrap().digest);
+        // MCR-711: a Local unit's members get none of that text, and its charter changes all the same
+        r.local = true;
+        let local = [units::parse_pilot(&with_backlog()).unwrap(), edited].map(|unit| plan(dir, &r, unit, "first").unwrap());
+        for (id, l) in &local[0].roles {
+            assert_eq!(l.digest, local[1].roles[id].digest, "{id}");
+        }
+        assert_ne!(local[0].charter, local[1].charter);
+        r.local = false;
         r.project = "other".into();
         assert_ne!(p.digest, prepare(dir, &r, "first").digest);
         r.project = "sample".into();
