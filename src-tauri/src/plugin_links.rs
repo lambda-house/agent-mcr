@@ -369,8 +369,7 @@ impl PluginLinksFile {
         else {
             return Ok(Self::default());
         };
-        serde_json::from_slice::<Self>(&bytes)
-            .map_err(|e| e.to_string())
+        crate::secret_shape::from_slice::<Self>(&bytes)
             .and_then(|f| f.validate().map(|()| f))
             .map_err(|e| {
                 Unreadable::Invalid(format!(

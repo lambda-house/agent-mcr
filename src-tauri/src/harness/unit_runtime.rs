@@ -2153,7 +2153,15 @@ mod tests {
         );
         assert_ne!(p.digest, prepare(dir, &r, "second").digest);
         let edited = units::parse_pilot(&with_backlog().replace("Clarify scope", "Clarify new scope")).unwrap();
-        assert_ne!(p.digest, plan(dir, &r, edited, "first").unwrap().digest);
+        assert_ne!(p.digest, plan(dir, &r, edited.clone(), "first").unwrap().digest);
+        // MCR-711: a Local unit's members get none of that text, and its charter changes all the same
+        r.local = true;
+        let local = [units::parse_pilot(&with_backlog()).unwrap(), edited].map(|unit| plan(dir, &r, unit, "first").unwrap());
+        for (id, l) in &local[0].roles {
+            assert_eq!(l.digest, local[1].roles[id].digest, "{id}");
+        }
+        assert_ne!(local[0].charter, local[1].charter);
+        r.local = false;
         r.project = "other".into();
         assert_ne!(p.digest, prepare(dir, &r, "first").digest);
         r.project = "sample".into();
@@ -3445,10 +3453,23 @@ mod tests {
         for who in [lead, engineer, last, other.as_str()] {
             assert!(unit(who, json!({"action":"status"})).unwrap_err().contains("approval changed"));
         }
+        // MCR-711: a new approval gives it to nobody who runs, as a member keeps the charter it was started under
+        let approve = || {
+            let mut ask = req.clone();
+            ask["action"] = json!("status");
+            ask["digest"] = call(&ask).unwrap()["digest"].clone();
+            ask["action"] = json!("approve");
+            assert_eq!(call(&ask).unwrap()["approved"], true);
+        };
+        approve();
+        for who in [lead, engineer, last, other.as_str()] {
+            assert!(unit(who, json!({"action":"status"})).unwrap_err().contains("approval changed"));
+        }
         match roles {
             Some(text) => std::fs::write(dir.join("roles.yaml"), text).unwrap(),
             None => std::fs::remove_file(dir.join("roles.yaml")).unwrap(),
         }
+        approve();
         assert!(unit(lead, json!({"action":"status"})).is_ok());
         // Without the approval the tool answers nothing, to anybody
         req["action"] = json!("revoke");

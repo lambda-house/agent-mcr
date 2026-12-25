@@ -123,8 +123,10 @@ export const memoryFolder = (path: string) => /^(.*[\\/]projects[\\/][^\\/]+[\\/
 const AGENT_NAMES: Record<string, string> = { claude: 'Claude Code', codex: 'Codex', gemini: 'Gemini CLI', qwen: 'Qwen Code' };
 const agentOf = (path: string) => AGENT_NAMES[AGENT_HOME.exec(norm(path))?.[2] ?? ''] ?? '';
 
-/** Whether a memory file is its folder's index, not a note. */
+/** Whether a memory file is an index, not a note: its folder's own, or one of a folder below it. */
 export const isMemoryIndex = (e: AgentEntry) => e.kind === 'memory' && fileName(e.path) === 'MEMORY.md';
+/** Whether it is the memory folder's own index, the one every session of the project is given. */
+export const isFolderIndex = (e: AgentEntry) => isMemoryIndex(e) && e.path.length === memoryFolder(e.path).length + '/MEMORY.md'.length;
 
 export interface MemoryStore {
   /** The memory folder its files lie in. */
@@ -139,9 +141,11 @@ export interface MemoryStore {
   files: SessionDoc[];
   /** Its own `MEMORY.md`, when it has one: not that of a folder below it. */
   index: SessionDoc | null;
+  /** The indexes of folders below it (`archive/MEMORY.md`): no session is given one, and none is a note. */
+  below: SessionDoc[];
   /** The notes by type, each newest first; types with none are left out. */
   groups: { type: string; label: string; about: string; entries: SessionDoc[] }[];
-  /** How many notes, the index not counted. */
+  /** How many notes, no index counted. */
   count: number;
 }
 
@@ -171,7 +175,8 @@ export function memoryOf(entries: SessionDoc[], folder: string): MemoryStore[] {
       about: first.group,
       reads: first.folder != null && norm(first.folder) === norm(folder) ? 'own' : sharedWith(first, folder) ? 'shared' : 'below',
       files,
-      index: files.find((e) => isMemoryIndex(e) && e.path.length === dir.length + '/MEMORY.md'.length) ?? null,
+      index: files.find(isFolderIndex) ?? null,
+      below: files.filter((e) => isMemoryIndex(e) && !isFolderIndex(e)),
       groups: [...MEMORY_TYPES, UNTYPED].map((t) => ({ ...t, entries: notes.filter((e) => typeOf(e) === t.type) })).filter((g) => g.entries.length > 0),
       count: notes.length,
     };

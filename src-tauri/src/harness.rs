@@ -5589,6 +5589,12 @@ fn readable_entries<T: serde::de::DeserializeOwned>(all: &mut serde_json::Map<St
     }
 }
 
+/// A setting the app sent, or the field that does not fit: serde's own message
+/// quotes the value, which can be a credential in the wrong field (MCR-445).
+fn setting<T: serde::de::DeserializeOwned>(path: &str, sent: &Value) -> Result<T, String> {
+    T::deserialize(sent).map_err(|_| crate::secret_shape::misfit::<T>(path, sent))
+}
+
 /// Whether a line of a wait looks like it holds a credential (MCR-445). As it
 /// is kept, without its control characters, and with one blank for each run of
 /// blanks and control characters: a line break before a token is what tells the
@@ -10884,6 +10890,10 @@ impl Harness {
 
     /// End a wait for a session below the caller, or any (the root Supervisor), and tell that session.
     fn resolve_wait(&self, id: &str, note: &str, by: &str, by_name: &str) -> Result<Value, String> {
+        // Kept and shown, and told to the session (MCR-737)
+        if wait_secret(note) {
+            return Err("note looks like it holds a credential: say in words how the wait ended".into());
+        }
         let wait = self.update(|s| s.clear_wait(id, note, by)).ok_or_else(|| format!("No open wait {id}"))?;
         self.notice(&wait.session, format!("Your wait {} ({}) was resolved by {by_name}: {}", wait.id, wait.on, if note.trim().is_empty() { "no note" } else { note.trim() }));
         Ok(wait.shown())
@@ -11213,7 +11223,7 @@ impl Harness {
                             all.retain(|k, _| ["schema", "version", "updated", "needs", "closed", "sessions", "note"].contains(&k.as_str()));
                         }
                     }
-                    Some(other) => return Err(format!("view is all or needs, not {other:?}")),
+                    Some(_) => return Err("view is all or needs".into()),
                 }
                 Ok(out)
             }
@@ -11869,7 +11879,11 @@ impl Harness {
                 if lock(&self.store).waits.get(id).is_none_or(|w| w.session != me) {
                     return Err(format!("No wait {id} of this session"));
                 }
-                self.update(|s| s.clear_wait(id, args["outcome"].as_str().unwrap_or(""), "")).map(|w| w.shown()).ok_or_else(|| format!("Wait {id} is already cleared"))?
+                let outcome = args["outcome"].as_str().unwrap_or("");
+                if wait_secret(outcome) {
+                    return Err("outcome looks like it holds a credential: say in words how the wait ended".into());
+                }
+                self.update(|s| s.clear_wait(id, outcome, "")).map(|w| w.shown()).ok_or_else(|| format!("Wait {id} is already cleared"))?
             }
             "wait_list" => {
                 let store = lock(&self.store);
@@ -13211,7 +13225,7 @@ impl Harness {
             "inference" => {
                 use crate::inference::Settings;
                 if !req["settings"].is_null() {
-                    let s: Settings = serde_json::from_value(req["settings"].clone()).map_err(|e| e.to_string())?;
+                    let s: Settings = setting("settings", &req["settings"])?;
                     // Refused when the file cannot be read at the save (`save`)
                     s.save(&self.dir)?;
                 }
@@ -13233,7 +13247,7 @@ impl Harness {
             "reference_links" => {
                 use crate::reference_links::Settings;
                 if !req["settings"].is_null() {
-                    let s: Settings = serde_json::from_value(req["settings"].clone()).map_err(|e| e.to_string())?;
+                    let s: Settings = setting("settings", &req["settings"])?;
                     s.save(&self.dir)?;
                 }
                 Ok(match Settings::read(&self.dir) {
@@ -13252,8 +13266,7 @@ impl Harness {
             // Settings → Plugins linked sources (MCR-610): read, save, or trigger a rebuild
             "plugin_links" => {
                 let snap = if !req["links"].is_null() {
-                    let links: Vec<crate::plugin_links::PluginLink> =
-                        serde_json::from_value(req["links"].clone()).map_err(|e| e.to_string())?;
+                    let links: Vec<crate::plugin_links::PluginLink> = setting("links", &req["links"])?;
                     self.plugin_links.save_links(links, req["rebuildId"].as_str())?
                 } else {
                     self.plugin_links.snapshot()?
@@ -16830,7 +16843,7 @@ mod tests {
             (json!({"jira": [{"site": "https://teob.atlassian.net/?token=x", "projects": ["MCR"]}]}), "no query"),
             (json!({"repos": [{"folder": "repo", "kind": "github", "url": "https://github.com/a/b"}]}), "absolute"),
             (json!({"repos": [{"folder": "/w", "kind": "github", "url": "https://github.com/a/b.git"}]}), "without .git"),
-            (json!({"jira": [], "repos": [], "token": "x"}), "unknown field"),
+            (json!({"jira": [], "repos": [], "token": "x"}), "settings.token does not fit the schema: expected `jira` or `repos`"),
         ] {
             let e = h.control(&json!({"op": "reference_links", "settings": bad})).unwrap_err();
             assert!(e.contains(why), "{e:?} does not say {why:?}");
@@ -16864,6 +16877,35 @@ mod tests {
         assert!(whoami("lead").get("references").is_none());
         // The guide says how to use what whoami lists
         assert!(h.agent_tool("lead", "guide", &json!({})).unwrap()["guide"].as_str().unwrap().contains("`whoami` lists under `references`"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-445: serde's message quotes the value it stumbled over; the settings
+    /// operations name the field, for what the app sends and for a file edited by hand
+    #[test]
+    fn a_setting_that_does_not_fit_is_refused_by_its_field_and_not_its_value() {
+        let secret = ["gh", "p_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"].concat();
+        let dir = state_dir(None);
+        let h = Harness::open(&dir);
+        for (op, part, file, bad, place) in [
+            ("inference", "settings", crate::inference::FILE, json!({"defaults": {"codex": [secret]}}), "defaults.codex does not fit"),
+            ("inference", "settings", crate::inference::FILE, json!({"endpoints": [{"id": "local", "name": "Local", "baseUrl": "http://127.0.0.1:1/v1", "api": secret, "models": []}]}), "endpoints[0].api does not fit"),
+            ("reference_links", "settings", crate::reference_links::FILE, json!({"jira": secret}), "jira does not fit"),
+            ("reference_links", "settings", crate::reference_links::FILE, json!({"jira": [{"site": "https://a.example", "projects": secret}]}), "jira[0].projects does not fit"),
+            ("reference_links", "settings", crate::reference_links::FILE, json!({"jira": [], secret.as_str(): 1}), "(name not shown) does not fit"),
+            ("plugin_links", "links", crate::plugin_links::FILE, json!([{"id": "a", "sourceDir": "/a", "buildCommand": 1, "buildCwd": "/a", "token": secret}]), "[0].buildCommand does not fit"),
+            ("plugin_links", "links", crate::plugin_links::FILE, json!([{"id": "a", "sourceDir": "/a", "buildCommand": "x"}]), "[0] does not fit the schema: expected the field `buildCwd`"),
+        ] {
+            let e = h.control(&json!({"op": op, part: bad})).unwrap_err();
+            assert!(e.contains(place) && !e.contains(&secret), "{e}");
+            let written = if part == "links" { json!({"links": bad}) } else { bad };
+            std::fs::write(dir.join(file), serde_json::to_vec_pretty(&written).unwrap()).unwrap();
+            // The links of plugins are read when the service opens
+            let opened = (part == "links").then(|| Harness::open(&dir));
+            let e = opened.as_ref().unwrap_or(&h).control(&json!({"op": op})).unwrap()["error"].as_str().unwrap().to_string();
+            assert!(e.contains(place) && e.contains("not valid") && !e.contains(&secret), "{e}");
+            std::fs::remove_file(dir.join(file)).unwrap();
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -20150,7 +20192,12 @@ mod tests {
         let q = view["needs"].as_array().unwrap().iter().find(|n| n["id"] == "q").unwrap();
         assert_eq!((&q["attach"], &q["text"]), (&json!({"by": "a", "track": "t"}), &json!("Which branch?")));
         assert!(!view["needs"].as_array().unwrap().iter().any(|n| n["id"] == format!("report:{report}")));
-        assert!(h.tool("cockpit_read", &json!({"view": "nope"})).is_err());
+        // A view it does not have is not repeated (MCR-737)
+        let secret = ["gh", "p_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"].concat();
+        let wrong = json!({"view": secret});
+        for e in [h.tool("cockpit_read", &wrong).unwrap_err(), h.agent_tool("a", "cockpit_read", &wrong).unwrap_err()] {
+            assert_eq!(e, "view is all or needs");
+        }
         // The session above reads it in its view too
         assert!(h.agent_tool("a", "cockpit_read", &json!({"view": "needs"})).unwrap()["needs"].as_array().unwrap().iter().any(|n| n["id"] == "q"));
         // Closed by its publisher: no report, out of the list, under closed
@@ -22197,6 +22244,41 @@ mod tests {
         for entry in std::fs::read_dir(&again).unwrap().flatten().filter(|e| e.path().is_file()) {
             assert!(!String::from_utf8_lossy(&std::fs::read(entry.path()).unwrap()).contains(&secret), "{:?}", entry.file_name());
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-737: how a wait ended is kept and shown as what it is on, and a note is told to the session
+    #[test]
+    fn what_a_wait_ended_with_holds_no_credential() {
+        // Put together at run time so that no scanner takes this file for a leak
+        let secret = ["gh", "p_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"].concat();
+        let dir = std::env::temp_dir().join(format!("mcr-harness-{}", runner::random_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let harness = Harness::open(&dir);
+        harness.update(|s| {
+            s.sessions.insert("up".into(), Tracked { name: "Lead".into(), ..Tracked::default() });
+            s.sessions.insert("ex".into(), Tracked { name: "Worker".into(), supervisor: Some("up".into()), ..Tracked::default() });
+        });
+        let register = || harness.agent_tool("ex", "wait_register", &json!({"kind": "pipeline", "on": "CI", "expect_hours": 1})).unwrap()["id"].as_str().unwrap().to_string();
+        let id = register();
+        // Also past the cut to 500 characters, and hidden by a control character that is taken out
+        for said in [format!("passed with {secret}"), format!("{}{secret}", "x ".repeat(245)), format!("{}\u{1b}{}", &secret[..10], &secret[10..]), format!("Bearer\n{}", &secret[4..])] {
+            let e = harness.agent_tool("ex", "wait_clear", &json!({"wait": id, "outcome": said})).unwrap_err();
+            assert!(e.starts_with("outcome ") && !e.contains("AbCdEf"), "{e}");
+            let note = json!({"wait": id, "note": said});
+            for e in [harness.agent_tool("up", "wait_resolve", &note).unwrap_err(), harness.tool("wait_resolve", &note).unwrap_err()] {
+                assert!(e.starts_with("note ") && !e.contains("AbCdEf"), "{e}");
+            }
+        }
+        {
+            let s = lock(&harness.store);
+            assert_eq!((s.waits[&id].cleared, s.waits[&id].outcome.as_str()), (0, ""));
+            assert!(s.messages.is_empty());
+        }
+        harness.agent_tool("ex", "wait_clear", &json!({"wait": id, "outcome": "run 19350123456 passed"})).unwrap();
+        let id = register();
+        harness.tool("wait_resolve", &json!({"wait": id, "note": "restarted the run"})).unwrap();
+        assert_eq!(lock(&harness.store).waits[&id].outcome, "restarted the run");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -31050,15 +31132,17 @@ Esc to cancel";
     #[test]
     fn a_refusal_never_repeats_an_entry_id_that_looks_like_a_credential() {
         let (dir, harness, stamp) = clickable("secret-id");
-        // A fake token, put together at run time: it passes `ident` and the detector knows its shape
+        // A fake token, put together at run time: it has the form of an id and the detector knows its shape
         let id = ["gh", "p_", "abcdefghij0123456789abcdef"].concat();
         assert!(cockpit::looks_secret(&id) && id.len() <= 40 && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'));
         harness.update(|s| {
             let facts = s.cockpit_facts(stamp);
             s.cockpit.publish(&cockpit::Who { id: "ex", root: false }, &facts, &json!({
                 "tracks": [{"id": "own", "title": "Own", "lead": "ex", "state": "waiting_human"}],
-                "actions": [{"id": id, "track": "own", "title": "Say it", "kind": "typed_word", "where": {"session": "ex"}, "say": "looks fine", "risk": "reversible"}],
+                "actions": [{"id": "stored-id", "track": "own", "title": "Say it", "kind": "typed_word", "where": {"session": "ex"}, "say": "looks fine", "risk": "reversible"}],
             }), stamp).unwrap();
+            // As an earlier build stored it: a new one is refused (MCR-737)
+            s.cockpit = serde_json::from_str(&serde_json::to_string(&s.cockpit).unwrap().replace("stored-id", &id)).unwrap();
         });
         // A typed word places its `say` alone, which passed the detector: the id is in no line
         assert_eq!(harness.cockpit_act(None, "ex", &id, stamp, cockpit::Act::Place).unwrap(), json!({"placed": "ex"}));

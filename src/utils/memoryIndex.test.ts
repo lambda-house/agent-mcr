@@ -40,6 +40,29 @@ describe('a memory’s index against its notes', () => {
     expect(check('- [x](../c#-rules.md)\n- [y](../gone.md#part)\n- [z](?q=gone.md)\n').missing).toEqual([]);
   });
 
+  // MCR-735
+  it('names a line whose file with a raw # or ? is not there, by its whole name', () => {
+    expect(check('- [C#](c#-rules.md)\n- [Why](sub/why?.md)\n- [Again](c%23-rules.md)\n').missing).toEqual([{ title: 'C#', file: 'c#-rules.md' }, { title: 'Why', file: 'sub/why?.md' }]);
+    // A part of the index itself, a query, and a file the scan would not list are still no file that is gone
+    expect(check('- [x](#gone.md)\n- [y](?gone.md)\n- [z](data.json#part.md)\n- [q](run.sh?note=a.md)\n- [h](.c#-rules.md)\n').missing).toEqual([]);
+  });
+
+  it('takes a link from the home folder as the file it names', () => {
+    expect(check('- [Kept](~/.claude/projects/-work-repo/memory/kept.md)\n- [Gone](~/.claude/projects/-work-repo/memory/gone.md#part)\n- [Other](~/.claude/projects/-work-other/memory/lost.md)\n', note('kept'), note('lost')))
+      .toEqual({ unlisted: ['lost.md'], missing: [{ title: 'Gone', file: 'gone.md' }] });
+    // The home folder's own name is no part of the link: nothing in it is decoded or cut
+    for (const home of ['/home/a%20b#c', 'C:\\Users\\me']) {
+      const own = home.includes('\\') ? `${home}\\.qwen\\projects\\p\\memory\\` : `${home}/.qwen/projects/p/memory/`;
+      const found = checkIndex('- [Kept](~/.qwen/projects/p/memory/kept.md)\n- [Gone](~/.qwen/projects/p/memory/gone.md)\n', at(`${own}MEMORY.md`), [at(`${own}kept.md`)]);
+      expect([...found.unlisted]).toEqual([]);
+      expect(found.missing).toEqual([{ title: 'Gone', file: 'gone.md' }]);
+    }
+  });
+
+  it('counts only the lines of the folder’s own index, not those of an index it names', () => {
+    expect(check('- [Archive](archive/MEMORY.md)\n', note('archive/MEMORY'), note('archive/old'))).toEqual({ unlisted: ['archive/old.md'], missing: [] });
+  });
+
   it('finds an index of a folder below, and leaves one no line points to alone', () => {
     const nested = note('archive/MEMORY');
     expect(check('- [Archive](archive/MEMORY.md)\n- [Gone](old/MEMORY.md)\n', nested)).toEqual({ unlisted: [], missing: [{ title: 'Gone', file: 'old/MEMORY.md' }] });

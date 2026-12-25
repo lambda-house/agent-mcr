@@ -786,9 +786,16 @@ fn required(path: &str, s: &str, max: usize) -> Result<(), String> {
     text(path, s, max, false)
 }
 
-fn ident(path: &str, s: &str) -> Result<(), String> {
+/// A new id must not look like a credential either: a token in lower case has
+/// the form of one. An id the caller's stored part (`old`) holds stays, or
+/// nothing else of that part could be changed (MCR-737).
+fn ident(path: &str, s: &str, old: Option<&Part>) -> Result<(), String> {
     let ok = !s.is_empty() && s.len() <= 40 && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-') && !s.starts_with(['_', '-']);
-    if ok { Ok(()) } else { refuse(path, "must be 1 to 40 of a-z, 0-9, - and _, starting with a letter or digit") }
+    if !ok {
+        return refuse(path, "must be 1 to 40 of a-z, 0-9, - and _, starting with a letter or digit");
+    }
+    let stored = |o: &Part| o.actions.iter().any(|a| a.id == s) || o.tracks.iter().any(|t| t.id == s || t.items.iter().any(|i| i.id == s));
+    if looks_secret(s) && !old.is_some_and(stored) { refuse(path, SECRET) } else { Ok(()) }
 }
 
 fn one_of(path: &str, s: &str, allowed: &[&str]) -> Result<(), String> {
@@ -835,7 +842,7 @@ fn reach(path: &str, id: &str, who: &Who, facts: &Facts) -> Result<(), String> {
 }
 
 fn check_track(path: &str, t: &Track, old: Option<&Part>, kept: &BTreeSet<&str>, who: &Who, facts: &Facts) -> Result<(), String> {
-    ident(&format!("{path}.id"), &t.id)?;
+    ident(&format!("{path}.id"), &t.id, old)?;
     required(&format!("{path}.title"), &t.title, MAX_TITLE)?;
     // A lead is checked when it is given or changed: a track whose lead has
     // ended since keeps it, or nothing else of the part could be changed
@@ -851,9 +858,9 @@ fn check_track(path: &str, t: &Track, old: Option<&Part>, kept: &BTreeSet<&str>,
     let mut ids = BTreeSet::new();
     for (i, item) in t.items.iter().enumerate() {
         let path = format!("{path}.items[{i}]");
-        ident(&format!("{path}.id"), &item.id)?;
+        ident(&format!("{path}.id"), &item.id, old)?;
         if !ids.insert(item.id.as_str()) {
-            return refuse(&format!("{path}.id"), format!("{:?} is used twice in this track", item.id));
+            return refuse(&format!("{path}.id"), format!("{:?} is used twice in this track", shown(&item.id)));
         }
         required(&format!("{path}.title"), &item.title, MAX_TITLE)?;
         text(&format!("{path}.ref"), &item.reference, MAX_REF, false)?;
@@ -879,7 +886,7 @@ fn check_track(path: &str, t: &Track, old: Option<&Part>, kept: &BTreeSet<&str>,
 }
 
 fn check_action(path: &str, a: &Action, part: &Part, old: Option<&Part>, who: &Who, facts: &Facts, others: &BTreeMap<String, Part>) -> Result<(), String> {
-    ident(&format!("{path}.id"), &a.id)?;
+    ident(&format!("{path}.id"), &a.id, old)?;
     required(&format!("{path}.title"), &a.title, MAX_TITLE)?;
     if DERIVED_KINDS.contains(&a.kind.as_str()) {
         return refuse(&format!("{path}.kind"), format!("{:?} is built by the harness from the session's own prompt or report and cannot be published", a.kind));
@@ -977,7 +984,7 @@ fn check_action(path: &str, a: &Action, part: &Part, old: Option<&Part>, who: &W
                 // What a click places is the whole line with the service's frame: it must fit too,
                 // or the option would get a button that always refuses
                 if decision_line(&a.id, option).chars().count() > MAX_PLACED {
-                    return refuse(&format!("{path}.options[{i}]"), format!("is too long: with \"Decision {}: \" before it the line may hold {MAX_PLACED} characters", a.id));
+                    return refuse(&format!("{path}.options[{i}]"), format!("is too long: with \"Decision {}: \" before it the line may hold {MAX_PLACED} characters", shown(&a.id)));
                 }
             }
             if !a.recommended.is_empty() && !a.options.contains(&a.recommended) {
@@ -1020,17 +1027,17 @@ fn check_part(part: &Part, old: Option<&Part>, who: &Who, facts: &Facts, others:
     for (i, t) in part.tracks.iter().enumerate() {
         check_track(&format!("tracks[{i}]"), t, old, &kept, who, facts)?;
         if !ids.insert(t.id.as_str()) {
-            return refuse(&format!("tracks[{i}].id"), format!("{:?} is used twice", t.id));
+            return refuse(&format!("tracks[{i}].id"), format!("{:?} is used twice", shown(&t.id)));
         }
     }
     let mut ids = BTreeSet::new();
     for (i, a) in part.actions.iter().enumerate() {
         check_action(&format!("actions[{i}]"), a, part, old, who, facts, others)?;
         if part.needs.iter().any(|n| n.id == a.id) {
-            return refuse(&format!("actions[{i}].id"), format!("{:?} is the id of a need you asked with report", a.id));
+            return refuse(&format!("actions[{i}].id"), format!("{:?} is the id of a need you asked with report", shown(&a.id)));
         }
         if !ids.insert(a.id.as_str()) {
-            return refuse(&format!("actions[{i}].id"), format!("{:?} is used twice", a.id));
+            return refuse(&format!("actions[{i}].id"), format!("{:?} is used twice", shown(&a.id)));
         }
     }
     let size = serde_json::to_vec(part).map(|b| b.len()).unwrap_or(usize::MAX);
@@ -1068,7 +1075,7 @@ fn need_ref(r: &str) -> Option<(&str, &str)> {
 /// Whether a need may stand as a session declares it (MCR-124). `part` is
 /// the publisher's part as it is now, `all` every part.
 fn check_need(path: &str, n: &Need, key: &str, part: &Part, who: &Who, facts: &Facts, all: &BTreeMap<String, Part>) -> Result<(), String> {
-    ident(&format!("{path}.id"), &n.id)?;
+    ident(&format!("{path}.id"), &n.id, None)?;
     if part.actions.iter().any(|a| a.id == n.id) {
         return refuse(&format!("{path}.id"), "is the id of one of your cockpit actions");
     }
@@ -1103,7 +1110,7 @@ fn check_need(path: &str, n: &Need, key: &str, part: &Part, who: &Who, facts: &F
     let mut ids = BTreeSet::new();
     for (i, o) in n.options.iter().enumerate() {
         let at = format!("{path}.options[{i}]");
-        ident(&format!("{at}.id"), &o.id)?;
+        ident(&format!("{at}.id"), &o.id, None)?;
         if !ids.insert(o.id.as_str()) {
             return refuse(&format!("{at}.id"), format!("{:?} is used twice", o.id));
         }
@@ -3391,6 +3398,61 @@ mod tests {
         }
         for fine in ["the ghp_ prefix of a token", "ask-anthropic", "AKIA keys rotate", "a Bearer token", "risk-free", "task-antelope-1234567890123456789"] {
             assert!(!looks_secret(fine), "{fine}");
+        }
+    }
+
+    /// MCR-737: a token in lower case has the form of an id
+    #[test]
+    fn an_id_that_looks_like_a_credential_is_refused_when_new_and_stays_when_stored() {
+        for secret in [["gh", "p_", "abcdefghijklmnop0123"].concat(), ["sk", "-", "abcdefghijklmnopqrstuv"].concat()] {
+            let named = |at: &str| {
+                let (mut t, mut a) = (track(), action("live_check", json!({})));
+                match at {
+                    "tracks[0].id" => t["id"] = json!(secret),
+                    "tracks[0].items[1].id" => t["items"][1]["id"] = json!(secret),
+                    _ => a["id"] = json!(secret),
+                }
+                (t, a)
+            };
+            for at in ["tracks[0].id", "tracks[0].items[1].id", "actions[0].id"] {
+                let (t, a) = named(at);
+                let actions = if at == "actions[0].id" { json!([a]) } else { json!([]) };
+                let e = Cockpit::default().publish(&SUP, &facts(), &json!({ "tracks": [t], "actions": actions }), NOW).unwrap_err();
+                assert!(e.starts_with(&format!("Refused: {at} ")) && e.contains("credential") && !e.contains(&secret), "{e}");
+            }
+            let e = published().patch(&SUP, &facts(), &json!({ "item": { "id": secret, "title": "T", "owner": "human", "state": "doing" }, "of": "t1" }), NOW).unwrap_err();
+            assert!(e.contains("credential") && !e.contains(&secret), "{e}");
+            for (at, more) in [("need.id", json!({ "id": secret })), ("need.options[0].id", json!({ "options": [{ "id": secret, "label": "Yes", "risk": "reversible" }, { "id": "b", "label": "No", "risk": "reversible" }] }))] {
+                let e = Cockpit::default().declare(&SUP, &facts(), &need(more), "Which one?", NOW).unwrap_err();
+                assert!(e.contains(&format!("{at} ")) && e.contains("credential") && !e.contains(&secret), "{e}");
+            }
+
+            // One an earlier build stored: still read, and it blocks no other change of its part
+            let mut stored = published();
+            {
+                let part = stored.parts.get_mut("sup").unwrap();
+                part.tracks[0].id = secret.clone();
+                part.tracks[0].items[1].id = secret.clone();
+                part.actions[0].id = secret.clone();
+                part.actions[0].track = secret.clone();
+                part.actions[0].blocks = vec![secret.clone()];
+            }
+            let mut c: Cockpit = serde_json::from_value(serde_json::to_value(&stored).unwrap()).unwrap();
+            let read = c.read(&facts(), None);
+            assert_eq!(read["tracks"][0]["id"], secret);
+            c.patch(&SUP, &facts(), &json!({ "item": { "id": "i1", "state": "done" }, "of": secret }), NOW + 1).unwrap();
+            c.publish(&SUP, &facts(), &json!({ "tracks": read["tracks"], "actions": read["actions"] }), NOW + 2).unwrap();
+            // Named twice it is refused, and still not repeated
+            for args in [
+                json!({ "tracks": [read["tracks"][0], read["tracks"][0]] }),
+                json!({ "tracks": read["tracks"], "actions": [read["actions"][0], read["actions"][0]] }),
+                json!({ "tracks": [{ "id": secret, "title": "T", "state": "moving", "items": [read["tracks"][0]["items"][1], read["tracks"][0]["items"][1]] }] }),
+            ] {
+                let e = c.publish(&SUP, &facts(), &args, NOW + 3).unwrap_err();
+                assert!(e.contains("(name not shown)") && e.contains("used twice") && !e.contains(&secret), "{e}");
+            }
+            c.patch(&SUP, &facts(), &json!({ "remove": "action", "id": secret }), NOW + 4).unwrap();
+            c.patch(&SUP, &facts(), &json!({ "remove": "track", "id": secret }), NOW + 5).unwrap();
         }
     }
 
