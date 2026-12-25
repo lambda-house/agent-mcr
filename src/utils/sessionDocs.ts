@@ -119,7 +119,7 @@ export const memoryTypeLabel = (e: SessionDoc) => MEMORY_TYPES.find((t) => t.typ
 
 const fileName = (path: string) => path.split(/[\\/]/).pop() ?? '';
 /** The memory folder a note lies in: `…/projects/<project>/memory`; the file's own folder when it is not below one. */
-const memoryFolder = (path: string) => /^(.*[\\/]projects[\\/][^\\/]+[\\/]memory)[\\/]/.exec(path)?.[1] ?? path.replace(/[\\/][^\\/]*$/, '');
+export const memoryFolder = (path: string) => /^(.*[\\/]projects[\\/][^\\/]+[\\/]memory)[\\/]/.exec(path)?.[1] ?? path.replace(/[\\/][^\\/]*$/, '');
 const AGENT_NAMES: Record<string, string> = { claude: 'Claude Code', codex: 'Codex', gemini: 'Gemini CLI', qwen: 'Qwen Code' };
 const agentOf = (path: string) => AGENT_NAMES[AGENT_HOME.exec(norm(path))?.[2] ?? ''] ?? '';
 
