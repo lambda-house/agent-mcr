@@ -1761,7 +1761,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
               <span className="hs-dir-path" title={d.path}>{shortPath(name)}</span>
               <span className="hs-dir-rule"/>
               <RowMenu className="hs-dir-tools" label={`Start a session in ${d.path}`} title={`Start a session in ${name}`} icon={<Plus size={13}/>} disabled={(!startable.length && !unitsOn) || starting}
-                onOpen={() => askForMenu(d.path, [...startable, ...(status?.agentProfiles ?? [])].map(p => p.id))}
+                onOpen={() => askForMenu(d.path, [...startable, ...(status?.agentProfiles ?? []).filter(p => startable.some(s => s.id === p.adapter))].map(p => p.id))}
                 actions={[
                   ...startable.map(p => ({ label: withChannel(p.id === 'shell' ? 'Terminal' : p.label, status?.agentChannels?.[p.id]), title: askedTitle(d.path, p.id), icon: <AgentMark profile={p.id} size={13}/>, run: () => void start(p.id, d.path, undefined, 'app', true, quickPlan(p.id)) })),
                   // Agent profiles (MCR-126 P2): the id goes to the service, which starts the session from it

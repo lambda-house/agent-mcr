@@ -1442,7 +1442,7 @@ describe('Live workspace', () => {
 
   it('marks a folder below no auto-mode root in its "+" menu, for the sessions a root would change (MCR-703)', async () => {
     const status = await vi.mocked(harnessApi.status)();
-    vi.mocked(harnessApi.status).mockResolvedValue({ ...status, agentProfiles: [{ id: 'dev@dev', label: 'dev', adapter: 'claude', role: 'dev', usable: true } as never] });
+    vi.mocked(harnessApi.status).mockResolvedValue({ ...status, agentProfiles: ['claude', 'gone'].map(adapter => ({ id: adapter === 'gone' ? 'dev@gone' : 'dev@dev', label: 'dev', adapter, role: 'dev', usable: true }) as never) });
     vi.mocked(harnessApi.startAsks).mockResolvedValue({ claude: { willAsk: ['no_root'], mayAsk: [] }, codex: { willAsk: [], mayAsk: ['operator_reviews'] }, shell: null, 'dev@dev': { willAsk: ['no_root'], mayAsk: [] } });
     try {
       await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
@@ -1453,6 +1453,8 @@ describe('Live workspace', () => {
       const [profiles, folder] = vi.mocked(harnessApi.startAsks).mock.lastCall!;
       expect(folder).toBe('/work/repo');
       expect(profiles).toEqual(expect.arrayContaining(['claude', 'codex', 'dev@dev']));
+      // One the menu does not offer can't mark the folder
+      expect(profiles).not.toContain('dev@gone');
       // Last, so nothing above it moved when the answer came
       expect(items().slice(-1)[0]?.textContent).toMatch(/^No auto-mode root covers this folder/);
       expect(item('Claude')?.title).toContain('None of your auto-mode roots');
