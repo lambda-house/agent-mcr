@@ -182,7 +182,7 @@ Items 2 to 5 are built (step A). Item 1 comes with `willAsk` (step C).
 
 ## What still asks
 
-Owner words, sign-ins, plan approval, a new repository's trust, anything the reviewer or classifier refuses, each `terminal_write` of the Supervisor, and every escalation of a Codex session that isn't eligible for automatic review: implementers, everything below a delivering lead, and sessions outside a root.
+Owner words, sign-ins, plan approval, a new repository's trust, anything the reviewer or classifier refuses, each `terminal_write` of the Supervisor, and the escalations of a Codex session that isn't eligible for automatic review, for example an implementer, a session below a delivering lead or one outside a root. The exception is an escalation that a saved Codex `allow` rule of the person matches: there nobody is asked ([MCR-707](https://teob.atlassian.net/browse/MCR-707), [section 3](#3-validators-below-a-delivering-lead-keep-asking)).
 
 ## Decisions for the owner
 

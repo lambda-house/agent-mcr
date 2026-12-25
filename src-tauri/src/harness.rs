@@ -25558,8 +25558,9 @@ Esc to cancel";
     #[test]
     fn a_long_text_of_path_starts_is_read_quickly() {
         let begun = Instant::now();
-        assert_eq!(path_outside(&"=/=/".repeat(50_000), "/Users/ann/app"), None);
-        assert!(begun.elapsed() < Duration::from_secs(5), "{:?}", begun.elapsed());
+        assert_eq!(path_outside(&"=/=/".repeat(100_000), "/Users/ann/app"), None);
+        // Wide, for a busy machine. Read to the text's end from each start, half this text took 38 s
+        assert!(begun.elapsed() < Duration::from_secs(30), "{:?}", begun.elapsed());
         // The cut is at a character, never inside one
         for pad in 0..3 {
             let long = format!("/etc/{}{}", "x".repeat(pad), "\u{2020}".repeat(3_000));
