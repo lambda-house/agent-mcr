@@ -8223,13 +8223,15 @@ impl Harness {
             let hand_in = s.sessions.get(id).and_then(|t| t.hand_in.clone());
             let review = s.sessions.get(id).map(|t| (t.review_ceiling_allows, t.review_via.clone()));
             // What it works on follows it (MCR-427), unless the replacement
-            // has its own already (`keep_declaration`)
+            // has its own already (`keep_declaration`) or no record (MCR-464)
             let (refs, refs_under) = s.sessions.get(id).map(|t| (t.refs.clone(), t.refs_under.clone())).unwrap_or_default();
             if let Some(t) = s.sessions.get_mut(&new_id) {
                 t.status = status;
                 t.status_since = status_since;
                 t.role = role;
-                keep_declaration(t, &refs, &refs_under);
+                if registered(t) {
+                    keep_declaration(t, &refs, &refs_under);
+                }
                 t.supervisor = above;
                 // What a session above took with it while this one started (MCR-585)
                 if let Some((allows, via)) = review {
@@ -23959,6 +23961,42 @@ mod tests {
         });
         let t = lock(&h.store).sessions[again["id"].as_str().unwrap()].clone();
         assert_eq!(t.refs, ["demo/w-2"]);
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-464: the handover holds to the rule of every other path (`registered`):
+    /// a row without a record takes no refs, whatever left it so
+    #[test]
+    #[cfg(unix)]
+    fn a_restart_hands_no_refs_to_a_replacement_without_a_record() {
+        let dir = socket_test_dir("mcr-464-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dunce::canonicalize(&dir).unwrap().display().to_string();
+        let runner = HeldRunner::start(&dir, &cwd);
+        let w = WorkRig::new();
+        let mut h = Harness::open(&dir);
+        h.memory = w.rig.memory.clone();
+        h.update(|s| {
+            s.sessions.insert("lead".into(), Tracked { profile: "claude".into(), state: "idle".into(), cwd: cwd.clone(), name: "lead".into(), ..Tracked::default() });
+        });
+        let created = h.agent_tool("lead", "executor_create", &json!({"profile": "claude", "name": "worker", "refs": ["demo/w-1"]})).unwrap();
+        let worker = created["id"].as_str().unwrap().to_string();
+        let (heard, go) = hold_at(&h, "registered");
+        std::thread::scope(|scope| {
+            // Moved in: a failure here drops it, so the paused thread ends and the test fails instead of hanging
+            let go = go;
+            let restart = scope.spawn(|| h.tool("session_restart", &json!({"session": worker, "force": true})));
+            heard.recv_timeout(crate::memory::tests::HEARD).unwrap();
+            h.update(|s| s.sessions.get_mut(&runner.last_spawned()).unwrap().profile.clear());
+            go.send(()).unwrap();
+            let _ = restart.join().unwrap();
+        });
+        let t = lock(&h.store).sessions[&runner.last_spawned()].clone();
+        assert_eq!((t.refs, t.refs_under), (Vec::<String>::new(), None));
+        // The handover itself went through: the rest of what it carries is there
+        assert_eq!((t.supervisor.as_deref(), t.former_ids), (Some("lead"), vec![worker]));
         drop(h);
         drop(runner);
         let _ = std::fs::remove_dir_all(&dir);
