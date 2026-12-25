@@ -55,7 +55,7 @@ Two things stand beside that, and neither is a wall:
 
 ## A lead that delivers (MCR-136)
 
-**Decision** (owner, 2026-11-23): a role with `push = "delivery"` pushes and merges its track's work without asking for each one, under the contract in its role guide. CLAUDE.md has that contract's terms.
+**Decision** (owner, 2026-11-23): a role with `push = "delivery"` pushes and merges its track's work without asking for each one, under the contract in its role guide. AGENTS.md has that contract's terms.
 
 **Rules**
 - Only the `lead` role may have it. It is never handed down: below a delivering lead nothing pushes, and an agent that takes such rules also gets `NO_DELIVERY_DENIES`.

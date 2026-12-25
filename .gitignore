@@ -11,6 +11,5 @@ src-tauri/signing.conf.json
 /.claude
 .ignore
 .mcp.json
-AGENTS.md
 opencode.json
 docs/superpowers/
