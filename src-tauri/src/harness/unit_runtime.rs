@@ -825,6 +825,35 @@ impl Book {
         last
     }
 
+    /// Record the merge the lead made. With no head it is the one the last check allows. A verdict
+    /// or a newer head can end that allowance after the merge was made and before it is recorded
+    /// (MCR-668): then the lead names the head it merged, and only one a check allowed is taken.
+    /// Neither revives the allowance
+    fn record_merge(&mut self, run: &str, lead: &str, named: Option<String>, commit: String) -> Result<(), String> {
+        if self.merged(run) {
+            return Err("The merge is recorded".into());
+        }
+        let allowed = |head: Option<&str>| {
+            self.facts(run)
+                .filter_map(|f| match &f.what {
+                    What::Checked { head: at, pr } if head.is_none_or(|head| head == at) => Some((at.clone(), *pr)),
+                    _ => None,
+                })
+                .last()
+        };
+        let (head, pr) = match &named {
+            Some(head) => allowed(Some(head)).ok_or_else(|| format!("No check allowed a merge of {head}. Call check first, or escalate."))?,
+            None => self.checked(run).ok_or_else(|| match allowed(None) {
+                Some((head, _)) => format!(
+                    "No check allows a merge of the pull request's head now. If you merged {head} while its check allowed it, call merged again with that head. Otherwise call check first, or escalate."
+                ),
+                None => "No check allows a merge of the pull request's head. Call check first, or escalate.".into(),
+            })?,
+        };
+        self.note(run, lead, What::Merged { head, pr, commit });
+        Ok(())
+    }
+
     /// The findings no later round resolved, and the verdicts so far
     fn open(&self, run: &str) -> (BTreeMap<String, Severity>, usize) {
         let (mut open, mut rounds) = (BTreeMap::new(), 0);
@@ -1062,7 +1091,7 @@ impl Book {
             // The merge command merges whatever the pull request holds
             Some((known, _)) if known != head => {
                 return vec![format!(
-                    "The pull request was last recorded at {known}, and a merge would merge that head. Check that one. Only if this commit is the pull request's head again, call review with it."
+                    "The pull request was last recorded at {known}. If it now holds this commit, call review with it. Otherwise check {known}: a merge would merge that head."
                 )]
             }
             Some(_) => {}
@@ -1779,14 +1808,8 @@ impl Harness {
                 }
             }
             ("supervisor", "merged") => {
-                let commit = commit("commit")?;
-                if book.merged(&run) {
-                    return Err("The merge is recorded".into());
-                }
-                let (head, pr) = book
-                    .checked(&run)
-                    .ok_or("No check allows a merge of the pull request's head. Call check first, or escalate.")?;
-                book.note(&run, me, What::Merged { head, pr, commit });
+                let named = args.get("head").filter(|head| !head.is_null()).map(|_| commit("head")).transpose()?;
+                book.record_merge(&run, me, named, commit("commit")?)?;
                 journal.save(&book)?;
                 json!({"recorded":true})
             }
@@ -2394,6 +2417,20 @@ mod tests {
         verdict(&mut book, "v3", &c, json!({"verdict":"reject"})).unwrap();
         assert_eq!(book.checked(run), None);
         assert!(gate(&book, &b, 7)[0].contains("another head"));
+        // The merge made while the check allowed it is recorded all the same, for the head the
+        // lead names; only one a check allowed is taken, and no allowance comes back (MCR-668)
+        let mut late: Book = serde_json::from_str(&serde_json::to_string(&book).unwrap()).unwrap();
+        let commit = "e".repeat(40);
+        let unnamed = late.record_merge(run, lead, None, commit.clone()).unwrap_err();
+        assert!(unnamed.contains("No check allows") && unnamed.contains(&b), "{unnamed}");
+        for never in [&a, &c] {
+            assert!(late.record_merge(run, lead, Some(never.clone()), commit.clone()).unwrap_err().contains("No check allowed"));
+        }
+        assert!(late.record_merge("other", lead, Some(b.clone()), commit.clone()).unwrap_err().contains("No check allowed"));
+        late.record_merge(run, lead, Some(b.clone()), commit.clone()).unwrap();
+        assert!(matches!(&late.facts.last().unwrap().what, What::Merged { head, pr: 7, commit: at } if *head == b && *at == commit));
+        assert_eq!((late.checked(run), &late.state(run)["merged"]), (None, &json!(commit)));
+        assert!(late.record_merge(run, lead, Some(b.clone()), commit).unwrap_err().contains("is recorded"));
         // And no other run takes this one's pull request
         book.ready("other", "eng", a.clone());
         assert!(book.opened("other", lead, &a, 7).unwrap_err().contains("another run"));
@@ -2414,6 +2451,22 @@ mod tests {
         let back: Book = serde_json::from_str(&text).unwrap();
         assert_eq!(back.state(run), state);
         assert!(!serde_json::to_string(&Book::default()).unwrap().contains("facts"));
+    }
+
+    /// A lead that pushed a new head and calls check before review (MCR-668)
+    #[test]
+    fn a_check_of_an_unrecorded_head_names_both_ways_on() {
+        let temp = tempfile::tempdir().unwrap();
+        let r = Request::parse(request(temp.path())).unwrap();
+        let (old, new) = ("a".repeat(40), "b".repeat(40));
+        let mut book = Book::default();
+        for head in [&old, &new] {
+            book.ready("run", "eng", head.clone());
+        }
+        book.opened("run", "lead", &old, 7).unwrap();
+        assert_eq!(book.gate("run", "lead", &r, "jira:MCR-1", &new, 7, 4), [format!(
+            "The pull request was last recorded at {old}. If it now holds this commit, call review with it. Otherwise check {old}: a merge would merge that head."
+        )]);
     }
 
     #[test]
@@ -3310,7 +3363,16 @@ mod tests {
         let second = unit(lead, json!({"action":"review","head":newer,"pr":7})).unwrap();
         let second = second["validator"].as_str().unwrap();
         assert_eq!(unit(second, json!({"action":"verdict","verdict":"reject"})).unwrap()["round"], 2);
-        assert!(unit(lead, json!({"action":"merged","commit":"e".repeat(40)})).unwrap_err().contains("No check"));
+        // A merge of the earlier head may have been made before that verdict: it is recorded once
+        // the lead names the head, which no check allowed for the newer one (MCR-668)
+        let ended = unit(lead, json!({"action":"merged","commit":"e".repeat(40)})).unwrap_err();
+        assert!(ended.contains("No check") && ended.contains(&commit), "{ended}");
+        assert!(unit(lead, json!({"action":"merged","head":newer,"commit":"e".repeat(40)})).unwrap_err().contains("No check"));
+        assert!(unit(lead, json!({"action":"merged","head":"main","commit":"e".repeat(40)})).unwrap_err().contains("head"));
+        let Opened::Ready(before) = journal.open_for(Action::Status, None, "").unwrap() else { panic!("no history") };
+        let late = unit(lead, json!({"action":"merged","head":commit,"commit":"e".repeat(40)})).unwrap();
+        assert_eq!((&late["merged"], &late["checked"]), (&json!("e".repeat(40)), &Value::Null));
+        journal.save(&before).unwrap();
         assert!(unit(lead, json!({"action":"review","head":commit,"pr":7})).unwrap_err().contains("new commit"));
         assert_eq!(unit(lead, check).unwrap()["allowed"], false);
         // A third head, approved, is the one that merges
@@ -3320,10 +3382,23 @@ mod tests {
         let last = unit(lead, json!({"action":"review","head":third,"pr":7})).unwrap();
         let last = last["validator"].as_str().unwrap();
         assert_eq!(unit(last, json!({"action":"verdict","verdict":"approve"})).unwrap()["round"], 3);
-        assert_eq!(unit(lead, json!({"action":"check","head":third,"pr":7})).unwrap()["head"], third);
+        // A full record takes nothing new, and still the check and the merge that end the run (MCR-668)
+        let filler = |n: usize| format!("{n:040}");
+        let Opened::Ready(mut book) = journal.open_for(Action::Status, None, "").unwrap() else { panic!("no history") };
+        for n in 0..FACTS {
+            book.ready(run.as_str().unwrap(), engineer, filler(n));
+        }
+        journal.save(&book).unwrap();
+        for (who, more) in [(engineer, json!({"action":"ready","head":"d".repeat(40)})), (lead, json!({"action":"review","head":third,"pr":7}))] {
+            assert!(unit(who, more).unwrap_err().contains("record is full"));
+        }
+        assert_eq!(unit(lead, json!({"action":"check","head":third,"pr":7})).unwrap()["allowed"], true);
         assert!(unit(lead, json!({"action":"merged","commit":"main"})).is_err());
         let done = unit(lead, json!({"action":"merged","commit":"e".repeat(40)})).unwrap();
         assert_eq!(done["merged"], "e".repeat(40));
+        let Opened::Ready(mut book) = journal.open_for(Action::Status, None, "").unwrap() else { panic!("no history") };
+        book.facts.retain(|f| !matches!(&f.what, What::Ready { head } if head.starts_with("0000")));
+        journal.save(&book).unwrap();
         // A merged run starts nobody and records no second merge
         for more in [json!({"action":"engineer"}), json!({"action":"merged","commit":"e".repeat(40)})] {
             assert!(unit(lead, more).unwrap_err().contains("merge"));
