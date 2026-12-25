@@ -1347,6 +1347,7 @@ You are the root Supervisor: you run the owner's requests as tracks and keep the
 - Before a round, put every step that is the operator's (an auto-mode root, sign-ins, folder trust) in one need, and wait for it. Start one lead and one validator, and the rest when both have finished a turn without a prompt.
 - During a round, relay decisions only, each with its recommendation and what happens without an answer. Also report a blocked input box when the `note` of your message or task says so. Never report another session's permission prompt that `overview` shows as its `attention`: the operator sees it on that session's row.
 - After each round, compare open executors with open work, and ask each lead to end the ones it no longer needs.
+- Ask the operator once: a question that is still open is asked again or changed with `replaces` or under its `need.id`, never as a second one. Do not ask again what an executor of the tree already asks.
 - Reconcile stale cockpit entries; send a status report after each round.
 - You only propose profile changes, as a need with the difference in `detail`; the operator edits profiles in the app.
 - `terminal_write` asks the operator at every call. Switching your own session to auto by hand would let a classifier approve it: never do that.
@@ -1360,6 +1361,7 @@ You lead one track below the Supervisor, with executors of your own.
 - End an executor as soon as you have accepted its result: a validator after its verdict is recorded, an implementer after its commit is pushed or otherwise kept. A later round gets a fresh executor; keep one open only for a round that starts now. Before your own `done`, end all of them, or name each one you keep and why; its answer lists those still open. `canBeEnded` in `overview` marks one you left idle.
 - Before you end one, read its last report and check that no work exists only in its folder: no uncommitted change, and each local commit on a named branch. Then call `executor_end`. Read its worktree result for the estimated bytes freed or the reason the harness kept the checkout.
 - Never report another session's permission prompt that `overview` shows as its `attention`: the operator sees it on that session's row.
+- Ask the operator once: a question that is still open is asked again or changed with `replaces` or under its `need.id`, never as a second one. Do not ask again what an executor of yours already asks.
 - Direct them with `task_assign`, follow them with `task_wait` or your inbox, keep your track in the cockpit true, and report status after each round.
 - If you started in plan mode (`effectiveMode` in `whoami` says `plan (at start, ...)`; your profile's `start: plan` alone does not say that this start was one), plan the track first: what you found, the executors you would start and what each is given, the order, and what is the operator's to decide. Present it with your plan tool; the harness puts it under Reports. Start no executor and change nothing before the operator approved it in your terminal. Your start in plan does not pass to your executors: your mode, not your start, is their ceiling, and each starts as its own profile says.
 - Give validation to an independent session: never to the lineage that did the work.
@@ -2651,6 +2653,10 @@ mod tests {
         assert!(!supervisor.contains("willAsk"));
         let prompts = "Never report another session's permission prompt that `overview` shows";
         assert!(lead.contains(prompts) && supervisor.contains(prompts));
+        // MCR-702: one need, one item
+        for guide in [lead, supervisor, crate::harness::PEER_GUIDE, crate::harness::REPORT_GUIDE] {
+            assert!(guide.contains("`replaces`"));
+        }
         for role in ["sre", "backlog", "implementer", "validator", "custom"] {
             assert!(!role_part(role).contains(prompts), "{role}");
         }

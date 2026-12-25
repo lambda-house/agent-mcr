@@ -36,7 +36,7 @@ const RISKS: [&str; 3] = ["reversible", "irreversible", "spend"];
 const URGENCIES: [&str; 3] = ["now", "today", "whenever"];
 /// Fields the service writes. They are taken out of what a session sends, so
 /// a document that was read can be published back.
-const STAMPS: [&str; 13] = ["updated", "since", "by", "live", "trackMissing", "ownerTyped", "sessionEnded", "unclickable", "closed", "guarded", "attach", "need", "fromAction"];
+const STAMPS: [&str; 15] = ["updated", "since", "by", "live", "trackMissing", "ownerTyped", "sessionEnded", "unclickable", "closed", "guarded", "attach", "need", "fromAction", "repeats", "answerFrom"];
 /// What a session asks of the operator through `report` (MCR-124)
 const NEED_KINDS: [&str; 6] = ["decision", "go", "question", "secret_step", "live_check", "external"];
 /// What the harness builds from its own facts: never declared by a session
@@ -74,6 +74,10 @@ const WRITE_WINDOW_MS: u64 = 600_000;
 
 fn zero(n: &u64) -> bool {
     *n == 0
+}
+
+fn never(repeats: &u32) -> bool {
+    *repeats == 0
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -269,11 +273,31 @@ pub struct Need {
     /// Every declaration is a new one: a click names this stamp
     #[serde(skip_serializing_if = "zero")]
     pub updated: u64,
+    /// How often it was asked again while it was open (MCR-702)
+    #[serde(skip_serializing_if = "never")]
+    pub repeats: u32,
+    /// `someone_else`, or empty: the operator (`ANSWER_FROM`)
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub answer_from: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closed: Option<Closed>,
 }
 
 impl Need {
+    /// A plain report's question, to compare with a need's.
+    pub fn plain(text: &str, answer_from: &str) -> Need {
+        Need { ask: "question".into(), text: text.into(), answer_from: answer_from.into(), ..Need::default() }
+    }
+
+    /// Whether both ask the operator the same thing (MCR-702): everything that
+    /// is asked, may be answered or says what it is about. Not how urgent it
+    /// is, what it holds up or where it is shown.
+    pub fn same_question(&self, other: &Need) -> bool {
+        let asked = |n: &Need| (n.ask.clone(), n.text.clone(), n.options.clone(), n.word.clone(), n.exact, n.actor.clone());
+        let about = |n: &Need| (n.place.clone(), n.why.clone(), n.detail.clone(), n.refs.clone(), n.answer_from.clone());
+        asked(self) == asked(other) && about(self) == about(other)
+    }
+
     /// An answer that is the owner's own word, or a choice that risks more
     /// than a step back: a click never places it in this slice (MCR-124 S1)
     pub fn guarded(&self) -> bool {
@@ -382,8 +406,11 @@ pub struct Fact {
     /// That line is the harness's own text, not sent because a permission
     /// prompt opened (MCR-339)
     pub unsent: bool,
-    /// Its open `needs_human` report: id, text, when
+    /// Its open `needs_human` report: id, text, since when the question stands
     pub needs_human: Option<(String, String, u64)>,
+    /// How often that report repeats an earlier one, and who has its answer (MCR-702)
+    pub repeats: u32,
+    pub answer_from: String,
     /// Its open `done` report: id, text, when
     pub done: Option<(String, String, u64)>,
     pub waits: Vec<FactWait>,
@@ -463,7 +490,7 @@ pub struct Who<'a> {
 }
 
 impl Who<'_> {
-    fn key(&self) -> &str {
+    pub fn key(&self) -> &str {
         if self.root { ROOT } else { self.id }
     }
 }
@@ -1481,20 +1508,28 @@ impl Cockpit {
     /// the same id is replaced, and every declaration is a new one (`updated`).
     /// `text` is the report's text, the question. Checked on its own: the
     /// report is recorded only after this passed, and named with `cite`.
-    pub fn declare(&mut self, who: &Who, facts: &Facts, need: &Value, said: &str, now: u64) -> Result<Value, String> {
+    /// `answer_from` is the report's word, not the need's.
+    pub fn declare_for(&mut self, who: &Who, facts: &Facts, need: &Value, said: &str, answer_from: &str, now: u64) -> Result<Value, String> {
         self.may_write(who, facts, now)?;
         if !need.is_object() {
             return refuse("need", "must be an object: id, ask and what goes with it");
         }
+        // Not dropped as a stamp is: without it the question would change hands
+        if need.get("answerFrom").is_some() {
+            return refuse("need", "has no field \"answerFrom\": it goes beside need, not in it");
+        }
         let mut n: Need = parse("need", need.clone(), known_need)?;
         n.text = said.trim().to_string();
+        n.answer_from = answer_from.to_string();
         let key = who.key().to_string();
         let mut part = self.parts.get(&key).cloned().unwrap_or_default();
         part.needs.retain(|x| x.open() || now.saturating_sub(x.closed.as_ref().map_or(0, |c| c.at)) < CLOSED_KEPT_MS);
         check_need("need", &n, &key, &part, who, facts, &self.parts)?;
         let before = part.needs.iter().position(|x| x.id == n.id);
-        n.since = before.map(|i| &part.needs[i]).filter(|x| x.open()).map_or(now, |x| x.since);
-        n.updated = now;
+        let open = before.map(|i| &part.needs[i]).filter(|x| x.open());
+        (n.since, n.repeats) = open.map_or((now, 0), |x| (x.since, x.repeats.saturating_add(1)));
+        // A click names one asking of it, also when two share a millisecond
+        n.updated = before.map_or(now, |i| now.max(part.needs[i].updated + 1));
         match before {
             Some(i) => part.needs[i] = n,
             None => part.needs.push(n),
@@ -1511,11 +1546,63 @@ impl Cockpit {
         Ok(self.wrote(who.id, now))
     }
 
+    #[cfg(test)]
+    pub fn declare(&mut self, who: &Who, facts: &Facts, need: &Value, said: &str, now: u64) -> Result<Value, String> {
+        self.declare_for(who, facts, need, said, "", now)
+    }
+
     /// The report a declared need comes from: its first cause, so that the
     /// need stands for that report and no second row is shown for it.
     pub fn cite(&mut self, who: &Who, id: &str, report: &str) {
         if let Some(n) = self.parts.get_mut(who.key()).and_then(|p| p.needs.iter_mut().find(|n| n.id == id && n.open())) {
             n.cause.insert(0, format!("report:{report}"));
+        }
+    }
+
+    /// The need `id` of the caller as it was last asked, open or closed.
+    pub fn need(&self, who: &Who, id: &str) -> Option<&Need> {
+        self.parts.get(who.key())?.needs.iter().find(|n| n.id == id)
+    }
+
+    /// The stamp of the open need `id` of a part: which asking of it stands.
+    pub fn asking(&self, part: &str, id: &str) -> Option<u64> {
+        self.parts.get(part)?.needs.iter().find(|n| n.id == id && n.open()).map(|n| n.updated)
+    }
+
+    /// The open need of the caller that stands for a report: asked with it
+    /// (`cite`), or, when `named` (the report is known to be the caller's own
+    /// open one), naming it as a cause.
+    pub fn need_for(&self, who: &Who, report: &str, named: bool) -> Option<&Need> {
+        let is = |c: &String| c.strip_prefix("report:") == Some(report);
+        self.parts.get(who.key())?.needs.iter().filter(|n| n.open()).find(|n| n.cause.first().is_some_and(is) || (named && n.cause.iter().any(is)))
+    }
+
+    /// Whether a need of any session was asked with that report.
+    pub fn asked_with(&self, report: &str) -> bool {
+        self.parts.values().any(|p| p.needs.iter().any(|n| n.cause.first().is_some_and(|c| c.strip_prefix("report:") == Some(report))))
+    }
+
+    /// Whether the open need `id` of the caller still waits for the operator:
+    /// since it was asked they typed neither where its answer goes nor in the
+    /// caller's own terminal. Unlike `outdated` this counts for the Supervisor
+    /// too: here a line too many costs one notification, not a wrong mark.
+    pub fn waits(&self, who: &Who, id: &str, facts: &Facts) -> bool {
+        let Some(n) = self.need(who, id).filter(|n| n.open()) else { return false };
+        let typed = facts.sessions.get(who.id).and_then(|f| f.typed).is_some_and(|at| at > n.updated);
+        !typed && !self.outdated(facts).iter().any(|o| o.need && o.by == who.key() && o.id == id)
+    }
+
+    /// Another open need of the caller on exactly the references of `id` (MCR-702).
+    pub fn same_refs(&self, who: &Who, id: &str) -> Option<&Need> {
+        let set = |n: &Need| n.refs.iter().cloned().collect::<BTreeSet<String>>();
+        let refs = set(self.need(who, id)?);
+        self.parts.get(who.key())?.needs.iter().find(|n| n.open() && n.id != id && !refs.is_empty() && set(n) == refs)
+    }
+
+    /// A need takes over the place of the plain report it replaces (MCR-702).
+    pub fn carry(&mut self, who: &Who, id: &str, since: u64, repeats: u32) {
+        if let Some(n) = self.parts.get_mut(who.key()).and_then(|p| p.needs.iter_mut().find(|n| n.id == id && n.open())) {
+            (n.since, n.repeats) = (since, repeats);
         }
     }
 
@@ -1998,10 +2085,12 @@ impl Cockpit {
             }
             if let Some((report, said, since)) = fact.needs_human.as_ref().filter(|(report, ..)| !cited.contains(report.as_str())) {
                 live.insert("report".into(), json!({ "id": report, "since": since, "text": said }));
-                rows.push(json!({
+                let mut row = json!({
                     "id": format!("report:{report}"), "kind": "report", "derived": "report", "where": { "session": id }, "since": since, "source": [report],
                     "title": format!("{who} needs you"), "detail": said,
-                }));
+                });
+                asked_as(&mut row, fact.repeats, &fact.answer_from);
+                rows.push(row);
             }
             let late: Vec<&FactWait> = fact.waits.iter().filter(|w| w.overdue && w.kind == "human").collect();
             if !late.is_empty() {
@@ -2135,6 +2224,7 @@ fn compat_action(key: &str, n: &Need, facts: &Facts) -> Value {
     if let Some(o) = n.options.iter().find(|o| o.risk == "spend") {
         out["amount"] = json!(o.amount);
     }
+    asked_as(&mut out, n.repeats, &n.answer_from);
     for (field, value) in [("why", &n.why), ("detail", &n.detail), ("urgency", &n.urgency), ("track", &n.track), ("item", &n.item)] {
         if !value.is_empty() {
             out[field] = json!(value);
@@ -2156,10 +2246,23 @@ fn fact_need(a: &Value) -> Value {
         "urgency": if ask == "prompt" { "now" } else { "today" },
         "cause": a["source"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|r| format!("report:{r}")).collect::<Vec<_>>(),
     });
-    if let Some(d) = a.get("detail") {
-        out["detail"] = d.clone();
+    for field in ["detail", "repeats", "answerFrom"] {
+        if let Some(v) = a.get(field) {
+            out[field] = v.clone();
+        }
     }
     out
+}
+
+/// How often a question was asked again and who has its answer, on a row:
+/// both missing on one asked once, for the operator (MCR-702).
+fn asked_as(row: &mut Value, repeats: u32, answer_from: &str) {
+    if repeats > 0 {
+        row["repeats"] = json!(repeats);
+    }
+    if !answer_from.is_empty() {
+        row["answerFrom"] = json!(answer_from);
+    }
 }
 
 /// A published action as a need of the one view: the same entry, in the

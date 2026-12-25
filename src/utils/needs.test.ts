@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { actionWord, attentionLevel, marksKey, markText, needsList } from './needs';
+import { actionWord, attentionLevel, marksKey, markText, needGroup, needGroups, needsList } from './needs';
 import type { Cockpit, CockpitAction, Hosted } from './harness';
 
 type Mark = NonNullable<NonNullable<Hosted['harness']>['attention']>;
@@ -40,6 +40,37 @@ it('names what a row asks of the person in one word', () => {
   expect(word({ kind: 'human_wait', derived: 'held' })).toBe('Unblock');
   // A prompt in the way of a published decision comes first
   expect(word({ live: { prompt: 5 } as CockpitAction['live'] })).toBe('Approve');
+  // Someone else has the answer: the person is to get it, not to decide
+  expect(word({ kind: 'report', answerFrom: 'someone_else' })).toBe('Unblock');
+});
+
+describe('the groups of "Needs you" (MCR-702)', () => {
+  const act = (id: string, over: Partial<CockpitAction> = {}): CockpitAction => ({ id, title: id, kind: 'decision', ...over });
+
+  it('come from the kind of the row and from fixed words only', () => {
+    const kinds: [CockpitAction['kind'], string][] = [
+      ['answer_prompt', 'prompt'], ['typed_word', 'decide'], ['decision', 'decide'], ['question', 'decide'], ['report', 'decide'],
+      ['secret_step', 'yours'], ['live_check', 'yours'], ['external', 'yours'], ['held_line', 'yours'], ['human_wait', 'yours'],
+    ];
+    for (const [kind, group] of kinds) expect([kind, needGroup(act('a', { kind }))]).toEqual([kind, group]);
+    expect(needGroup(act('a', { kind: 'secret_step', live: { prompt: 5 } }))).toBe('prompt');
+    for (const kind of ['decision', 'question', 'report', 'typed_word', 'external'] as const) expect(needGroup(act('a', { kind, answerFrom: 'someone_else' }))).toBe('approval');
+    // What stands in the way comes before whose answer it is, and a word that is none of the two changes nothing
+    expect(needGroup(act('a', { kind: 'answer_prompt', answerFrom: 'someone_else' }))).toBe('prompt');
+    expect(needGroup(act('a', { answerFrom: 'legal' as CockpitAction['answerFrom'] }))).toBe('decide');
+    // An agent's own words say nothing
+    expect(needGroup(act('a', { title: 'Get approval of Ann', detail: 'someone_else' }))).toBe('decide');
+  });
+
+  it('hold every row once, in the order it had, and the first row stays first', () => {
+    const rows = [act('d1'), act('p1', { kind: 'answer_prompt' }), act('s1', { answerFrom: 'someone_else' }), act('d2'), act('y1', { kind: 'live_check' }), act('p2', { kind: 'answer_prompt' })].map(action => ({ action, word: actionWord(action) }));
+    const groups = needGroups(rows);
+    expect(groups.map(g => [g.title, g.needs.map(n => n.action.id)])).toEqual([
+      ['Decide', ['d1', 'd2']], ['Answer a prompt', ['p1', 'p2']], ["Get someone's approval", ['s1']], ['Do it yourself', ['y1']],
+    ]);
+    expect(groups.flatMap(g => g.needs)).toHaveLength(rows.length);
+    expect(needGroups([])).toEqual([]);
+  });
 });
 
 describe('needsList', () => {
@@ -53,6 +84,17 @@ describe('needsList', () => {
     expect(list.needs[0].action.detail).toBe('May I use Bash?');
     expect(list.done.map(h => h.id)).toEqual(['d']);
     expect(list.behind).toEqual([]);
+  });
+
+  it('gives a repeated report its first time and its count, and an ended one still the time a click names', () => {
+    const mark: Mark = { ...asks, since: 40, first: 3, repeats: 2, answerFrom: 'someone_else' };
+    // Published in between: the item asked first keeps its place before it
+    const list = needsList(cockpit(), [session('b', { ...asks, since: 10 }), session('a', mark)]);
+    expect(list.needs.map(n => [n.action.id, n.action.since, n.action.repeats, n.action.answerFrom, n.word])).toEqual([['mark:a', 3, 2, 'someone_else', 'Unblock'], ['mark:b', 10, undefined, undefined, 'Decide']]);
+    const past = needsList(cockpit(), [session('a', mark, { exit })]).needs[0];
+    expect([past.action.id, past.action.since, past.ended?.harness?.attention?.since]).toEqual(['report:a:40', 3, 40]);
+    // Asked again: the cockpit is read again at once
+    expect(marksKey([session('a', mark)])).not.toBe(marksKey([session('a', { ...mark, since: 50, repeats: 3 })]));
   });
 
   it('holds the open report of an ended session, also as the only item, and says which session it was', () => {

@@ -70,10 +70,10 @@ Text an agent wrote reaches a click target here. Every rule below has a test, an
 
 ## Needs (MCR-124, slice S1)
 
-A need is a session's question to the operator; the answer goes back to that session or to the `actor` it names.
+A need is a session's question to the operator; the answer goes to it or the `actor` it names.
 
 **Rules**
-- It is asked with `report` kind `needs_human` and a `need` object. The need is checked first (`Cockpit::declare`) and the report recorded only after that. The same id again is a new declaration with a new stamp.
+- It is asked with `report` (`needs_human`) and a `need`, checked by `Cockpit::declare_for` before the report is recorded. The same id again gets a new stamp. A changed question is refused while its placed answer is unsent (MCR-702).
 - A guarded need (`Need::guarded`: an owner word, a secret step, or a choice that isn't reversible) is never placed by a click. The operator types it in the acting session. A go passed on by a peer or the Supervisor isn't the owner's word.
 - `cockpit_publish` keeps the part's needs; only `report` (`closed`, or `done` with `need`) ends one. Ids belong to their publisher, so built lines name the part.
 - `exact` places a label alone, only for a reversible go without an owner word.

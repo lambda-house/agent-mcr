@@ -1,12 +1,12 @@
 import { useIncidentState } from '../utils/incidents';
-import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { Button, Notice } from '@lambda-house/ui';
 import { ActionRow, holdRepeatedEnter } from './CockpitPanel';
 import { useSettleGuard } from './useSettleGuard';
 import { formatAge } from '../utils/agent';
 import { foldRows, named } from '../utils/cockpit';
-import { markText, type Need, type NeedsList as Needs } from '../utils/needs';
+import { markText, needGroups, type Need, type NeedsList as Needs } from '../utils/needs';
 import type { Cockpit, CockpitAction, Hosted } from '../utils/harness';
 
 /**
@@ -203,7 +203,10 @@ export default function NeedsList({ list, read, hosted, label, anchor, focus, on
       <section aria-label="Needs you">
         <h3>Needs you{needs.length > 0 && ` · ${needs.length}`}</h3>
         {!needs.length && !read.error && <p className="ck-empty">{read.cockpit ? 'Nothing needs you.' : 'Reading…'}</p>}
-        <ul className="ck-actions">{needs.filter(n => holds(n) || open.has(n.action)).map(n => row(n.action, n))}</ul>
+        {needGroups(needs.filter(n => holds(n) || open.has(n.action))).map(g => <Fragment key={g.key}>
+          <h4>{g.title}</h4>
+          <ul className="ck-actions" aria-label={g.title}>{g.needs.map(n => row(n.action, n))}</ul>
+        </Fragment>)}
         {[...folded].map(([by, n]) => <Button key={by} variant="ghost" size="xs" wrap className="ck-do quiet ck-more" onClick={() => unfold(by)}>{n} more from {named(by, cockpit, hosted, label).name}</Button>)}
       </section>
       {behind.length > 0 && <section aria-label="Answered or ended since">
