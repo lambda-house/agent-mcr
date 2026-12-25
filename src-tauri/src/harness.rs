@@ -21200,7 +21200,19 @@ mod tests {
         let (store, lost) = read_store(&stored).unwrap();
         assert!(lost.is_empty(), "{lost:?}");
         assert_eq!((store.waits["w1"].on.as_str(), store.waits["w1"].reference.as_str(), store.waits["w2"].reference.as_str()), ("CI", "", "run 99"));
-        assert!(!String::from_utf8(serde_json::to_vec(&store).unwrap()).unwrap().contains(&secret));
+        // On disk it goes with the first update after a start, whatever that one changes. The
+        // file was read whole (MCR-99): no notice, and no copy set aside that would keep it
+        let again = dir.join("again");
+        std::fs::create_dir_all(&again).unwrap();
+        std::fs::write(again.join(STATE_FILE), &stored).unwrap();
+        let reopened = Harness::open(&again);
+        reopened.update(|_| ());
+        assert!(lock(&reopened.store).notice.is_none());
+        let kept: Value = serde_json::from_slice(&std::fs::read(again.join(STATE_FILE)).unwrap()).unwrap();
+        assert_eq!((&kept["waits"]["w1"]["on"], &kept["waits"]["w1"]["reference"], &kept["waits"]["w2"]["reference"]), (&json!("CI"), &json!(""), &json!("run 99")));
+        for entry in std::fs::read_dir(&again).unwrap().flatten().filter(|e| e.path().is_file()) {
+            assert!(!String::from_utf8_lossy(&std::fs::read(entry.path()).unwrap()).contains(&secret), "{:?}", entry.file_name());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
