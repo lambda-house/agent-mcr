@@ -7978,6 +7978,10 @@ impl Harness {
                     if running.file_watchers > 0 {
                         out["fileWatchers"] = json!(running.file_watchers);
                     }
+                    // Why a handed-off Unit member is still open (MCR-660)
+                    if i32::try_from(pid).is_ok_and(|pid| store.unit_kept_by_shell(id, pid, &processes, now_ms())) {
+                        out["keptByShell"] = json!(true);
+                    }
                 }
                 if info["exit"].is_null() && home.is_some() {
                     out["subagents"] = json!(subagents.get(id).map(|(found, _)| found.clone()).unwrap_or_default());

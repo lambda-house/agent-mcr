@@ -96,6 +96,7 @@ export function HostedRow({ hosted: h, label, tooltip = label, session, detail =
         {h.harness.modeNow.stale ? 'Unrestricted when last reported' : 'Unrestricted'}</small>}
       {!h.exit && h.harness?.modeNow?.unrestricted === null && <small className="hs-mode-unknown" title={MODE_UNKNOWN}>Mode unknown</small>}
       {!h.exit && h.canBeEnded && <small className="hs-can-end" title={CAN_BE_ENDED}>Can be ended</small>}
+      {!h.exit && h.keptByShell && <small className="hs-can-end" title={KEPT_BY_SHELL}>Kept open by a shell</small>}
       {!h.exit && !workOutside && <WorkRefs hosted={h}/>}
       {summary?.text && <small className="hs-status" title={summary.full || undefined}>{summary.text}</small>}
       <ProgramLine hosted={h}/>
@@ -123,6 +124,7 @@ function unrestrictedTitle(m: ReportedMode): string {
 
 const MODE_UNKNOWN = 'Its agent reported a mode that Agent MCR does not know. It may be working without limits.';
 
+const KEPT_BY_SHELL = 'It handed in its work, and Agent MCR closes it by itself once no shell runs below it. If that shell is not needed, close the session here.';
 const CAN_BE_ENDED = 'Its supervisor read its last result over 30 minutes ago, and it has been idle since. Nothing ends it automatically.';
 
 /** Plain text inside the row button. Observed calls stay in Work. */
