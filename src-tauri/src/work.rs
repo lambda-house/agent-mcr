@@ -779,7 +779,7 @@ mod tests {
             if change {
                 rig.sign_in();
             }
-            go.send(()).unwrap();
+            let _ = go.send(());
             let answer = reading.join().unwrap();
             assert!(!format!("{answer:?}").contains("other account"), "{answer:?}");
             if change {
@@ -806,7 +806,7 @@ mod tests {
         until(|| rig.memory.work.waiting.load(Ordering::SeqCst) == 1);
         rig.memory.disconnect();
         rig.sign_in();
-        go.send(()).unwrap();
+        let _ = go.send(());
         let _ = rows.join().unwrap();
         assert_eq!(row.join().unwrap().unwrap(), rows_changed("main"));
         // Nothing of the row reached the memory service, with B's token or A's: counted before authentication
@@ -1099,7 +1099,7 @@ mod tests {
         came.recv_timeout(crate::memory::tests::HEARD).expect("A's read never came");
         rig.memory.disconnect();
         rig.sign_in();
-        go.send(()).unwrap();
+        let _ = go.send(());
         // The page drops the project it chose under the other sign-in
         assert_eq!(reading.join().unwrap().unwrap(), rows_changed("main"));
         // Nothing of it was kept for the new sign-in
