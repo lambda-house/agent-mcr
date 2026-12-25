@@ -29,7 +29,7 @@ Related: [sequence-numbers.md](sequence-numbers.md) (a state's evidence), [harne
 - A journal the engine cannot open or refuses (a later schema) is left as it is. The service runs without it and goes on counting, so the gap shows when it opens again.
 
 **The start**
-- Before any client is served, each track gets what the store holds (`Sweep`), and each difference is an event marked `swept`. The count goes on from the larger of the store's and the journal's: the state file is not synced to the disk, and the journal is.
+- Each track gets what the store holds (`Sweep`), and each difference is an event marked `swept`. The service waits 2 s for this, then serves: a slow journal must not look like a service that did not start. The count goes on from the larger of the store's and the journal's: the state file is not synced to the disk, and the journal is.
 - When sessions of the state file could not be read (MCR-99) the track records `unread` and takes no absent member for ended.
 
 **Members**

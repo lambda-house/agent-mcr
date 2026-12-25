@@ -14757,8 +14757,9 @@ fn start(dir: &Path) -> Result<Started, String> {
 pub fn serve(dir: &Path) -> Result<(), String> {
     // `_owner` is bound, not dropped: the lock is held until the process ends
     let Started { _owner, listener, harness } = start(dir)?;
-    // Before any thread or client can change the store
-    harness.track(crate::tracker::Tracker::open(dir));
+    // Before any thread or client can change the store, unless the journal is slow
+    let journal = dir.to_path_buf();
+    harness.start_tracking(move || crate::tracker::Tracker::open(&journal), tracks::START);
 
     let watching = harness.clone();
     std::thread::spawn(move || watching.watch_runner());
@@ -38560,6 +38561,31 @@ Esc to cancel";
             drop(self.h);
             stop_test_runner(&self.dir, self.server);
         }
+    }
+
+    /// MCR-723: a restart is one event in the journal of the lead, also for an
+    /// executor without a managed worktree, whose replacement has no
+    /// supervisor until it takes over. No row shows the tracker's mark.
+    #[test]
+    #[cfg(unix)]
+    fn a_restarted_executor_stays_in_the_track_of_its_lead() {
+        let t = UnderRoot::new("track-restart-");
+        t.h.track(crate::tracker::Tracker::open(&t.dir));
+        let lead = t.start("codex", json!({}));
+        let exec = t.executor(&lead, "codex");
+        assert!(t.row(&exec).worktree.is_none());
+        let again = t.restart(&exec);
+        assert_eq!(t.row(&again).supervisor.as_deref(), Some(lead.as_str()));
+        assert!(t.h.tracker.get().unwrap().drain(Duration::from_secs(30)));
+        let page = t.h.track_history(&json!({"session": lead})).unwrap();
+        let events: Vec<&Value> = page["events"].as_array().unwrap().iter().map(|e| &e["what"]).collect();
+        let count = |kind: &str| events.iter().filter(|e| e["kind"] == kind).count();
+        assert_eq!((count("joined"), count("restarted"), count("left"), count("ended")), (2, 1, 0, 0), "{events:?}");
+        let mark = t.row(&again).track.unwrap();
+        assert_eq!((mark.member.as_str(), mark.track), (exec.as_str(), None));
+        let rows = t.h.sessions().unwrap();
+        assert!(rows.iter().any(|r| r["id"] == again.as_str()) && rows.iter().all(|r| r["harness"].is_object() && r["harness"]["track"].is_null()), "{rows:?}");
+        t.stop();
     }
 
     /// A build predating MCR-518 can retain effectiveMode while dropping
