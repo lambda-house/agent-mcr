@@ -275,7 +275,7 @@ impl Fail {
     /// make one has its tools
     fn at_start(&self) -> String {
         match self {
-            Fail::Vault(_) => format!("{} If this session has no memory tools now, it does not get them by itself: once the store can be read, the operator reconnects mcr-memory there (/mcp in Claude Code) or restarts the session.", self.text()),
+            Fail::Vault(_) | Fail::KeychainQuestion => format!("{} If this session has no memory tools now, it does not get them by itself: once the store can be read, the operator reconnects mcr-memory there (/mcp in Claude Code) or restarts the session.", self.text()),
             _ => self.text(),
         }
     }
@@ -4668,7 +4668,9 @@ pub(crate) mod tests {
         // Any open read counts at once: the threshold is the caller's, not the clock's
         while_macos_asks(Some(Duration::ZERO), |hello, memory| {
             let text = hello["result"]["instructions"].as_str().unwrap();
-            assert!(text.ends_with(&format!("It did not answer when this session started: {}", Fail::KeychainQuestion.text())), "{text}");
+            assert!(text.contains(&format!("It did not answer when this session started: {}", Fail::KeychainQuestion.text())), "{text}");
+            // Its tool list can give up too, and it gets no other by itself (MCR-737)
+            assert!(text.ends_with("the operator reconnects mcr-memory there (/mcp in Claude Code) or restarts the session."), "{text}");
             assert_eq!(
                 Fail::KeychainQuestion.text(),
                 "macOS is asking whether Agent MCR may use its stored sign-in. Answer the question on screen; memory works again once you allow it. After an update of a preview build it may ask again, once for each Keychain item it reads."
@@ -4714,7 +4716,7 @@ pub(crate) mod tests {
         began.recv().unwrap();
         // A session that starts meanwhile is told of the question
         let hello = memory.handle(&Ok("s2".into()), &json!({"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {}})).unwrap();
-        assert!(hello["result"]["instructions"].as_str().unwrap().ends_with(&Fail::KeychainQuestion.text()), "{hello}");
+        assert!(hello["result"]["instructions"].as_str().unwrap().ends_with(&Fail::KeychainQuestion.at_start()), "{hello}");
         assert_eq!(memory.status()["problem"]["kind"], "keychain_question");
         // The person answers after the start's own time has gone by
         std::thread::sleep(quick + Duration::from_millis(500));

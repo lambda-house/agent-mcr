@@ -10857,6 +10857,10 @@ impl Harness {
 
     /// End a wait for a session below the caller, or any (the root Supervisor), and tell that session.
     fn resolve_wait(&self, id: &str, note: &str, by: &str, by_name: &str) -> Result<Value, String> {
+        // Kept and shown, and told to the session (MCR-737)
+        if wait_secret(note) {
+            return Err("note looks like it holds a credential: say in words how the wait ended".into());
+        }
         let wait = self.update(|s| s.clear_wait(id, note, by)).ok_or_else(|| format!("No open wait {id}"))?;
         self.notice(&wait.session, format!("Your wait {} ({}) was resolved by {by_name}: {}", wait.id, wait.on, if note.trim().is_empty() { "no note" } else { note.trim() }));
         Ok(wait.shown())
@@ -11186,7 +11190,7 @@ impl Harness {
                             all.retain(|k, _| ["schema", "version", "updated", "needs", "closed", "sessions", "note"].contains(&k.as_str()));
                         }
                     }
-                    Some(other) => return Err(format!("view is all or needs, not {other:?}")),
+                    Some(_) => return Err("view is all or needs".into()),
                 }
                 Ok(out)
             }
@@ -11841,7 +11845,11 @@ impl Harness {
                 if lock(&self.store).waits.get(id).is_none_or(|w| w.session != me) {
                     return Err(format!("No wait {id} of this session"));
                 }
-                self.update(|s| s.clear_wait(id, args["outcome"].as_str().unwrap_or(""), "")).map(|w| w.shown()).ok_or_else(|| format!("Wait {id} is already cleared"))?
+                let outcome = args["outcome"].as_str().unwrap_or("");
+                if wait_secret(outcome) {
+                    return Err("outcome looks like it holds a credential: say in words how the wait ended".into());
+                }
+                self.update(|s| s.clear_wait(id, outcome, "")).map(|w| w.shown()).ok_or_else(|| format!("Wait {id} is already cleared"))?
             }
             "wait_list" => {
                 let store = lock(&self.store);
@@ -20054,7 +20062,12 @@ mod tests {
         let q = view["needs"].as_array().unwrap().iter().find(|n| n["id"] == "q").unwrap();
         assert_eq!((&q["attach"], &q["text"]), (&json!({"by": "a", "track": "t"}), &json!("Which branch?")));
         assert!(!view["needs"].as_array().unwrap().iter().any(|n| n["id"] == format!("report:{report}")));
-        assert!(h.tool("cockpit_read", &json!({"view": "nope"})).is_err());
+        // A view it does not have is not repeated (MCR-737)
+        let secret = ["gh", "p_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"].concat();
+        let wrong = json!({"view": secret});
+        for e in [h.tool("cockpit_read", &wrong).unwrap_err(), h.agent_tool("a", "cockpit_read", &wrong).unwrap_err()] {
+            assert_eq!(e, "view is all or needs");
+        }
         // The session above reads it in its view too
         assert!(h.agent_tool("a", "cockpit_read", &json!({"view": "needs"})).unwrap()["needs"].as_array().unwrap().iter().any(|n| n["id"] == "q"));
         // Closed by its publisher: no report, out of the list, under closed
@@ -22101,6 +22114,41 @@ mod tests {
         for entry in std::fs::read_dir(&again).unwrap().flatten().filter(|e| e.path().is_file()) {
             assert!(!String::from_utf8_lossy(&std::fs::read(entry.path()).unwrap()).contains(&secret), "{:?}", entry.file_name());
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-737: how a wait ended is kept and shown as what it is on, and a note is told to the session
+    #[test]
+    fn what_a_wait_ended_with_holds_no_credential() {
+        // Put together at run time so that no scanner takes this file for a leak
+        let secret = ["gh", "p_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"].concat();
+        let dir = std::env::temp_dir().join(format!("mcr-harness-{}", runner::random_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let harness = Harness::open(&dir);
+        harness.update(|s| {
+            s.sessions.insert("up".into(), Tracked { name: "Lead".into(), ..Tracked::default() });
+            s.sessions.insert("ex".into(), Tracked { name: "Worker".into(), supervisor: Some("up".into()), ..Tracked::default() });
+        });
+        let register = || harness.agent_tool("ex", "wait_register", &json!({"kind": "pipeline", "on": "CI", "expect_hours": 1})).unwrap()["id"].as_str().unwrap().to_string();
+        let id = register();
+        // Also past the cut to 500 characters, and hidden by a control character that is taken out
+        for said in [format!("passed with {secret}"), format!("{}{secret}", "x ".repeat(245)), format!("{}\u{1b}{}", &secret[..10], &secret[10..]), format!("Bearer\n{}", &secret[4..])] {
+            let e = harness.agent_tool("ex", "wait_clear", &json!({"wait": id, "outcome": said})).unwrap_err();
+            assert!(e.starts_with("outcome ") && !e.contains("AbCdEf"), "{e}");
+            let note = json!({"wait": id, "note": said});
+            for e in [harness.agent_tool("up", "wait_resolve", &note).unwrap_err(), harness.tool("wait_resolve", &note).unwrap_err()] {
+                assert!(e.starts_with("note ") && !e.contains("AbCdEf"), "{e}");
+            }
+        }
+        {
+            let s = lock(&harness.store);
+            assert_eq!((s.waits[&id].cleared, s.waits[&id].outcome.as_str()), (0, ""));
+            assert!(s.messages.is_empty());
+        }
+        harness.agent_tool("ex", "wait_clear", &json!({"wait": id, "outcome": "run 19350123456 passed"})).unwrap();
+        let id = register();
+        harness.tool("wait_resolve", &json!({"wait": id, "note": "restarted the run"})).unwrap();
+        assert_eq!(lock(&harness.store).waits[&id].outcome, "restarted the run");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
