@@ -30996,15 +30996,17 @@ Esc to cancel";
     #[test]
     fn a_refusal_never_repeats_an_entry_id_that_looks_like_a_credential() {
         let (dir, harness, stamp) = clickable("secret-id");
-        // A fake token, put together at run time: it passes `ident` and the detector knows its shape
+        // A fake token, put together at run time: it has the form of an id and the detector knows its shape
         let id = ["gh", "p_", "abcdefghij0123456789abcdef"].concat();
         assert!(cockpit::looks_secret(&id) && id.len() <= 40 && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'));
         harness.update(|s| {
             let facts = s.cockpit_facts(stamp);
             s.cockpit.publish(&cockpit::Who { id: "ex", root: false }, &facts, &json!({
                 "tracks": [{"id": "own", "title": "Own", "lead": "ex", "state": "waiting_human"}],
-                "actions": [{"id": id, "track": "own", "title": "Say it", "kind": "typed_word", "where": {"session": "ex"}, "say": "looks fine", "risk": "reversible"}],
+                "actions": [{"id": "stored-id", "track": "own", "title": "Say it", "kind": "typed_word", "where": {"session": "ex"}, "say": "looks fine", "risk": "reversible"}],
             }), stamp).unwrap();
+            // As an earlier build stored it: a new one is refused (MCR-737)
+            s.cockpit = serde_json::from_str(&serde_json::to_string(&s.cockpit).unwrap().replace("stored-id", &id)).unwrap();
         });
         // A typed word places its `say` alone, which passed the detector: the id is in no line
         assert_eq!(harness.cockpit_act(None, "ex", &id, stamp, cockpit::Act::Place).unwrap(), json!({"placed": "ex"}));
