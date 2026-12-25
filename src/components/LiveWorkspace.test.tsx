@@ -1783,6 +1783,24 @@ describe('Live workspace', () => {
     expect(subs[0].querySelector('button')).toBeNull();
   });
 
+  it('folds the file watchers of an agent into one line, which is not work it left running', async () => {
+    const idle: Hosted = { ...running, id: 'w1', shells: [], fileWatchers: 14, harness: { name: 'Lead', profile: 'claude', state: 'idle', since: 1, precise: true, agentSession: null, lastMessage: null, attention: null } };
+    const lines = () => [...host.querySelectorAll('.hs-shells li')].map(li => [li.className, li.textContent]);
+    const show = async (h: Hosted) => {
+      vi.mocked(harnessApi.list).mockResolvedValue([h]);
+      await act(async () => root.render(<LiveWorkspace key={JSON.stringify(h)} active recentDirectories={[]}/>)); await flush();
+    };
+    await show(idle);
+    expect(lines()).toEqual([['helpers', '14 file watchers']]);
+    expect(host.querySelector('.hs-row')?.className).toContain('idle');
+    // After the commands, whose rows stay
+    await show({ ...idle, fileWatchers: 1, shells: [{ pid: 901, command: 'cargo test', started: Date.now() - 131_000, quietSince: Date.now() }] });
+    expect(lines()).toEqual([['active', 'cargo test2m'], ['helpers', '1 file watcher']]);
+    expect(host.querySelector('.hs-row')?.className).not.toContain('idle');
+    await show({ ...idle, fileWatchers: undefined });
+    expect(host.querySelector('.hs-shells')).toBeNull();
+  });
+
   it('says below the supervisor\'s own report that work is stuck behind it', async () => {
     const attention = { kind: 'assessment' as const, text: 'Needs you: which key?', since: 1, report: 'needs_human' as const, waitingWork: 'A message waits' };
     vi.mocked(harnessApi.list).mockResolvedValue([{ ...running, id: 'sup1', meta: { profile: 'claude', name: 'Supervisor', role: 'supervisor' }, harness: { profile: 'claude', state: 'idle', name: 'Supervisor', attention } as Hosted['harness'] }]);

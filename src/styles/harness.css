@@ -372,6 +372,7 @@
 .hs-shells .hs-item-text strong { font-family: "SF Mono", Menlo, monospace; font-size: 10.5px; color: var(--text); }
 .hs-list ul.hs-shells li.quiet, .hs-list ul.hs-shells li.stopped { color: var(--warn); }
 .hs-list ul.hs-shells li.quiet > small, .hs-list ul.hs-shells li.stopped > small { color: var(--warn); }
+.hs-list ul.hs-shells li.helpers { color: var(--text-muted); font-size: 10px; }
 .hs-shells li.quiet .hs-item-text strong, .hs-shells li.stopped .hs-item-text strong { color: var(--text-muted); }
 
 /* Add a folder: one line above the sections */
