@@ -28,7 +28,7 @@
 | D16 | **Proposed, awaits the owner's signature** (MCR-49 slice 1; the owner's go of 2026-11-18 and decisions of 2026-11-19 are in MCR-49 comments 15591 and 15805). Memory reaches sessions as a local MCP server, `mcr-memory`, that the harness service serves and registers for every session it starts, next to `mcr`. The server is a router of connected memories whose contract is the teob memory MCP tools, passed through unchanged; slice 1 has one backend, a remote memory service at the address the person enters (MCR-246: memory is a preview, off on a fresh install, and no address is built in; while it is off no session gets the server; an install that kept a sign-in to `mcp.memory.teob.cc` before keeps it and counts as on). Amends D3a for memory as D14 does for Slack: the operator signs in once (OAuth 2.1 with PKCE, loopback redirect) and the tokens are held on this Mac, in the macOS Keychain, by the service alone. No token reaches a session's configuration or environment. Replaces D3's gateway row for memory. Off until the operator connects it in the app after a native dialog; marked Preview. The server is not called `memory`, a common name for a person's own MCP server that ours would replace or share its pre-approval with (owner, 2026-11-19, MCR-80). `mcp__mcr-memory` is pre-approved for Claude sessions, and a call that names no memory goes to `mcr-agents` (owner, 2026-11-19). Parked with the harness work: a tool allow-list, pinned descriptions and a per-session identity sent to the memory service | proposed 2026-11-19 |
 | D17 | **Proposed, awaits the owner's signature** (MCR-177; the plan is MCR-177 comment 17319, the comparison of the stores MCR-101 comment 17318). Amends D14 and D16 for where the tokens are kept, and nothing else: the Slack tokens and the memory sign-in are held by the harness service alone in the system's secret store (`vault.rs`): the macOS Keychain, Windows Credential Manager (built with D13), and on Linux the desktop's Secret Service over D-Bus (gnome-keyring, KWallet, KeePassXC); never in a file. A store that is locked, refuses or does not answer is never taken for a missing token: the sign-in is kept and the reason is shown. On Linux the service never unlocks the keyring or raises a prompt, not even one the keyring asks for to confirm a write or a removal (that call is unavailable instead); the app unlocks it only on the person's action (Connect, Disconnect, Unlock keyring). Stated plainly: Credential Manager and the Secret Service keep no rule per program, so any program that runs as the person, agents included, can read the tokens while the store is unlocked; the Keychain's access list asks first (not verified for these items, MCR-91). D13's "Linux remains separately gated" stands: this gives Linux a store, not support | proposed 2026-11-26 |
 | D18 | **Proposed, awaits the owner's signature** (design of 2026-12-08, section "Agent profiles in the app"; continues MCR-126). Revision 3 (the owner's direction in the session of 2026-12-08): every role is an entry of one file `roles.yaml`, edited in the app in a form view and a YAML view; only the Supervisor role is fixed; the file is read as it is, with no approval, which replaces the approval by content hash of operator profile files. Every role still passes `profiles::check`, and no agent or supervisor tool writes a role. `auto` and `push = "feature-branches"` stay refused until a decision of their own (D18a, slice E4) and a security review | — |
-| D20 | **Proposed, awaits the owner's signature** (the owner's answers of 2026-12-25 and the plan approved the same day; section "Session tracker", MCR-721). Each top-level session has a tracker in the harness service: an event-sourced aggregate on the teob engine (`teob-local`) whose journal is the ordered record of the session and of every executor and unit member below it. The tracker, not the store, owns reports, needs, waits and message delivery, and it takes them over in one release, with no period of running beside the old code. agent-mcr depends on the teob crates only once they are published (CORE-1025). The tracker's watchdog is rules only: it flags, tells the lead and may ask for one more nudge through the existing typing rules; it never interrupts, restarts or ends a session and never answers a prompt (D6). The journal keeps message, report, need, status and wait text, refused when it looks like a token or key; never an unsent command line, a plan's text, a memory entry's content or terminal output; a memory call is kept as tool name, class and item id. An ended track is deleted after 90 days | proposed 2026-12-25 |
+| D20 | **Proposed, awaits the owner's signature** (the owner's answers of 2026-12-25 and the plan approved the same day; revised after the first review, MCR-722 comment 20871; section "Session tracker", MCR-721). Each top-level session has a tracker in the harness service: an event-sourced aggregate on the teob engine (`teob-local`) whose journal is the ordered record of the session and of every executor and unit member below it. The tracker, not the store, owns reports, declared needs, waits, tasks and messages with their delivery, and it takes them over in one release, with no period of running beside the old code. agent-mcr depends on the teob crates only from their public mirror `teob-cc/teob-rs`, at a pinned commit (CORE-1025). The tracker's watchdog is rules only: it flags and tells the lead. It types nothing, never interrupts, restarts or ends a session and never answers a prompt (D6). **For the owner to confirm:** the answer of 2026-12-25 also allowed one more nudge; that would reverse the decision of 2026-12-11 on MCR-304 (nothing is typed again without proof), which the question did not name, so this design holds the nudge back until that proof exists. The journal keeps message, report, need, status, wait and task text and a task's result; text that looks like a token or key is refused to its caller, and withheld where there is no caller. It never keeps an unsent command line, a prompt's or a plan's text, a memory entry's content or terminal output; a memory call is kept as tool name, class and item id. An ended track is deleted after 90 days, once the engine can delete one entity's history (CORE-1026) | proposed 2026-12-25 |
 
 ### What is built (revision 5)
 
@@ -143,6 +143,8 @@ Measured over the last 14 days of transcripts on this machine unless labelled *a
 One node suffices; the stop rule is taken.
 
 ## 03 · Data
+
+D20 (proposed) moves tasks, messages, reports, waits and declared needs from the harness store into the session tracker's journal: see "Session tracker". The table below is the state as built.
 
 | Data class | Source of truth | Write acknowledgement | Invariants |
 |---|---|---|---|
@@ -270,7 +272,7 @@ The harness tools stay a separate MCP server instead of sitting behind the gatew
 - **PTY:** `portable-pty`. **Terminal UI:** xterm.js (fit, WebGL, unicode11), lazy-loaded.
 - **Sockets:** Unix sockets in the config dir (`0700`): `runner.sock`, `harness.sock`. Control messages as JSON lines, terminal data as binary frames.
 - **Caller identity:** `LOCAL_PEERPID` on the socket, then walk parent pids up to a runner child. A process that descends from a hosted session is that session; anything else is external.
-- **Harness store:** `harness.sqlite` (`sqlx`). It holds truth, so it stays separate from the derived index that revoking access clears.
+- **Harness store:** `harness.sqlite` (`sqlx`). It holds truth, so it stays separate from the derived index that revoking access clears. D20 (proposed) adds a second file that holds truth: the tracker's journal `tracker/journal.sqlite`.
 - **MCP:** keep the hand-written JSON-RPC layer (`session_mcp.rs`) and extend it to 2026-07-28 and Tasks, unless the Rust SDK `rmcp` covers 2026-07-28 (**to check**).
 - **Gateway:** agentgateway, supervised by the service with a generated config. The service mints a short-lived JWT per session (the service is the issuer; the gateway validates it against the service's local key). CEL policies can then limit tools per profile.
 - **Scrollback replay:** raw bytes. At ≤ 5 MB against xterm.js parsing tens of MB/s, replay takes under 0.5 s. A screen snapshot inside the runner (`alacritty_terminal`) is a recorded option. Trigger: a measured reattach slower than 1 s.
@@ -304,6 +306,8 @@ The native Edit menu with Paste, which WKWebView needs for Cmd-V, exists already
 For the same reason, root access for the supervisor (D5) adds no OS power a local process doesn't already have. By the same reasoning, the D6 refusal binds cooperative agents, not hostile ones.
 
 ## 06 · Derivation
+
+D20 (proposed) replaces the task tracker's and the attention processor's bookkeeping for reports, needs, waits, tasks and messages: see "Session tracker". The table below is the state as built.
 
 | Processor | Type | Rule |
 |---|---|---|
@@ -1143,70 +1147,79 @@ E1 to E3 widen nothing a profile may hold. E1 is first so that the editor of E3 
 
 ## Session tracker (D20 proposed, MCR-721)
 
-**Status:** design of 2026-12-25. Nothing of it is built. It waits on the teob crates being published (CORE-1025). Slices: MCR-722 (prerequisites), MCR-723 to MCR-727.
+**Status:** design of 2026-12-25, revised the same day after its first review (MCR-722 comment 20871). Nothing of it is built. It waits on the first commit of the engine's public mirror (CORE-1025). Slices: MCR-722 (prerequisites), MCR-723 to MCR-727.
 
 **Goal.** The needs list, Reports and messaging give one answer for one situation, and that answer can be traced. Each top-level session has a tracker beside it that records its lifecycle and what it said to the owner, to other sessions and to memory, judges by rules whether the session is stuck, and holds the history of a unit's work in one ordered journal. The session log stays the source of detail.
+
+**Words.** In this section a *track* is the journal entity of one tracker. The cockpit's tracks are called *cockpit tracks*. The name in code and on screen is settled before the first slice.
 
 ### What is there today, and why it gives different answers
 
 | Fact (`main`, 2026-12-25) | Effect |
 |---|---|
-| The store is one mutable snapshot. `Harness::update` rewrites all of `harness-state.json`; messages (2000), reports (500) and waits (400) are at their caps | History is dropped, unread messages included |
+| The store is one mutable snapshot. `Harness::update` writes all of `harness-state.json` when its image changed, with no fsync. The live file of that day held messages (2,000), reports (500), tasks (500) and waits (400) at their caps | History is dropped: read messages first, then unread ones |
 | The needs list is computed in the page (`src/utils/needs.ts`) from two separate reads, matched by text and by counting | A row can appear twice or not at all (MCR-591) |
-| A report has no open or closed field; `open_report` infers it from the single `attention` mark | Whatever replaces the mark closes the report (MCR-694, MCR-706, MCR-684) |
-| Delivery is two flags; `notified` is written before the notice is typed | A crash in between loses the nudge; read marks cannot be handed back (MCR-479) |
-| Nothing judges "working too long" or "idle with an open task and no wait" | A lost validator tells nobody (MCR-667, MCR-517, MCR-173) |
+| A report has no open or closed field; `open_report` infers it from the session's one `attention` mark, and at a permission prompt from `pending_report` | Whether a report is open depends on a mark that other code writes for its own reasons |
+| Delivery is two flags; `notified` is written before the notice is typed | A crash in between loses the notice. `read_inbox` cannot hand a read mark back, as `listen` and `ask` with wait can (`untake`, MCR-479) |
+| A member that ends with an open task fails the task, and its assigner is told. Nobody is told of a member that ends with no open task and no verdict, and nothing judges "working too long" or "idle with an open task and no wait" | A validator that is lost before it reports is not noticed (MCR-667); a task with no assigner stored tells nobody (MCR-517) |
 | The sequence numbers of MCR-293 have no consumer | No ordered record across reports, needs, prompts, messages and memory calls |
 
 ### What this does not fix
 
-A journal cannot recover an input that never arrives: a Stop hook that was lost, a dialog only the screen shows. A session's `state` stays in the store, from hooks and from reading the screen. The tracker records each piece of evidence with its source, and the watchdog flags a contradiction. Prompt detection itself gets no better.
+A journal cannot recover an input that never arrives: a Stop hook that was lost, a dialog only the screen shows, an input box that is not recognised (MCR-684). A session's `state` stays in the store, from hooks and from reading the screen. The tracker records each piece of evidence with its source, and the watchdog flags a contradiction. Prompt detection itself gets no better.
 
 ### Where it runs
 
 In the harness service, as Slack and memory do; never in the runner or the app. The engine is `teob-local` (`LocalHost::sqlite`) on a Tokio runtime thread of its own, with its journal in `<config dir>/tracker/journal.sqlite`. The service is the only process that opens the file; the engine does not detect a second one. The app reads through service ops. Tests use `LocalHost::memory()`.
 
-No projection is registered: the engine's follower polls the journal every 25 ms, and a host with classes only does not poll. The service keeps each track's summary in memory from the replies of its commands and builds it again at start by asking the open tracks.
+No projection is registered: the engine's follower polls the journal every 25 ms, and a host with classes only does not poll. The service keeps each track's summary in memory. A command's acknowledgement carries the track's revision; when it moved, the service reads the summary with a command of its own. At start it reads the open tracks.
 
 ### One track per top-level session
 
-- A track is opened when a session with no supervisor starts. Its id is a field of the session's record, carried across a restart and a History resume, and kept when the session has ended.
+- A track is opened for a session that starts with no supervisor, and for one that becomes independent later: an executor whose supervisor ended (D15). Its id is a field of the session's record, carried across a restart and a History resume, and kept when the session has ended.
 - An executor or a unit member is a member of its root's track: the unit run's lead, else the root of the supervisor chain, else the session itself. Joining and leaving are events.
 - A member has a stable key in the track. Session ids are aliases of it, so a restart is one event and nothing has to be moved to the new id.
+- **A member's open items follow the member.** When a member changes its track (its supervisor ended, or the operator attached a running top-level session as an executor), the track it leaves records the move with the open items and sends them to the other track as a message is sent between tracks: from an outbox, with an id, again at start until it is acknowledged. The history up to the move stays where it was written. So the deletion of an ended track takes no open item with it.
+- **One track is the service's own.** It is the sender's track for a message that no session sent: the harness's own, an inbound Slack message, a message of a supervisor outside the app.
 
 ### Rules that keep it deterministic
 
-1. **Time enters only in a command.** `decide` reads no clock, file, store or screen. A deadline is an absolute time in the state; the service's loop sends `Tick{now}` to a track whose next deadline is due. The engine's timers are not used: they are not stored and an entity is recovered only by its next command.
-2. **Every command that writes has an id** and runs once: a message id, a report id, the id of the MCP request. The engine runs a command that has no id, so the service's own type for a writing command makes the id mandatory; the engine refuses an id that comes again with a different command. The reply is a small acknowledgement with a revision, because the engine keeps each answer in the entity's state; a summary is read by a command of its own, which needs no id.
-3. **A fact born under the store's lock** (a state change, with its source and sequence number) is put into a queue in memory under the lock and sent by one thread in order. The tracker is never called with the store locked and never from `terminal_input`.
-4. **A gap is recorded, not hidden.** A skipped sequence number is an event. At start the service sends each open track what the store holds, and the difference is an event.
+1. **Time enters only in a command.** `decide` reads no clock, file, store or screen. A deadline is an absolute time in the state; the service's loop sends `Tick{now}` to a track whose next deadline is due. The engine's timers are not used: they are not stored and an entity is recovered only by its next command. When a `Tick` comes more than 60 s after the one before (the Mac slept, or the service stood still), the track moves the deadlines that measure a session's own activity forward by the difference and judges none of them in that command. A wait's expected time is not moved.
+2. **Every command that writes has an id** and runs once. The service makes the id when it accepts a call or meets a fact: the message, report, wait or task id it gives back, the id of a Slack message, `import-<item id>`, the track's own number of a fact. It is never the id of the MCP request, which is unique only within one connection and which clients use again (MCR-479). So a call a client makes twice is two items, as today; what runs once is the service's own repeat of a command, after an error or a restart. The engine runs a command that has no id, so the service's own type for a writing command makes the id mandatory; the engine refuses an id that comes again with a different command. The reply is a small acknowledgement with a revision, because the engine keeps each answer in the entity's state.
+3. **A fact born under the store's lock** (a state change, with its source, its MCR-293 number as evidence and the track's own fact number) is put into a queue in memory under the lock and sent by one thread in order. The tracker is never called with the store locked and never from `terminal_input`. Before the harness types, the order is fixed: the typing rules are checked and the session is marked `working` under the store's lock, as `nudge` does today; outside the lock the track records the claim; then the harness types. If the claim cannot be recorded, nothing is typed and the mark is taken back.
+4. **A gap is recorded, not hidden.** Each track counts its own facts: the number is kept in the session's record and raised under the store's lock, and the track knows the last one it got. A skipped number is an event. The MCR-293 numbers cannot do this: they are one counter for all sessions, only a state change gets one, a start of the service skips a block, and numbering can be off or begin a new epoch. At start the count goes on from the larger of the two numbers, and the service sends each open track what the store holds; the difference is an event. A part of the state file that was not read (MCR-99) is not sent as the truth: the track records that it was missing.
 5. **A failed append is an error to the caller**, never a success. A track that cannot be written is a row of the needs list.
 
 ### What moves out of the store
 
-Reports, messages, tasks, waits and the cockpit's needs become track state; the store's schema number rises and the open items of the old file are imported once. The store keeps sessions, their state, prompts, drafts, holds, notes and the published cockpit tracks. The typing rules do not change: `pump`, `held`, `plain_prompt`, D6, the unsent line (MCR-85), the click rules (MCR-97) and `banner::gate`.
+Reports, messages, tasks, waits and the needs that sessions declare become track state; the store's schema number rises. The store keeps sessions, their state, prompts, drafts, holds, notes and what `cockpit_publish` wrote: the cockpit tracks with their items and actions. The typing rules do not change: `pump`, `held`, `plain_prompt`, D6, the unsent line (MCR-85), the click rules (MCR-97) and `banner::gate`.
 
+- **Import.** At a start that reads a state file below the new schema number, the service copies the file aside, sends each open item to its track with the id `import-<item id>`, and writes the file with the new number only when every item was acknowledged. Open means: a report that `open_report` still names, a message that is unread or a question that can still be answered, a task that is queued or working, a wait that is not cleared, a need that is not closed. A start that is cut short imports again, and the ids make the repeat change nothing.
 - **A report** is filed and later closed with an outcome, by events of its own.
-- **A need** is declared, replaced, closed or outdated; `cockpit::declare` and `cockpit::close` stay the checks. A prompt is fed in as raised and answered, so the list has one source. One service op returns the rows with a revision; the page orders and renders them and matches nothing.
-- **A message** passes posted, claimed, typed, entered, taken, read; or is held (behind a draft, a prompt, a foreign conversation, an unreadable screen), uncertain or abandoned. Claimed is written before the harness types. The sender's track decides the limits and keeps an outbox; the recipient's track refuses a repeated id. `read_inbox` marks a message read only when its answer was written to the socket. An unread message is never dropped.
-- **A task** completes on the evidence of its own turn.
+- **A need** is declared, replaced, closed or outdated; `cockpit::declare` and `cockpit::close` stay the checks. A prompt is fed in as raised and answered: the fact, the session and the kind, never its text.
+- **The needs list** comes from one service op. One function builds the rows from the tracks' summaries and from the store's cockpit actions, read under one lock. The revision it returns is a counter of the service's run that rises when any of them changed, given with the id of the run, so the page can tell a restart from a change. The page orders and renders the rows and matches nothing.
+- **A message** passes posted, claimed, typed, entered, taken, read; or is held (behind a draft, a prompt, a foreign conversation, an unreadable screen), uncertain or abandoned. An inbound Slack message is a message like any other and reaches its session once (D14). Claimed is written before the harness types. The sender's track decides the limits and keeps an outbox; the recipient's track refuses a repeated id. `read_inbox` marks a message read after its answer was written to the socket and the call was not cancelled (the `UNANSWERED` path stays). That is at least once: when the service ends between the write and the mark, the message is shown again, with the same id. An unread message is never dropped to make room.
+- **A task** completes on the evidence of its own turn. Its text is typed once (section 03): a task that was claimed and has no outcome is never typed again.
+- **Text that looks like a token or key.** Today `looks_secret` checks cockpit text, plans, references and copied tasks. With D20 it also checks message, report, status, wait and task text. A call is refused to its caller. Text with no caller to refuse (a task's result that the harness passes on, an inbound Slack message, an imported item) is withheld: the event records the fact, and the recipient reads a fixed line that says whose text was withheld. The check is a pattern: it can withhold an honest text, and it does not find every secret.
 
 ### Watchdog
 
-A pure function of the track's state and the time of the command. Each rule writes a verdict; the service carries the action out through the paths that exist and confirms it. A member causes at most four actions an hour.
+A pure function of the track's state and of what the command brings: the time, and for the rule *silent* the time of the session's last hook, which is not journaled hook by hook. Each rule writes a verdict; the service carries the action out through the paths that exist and confirms it. **No rule types into a session.** A member causes at most four actions an hour; one more waits for the next hour and is not dropped, as a late wait does today.
 
 | Rule | Condition | Action |
 |---|---|---|
-| untaken | a notice was entered and not taken in 300 s | one more nudge if the typing rules allow, then a flag and a message to the lead |
-| uncertain | claimed with no outcome after a restart | 30 s for evidence, then one nudge |
-| held | a delivery held for more than 60 s | a flag; nothing is typed |
-| silent | `working` past its span with no evidence from a hook | a flag, a message to the lead |
+| untaken | a notice or a task was entered and not taken in the time set in Settings (60 to 3,600 s, 300 by default); only for an agent that gives a sign when it takes one (`awaits_sign`) | the operator's mark as today, a flag and a message to the lead |
+| uncertain | a notice or a task claimed with no outcome after a restart of the service, and none in the next 30 s | a flag and a message to the lead, for a task to its assigner. Nothing is typed again: the message stays unread in the inbox, and the assigner decides about the task |
+| held | a delivery held for more than 60 s | a flag and, as today, a message to the supervisor |
+| silent | `working` for longer than a time set in Settings (proposed: 30 min) with no hook of the session or of an agent below it; only for an agent whose adapter reports hooks | a flag "may be stuck" and a message to the lead. A long tool call can raise it: it changes no state |
 | idle-owing | idle with an open task and no wait for more than 5 min | a message to the lead, a flag |
-| wait-late | a wait past its expected span | the supervisor, then the owner (D15) |
-| lost-member | an executor or validator ended with no result | a fixed-text message to the lead |
-| outdated | the owner typed in a session a need points at | a message to its author |
+| wait-late | a wait past its expected time | the supervisor; when it has stayed open for as long again, and at least 5 min, the owner (D15, as today) |
+| lost-member | an executor or validator ended with no open task and without the result or verdict its lead waits for | a fixed-text message to the lead. A member that ends with an open task fails the task and its assigner is told, as today: one message, not two |
+| outdated | the owner typed in a session a need points at, or that session ended | a message to the need's author |
 
 A message to a lead is inbox data with fixed text and ids. The watchdog never interrupts, restarts or ends a session and never answers a prompt.
+
+**Why nothing is typed again.** The owner decided on 2026-12-11 (MCR-304, comment 19483): the operator is told once that a notice started no turn, and nothing is typed again without proof. The proof is a token for the one delivery that is checked at the writer, an input generation at the runner and a start number of the session's own turn (comment 19469). The journal gives none of them: claimed without typed does not show that nothing was typed. The owner's answer of 2026-12-25 allowed one more nudge. It is not in this design and can come back only with that proof, as an issue of its own.
 
 ### Measured on the engine
 
@@ -1229,22 +1242,27 @@ What follows from it:
 
 - A command can be awaited by the caller of a tool; the feeder needs no batching.
 - A track takes a snapshot every 1,000 events. Statistics are read from the resident state, not folded from the journal.
-- Each 1,000 events a day are about 0.8 MB a day and about 75 MB in 90 days. The journal therefore holds top-level facts, not every hook, and the deletion of ended tracks (CORE-1026) is needed, not optional.
-- The engine sets SQLite's `synchronous=FULL` and not `fullfsync`, so on macOS an append survives the end of the service but not certainly a power cut. The state file has the same limit today.
-- The six crates build on Rust 1.97.1; no toolchain change is needed on this Mac.
+- The spike's events were small. Real ones carry text: a message up to 20,000 characters, a task and its result up to 200,000 each. These limits exist and stay. The live state file of 2026-12-25 holds only what the caps kept, and in it a day has about 49 messages (0.8 KB on average, 95% below 3 KB), 73 reports (0.6 KB), 16 tasks (1.8 KB, with a result of 2.1 KB) and 11 waits. That is about 150 KB of text a day for all sessions together. With some six events a message and the state changes it is in the order of 1,000 events and 1 MB a day, or 90 MB in 90 days. This is an estimate from one file, not a measurement. The journal therefore holds top-level facts, not every hook, and the deletion of ended tracks (CORE-1026) is needed, not optional.
+- The engine sets SQLite's `synchronous=FULL` and not `fullfsync`, so on macOS an append survives the end of the service but not certainly a power cut. The state file is written with no fsync, so what it promises today is less.
+- The six crates an application depends on build on Rust 1.97.1; no toolchain change is needed on this Mac.
 
-Not checked: a journal file past the engine's SQL schema baseline, and the crates under the Windows compile gate and on Linux. Both belong to the first slice (MCR-723).
+Not checked, and owed by the first slice (MCR-723):
+
+- a journal file past the engine's SQL schema baseline;
+- the crates under the Windows compile gate and on Linux;
+- a journal path with a space in it, which the config directory has on macOS, and a Windows path (CORE-1038);
+- how many answers the engine keeps for command ids: they are part of the state and of each snapshot.
 
 ### Trust
 
 - The journal is a file of the person's account, like the state file: any program that runs as the person can read or change it. It is no audit against such a program, and is not described as one.
-- What the journal never holds is in D20. Slack is kept as ids. "The owner typed" is kept as a fact, never the text.
+- What the journal never holds is in D20. A Slack post that goes out is kept as its ids and its approval; an inbound Slack message is a message. "The owner typed" and a prompt are kept as facts, never their text.
 - A tool that reads a track answers its root session and the Supervisor above it, and returns stored text as data.
 
 ### Known limits
 
-- No downgrade: a build before the new schema number refuses the state file.
-- A journal file the engine refuses (its SQL schema baseline) is moved aside; the service starts an empty one and tells each session to file its open reports and waits again.
+- No downgrade. A build before the new schema number does not refuse the newer state file: it keeps a copy aside, uses what it knows and writes on (`read_store`). It runs without the open messages, reports, tasks, waits and needs, which stay in the journal. What it makes in that time is imported at the next start of a newer build.
+- A journal file the engine refuses (its SQL schema baseline) or cannot open is not replaced by the service. Tools that write answer "not recorded", the needs list shows one row of the service's own, and the owner chooses in the app: a build that reads the file, or to move it aside and start an empty one. That choice loses the unread messages and the open tasks, needs, reports and waits, and the dialog says so. A file that cannot be moved aside leaves the service in the first state.
 - The engine cannot delete one entity's history yet (CORE-1026); until it can, ended tracks are kept.
 - The app still polls. The revision removes the flicker, not the delay.
 
