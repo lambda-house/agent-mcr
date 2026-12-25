@@ -5416,7 +5416,7 @@ pub(crate) mod tests {
                 locked.insert(within);
             }
         }
-        assert_eq!(kept, ["open", "signed_out", "switch", "connect", "connect", "connect", "connect", "disconnect"]);
+        assert_eq!(kept, ["open", "signed_out", "switch", "connect", "connect", "connect", "connect", "disconnect_within"]);
         assert_eq!(moved, ["next_epoch"]);
         assert_eq!(locked.into_iter().collect::<Vec<_>>(), ["apply", "on", "problem_seen", "resource", "snapshot", "write_rounds"]);
     }
