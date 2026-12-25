@@ -2839,6 +2839,8 @@ pub(crate) mod tests {
         sent: Vec<String>,
         /// The next refusal of a token (401) is answered only once let go, after saying it came (`Rig::hold_refusal`)
         hold_refusal: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+        /// The next request to the token endpoint is answered only once let go, after saying it came (`Rig::hold_token`)
+        hold_token: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
         /// Calls of this tool are answered HTTP 503, as by a service that is away
         fail_tool: Option<String>,
         /// `initialize` is answered HTTP 503, as by a service that is away
@@ -3019,6 +3021,11 @@ pub(crate) mod tests {
             }
         }
         if req.path == "/oauth/token" {
+            let held = lock(world).hold_token.take();
+            if let Some((came, go)) = held {
+                let _ = came.send(());
+                let _ = go.recv_timeout(HEARD);
+            }
             std::thread::sleep(slow);
         }
         if req.path == "/oauth/revoke" {
@@ -3375,6 +3382,14 @@ pub(crate) mod tests {
             let (came, heard) = std::sync::mpsc::channel();
             let (go, wait) = std::sync::mpsc::channel();
             lock(&self.world).hold_refusal = Some((came, wait));
+            (heard, go)
+        }
+        /// The next request to the token endpoint is looked at and answered
+        /// only once `go` is sent or dropped; `came` hears it come
+        fn hold_token(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+            let (came, heard) = std::sync::mpsc::channel();
+            let (go, wait) = std::sync::mpsc::channel();
+            lock(&self.world).hold_token = Some((came, wait));
             (heard, go)
         }
         /// The next call of the tool `name` is answered as it arrives (its
@@ -4991,25 +5006,27 @@ pub(crate) mod tests {
         {
             let mut world = lock(&rig.world);
             world.access = "access-secret-gone".into();
-            world.token_slow = Duration::from_millis(700);
             // The grant cannot be ended from here, so the renewal under way still gets its answer
             world.revoke_fails = true;
         }
+        let (came, go) = rig.hold_token();
         let caller = { let rig = rig.clone(); std::thread::spawn(move || rig.call("clock", json!({}))) };
-        let until = Instant::now() + Duration::from_secs(3);
-        while lock(&rig.world).arrived.iter().filter(|p| p.as_str() == "/oauth/token").count() < 2 && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        came.recv_timeout(HEARD).expect("the renewal never asked for a token");
         // The app waits ten seconds at most; a renewal may take longer than that
-        let started = Instant::now();
         assert_eq!(rig.memory.disconnect()["state"], "disconnected");
-        assert!(started.elapsed() < Duration::from_millis(400), "{:?}", started.elapsed());
+        // No clock (MCR-253): the renewal still has its turn and no answer, so the
+        // disconnect that returned did not wait for it
+        assert!(rig.memory.link.refreshing.try_lock().is_err(), "the disconnect waited for the renewal");
+        assert_eq!(lock(&rig.world).issued, 1, "the disconnect waited for the renewal's answer");
+        let revokes = || lock(&rig.world).count("POST /oauth/revoke");
+        let before = revokes();
+        let _ = go.send(());
         assert_eq!(caller.join().unwrap()["result"]["isError"], true);
         // The renewal came back with a new pair after the disconnect: not kept, and given back
         assert_eq!(lock(&rig.world).issued, 2);
         assert!(rig.vault.0.lock().unwrap().is_empty(), "{:?}", rig.vault.0.lock().unwrap().keys());
         assert_eq!(rig.state(), "disconnected");
-        assert_eq!(lock(&rig.world).count("POST /oauth/revoke"), 2);
+        assert_eq!(revokes(), before + 1);
     }
 
     /// Comment 19238: what reads the state, as every agent frame and Work read
