@@ -3235,7 +3235,7 @@ mod tests {
                 (json!({ "order": secret }), "order "),
                 (json!({ "order": [{ "by": "supervisor", "id": [secret] }] }), "order[0].id "),
             ] {
-                let e = Cockpit::default().publish(&SUP, &facts(), &args, NOW).unwrap_err();
+                let e = Cockpit::default().publish(&ROOT_WHO, &facts(), &args, NOW).unwrap_err();
                 assert!(e.starts_with(&format!("Refused: {place}")) && !e.contains(&secret), "{e}");
             }
             for what in ["track", "action"] {
