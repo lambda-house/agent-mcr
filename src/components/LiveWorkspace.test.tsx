@@ -24,7 +24,7 @@ import { useReferenceLinks } from '../utils/referenceLinks';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { UpdateHistory } from './UpdateHistory';
 
-vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { status: vi.fn(), list: vi.fn(), listSince: vi.fn(), spawn: vi.fn(), signal: vi.fn(), forget: vi.fn(), restart: vi.fn(), resumable: vi.fn(), storeNoticeSeen: vi.fn(), ack: vi.fn(), supervisor: vi.fn(), cockpit: vi.fn(), cockpitAct: vi.fn(), background: vi.fn(), allowBackground: vi.fn(), stopBackground: vi.fn(), agentCheck: vi.fn(), agentReady: vi.fn(), startAsks: vi.fn(), installedAgents: vi.fn(), install: vi.fn(), askNotifications: vi.fn(), copyText: vi.fn(), launchProfile: vi.fn(), clearDraft: vi.fn(), reviewGrant: vi.fn() }, memoryApi: { status: vi.fn(), connect: vi.fn(), disconnect: vi.fn() } }));
+vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { status: vi.fn(), list: vi.fn(), listSince: vi.fn(), spawn: vi.fn(), signal: vi.fn(), forget: vi.fn(), restart: vi.fn(), resumable: vi.fn(), storeNoticeSeen: vi.fn(), ack: vi.fn(), supervisor: vi.fn(), cockpit: vi.fn(), cockpitAct: vi.fn(), background: vi.fn(), allowBackground: vi.fn(), stopBackground: vi.fn(), agentCheck: vi.fn(), agentReady: vi.fn(), startAsks: vi.fn(), installedAgents: vi.fn(), install: vi.fn(), askNotifications: vi.fn(), copyText: vi.fn(), launchProfile: vi.fn(), clearDraft: vi.fn(), reviewGrant: vi.fn(), autoRoots: { offerSeen: vi.fn() } }, memoryApi: { status: vi.fn(), connect: vi.fn(), disconnect: vi.fn() } }));
 vi.mock('./SessionRow', async importOriginal => {
   const original = await importOriginal<typeof import('./SessionRow')>();
   return { ...original, hostedDetail: vi.fn(original.hostedDetail) };
@@ -1778,6 +1778,23 @@ describe('Live workspace', () => {
     await act(async () => (rows()[0].querySelector('.hs-item') as HTMLButtonElement).click()); await flush();
     expect(host.querySelector('[data-terminal="b1"]')).not.toBeNull();
     expect(harnessApi.ack).not.toHaveBeenCalled();
+  });
+
+  // MCR-703: the offer opens the setting, which has the only button that adds
+  it('offers an auto-mode root while the feature is on, and opens Settings at Auto mode', async () => {
+    const roots = (on: boolean) => useFeatures.setState({ status: { preset: 'stable', chosen: true, features: [{ id: 'auto-mode-roots', channel: 'alpha', label: '', summary: '', on, inUse: false, own: null }] } });
+    vi.mocked(harnessApi.list).mockResolvedValue([running]);
+    vi.mocked(harnessApi.cockpit).mockResolvedValue({ schema: 2, version: 1, updated: 1, sessions: {}, tracks: [], actions: [], rootOffer: { session: running.id, at: 5 } });
+    roots(false);
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    expect(host.querySelector('.hs-needs-open')?.textContent ?? '').not.toContain('1');
+    await act(async () => roots(true)); await flush();
+    expect(needsButton().textContent).toBe('1 needs you');
+    await act(async () => needsButton().click()); await flush();
+    await act(async () => [...document.querySelectorAll('button')].find(b => b.textContent === 'Open Settings → Auto mode')!.click());
+    expect(useStore.getState()).toMatchObject({ settingsOpen: true, settingsTarget: 'auto-mode' });
+    expect(harnessApi.autoRoots.offerSeen).not.toHaveBeenCalled();
+    useStore.getState().setSettingsOpen(false);
   });
 
   it('lists what needs the person apart from what is done, and opens the chosen session without dismissing requests', async () => {

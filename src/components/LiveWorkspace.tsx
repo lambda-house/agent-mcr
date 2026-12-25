@@ -1204,8 +1204,9 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
   const cockpitRead = useCockpit(active, supervisorShown, undefined, undefined, { quick: !!needsOpen, marks: sessionMarks });
   // The number and the rows need both reads: without the session list "0 need you" would be said of sessions nobody has looked at
   const needsRead = { cockpit: listed ? cockpitRead.cockpit : null, error: listError || cockpitRead.error };
+  const offersRoots = useFeature(FEATURE.autoModeRoots);
   // One source for the number and the rows, so they cannot disagree
-  const needs = useMemo(() => needsList(needsRead.cockpit, hosted), [needsRead.cockpit, hosted]);
+  const needs = useMemo(() => needsList(needsRead.cockpit, hosted, offersRoots), [needsRead.cockpit, hosted, offersRoots]);
   // After a read that failed no row claims a board: the last good read may be out of date
   const boards = useMemo(() => boardCounts(cockpitRead.error ? null : cockpitRead.cockpit, hosted), [cockpitRead.cockpit, cockpitRead.error, hosted]);
   // The open needs, as `<part>/<id>`: the same set keeps the same function, so terminals look at their links again only when it changes
@@ -2159,6 +2160,7 @@ export default function LiveWorkspace({ passive = false, active, recentDirectori
         );
       })()}
     </main>
-    {needsOpen && active && <NeedsList list={needs} read={needsRead} hosted={hosted} label={sessionLabel} anchor={needsButton} focus={needsOpen.focus} onOpen={openFromList} onPlaced={placedFromList} onSeen={seen} onClose={() => setNeedsOpen(null)}/>}
+    {needsOpen && active && <NeedsList list={needs} read={needsRead} hosted={hosted} label={sessionLabel} anchor={needsButton} focus={needsOpen.focus} onOpen={openFromList} onPlaced={placedFromList} onSeen={seen}
+      onRoots={() => { setNeedsOpen(null); useStore.getState().setSettingsOpen(true, 'auto-mode'); }} onOfferSeen={() => harnessApi.autoRoots.offerSeen().then(cockpitRead.reload)} onClose={() => setNeedsOpen(null)}/>}
   </div>;
 }

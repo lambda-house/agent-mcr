@@ -6,7 +6,7 @@ import { ActionRow, holdRepeatedEnter } from './CockpitPanel';
 import { useSettleGuard } from './useSettleGuard';
 import { formatAge } from '../utils/agent';
 import { foldRows, named } from '../utils/cockpit';
-import { markText, needGroups, type Need, type NeedsList as Needs } from '../utils/needs';
+import { markText, needGroups, needsCount, type Need, type NeedsList as Needs } from '../utils/needs';
 import type { Cockpit, CockpitAction, Hosted } from '../utils/harness';
 
 /**
@@ -28,7 +28,7 @@ export const TARGET_WAIT_MS = 5000;
 const count = (n: number) => `${n} need${n === 1 ? 's' : ''} you`;
 
 export function NeedsButton({ list, read, open, anchor, onToggle }: { list: Needs; read: NeedsRead; open: boolean; anchor: RefObject<HTMLButtonElement | null>; onToggle: () => void }) {
-  const needs = list.needs.length;
+  const needs = needsCount(list);
   const text = read.error ? 'could not be read' : !read.cockpit ? 'reading…' : count(needs);
   const done = list.done.length ? `${list.done.length} done to look at` : '';
   const name = [read.error ? 'What needs you could not be read' : !read.cockpit ? 'Reading what needs you' : text, done].filter(Boolean).join(', ');
@@ -38,6 +38,9 @@ export function NeedsButton({ list, read, open, anchor, onToggle }: { list: Need
     </Button>
   );
 }
+
+/** The harness's own words (MCR-703): no path, and nothing an agent wrote */
+const ROOT_OFFER = 'Your Supervisor started a session in a folder that no auto-mode root covers, so sessions there ask you for each command. Below a root, Claude Code sessions start in auto mode with their folders trusted, and Codex’s own reviewer answers for eligible sessions. On macOS, Codex sessions may also use Unix sockets in one folder, listen on network ports if the firewall is on when they start, and write to the shared build caches.';
 
 const NOT_READ: Cockpit = { schema: 1, version: 0, updated: 0, tracks: [], actions: [], sessions: {} } as Cockpit;
 
@@ -67,13 +70,15 @@ function DoneRow({ h, name, onOpen }: { h: Hosted; name: string; onOpen: (id: st
  * the keyboard and is marked for a moment. Nothing is answered or placed for
  * it. `onOpen` opens a session as its row does; `onPlaced` says in which
  * session's box a click here placed a line; `onSeen` takes exactly the marks
- * it is given (id and `since`) off, by the gated `acknowledge`.
+ * it is given (id and `since`) off, by the gated `acknowledge`. `onRoots`
+ * opens Settings → Auto mode, where a native dialog asks; nothing is added here.
  */
-export default function NeedsList({ list, read, hosted, label, anchor, focus, onOpen, onPlaced, onSeen, onClose }: {
+export default function NeedsList({ list, read, hosted, label, anchor, focus, onOpen, onPlaced, onSeen, onRoots, onOfferSeen, onClose }: {
   list: Needs; read: NeedsRead; hosted: Hosted[]; label: (h: Hosted) => string; anchor: RefObject<HTMLButtonElement | null>; focus: { key: string; at: number } | null;
-  onOpen: (id: string) => void; onPlaced: (id: string, shown: boolean) => void; onSeen: (marks: { id: string; since: number }[]) => Promise<void>; onClose: () => void;
+  onOpen: (id: string) => void; onPlaced: (id: string, shown: boolean) => void; onSeen: (marks: { id: string; since: number }[]) => Promise<void>; onRoots: () => void; onOfferSeen: () => Promise<void>; onClose: () => void;
 }) {
-  const { needs, behind, done } = list;
+  const { needs, offer, behind, done } = list;
+  const total = needsCount(list);
   const cockpit = read.cockpit ?? NOT_READ;
   const box = useRef<HTMLDivElement>(null);
   const close = useRef(onClose);
@@ -170,10 +175,11 @@ export default function NeedsList({ list, read, hosted, label, anchor, focus, on
   const [busy, setBusy] = useState(false);
   const alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
-  const seen = (rows: Hosted[]) => {
+  const seen = (rows: Hosted[]) => take(() => onSeen(rows.map(h => ({ id: h.id, since: h.harness!.attention!.since }))));
+  const take = (put: () => Promise<void>) => {
     if (busy) return;
     setBusy(true); setSaid('');
-    onSeen(rows.map(h => ({ id: h.id, since: h.harness!.attention!.since })))
+    put()
       .catch(e => { if (alive.current) setSaid(e instanceof Error ? e.message : String(e)); })
       .finally(() => { if (alive.current) setBusy(false); });
   };
@@ -198,16 +204,28 @@ export default function NeedsList({ list, read, hosted, label, anchor, focus, on
     <div ref={box} className="nl-list session-cockpit" role="dialog" aria-label="What needs you" tabIndex={-1} style={{ left: at.left, top: at.top, maxHeight: `calc(100vh - ${at.top + 8}px)` }}
       onPointerDownCapture={onPointerDownCapture} onClickCapture={onClickCapture}
       onKeyDownCapture={e => { if (e.repeat && e.key === 'Enter' && e.target instanceof Element && e.target.closest('.nl-open')) e.preventDefault(); }}>
-      {read.error && <div className="nl-notice"><Notice tone="danger" title="What needs you could not be read">{read.error}{needs.length + behind.length + done.length > 0 ? '. The rows here are from the last good read.' : ''}</Notice></div>}
+      {read.error && <div className="nl-notice"><Notice tone="danger" title="What needs you could not be read">{read.error}{total + behind.length + done.length > 0 ? '. The rows here are from the last good read.' : ''}</Notice></div>}
       {said && <div className="nl-notice"><Notice tone="danger" title="Not marked as seen">{said}</Notice></div>}
       <section aria-label="Needs you">
-        <h3>Needs you{needs.length > 0 && ` · ${needs.length}`}</h3>
-        {!needs.length && !read.error && <p className="ck-empty">{read.cockpit ? 'Nothing needs you.' : 'Reading…'}</p>}
+        <h3>Needs you{total > 0 && ` · ${total}`}</h3>
+        {!total && !read.error && <p className="ck-empty">{read.cockpit ? 'Nothing needs you.' : 'Reading…'}</p>}
         {needGroups(needs.filter(n => holds(n) || open.has(n.action))).map(g => <Fragment key={g.key}>
           <h4>{g.title}</h4>
           <ul className="ck-actions" aria-label={g.title}>{g.needs.map(n => row(n.action, n))}</ul>
         </Fragment>)}
         {[...folded].map(([by, n]) => <Button key={by} variant="ghost" size="xs" wrap className="ck-do quiet ck-more" onClick={() => unfold(by)}>{n} more from {named(by, cockpit, hosted, label).name}</Button>)}
+        {offer && <>
+          <h4>Set up</h4>
+          <ul className="ck-actions" aria-label="Set up"><li className="ck-action" data-offer="auto-mode-root">
+            <div className="ck-action-head"><strong>Add an auto-mode root?</strong><span className="ck-age">{formatAge(offer.at)}</span></div>
+            <p className="ck-fact">{ROOT_OFFER}</p>
+            <p className="ck-buttons">
+              <Button variant="ghost" size="xs" wrap className="ck-do quiet" onClick={onRoots}>Open Settings → Auto mode</Button>
+              {hosted.some(h => h.id === offer.session) && <Button variant="ghost" size="xs" wrap className="ck-do quiet" onClick={() => openSession(offer.session)}>Open the session</Button>}
+              <Button variant="ghost" size="xs" wrap className="ck-do quiet" disabled={busy} onClick={() => take(onOfferSeen)}>Don’t offer again</Button>
+            </p>
+          </li></ul>
+        </>}
       </section>
       {behind.length > 0 && <section aria-label="Answered or ended since">
         <h3 title="You typed in that session after this was published, or the session ended. Its publisher was told; not counted">Answered or ended since</h3>

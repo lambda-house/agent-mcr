@@ -83,7 +83,7 @@ const App: React.FC = () => {
         open: paletteOpen, onOpenChange: setPaletteOpen, enabled: surface === 'sessions',
         label: 'Control panel', placeholder: 'Search sessions, tickets, models, or commands…',
       }}
-      settings={{ open: settingsOpen, initialTab: settingsTarget === 'supervisor' ? 'roles' : undefined, onOpenChange: setSettingsOpen }}
+      settings={{ open: settingsOpen, initialTab: settingsTarget === 'supervisor' ? 'roles' : settingsTarget, onOpenChange: setSettingsOpen }}
       appearance={{ theme, setTheme }}
     />
   );
