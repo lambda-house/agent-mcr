@@ -1,6 +1,6 @@
 # Agent MCR regression and pre-release testing
 
-This file is the source of truth for **what to test and what passes**. Use the copy at the candidate commit. [MCR-417](https://teob.atlassian.net/browse/MCR-417) indexes runs and outstanding live checks. Record evidence on each affected issue and link it from the run. [FEATURES.md](FEATURES.md) defines channels. [CLAUDE.md](../CLAUDE.md) defines build and operator permissions.
+This file is the source of truth for **what to test and what passes**. Use the copy at the candidate commit. [MCR-417](https://teob.atlassian.net/browse/MCR-417) indexes runs and outstanding live checks. Record evidence on each affected issue and link it from the run. [FEATURES.md](FEATURES.md) defines channels. [AGENTS.md](../AGENTS.md) defines build and operator permissions.
 
 When a change introduces a feature, fixes a regression or changes expected behavior, update the relevant row in the same PR and add an automated regression where practical. Give new cases permanent IDs. Keep retired IDs with a reason or replacement. Never renumber a case to match its position. A1–D4 preserve the original live script. E1–E15 incorporate its follow-ups. A new Jira finding becomes repeatable coverage here.
 
