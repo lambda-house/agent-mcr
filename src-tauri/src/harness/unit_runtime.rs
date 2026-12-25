@@ -1423,9 +1423,12 @@ fn unverified(row: &Value, tracked: Option<&super::Tracked>) -> String {
     };
     let way = if row["exit"].is_null() {
         "It still runs: close it in Live when its work is done, then resume again."
-    } else if tracked.is_some_and(|t| t.worktree.is_some() || t.pending_report.is_some() || t.attention.as_ref().is_some_and(|a| a.report.is_some())) {
-        // Settings forgets neither a report nobody saw nor a session that holds a checkout
+    } else if tracked.is_some_and(|t| t.worktree.is_some()) {
+        // Settings forgets neither a session that holds a checkout nor a report nobody saw
         "It has ended and is still in Live, in its folder or under Ended executors: mark its report as seen if it has one and close it there, then resume again."
+    } else if tracked.is_some_and(|t| t.pending_report.is_some() || t.attention.as_ref().is_some_and(|a| a.report.is_some())) {
+        // Live offers a close for an ended session only with a checkout (MCR-736)
+        "It has ended, and nobody has marked its report as seen: mark its report as seen in Live, then forget it with Settings → Harnesses → Forget ended sessions, then resume again."
     } else {
         "It has ended: forget it with Settings → Harnesses → Forget ended sessions, then resume again."
     };
@@ -2528,13 +2531,14 @@ mod tests {
         assert!(!said.contains("private"), "{said}");
         row["exit"] = json!({"code":0});
         assert!(refused(row.clone()).contains("Forget ended sessions"));
-        // One that Settings leaves alone is pointed at where it can be closed
+        // Settings leaves a report nobody saw alone, and Live has no close for a session with no checkout (MCR-736)
         h.update(|s| {
             s.sessions.insert("0123456789ab".into(), super::super::Tracked { profile: "claude".into(), ..Default::default() });
             s.report("0123456789ab", "done", "private report").unwrap();
         });
         let said = refused(row.clone());
-        assert!(said.contains("still in Live") && !said.contains("Forget ended sessions") && !said.contains("private"), "{said}");
+        assert!(said.contains("mark its report as seen in Live, then forget it with Settings → Harnesses → Forget ended sessions"), "{said}");
+        assert!(!said.contains("close it") && !said.contains("private"), "{said}");
         h.update(|s| {
             let t = s.sessions.get_mut("0123456789ab").unwrap();
             (t.attention, t.pending_report) = (None, None);
@@ -2543,6 +2547,10 @@ mod tests {
         let held = json!({"path":"/private/wt","repo":"/private","admin":"/private/admin","owner":"o","checkout":{"Scratch":{"commit":"c"}}});
         h.update(|s| s.sessions.get_mut("0123456789ab").unwrap().worktree = Some(serde_json::from_value(held).unwrap()));
         assert!(refused(row.clone()).contains("still in Live"));
+        // One with a checkout is closed in Live, its report seen or not
+        h.update(|s| s.report("0123456789ab", "done", "private report").unwrap());
+        let said = refused(row.clone());
+        assert!(said.contains("still in Live") && !said.contains("Forget ended sessions"), "{said}");
         row["id"] = json!("private id");
         row["meta"]["unitMember"] = json!("private seat");
         assert!(!refused(row).contains("private"));
