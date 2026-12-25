@@ -1382,6 +1382,27 @@ impl Book {
     }
 }
 
+/// Which row blocks a resume, and what lifts it (MCR-662). A row's metadata is anyone's text: only an id and a seat
+/// of the known form are repeated
+fn unverified(row: &Value, tracked: Option<&super::Tracked>) -> String {
+    let id = row["id"].as_str().filter(|id| hex(id, 12)).map(|id| format!(" {id}")).unwrap_or_default();
+    let seat = match row["meta"]["unitMember"].as_str() {
+        Some("supervisor") => " (a lead)",
+        Some("engineer") => " (an engineer)",
+        Some("validator") => " (a validator)",
+        _ => "",
+    };
+    let way = if row["exit"].is_null() {
+        "It still runs: close it in Live when its work is done, then resume again."
+    } else if tracked.is_some_and(|t| t.worktree.is_some() || t.pending_report.is_some() || t.attention.as_ref().is_some_and(|a| a.report.is_some())) {
+        // Settings forgets neither a report nobody saw nor a session that holds a checkout
+        "It has ended and is still in Live, in its folder or under Ended executors: mark its report as seen if it has one and close it there, then resume again."
+    } else {
+        "It has ended: forget it with Settings → Harnesses → Forget ended sessions, then resume again."
+    };
+    format!("Cannot verify a Unit member's conversations: session{id}{seat}. Until it is gone, no earlier conversation of the same agent resumes, as it could be that member's. {way}")
+}
+
 impl Harness {
     fn attach_unit_lead(&self, lead: &Record, book: &Book) {
         if lead.member != "supervisor" || lead.replaces.is_none() {
@@ -1456,7 +1477,7 @@ impl Harness {
                     && t.agent_session.as_deref().is_some_and(|id| !id.is_empty())
                     && t.launch_conversation.as_deref().is_some_and(|id| !id.is_empty())
             }) {
-                return Err("Cannot verify a Unit member's conversations. Check its launch in Units before resuming.".into());
+                return Err(unverified(row, tracked));
             }
         }
         Ok(())
@@ -2445,6 +2466,33 @@ mod tests {
         }
         rows[0]["meta"]["unitMember"] = json!("engineer");
         assert!(h.check_unit_resume("other", Some((&rows, "claude"))).is_err());
+        // The refusal names the row by its id and seat, and nothing else the row says of itself (MCR-662)
+        let refused = |row: Value| h.check_unit_resume("other", Some((&[row], "claude"))).unwrap_err();
+        let mut row = json!({"id":"0123456789ab","exit":null,"title":"private title","cwd":"/private/folder",
+            "meta":{"profile":"claude","unitRun":"private run","unitMember":"engineer","name":"private name"}});
+        let said = refused(row.clone());
+        assert!(said.contains("session 0123456789ab (an engineer)") && said.contains("close it in Live"), "{said}");
+        assert!(!said.contains("private"), "{said}");
+        row["exit"] = json!({"code":0});
+        assert!(refused(row.clone()).contains("Forget ended sessions"));
+        // One that Settings leaves alone is pointed at where it can be closed
+        h.update(|s| {
+            s.sessions.insert("0123456789ab".into(), super::super::Tracked { profile: "claude".into(), ..Default::default() });
+            s.report("0123456789ab", "done", "private report").unwrap();
+        });
+        let said = refused(row.clone());
+        assert!(said.contains("still in Live") && !said.contains("Forget ended sessions") && !said.contains("private"), "{said}");
+        h.update(|s| {
+            let t = s.sessions.get_mut("0123456789ab").unwrap();
+            (t.attention, t.pending_report) = (None, None);
+        });
+        assert!(refused(row.clone()).contains("Forget ended sessions"));
+        let held = json!({"path":"/private/wt","repo":"/private","admin":"/private/admin","owner":"o","checkout":{"Scratch":{"commit":"c"}}});
+        h.update(|s| s.sessions.get_mut("0123456789ab").unwrap().worktree = Some(serde_json::from_value(held).unwrap()));
+        assert!(refused(row.clone()).contains("still in Live"));
+        row["id"] = json!("private id");
+        row["meta"]["unitMember"] = json!("private seat");
+        assert!(!refused(row).contains("private"));
     }
 
     #[test]
@@ -3400,10 +3448,14 @@ mod tests {
             let line = json!({"type":"user","cwd":row["cwd"]});
             std::fs::write(projects.join(format!("{unknown}.jsonl")), format!("{line}\n")).unwrap();
             let refusal = resume(&unknown);
-            assert!(refusal.contains("Cannot verify a Unit"), "{refusal}");
+            assert!(refusal.contains("Cannot verify a Unit") && refusal.contains(id) && refusal.contains("close it in Live"), "{refusal}");
             reopened.runner(json!({"op":"signal","id":id})).unwrap();
-            assert!(resume(&unknown).contains("Cannot verify a Unit"));
-            reopened.runner(json!({"op":"forget","id":id})).unwrap();
+            let refusal = resume(&unknown);
+            assert!(refusal.contains(id) && refusal.contains("Forget ended sessions"), "{refusal}");
+            // What it points at lifts the block, and the member's own conversation stays excluded
+            reopened.control(&json!({"op":"forget_ended","id":id})).unwrap();
+            let rows = reopened.session_rows(false).unwrap();
+            assert!(reopened.check_unit_resume(&unknown, Some((&rows, "claude"))).is_ok());
             assert!(resume(conversation).contains("outside its run"));
             assert_eq!(lock(&spawned).len(), 1);
             super::super::tests::stop_test_runner(&dir, server);
