@@ -5589,6 +5589,12 @@ fn readable_entries<T: serde::de::DeserializeOwned>(all: &mut serde_json::Map<St
     }
 }
 
+/// A setting the app sent, or the field that does not fit: serde's own message
+/// quotes the value, which can be a credential in the wrong field (MCR-445).
+fn setting<T: serde::de::DeserializeOwned>(path: &str, sent: &Value) -> Result<T, String> {
+    T::deserialize(sent).map_err(|_| crate::secret_shape::misfit::<T>(path, sent))
+}
+
 /// Whether a line of a wait looks like it holds a credential (MCR-445). As it
 /// is kept, without its control characters, and with one blank for each run of
 /// blanks and control characters: a line break before a token is what tells the
@@ -13191,7 +13197,7 @@ impl Harness {
             "inference" => {
                 use crate::inference::Settings;
                 if !req["settings"].is_null() {
-                    let s: Settings = serde_json::from_value(req["settings"].clone()).map_err(|e| e.to_string())?;
+                    let s: Settings = setting("settings", &req["settings"])?;
                     // Refused when the file cannot be read at the save (`save`)
                     s.save(&self.dir)?;
                 }
@@ -13213,7 +13219,7 @@ impl Harness {
             "reference_links" => {
                 use crate::reference_links::Settings;
                 if !req["settings"].is_null() {
-                    let s: Settings = serde_json::from_value(req["settings"].clone()).map_err(|e| e.to_string())?;
+                    let s: Settings = setting("settings", &req["settings"])?;
                     s.save(&self.dir)?;
                 }
                 Ok(match Settings::read(&self.dir) {
@@ -13232,8 +13238,7 @@ impl Harness {
             // Settings → Plugins linked sources (MCR-610): read, save, or trigger a rebuild
             "plugin_links" => {
                 let snap = if !req["links"].is_null() {
-                    let links: Vec<crate::plugin_links::PluginLink> =
-                        serde_json::from_value(req["links"].clone()).map_err(|e| e.to_string())?;
+                    let links: Vec<crate::plugin_links::PluginLink> = setting("links", &req["links"])?;
                     self.plugin_links.save_links(links, req["rebuildId"].as_str())?
                 } else {
                     self.plugin_links.snapshot()?
@@ -16798,7 +16803,7 @@ mod tests {
             (json!({"jira": [{"site": "https://teob.atlassian.net/?token=x", "projects": ["MCR"]}]}), "no query"),
             (json!({"repos": [{"folder": "repo", "kind": "github", "url": "https://github.com/a/b"}]}), "absolute"),
             (json!({"repos": [{"folder": "/w", "kind": "github", "url": "https://github.com/a/b.git"}]}), "without .git"),
-            (json!({"jira": [], "repos": [], "token": "x"}), "unknown field"),
+            (json!({"jira": [], "repos": [], "token": "x"}), "settings.token does not fit the schema: expected `jira` or `repos`"),
         ] {
             let e = h.control(&json!({"op": "reference_links", "settings": bad})).unwrap_err();
             assert!(e.contains(why), "{e:?} does not say {why:?}");
@@ -16832,6 +16837,35 @@ mod tests {
         assert!(whoami("lead").get("references").is_none());
         // The guide says how to use what whoami lists
         assert!(h.agent_tool("lead", "guide", &json!({})).unwrap()["guide"].as_str().unwrap().contains("`whoami` lists under `references`"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-445: serde's message quotes the value it stumbled over; the settings
+    /// operations name the field, for what the app sends and for a file edited by hand
+    #[test]
+    fn a_setting_that_does_not_fit_is_refused_by_its_field_and_not_its_value() {
+        let secret = ["gh", "p_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"].concat();
+        let dir = state_dir(None);
+        let h = Harness::open(&dir);
+        for (op, part, file, bad, place) in [
+            ("inference", "settings", crate::inference::FILE, json!({"defaults": {"codex": [secret]}}), "defaults.codex does not fit"),
+            ("inference", "settings", crate::inference::FILE, json!({"endpoints": [{"id": "local", "name": "Local", "baseUrl": "http://127.0.0.1:1/v1", "api": secret, "models": []}]}), "endpoints[0].api does not fit"),
+            ("reference_links", "settings", crate::reference_links::FILE, json!({"jira": secret}), "jira does not fit"),
+            ("reference_links", "settings", crate::reference_links::FILE, json!({"jira": [{"site": "https://a.example", "projects": secret}]}), "jira[0].projects does not fit"),
+            ("reference_links", "settings", crate::reference_links::FILE, json!({"jira": [], secret.as_str(): 1}), "(name not shown) does not fit"),
+            ("plugin_links", "links", crate::plugin_links::FILE, json!([{"id": "a", "sourceDir": "/a", "buildCommand": 1, "buildCwd": "/a", "token": secret}]), "[0].buildCommand does not fit"),
+            ("plugin_links", "links", crate::plugin_links::FILE, json!([{"id": "a", "sourceDir": "/a", "buildCommand": "x"}]), "[0] does not fit the schema: expected the field `buildCwd`"),
+        ] {
+            let e = h.control(&json!({"op": op, part: bad})).unwrap_err();
+            assert!(e.contains(place) && !e.contains(&secret), "{e}");
+            let written = if part == "links" { json!({"links": bad}) } else { bad };
+            std::fs::write(dir.join(file), serde_json::to_vec_pretty(&written).unwrap()).unwrap();
+            // The links of plugins are read when the service opens
+            let opened = (part == "links").then(|| Harness::open(&dir));
+            let e = opened.as_ref().unwrap_or(&h).control(&json!({"op": op})).unwrap()["error"].as_str().unwrap().to_string();
+            assert!(e.contains(place) && e.contains("not valid") && !e.contains(&secret), "{e}");
+            std::fs::remove_file(dir.join(file)).unwrap();
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
