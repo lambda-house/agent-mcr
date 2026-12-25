@@ -193,7 +193,7 @@ Decided by the operator on 24 Dec 2026.
 |---|---|---|---|
 | 1 | May a Codex validator below a delivering lead use automatic review? Amends D6's exception (MCR-518) | **Stopped** the same day: the security review it depended on failed ([section 3](#3-validators-below-a-delivering-lead-keep-asking)). Before that: yes, after a security review and only with the `forbidden` rules loaded | Yes, with the `forbidden` rules loaded. In the round measured, 11 of 12 Codex validators ended up in full access |
 | 2 | May the app ask once whether Codex may trust a repository it doesn't know yet, and pass that trust on each launch's command line? | **Not yet** | Not yet. First settle where the answer is kept, since any process of the user can write a state file. Until then Codex asks in the terminal, as today |
-| 3 | May the app write `auto-mode.json` on the operator's click? Amends the rule in `CLAUDE.md` and [auto-mode.md](architecture/auto-mode.md) that only the operator edits it | **Yes**, with the native dialog. The rule changes with step C | Yes, with a native dialog that names the folder and what a root grants, and says that folder trust stays after the root is removed. No agent tool |
+| 3 | May the app write `auto-mode.json` on the operator's click? Amends the rule in `AGENTS.md` and [auto-mode.md](architecture/auto-mode.md) that only the operator edits it | **Yes**, with the native dialog. The rule changes with step C | Yes, with a native dialog that names the folder and what a root grants, and says that folder trust stays after the root is removed. No agent tool |
 
 ## Order and acceptance
 

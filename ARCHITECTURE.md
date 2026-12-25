@@ -2,7 +2,7 @@
 
 Agent MCR (Agent Mission Control Room) is a local harness for a group of coding agents on one Mac. It runs Claude Code, Codex and shell sessions in terminals that outlive the app, lets the sessions talk to each other, puts the ones that need a person in front of that person, and keeps a search index of past sessions.
 
-This document shows how the parts fit and why they are shaped this way. It describes what is built. The design the harness is growing towards, with its signed decisions (D1 to D12), is in [docs/AGENT_HARNESS_DESIGN.md](docs/AGENT_HARNESS_DESIGN.md). Build commands are in [README.md](README.md); the file-by-file reference and the rules for changing the code are in [CLAUDE.md](CLAUDE.md).
+This document shows how the parts fit and why they are shaped this way. It describes what is built. The design the harness is growing towards, with its signed decisions (D1 to D12), is in [docs/AGENT_HARNESS_DESIGN.md](docs/AGENT_HARNESS_DESIGN.md). Build commands are in [README.md](README.md); the module map is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), and the rules for changing the code are in [AGENTS.md](AGENTS.md).
 
 ## Processes
 

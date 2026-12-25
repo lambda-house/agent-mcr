@@ -312,7 +312,6 @@ pub const SUPERVISOR_SERVER: &str = "supervisor";
 /// The user's login shell from the account database: GUI apps and launchd
 /// jobs don't reliably have `$SHELL`.
 #[cfg(unix)]
-#[cfg(unix)]
 pub fn login_shell() -> String {
     // SAFETY: getpwuid returns a pointer into static storage or null; we copy
     // the string out immediately and don't call it concurrently from here.
@@ -328,12 +327,6 @@ pub fn login_shell() -> String {
         .filter(|s| Path::new(s).is_file())
         .or_else(|| std::env::var("SHELL").ok())
         .unwrap_or_else(|| "/bin/zsh".into())
-}
-
-#[cfg(not(unix))]
-#[cfg(unix)]
-pub fn login_shell() -> String {
-    String::new()
 }
 
 fn new_uuid() -> String {
