@@ -418,7 +418,7 @@ export interface StartAsks { willAsk: string[]; mayAsk: string[] }
 
 const START_ASKS: [keyof StartAsks, string, string][] = [
   ['willAsk', 'no_root', 'None of your auto-mode roots covers this folder, so the session will ask you about steps a root lets it take by itself.'],
-  ['mayAsk', 'operator_reviews', 'Codex may send its approval requests to you. That is known only once it has started.'],
+  ['mayAsk', 'operator_reviews', 'Codex may send its approval requests to you. Some sessions always do; for others it shows only once they have started.'],
   ['mayAsk', 'sandbox_plain', 'Codex may start without Unix sockets and the build caches, and then ask you about them.'],
 ];
 

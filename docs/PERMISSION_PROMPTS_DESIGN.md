@@ -65,19 +65,21 @@ At the end of the day, 17 of the 20 executors were still open. Fifteen of them h
 
 ### 1. Preflight: what a launch will ask
 
-**Part 1, built.** `session_create` and `executor_create` answer with `willAsk`, a list of fixed codes:
+**Part 1, built.** `session_create`, `executor_create` and `session_restart` answer with `willAsk`, a list of fixed codes:
 
 | Code | Meaning |
 |---|---|
 | `no_root` | The launch had no auto-mode root, and one would have changed it |
 | `trust` | The folder's trust could not be recorded for Claude Code, so it may ask |
-| `operator_reviews` | Codex's approvals go to the operator, and a root doesn't change that |
-| `sandbox_plain` | The socket and cache profile was refused, so Codex has its plain sandbox |
+| `operator_reviews` | Codex's approvals go to the operator, and a root for this folder alone doesn't change that |
+| `sandbox_plain` | The check refused the socket and cache profile, so Codex has its plain sandbox. Never given on Linux and Windows, where it always has that |
 
 - **It comes with the launch, not before it.** The codes are what the launch decided or read; nothing more is run or asked for them. Outside Windows, a task given with the launch is on the command line by then. So a round starts its sessions without a task first ([section 8](#8-supervisor-guide-before-starting-a-round)). No tool answers for a folder without a launch: an agent could use one to look for a folder that asks less.
 - **Codes only.** The reason, a path or the root is never in the list. `effectiveMode` keeps its fixed words.
 - **An empty list means that nothing known will ask.** It isn't a promise. No list, as from an older service, means unknown.
 - `no_root` is left out where a root changes nothing: the root Supervisor, unit members, plan and read-only profiles, and agents without root support. If only the root is missing for Codex's own review, the list has `no_root` and not `operator_reviews`.
+- `no_root` is also left out for Codex when `auto-mode.json` can't be used: the file needs a repair, not another root. `effectiveMode` gives the reason. (Claude Code isn't started then.)
+- **`operator_reviews` below a session without a root.** A Codex executor may have automatic review only if the session above it can pass it on, and one without a root can't. There a root for the upper session can help: it is added, that session is started again, and it starts a new executor.
 - `trust` is known in one case: the harness tried to record it under a root and failed. It is left out, though the agent may ask, for Claude Code without a root or on an inference endpoint, for Codex (it decides itself whether it trusts a folder) and for every other agent.
 - **`mcp_auth` is left out.** No code knows whether an MCP server is signed in, and finding out would start servers or use the network.
 
