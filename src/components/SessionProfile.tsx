@@ -3,12 +3,13 @@ import { useEffect, useState } from 'react';
 import { harnessApi, launchProfile, type Hosted, type PinnedProfile } from '../utils/harness';
 import { agentLabel } from '../utils/agents';
 import SessionStats from './SessionStats';
+import { SessionPromptStats } from './PromptStats';
 import type { AllSessions } from './SessionsUsage';
 
 /**
  * The Profile pane beside a terminal (MCR-495): the profile the session was
- * launched with, read-only and known before the first reply, then what it
- * used (`SessionStats`), always shown since MCR-557. Only the focused session's pane shows it,
+ * launched with, read-only and known before the first reply, then the prompts
+ * it waited at (`SessionPromptStats`) and what it used (`SessionStats`), always shown since MCR-557. Only the focused session's pane shows it,
  * so in a split it follows the focus. The label, model and effort come from
  * the copy pinned at launch (`harnessApi.launchProfile`), read again when the
  * session's launch digest changes (a restart that takes the profile anew)
@@ -47,6 +48,7 @@ export default function SessionProfile({ session, active, all }: {
       {p.unknown && <p className="hs-stats-note">This profile may have changed since the session started: the copy it was launched with cannot be read, so its model and effort are not shown.</p>}
       {p.lowered && <p className="hs-stats-note" title="The profile asked for allowed more than the session that started it, so it runs with that session's limits">Lowered to the limits of the session that started it.</p>}
     </header>
+    <SessionPromptStats session={session}/>
     <SessionStats session={session} active={active} all={all}/>
   </aside>;
 }

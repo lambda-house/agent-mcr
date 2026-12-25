@@ -4,6 +4,7 @@ import { createPortal } from 'react-dom';
 import { BarChart3 } from 'lucide-react';
 import { harnessApi, type AppCounters } from '../utils/harness';
 import { useStore } from '../store';
+import { AllPromptStats } from './PromptStats';
 
 /** Its tooltip and accessible name (MCR-495) */
 export const ALL_SESSION_STATS = 'All session stats';
@@ -65,7 +66,8 @@ export function AppCountersList({ active }: { active: boolean }) {
 /**
  * The chart button left of Settings in the top bar, on every view of the
  * main window, and the popover it opens: the app-wide counters that the
- * Usage pane showed before MCR-495. Open or closed is the store's
+ * Usage pane showed before MCR-495, and the prompts of the listed sessions
+ * (MCR-702). Open or closed is the store's
  * (`allStatsOpen`), so the View menu's command opens it too. The popover takes
  * the focus when it is mounted, which is a render after it opens (it waits for
  * its place); Escape is heard before the page's own handlers, so a terminal
@@ -122,6 +124,7 @@ export default function AllSessionStats() {
     </button>
     {open && at && createPortal(
       <div ref={mounted} className="hs-stats hs-allstats" role="dialog" aria-label={ALL_SESSION_STATS} tabIndex={-1} style={{ top: at.top, right: at.right }}>
+        <AllPromptStats/>
         <AppCountersList active={open}/>
       </div>,
       document.body,

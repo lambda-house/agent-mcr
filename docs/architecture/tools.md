@@ -117,7 +117,7 @@
 
 - The pane shows what was pinned at launch (`harness_launch_profile`; the page sends only the session), not `roles.yaml`: an edited role keeps its id and version 1, so a comparison wouldn't see the edit. Where the pin can't be read it says so and shows no model.
 - Usage comes from the transcript (`session_stats`, under the Sessions workspace grant), never from what an agent says about itself. Tool output is shown in bytes; don't convert it to tokens, because transcripts record none per tool.
-- The All session stats popover in the top bar (`AllSessionStats.tsx`) shows the app's own counts. `app_counters` is their one command, and it never calls the service or takes the index lock. Add a part to its `parts`, never a second command.
+- The top bar's All session stats popover (`AllSessionStats.tsx`) shows the list's prompts and the app's counts. `app_counters` is their one command and never calls the service or takes the index lock. Add to its `parts`, not a second command.
 - Attach counts (`attachCount.ts`): a replay that a new terminal takes over is counted once.
 
 ### The Changes pane (MCR-176)

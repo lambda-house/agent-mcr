@@ -6,8 +6,9 @@
 //! files written. Times are normalised to 0 and generated ids to their order
 //! of appearance, the test binary's path in typed text to `<exe>`; the
 //! layout number is left out (3 at the base, 4 since MCR-293, the one
-//! intended difference), and so are the fields added since: `turnHeard`
-//! (MCR-695) and `handIn` (MCR-702).
+//! intended difference), and so is what was added since: a session's
+//! `turnHeard` (MCR-695) and `handIn` (MCR-702), and the store part
+//! `prompts` (MCR-702), which must cost no write of its own.
 //! `a pump` and every later step count one write fewer
 //! than the base (MCR-339: a claimed task and the session's state are one
 //! update). The driver uses only what main had before MCR-293, so the
@@ -57,7 +58,9 @@ impl Trace {
         let mut typed = json!(lock(&self.h.typed).clone().unwrap_or_default());
         let writes = self.h.control(&json!({"op": "stats"})).unwrap()["stats"]["store"]["writes"].clone();
         let mut ret = ret;
-        image.as_object_mut().unwrap().remove("schema");
+        for left_out in ["schema", "prompts"] {
+            image.as_object_mut().unwrap().remove(left_out);
+        }
         for row in image["sessions"].as_object_mut().unwrap().values_mut() {
             for added in ["turnHeard", "handIn"] {
                 row.as_object_mut().unwrap().remove(added);
