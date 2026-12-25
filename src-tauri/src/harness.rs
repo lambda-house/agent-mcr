@@ -6774,7 +6774,12 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
             false
         }
         "UserPromptSubmit" | "PostToolUse" => {
-            if event == "UserPromptSubmit" { tracked.unit_handoff = None; }
+            // A tool that ran after the turn that handed in had ended: a later turn is at work, and its prompt was
+            // not heard (the service was away, MCR-649). The report stays as it is
+            let later = |t: &Tracked| store.reports.iter().any(|r| t.unit_handoff.as_ref() == Some(&r.id) && t.turn_ended >= r.created);
+            if event == "UserPromptSubmit" || later(tracked) {
+                tracked.unit_handoff = None;
+            }
             tracked.precise = true;
             if !asked_since {
                 drop_prompt(tracked, came);
@@ -26917,6 +26922,46 @@ Esc to cancel";
         let last = hand_in();
         h.hook("p", "Stop", &json!({"session_id": PROMPTED, "last_assistant_message": "Compacted"}));
         assert_eq!(handoff(), Some(last), "the final report stands");
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-649: the service was away when the prompt came. The first tool of that turn ends the
+    /// handoff before it; a tool of the turn that reports, and that turn's end, never do
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_of_a_turn_whose_prompt_was_not_heard_ends_the_units_handoff() {
+        let (dir, runner, h) = prompted_rig("claude");
+        h.update(|s| s.sessions.get_mut("p").unwrap().unit_run = Some("a".repeat(32)));
+        let handoff = || lock(&h.store).sessions["p"].unit_handoff.clone();
+        let hook = |event: &str| h.hook("p", event, &json!({"session_id": PROMPTED, "tool_name": "Read"}));
+        // The report came a moment after the last turn's end, and this turn's end comes after it
+        let hand_in = || h.update(|s| {
+            let report = s.report("p", "done", "handoff").unwrap();
+            let t = s.sessions.get_mut("p").unwrap();
+            t.turn_ended = t.turn_ended.min(report.created - 1);
+            report.id
+        });
+        hook("UserPromptSubmit");
+        let first = hand_in();
+        hook("PostToolUse");
+        assert_eq!(handoff(), Some(first.clone()), "the report's own tool call");
+        hook("Stop");
+        assert_eq!(handoff(), Some(first.clone()), "the end of its turn");
+        let marks = || { let t = lock(&h.store).sessions["p"].clone(); (t.hand_in.map(|r| r.id), t.attention.and_then(|a| a.report)) };
+        let before = marks();
+        assert_eq!(before, (Some(first.clone()), Some("done".into())));
+        // No UserPromptSubmit: it was sent while the service restarted
+        hook("PostToolUse");
+        assert_eq!(handoff(), None, "a later turn is at work");
+        assert_eq!(marks().0, before.0, "the report is still the session's hand-in");
+        assert!(lock(&h.store).reports.iter().any(|r| r.id == first && r.kind == "done"));
+        // That turn's own report stands to its end
+        let second = hand_in();
+        hook("PostToolUse");
+        hook("Stop");
+        assert_eq!(handoff(), Some(second));
         drop(h);
         drop(runner);
         let _ = std::fs::remove_dir_all(&dir);
