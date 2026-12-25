@@ -506,6 +506,12 @@ fn refuse<T>(path: &str, why: impl std::fmt::Display) -> Result<T, String> {
 /// so no text a check let through comes back in an error.
 pub use crate::secret_shape::looks_secret;
 
+/// A name or an id the caller sent, for a refusal that quotes it before any
+/// check of its text: not shown when it looks like a credential (MCR-445).
+fn shown(name: &str) -> &str {
+    if looks_secret(name) { "(name not shown)" } else { name }
+}
+
 const SECRET: &str = "holds what looks like a credential (a token or a private key). Cockpit text is shown and kept on disk: never put a secret in it";
 
 /// Text an agent wrote, for a place where it is shown: bounded, and without
@@ -799,7 +805,7 @@ fn list(path: &str, all: &[String], most: usize, max: usize) -> Result<(), Strin
 /// A session id that names a tracked session that has not ended.
 fn session<'a>(path: &str, id: &str, facts: &'a Facts) -> Result<&'a Fact, String> {
     match facts.sessions.get(id) {
-        None => refuse(path, format!("names {id:?}, which is not a session the harness tracks")),
+        None => refuse(path, format!("names {:?}, which is not a session the harness tracks", shown(id))),
         Some(f) if f.ended => refuse(path, format!("names session {id}, which has ended")),
         Some(f) => Ok(f),
     }
@@ -813,7 +819,7 @@ fn mention(path: &str, id: &str, facts: &Facts, kept: &BTreeSet<&str>) -> Result
     if facts.sessions.contains_key(id) || kept.contains(id) {
         Ok(())
     } else {
-        refuse(path, format!("names {id:?}, which is not a session the harness tracks"))
+        refuse(path, format!("names {:?}, which is not a session the harness tracks", shown(id)))
     }
 }
 
@@ -897,18 +903,18 @@ fn check_action(path: &str, a: &Action, part: &Part, old: Option<&Part>, who: &W
         let tracks = if foreign { others.get(&a.track_by).map(|p| p.tracks.as_slice()).unwrap_or(&[]) } else { part.tracks.as_slice() };
         match tracks.iter().find(|t| t.id == a.track) {
             Some(t) => Some(t),
-            None => return refuse(&format!("{path}.track"), format!("names {:?}, which is not a published track there", a.track)),
+            None => return refuse(&format!("{path}.track"), format!("names {:?}, which is not a published track there", shown(&a.track))),
         }
     };
     let has = |item: &str| track.is_some_and(|t| t.items.iter().any(|i| i.id == item));
     if !a.item.is_empty() && !has(&a.item) {
-        return refuse(&format!("{path}.item"), format!("names {:?}, which is not an item of that track", a.item));
+        return refuse(&format!("{path}.item"), format!("names {:?}, which is not an item of that track", shown(&a.item)));
     }
     if a.blocks.len() > MAX_LIST {
         return refuse(&format!("{path}.blocks"), format!("has more than {MAX_LIST} entries"));
     }
     if let Some((i, missing)) = a.blocks.iter().enumerate().find(|(_, b)| !has(b)) {
-        return refuse(&format!("{path}.blocks[{i}]"), format!("names {missing:?}, which is not an item of that track"));
+        return refuse(&format!("{path}.blocks[{i}]"), format!("names {:?}, which is not an item of that track", shown(missing)));
     }
     // Like a lead: checked when given or changed. The click checks it again (MCR-97)
     // An unchanged target is passed without it only when that session has
@@ -1249,7 +1255,7 @@ const ORDER_FIELDS: [&str; 2] = ["by", "id"];
 /// file, which must load whatever a later build wrote (`load`).
 fn known(path: &str, value: &Value, fields: &[&str]) -> Result<(), String> {
     match value.as_object().into_iter().flatten().map(|(key, _)| key).find(|key| !fields.contains(&key.as_str())) {
-        Some(key) => refuse(path, format!("has no field {key:?}; it has: {}", fields.join(", "))),
+        Some(key) => refuse(path, format!("has no field {:?}; it has: {}", shown(key), fields.join(", "))),
         None => Ok(()),
     }
 }
@@ -1368,7 +1374,7 @@ impl Cockpit {
     pub fn publish(&mut self, who: &Who, facts: &Facts, args: &Value, now: u64) -> Result<Value, String> {
         self.may_write(who, facts, now)?;
         if let Some(extra) = args.as_object().into_iter().flatten().map(|(k, _)| k).find(|k| !matches!(k.as_str(), "tracks" | "actions" | "order")) {
-            return refuse(extra, "is not a field of cockpit_publish (tracks, actions, order)");
+            return refuse(shown(extra), "is not a field of cockpit_publish (tracks, actions, order)");
         }
         let field = |name: &str| args.get(name).filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!([]));
         // Needs come through `report`, not here: they stay as they are
@@ -1392,7 +1398,7 @@ impl Cockpit {
             for (i, r) in order.iter().enumerate() {
                 let tracks = if r.by == ROOT { Some(&part.tracks) } else { others.get(&r.by).map(|p| &p.tracks) };
                 if !tracks.is_some_and(|all| all.iter().any(|t| t.id == r.id)) {
-                    return refuse(&format!("order[{i}]"), format!("names track {:?} of {:?}, which is not published", r.id, r.by));
+                    return refuse(&format!("order[{i}]"), format!("names track {:?} of {:?}, which is not published", shown(&r.id), shown(&r.by)));
                 }
                 if order[..i].contains(r) {
                     return refuse(&format!("order[{i}]"), "is named twice");
@@ -1410,7 +1416,7 @@ impl Cockpit {
     pub fn patch(&mut self, who: &Who, facts: &Facts, args: &Value, now: u64) -> Result<Value, String> {
         self.may_write(who, facts, now)?;
         if let Some(extra) = args.as_object().into_iter().flatten().map(|(k, _)| k).find(|k| !matches!(k.as_str(), "track" | "item" | "action" | "of" | "remove" | "id" | "by")) {
-            return refuse(extra, "is not a field of cockpit_patch");
+            return refuse(shown(extra), "is not a field of cockpit_patch");
         }
         let given: Vec<&str> = ["track", "item", "action", "remove"].into_iter().filter(|k| args.get(*k).is_some_and(|v| !v.is_null())).collect();
         let [what] = given[..] else {
@@ -1424,7 +1430,7 @@ impl Cockpit {
                 return refuse("by", "names another session's part; only the Supervisor may, and only to remove a track or an action");
             }
             let id = word("id").ok_or("Refused: id is required")?;
-            let part = self.parts.get_mut(by).ok_or_else(|| format!("Refused: by names {by:?}, which published nothing"))?;
+            let part = self.parts.get_mut(by).ok_or_else(|| format!("Refused: by names {:?}, which published nothing", shown(by)))?;
             let before = (part.tracks.len(), part.actions.len());
             match args["remove"].as_str() {
                 Some("track") => {
@@ -1435,7 +1441,7 @@ impl Cockpit {
                 _ => return refuse("remove", "must be track or action for another session's part"),
             }
             if before == (part.tracks.len(), part.actions.len()) {
-                return refuse("id", format!("names {id:?}, which is not there"));
+                return refuse("id", format!("names {:?}, which is not there", shown(id)));
             }
             part.updated = now;
             if part.is_empty() {
@@ -1447,7 +1453,7 @@ impl Cockpit {
         let entry = |value: &Value| value.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned).ok_or_else(|| format!("Refused: {what}.id is required"));
         let own_track = |part: &Part| -> Result<usize, String> {
             let of = word("of").ok_or("Refused: of is required: the id of the track the item is in")?;
-            part.tracks.iter().position(|t| t.id == of).ok_or_else(|| format!("Refused: of names {of:?}, which is not one of your tracks"))
+            part.tracks.iter().position(|t| t.id == of).ok_or_else(|| format!("Refused: of names {:?}, which is not one of your tracks", shown(of)))
         };
         match what {
             "track" => {
@@ -1495,7 +1501,7 @@ impl Cockpit {
                     _ => return refuse("remove", "must be track, item or action"),
                 }
                 if before == (part.tracks.len(), part.actions.len(), part.tracks.iter().map(|t| t.items.len()).sum::<usize>()) {
-                    return refuse("id", format!("names {id:?}, which is not there"));
+                    return refuse("id", format!("names {:?}, which is not there", shown(id)));
                 }
             }
         }
@@ -3344,6 +3350,35 @@ mod tests {
             for what in ["track", "action"] {
                 let e = published().patch(&SUP, &facts(), &json!({ what: { "id": "n9", "title": [secret] } }), NOW).unwrap_err();
                 assert!(e.contains(&format!("{what}.title ")) && !e.contains(&secret), "{e}");
+            }
+            // A name no field has, and an id nothing has (MCR-445)
+            let named = |name: &str| json!({ name: 1 });
+            for args in [
+                named(&secret),
+                json!({ "tracks": [named(&secret)] }),
+                json!({ "actions": [{ "id": "a1", "where": named(&secret) }] }),
+                json!({ "actions": [{ "id": "a1", "title": "T", "kind": "decision", "track": secret }] }),
+                json!({ "actions": [{ "id": "a1", "title": "T", "kind": "decision", "track": "t1", "trackBy": "sup", "item": secret }] }),
+                json!({ "actions": [{ "id": "a1", "title": "T", "kind": "decision", "track": "t1", "trackBy": "sup", "blocks": [secret] }] }),
+                json!({ "tracks": [{ "id": "t9", "title": "T", "state": "moving", "lead": secret }] }),
+                json!({ "tracks": [{ "id": "t9", "title": "T", "state": "moving", "lead": "sup", "items": [{ "id": "i1", "title": "T", "owner": secret, "state": "doing" }] }] }),
+                json!({ "order": [named(&secret)] }),
+                json!({ "order": [{ "by": secret, "id": "t1" }] }),
+                json!({ "order": [{ "by": "sup", "id": secret }] }),
+            ] {
+                let e = published().publish(&ROOT_WHO, &facts(), &args, NOW).unwrap_err();
+                assert!(e.contains("(name not shown)") && !e.contains(&secret), "{e}");
+            }
+            for (who, args) in [
+                (&SUP, named(&secret)),
+                (&SUP, json!({ "track": { "id": "t1", secret.as_str(): 1 } })),
+                (&SUP, json!({ "item": { "id": "i1" }, "of": secret })),
+                (&SUP, json!({ "remove": "track", "id": secret })),
+                (&ROOT_WHO, json!({ "remove": "track", "by": secret, "id": "t1" })),
+                (&ROOT_WHO, json!({ "remove": "track", "by": "sup", "id": secret })),
+            ] {
+                let e = published().patch(who, &facts(), &args, NOW).unwrap_err();
+                assert!(e.contains("(name not shown)") && !e.contains(&secret), "{e}");
             }
             // The same for what cockpit_publish takes, and again at the click (`placeable`)
             assert!(with_action(action("live_check", json!({ "detail": format!("run with {secret}") }))).unwrap_err().contains("credential"));

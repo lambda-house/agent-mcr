@@ -5554,11 +5554,23 @@ fn readable_entries<T: serde::de::DeserializeOwned>(all: &mut serde_json::Map<St
     }
 }
 
+/// Whether a line of a wait looks like it holds a credential (MCR-445). As it
+/// is kept, without its control characters, and with one blank for each run of
+/// blanks and control characters: a line break before a token is what tells the
+/// two words apart, and one inside it hides it.
+fn wait_secret(came: &str) -> bool {
+    let kept: String = came.chars().filter(|c| !c.is_control()).collect();
+    let words: Vec<&str> = came.split(|c: char| c.is_control() || c.is_whitespace()).filter(|w| !w.is_empty()).collect();
+    crate::secret_shape::looks_secret(&kept) || crate::secret_shape::looks_secret(&words.join(" "))
+}
+
 /// The text that told a supervisor of a late wait (`escalate_waits`), its
 /// reference emptied, when that looks like a credential (MCR-445); `None` for
 /// any other text. The session's words stand in it with their quotes escaped,
-/// so neither mark can come from them: the first `ref="` is the harness's own,
-/// and so is the last end.
+/// so none of them is taken for the end: the last one is the harness's own. A
+/// name or an `on` that ends in `, ref=` does make the first mark, with the
+/// quote after it. The cut then starts there and takes the words up to the
+/// reference with it: more goes, never less.
 fn without_secret_ref(text: &str) -> Option<String> {
     let (before, rest) = text.split_once(", ref=\"")?;
     let (reference, after) = rest.rsplit_once("\". Look at the session: ")?;
@@ -11747,20 +11759,22 @@ impl Harness {
                 if !WAIT_KINDS.contains(&kind) {
                     return Err(format!("kind is one of {WAIT_KINDS:?}"));
                 }
-                let on: String = text("on")?.trim().chars().filter(|c| !c.is_control()).take(300).collect();
+                let on = text("on")?;
+                // The whole of it, before the cut, here and for `ref`: both are kept in the state
+                // file and shown (MCR-445)
+                if wait_secret(on) {
+                    return Err("on looks like it holds a credential: say in words what you wait for".into());
+                }
+                let on: String = on.trim().chars().filter(|c| !c.is_control()).take(300).collect();
                 if on.is_empty() {
                     return Err("on is required: what you wait for".into());
                 }
                 let hours = args["expect_hours"].as_f64().filter(|h| *h >= MIN_WAIT_HOURS - 1e-9 && *h <= 336.0).ok_or("expect_hours is required: when you expect it to be over, in hours, from 0.084 (five minutes; a shorter wait needs no record) to 336")?;
                 let came = args["ref"].as_str().unwrap_or("");
-                let reference: String = came.trim().chars().filter(|c| !c.is_control()).collect();
-                // The whole of it, before the cut: it would be kept in the state file and shown
-                // (MCR-445). As it is kept, and with a blank for what is taken out: a line break
-                // before a token is what tells the two words apart, and one inside it hides it
-                if crate::secret_shape::looks_secret(&reference) || crate::secret_shape::looks_secret(&came.replace(char::is_control, " ")) {
+                if wait_secret(came) {
                     return Err("ref looks like it holds a credential: name a pull request, run id, ticket or session id".into());
                 }
-                let reference: String = reference.chars().take(200).collect();
+                let reference: String = came.trim().chars().filter(|c| !c.is_control()).take(200).collect();
                 let wait = self.update(|s| {
                     if s.waits.values().filter(|w| w.session == me && w.created >= now_ms().saturating_sub(600_000)).count() >= MAX_WAITS_REGISTERED {
                         return Err(format!("Refused: this session registered {MAX_WAITS_REGISTERED} waits in ten minutes. One wait per thing you wait for."));
@@ -22008,10 +22022,14 @@ mod tests {
         harness.update(|s| s.sessions.insert("ex".into(), Tracked { name: "Worker".into(), ..Tracked::default() }));
         let ask = |reference: &str| harness.agent_tool("ex", "wait_register", &json!({"kind": "pipeline", "on": "CI", "ref": reference, "expect_hours": 1}));
         // Also past the cut to 200 characters, broken by a control character that is taken out,
-        // and told from the word before it by nothing but one
-        for reference in [format!("run with {secret}"), format!("{}{secret}", "x ".repeat(95)), format!("{}\n{}", &secret[..10], &secret[10..]), format!("run 123\n{secret}"), format!("run 123\t{secret}"), format!("run 123\r\n{secret}\nend"), format!("Bearer\t{}", &secret[4..])] {
+        // and told from the word before it by nothing but one, or by two of them
+        let bearer = |between: &str| format!("Bearer{between}{}", &secret[4..]);
+        for reference in [format!("run with {secret}"), format!("{}{secret}", "x ".repeat(95)), format!("{}\n{}", &secret[..10], &secret[10..]), format!("run 123\n{secret}"), format!("run 123\t{secret}"), format!("run 123\r\n{secret}\nend"), bearer("\t"), bearer("\r\n"), bearer("\u{b}\u{1b}"), bearer(" \n "), bearer("  ")] {
             let e = ask(&reference).unwrap_err();
             assert!(e.starts_with("ref ") && !e.contains("AbCdEf"), "{e}");
+            // What it waits for is kept and shown the same way
+            let e = harness.agent_tool("ex", "wait_register", &json!({"kind": "pipeline", "on": reference, "ref": "run 99", "expect_hours": 1})).unwrap_err();
+            assert!(e.starts_with("on ") && !e.contains("AbCdEf"), "{e}");
         }
         assert!(lock(&harness.store).waits.is_empty());
         for fine in ["https://github.com/lambda-house/agent-mcr/pull/96", "run 19350123456", "MCR-445", "mcr:0123456789ab"] {
@@ -22056,6 +22074,10 @@ mod tests {
                 // The session's own words name both marks the reference is found by
                 ("sly", "a, ref=\"b\". Look at the session: c", format!("x\". Look at the session: {secret}")),
                 ("fine", "CI", "run 99".into()),
+                // A name and a wait that end in the first mark: the cut starts there, before the reference
+                ("early", "CI, ref=", format!("run with {secret}")),
+                ("named, ref=", "CI", format!("run with {secret}")),
+                ("early fine, ref=", "CI, ref=", "run 99".into()),
             ] {
                 s.sessions.insert(id.into(), Tracked { name: id.into(), supervisor: Some("up".into()), ..Tracked::default() });
                 s.waits.insert(id.into(), Wait { id: id.into(), session: id.into(), kind: "pipeline".into(), on: on.into(), reference, created: 1, expect_by: 2, ..Wait::default() });
@@ -22074,6 +22096,12 @@ mod tests {
         assert_eq!(told(&after, "ex"), told(&before, "ex").replace(&format!("run with {secret}"), ""));
         assert_eq!(told(&after, "sly"), told(&before, "sly").replace(&format!("x\\\". Look at the session: {secret}"), ""));
         assert_eq!(told(&after, "fine"), told(&before, "fine"));
+        for id in ["early", "named, ref="] {
+            assert!(told(&before, id).contains(&secret));
+            let now = after.values().find(|m| m.from.is_empty() && m.text.starts_with(&format!("The session \"{id}"))).unwrap();
+            assert!(!now.text.contains(&secret) && now.text.contains(". Look at the session: if you can"), "{}", now.text);
+        }
+        assert_eq!(told(&after, "early fine, ref="), told(&before, "early fine, ref="));
         assert!(after.values().any(|m| m.from == "ex" && m.text.contains(&secret)));
         let _ = std::fs::remove_dir_all(&dir);
     }
