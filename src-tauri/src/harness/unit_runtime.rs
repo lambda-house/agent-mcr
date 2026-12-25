@@ -3420,6 +3420,15 @@ mod tests {
         h.update(|s| s.sessions.get_mut(validator).unwrap().draft = false);
         h.close_units_with(runner::now_ms() + 6000, Vec::new);
         assert!(still_live()); // unavailable process table
+        // Only an agent whose adapter allows it is closed (MCR-651)
+        let agents: Vec<&str> = crate::agents::adapters().filter(|a| a.unit_cleanup()).map(|a| a.id()).collect();
+        assert_eq!(agents, ["claude"]);
+        for other in ["codex", "shell", "unknown"] {
+            h.update(|s| s.sessions.get_mut(validator).unwrap().profile = other.into());
+            h.close_units_with(runner::now_ms() + 6000, quiet);
+            assert!(still_live(), "{other}");
+        }
+        h.update(|s| s.sessions.get_mut(validator).unwrap().profile = "claude".into());
         // A close defers to a launch, and another test's launch may hold that lock
         for _ in 0..400 {
             h.close_units_with(runner::now_ms() + 6000, quiet);

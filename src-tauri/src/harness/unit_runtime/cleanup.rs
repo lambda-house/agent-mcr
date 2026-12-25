@@ -135,16 +135,17 @@ impl Harness {
                 continue;
             }
             // The first cached subagent list may still be empty after a service restart.
-            let (transcript, conversation) = {
+            let (agent, transcript, conversation) = {
                 let store = lock(&self.store);
                 let Some(t) = store.sessions.get(&id) else { continue };
-                if t.profile != "claude" || t.endpoint_home.is_some() {
+                let agent = crate::agents::adapter(&t.profile);
+                if !agent.unit_cleanup() || t.endpoint_home.is_some() {
                     continue;
                 }
-                (t.transcript.clone(), t.agent_session.clone())
+                (agent, t.transcript.clone(), t.agent_session.clone())
             };
             let Ok(home) = self.launch_home() else { return };
-            if crate::agents::adapter("claude")
+            if agent
                 .subagents(
                     &home,
                     transcript.as_deref(),
