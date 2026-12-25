@@ -73,7 +73,7 @@ fn bounded(pending: &'static AtomicUsize, wait: Duration, ask: impl FnOnce() -> 
             self.0.fetch_sub(1, Ordering::SeqCst);
         }
     }
-    pending.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < MAX_PENDING).then_some(n + 1)).ok()?;
+    pending.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < MAX_PENDING).then_some(n + 1)).ok()?;
     let asked = Asked(pending);
     let (done, answer) = std::sync::mpsc::channel();
     std::thread::Builder::new()
