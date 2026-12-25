@@ -170,9 +170,10 @@ export interface Attention { kind: 'permission' | 'assessment' | 'notification';
   plan?: boolean }
 /**
  * `mode_now::ModeSeen`: the agent's word, which nothing checks. `mode` is one of the service's fixed names.
+ * `unrestricted`: null when the service doesn't know the mode, which is not a no.
  * `stale`: it may be in another mode by now, and `reportedAt` is the last time that is known
  */
-export interface ReportedMode { mode: string; unrestricted: boolean; reportedBy: 'agent'; reportedAt: number; stale: boolean }
+export interface ReportedMode { mode: string; unrestricted: boolean | null; reportedBy: 'agent'; reportedAt: number; stale: boolean }
 
 /** What the harness service knows about a session (`harness::Tracked`). */
 export interface Tracked {

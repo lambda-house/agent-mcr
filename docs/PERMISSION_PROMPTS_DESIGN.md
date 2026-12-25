@@ -82,12 +82,12 @@ Built in MCR-702.
 
 - `modeNow` stands beside `effectiveMode`, which still describes the launch. It is the agent's own report, labelled as such and never as verified: `mode`, `unrestricted`, `reportedBy: "agent"`, `reportedAt` and `stale`.
 - Claude Code: `permission_mode` in the hooks of the session's own conversation, never a subagent's. A switch shows at its next hook.
-- Codex: the approval and sandbox policy in the latest `turn_context` row since the launch, read by the worker that reads the [context figures](architecture/context.md). A switch shows at the next turn. The `permission_mode` in Codex's hooks isn't used: it doesn't name the sandbox.
-- Both come from fixed lists. Any other value is shown as `unknown`, and its text is kept nowhere.
-- It is null before the first report, for other agents and for an ended session; a restarted session starts without one. It is `stale` while nothing was heard since the service started, while another conversation is in the terminal, and when a Codex transcript couldn't be read within 30 seconds of a hook. A stale value always has its time.
+- Codex: the approval and sandbox policy in the latest `turn_context` row since the launch, read by the worker that reads the [context figures](architecture/context.md). Codex 0.180 names the sandbox only as a `permission_profile`, earlier versions also as `sandbox_policy`; where the two differ, the less restricted counts. The transcript is read after each hook and every 15 seconds while a turn may run, so a switch shows within about 20 seconds of the start of the next turn, not when it is made. The `permission_mode` in Codex's hooks isn't used: it doesn't name the sandbox. A fork can copy its parent's rows with new times, so it may show the parent's policy until its own first turn is read.
+- Both come from fixed lists. Any other value is shown as `unknown`, and its text is kept nowhere. `unrestricted` is then null, not false, and the row and card say **Mode unknown**.
+- It is null before the first report, for other agents and for an ended session; a restarted session starts without one. It is `stale` while nothing was heard since the service started, while another conversation is in the terminal, and when a Codex transcript that was due couldn't be read for 30 seconds. A stale value always has its time.
 - The state file is written when the mode changes, not when it is repeated. After a restart of the service, `reportedAt` is therefore when that mode began.
 - A Codex session without a sandbox (`danger-full-access`) or a Claude Code session that skips its prompts (`bypassPermissions`) gets an **Unrestricted** badge on its row and card, and `unrestricted: true` in `overview`. Approvals `never` inside a sandbox don't count. It is a badge only: nobody is notified, and nothing is refused or ended.
-- Each `done` report records `modeNow`, because the harness can't tell which one holds a verdict. When it was unrestricted, the message that brings the report to the lead says so before the agent's text, and so does the message about a validator's verdict in a unit. The verdict still counts. A result read with `task_status` or `task_wait` doesn't say it.
+- Each `done` report records `modeNow`, because the harness can't tell which one holds a verdict. When it was unrestricted, the message that brings the report to the lead says so before the agent's text, and so does the message about a validator's verdict in a unit. The verdict still counts. A Codex session's transcript is known only from its first notify, at the end of its first turn, so a report in that turn has no mode; the messages then say that the mode is not known. A result read with `task_status` or `task_wait` doesn't say it.
 
 ### 3. Validators below a delivering lead keep asking
 
@@ -210,7 +210,7 @@ A comparable round under a root passes when:
 
 - no session waits at a trust dialog for a harness-made worktree of a trusted repository;
 - no `needs_human` report asks the operator to answer another session's prompt;
-- no session runs unrestricted without the badge;
+- no session whose agent reported an unrestricted mode is without the badge, except a Codex session in its first turn or in the first seconds of the turn after a switch;
 - no validator had to be switched to full access to finish;
 - no executor is open an hour after its lead read its result, unless the lead named a reason;
 - no session has a message waiting behind its input box without the operator having been told;
@@ -222,7 +222,7 @@ A comparable round under a root passes when:
 - That Codex accepts project trust from the command line. Step D depends on it.
 - That a live Codex session trusts a worktree through its main repository.
 - The prompt ledger against live agents: its tests use the hooks, titles and screens as the harness reads them.
-- `modeNow` against live agents: its tests use hooks and transcript rows as the harness reads them.
+- `modeNow` against live agents: its tests use hooks and transcript rows as the harness reads them. No row of Codex 0.180 was seen, nor one that allows writes to the whole disk through a `managed` profile: both forms come from its public source (`rust-v0.180.0`).
 - Whether each agent can report a missing MCP sign-in without starting a turn.
 - That the open `needs_human` report is what kept the two leads silent that day. Tests in #209 cover the case in the code; it was not tried in a running app.
 - Who switched the 18 sessions. Transcripts show the change of mode, not the hand; the operator at the terminal is assumed.

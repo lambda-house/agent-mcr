@@ -94,6 +94,7 @@ export function HostedRow({ hosted: h, label, tooltip = label, session, detail =
         <Hourglass size={10}/> waits for {w.on}{w.overdue ? ' · late' : ''}</small>)}
       {!h.exit && h.harness?.modeNow?.unrestricted && <small className="hs-unrestricted" title={unrestrictedTitle(h.harness.modeNow)}>
         {h.harness.modeNow.stale ? 'Unrestricted when last reported' : 'Unrestricted'}</small>}
+      {!h.exit && h.harness?.modeNow?.unrestricted === null && <small className="hs-mode-unknown" title={MODE_UNKNOWN}>Mode unknown</small>}
       {!h.exit && h.canBeEnded && <small className="hs-can-end" title={CAN_BE_ENDED}>Can be ended</small>}
       {!h.exit && !workOutside && <WorkRefs hosted={h}/>}
       {summary?.text && <small className="hs-status" title={summary.full || undefined}>{summary.text}</small>}
@@ -119,6 +120,8 @@ export function HostedRow({ hosted: h, label, tooltip = label, session, detail =
 function unrestrictedTitle(m: ReportedMode): string {
   return `Its agent reported ${formatAge(m.reportedAt)} that nothing limits its commands (${m.mode}). Agent MCR did not check this${m.stale ? ', and the session may be in another mode by now' : ''}.`;
 }
+
+const MODE_UNKNOWN = 'Its agent reported a mode that Agent MCR does not know. It may be working without limits.';
 
 const CAN_BE_ENDED = 'Its supervisor read its last result over 30 minutes ago, and it has been idle since. Nothing ends it automatically.';
 

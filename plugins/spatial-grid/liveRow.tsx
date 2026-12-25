@@ -596,9 +596,15 @@ export function HeaderFigures({ m }: { m: SessionMetrics }) {
   );
 }
 
-/** The mode the session's agent reports when nothing limits its commands (MCR-702): its word, no need and no notice */
+/** The mode the session's agent reports when nothing limits its commands, or when it isn't known (MCR-702): its word, no need and no notice */
 export function Unrestricted({ hosted: h }: { hosted: Hosted }) {
   const mode = h.harness?.modeNow;
+  if (!h.exit && mode?.unrestricted === null)
+    return (
+      <small className="hs-mode-unknown" title="Its agent reported a mode that Agent MCR does not know. It may be working without limits.">
+        Mode unknown
+      </small>
+    );
   if (h.exit || !mode?.unrestricted) return null;
   return (
     <small

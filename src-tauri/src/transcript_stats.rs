@@ -997,8 +997,7 @@ mod tests {
         assert!(!kept.contains("MCR-123") && !kept.contains("secret") && !kept.contains("memory_search") && !kept.contains("plans"), "{kept}");
     }
 
-    /// Codex: a repeated `token_count` is one response at its first time; a
-    /// compaction boundary alone counts for Claude, and an estimated size says so.
+    /// MCR-702: the latest `turn_context` that names a policy, with its time
     #[test]
     fn a_codex_policy_is_the_one_its_latest_turn_names() {
         let turn = |at: &str, sandbox: &str, approvals: &str| json!({"timestamp": at, "type": "turn_context", "payload": {"model": "gpt-5", "cwd": "/secret", "approval_policy": approvals, "sandbox_policy": {"type": sandbox}}});
@@ -1012,12 +1011,17 @@ mod tests {
         assert_eq!((p.mode.text().as_str(), p.at), ("danger-full-access, approvals never", millis("2026-12-25T10:02:00Z")));
         s.row(&turn("2026-12-25T10:04:00Z", "ignore me", "/secret"));
         assert_eq!(s.figures().policy.unwrap().mode.text(), "unknown sandbox, approvals unknown");
+        // Codex 0.180 has the new field alone
+        s.row(&json!({"timestamp": "2026-12-25T10:05:00Z", "type": "turn_context", "payload": {"model": "gpt-5", "cwd": "/secret", "approval_policy": "never", "permission_profile": {"type": "disabled"}}}));
+        assert_eq!(s.figures().policy.unwrap().mode.text(), "danger-full-access, approvals never");
         // The same row in another agent's transcript is not its policy
         let mut claude = Stats::new(crate::agents::Records::Claude);
         claude.row(&turn("2026-12-25T10:01:00Z", "danger-full-access", "never"));
         assert_eq!(claude.figures().policy, None);
     }
 
+    /// Codex: a repeated `token_count` is one response at its first time; a
+    /// compaction boundary alone counts for Claude, and an estimated size says so.
     #[test]
     fn codex_repeats_and_claude_compactions() {
         let (root, rel) = fixture("codex");

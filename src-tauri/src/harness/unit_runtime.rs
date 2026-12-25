@@ -9,7 +9,6 @@
 use super::{agent_found, Facts, Harness, Origin};
 mod cleanup;
 use crate::agents::envelope::Rung;
-use crate::mode_now::ModeSeen;
 use crate::profiles::{self, digest, Launchable};
 use crate::units::{self, charter, definition::Definition, delivery, resolve, skills::Snapshot};
 use crate::{features, refs, runner, vault::Vault};
@@ -1697,7 +1696,7 @@ impl Harness {
                 let of = if shared { "the folder".to_owned() } else { head };
                 tell(format!(
                     "Feature Delivery run {run}: validator {me} recorded its verdict for {of}{}. Read it with the unit tool, action status.",
-                    mode.as_ref().map(ModeSeen::unrestricted_note).unwrap_or_default()
+                    self.mode_note(me, mode.as_ref())
                 ));
                 recorded
             }

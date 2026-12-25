@@ -2742,6 +2742,7 @@ ul.sg-grid-actions li {
 }
 
 .sg-grid-compact-foot > .hs-can-end,
+.sg-grid-compact-foot > .hs-mode-unknown,
 .sg-grid-compact-foot > .hs-unrestricted {
   flex: none;
   font-size: 10px;

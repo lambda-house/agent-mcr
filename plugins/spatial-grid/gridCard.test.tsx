@@ -182,6 +182,10 @@ describe('the badge of a session whose agent reports no limits (MCR-702)', () =>
     expect(host.querySelector('.hs-needs, .sg-grid-hitl')).toBeNull();
     draw({ state: 'idle', modeNow: { ...mode, stale: true } }, {}, { compact });
     expect(badge()!.textContent).toBe('Unrestricted when last reported');
+    draw({ state: 'idle', modeNow: { ...mode, mode: 'unknown', unrestricted: null } }, {}, { compact });
+    expect(badge()).toBeNull();
+    expect(host.querySelector('.hs-mode-unknown')!.textContent).toBe('Mode unknown');
+    expect(host.querySelector('.hs-needs, .sg-grid-hitl')).toBeNull();
   });
 });
 

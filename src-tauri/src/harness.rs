@@ -2087,7 +2087,7 @@ pub struct Tracked {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub planning: bool,
     /// The mode its agent last reported (MCR-702): Claude Code in its hooks,
-    /// Codex at a turn's start in its transcript (`policies_due`). The
+    /// Codex at a turn's start in its transcript (`Harness::hear_policies`). The
     /// agent's word, shown and never acted on. Rows show `Tracked::seen_mode`
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "crate::mode_now::lenient_now")]
     pub mode_now: Option<ModeNow>,
@@ -2121,6 +2121,9 @@ pub struct Tracked {
 /// harness goes on asking for it.
 const POLICY_LAG_MS: u64 = 30_000;
 const POLICY_TRY_MS: u64 = 10 * 60_000;
+/// How often it is read again while a turn may run: no hook need come before
+/// the turn ends, and one can come before Codex wrote the turn's row
+const POLICY_AGAIN_MS: u64 = 15_000;
 
 impl Tracked {
     /// Its agent names its policy in its transcript and in no hook (Codex).
@@ -2130,24 +2133,41 @@ impl Tracked {
         adapter(&self.profile).records() == Some(crate::agents::Records::Codex)
     }
 
+    /// A turn may run in it. Without Codex's own hooks nothing reports a
+    /// turn's start, so then a session shown as idle may be at work too.
+    fn may_work(&self) -> bool {
+        self.state != "idle" || !self.own_hooks
+    }
+
+    /// Its transcript is to be read for its policy (Codex)
+    fn policy_due(&self, now: u64) -> bool {
+        self.policy_in_transcript() && self.state != ENDED && (self.policy.due(now) || (self.may_work() && self.policy.old(now, POLICY_AGAIN_MS)))
+    }
+
+    /// Its agent may have begun a turn in another mode, and its transcript could not be read
+    fn policy_behind(&self, now: u64) -> bool {
+        self.policy_in_transcript() && (self.policy.behind(now) || (self.may_work() && self.policy.old(now, POLICY_AGAIN_MS + POLICY_LAG_MS)))
+    }
+
     /// The mode its agent last reported, as every answer shows it: `None`
     /// before the first report and once it ended. Stale: nothing was heard
     /// since the service started, its terminal shows another conversation, or
     /// Codex worked on and its transcript was not read since.
     fn seen_mode(&self, now: u64) -> Option<ModeSeen> {
-        let old = self.foreign.is_some() || (self.policy_in_transcript() && self.policy.behind(now));
+        let old = self.foreign.is_some() || self.policy_behind(now);
         self.mode_now.as_ref().filter(|_| self.state != ENDED).map(|m| m.seen(old))
     }
 
-    /// Codex's policy as its transcript showed it when read to its end at
-    /// `read`. A turn from before the harness launched this process says
-    /// nothing of it: a resumed or forked conversation begins with them.
-    fn hear_policy(&mut self, policy: Option<crate::transcript_stats::Policy>, read: u64) {
-        self.policy.read_at(read);
+    /// Its mode once `policy` is heard, which its transcript showed. A turn
+    /// from before the harness launched this process says nothing of it: a
+    /// resumed or forked conversation begins with them.
+    fn mode_after(&self, policy: Option<crate::transcript_stats::Policy>) -> Option<ModeNow> {
+        let mut mode = self.mode_now.clone();
         let launched = if self.launched == u64::MAX { 0 } else { self.launched };
         if let Some(p) = policy.filter(|p| p.at > 0 && p.at >= launched && self.foreign.is_none()) {
-            ModeNow::hear(&mut self.mode_now, p.mode, p.at);
+            ModeNow::hear(&mut mode, p.mode, p.at);
         }
+        mode
     }
 }
 
@@ -2157,6 +2177,7 @@ struct PolicyDue {
     /// The first and the last hook since the transcript was last read to its end
     first: u64,
     last: u64,
+    /// When that read began; 0 before the first
     read: u64,
 }
 
@@ -2166,14 +2187,24 @@ impl PolicyDue {
         let now = now_ms();
         Self { first: now, last: now, read: 0 }
     }
+    /// A time ahead of the clock is from before the clock was set back, and
+    /// every read until then would count as an earlier one: it starts again,
+    /// as with the service
+    fn clock(&mut self, now: u64) {
+        if self.read > now || self.last > now {
+            *self = Self { first: now, last: now, read: 0 };
+        }
+    }
     fn hook(&mut self, now: u64) {
+        self.clock(now);
         if self.last <= self.read {
             self.first = now;
         }
         self.last = now;
     }
+    /// It was read to its end, by a read that began at `read`
     fn read_at(&mut self, read: u64) {
-        self.read = self.read.max(read);
+        self.read = read;
         if self.last > self.read {
             self.first = self.last;
         }
@@ -2183,6 +2214,11 @@ impl PolicyDue {
     }
     fn behind(&self, now: u64) -> bool {
         self.last > self.read && now.saturating_sub(self.first) > POLICY_LAG_MS
+    }
+    /// Its last read is `ms` old. Not before the first: a transcript that is
+    /// never found is not looked for without end
+    fn old(&self, now: u64, ms: u64) -> bool {
+        self.read > 0 && now.abs_diff(self.read) >= ms
     }
 }
 
@@ -11274,7 +11310,7 @@ impl Harness {
                     let what = match kind {
                         "needs_human" => format!("reports that it needs the operator{asked}"),
                         "status" => "reports where it stands (a status report: the operator was not notified, and you were not woken for it)".to_string(),
-                        _ => format!("reports a piece of work done{asked}{}", mode.as_ref().map(ModeSeen::unrestricted_note).unwrap_or_default()),
+                        _ => format!("reports a piece of work done{asked}{}", self.mode_note(me, mode.as_ref())),
                     };
                     // A status waits in the inbox for the supervisor's next read: marked as told, so
                     // that neither this call nor its next idle moment types a notice and costs it a turn
@@ -13270,17 +13306,16 @@ impl Harness {
     }
 
     /// Takes over the policy that Codex sessions name in their transcripts
-    /// (MCR-702), after at most `budget`: of `only`, else of each that had a
-    /// hook since its transcript was last read. Returns whether all were read
-    /// to the end after this asked. The state file is written only when a
-    /// mode changed (`update` writes no equal image).
+    /// (MCR-702), after at most `budget`: of `only`, else of each whose
+    /// transcript is due (`Tracked::policy_due`). Returns whether all were
+    /// read to the end after this asked.
     fn hear_policies(&self, only: Option<&str>, budget: Duration) -> bool {
         use crate::transcript_stats::Answer;
         let now = now_ms();
         let (seats, known): (BTreeMap<String, Seat>, BTreeSet<String>) = {
             let store = lock(&self.store);
             let seats: BTreeMap<String, Seat> = store.sessions.iter()
-                .filter(|(id, t)| t.state != ENDED && t.policy_in_transcript() && only.map_or_else(|| t.policy.due(now), |o| o == id.as_str()))
+                .filter(|(id, t)| t.state != ENDED && t.policy_in_transcript() && only.map_or_else(|| t.policy_due(now), |o| o == id.as_str()))
                 .map(|(id, t)| (id.clone(), Seat::of(t))).collect();
             if seats.is_empty() {
                 return false;
@@ -13288,28 +13323,55 @@ impl Harness {
             (seats, store.live())
         };
         let answers = self.ask_transcripts(&seats, &known, budget);
-        let all = seats.keys().all(|id| matches!(answers.get(id), Some(Answer::Current(Some(_)))));
-        let read: Vec<(String, Option<crate::transcript_stats::Policy>, u64)> = answers.into_iter().filter_map(|(id, answer)| match answer {
-            Answer::Current(Some(f)) => Some((id, f.policy, now)),
-            Answer::Behind(Some((f, at))) => Some((id, f.policy, at)),
+        self.take_policies(&seats, &answers, now);
+        seats.keys().all(|id| matches!(answers.get(id), Some(Answer::Current(Some(_)))))
+    }
+
+    /// The policies in what the worker answered to a request made at `asked`.
+    /// The store counts as changed only when an answer shows something else
+    /// than before, and its file is written only when a mode changed
+    /// (`update` writes no equal image).
+    fn take_policies(&self, seats: &BTreeMap<String, Seat>, answers: &BTreeMap<String, crate::transcript_stats::Answer>, asked: u64) {
+        use crate::transcript_stats::Answer;
+        let read: Vec<(&String, Option<crate::transcript_stats::Policy>, u64)> = answers.iter().filter_map(|(id, answer)| match answer {
+            Answer::Current(Some(f)) => Some((id, f.policy, asked)),
+            // From before the clock was set back: nothing says which hooks it covers
+            Answer::Behind(Some((f, at))) if *at <= asked => Some((id, f.policy, *at)),
             _ => None,
         }).collect();
+        if read.is_empty() {
+            return;
+        }
         // Another conversation by now: what was read is not its own
-        let own = |t: &Tracked, id: &str, at: u64| t.state != ENDED && t.agent_session == seats[id].conversation && at > t.policy.read;
-        let new = {
-            let store = lock(&self.store);
-            read.iter().any(|(id, _, at)| store.sessions.get(id).is_some_and(|t| own(t, id, *at)))
+        let own = |t: &Tracked, id: &str, at: u64| t.policy_in_transcript() && t.state != ENDED && t.agent_session == seats[id].conversation && at > t.policy.read;
+        let news = {
+            let mut store = lock(&self.store);
+            let now = now_ms();
+            let mut news = false;
+            for (id, policy, at) in &read {
+                let Some(t) = store.sessions.get_mut(*id) else { continue };
+                t.policy.clock(now);
+                if own(t, id, *at) {
+                    if t.policy_behind(now) || t.mode_after(*policy) != t.mode_now {
+                        news = true;
+                    } else {
+                        // Kept in memory only and shown nowhere
+                        t.policy.read_at(*at);
+                    }
+                }
+            }
+            news
         };
-        if new {
+        if news {
             self.update(|s| {
                 for (id, policy, at) in &read {
-                    if let Some(t) = s.sessions.get_mut(id).filter(|t| own(t, id, *at)) {
-                        t.hear_policy(*policy, *at);
+                    if let Some(t) = s.sessions.get_mut(*id).filter(|t| own(t, id, *at)) {
+                        t.mode_now = t.mode_after(*policy);
+                        t.policy.read_at(*at);
                     }
                 }
             });
         }
-        all
     }
 
     /// The mode a session's agent reports at the moment of its `done` report
@@ -13321,6 +13383,11 @@ impl Harness {
         let mut seen = lock(&self.store).sessions.get(id)?.seen_mode(now_ms())?;
         seen.stale |= !read;
         Some(seen)
+    }
+
+    /// What its lead is told of that mode, before the agent's own text
+    fn mode_note(&self, id: &str, seen: Option<&ModeSeen>) -> String {
+        ModeSeen::note(seen, lock(&self.store).sessions.get(id).is_some_and(Tracked::policy_in_transcript))
     }
 
     /// The context figures of these sessions (MCR-149), null for a session
@@ -13339,7 +13406,10 @@ impl Harness {
             }).collect();
             (seats, store.live())
         };
+        let asked = now_ms();
         let mut answers = self.ask_transcripts(&seats, &known, CONTEXT_BUDGET);
+        // The same rows name Codex's policy (MCR-702)
+        self.take_policies(&seats, &answers, asked);
         let now = now_ms();
         ids.iter().map(|id| {
             use crate::transcript_stats::Answer;
@@ -13353,6 +13423,12 @@ impl Harness {
         }).collect()
     }
 
+    /// The modes of these sessions now: `contexts` may just have read a newer one
+    fn seen_modes(&self, ids: &[&str]) -> BTreeMap<String, Value> {
+        let (store, now) = (lock(&self.store), now_ms());
+        ids.iter().map(|id| ((*id).to_owned(), json!(store.sessions.get(*id).and_then(|t| t.seen_mode(now))))).collect()
+    }
+
     /// Adds `context` to every session of an `overview` tree.
     fn with_contexts(&self, mut tree: Value) -> Value {
         fn ids<'a>(nodes: &'a Value, out: &mut Vec<&'a str>) {
@@ -13361,17 +13437,19 @@ impl Harness {
                 ids(&n["executors"], out);
             }
         }
-        fn put(nodes: &mut Value, figures: &mut BTreeMap<String, Value>) {
+        fn put(nodes: &mut Value, figures: &mut BTreeMap<String, Value>, modes: &BTreeMap<String, Value>) {
             for n in nodes.as_array_mut().into_iter().flatten() {
                 let id = n["id"].as_str().unwrap_or("").to_string();
                 n["context"] = figures.remove(&id).unwrap_or(Value::Null);
-                put(&mut n["executors"], figures);
+                n["modeNow"] = modes.get(&id).cloned().unwrap_or(Value::Null);
+                put(&mut n["executors"], figures, modes);
             }
         }
         let mut list = Vec::new();
         ids(&tree["sessions"], &mut list);
         let mut figures = self.contexts(&list);
-        put(&mut tree["sessions"], &mut figures);
+        let modes = self.seen_modes(&list);
+        put(&mut tree["sessions"], &mut figures, &modes);
         tree["contextNote"] = json!(CONTEXT_NOTE);
         tree
     }
@@ -13379,6 +13457,7 @@ impl Harness {
     /// `out` with the context figures of the session `id`.
     fn with_context(&self, mut out: Value, id: &str) -> Value {
         out["context"] = self.contexts(&[id]).remove(id).unwrap_or(Value::Null);
+        out["modeNow"] = self.seen_modes(&[id]).remove(id).unwrap_or(Value::Null);
         out["contextNote"] = json!(CONTEXT_NOTE);
         out
     }
@@ -14088,7 +14167,7 @@ fn supervisor_tools() -> Value {
     let wait = json!({"type": "integer", "description": "How long to wait, in seconds (default 50, at most 600)"});
     let cockpit: Vec<Value> = cockpit_tools(true).into_iter().map(|(name, description, props, required, _)| tool(name, &description, props, required)).collect();
     json!({ "tools": [
-        tool("overview", "All live supervisor/executor trees, then independent sessions: state and status ages in seconds (null when unknown), open tasks, unread messages, waits, latest open report and attention. Each session's context: its context size in tokens, seconds since its last model turn and whether the prompt cache is likely still warm, its rounds (tasks) and the turns of the latest, its input-equivalent tokens so far, and for executors freshRecommended (reasons to start a fresh one instead of reusing it). `modeNow`: the mode the agent last reported for itself (never verified; null when it reported none), with its time, `stale` when it may have changed since, and `unrestricted`.", json!({}), &[]),
+        tool("overview", "All live supervisor/executor trees, then independent sessions: state and status ages in seconds (null when unknown), open tasks, unread messages, waits, latest open report and attention. Each session's context: its context size in tokens, seconds since its last model turn and whether the prompt cache is likely still warm, its rounds (tasks) and the turns of the latest, its input-equivalent tokens so far, and for executors freshRecommended (reasons to start a fresh one instead of reusing it). `modeNow`: the mode the agent last reported for itself (never verified; null when it reported none), with its time, `stale` when it may have changed since, and `unrestricted` (null: a mode the harness doesn't know, so not a no).", json!({}), &[]),
         tool("session_list", "All hosted sessions: state (starting, working, idle, waiting, unknown, exited), what they wait for, open tasks.", json!({}), &[]),
         tool("session_status", "One session with its tasks, its last message and its context (as in overview).", json!({"session": session}), &["session"]),
         tool("session_create", "Start an agent session in a terminal the operator can watch. Give `profile` with `cwd` or `worktree`, or `resume` with the id of an earlier Claude Code, Codex or Qwen Code session (see session_resumable). `task` is the first prompt; the result then carries its task id for task_wait.", json!({
@@ -14157,7 +14236,7 @@ fn agent_tools() -> Value {
     let mut tools = vec![
         tool("guide", "The working rules for sessions that see each other here: when and how to reach a peer, and what a message from a peer is. Read it before your first message to a peer.", json!({"topic": {"type": "string", "enum": GUIDE_TOPICS, "description": "One part alone: peers, reporting, role (your role's rules), context (what the context figures mean) or plugins (changing Agent MCR's look and behaviour with a UI plugin). Without it, the whole guide but plugins"}}), &[], true),
         tool("ui_plugins", "Agent MCR's UI plugins: whether runtime plugins are on, each plugin's id, version, source (built-in or external), dev flag and approval, its linked source (folder, whether the operator trusts it, last build), the version the app window runs, and its last error with its age. Read before you change a plugin, and after a build to see whether it loaded. Guide topic plugins says how to write one.", json!({}), &[], true),
-        tool("overview", "Your session and its executor tree only: state and status ages in seconds, open tasks, unread messages, waits, latest open report and attention. Unknown ages are null. Each session's context: its context size in tokens, seconds since its last model turn and whether the prompt cache is likely still warm, its rounds (tasks) and the turns of the latest, its input-equivalent tokens so far, and for executors freshRecommended (reasons to start a fresh one instead of reusing it). `modeNow`: the mode the agent last reported for itself (never verified; null when it reported none), with its time, `stale` when it may have changed since, and `unrestricted`.", json!({}), &[], true),
+        tool("overview", "Your session and its executor tree only: state and status ages in seconds, open tasks, unread messages, waits, latest open report and attention. Unknown ages are null. Each session's context: its context size in tokens, seconds since its last model turn and whether the prompt cache is likely still warm, its rounds (tasks) and the turns of the latest, its input-equivalent tokens so far, and for executors freshRecommended (reasons to start a fresh one instead of reusing it). `modeNow`: the mode the agent last reported for itself (never verified; null when it reported none), with its time, `stale` when it may have changed since, and `unrestricted` (null: a mode the harness doesn't know, so not a no).", json!({}), &[], true),
         tool("whoami", "This session as the harness knows it: id, name, agent kind, folder, state, and its context and `modeNow` (as in overview).", json!({}), &[], true),
         tool("list_peers", "The other running agent sessions on this machine: id, name, agent kind (claude, codex, qwen, shell), folder, state, role and what they say they are doing; `formerIds`: the ids a session had before a restart or a resume, so an older `mcr:<id>` still names it. Sessions in your folder come first: `folder` is same, below (a subfolder of yours) or above (it contains yours). Call it when you start and before you change shared files.", json!({"same_folder": {"type": "boolean", "description": "Only the sessions in your folder, below it or above it"}, "verbose": {"type": "boolean", "description": "Every field of every peer. Without it an entry leaves out what is null, false or empty, and a peer elsewhere shows less"}}), &[], true),
         tool("send_message", "Leave a message in a peer's inbox. The peer is told when it is idle. No reply is expected; use ask for a question. `blocked` in the answer: the peer's input box is blocked; read `note`.", json!({"to": to, "text": {"type": "string"}}), &["to", "text"], false),
@@ -32327,8 +32406,37 @@ Esc to cancel";
         assert!(!d.due(50_000) && !d.behind(u64::MAX));
         d.hook(60_000);
         assert!(d.due(60_000) && !d.due(60_000 + POLICY_TRY_MS), "a transcript that is never found is not looked for without end");
+        // The clock was set back: the times before it count no longer
+        d.read_at(70_000);
+        d.hook(20_000);
+        assert!(d.due(20_000) && !d.behind(20_000));
+        d.read_at(20_500);
+        assert!(!d.due(20_500));
+        d.clock(5_000);
+        assert_eq!(d, PolicyDue { first: 5_000, last: 5_000, read: 0 });
+        d.read_at(5_001);
+        let was = d.clone();
+        d.clock(6_000);
+        assert_eq!(d, was, "a clock that goes on changes nothing");
         let start = PolicyDue::at_start();
         assert!(start.due(now_ms()), "the service reads again once it starts");
+    }
+
+    /// MCR-702: a turn may start with no hook, so while one may run the
+    /// transcript is read again at intervals
+    #[test]
+    fn a_codex_policy_is_due_at_intervals_while_a_turn_may_run() {
+        let of = |state: &str, own_hooks: bool, read: u64| Tracked { profile: "codex".into(), state: state.into(), own_hooks, policy: PolicyDue { first: 0, last: 0, read }, ..Tracked::default() };
+        let soon = 1_000 + POLICY_AGAIN_MS;
+        let late = soon + POLICY_LAG_MS;
+        for t in [of("working", true, 1_000), of("working", false, 1_000), of("idle", false, 1_000)] {
+            assert!(!t.policy_due(soon - 1) && t.policy_due(soon), "{}", t.state);
+            assert!(!t.policy_behind(late - 1) && t.policy_behind(late), "{}", t.state);
+        }
+        // Its own hooks would have told of a turn; nothing was read yet; it ended; another agent
+        for t in [of("idle", true, 1_000), of("working", false, 0), of(ENDED, false, 1_000), Tracked { profile: "claude".into(), ..of("working", false, 1_000) }] {
+            assert!(!t.policy_due(late), "{} {}", t.profile, t.state);
+        }
     }
 
     /// MCR-702: Codex names its policy at each turn's start in its rollout,
@@ -32370,7 +32478,37 @@ Esc to cancel";
         }
         assert_eq!((&row(&h)["mode"], &row(&h)["stale"]), (&json!("danger-full-access, approvals on-request"), &json!(false)));
         assert_eq!(writes(&h), before + 1);
-        assert!(!lock(&h.store).sessions["p"].policy.due(now_ms()), "nothing to read until its next hook");
+        assert!(!lock(&h.store).sessions["p"].policy_due(now_ms()), "just read");
+        // A new turn without a hook: due once the last read is old enough
+        let age = |h: &Harness| lock(&h.store).sessions.get_mut("p").unwrap().policy = PolicyDue { first: 0, last: 0, read: now_ms() - POLICY_AGAIN_MS };
+        append_rows(&rollout, &[policy_row(t0 + 7_000, "read-only", "on-request")]);
+        for _ in 0..400 {
+            age(&h);
+            h.hear_policies(None, Duration::ZERO);
+            if row(&h)["mode"] == "read-only, approvals on-request" { break }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!((&row(&h)["mode"], &row(&h)["stale"]), (&json!("read-only, approvals on-request"), &json!(false)));
+        // The context figures come from the same rows, and hand a new policy on: here of Codex 0.180
+        append_rows(&rollout, &[json!({"timestamp": rfc3339(t0 + 9_000), "type": "turn_context", "payload": {"model": "gpt-5", "approval_policy": "never", "permission_profile": {"type": "disabled"}}})]);
+        for _ in 0..400 {
+            h.contexts(&["p"]);
+            if row(&h)["unrestricted"] == true { break }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(row(&h)["mode"], "danger-full-access, approvals never");
+        // Read again with nothing new: no file, and nobody waiting on the store is woken
+        assert!(hear(&h));
+        let (before, version) = (writes(&h), lock(&h.store).version);
+        age(&h);
+        assert!(hear(&h));
+        h.contexts(&["p"]);
+        assert_eq!((writes(&h), lock(&h.store).version), (before, version));
+        // The clock was set back since the last read
+        lock(&h.store).sessions.get_mut("p").unwrap().policy.read = now_ms() + 3_600_000;
+        append_rows(&rollout, &[policy_row(t0 + 11_000, "a later name", "never")]);
+        assert!(hear(&h));
+        assert_eq!((&row(&h)["mode"], &row(&h)["unrestricted"]), (&json!("unknown sandbox, approvals never"), &Value::Null));
         assert!(!String::from_utf8(saved(&lock(&h.store)).unwrap()).unwrap().contains("secret"));
         hint_rig_ends(dir, runner, h);
     }
@@ -32470,12 +32608,28 @@ Esc to cancel";
         // The budget is short for a busy machine: read it once before
         assert!(h.hear_policies(Some("p"), Duration::from_secs(20)));
         let seen = h.mode_at_report("p").unwrap();
-        assert_eq!((seen.mode.text().as_str(), seen.mode.unrestricted()), ("danger-full-access, approvals never", true));
+        assert_eq!((seen.mode.text().as_str(), seen.mode.unrestricted()), ("danger-full-access, approvals never", Some(true)));
         let (_hold, rx) = std::sync::mpsc::channel();
         *lock(&h.contexts.stall) = Some(("p".into(), rx));
         let seen = h.mode_at_report("p").unwrap();
-        assert!(seen.stale && seen.unrestricted_note().contains("when it last reported its mode"), "{seen:?}");
+        assert!(seen.stale && h.mode_note("p", Some(&seen)).contains("when it last reported its mode"), "{seen:?}");
         drop(_hold);
+        hint_rig_ends(dir, runner, h);
+    }
+
+    /// MCR-702: Codex's conversation is known only from its first notify, so
+    /// its first turn has no mode: the lead is told that, not left to take it for a limited one
+    #[cfg(unix)]
+    #[test]
+    fn a_codex_done_report_without_a_mode_says_that_it_is_not_known() {
+        let (dir, runner, h) = hint_rig();
+        h.update(|s| {
+            let t = s.sessions.get_mut("p").unwrap();
+            (t.profile, t.agent_session, t.launch_conversation) = ("codex".into(), None, None);
+        });
+        let out = h.agent_tool("p", "report", &json!({"kind": "done", "text": "APPROVE"})).unwrap();
+        let told = lock(&h.store).messages.values().find(|m| m.hand_in.as_deref() == out["report"].as_str()).unwrap().text.clone();
+        assert_eq!(told, "Your executor reports a piece of work done. The mode it worked in is not known, so it may have been unrestricted:\nAPPROVE");
         hint_rig_ends(dir, runner, h);
     }
 

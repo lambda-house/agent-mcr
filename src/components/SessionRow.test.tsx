@@ -183,6 +183,17 @@ it('marks a session whose agent reports no limits, as its word and no need of th
   await draw(reported({ stale: true }));
   expect(badge()!.textContent).toBe('Unrestricted when last reported');
   expect(badge()!.getAttribute('title')).toContain('may be in another mode by now');
+  // Not known is not limited, and no claim that it is unrestricted
+  const unknown = () => host.querySelector('.hs-mode-unknown');
+  expect(unknown()).toBeNull();
+  const lost = reported({ mode: 'unknown sandbox, approvals never', unrestricted: null });
+  await draw(lost);
+  expect(badge()).toBeNull();
+  expect(unknown()!.textContent).toBe('Mode unknown');
+  expect(unknown()!.getAttribute('title')).toContain('may be working without limits');
+  expect(needsYou(lost)).toBe(false);
+  await draw({ ...lost, exit: { code: 0, at: now } as Hosted['exit'] });
+  expect(unknown()).toBeNull();
   await draw({ ...open, exit: { code: 0, at: now } as Hosted['exit'] });
   expect(badge()).toBeNull();
   await draw(hosted({}));
