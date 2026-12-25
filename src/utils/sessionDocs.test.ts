@@ -212,6 +212,12 @@ describe('a session’s memory', () => {
     expect(noteLinks('[[CLAUDE]]', from, [...all, entryOf('/work/repo/CLAUDE.md')])).toBe('[[CLAUDE]]');
   });
 
+  // MCR-471: the scan lists `Archive/` before `MEMORY.md`
+  it('has the index of the folder itself, not one of a folder below it', () => {
+    const below = note('Archive/MEMORY');
+    expect(memoryOf([below, index, note('who')], '/work/repo')[0]).toMatchObject({ dir, index, count: 1 });
+  });
+
   // MCR-492: a link's `#` starts a fragment and its `?` a query, and `%23` is read as `#`
   it('a name with #, ? or % leads to its own note, not to one with the name cut short', () => {
     const from = note('a-note');

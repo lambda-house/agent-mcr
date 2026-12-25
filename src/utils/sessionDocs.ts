@@ -135,7 +135,9 @@ export interface MemoryStore {
   about: string;
   /** How a session in the folder asked for comes to read it: it is about that folder, shared with it, or about a folder below it. */
   reads: 'own' | 'shared' | 'below';
-  /** `MEMORY.md`, when it has one. */
+  /** Every file listed in it, an index of a folder below it included. */
+  files: SessionDoc[];
+  /** Its own `MEMORY.md`, when it has one: not that of a folder below it. */
   index: SessionDoc | null;
   /** The notes by type, each newest first; types with none are left out. */
   groups: { type: string; label: string; about: string; entries: SessionDoc[] }[];
@@ -168,7 +170,8 @@ export function memoryOf(entries: SessionDoc[], folder: string): MemoryStore[] {
       agent: agentOf(first.path),
       about: first.group,
       reads: first.folder != null && norm(first.folder) === norm(folder) ? 'own' : sharedWith(first, folder) ? 'shared' : 'below',
-      index: files.find(isMemoryIndex) ?? null,
+      files,
+      index: files.find((e) => isMemoryIndex(e) && e.path.length === dir.length + '/MEMORY.md'.length) ?? null,
       groups: [...MEMORY_TYPES, UNTYPED].map((t) => ({ ...t, entries: notes.filter((e) => typeOf(e) === t.type) })).filter((g) => g.entries.length > 0),
       count: notes.length,
     };

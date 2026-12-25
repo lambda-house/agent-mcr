@@ -48,23 +48,24 @@ The alias `@/*` is `src/*`, set in both `tsconfig.json` and `vite.config.ts`.
 
 `SessionDocuments.tsx` shows the documents of a session's folder, then the agents' own; `documentsOf` (`utils/sessionDocs.ts`) chooses them. Its ids are still `documents` (the SDK's `toggleDocuments`, the saved `hs-side`). The `agent-docs` pane (`AgentPane` of `packages/agents`) belongs to the Documents surface, so no window shows it now.
 
-- Everything comes from the backend's one scan (`agent.rs`), so this pane adds nothing to the allowlist.
+- Everything comes from the backend's one scan (`agent.rs`), so this adds nothing to the allowlist.
+- Known limit: the scan stops at 2,000 documents; past that the index check (`memoryIndex.ts`) can call an existing file missing.
 - A file from the agents' folders belongs to a session's folder only by the `folder` the backend names, never by where it lies: a session inside `~/.claude` must not list other projects' memory.
-- Nothing about a folder above is listed, except a memory whose `sharedWith` names this folder. That is the backend's word only.
-- A memory whose project is unknown (`folder` null) is shown nowhere. In the home folder or above it, only what is about that very folder is listed, because every project lies below it.
-- A link opens only another document of the same list. The window never navigates.
-- Reading is turned off in one place, `AgentDocumentsAccess.tsx` in Settings. It is the grant's only off switch: keep it.
-- The copy from the last read goes through `noteLinks` like the note itself, or every `[[name]]` would be marked as changed. Keep one `changes` host while the same note is open: the reader takes a new one for leaving the document.
+- Nothing about a folder above is listed, except a memory whose `sharedWith` (the backend's word only) names this folder.
+- A memory whose project is unknown (`folder` null) is shown nowhere. In the home folder or above it, only what is about that very folder is listed: every project lies below it.
+- A link opens only another document of the list; the window never navigates.
+- `AgentDocumentsAccess.tsx` in Settings is the grant's only off switch: keep it.
+- The copy from the last read goes through `noteLinks` like the note itself, or every `[[name]]` shows as changed. Keep one `changes` host while the same note is open: the reader takes a new one for leaving the document.
 - `memoryType` and `sharedWith` are typed in the app (`SessionDoc`) until `AgentEntry` in `packages/agents` has them (upstream first).
 
-**Shared memory** (MCR-462, `share_memory`). Claude Code keeps one memory for a git repository, so a session in a work tree or a subfolder reads the main work tree's.
+**Shared memory** (MCR-462, `share_memory`). Claude Code keeps one memory for a git repository, so a session in a work tree or subfolder reads the main work tree's.
 
 - `repo_root` tells the main work tree from `.git` alone. It runs no git process, lists no folder and grants nothing. It asks nothing outside the resolved home folder or in a folder macOS guards (`guarded`), and follows no link below home (`no_links`), so a session there lists no shared memory.
-- Known limit: a hand-written `.git` file can list the notes of another repository of the same person below the home folder. It opens no file outside the scan, and these checks are no wall between one person's programs.
-- Known limit: on Windows `small_text` opens without the flags that refuse a link or a pipe put there between its two checks.
-- Only Claude Code's memories are shared: how Qwen Code names a work tree's is not known.
+- Known limit: a hand-written `.git` file can list the notes of the person's other repositories below the home folder. It opens no file outside the scan; these checks are no wall between one person's programs.
+- Known limit: on Windows `small_text` opens without the flags that refuse a link or pipe put there between its two checks.
+- Only Claude Code's memories are shared: how Qwen Code names a work tree's is unknown.
 
-**Facts.** Claude Code keeps `MEMORY.md` (the index each session gets) and one note a fact in `~/.claude/projects/<encoded path>/memory`. A note's frontmatter has `name`, `description` and, under `metadata`, `type` and `originSessionId`; earlier notes have `type` at the top level. Qwen Code keeps the same shape in `~/.qwen/projects`. This is neither the journal's "User memories" (`session_memory.rs`) nor the memory service (`memory.rs`).
+**Facts.** Claude Code keeps `MEMORY.md` (the index each session gets) and one note a fact in `~/.claude/projects/<encoded path>/memory`. A note's frontmatter has `name`, `description` and, under `metadata`, `type` and `originSessionId`; earlier notes have `type` at the top level. Qwen Code does the same in `~/.qwen/projects`. Neither is the journal's "User memories" (`session_memory.rs`) or the memory service (`memory.rs`).
 
 ### Commands, settings and the window's top row
 

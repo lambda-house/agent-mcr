@@ -173,7 +173,7 @@ const DocumentList = memo(function DocumentList({ label, kind, entries, folder, 
  * Null while there is no index, or its text as the scan last saw it is not
  * read or cannot be (opening it says why): then nothing is marked.
  */
-function useIndexCheck({ index, groups }: MemoryStore): IndexCheck | null {
+function useIndexCheck({ index, files }: MemoryStore): IndexCheck | null {
   const reader = useReaderContext();
   const path = index?.path, modified = index?.modified;
   const [read, setRead] = useState<{ path: string; modified?: number; text: string } | null>(null);
@@ -184,7 +184,7 @@ function useIndexCheck({ index, groups }: MemoryStore): IndexCheck | null {
     return () => { live = false; };
   }, [reader, path, modified]);
   return useMemo(() => index && read && read.path === index.path && read.modified === index.modified
-    ? checkIndex(read.text, index, groups.flatMap(g => g.entries)) : null, [index, groups, read]);
+    ? checkIndex(read.text, index, files) : null, [index, files, read]);
 }
 
 function MissingNotes({ check }: { check: IndexCheck | null }) {

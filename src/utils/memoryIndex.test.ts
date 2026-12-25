@@ -28,13 +28,27 @@ describe('a memory’s index against its notes', () => {
     const lines = [
       '- [The `code` [one]](a.md) — hook', '    - [Nested](sub/b.md)', '- [Encoded](two%20words.md)', '- [Bracketed](<c# rules.md>)',
       '- [Titled](d.md "why")', '- [Part](e.md#why)', '- [By name][f]', '- [[g]]', '', '[f]: f.md',
-    ].join('\n').replace('<c# rules.md>', '<c%23 rules.md>');
+    ].join('\n');
     expect(check(lines, ...['a', 'sub/b', 'two words', 'c# rules', 'd', 'e', 'f', 'g'].map(note))).toEqual({ unlisted: [], missing: [] });
+  });
+
+  it('takes a name written with a raw # or ? whole when a note has it, else as the file before the anchor', () => {
+    expect(check('- [C#](c#-rules.md)\n- [Why](why?.md)\n- [One](#1.md)\n', note('c#-rules'), note('why?'), note('#1'))).toEqual({ unlisted: [], missing: [] });
+    expect(check('- [Part](note.md#section)\n- [Query](other.md?x=1)\n- [Lost](gone.md#section)\n', note('note'), note('other')))
+      .toEqual({ unlisted: [], missing: [{ title: 'Lost', file: 'gone.md' }] });
+    // Neither way of reading it names a file outside the memory folder
+    expect(check('- [x](../c#-rules.md)\n- [y](../gone.md#part)\n- [z](?q=gone.md)\n').missing).toEqual([]);
+  });
+
+  it('finds an index of a folder below, and leaves one no line points to alone', () => {
+    const nested = note('archive/MEMORY');
+    expect(check('- [Archive](archive/MEMORY.md)\n- [Gone](old/MEMORY.md)\n', nested)).toEqual({ unlisted: [], missing: [{ title: 'Gone', file: 'old/MEMORY.md' }] });
+    expect(check('', nested)).toEqual({ unlisted: [], missing: [] });
   });
 
   it('counts no code, and judges no link that leads elsewhere or to what the scan does not list', () => {
     expect(check('`[Kept](kept.md)`\n\n```\n[Gone](gone.md)\n```\n', note('kept'))).toEqual({ unlisted: ['kept.md'], missing: [] });
-    const elsewhere = ['https://example.com/x.md', 'mailto:a@example.com', '#part', '../other.md', '/work/repo/CLAUDE.md', 'data.json', 'a/b/c/deep.md', '.hidden.md', 'MEMORY.md'];
+    const elsewhere = ['https://example.com/x.md', 'mailto:a@example.com', '#part', '../other.md', '/work/repo/CLAUDE.md', '~/notes/plan.md', 'data.json', 'a/b/c/deep.md', '.hidden.md', 'MEMORY.md'];
     expect(check(elsewhere.map((to) => `- [x](${to})`).join('\n'))).toEqual({ unlisted: [], missing: [] });
   });
 

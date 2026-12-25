@@ -354,6 +354,14 @@ describe('A session’s agent documents', () => {
         expect(missing()).toBe('In the index, but the file is not there: Old one (old-one.md)');
       });
 
+      it('does not call an index of a folder below missing', async () => {
+        FILES[`${dir}/MEMORY.md`] += '- [Archive](archive/MEMORY.md) — older notes\n';
+        agents.store.setState({ entries: [...NOTES, note('archive/MEMORY')] });
+        await render(<SessionDocuments folder="/work/repo" active/>); await flush();
+        expect(marked()).toEqual([]);
+        expect(missing()).toBeUndefined();
+      });
+
       it('reads the index again when it changed', async () => {
         await render(<SessionDocuments folder="/work/repo" active/>); await flush();
         expect(marked()).toEqual([]);
