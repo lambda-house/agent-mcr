@@ -32336,10 +32336,12 @@ Esc to cancel";
     }
 
     /// One Codex `turn_context` row, with what must never leave it
+    #[cfg(unix)]
     fn policy_row(ms: u64, sandbox: &str, approvals: &str) -> Value {
         json!({"timestamp": rfc3339(ms), "type": "turn_context", "payload": {"cwd": "/secret", "model": "gpt-5", "approval_policy": approvals, "sandbox_policy": {"type": sandbox, "writable_roots": ["/secret"]}}})
     }
 
+    #[cfg(unix)]
     fn reported(mode: &str, unrestricted: bool, at: u64, stale: bool) -> Value {
         json!({"mode": mode, "unrestricted": unrestricted, "reportedBy": "agent", "reportedAt": at, "stale": stale})
     }
