@@ -3445,10 +3445,23 @@ mod tests {
         for who in [lead, engineer, last, other.as_str()] {
             assert!(unit(who, json!({"action":"status"})).unwrap_err().contains("approval changed"));
         }
+        // MCR-711: a new approval gives it to nobody who runs, as a member keeps the charter it was started under
+        let approve = || {
+            let mut ask = req.clone();
+            ask["action"] = json!("status");
+            ask["digest"] = call(&ask).unwrap()["digest"].clone();
+            ask["action"] = json!("approve");
+            assert_eq!(call(&ask).unwrap()["approved"], true);
+        };
+        approve();
+        for who in [lead, engineer, last, other.as_str()] {
+            assert!(unit(who, json!({"action":"status"})).unwrap_err().contains("approval changed"));
+        }
         match roles {
             Some(text) => std::fs::write(dir.join("roles.yaml"), text).unwrap(),
             None => std::fs::remove_file(dir.join("roles.yaml")).unwrap(),
         }
+        approve();
         assert!(unit(lead, json!({"action":"status"})).is_ok());
         // Without the approval the tool answers nothing, to anybody
         req["action"] = json!("revoke");
