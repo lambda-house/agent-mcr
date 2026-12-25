@@ -10,7 +10,7 @@
 
 ### What is kept
 
-- Numbers, in memory only. Never keep a prompt, title, folder, ticket key, or the name of a tool, skill or agent. The one string is the latest model name, cut to `MAX_MODEL`; response ids are kept as hashes.
+- Numbers, in memory only. Never keep a prompt, title, folder, ticket key, or the name of a tool, skill or agent. The one string from a record is the latest model name, cut to `MAX_MODEL`; a Codex policy is a name from `mode_now.rs`; response ids are kept as hashes.
 
 ### Reading
 

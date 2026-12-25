@@ -7,7 +7,7 @@
 //! of appearance, the test binary's path in typed text to `<exe>`; the
 //! layout number is left out (3 at the base, 4 since MCR-293, the one
 //! intended difference), and so is what was added since: a session's
-//! `turnHeard` (MCR-695) and `handIn` (MCR-702), and the store part
+//! `turnHeard` (MCR-695), `handIn` and `modeNow` (MCR-702), and the store part
 //! `prompts` (MCR-702), which must cost no write of its own.
 //! `a pump` and every later step count one write fewer
 //! than the base (MCR-339: a claimed task and the session's state are one
@@ -62,7 +62,7 @@ impl Trace {
             image.as_object_mut().unwrap().remove(left_out);
         }
         for row in image["sessions"].as_object_mut().unwrap().values_mut() {
-            for added in ["turnHeard", "handIn"] {
+            for added in ["turnHeard", "handIn", "modeNow"] {
                 row.as_object_mut().unwrap().remove(added);
             }
         }
