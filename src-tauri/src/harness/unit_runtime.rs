@@ -6,7 +6,7 @@
 //! What members record with the tool is their word: the harness asks neither
 //! git nor GitHub, so a head, a pull request and green CI are attested, never
 //! verified. The merge gate compares those records and stops no command.
-use super::{agent_found, Facts, Harness, Origin};
+use super::{agent_found, Facts, Harness, Origin, ENDED};
 mod cleanup;
 use crate::agents::envelope::Rung;
 use crate::profiles::{self, digest, Launchable};
@@ -642,6 +642,12 @@ struct Record {
     replaces: Option<String>,
 }
 
+/// Whether the runner lists `session` with no exit it can read
+fn active(live: &[Value], session: &str) -> bool {
+    live.iter()
+        .any(|s| s["id"] == session && runner::Exit::deserialize(&s["exit"]).is_err())
+}
+
 // A vault entry names the committed image. Replacing, deleting or rolling
 // back a data file cannot create approval or remove a counted round.
 struct Journal<'a> {
@@ -755,6 +761,34 @@ impl Book {
     fn judged(&self, run: &str, validator: &str) -> bool {
         self.facts(run)
             .any(|f| f.session == validator && matches!(f.what, What::Verdict { .. }))
+    }
+
+    /// The validators `run` started, oldest first: `running`, `judged` (its verdict is recorded) or
+    /// `lost` (it ended without one). One that is judged and still `live` holds the next review
+    /// back until it ends. A launch nobody confirmed is said as that, not as lost
+    fn validators(&self, run: &str, live: &[Value]) -> Vec<Value> {
+        self.records
+            .iter()
+            .filter(|e| e.run_id == run && e.member == "validator")
+            .map(|e| {
+                let active = active(live, &e.session);
+                let state = match (self.judged(run, &e.session), active) {
+                    (true, _) => "judged",
+                    (_, true) => "running",
+                    _ if !e.confirmed && !e.closed => "unconfirmed",
+                    _ => "lost",
+                };
+                json!({"validator":e.session,"head":e.head,"state":state,"live":active})
+            })
+            .collect()
+    }
+
+    /// The lead a run's messages go to
+    fn lead(&self, run: &str) -> Option<&str> {
+        self.records
+            .iter()
+            .rfind(|e| e.run_id == run && e.member == "supervisor" && e.confirmed && !e.closed)
+            .map(|e| e.session.as_str())
     }
 
     fn merged(&self, run: &str) -> bool {
@@ -1165,10 +1199,7 @@ impl Book {
                 if lead.issue.is_empty() && matches!(r.action, Action::Engineer | Action::Validate) {
                     return Err("No task is recorded for this run. The lead asks the operator and records it with the unit tool, action task.".into());
                 }
-                let active = |e: &Record| {
-                    live.iter()
-                        .any(|s| s["id"] == e.session && runner::Exit::deserialize(&s["exit"]).is_err())
-                };
+                let active = |e: &Record| active(live, &e.session);
                 if r.action != Action::ReplaceLead && self.merged(id) {
                     return Err("This run's pull request is merged".into());
                 }
@@ -1577,11 +1608,7 @@ impl Harness {
             None => Ok(book.round(&run)),
         };
         let max = p.unit.spec.delivery.max_rounds.min(4) as usize;
-        let lead = book
-            .records
-            .iter()
-            .rfind(|e| e.run_id == run && e.member == "supervisor" && e.confirmed && !e.closed)
-            .map(|e| e.session.clone());
+        let lead = book.lead(&run).map(str::to_owned);
         // Fixed words and ids only: a member reads the rest with `status`
         let tell = |text: String| {
             if let Some(lead) = lead.as_deref().filter(|lead| *lead != me) {
@@ -1599,7 +1626,7 @@ impl Harness {
             return Err("Local runs stop at review. No pull request or merge is permitted.".into());
         }
         let mut out = match (member.as_str(), act) {
-            (_, "status") => json!({}),
+            (_, "status") => json!({"validators":book.validators(&run, &self.runner_sessions()?)}),
             // The task the operator gave a lead that started without one (MCR-676): recorded once, for every member of the run
             ("supervisor", "task") => {
                 if !local || !issue.is_empty() {
@@ -1741,6 +1768,65 @@ impl Harness {
         out["local"] = json!(local);
         out["issue"] = json!(issue);
         Ok(out)
+    }
+
+    /// Tell a run's lead, once, that its latest validator ended without a
+    /// verdict (MCR-667): nobody else would, as a validator works under no
+    /// session. In fixed words, as the unit tool's own messages. Called from
+    /// the units' timer: the history is read only for an ended validator not
+    /// looked at yet, while its run has a live lead. A history that cannot be
+    /// read, or a launch under way, leaves it for the next call.
+    pub(super) fn tell_lost_validators(&self) {
+        if self.frozen {
+            return;
+        }
+        let ended: Vec<(String, String, String)> = {
+            let store = super::lock(&self.store);
+            let led = |run: &String| {
+                store.sessions.values().any(|t| t.unit_run.as_ref() == Some(run) && t.unit_member.as_deref() == Some("supervisor") && t.state != ENDED)
+            };
+            store
+                .sessions
+                .iter()
+                .filter(|(_, t)| t.state == ENDED && !t.unit_end_seen && t.unit_member.as_deref() == Some("validator"))
+                .filter_map(|(id, t)| Some((id.clone(), t.unit_run.clone().filter(led)?, t.unit_project.clone()?)))
+                .collect()
+        };
+        if ended.is_empty() {
+            return;
+        }
+        let Ok(_serial) = SERIAL.try_lock() else { return };
+        for (id, run, project) in ended {
+            let opened = self.unit_journal(&project).and_then(|journal| journal.open_for(Action::Status, None, ""));
+            let lead = match &opened {
+                Err(_) => continue,
+                // A later validator means that the lead went on without this one
+                Ok(Opened::Ready(book)) if !book.judged(&run, &id) && !book.merged(&run) => book
+                    .records
+                    .iter()
+                    .rfind(|e| e.run_id == run && e.member == "validator")
+                    .filter(|e| e.session == id)
+                    .and_then(|_| book.lead(&run)),
+                Ok(_) => None,
+            };
+            let told = self.update(|s| {
+                // The live lead may be one whose launch is not confirmed yet
+                if lead.is_some_and(|lead| s.sessions.get(lead).is_none_or(|t| t.state == ENDED)) {
+                    return false;
+                }
+                if let Some(t) = s.sessions.get_mut(&id) {
+                    t.unit_end_seen = true;
+                }
+                if let Some(lead) = lead {
+                    let text = format!("Feature Delivery run {run}: validator {id} ended without a verdict. It spends no review round. Request the review again to start another, or escalate if the run allows no more. The unit tool, action status, lists the run's validators.");
+                    s.post(super::Message { to: lead.into(), text, ..Default::default() });
+                }
+                true
+            });
+            if let Some(lead) = lead.filter(|_| told) {
+                self.nudge(lead);
+            }
+        }
     }
 
     pub(super) fn unit_runtime(&self, value: Value, under: &refs::Entered) -> Result<Value, String> {
@@ -2999,8 +3085,31 @@ mod tests {
         let lost = review["validator"].as_str().unwrap().to_string();
         assert!(lock(&h.store).sessions[&lost].supervisor.is_none());
         assert!(unit(lead, json!({"action":"review","head":commit,"pr":7})).unwrap_err().contains("previous validator"));
-        // One that ends without a verdict is replaced by the same call, and spends no round
+        // The lead sees it run, and is told once when it ends without a verdict (MCR-667)
+        let validators = || unit(lead, json!({"action":"status"})).unwrap()["validators"].clone();
+        let row = |id: &str, head: &str, state: &str, live: bool| json!({"validator":id,"head":head,"state":state,"live":live});
+        // The timer's call defers to a launch, and another test's launch may hold that lock
+        let looked_at = |id: &str| {
+            for _ in 0..400 {
+                h.tell_lost_validators();
+                if lock(&h.store).sessions[id].unit_end_seen {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            panic!("nobody looked at the end of {id}");
+        };
+        assert_eq!(validators(), json!([row(&lost, &commit, "running", true)]));
+        h.tell_lost_validators();
+        assert!(!inbox(lead).contains("without a verdict"));
         h.runner(json!({"op":"signal","id":lost,"signal":"HUP"})).unwrap();
+        assert_eq!(validators(), json!([row(&lost, &commit, "lost", false)]));
+        looked_at(&lost);
+        let told = inbox(lead);
+        assert!(told.contains(&format!("validator {lost} ended without a verdict")), "{told}");
+        h.tell_lost_validators();
+        assert!(!inbox(lead).contains("without a verdict"));
+        // The same call replaces it, and it spends no round
         let again = unit(lead, json!({"action":"review","head":commit,"pr":7})).unwrap();
         let validator = again["validator"].as_str().unwrap();
         assert_ne!(validator, lost);
@@ -3054,7 +3163,12 @@ mod tests {
         assert_eq!(unit(lead, check.clone()).unwrap()["allowed"], true);
         // The newer head gets its validator once the first one ended, and is rejected.
         // That ends the allowance, and the earlier head cannot come back.
+        // Until then status says what holds the review back: judged, and still live
+        assert_eq!(validators(), json!([row(&lost, &commit, "lost", false), row(validator, &commit, "judged", true)]));
         h.runner(json!({"op":"signal","id":validator,"signal":"HUP"})).unwrap();
+        assert_eq!(validators()[1], row(validator, &commit, "judged", false));
+        looked_at(validator);
+        assert!(!inbox(lead).contains("without a verdict"), "it left its verdict");
         let second = unit(lead, json!({"action":"review","head":newer,"pr":7})).unwrap();
         let second = second["validator"].as_str().unwrap();
         assert_eq!(unit(second, json!({"action":"verdict","verdict":"reject"})).unwrap()["round"], 2);
