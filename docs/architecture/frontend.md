@@ -46,10 +46,10 @@ The alias `@/*` is `src/*`, set in both `tsconfig.json` and `vite.config.ts`.
 
 ### Agent documents and the Memory pane
 
-`SessionDocuments.tsx` shows the documents of a session's folder, then the agents' own; `documentsOf` (`utils/sessionDocs.ts`) chooses them. Its ids are still `documents` (the SDK's `toggleDocuments`, the saved `hs-side`). The `agent-docs` pane (`AgentPane` of `packages/agents`) belongs to the Documents surface, so no window shows it now.
+`SessionDocuments.tsx` shows a session folder's documents, then the agents' own (`documentsOf`, `utils/sessionDocs.ts`). Its ids are still `documents` (the SDK's `toggleDocuments`, the saved `hs-side`). No window shows the `agent-docs` pane (`AgentPane` of `packages/agents`).
 
 - Everything comes from the backend's one scan (`agent.rs`), so this adds nothing to the allowlist.
-- Known limit: the scan stops at 2,000 documents; past that the index check (`memoryIndex.ts`) can call an existing file missing.
+- Known limits of the index check (`memoryIndex.ts`): past the scan's 2,000 documents it can call an existing file missing; only the folder's own `MEMORY.md` counts: a session is given no other.
 - A file from the agents' folders belongs to a session's folder only by the `folder` the backend names, never by where it lies: a session inside `~/.claude` must not list other projects' memory.
 - Nothing about a folder above is listed, except a memory whose `sharedWith` (the backend's word only) names this folder.
 - A memory whose project is unknown (`folder` null) is shown nowhere. In the home folder or above it, only what is about that very folder is listed: every project lies below it.
