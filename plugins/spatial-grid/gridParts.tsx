@@ -3,7 +3,7 @@ import { BookOpen, Check, Copy, CornerDownRight, Plus, ExternalLink, Square, Fol
 import { Markdown } from './markdown';
 import { AgentMark, STATE_LABEL, hostedState, sessionSummary, type Hosted } from '@agent-mcr/host';
 import type { Session } from '@lambda-house/journal';
-import { CanBeEnded, CardMetrics, GridHostedRow, RunningCounts, RunningLists, ShortFigures, asksOperator, runningOf, sessionMetrics, stateMark } from './liveRow';
+import { CanBeEnded, CardMetrics, GridHostedRow, RunningCounts, RunningLists, ShortFigures, Unrestricted, asksOperator, runningOf, sessionMetrics, stateMark } from './liveRow';
 import { samplePolyline, type Point, type PxRect, type RoutedEdge } from './gridGeometry';
 import { MIN_FULL_ROWS, type LinkKind, type MessageKind } from './gridModel';
 import { Results, resultLines, type Result } from './result';
@@ -581,6 +581,7 @@ export function GridCard({
           {/* Under the text, on the figures' line: a short card has no line to spare for it */}
           <span className="sg-grid-compact-foot">
             <ShortFigures m={sessionMetrics(h, s.indexed, now)} branch={s.branch} />
+            <Unrestricted hosted={h} />
             <CanBeEnded hosted={h} />
             {peekable && <PeekButton label={s.label} open={!!peeking} onClick={() => onPeek?.(h.id)} />}
           </span>

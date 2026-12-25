@@ -611,7 +611,9 @@ mod tests {
         for n in 0..(MAX_ALL / MAX_EACH) as u64 {
             s.prompts.insert(format!("gone-{n:02}"), many(MAX_EACH, 1_000 * (n + 1)));
         }
-        s.cap_prompts();
+        // The bound is looked at when a prompt ends
+        s.prompts.get_mut("a").unwrap().open.push(Open::new(&row("codex", "waiting"), Kind::Tool, 500));
+        s.note_prompts(600);
         assert_eq!(s.prompts.values().map(|l| l.ended.len()).sum::<usize>(), MAX_ALL);
         assert!(s.prompts["a"].ended.len() == MAX_EACH && !s.prompts.contains_key("gone-00") && s.prompts.contains_key("gone-01"));
         // Listed ones too, once no other is left; their totals stay
@@ -620,7 +622,8 @@ mod tests {
             s.sessions.insert(format!("s-{n:02}"), row("codex", "working"));
             s.prompts.insert(format!("s-{n:02}"), many(MAX_EACH, 1_000 * (n + 1)));
         }
-        s.cap_prompts();
+        s.prompts.get_mut("s-05").unwrap().open.push(Open::new(&row("codex", "waiting"), Kind::Tool, 90_000));
+        s.note_prompts(90_001);
         assert!(s.prompts["s-00"].ended.is_empty() && s.prompts["s-00"].sums[&Kind::Tool].count == MAX_EACH as u64);
         // Subagents without number open no log without end
         let mut t = row("qwen", "waiting");
@@ -628,6 +631,21 @@ mod tests {
         let mut s = store("a", t);
         s.note_prompts(1);
         assert_eq!(s.prompts["a"].open.len(), MAX_OPEN);
+    }
+
+    /// MCR-708: the wall clock can be set back while a prompt stands
+    #[test]
+    fn a_clock_that_jumps_back_makes_a_wait_of_nothing() {
+        let mut t = row("claude", "waiting");
+        t.attention = Some(prompt(BASH, 1_000));
+        let mut s = store("a", t);
+        s.note_prompts(1_000);
+        assert_eq!(s.prompts["a"].open[0].start, 1_000);
+        s.sessions.get_mut("a").unwrap().attention = None;
+        s.note_prompts(400);
+        let log = &s.prompts["a"];
+        assert_eq!((log.open.len(), log.ended[0].start, log.ended[0].end), (0, 1_000, 1_000));
+        assert_eq!(log.sums[&Kind::Tool], Sum { count: 1, ms: 0 });
     }
 
     #[test]

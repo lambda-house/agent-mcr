@@ -1,6 +1,6 @@
 import { incident, useIncidentState, useVisibleIncident } from '../utils/incidents';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, ArrowLeft, Bot, Brain, RotateCw } from 'lucide-react';
+import { AlertCircle, ArrowLeft, Bot, Brain, ChevronRight, RotateCw } from 'lucide-react';
 import { Button } from '@lambda-house/ui';
 import { enableAgents, refreshAgents, useAgents, type AgentEntry, type AgentKind } from '@lambda-house/agents';
 import { ErrorBoundary, MarkdownViewer, ReaderProvider, resolveLinkPath, useReaderContext, type Reader } from '@lambda-house/reader';
@@ -14,8 +14,9 @@ import { AGENT_DOCUMENTS_SETTING } from './AgentDocumentsAccess';
 // pane beside its terminal (next to Changes and Usage; the pane's id is still
 // `documents`): what was the Documents surface, limited to the folder the
 // session works in, then the agents' own (utils/sessionDocs.ts). Memory comes
-// first (MCR-462): each memory folder's index, then its notes by type, newest
-// first; then the folder's other documents by kind. One document at a time in
+// first (MCR-462): each memory folder's index, then the notes that are new or
+// changed since they were read, newest first, then the read ones folded by
+// type; then the folder's other documents by kind. One document at a time in
 // the reader's rendering (Shiki, Mermaid, "changed since you read it"); a
 // note says its type, what it is about and the session that wrote it, and its
 // `[[name]]` links open the note of that name. Read only: nothing here edits.
@@ -49,7 +50,10 @@ function useHomeFolder(): string | null {
 /** What the list and the view call a document: the memory's index by what it is, the others by their title. */
 const INDEX_TITLE = 'Index (MEMORY.md)';
 const INDEX_ABOUT = 'Given to every session of this project: one line per note.';
+const isUnread = (e: AgentEntry) => e.isNew || e.unread;
 const titleOf = (e: AgentEntry) => isMemoryIndex(e) ? INDEX_TITLE : e.title;
+
+const NONE: ReadonlySet<string> = new Set();
 
 /** The Memory pane beside a session's terminal: the memory and the agent documents of its folder. */
 export function DocumentsPane({ folder, active }: { folder: string; active: boolean }) {
@@ -73,6 +77,13 @@ export default function SessionDocuments({ folder, active }: { folder: string; a
   const [chosen, setChosen] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   useEffect(() => setChosen(null), [folder]);
+  // Kept here, not in the list: opening a note takes the list away, and going back must find it as it was
+  const [unfolded, setUnfolded] = useState<ReadonlySet<string>>(NONE);
+  const toggle = useCallback((key: string) => setUnfolded(was => {
+    const next = new Set(was);
+    if (!next.delete(key)) next.add(key);
+    return next;
+  }), []);
   const shown = chosen ? listed.find(e => e.path === chosen) ?? null : null;
   // A document that left the scan goes back to the list, and stays there if it comes back
   useEffect(() => { if (chosen && enabled && !shown) setChosen(null); }, [chosen, enabled, shown]);
@@ -94,10 +105,13 @@ export default function SessionDocuments({ folder, active }: { folder: string; a
   if (enabled === null) return <p className="hs-stats-note">Reading agent documents…</p>;
   if (shown) return <DocumentView key={shown.path} entry={shown} folder={folder} listed={listed} open={setChosen} back={() => setChosen(null)}/>;
 
+  // The header says whose memory comes first when it is this folder's own; any other says so above its notes
+  const own = memory[0]?.reads === 'own' ? memory[0] : null;
   return <>
     <header className="hs-changes-head">
       <Brain size={13} aria-hidden/>
       <strong title={folder}>Memory</strong>
+      {own && <span className="hs-docs-whose" title={own.dir}>{whoseOf(own)}</span>}
       <button type="button" className="hs-changes-refresh" onClick={refresh} disabled={busy} title="Look for memory notes and agent documents again" aria-label="Refresh agent documents">
         <RotateCw size={12}/>
       </button>
@@ -105,7 +119,7 @@ export default function SessionDocuments({ folder, active }: { folder: string; a
     <div className="hs-docs-group hs-docs-memory" role="group" aria-label="Memory">
       {memory.length === 0
         ? <p className="hs-stats-note">No memory notes for this folder yet. Claude Code writes them as it learns how you work, under <code>~/.claude/projects</code>: one memory for each repository.</p>
-        : memory.map(store => <MemoryNotes key={store.dir} store={store} named={memory.length > 1} folder={folder} open={setChosen}/>)}
+        : memory.map(store => <MemoryNotes key={store.dir} store={store} named={memory.length > 1 && store !== own} folder={folder} open={setChosen} unfolded={unfolded} toggle={toggle}/>)}
     </div>
     <div className="hs-docs-group" role="group" aria-label="This folder">
       <h3>This folder</h3>
@@ -123,46 +137,77 @@ export default function SessionDocuments({ folder, active }: { folder: string; a
   </>;
 }
 
+/** One document on one line: its name, what it says it is about as far as it fits (whole in the tooltip), its age. */
 function DocumentRow({ entry, description, folder, open }: { entry: AgentEntry; description?: string | null; folder: string; open: (path: string) => void }) {
   const status = entry.isNew ? 'New' : entry.unread ? 'Changed' : null;
+  const place = placeOf(entry.path, folder);
   return <li>
-    <button type="button" onClick={() => open(entry.path)} title={placeOf(entry.path, folder)} className={entry.unread ? 'unread' : undefined}>
+    <button type="button" onClick={() => open(entry.path)} title={[description, status ? `${status} · ${place}` : place].filter(Boolean).join('\n')}
+      className={[status && 'unread', status === 'Changed' && 'changed', !description && 'bare'].filter(Boolean).join(' ') || undefined}>
       <span className="hs-docs-dot" aria-hidden/>
       <span className="hs-stats-name">{titleOf(entry)}</span>
-      <span className="hs-changes-counts">{status ? <span className="hs-docs-status">{status}</span> : null}{formatAge(entry.modified)}</span>
+      {status && <span className="hs-docs-status">{status}</span>}
+      {description && <span className="hs-docs-description">{description}</span>}
+      <span className="hs-changes-counts">{formatAge(entry.modified)}</span>
     </button>
-    {description && <p className="hs-docs-description">{description}</p>}
   </li>;
 }
 
-const DocumentList = memo(function DocumentList({ label, about, kind, entries, folder, open }: {
-  label: string; about?: string; kind: AgentKind; entries: AgentEntry[]; folder: string; open: (path: string) => void;
+const DocumentList = memo(function DocumentList({ label, kind, entries, folder, open }: {
+  label: string; kind: AgentKind; entries: AgentEntry[]; folder: string; open: (path: string) => void;
 }) {
-  const changed = entries.filter(e => e.unread).length;
+  const changed = entries.filter(isUnread).length;
   return <section aria-label={label}>
-    <h4 title={about}>{label} · {changed > 0 ? `${changed} new · ` : ''}{entries.length}</h4>
+    <h4>{label} · {changed > 0 ? `${changed} new · ` : ''}{entries.length}</h4>
     <ul className="hs-changes-files hs-docs-list">
       {entries.map(e => <DocumentRow key={e.path} entry={e} description={DESCRIBED.includes(kind) ? e.description : null} folder={folder} open={open}/>)}
     </ul>
   </section>;
 });
 
+const whoseOf = (store: MemoryStore) => [store.agent, store.about].filter(Boolean).join(' · ');
+
 /**
  * One memory folder: whose it is when that is not plain (another folder's, or
- * one of several), its index, then its notes by type.
+ * one of several), its index, the notes not read as they are now, newest
+ * first, then the read ones by type, each type folded until it is clicked.
  */
-const MemoryNotes = memo(function MemoryNotes({ store, named, folder, open }: {
-  store: MemoryStore; named: boolean; folder: string; open: (path: string) => void;
+const MemoryNotes = memo(function MemoryNotes({ store, named, folder, open, unfolded, toggle }: {
+  store: MemoryStore; named: boolean; folder: string; open: (path: string) => void; unfolded: ReadonlySet<string>; toggle: (key: string) => void;
 }) {
+  const unread = store.groups.flatMap(g => g.entries.filter(isUnread)).sort((a, b) => b.modified - a.modified);
+  const read = store.groups.map(g => ({ ...g, entries: g.entries.filter(e => !isUnread(e)) })).filter(g => g.entries.length > 0);
   const whose = store.reads === 'shared'
     ? `${store.agent || 'The agent'} keeps one memory for a repository: these are the notes of its main work tree, ${store.about}.`
-    : named || store.reads === 'below' ? [store.agent, store.about].filter(Boolean).join(' · ') : '';
+    : named || store.reads === 'below' ? whoseOf(store) : '';
   return <section aria-label={`Memory of ${store.about}`} className="hs-docs-store">
     {whose && <p className="hs-stats-note" title={store.dir}>{whose}</p>}
     {store.index && <ul className="hs-changes-files hs-docs-list">
       <DocumentRow entry={store.index} description={INDEX_ABOUT} folder={folder} open={open}/>
     </ul>}
-    {store.groups.map(group => <DocumentList key={group.type} label={group.label} about={group.about} kind="memory" entries={group.entries} folder={folder} open={open}/>)}
+    {unread.length > 0 && <section aria-label="New or changed">
+      <h4>New or changed · {unread.length}</h4>
+      <ul className="hs-changes-files hs-docs-list">
+        {unread.map(e => <DocumentRow key={e.path} entry={e} description={e.description} folder={folder} open={open}/>)}
+      </ul>
+    </section>}
+    {read.length > 0 && <section aria-label="Read before">
+      <h4>Read before · {read.reduce((n, g) => n + g.entries.length, 0)}</h4>
+      {read.map(group => {
+        const key = `${store.dir}\n${group.type}`;
+        const shown = unfolded.has(key);
+        return <div key={group.type}>
+          <button type="button" className="hs-docs-fold" aria-expanded={shown} title={group.about} onClick={() => toggle(key)}>
+            <ChevronRight size={12} aria-hidden/>
+            <span>{group.label}</span>
+            <span className="hs-changes-counts">{group.entries.length}</span>
+          </button>
+          {shown && <ul className="hs-changes-files hs-docs-list">
+            {group.entries.map(e => <DocumentRow key={e.path} entry={e} description={e.description} folder={folder} open={open}/>)}
+          </ul>}
+        </div>;
+      })}
+    </section>}
     {store.count === 0 && <p className="hs-stats-note">No notes yet: only the index.</p>}
   </section>;
 });

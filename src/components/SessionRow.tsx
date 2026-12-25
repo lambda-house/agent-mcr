@@ -6,7 +6,7 @@ import AgentMark from './AgentMark';
 import { SessionFigures } from './SessionMetrics';
 import { formatAge } from '../utils/agent';
 import { agentInfo } from '../utils/agents';
-import { formatUntil, harnessApi, heldNote, hostedState, hungUp, liveSessionLabel, programHint, sessionSummary, STATE_LABEL, stateMark, type Hosted } from '../utils/harness';
+import { formatUntil, harnessApi, heldNote, hostedState, hungUp, liveSessionLabel, programHint, sessionSummary, STATE_LABEL, stateMark, type Hosted, type ReportedMode } from '../utils/harness';
 import { sessionKey, sessionTooltip, type Session } from '../utils/sessions';
 import type { BoardCount } from '../utils/cockpit';
 import type { SessionRowProps } from '@lambda-house/journal';
@@ -92,6 +92,9 @@ export function HostedRow({ hosted: h, label, tooltip = label, session, detail =
       {!h.exit && (h.waits ?? []).map(w => <small key={w.id} className={`hs-wait${w.overdue ? ' overdue' : ''}`}
         title={`Registered by the session ${formatAge(w.since)}: ${w.kind}${w.ref ? ` · ${w.ref}` : ''}\n${w.overdue ? `Expected to be over ${formatAge(w.expectBy)}${w.escalated ? `; ${w.escalated === 'operator' ? 'you were' : 'its supervisor was'} told` : ''}` : `Expected to be over ${formatUntil(w.expectBy)}`}`}>
         <Hourglass size={10}/> waits for {w.on}{w.overdue ? ' · late' : ''}</small>)}
+      {!h.exit && h.harness?.modeNow?.unrestricted && <small className="hs-unrestricted" title={unrestrictedTitle(h.harness.modeNow)}>
+        {h.harness.modeNow.stale ? 'Unrestricted when last reported' : 'Unrestricted'}</small>}
+      {!h.exit && h.harness?.modeNow?.unrestricted === null && <small className="hs-mode-unknown" title={MODE_UNKNOWN}>Mode unknown</small>}
       {!h.exit && h.canBeEnded && <small className="hs-can-end" title={CAN_BE_ENDED}>Can be ended</small>}
       {!h.exit && !workOutside && <WorkRefs hosted={h}/>}
       {summary?.text && <small className="hs-status" title={summary.full || undefined}>{summary.text}</small>}
@@ -112,6 +115,13 @@ export function HostedRow({ hosted: h, label, tooltip = label, session, detail =
     </span>
   </>;
 }
+
+/** The agent's word with its time, never a check of the harness (MCR-702) */
+function unrestrictedTitle(m: ReportedMode): string {
+  return `Its agent reported ${formatAge(m.reportedAt)} that nothing limits its commands (${m.mode}). Agent MCR did not check this${m.stale ? ', and the session may be in another mode by now' : ''}.`;
+}
+
+const MODE_UNKNOWN = 'Its agent reported a mode that Agent MCR does not know. It may be working without limits.';
 
 const CAN_BE_ENDED = 'Its supervisor read its last result over 30 minutes ago, and it has been idle since. Nothing ends it automatically.';
 

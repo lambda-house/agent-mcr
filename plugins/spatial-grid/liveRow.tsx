@@ -596,6 +596,28 @@ export function HeaderFigures({ m }: { m: SessionMetrics }) {
   );
 }
 
+/** The mode the session's agent reports when nothing limits its commands, or when it isn't known (MCR-702): its word, no need and no notice */
+export function Unrestricted({ hosted: h }: { hosted: Hosted }) {
+  const mode = h.harness?.modeNow;
+  if (!h.exit && mode?.unrestricted === null)
+    return (
+      <small className="hs-mode-unknown" title="Its agent reported a mode that Agent MCR does not know. It may be working without limits.">
+        Mode unknown
+      </small>
+    );
+  if (h.exit || !mode?.unrestricted) return null;
+  return (
+    <small
+      className="hs-unrestricted"
+      title={`Its agent reported ${formatAge(mode.reportedAt)} that nothing limits its commands (${mode.mode}). Agent MCR did not check this${
+        mode.stale ? ', and the session may be in another mode by now' : ''
+      }.`}
+    >
+      {mode.stale ? 'Unrestricted when last reported' : 'Unrestricted'}
+    </small>
+  );
+}
+
 /** The service's hint on an idle executor whose supervisor read its last hand-in (MCR-702): no need, no notice */
 export function CanBeEnded({ hosted: h }: { hosted: Hosted }) {
   if (h.exit || !h.canBeEnded) return null;
@@ -642,6 +664,7 @@ export function GridHostedRow({ hosted: h, under }: { hosted: Hosted; under?: Re
               {w.overdue ? ' · late' : ''}
             </small>
           ))}
+        <Unrestricted hosted={h} />
         <CanBeEnded hosted={h} />
         {!h.exit && refs.length > 0 && (
           <small className="hs-work-refs" title={`Work items of this session: ${refs.join(', ')}`}>

@@ -68,6 +68,7 @@ mod session_commands;
 mod session_db;
 mod session_memory;
 mod sessions;
+mod mode_now;
 mod transcript_stats;
 mod transcripts;
 mod fonts;
