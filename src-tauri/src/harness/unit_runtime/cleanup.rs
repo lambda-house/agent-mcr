@@ -135,16 +135,17 @@ impl Harness {
                 continue;
             }
             // The first cached subagent list may still be empty after a service restart.
-            let (transcript, conversation) = {
+            let (agent, transcript, conversation) = {
                 let store = lock(&self.store);
                 let Some(t) = store.sessions.get(&id) else { continue };
-                if t.profile != "claude" || t.endpoint_home.is_some() {
+                let agent = crate::agents::adapter(&t.profile);
+                if !agent.unit_cleanup() || t.endpoint_home.is_some() {
                     continue;
                 }
-                (t.transcript.clone(), t.agent_session.clone())
+                (agent, t.transcript.clone(), t.agent_session.clone())
             };
             let Ok(home) = self.launch_home() else { return };
-            if crate::agents::adapter("claude")
+            if agent
                 .subagents(
                     &home,
                     transcript.as_deref(),
@@ -232,9 +233,12 @@ mod tests {
         let mut busy = row.clone();
         busy["shells"] = json!([{}]);
         assert!(!matches(&busy, table));
-        for cmd in ["", "(bash)", "[bash]", "-zsh", "/bin/sh -c build", "cmd.exe /c build", "pwsh.exe"] {
-            assert!(!matches(&row, &[root.clone(), process(11, 10, "helper"), process(12, 11, cmd)]));
+        let unix = ["-ksh", "-tcsh", "-csh", "ksh", "/bin/ksh -c build", "/bin/tcsh -c build", "/bin/csh -fc build"];
+        for cmd in ["", "(bash)", "[bash]", "-zsh", "/bin/sh -c build", "cmd.exe /c build", "pwsh.exe"].into_iter().chain(unix) {
+            assert!(!matches(&row, &[root.clone(), process(11, 10, "helper"), process(12, 11, cmd)]), "{cmd}");
         }
+        // A helper that is no shell keeps nothing
+        assert!(matches(&row, &[root.clone(), process(11, 10, "helper"), process(12, 11, "/opt/kshd serve")]));
     }
 
     fn handoff(s: &mut Store, id: &str, role: &str) {

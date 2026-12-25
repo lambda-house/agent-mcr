@@ -1110,13 +1110,16 @@ fn split_first_arg(command: &str) -> (&str, &str) {
     }
 }
 
+/// The shell a command line starts, by how that shell takes a command on its
+/// line. Nothing is ever typed by it. `posix` says no more than `-c <command>`:
+/// fish, csh and tcsh take that too, and have another syntax (MCR-664).
 fn shell_kind(command: &str) -> Option<&'static str> {
     let (program, _) = split_first_arg(command);
     let base = program.rsplit(['/', '\\']).next().unwrap_or(program);
     let lower = base.to_ascii_lowercase();
     let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
     match stem {
-        "bash" | "zsh" | "sh" | "dash" | "fish" => Some("posix"),
+        "bash" | "zsh" | "sh" | "dash" | "ksh" | "fish" | "csh" | "tcsh" => Some("posix"),
         "cmd" => Some("cmd"),
         "powershell" | "pwsh" => Some("powershell"),
         _ => None,
@@ -1854,6 +1857,9 @@ pub struct Tracked {
     /// Final report for this Unit turn. Another assignment or prompt cancels cleanup.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_foreign")]
     unit_handoff: Option<String>,
+    /// A validator's end was looked at, and its lead told if it left no verdict (MCR-667)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unit_end_seen: bool,
     pub name: String,
     /// The ids this session had before (MCR-403): a restart and a resume
     /// from Past start a new id, and a `mcr:` pointer to an earlier one
@@ -9473,6 +9479,10 @@ impl Harness {
                     if own {
                         claimed = t.claimed.take();
                         t.turn_heard = false;
+                    } else {
+                        // A Unit member given more work is not closed on its last
+                        // report (MCR-649): before the Enter, so that no later report is taken for it
+                        t.unit_handoff = None;
                     }
                     Ok(awaits.filter(|what| arm(t, what, now)).map(|what| (what, now)))
                 })?;
@@ -9603,6 +9613,14 @@ impl Harness {
         };
         if let Some(why) = refused {
             return Err(why.into());
+        }
+        // As in `submit_as` (MCR-649): this input submits what stands there
+        if input.contains('\r') || encoded_enter(input) {
+            self.update(|s| {
+                if let Some(t) = s.sessions.get_mut(session) {
+                    t.unit_handoff = None;
+                }
+            });
         }
         self.type_into(session, input, keys)?;
         if let Some(text) = stands {
@@ -14451,7 +14469,7 @@ fn agent_tools() -> Value {
             "ref": {"type": "string", "description": "A pull request, run id, ticket or session id, if there is one"},
             "expect_hours": {"type": "number", "description": "When you expect it to be over, in hours from now (0.25 is a quarter of an hour)"},
         }), &["kind", "on", "expect_hours"], false),
-        tool("unit", "For a member of a Feature Delivery run only: the run's records. Each member's record is its own word, kept with its session; the harness checks none of it against git or GitHub. status: the pull request, heads, verdicts, findings and what is still open. Lead: task (task: the operator's task in one line, once, for a local run that started without one), engineer (start an engineer: on its own unit branch, or in the unit's folder where your task says the unit works in one folder with no branch), review (head only for a local run, head and pr for a published one, neither in a folder with no branch: start an independent validator), followup (finding, issue: the issue filed for a P3 finding), check (head, pr: whether the records allow the merge, once you saw the pull request's CI green on the merge result of that head), merged (commit: the merge commit, after the merge). Engineer: ready (head: the build and the tests passed on this commit; no head in a folder with no branch). Validator: verdict (verdict, findings, resolved), once.", json!({
+        tool("unit", "For a member of a Feature Delivery run only: the run's records. Each member's record is its own word, kept with its session; the harness checks none of it against git or GitHub. status: the pull request, heads, validators (running, judged or lost), verdicts, findings and what is still open. Lead: task (task: the operator's task in one line, once, for a local run that started without one), engineer (start an engineer: on its own unit branch, or in the unit's folder where your task says the unit works in one folder with no branch), review (head only for a local run, head and pr for a published one, neither in a folder with no branch: start an independent validator), followup (finding, issue: the issue filed for a P3 finding), check (head, pr: whether the records allow the merge, once you saw the pull request's CI green on the merge result of that head), merged (commit: the merge commit, after the merge). Engineer: ready (head: the build and the tests passed on this commit; no head in a folder with no branch). Validator: verdict (verdict, findings, resolved), once.", json!({
             "action": {"type": "string", "enum": ["status", "task", "engineer", "ready", "review", "verdict", "followup", "check", "merged"]},
             "head": {"type": "string", "description": "ready, review, check: the full lowercase commit id. Left out where the unit works in one folder with no branch"},
             "pr": {"type": "integer", "description": "review, check: the pull request's number"},
@@ -14576,6 +14594,7 @@ pub fn serve(dir: &Path) -> Result<(), String> {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(5));
         units.close_finished_units();
+        units.tell_lost_validators();
     });
 
     let stalls = harness.clone();
@@ -26716,6 +26735,38 @@ Esc to cancel";
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// MCR-649: what `terminal_write` submits into a Unit member ends its
+    /// handoff at once, before any hook. Text without its Enter, and a write
+    /// that is refused, leave it; the report of the turn that follows stands
+    #[cfg(unix)]
+    #[test]
+    fn a_terminal_write_that_submits_ends_the_units_handoff() {
+        let (dir, runner, h) = prompted_rig("claude");
+        h.update(|s| s.sessions.get_mut("p").unwrap().unit_run = Some("a".repeat(32)));
+        let handoff = || lock(&h.store).sessions["p"].unit_handoff.clone();
+        let hand_in = || h.update(|s| s.report("p", "done", "handoff").unwrap().id);
+        let write = |args: Value| h.tool("terminal_write", &args);
+        let first = hand_in();
+        h.update(|s| s.sessions.get_mut("p").unwrap().draft = true);
+        assert!(write(json!({"session": "p", "input": "/compact", "submit": true})).is_err());
+        h.update(|s| s.sessions.get_mut("p").unwrap().draft = false);
+        assert_eq!(handoff(), Some(first.clone()));
+        write(json!({"session": "p", "input": "one more"})).unwrap();
+        assert_eq!(handoff(), Some(first), "nothing is submitted yet");
+        write(json!({"session": "p", "input": "\r"})).unwrap();
+        assert_eq!(handoff(), None, "a raw Enter");
+        hand_in();
+        write(json!({"session": "p", "input": "/compact", "submit": true})).unwrap();
+        assert_eq!(handoff(), None, "text with submit");
+        h.hook("p", "UserPromptSubmit", &json!({"session_id": PROMPTED}));
+        let last = hand_in();
+        h.hook("p", "Stop", &json!({"session_id": PROMPTED, "last_assistant_message": "Compacted"}));
+        assert_eq!(handoff(), Some(last), "the final report stands");
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// MCR-339: an inbox notice as a task. Its message counts as not told,
     /// and the session stays `waiting`, so no task goes into the prompt behind it
     #[cfg(unix)]
@@ -29726,6 +29777,11 @@ Esc to cancel";
             p(30, 10, 5, "/bin/zsh -lc sleep 240"),
             p(40, 1, 9, "/bin/zsh -c other session"),
         ];
+        // MCR-664: the other shells of a Unix system, by path or name. One
+        // that runs no command, as a login shell, is not listed as one
+        let others = ["/bin/ksh -c sleep 1", "/bin/tcsh -c sleep 2", "csh -fc sleep 3", "-ksh", "-tcsh", "-csh", "/bin/ksh"];
+        let others: Vec<Process> = std::iter::once(p(10, 1, 3000, "claude")).chain((50..).zip(others).map(|(pid, command)| p(pid, 10, 100 - pid as u64, command))).collect();
+        assert_eq!(shells(&others, 10, 1_000_000).iter().map(|s| s.command.as_str()).collect::<Vec<_>>(), ["sleep 1", "sleep 2", "sleep 3"]);
         let found = shells(&table, 10, 1_000_000);
         // Oldest first; named by what runs inside, never by the MCP servers or the bridge
         assert_eq!(found.iter().map(|s| (s.pid, s.command.as_str(), s.started)).collect::<Vec<_>>(), [(20, "cargo test -p kafka --lib control", 869_000), (30, "sleep 240", 995_000)]);

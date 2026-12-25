@@ -1011,6 +1011,12 @@ pub trait Adapter: Sync {
     fn subagents(&self, _home: &Path, _transcript: Option<&str>, _conversation: Option<&str>, _since: u64) -> Vec<Subagent> {
         Vec::new()
     }
+    /// Whether the harness may end a Unit's idle member of this agent by itself
+    /// after its last report (MCR-651): only where `subagents` is known to name
+    /// every subagent still at work, since nothing else shows one
+    fn unit_cleanup(&self) -> bool {
+        false
+    }
     /// Why the agent would not read one of a profile's deny rules as
     /// written, if it would not: `profiles::check` refuses such a profile,
     /// a lowered one too, so no rule is passed in another shape (MCR-407
@@ -1641,6 +1647,9 @@ impl Adapter for Claude {
     }
     fn subagents(&self, home: &Path, transcript: Option<&str>, _conversation: Option<&str>, since: u64) -> Vec<Subagent> {
         transcript.map(|t| crate::harness::subagents(home, t, since)).unwrap_or_default()
+    }
+    fn unit_cleanup(&self) -> bool {
+        true
     }
     fn profile_words(&self, p: &crate::profiles::AgentProfile) -> Result<Vec<String>, String> {
         Ok(self.profile_launch_words(p, p.permissions.mode.as_deref().unwrap_or("acceptEdits"), false, &[]))
