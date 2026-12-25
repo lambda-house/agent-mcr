@@ -5372,6 +5372,10 @@ fn read_store(bytes: &[u8]) -> Result<(Store, Vec<String>), String> {
         lost.push(format!("and {more} more"));
     }
     let mut store = serde_json::from_value::<Store>(value).map_err(|e| parse_problem(&e))?;
+    // What an earlier build took without a look (MCR-445): the wait stays, its reference goes
+    for wait in store.waits.values_mut().filter(|w| crate::secret_shape::looks_secret(&w.reference)) {
+        wait.reference.clear();
+    }
     let Store { sessions, numbers: store_numbers, run, .. } = &mut store;
     for (id, n) in numbered {
         if let Some(t) = sessions.get_mut(&id) {
@@ -11394,7 +11398,12 @@ impl Harness {
                     return Err("on is required: what you wait for".into());
                 }
                 let hours = args["expect_hours"].as_f64().filter(|h| *h >= MIN_WAIT_HOURS - 1e-9 && *h <= 336.0).ok_or("expect_hours is required: when you expect it to be over, in hours, from 0.084 (five minutes; a shorter wait needs no record) to 336")?;
-                let reference: String = args["ref"].as_str().unwrap_or("").trim().chars().filter(|c| !c.is_control()).take(200).collect();
+                let reference: String = args["ref"].as_str().unwrap_or("").trim().chars().filter(|c| !c.is_control()).collect();
+                // The whole of it, before the cut: it would be kept in the state file and shown (MCR-445)
+                if crate::secret_shape::looks_secret(&reference) {
+                    return Err("ref looks like it holds a credential: name a pull request, run id, ticket or session id".into());
+                }
+                let reference: String = reference.chars().take(200).collect();
                 let wait = self.update(|s| {
                     if s.waits.values().filter(|w| w.session == me && w.created >= now_ms().saturating_sub(600_000)).count() >= MAX_WAITS_REGISTERED {
                         return Err(format!("Refused: this session registered {MAX_WAITS_REGISTERED} waits in ten minutes. One wait per thing you wait for."));
@@ -21161,6 +21170,37 @@ mod tests {
         // The operator's mark is unchanged
         assert_eq!(store.sessions["ex"].attention.as_ref().and_then(|a| a.report.as_deref()), Some("done"));
         drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-445: a wait's `ref` is kept in the state file and shown on every read
+    #[test]
+    fn a_waits_ref_holds_no_credential_and_a_stored_one_goes_on_load() {
+        // Put together at run time so that no scanner takes this file for a leak
+        let secret = ["gh", "p_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"].concat();
+        let dir = std::env::temp_dir().join(format!("mcr-harness-{}", runner::random_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let harness = Harness::open(&dir);
+        harness.update(|s| s.sessions.insert("ex".into(), Tracked { name: "Worker".into(), ..Tracked::default() }));
+        let ask = |reference: &str| harness.agent_tool("ex", "wait_register", &json!({"kind": "pipeline", "on": "CI", "ref": reference, "expect_hours": 1}));
+        // Also past the cut to 200 characters, and broken by a control character that is taken out
+        for reference in [format!("run with {secret}"), format!("{}{secret}", "x ".repeat(95)), format!("{}\n{}", &secret[..10], &secret[10..])] {
+            let e = ask(&reference).unwrap_err();
+            assert!(e.starts_with("ref ") && !e.contains("AbCdEf"), "{e}");
+        }
+        assert!(lock(&harness.store).waits.is_empty());
+        for fine in ["https://github.com/lambda-house/agent-mcr/pull/96", "run 19350123456", "MCR-445", "mcr:0123456789ab"] {
+            assert_eq!(ask(fine).unwrap()["ref"], fine);
+        }
+
+        let stored = serde_json::to_vec(&json!({"waits": {
+            "w1": {"id": "w1", "session": "ex", "kind": "pipeline", "on": "CI", "reference": format!("run with {secret}"), "created": 1, "expectBy": 2},
+            "w2": {"id": "w2", "session": "ex", "kind": "pipeline", "on": "CI", "reference": "run 99", "created": 1, "expectBy": 2}
+        }})).unwrap();
+        let (store, lost) = read_store(&stored).unwrap();
+        assert!(lost.is_empty(), "{lost:?}");
+        assert_eq!((store.waits["w1"].on.as_str(), store.waits["w1"].reference.as_str(), store.waits["w2"].reference.as_str()), ("CI", "", "run 99"));
+        assert!(!String::from_utf8(serde_json::to_vec(&store).unwrap()).unwrap().contains(&secret));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

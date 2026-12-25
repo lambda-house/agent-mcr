@@ -1254,7 +1254,7 @@ fn parse<T: serde::de::DeserializeOwned>(path: &str, mut value: Value, shape: fn
         Value::Array(all) => all.iter().enumerate().try_for_each(|(i, entry)| shape(&format!("{path}[{i}]"), entry))?,
         one => shape(path, one)?,
     }
-    serde_json::from_value(value).map_err(|e| format!("Refused: {path} does not fit the schema: {e}"))
+    T::deserialize(&value).map_err(|_| format!("Refused: {}", crate::secret_shape::misfit::<T>(path, &value)))
 }
 
 /// The service's stamps on a part that is about to replace `old`: an entry
@@ -1358,7 +1358,7 @@ impl Cockpit {
             // Not through `parse`: `by` is a field here, and a stamp everywhere else
             Some(given) => {
                 given.as_array().into_iter().flatten().enumerate().try_for_each(|(i, entry)| known_order(&format!("order[{i}]"), entry))?;
-                Some(serde_json::from_value(given.clone()).map_err(|e| format!("Refused: order does not fit the schema: {e}"))?)
+                Some(Vec::<TrackRef>::deserialize(given).map_err(|_| format!("Refused: {}", crate::secret_shape::misfit::<Vec<TrackRef>>("order", given)))?)
             }
         };
         if let Some(order) = &order {
@@ -3221,6 +3221,27 @@ mod tests {
             }
             let e = Cockpit::default().declare(&SUP, &facts(), &need(json!({})), &format!("Use {secret}?"), NOW).unwrap_err();
             assert!(e.contains("credential") && !e.contains(&secret), "{e}");
+            // In a field of another type, where the parser meets it first (MCR-445)
+            for (field, value) in [("refs", json!(secret)), ("exact", json!(secret)), ("options", json!([{ "id": "a", "recommended": secret }])), ("where", json!(secret)), ("checkBy", json!(secret))] {
+                let mut more = json!({});
+                more[field] = value;
+                let e = Cockpit::default().declare(&SUP, &facts(), &need(more), "Which one?", NOW).unwrap_err();
+                assert!(e.contains(&format!("need.{field}")) && !e.contains(&secret), "{field}: {e}");
+            }
+            for (args, place) in [
+                (json!({ "tracks": secret }), "tracks "),
+                (json!({ "tracks": [{ "id": "t1", "items": [{ "id": "i1", "waitsOn": secret }] }] }), "tracks[0].items[0].waitsOn "),
+                (json!({ "actions": [{ "id": "a1", "blocks": secret }] }), "actions[0].blocks "),
+                (json!({ "order": secret }), "order "),
+                (json!({ "order": [{ "by": "supervisor", "id": [secret] }] }), "order[0].id "),
+            ] {
+                let e = Cockpit::default().publish(&SUP, &facts(), &args, NOW).unwrap_err();
+                assert!(e.starts_with(&format!("Refused: {place}")) && !e.contains(&secret), "{e}");
+            }
+            for what in ["track", "action"] {
+                let e = published().patch(&SUP, &facts(), &json!({ what: { "id": "n9", "title": [secret] } }), NOW).unwrap_err();
+                assert!(e.contains(&format!("{what}.title ")) && !e.contains(&secret), "{e}");
+            }
             // The same for what cockpit_publish takes, and again at the click (`placeable`)
             assert!(with_action(action("live_check", json!({ "detail": format!("run with {secret}") }))).unwrap_err().contains("credential"));
             assert!(placeable(&format!("use {secret}")).unwrap_err().contains("credential"), "{secret}");
