@@ -140,8 +140,8 @@ fn writes_everywhere(files: &Value) -> Option<bool> {
             ("special", "root") => e["access"] != "read",
             ("special", "minimal" | "unknown") => false,
             ("special", "inherited_metadata") | ("glob_pattern", _) => true,
-            // Unless another entry lets the same place be written: that one goes first
-            ("special", "project_roots" | "current_working_directory" | "tmpdir" | "slash_tmp") | ("path", _) => !entries.iter().filter(writable).any(|w| w["path"] == e["path"]),
+            // Unless another entry lets the same place be written: that one goes before `read`, never before a denial
+            ("special", "project_roots" | "current_working_directory" | "tmpdir" | "slash_tmp") | ("path", _) => e["access"] != "read" || !entries.iter().filter(writable).any(|w| w["path"] == e["path"]),
             _ => return None,
         };
     }
@@ -193,16 +193,19 @@ pub struct ModeSeen {
 
 impl ModeSeen {
     /// What a lead is told with a result when the agent said it was
-    /// unrestricted, and when its mode isn't known: `named` says that the
+    /// unrestricted, and when the mode it worked in isn't known: a stale one
+    /// is only its last report, and with none at all `named` says that the
     /// harness reads this agent's mode and so misses it. Empty otherwise. The
     /// harness's own words and a fixed name, so it goes before the agent's
     /// text. The result still counts.
     pub fn note(seen: Option<&Self>, named: bool) -> String {
+        let not_known = ". The mode it worked in is not known, so it may have been unrestricted";
         match seen.map(|s| (s, s.mode.unrestricted())) {
             Some((s, Some(true))) => s.unrestricted_note(),
+            Some((s, Some(false))) if s.stale => format!("{not_known} (it last reported {})", s.mode.text()),
             Some((_, Some(false))) => String::new(),
             None if !named => String::new(),
-            _ => ". The mode it worked in is not known, so it may have been unrestricted".into(),
+            _ => not_known.into(),
         }
     }
 
@@ -334,6 +337,15 @@ mod tests {
         for more in [entry("read", at("/w/.git")), entry("deny", at("/secret")), entry("none", special("root")), entry("read", special("tmpdir")), entry("deny", json!({"type": "glob_pattern", "pattern": "**/.env"})), entry("read", special("inherited_metadata"))] {
             assert_eq!(open(std::slice::from_ref(&more), "enabled"), "managed sandbox", "{more}");
         }
+        // A denial stands beside a `write` for the same place, in either order
+        for access in ["deny", "none"] {
+            for place in [at("/w"), special("tmpdir")] {
+                let (no, yes) = (entry(access, place.clone()), entry("write", place));
+                for more in [[no.clone(), yes.clone()], [yes, no]] {
+                    assert_eq!(open(&more, "enabled"), "managed sandbox", "{more:?}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -370,6 +382,11 @@ mod tests {
         for note in [ModeSeen::note(None, false), ModeSeen::note(Some(&seen(Mode::Permission("plan"))), true)] {
             assert_eq!(note, "");
         }
+        // An old report says nothing of the mode the result was made in
+        let old = |mode| ModeSeen::note(Some(&ModeSeen { stale: true, ..seen(mode) }), true);
+        assert_eq!(old(Mode::Permission("auto")), ". The mode it worked in is not known, so it may have been unrestricted (it last reported auto)");
+        assert_eq!(old(lost), ". The mode it worked in is not known, so it may have been unrestricted");
+        assert!(old(Mode::Permission("bypassPermissions")).contains("unrestricted when it last reported its mode (bypassPermissions)"));
     }
 
     #[test]

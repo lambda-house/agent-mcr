@@ -13396,7 +13396,9 @@ impl Harness {
 
     /// What its lead is told of that mode, before the agent's own text
     fn mode_note(&self, id: &str, seen: Option<&ModeSeen>) -> String {
-        ModeSeen::note(seen, lock(&self.store).sessions.get(id).is_some_and(Tracked::policy_in_transcript))
+        // Claude Code names its mode with its first prompt, but in another conversation that hook isn't its own
+        let named = |t: &Tracked| t.policy_in_transcript() || (t.foreign.is_some() && adapter(&t.profile).expresses().plan_first);
+        ModeSeen::note(seen, lock(&self.store).sessions.get(id).is_some_and(named))
     }
 
     /// The context figures of these sessions (MCR-149), null for a session
@@ -32620,6 +32622,15 @@ Esc to cancel";
         let held = report("done", "APPROVE 1");
         assert_eq!((&kept(&held)["mode"], &kept(&held)["unrestricted"], &kept(&held)["stale"]), (&json!("auto"), &json!(false), &json!(false)));
         assert_eq!(told(&held), "Your executor reports a piece of work done:\nAPPROVE 1");
+        // Another conversation in its terminal, whose hooks are not its own: `auto` is not the mode it works in
+        let elsewhere = |on: bool| h.update(|s| s.sessions.get_mut("p").unwrap().foreign = on.then(|| "other".into()));
+        elsewhere(true);
+        let other = report("done", "APPROVE in another conversation");
+        assert_eq!((&kept(&other)["mode"], &kept(&other)["stale"]), (&json!("auto"), &json!(true)));
+        assert_eq!(told(&other), "Your executor reports a piece of work done. The mode it worked in is not known, so it may have been unrestricted (it last reported auto):\nAPPROVE in another conversation");
+        h.update(|s| s.sessions.get_mut("p").unwrap().mode_now = None);
+        assert_eq!(told(&report("done", "APPROVE with none")), "Your executor reports a piece of work done. The mode it worked in is not known, so it may have been unrestricted:\nAPPROVE with none");
+        elsewhere(false);
         mode("bypassPermissions");
         let free = report("done", "APPROVE 2");
         // What it does later changes nothing of what was recorded
