@@ -9188,6 +9188,10 @@ impl Harness {
                     if own {
                         claimed = t.claimed.take();
                         t.turn_heard = false;
+                    } else {
+                        // A Unit member given more work is not closed on its last
+                        // report (MCR-649): before the Enter, so that no later report is taken for it
+                        t.unit_handoff = None;
                     }
                     Ok(awaits.filter(|what| arm(t, what, now)).map(|what| (what, now)))
                 })?;
@@ -9318,6 +9322,14 @@ impl Harness {
         };
         if let Some(why) = refused {
             return Err(why.into());
+        }
+        // As in `submit_as` (MCR-649): this input submits what stands there
+        if input.contains('\r') || encoded_enter(input) {
+            self.update(|s| {
+                if let Some(t) = s.sessions.get_mut(session) {
+                    t.unit_handoff = None;
+                }
+            });
         }
         self.type_into(session, input, keys)?;
         if let Some(text) = stands {
@@ -25931,6 +25943,38 @@ Esc to cancel";
         h.hook("p", "UserPromptSubmit", &json!({"session_id": PROMPTED}));
         h.hook("p", "Stop", &json!({"session_id": PROMPTED, "last_assistant_message": "Compacted"}));
         assert_eq!((typed_lines(&h, "p"), only_task(&h).0), (vec!["/compact".into()], "working".into()));
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-649: what `terminal_write` submits into a Unit member ends its
+    /// handoff at once, before any hook. Text without its Enter, and a write
+    /// that is refused, leave it; the report of the turn that follows stands
+    #[cfg(unix)]
+    #[test]
+    fn a_terminal_write_that_submits_ends_the_units_handoff() {
+        let (dir, runner, h) = prompted_rig("claude");
+        h.update(|s| s.sessions.get_mut("p").unwrap().unit_run = Some("a".repeat(32)));
+        let handoff = || lock(&h.store).sessions["p"].unit_handoff.clone();
+        let hand_in = || h.update(|s| s.report("p", "done", "handoff").unwrap().id);
+        let write = |args: Value| h.tool("terminal_write", &args);
+        let first = hand_in();
+        h.update(|s| s.sessions.get_mut("p").unwrap().draft = true);
+        assert!(write(json!({"session": "p", "input": "/compact", "submit": true})).is_err());
+        h.update(|s| s.sessions.get_mut("p").unwrap().draft = false);
+        assert_eq!(handoff(), Some(first.clone()));
+        write(json!({"session": "p", "input": "one more"})).unwrap();
+        assert_eq!(handoff(), Some(first), "nothing is submitted yet");
+        write(json!({"session": "p", "input": "\r"})).unwrap();
+        assert_eq!(handoff(), None, "a raw Enter");
+        hand_in();
+        write(json!({"session": "p", "input": "/compact", "submit": true})).unwrap();
+        assert_eq!(handoff(), None, "text with submit");
+        h.hook("p", "UserPromptSubmit", &json!({"session_id": PROMPTED}));
+        let last = hand_in();
+        h.hook("p", "Stop", &json!({"session_id": PROMPTED, "last_assistant_message": "Compacted"}));
+        assert_eq!(handoff(), Some(last), "the final report stands");
         drop(h);
         drop(runner);
         let _ = std::fs::remove_dir_all(&dir);
