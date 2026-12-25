@@ -7053,6 +7053,15 @@ fn waits_its_turn(req: &Value) -> bool {
     launch_gate::launch_of(Channel::Control, req) || matches!(req["op"].as_str(), Some("bind" | "review_grant" | "review_withdraw" | "forget_ended"))
 }
 
+/// Whether the control request `req` starts a session, so one whose answer
+/// is late may still start it. `launch_of` is wider: it holds every request
+/// of a unit's, also those that only read or write its record
+fn starts_a_session(req: &Value) -> bool {
+    launch_gate::launch_of(Channel::Control, req)
+        && (req["op"] != "unit_runtime"
+            || !matches!(req["request"]["action"].as_str(), Some("status" | "optIn" | "approve" | "revoke" | "recover" | "reconcile" | "closeMissing")))
+}
+
 /// One control request to the service at `path`. A launch is admitted by
 /// the `hello` of the very connection it is then written to, so no other
 /// service decides for it (MCR-407 review round 4, P1-1); an answer that
@@ -7065,15 +7074,15 @@ fn call_through(path: &Path, req: Value) -> Result<Value, String> {
 /// its turn. The `hello` before a launch waits for no lock: it gets `wait`
 fn call_within(path: &Path, req: Value, wait: Duration, turn: Duration) -> Result<Value, String> {
     let mut client = Client::connect_to("Harness service", path, wait)?;
-    let launch = launch_gate::launch_of(Channel::Control, &req);
-    if launch {
+    let starts = starts_a_session(&req);
+    if launch_gate::launch_of(Channel::Control, &req) {
         let ladder = client.call(json!({"op": "hello"})).is_ok_and(|hello| launch_gate::ladder_of(&hello));
         launch_gate::admit(Channel::Control, &req, ladder)?;
     }
     if waits_its_turn(&req) {
         client.wait_for_answer(turn);
     }
-    client.call(req).map_err(|e| match launch && e.ends_with(ipc::LATE) {
+    client.call(req).map_err(|e| match starts && e.ends_with(ipc::LATE) {
         // The service goes on with it: a second try would start a second session
         true => format!("{e}. The session may still start: look for it in the list before you try again"),
         false => e,
@@ -8216,7 +8225,7 @@ impl Harness {
                 std::thread::sleep(Duration::from_millis(150));
             }
         };
-        // Leave room in the ten-second control timeout for trust preparation.
+        // Bounded: the launches behind this one wait for it (`LAUNCH_WAIT`)
         if !ended(Duration::from_secs(5)) {
             signal("KILL")?;
             if !ended(Duration::from_secs(2)) {
@@ -28502,16 +28511,20 @@ Esc to cancel";
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("h.sock");
         let listener = Listener::bind(&path).unwrap();
-        const SHORT: Duration = Duration::from_millis(300);
-        // Answers a `hello` at once and anything else after three times
-        // `SHORT`, each connection on its own, as the service does
+        const SHORT: Duration = Duration::from_secs(2);
+        // Answers a `hello` at once, a request marked `never` not at all,
+        // and any other after more than `SHORT`; each connection on its own,
+        // as the service does. No answer races a limit, whatever the load
         let answer = |stream: Stream| {
             let mut writer = stream.try_clone().unwrap();
             for line in BufReader::new(stream).lines() {
                 let Ok(line) = line else { break };
                 let v: Value = serde_json::from_str(&line).unwrap();
+                if v["never"] == true {
+                    continue;
+                }
                 if v["op"] != "hello" {
-                    std::thread::sleep(SHORT * 3);
+                    std::thread::sleep(SHORT + SHORT / 2);
                 }
                 if ipc::write_line(&mut writer, &json!({"ladder": crate::agents::envelope::LADDER, "did": v["op"]})).is_err() {
                     break;
@@ -28519,16 +28532,33 @@ Esc to cancel";
             }
         };
         let service = std::thread::spawn(move || {
-            let each: Vec<_> = (0..4).map(|_| listener.accept().unwrap().0).map(|stream| std::thread::spawn(move || answer(stream))).collect();
+            let each: Vec<_> = (0..6).map(|_| listener.accept().unwrap().0).map(|stream| std::thread::spawn(move || answer(stream))).collect();
             each.into_iter().for_each(|one| one.join().unwrap());
         });
-        let create = json!({"op": "create", "profile": "shell", "cwd": "/w"});
-        let long = Duration::from_secs(30);
-        assert_eq!(call_within(&path, create.clone(), SHORT, long).unwrap()["did"], "create");
-        assert_eq!(call_within(&path, json!({"op": "forget_ended", "id": "s"}), SHORT, long).unwrap()["did"], "forget_ended");
-        assert_eq!(call_within(&path, json!({"op": "sessions"}), SHORT, long).unwrap_err(), "Harness service: no answer in time");
-        let late = call_within(&path, create, SHORT, SHORT).unwrap_err();
-        assert!(late.starts_with("Harness service: no answer in time. The session may still start"), "{late}");
+        let long = Duration::from_secs(60);
+        let unit = |action: &str| json!({"op": "unit_runtime", "request": {"action": action}, "never": true});
+        // All at once, so the test takes little longer than one of them
+        std::thread::scope(|calls| {
+            let ask = |req: Value, turn: Duration| {
+                let path = &path;
+                calls.spawn(move || call_within(path, req, SHORT, turn))
+            };
+            let create = ask(json!({"op": "create", "profile": "shell", "cwd": "/w"}), long);
+            let forget = ask(json!({"op": "forget_ended", "id": "s"}), long);
+            let list = ask(json!({"op": "sessions", "never": true}), long);
+            let late = ask(json!({"op": "create", "profile": "shell", "cwd": "/w", "never": true}), SHORT);
+            let (start, status) = (ask(unit("start"), SHORT), ask(unit("status"), SHORT));
+            assert_eq!(create.join().unwrap().unwrap()["did"], "create");
+            assert_eq!(forget.join().unwrap().unwrap()["did"], "forget_ended");
+            // Only a request that starts a session says that one may still start
+            for plain in [list, status] {
+                assert_eq!(plain.join().unwrap().unwrap_err(), "Harness service: no answer in time");
+            }
+            for launch in [late, start] {
+                let late = launch.join().unwrap().unwrap_err();
+                assert!(late.starts_with("Harness service: no answer in time. The session may still start"), "{late}");
+            }
+        });
         service.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }

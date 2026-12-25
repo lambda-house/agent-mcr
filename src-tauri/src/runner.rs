@@ -1285,10 +1285,12 @@ impl Client {
         Ok(Self { reader: BufReader::new(stream.try_clone().map_err(|e| e.to_string())?), writer: stream, who })
     }
 
-    /// The next answers may take `wait`. A connection whose other end went
-    /// refuses the setting on macOS; the call that follows says so
+    /// The next answers may take `wait`. Set on the half that reads: Windows
+    /// keeps the limit per handle, and the writer's changes nothing there. A
+    /// connection whose other end went refuses the setting on macOS; the call
+    /// that follows says so
     pub fn wait_for_answer(&mut self, wait: Duration) {
-        let _ = self.writer.set_read_timeout(Some(wait));
+        let _ = self.reader.get_ref().set_read_timeout(Some(wait));
     }
 
     pub fn call(&mut self, req: Value) -> Result<Value, String> {
