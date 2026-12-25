@@ -60,12 +60,12 @@ fn a_hand_in_gives_evidence_for_each_acceptance_criterion() {
         ("supervise", &[
             "List the acceptance criteria in the assignment as numbered lines.",
             "Send the numbered criteria and the hand-in with them.",
-            "Check that the pull request text says what to look at, what was verified and what was not verified.",
+            "Use the pull request text the engineer hands in. Check that it says what to look at, what was verified and what was not verified.",
         ][..]),
         ("implement", &[
             "Hand in one line per acceptance criterion, under its number: where it is met (file or behaviour), the test or command that shows it, and the result.",
             "List a criterion with no evidence as not verified.",
-            "Give the pull request text three parts: what to look at, what was verified and what was not verified.",
+            "Hand in the pull request text for the supervisor to use, in three parts: what to look at, what was verified and what was not verified.",
         ]),
         ("verify", &[
             "Check the evidence in the hand-in for each acceptance criterion, and name every criterion you could not confirm.",

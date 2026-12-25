@@ -66,8 +66,8 @@ spec:
         plan a handoff for remaining engineering work at a safe checkpoint.
         Preserve the head, evidence, open questions and next action.
         Route every change through a pull request.
-        Check that the pull request text says what to look at, what was
-        verified and what was not verified.
+        Use the pull request text the engineer hands in. Check that it says what
+        to look at, what was verified and what was not verified.
         For documentation alone, batch edits into one branch review.
         Collect slow check results before requesting independent review.
         Ask the harness for one fresh validator session per new PR head.
@@ -98,9 +98,9 @@ spec:
       text: |
         Build and test the exact commit you will push.
         When both pass, push the assigned branch and open or update its pull request.
-        Give the pull request text three parts: what to look at, what was
-        verified and what was not verified.
         Tell the supervisor which commit is ready for review.
+        Hand in the pull request text for the supervisor to use, in three parts:
+        what to look at, what was verified and what was not verified.
         Hand in one line per acceptance criterion, under its number: where it
         is met (file or behaviour), the test or command that shows it, and the
         result. List a criterion with no evidence as not verified.

@@ -3137,6 +3137,27 @@ mod tests {
         let next = unit(&lead, json!({"action":"engineer"})).unwrap()["started"].as_str().unwrap().to_owned();
         assert!(next != engineer && here(&next));
         assert_eq!(lock(&spawned).len(), 7);
+        // MCR-745: a changed charter ends the tool for the members already running, with no approval to give it back.
+        // The engineer left from before it can record nothing, and still holds the folder's only place
+        let mut file = crate::roles::read(&dir).roles.unwrap();
+        file.roles["lead"].permissions.deny.push("WebFetch".into());
+        std::fs::write(dir.join("roles.yaml"), crate::roles::render(&file).unwrap()).unwrap();
+        for (who, args) in [(&lead, json!({"action":"status"})), (&lead, json!({"action":"engineer"})), (&next, json!({"action":"ready"}))] {
+            assert!(unit(who, args).unwrap_err().contains("Stop and ask the operator"));
+        }
+        h.runner(json!({"op":"signal","id":lead,"signal":"HUP"})).unwrap();
+        for key in ["runId", "target", "digest"] {
+            req.as_object_mut().unwrap().remove(key);
+        }
+        req["action"] = json!("status");
+        req["digest"] = call(&req).unwrap()["digest"].clone();
+        (req["action"], req["runId"], req["target"]) = (json!("replaceLead"), row(&lead)["runId"].clone(), json!(lead));
+        let heir = call(&req).unwrap()["started"]["session"].as_str().unwrap().to_owned();
+        assert!(unit(&heir, json!({"action":"engineer"})).unwrap_err().contains("one engineer works at a time"));
+        assert!(unit(&next, json!({"action":"ready"})).unwrap_err().contains("Stop and ask the operator"));
+        h.runner(json!({"op":"signal","id":next,"signal":"HUP"})).unwrap();
+        let fresh = unit(&heir, json!({"action":"engineer"})).unwrap()["started"].as_str().unwrap().to_owned();
+        unit(&fresh, json!({"action":"ready"})).unwrap();
         // The same folder's runs from a branch, if it ever has one, are another base's
         assert_eq!(h.control(&json!({"op":"unit_context","repository":folder})).unwrap()["contexts"][0]["base"], "");
         super::super::tests::stop_test_runner(&dir, server);
