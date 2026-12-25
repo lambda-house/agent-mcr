@@ -101,7 +101,7 @@ After a change of build macOS may ask whether Agent MCR may use a Keychain item,
 
 **Accepted limit:** Credential Manager and the Secret Service keep no rule per program. Any program of the person, agents included, can read the items (on Linux while the keyring is unlocked). The dialogs say so (`STORE_NOTE`).
 
-**Known limit:** a session that starts while the store can't be read has no memory tools, and gets none after the unlock until `mcr-memory` is reconnected there (`/mcp`) or the session is restarted. The bridge answers frames and pushes none, so it announces no new list; `Fail::at_start` tells the agent (MCR-203).
+**Known limit:** a session that starts while the store can't be read has no memory tools until `mcr-memory` is reconnected there (`/mcp`) or it is restarted: the bridge pushes nothing, so it announces no new list (MCR-203).
 
 ## Tests
 
