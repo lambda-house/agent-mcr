@@ -1,6 +1,6 @@
 # Fewer permission prompts, same guarantees
 
-**Status:** accepted; the operator decided its three points on 24 Dec 2026 ([Decisions](#decisions-for-the-owner)). Built so far: the operator is told of a blocked input box behind an open report ([#209](https://github.com/lambda-house/agent-mcr/pull/209), [section 10](#10-a-blocked-input-box-is-always-told)), step A ([MCR-700](https://teob.atlassian.net/browse/MCR-700): the guides and the sender's answer for a blocked input box), step B ([MCR-702](https://teob.atlassian.net/browse/MCR-702): **Can be ended**, the `done` hint, the path warning, the [prompt ledger](#7-a-prompt-ledger), the [mode a session is in now](#2-show-the-mode-a-session-is-in-now) and [one need, one item](#6-one-need-one-item)), and Claude Code's folder trust under a root. Step E is stopped ([section 3](#3-validators-below-a-delivering-lead-keep-asking)). The rest is in [the steps](#order-and-acceptance).
+**Status:** accepted; the operator decided its three points on 24 Dec 2026 ([Decisions](#decisions-for-the-owner)). Built so far: the operator is told of a blocked input box behind an open report ([#209](https://github.com/lambda-house/agent-mcr/pull/209), [section 10](#10-a-blocked-input-box-is-always-told)), step A ([MCR-700](https://teob.atlassian.net/browse/MCR-700): the guides and the sender's answer for a blocked input box), step B ([MCR-702](https://teob.atlassian.net/browse/MCR-702): **Can be ended**, the `done` hint, the path warning, the [prompt ledger](#7-a-prompt-ledger), the [mode a session is in now](#2-show-the-mode-a-session-is-in-now) and [one need, one item](#6-one-need-one-item)), the first part of step C ([MCR-703](https://teob.atlassian.net/browse/MCR-703): [`willAsk`](#1-preflight-what-a-launch-will-ask) and the first item of the [Supervisor guide](#8-supervisor-guide-before-starting-a-round)), and Claude Code's folder trust under a root. Step E is stopped ([section 3](#3-validators-below-a-delivering-lead-keep-asking)). The rest is in [the steps](#order-and-acceptance).
 
 **In short:** most prompts in a supervised round come from how sessions are launched, not from risky work. In the round measured, most Codex validators ended up without a sandbox, so the prompts did not make it safer. Launch sessions so that routine work doesn't ask, show the mode a session is really in, and send the operator only what is theirs to decide. The same round also showed executors left open after their work, and leads that were blocked without anyone being told; both are covered here.
 
@@ -56,26 +56,44 @@ At the end of the day, 17 of the 20 executors were still open. Fifteen of them h
 
 - D6 stands: the harness, a Supervisor and a peer answer no prompt.
 - No profile gets the Auto rung, `never` or `danger-full-access`. Only a root promotes.
-- No agent changes `auto-mode.json`. Today only the operator edits it; from step C the app may write it on their click ([decision 3](#decisions-for-the-owner)).
+- No agent changes `auto-mode.json`. Today only the operator edits it; from part 2 of step C the app may write it on their click ([decision 3](#decisions-for-the-owner)).
 - Implementers on Codex keep asking the operator.
 - Nothing here puts new command text, paths or plans into a store, report or log.
 - `modeNow` and its badge speak only of the session's own conversation. An unrestricted mode in another one opened in its terminal gets no badge.
 
 ## Design
 
-### 1. Preflight: one question before the round
+### 1. Preflight: what a launch will ask
 
-`session_create`, `executor_create` and the start menu answer with `willAsk`, a list of fixed codes, before anything is typed:
+**Part 1, built.** `session_create`, `executor_create` and `session_restart` answer with `willAsk`, a list of fixed codes:
 
 | Code | Meaning |
 |---|---|
-| `no_root` | The folder is below no auto-mode root |
-| `trust` | The agent will ask to trust this folder |
-| `operator_reviews` | Codex approvals go to the operator, with the reason |
-| `sandbox_plain` | The socket and cache profile was refused, with its fixed message |
-| `mcp_auth` | A server in the profile's `mcp` list is not signed in, where the agent can say so |
+| `no_root` | The launch had no auto-mode root, and one would have changed it |
+| `trust` | The folder's trust could not be recorded for Claude Code, so it may ask |
+| `operator_reviews` | Codex's approvals go to the operator, and a root for this folder alone doesn't change that |
+| `sandbox_plain` | The check refused the socket and cache profile, so Codex has its plain sandbox. Never given on Linux and Windows, where it always has that |
 
-The first `no_root` launch of a Supervisor raises one attention item: "Sessions in this folder will ask for each command. Add it as a root? Claude Code sessions below it then start in auto mode with their folders trusted, and Codex's own reviewer answers for eligible sessions. On macOS, Codex sessions may also use Unix sockets in one folder, listen on network ports if the firewall is on when they start, and write to the shared build caches." Its button opens a new setting. The operator confirms there in a native dialog and the app writes the file (decision 3). No agent tool can.
+- **It comes with the launch, not before it.** The codes are what the launch decided or read; nothing more is run or asked for them. Outside Windows, a task given with the launch is on the command line by then. So a round starts its sessions without a task first ([section 8](#8-supervisor-guide-before-starting-a-round)). No tool answers for a folder without a launch: an agent could use one to look for a folder that asks less.
+- **Codes only.** The reason, a path or the root is never in the list. `effectiveMode` keeps its fixed words.
+- **An empty list means that nothing known will ask, except when `effectiveMode` says that the auto-mode roots were not used.** Codex's approvals then go to the operator all the same. It isn't a promise. No list, as from an older service, means unknown.
+- `no_root` is left out where a root changes nothing: the root Supervisor, unit members, plan and read-only profiles, and agents without root support. If only the root is missing for Codex's own review, the list has `no_root` and not `operator_reviews`.
+- `no_root` is also left out for Codex when `auto-mode.json` can't be used: the file needs a repair, not another root. `effectiveMode` gives the reason. (Claude Code isn't started then.)
+- **`operator_reviews` below a session without a root.** A Codex executor may have automatic review only if the session above it can pass it on, and one without a root can't. There a root for the upper session can help: it is added, that session is started again, and it starts a new executor. It doesn't help an implementer or a read-only Codex profile: they always ask the operator, whatever root there is.
+- `trust` is known in one case: the harness tried to record it under a root and failed. It is left out, though the agent may ask, for Claude Code without a root or on an inference endpoint, for Codex (it decides itself whether it trusts a folder) and for every other agent.
+- **`mcp_auth` is left out.** No code knows whether an MCP server is signed in, and finding out would start servers or use the network.
+
+**The start menu** says the same in plain words, before the start. The app reads the operator's own files for it (`start_asks.rs`): it starts no process, writes nothing and doesn't ask the service, so no agent can reach it. It shows `no_root` as known. `operator_reviews` and `sandbox_plain` need Codex's check at a launch, so they are shown as "may", and `trust` not at all. A folder that doesn't answer in 2 seconds, an unreadable file and a start on a new branch show nothing.
+
+**Part 2, not built: add the root on the operator's click.** The first `no_root` launch of a Supervisor raises one attention item: "Sessions in this folder will ask for each command. Add it as a root? Claude Code sessions below it then start in auto mode with their folders trusted, and Codex's own reviewer answers for eligible sessions. On macOS, Codex sessions may also use Unix sockets in one folder, listen on network ports if the firewall is on when they start, and write to the shared build caches." Its button opens a new setting. The operator confirms there in a native dialog and the app writes the file (decision 3). No agent tool can.
+
+The security review of 25 Dec 2026 passed it with conditions: 4 to 20 of [comment 20876](https://teob.atlassian.net/browse/MCR-703?focusedCommentId=20876) bind this part. In short:
+
+- Only the app's main window can write, with no service op, MCP tool or CLI flag for it, and one dialog at a time. Enter typed ahead and Escape cancel.
+- The folder comes from a native picker that starts in the home folder with nothing filled in. The dialog shows the whole resolved path and every grant, and the folder is checked again after the click.
+- Folders that would cover too much or that others can write are refused. A file that can't be read is refused, never repaired.
+- The harness words the item itself, once per installation. The setting lists every root and can remove it.
+- The rule that only the operator edits the file changes in the same pull request. A system where the dialog, the folder checks or the write aren't shown to hold gets the list without the button.
 
 ### 2. Show the mode a session is in now
 
@@ -155,11 +173,11 @@ Built ([MCR-702](https://teob.atlassian.net/browse/MCR-702)). The harness record
 
 ### 8. Supervisor guide: before starting a round
 
-Items 2 to 5 are built (step A). Item 1 comes with `willAsk` (step C).
+Built: items 2 to 5 in step A, item 1 with `willAsk` in step C.
 
-1. Read `willAsk` for each profile and folder you plan to use.
-2. Put every operator step (root, sign-ins, trust) in **one** need, and wait for it.
-3. Start one lead and one validator. Start the rest when both have finished a turn without a prompt.
+1. Start one session per profile and folder you plan to use, without a task, and read `willAsk` in each answer. Never choose another folder, profile or agent to avoid prompts.
+2. Put every operator step (root, sign-ins, trust) in **one** need, and wait for it. A root counts from a session's next start, so start the `no_root` sessions again after one was added. When `effectiveMode` says that the roots were not used, the step is to repair `auto-mode.json`, also with an empty list.
+3. Give work to one lead and one validator first, and to the rest when both have finished a turn without a prompt.
 4. During the round, relay decisions only. Give each with its recommendation and what happens without an answer. A blocked input box is reported too when the sender's note says so ([section 10](#10-a-blocked-input-box-is-always-told)).
 5. After each round, compare open executors with open work, and ask each lead to end the ones it no longer needs.
 
@@ -209,7 +227,7 @@ Decided by the operator on 24 Dec 2026.
 |---|---|---|---|
 | A, built | Guides (5, 6, 8 without its first item, 9) and `blocked: "input_box"` in the sender's answer (10) | [MCR-700](https://teob.atlassian.net/browse/MCR-700) | None needed |
 | B, built | **Can be ended** and the `done` hint (9), the path warning (5), the prompt ledger (7), `modeNow` (2), `replaces` and the grouping (6) | [MCR-702](https://teob.atlassian.net/browse/MCR-702) | None needed |
-| C | `willAsk`, the root question (1) and the first item of guide 8 | [MCR-703](https://teob.atlassian.net/browse/MCR-703) | 3: yes, with the native dialog |
+| C, part 1 built | Part 1: `willAsk` (1) and the first item of guide 8. Part 2: the root question (1) | [MCR-703](https://teob.atlassian.net/browse/MCR-703) | 3: yes, with the native dialog |
 | D | Codex trust for a new repository (4) | [MCR-692](https://teob.atlassian.net/browse/MCR-692) | 2: not yet |
 | E, stopped | Validator review (3) | [MCR-704](https://teob.atlassian.net/browse/MCR-704) | 1: stopped after its security review failed. Back only if the ledger shows too many prompts left |
 
@@ -233,6 +251,7 @@ A comparable round under a root passes when:
 - The prompt ledger against live agents: its tests use the hooks, titles and screens as the harness reads them.
 - `modeNow` against live agents: its tests use hooks and transcript rows as the harness reads them. No row of Codex 0.180 was seen, nor one that allows writes to the whole disk through a `managed` profile: both forms come from its public source (`rust-v0.180.0`).
 - The groups of section 6 in a running app, with a screen reader: tests cover the headings and the lists' names.
-- Whether each agent can report a missing MCP sign-in without starting a turn.
+- Whether each agent can report a missing MCP sign-in without starting a turn. `willAsk` therefore has no code for it.
+- `willAsk` and the start menu's lines against live agents: tests cover them with stand-ins for Claude Code and Codex.
 - That the open `needs_human` report is what kept the two leads silent that day. Tests in #209 cover the case in the code; it was not tried in a running app.
 - Who switched the 18 sessions. Transcripts show the change of mode, not the hand; the operator at the terminal is assumed.

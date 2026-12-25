@@ -37,6 +37,7 @@ mod git;
 mod worktrees;
 mod session_tmp;
 mod auto_mode;
+mod start_asks;
 mod codex_review;
 mod codex_review_policy;
 #[cfg(target_os = "macos")]
@@ -1453,6 +1454,7 @@ fn main() {
             harness_commands::harness_background_allow,
             harness_commands::harness_agent_check,
             harness_commands::harness_agent_ready,
+            harness_commands::harness_start_asks,
             harness_commands::harness_notifications_ask,
             harness_commands::harness_background_stop,
             harness_commands::harness_runner_restart,
