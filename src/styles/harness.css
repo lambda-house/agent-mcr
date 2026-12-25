@@ -866,7 +866,7 @@ button.nl-open:hover .nl-session { text-decoration: underline; text-underline-of
 .tc-options select { max-width: 100%; font: inherit; }
 .tc-dialog .modal-actions { align-items: center; }
 .tc-keys { margin-right: auto; font-size: 11px; color: var(--text-muted); }
-/* The Documents tab's two groups: the session folder's documents, then the agents' own */
+/* The Memory pane's groups below the notes: the session folder's documents, then the agents' own */
 .hs-docs-group { padding: 6px 0 4px; container: hs-docs / inline-size; }
 .hs-stats .hs-docs-group section { padding: 0 0 4px; border-bottom: 0; }
 .hs-stats .hs-docs-group h4 { margin: 6px 0 2px; padding-left: 4px; }

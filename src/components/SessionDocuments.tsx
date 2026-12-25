@@ -1,5 +1,5 @@
 import { incident, useIncidentState, useVisibleIncident } from '../utils/incidents';
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, ArrowLeft, Bot, Brain, ChevronRight, RotateCw } from 'lucide-react';
 import { Button } from '@lambda-house/ui';
 import { enableAgents, refreshAgents, useAgents, type AgentEntry, type AgentKind } from '@lambda-house/agents';
@@ -282,9 +282,10 @@ function DocumentView({ entry, folder, listed, open, back }: {
   // The viewer keeps one `changes` host for as long as the same note is open: the reader counts
   // a new host as leaving the document and marks it read, so a host made anew at each store
   // update (a new `entry` or `listed`) marked an open note read over and over and lost its
-  // change marks. The links use the entry and list as they are when the copy is read.
+  // change marks. The links use the entry and list on screen when the copy is
+  // read, set once a render is kept (React may drop one) and before the reader's own effects.
   const latest = useRef({ entry, listed });
-  latest.current = { entry, listed };
+  useLayoutEffect(() => { latest.current = { entry, listed }; }, [entry, listed]);
   const memory = entry.kind === 'memory';
   const viewer = useMemo((): Reader => {
     const changes = reader.host.changes;

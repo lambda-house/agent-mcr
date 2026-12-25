@@ -181,13 +181,17 @@ export function noteSession(content: string): string {
   return /^[ \t]+originSessionId:[ \t]*["']?([A-Za-z0-9-]+)["']?[ \t]*\r?$/m.exec(header)?.[1] ?? '';
 }
 
-/** The way from one file to another in the same memory folder, as a link writes it. */
+/**
+ * The way from one file to another in the same memory folder, as a link
+ * writes it: `#`, `?` and `%` encoded, or the reader would cut the name there
+ * or decode it into another.
+ */
 function wayTo(from: string, to: string): string {
   const a = norm(from).split('/'), b = norm(to).split('/');
   a.pop();
   let same = 0;
   while (same < a.length && same < b.length - 1 && a[same] === b[same]) same++;
-  return [...a.slice(same).map(() => '..'), ...b.slice(same)].join('/');
+  return [...a.slice(same).map(() => '..'), ...b.slice(same)].join('/').replace(/[%#?]/g, encodeURIComponent);
 }
 
 /**

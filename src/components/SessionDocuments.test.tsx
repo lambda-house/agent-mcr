@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act } from 'react';
+import { act, startTransition, Suspense, use } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createReaderStore, ReaderProvider, type Reader } from '@lambda-house/reader';
@@ -298,6 +298,25 @@ describe('A session’s agent documents', () => {
       await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Back to the agent documents"]')!.click());
       expect(markRead).toHaveBeenCalledTimes(1);
       expect(markRead).toHaveBeenCalledWith([`${dir}/links-not-hashes.md`]);
+    });
+
+    // MCR-492: React may render with a new list and drop that render; what it was given never showed
+    it('compares with the last read by the list on screen, not by one of a render React dropped', async () => {
+      let answer = () => {};
+      const kept = new Promise<void>(resolve => { answer = resolve; });
+      reader.host.changes = { useIsTracked: () => true, readSnapshot: vi.fn(async (path: string) => { await kept; return { content: FILES[path], readAt: 1 }; }), markRead: vi.fn(async () => {}) };
+      // In the other folder the same note is listed without the note it names
+      agents.store.setState({ entries: NOTES.map(n => n.title === 'links-not-hashes' ? { ...n, sharedWith: ['/work/other'] } : n) });
+      const never = new Promise<void>(() => {});
+      const Wait = ({ on }: { on: boolean }) => { if (on) use(never); return null; };
+      const page = (folder: string, wait: boolean) => <ReaderProvider reader={reader}><Suspense fallback="waiting"><SessionDocuments folder={folder} active/><Wait on={wait}/></Suspense></ReaderProvider>;
+      await act(async () => root.render(page('/work/repo', false))); await flush();
+      await open('links-not-hashes'); await flush();
+      await act(async () => startTransition(() => root.render(page('/work/other', true)))); await flush();
+      expect(host.textContent).not.toContain('waiting');
+      await act(async () => answer()); await flush();
+      expect([...host.querySelectorAll('.markdown-body a')].map(a => a.textContent)).toEqual(['one-list']);
+      expect(host.querySelector('.changes-notice')).toBeNull();
     });
 
     it('shows the index as what it is, and its lines open their notes', async () => {
