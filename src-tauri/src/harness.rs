@@ -2171,49 +2171,58 @@ impl Tracked {
     }
 }
 
-/// Whether a Codex session's transcript was read since its last hook (ms, MCR-702)
+/// Whether a Codex session's transcript was read since its last hook (MCR-702).
+/// Which came first is told by their places (`next_place`), never by their
+/// times: a hook in the millisecond of a read would count as read.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct PolicyDue {
-    /// The first and the last hook since the transcript was last read to its end
+    /// The first and the last hook since the transcript was last read to its end (ms)
     first: u64,
     last: u64,
-    /// When that read began; 0 before the first
+    /// When that read was (ms); 0 before the first
     read: u64,
+    /// The place of the last hook, and the one where that read began
+    hooked: u64,
+    covered: u64,
 }
 
 impl PolicyDue {
     /// A record from the state file: the start of the service is a reason to read, as a hook is
     fn at_start() -> Self {
         let now = now_ms();
-        Self { first: now, last: now, read: 0 }
+        Self { first: now, last: now, read: 0, hooked: crate::transcript_stats::next_place(), covered: 0 }
     }
     /// A time ahead of the clock is from before the clock was set back, and
-    /// every read until then would count as an earlier one: it starts again,
-    /// as with the service
+    /// nothing says how long ago that is: it starts again, as with the service
     fn clock(&mut self, now: u64) {
         if self.read > now || self.last > now {
-            *self = Self { first: now, last: now, read: 0 };
+            *self = Self { first: now, last: now, read: 0, hooked: crate::transcript_stats::next_place(), covered: self.covered };
         }
+    }
+    /// A hook came that no read has covered yet
+    fn unread(&self) -> bool {
+        self.hooked > self.covered
     }
     fn hook(&mut self, now: u64) {
         self.clock(now);
-        if self.last <= self.read {
+        if !self.unread() {
             self.first = now;
         }
         self.last = now;
+        self.hooked = crate::transcript_stats::next_place();
     }
-    /// It was read to its end, by a read that began at `read`
-    fn read_at(&mut self, read: u64) {
-        self.read = read;
-        if self.last > self.read {
+    /// It was read to its end at `at` (ms), by a read that began at `place`
+    fn read_from(&mut self, place: u64, at: u64) {
+        (self.covered, self.read) = (place, at);
+        if self.unread() {
             self.first = self.last;
         }
     }
     fn due(&self, now: u64) -> bool {
-        self.last > self.read && now.saturating_sub(self.last) < POLICY_TRY_MS
+        self.unread() && now.saturating_sub(self.last) < POLICY_TRY_MS
     }
     fn behind(&self, now: u64) -> bool {
-        self.last > self.read && now.saturating_sub(self.first) > POLICY_LAG_MS
+        self.unread() && now.saturating_sub(self.first) > POLICY_LAG_MS
     }
     /// Its last read is `ms` old. Not before the first: a transcript that is
     /// never found is not looked for without end
@@ -13333,30 +13342,30 @@ impl Harness {
     /// (`update` writes no equal image).
     fn take_policies(&self, seats: &BTreeMap<String, Seat>, answers: &BTreeMap<String, crate::transcript_stats::Answer>, asked: u64) {
         use crate::transcript_stats::Answer;
-        let read: Vec<(&String, Option<crate::transcript_stats::Policy>, u64)> = answers.iter().filter_map(|(id, answer)| match answer {
-            Answer::Current(Some(f)) => Some((id, f.policy, asked)),
-            // From before the clock was set back: nothing says which hooks it covers
-            Answer::Behind(Some((f, at))) if *at <= asked => Some((id, f.policy, *at)),
+        let read: Vec<(&String, &crate::transcript_stats::Figures, u64)> = answers.iter().filter_map(|(id, answer)| match answer {
+            Answer::Current(Some(f)) => Some((id, &**f, asked)),
+            // From before the clock was set back: nothing says how old it is
+            Answer::Behind(Some((f, at))) if *at <= asked => Some((id, &**f, *at)),
             _ => None,
         }).collect();
         if read.is_empty() {
             return;
         }
-        // Another conversation by now: what was read is not its own
-        let own = |t: &Tracked, id: &str, at: u64| t.policy_in_transcript() && t.state != ENDED && t.agent_session == seats[id].conversation && at > t.policy.read;
+        // Another conversation by now: what was read is not its own. Nor is a read that was taken over before
+        let own = |t: &Tracked, id: &str, place: u64| t.policy_in_transcript() && t.state != ENDED && t.agent_session == seats[id].conversation && place > t.policy.covered;
         let news = {
             let mut store = lock(&self.store);
             let now = now_ms();
             let mut news = false;
-            for (id, policy, at) in &read {
+            for (id, f, at) in &read {
                 let Some(t) = store.sessions.get_mut(*id) else { continue };
                 t.policy.clock(now);
-                if own(t, id, *at) {
-                    if t.policy_behind(now) || t.mode_after(*policy) != t.mode_now {
+                if own(t, id, f.place) {
+                    if t.policy_behind(now) || t.mode_after(f.policy) != t.mode_now {
                         news = true;
                     } else {
                         // Kept in memory only and shown nowhere
-                        t.policy.read_at(*at);
+                        t.policy.read_from(f.place, *at);
                     }
                 }
             }
@@ -13364,10 +13373,10 @@ impl Harness {
         };
         if news {
             self.update(|s| {
-                for (id, policy, at) in &read {
-                    if let Some(t) = s.sessions.get_mut(*id).filter(|t| own(t, id, *at)) {
-                        t.mode_now = t.mode_after(*policy);
-                        t.policy.read_at(*at);
+                for (id, f, at) in &read {
+                    if let Some(t) = s.sessions.get_mut(*id).filter(|t| own(t, id, f.place)) {
+                        t.mode_now = t.mode_after(f.policy);
+                        t.policy.read_from(f.place, *at);
                     }
                 }
             });
@@ -32394,29 +32403,32 @@ Esc to cancel";
     /// MCR-702: whether a transcript was read since the last hook
     #[test]
     fn a_codex_policy_is_stale_once_its_transcript_lags_behind_the_hooks() {
+        use crate::transcript_stats::next_place;
         let mut d = PolicyDue::default();
         assert!(!d.due(9) && !d.behind(u64::MAX));
         d.hook(1_000);
         assert!(d.due(1_000) && !d.behind(1_000 + POLICY_LAG_MS));
         // Later hooks do not start the time again
+        let before = next_place();
         d.hook(1_000 + POLICY_LAG_MS);
         assert!(d.behind(1_001 + POLICY_LAG_MS));
         // Read before the last hook: that one is still to be read
-        d.read_at(1_500);
+        d.read_from(before, 1_500);
         assert!(d.due(40_000) && !d.behind(40_000));
-        d.read_at(50_000);
+        d.read_from(next_place(), 50_000);
         assert!(!d.due(50_000) && !d.behind(u64::MAX));
         d.hook(60_000);
         assert!(d.due(60_000) && !d.due(60_000 + POLICY_TRY_MS), "a transcript that is never found is not looked for without end");
         // The clock was set back: the times before it count no longer
-        d.read_at(70_000);
+        d.read_from(next_place(), 70_000);
         d.hook(20_000);
         assert!(d.due(20_000) && !d.behind(20_000));
-        d.read_at(20_500);
+        d.read_from(next_place(), 20_500);
         assert!(!d.due(20_500));
         d.clock(5_000);
-        assert_eq!(d, PolicyDue { first: 5_000, last: 5_000, read: 0 });
-        d.read_at(5_001);
+        assert_eq!((d.first, d.last, d.read), (5_000, 5_000, 0));
+        assert!(d.due(5_000));
+        d.read_from(next_place(), 5_001);
         let was = d.clone();
         d.clock(6_000);
         assert_eq!(d, was, "a clock that goes on changes nothing");
@@ -32424,11 +32436,33 @@ Esc to cancel";
         assert!(start.due(now_ms()), "the service reads again once it starts");
     }
 
+    /// MCR-702: the order of a hook and a read, whatever their times say. A
+    /// hook that a read did not cover stays due; one that it did, does not
+    #[test]
+    fn a_hook_in_the_millisecond_of_a_read_is_still_to_be_read() {
+        use crate::transcript_stats::next_place;
+        // (the read's time, the hook's): the same one, and a hook while the read went on
+        for (read, hook) in [(5_000, 5_000), (5_002, 5_000)] {
+            let mut d = PolicyDue::default();
+            let place = next_place();
+            if hook < read {
+                d.hook(hook);
+                d.read_from(place, read);
+            } else {
+                d.read_from(place, read);
+                d.hook(hook);
+            }
+            assert!(d.due(read), "a hook at {hook} after a read of {read} began");
+            d.read_from(next_place(), read);
+            assert!(!d.due(read), "a read of the same time that began after the hook covers it");
+        }
+    }
+
     /// MCR-702: a turn may start with no hook, so while one may run the
     /// transcript is read again at intervals
     #[test]
     fn a_codex_policy_is_due_at_intervals_while_a_turn_may_run() {
-        let of = |state: &str, own_hooks: bool, read: u64| Tracked { profile: "codex".into(), state: state.into(), own_hooks, policy: PolicyDue { first: 0, last: 0, read }, ..Tracked::default() };
+        let of = |state: &str, own_hooks: bool, read: u64| Tracked { profile: "codex".into(), state: state.into(), own_hooks, policy: PolicyDue { read, ..PolicyDue::default() }, ..Tracked::default() };
         let soon = 1_000 + POLICY_AGAIN_MS;
         let late = soon + POLICY_LAG_MS;
         for t in [of("working", true, 1_000), of("working", false, 1_000), of("idle", false, 1_000)] {
@@ -32472,6 +32506,13 @@ Esc to cancel";
         // The timer's way: a hook makes it due, and a later tick finds what the worker read
         append_rows(&rollout, &[policy_row(t0 + 5_000, "danger-full-access", "on-request")]);
         h.hook("p", "PostToolUse", &json!({"session_id": PROMPTED, "tool_name": "x", "permission_mode": "default"}));
+        // The hook may come in the millisecond of the read before it: here it always does
+        {
+            let mut store = lock(&h.store);
+            let t = store.sessions.get_mut("p").unwrap();
+            t.policy.read = t.policy.last;
+            assert!(t.policy_due(t.policy.last), "a hook after the read is due, whatever the clock says");
+        }
         let before = writes(&h);
         for _ in 0..400 {
             h.hear_policies(None, Duration::ZERO);
@@ -32482,7 +32523,7 @@ Esc to cancel";
         assert_eq!(writes(&h), before + 1);
         assert!(!lock(&h.store).sessions["p"].policy_due(now_ms()), "just read");
         // A new turn without a hook: due once the last read is old enough
-        let age = |h: &Harness| lock(&h.store).sessions.get_mut("p").unwrap().policy = PolicyDue { first: 0, last: 0, read: now_ms() - POLICY_AGAIN_MS };
+        let age = |h: &Harness| lock(&h.store).sessions.get_mut("p").unwrap().policy.read = now_ms() - POLICY_AGAIN_MS;
         append_rows(&rollout, &[policy_row(t0 + 7_000, "read-only", "on-request")]);
         for _ in 0..400 {
             age(&h);

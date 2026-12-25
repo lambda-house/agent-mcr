@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -469,6 +469,14 @@ fn anchors(file: &mut File, offset: u64) -> Result<(u64, u64), String> {
     Ok((hash(file, 0, offset.min(4096))?, hash(file, offset.saturating_sub(256), offset.min(256))?))
 }
 
+/// The next place in the one order of hooks and transcript reads (MCR-702).
+/// A time in milliseconds can't say which of two came first: a hook and the
+/// read before it can have the same one. In memory only; never 0.
+pub fn next_place() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::SeqCst) + 1
+}
+
 /// What the figures of one session show, as of a read to the end of its
 /// transcript: copied out of `Stats` so a request never touches what the
 /// worker reads into.
@@ -489,6 +497,9 @@ pub struct Figures {
     pub turns: Vec<u64>,
     pub turns_dropped: u64,
     pub policy: Option<Policy>,
+    /// Where that read began (`next_place`): it saw every row written before.
+    /// Set by the worker
+    pub place: u64,
 }
 
 impl Stats {
@@ -506,6 +517,7 @@ impl Stats {
             turns: self.turns.iter().copied().collect(),
             turns_dropped: self.turns_dropped,
             policy: self.policy,
+            place: 0,
         }
     }
 }
@@ -667,6 +679,7 @@ struct Job {
     follow: Option<Box<Follow>>,
     looked: Option<Instant>,
     began: Instant,
+    place: u64,
 }
 
 impl Contexts {
@@ -755,7 +768,7 @@ impl Contexts {
                     Some(id) => {
                         let e = map.get_mut(&id).expect("picked from the map");
                         e.busy = true;
-                        Some(Job { id, want: e.want.clone(), follow: e.follow.take(), looked: e.looked, began: Instant::now() })
+                        Some(Job { id, want: e.want.clone(), follow: e.follow.take(), looked: e.looked, began: Instant::now(), place: next_place() })
                     }
                     None => {
                         let _ = this.wake.wait_timeout(map, Duration::from_secs(1));
@@ -770,7 +783,7 @@ impl Contexts {
     }
 
     fn run(&self, job: Job) {
-        let Job { id, want, mut follow, mut looked, began } = job;
+        let Job { id, want, mut follow, mut looked, began, place } = job;
         // Settled with these figures, `None` for nothing to show; unsettled while a read goes on
         let mut settled: Option<Option<Arc<Figures>>> = None;
         if follow.is_none() {
@@ -793,7 +806,7 @@ impl Contexts {
                 }
             }
             match f.read(SLICE) {
-                Ok(true) => settled = Some(Some(Arc::new(f.stats.figures()))),
+                Ok(true) => settled = Some(Some(Arc::new(Figures { place, ..f.stats.figures() }))),
                 Ok(false) => {}
                 // Gone, replaced or refused: dropped, and looked for again after a while
                 Err(e) => {
@@ -1287,6 +1300,34 @@ mod tests {
         let (current, _) = ask(Duration::from_secs(10));
         let Answer::Current(Some(figures)) = current else { panic!("{current:?}") };
         assert_eq!((figures.turns.len(), figures.now), (2, 20));
+    }
+
+    /// MCR-702: figures have the place where their read began, not where it
+    /// ended: what came while it went on is not covered by it
+    #[test]
+    fn figures_have_the_place_where_their_read_began() {
+        let (want, path) = want_in("place");
+        append(&path, &[reply("m1", "2026-01-01T10:00:00Z", 10, 0, 0, 1)]);
+        let contexts = Contexts::new();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        *locked(&contexts.stall) = Some(("ex".into(), rx));
+        let before = next_place();
+        // One request only, so the worker reads once
+        contexts.ask(vec![("ex".into(), want)], |_| true, Duration::ZERO);
+        let until = Instant::now() + Duration::from_secs(20);
+        let wait = |done: &dyn Fn() -> bool| {
+            while !done() {
+                assert!(Instant::now() < until, "the worker did not get there");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait(&|| locked(&contexts.stall).is_none());
+        let during = next_place();
+        drop(tx);
+        let place = || locked(&contexts.map)["ex"].snap.as_ref().map(|(f, _)| f.place);
+        wait(&|| place().is_some());
+        let place = place().unwrap();
+        assert!(before < place && place < during, "{before} {place} {during}");
     }
 
     /// A first read that stalls has nothing to show yet (never partial
