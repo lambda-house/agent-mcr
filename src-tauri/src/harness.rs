@@ -5618,6 +5618,16 @@ fn without_secret_ref(text: &str) -> Option<String> {
     crate::secret_shape::looks_secret(reference).then(|| format!("{before}, ref=\"\". Look at the session: {after}"))
 }
 
+/// The text that told a session how its wait was resolved (`resolve_wait`),
+/// its note emptied, when that looks like a credential (MCR-743); `None` for
+/// any other text. The note is the last thing in it, so the cut takes all from
+/// the first mark: one in the `on` or in a name takes more with it, never less.
+fn without_secret_note(text: &str) -> Option<String> {
+    let (before, rest) = text.strip_prefix("Your wait ")?.split_once(") was resolved by ")?;
+    let (by, note) = rest.split_once(": ")?;
+    wait_secret(note).then(|| format!("Your wait {before}) was resolved by {by}: no note"))
+}
+
 /// The store a state file holds, and what of it was left out. Every part is
 /// read on its own, so that one entry this build cannot read costs that
 /// entry and not the relations, messages and reports of every session. `Err`
@@ -5700,8 +5710,12 @@ fn read_store(bytes: &[u8]) -> Result<(Store, Vec<String>), String> {
     for wait in store.waits.values_mut().filter(|w| crate::secret_shape::looks_secret(&w.reference)) {
         wait.reference.clear();
     }
+    // How a wait ended the same way, and what the session was told of it (MCR-743)
+    for wait in store.waits.values_mut().filter(|w| wait_secret(&w.outcome)) {
+        wait.outcome.clear();
+    }
     for message in store.messages.values_mut().filter(|m| m.from.is_empty()) {
-        if let Some(text) = without_secret_ref(&message.text) {
+        if let Some(text) = without_secret_ref(&message.text).or_else(|| without_secret_note(&message.text)) {
             message.text = text;
         }
     }
@@ -22263,6 +22277,45 @@ mod tests {
         let id = register();
         harness.tool("wait_resolve", &json!({"wait": id, "note": "restarted the run"})).unwrap();
         assert_eq!(lock(&harness.store).waits[&id].outcome, "restarted the run");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-743: how a wait ended, as an earlier build kept it without a look, goes on
+    /// load, in the wait and in what `resolve_wait` told the session. Other text stays
+    #[test]
+    fn a_stored_outcome_that_holds_a_credential_goes_on_load() {
+        // Put together at run time so that no scanner takes this file for a leak
+        let secret = ["gh", "p_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"].concat();
+        let dir = std::env::temp_dir().join(format!("mcr-harness-{}", runner::random_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let harness = Harness::open(&dir);
+        harness.update(|s| {
+            s.sessions.insert("up".into(), Tracked { name: "Lead: \"x\"".into(), ..Tracked::default() });
+            s.sessions.insert("ex".into(), Tracked { name: "Worker".into(), supervisor: Some("up".into()), ..Tracked::default() });
+        });
+        let mark = "in words";
+        for on in ["CI", "CI (main) was resolved by hand: twice"] {
+            for hosted in [true, false] {
+                let id = harness.agent_tool("ex", "wait_register", &json!({"kind": "pipeline", "on": on, "expect_hours": 1})).unwrap()["id"].as_str().unwrap().to_string();
+                let args = json!({"wait": id, "note": mark});
+                if hosted { harness.agent_tool("up", "wait_resolve", &args) } else { harness.tool("wait_resolve", &args) }.unwrap();
+            }
+        }
+        // What an agent wrote is its own text, whatever it looks like
+        harness.update(|s| s.post(Message { from: "up".into(), to: "ex".into(), text: format!("Your wait w (CI) was resolved by me: {mark}"), ..Message::default() }));
+        let file = std::fs::read_to_string(dir.join(STATE_FILE)).unwrap();
+        let (fine, _) = read_store(file.as_bytes()).unwrap();
+        assert_eq!((fine.waits.len(), fine.messages.len()), (4, 5));
+        assert!(fine.waits.values().all(|w| w.outcome == mark) && fine.messages.values().all(|m| m.text.ends_with(mark)));
+        for said in [format!("passed with {secret}"), format!("Bearer\\n{}", &secret[4..])] {
+            let (store, lost) = read_store(file.replace(mark, &said).as_bytes()).unwrap();
+            assert!(lost.is_empty(), "{lost:?}");
+            assert!(store.waits.values().all(|w| w.outcome.is_empty() && w.cleared > 0 && w.on.starts_with("CI")));
+            for m in store.messages.values() {
+                assert_eq!(m.text.contains(&secret[4..]), !m.from.is_empty(), "{}", m.text);
+                assert!(!m.from.is_empty() || m.text.starts_with("Your wait w") && m.text.ends_with(": no note"), "{}", m.text);
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
